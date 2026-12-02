@@ -177,6 +177,22 @@ describe("yian run with fills", () => {
     expect(stderr).toContain("duplicate key 'who' (first at line 1)");
   });
 
+  test("a name in both --fill and --fill-file is a load error, shown at its line in the file", async () => {
+    writeFileSync(join(tmp, "acme.yaml"), "# Acme\nwho: B\n");
+    const { code, stderr } = await run("--fill", "who=A", "--fill-file", join(tmp, "acme.yaml"));
+    expect(code).toBe(1);
+    expect(stderr).toContain(`{{who}} is given both in ${join(tmp, "acme.yaml")} and from code or --fill; give it once`);
+    expect(stderr).toContain(`${join(tmp, "acme.yaml")}:2 `);
+    expect(stderr).toContain("❱ 2 who: B");
+  });
+
+  test("a --fill-file that is no mapping names the file", async () => {
+    writeFileSync(join(tmp, "list.yaml"), "- who\n");
+    const { code, stderr } = await run("--fill-file", join(tmp, "list.yaml"));
+    expect(code).toBe(1);
+    expect(stderr).toContain(`${join(tmp, "list.yaml")} is a YAML mapping of hole names to values`);
+  });
+
   test("--fill values past YIAN_MAX_INCLUDE_BYTES are a load error, rendered, never a stack trace", async () => {
     const { code, stderr } = await runWith({ YIAN_MAX_INCLUDE_BYTES: "40" }, "--fill", `who=${"x".repeat(60)}`);
     expect(code).toBe(1);

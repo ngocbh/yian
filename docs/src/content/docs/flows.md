@@ -322,6 +322,7 @@ output: ${triage.output}
   null. A hole inside text takes its fill spliced in, which must be text or a number.
 - Every place a hole appears takes the same fill.
 - Loading a flow template fails with `compose.flow_template`, naming every open hole.
+  [`yian check`](/cli/#yian-check) reports it as ok, with its open holes.
 - Text an `!include` or `!include(T)` reads is never read for holes.
 
 Quote text that starts with a hole or sits inside `[...]` or `{...}`: `"{{company}} triage"`.

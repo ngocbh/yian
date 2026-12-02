@@ -1,17 +1,20 @@
 // Loading a flow confined to a root folder, from disk or from text not on disk.
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { loadConfined, loadConfinedText } from "../../src/cli/confined_load.ts";
+import { loadConfinedText } from "../../src/cli/confined_load.ts";
 import { LoadError } from "../../src/compose/helpers/errors.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { BASE, HELPER } from "../helpers/fillings_example.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
+
+/** Load the flow file at `path` confined to `root`, as `yian check --root` loads one it has read. */
+const loadConfined = (root: string, path: string, env: Env) => loadConfinedText(root, path, readFileSync(path, "utf8"), env);
 
 const FLOW = "id: f\nname: f\ninput:\n  n: !int\nnodes: {}\noutput: ${input.n}\n";
 
@@ -82,14 +85,14 @@ describe("loadConfined", () => {
   test("loads a flow and its uses: child inside the root", async () => {
     writeFileSync(join(root, "main.yaml"), parentFlow("lib/child"));
     writeFileSync(join(root, "lib", "child.yaml"), FLOW);
-    const flow = await loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV);
+    const flow = await loadConfined(root, join(root, "main.yaml"), NO_ENV);
     expect(flow.name).toBe("main");
   });
 
   test("a uses: child imported along several paths loads once", async () => {
     writeDiamond(root, 4);
     const { env, loads } = countingEnv();
-    await loadConfined(root, join(root, "l0.yaml"), new Set(), env);
+    await loadConfined(root, join(root, "l0.yaml"), env);
     expect(loads()).toBe(5);
   });
 
@@ -97,7 +100,7 @@ describe("loadConfined", () => {
     writeFileSync(join(root, "l0.yaml"), twiceFlow("l0", "l1"));
     const l1 = "id: l1\nname: l1\nnodes:\n  x:\n    kind: call\n    call: c\noutput: ${x.output}\nuses:\n  c: l0\n";
     writeFileSync(join(root, "l1.yaml"), l1);
-    const error = await loadError(loadConfined(root, join(root, "l0.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "l0.yaml"), NO_ENV));
     expect(error.diagnostic.code).toBe("compose.load");
     expect(error.diagnostic.message).toContain("flow-reference cycle at l0.yaml");
   });
@@ -106,7 +109,7 @@ describe("loadConfined", () => {
     writeFileSync(join(root, "main.yaml"), twiceFlow("main", "lib/child", "lib/child@2"));
     const child = 'id: child\nname: child\nversion: "1"\nnodes:\n  v: !str leaf\noutput: ${v.output}\n';
     writeFileSync(join(root, "lib", "child.yaml"), child);
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.code).toBe("compose.load");
     expect(error.diagnostic.message).toContain("pinned lib/child@2");
   });
@@ -117,14 +120,14 @@ describe("loadConfined", () => {
     mkdirSync(join(root, tmp), { recursive: true });
     writeFileSync(join(root, tmp, "evil.yaml"), FLOW);
     writeFileSync(join(root, "main.yaml"), parentFlow(join(tmp, "evil")));
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.code).toBe("compose.outside_root");
     expect(error.diagnostic.message).toBe(`${join("..", "evil.yaml")} is outside the root`);
   });
 
   test("an absolute uses: ref to a missing file outside the root is outside the root, not missing", async () => {
     writeFileSync(join(root, "main.yaml"), parentFlow("/etc/passwd"));
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.code).toBe("compose.outside_root");
   });
 
@@ -133,7 +136,7 @@ describe("loadConfined", () => {
     mkdirSync(join(root, root, "lib"), { recursive: true });
     writeFileSync(join(root, root, "lib", "child.yaml"), FLOW);
     writeFileSync(join(root, "main.yaml"), parentFlow(join(root, "lib", "child")));
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.code).toBe("compose.load");
     expect(error.diagnostic.message).toContain("invalid YAML");
   });
@@ -154,7 +157,7 @@ describe("loadConfined", () => {
     writeFileSync(join(app, root, "shared", "child.yaml"), FLOW.replace("name: f", "name: decoy"));
     const text = parentFlow(ref());
     writeFileSync(join(app, "main.yaml"), text);
-    const confined = await loadConfined(root, join(app, "main.yaml"), new Set(), NO_ENV);
+    const confined = await loadConfined(root, join(app, "main.yaml"), NO_ENV);
     const options = { searchPaths: [app], baseDir: app, codeRoot: root, sourceLabel: join("app", "main.yaml"), env: NO_ENV };
     const searched = await loadFlow(text, options);
     expect(confined.source).toEqual(searched.source);
@@ -166,7 +169,7 @@ describe("loadConfined", () => {
   // Guards against a regression: the default loader also shares one flow per file between importers.
   test("loads a diamond to the flow the default loader loads", async () => {
     writeDiamond(root, 3);
-    const confined = await loadConfined(root, join(root, "l0.yaml"), new Set(), NO_ENV);
+    const confined = await loadConfined(root, join(root, "l0.yaml"), NO_ENV);
     const options = { searchPaths: [root], baseDir: root, codeRoot: root, sourceLabel: "l0.yaml", env: NO_ENV };
     const searched = await loadFlow(twiceFlow("l0", "l1"), options);
     expect(confined.source).toEqual(searched.source);
@@ -179,7 +182,7 @@ describe("loadConfined child errors", () => {
   test("a child that isn't UTF-8 names its path from the root and the reason", async () => {
     writeFileSync(join(root, "main.yaml"), parentFlow("lib/child"));
     writeFileSync(join(root, "lib", "child.yaml"), new Uint8Array([0x69, 0x64, 0x3a, 0x20, 0xff, 0xfe, 0x0a]));
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.message).toBe(
       "callable 'child' (uses: 'lib/child'): could not resolve: can't read lib/child.yaml: not UTF-8 text",
     );
@@ -188,7 +191,7 @@ describe("loadConfined child errors", () => {
   test("a ref written with .yaml says to drop the extension", async () => {
     writeFileSync(join(root, "main.yaml"), parentFlow("./lib/child.yaml"));
     writeFileSync(join(root, "lib", "child.yaml"), FLOW);
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.message).toBe(
       "callable 'child' (uses: './lib/child.yaml'): could not resolve: flow './lib/child.yaml' not found: " +
         "lib/child.yaml.yaml; write a uses: ref without its extension",
@@ -198,7 +201,7 @@ describe("loadConfined child errors", () => {
   test("a ref whose file is .yml says only .yaml files are imported", async () => {
     writeFileSync(join(root, "main.yaml"), parentFlow("lib/child"));
     writeFileSync(join(root, "lib", "child.yml"), FLOW);
-    const error = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(error.diagnostic.message).toBe(
       "callable 'child' (uses: 'lib/child'): could not resolve: flow 'lib/child' not found: lib/child.yaml; " +
         "uses: imports only .yaml files",
@@ -256,30 +259,30 @@ describe("flow templates under a confined load", () => {
 
   test("a filling's flow template resolves its uses: refs from the flow template's folder", async () => {
     writeFileSync(join(root, "f/run.yaml"), "id: run\ntemplate: ../t/base\nfill: {x: hi}\n");
-    const flow = await loadConfined(root, join(root, "f/run.yaml"), new Set(), NO_ENV);
+    const flow = await loadConfined(root, join(root, "f/run.yaml"), NO_ENV);
     expect(flow.compiled.flowId).toBe("run");
   });
 
   test("a filling's own !include and the escape pass the confined load's first read", async () => {
     writeFileSync(join(root, "f/x.md"), "hi");
     writeFileSync(join(root, "f/run.yaml"), "id: run\ntemplate: ../t/base\nfill:\n  x: !include x.md\n");
-    expect((await loadConfined(root, join(root, "f/run.yaml"), new Set(), NO_ENV)).compiled.flowId).toBe("run");
+    expect((await loadConfined(root, join(root, "f/run.yaml"), NO_ENV)).compiled.flowId).toBe("run");
     writeFileSync(join(root, "f/esc.yaml"), "id: esc\ntemplate: ../t/base\nfill:\n  x: '{{\"{{\"}}'\n");
-    expect((await loadConfined(root, join(root, "f/esc.yaml"), new Set(), NO_ENV)).compiled.flowId).toBe("esc");
+    expect((await loadConfined(root, join(root, "f/esc.yaml"), NO_ENV)).compiled.flowId).toBe("esc");
   });
 
   test("a filling's flow template outside the root is refused", async () => {
     writeFileSync(join(tmp, "out.yaml"), BASE);
     writeFileSync(join(root, "f/run.yaml"), "id: run\ntemplate: ../../out\nfill: {x: hi}\n");
-    const error = await loadError(loadConfined(root, join(root, "f/run.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "f/run.yaml"), NO_ENV));
     expect(error.message).toBe("`template:` file '../../out.yaml' is outside the code root; name a file inside it (chain: f/run.yaml)");
   });
 
   test("a flow template is refused as one, and an import of it says to import a filling of it", async () => {
-    const error = await loadError(loadConfined(root, join(root, "t/base.yaml"), new Set(), NO_ENV));
+    const error = await loadError(loadConfined(root, join(root, "t/base.yaml"), NO_ENV));
     expect([error.diagnostic.code, error.message]).toEqual(["compose.flow_template", "t/base.yaml is a flow template; fill x"]);
     writeFileSync(join(root, "main.yaml"), parentFlow("t/base"));
-    const imported = await loadError(loadConfined(root, join(root, "main.yaml"), new Set(), NO_ENV));
+    const imported = await loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
     expect(imported.message).toBe("t/base.yaml is a flow template; fill x; import a filling of it");
   });
 });

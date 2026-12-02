@@ -31,7 +31,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
-import type { Place, TemplateReport } from "../compose/loader.ts";
+import type { TemplateReport } from "../compose/loader.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits, type Diagnostic, reprText } from "../diagnostics.ts";
 import { isSystemError, leavesRoot, resolvedPath } from "../platform.ts";
@@ -40,10 +40,10 @@ import { isReportedToolError, ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
 import { shownTypeLabel } from "../typesys/types.ts";
 import { isInboxType } from "../typesys/values.ts";
-import { inspectConfined, layerPath, loadConfinedText } from "./confined_load.ts";
+import { inspectConfined, loadConfinedText } from "./confined_load.ts";
 import { unifiedDiff } from "./diff.ts";
 import { renderDiagnostic } from "./render.ts";
-import { decodeFlowText, NotUtf8Error, readFlowText } from "./startup.ts";
+import { decodeFlowText, holeFiller, NotUtf8Error, readFlowText } from "./startup.ts";
 import type { ApproveRequest } from "./terminal.ts";
 import { osReason } from "./utils.ts";
 
@@ -357,14 +357,14 @@ async function checkedFlow(
     }
     throw error;
   }
-  // check_flow takes no fills, so a filled hole was filled by a file of the chain, at a line.
-  const filledBy = (by: Place): FilledBy => {
-    const file = slashed(relative(root, layerPath(report, path, by.label)));
-    return { file, line: by.line };
-  };
   const holes = [...report.holes]
     .sort((a, b) => compareCodeUnits(a.name, b.name))
-    .map(({ name, filledBy: by }) => ({ name, filled_by: by === null ? null : filledBy(by) }));
+    .map((hole) => {
+      const by = holeFiller(report, hole, path);
+      // check_flow takes no fills, so a filled hole was filled by a file of the chain, at a line.
+      const filledBy = by === null ? null : { file: slashed(relative(root, by.file)), line: by.line! };
+      return { name: hole.name, filled_by: filledBy };
+    });
   if (flow === null) {
     const check = { ok: true, name: null, inputs: [], run_start_tools: [], error: null, template: true, holes };
     return { check, flow };

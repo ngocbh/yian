@@ -1,4 +1,8 @@
-/** Flow templates on the command line: `yian run` and `yian check` refuse one, naming its holes, and `yian run` runs a filling. */
+/**
+ * Flow templates on the command line: `yian run` refuses one, naming its holes, and runs a filling
+ * or a flow template filled by its fill flags; `yian check` reports one without loading it, and
+ * lists who filled each hole of a filled flow.
+ */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
@@ -458,6 +462,25 @@ describe("yian check --root, flow templates", () => {
     writeFileSync(join(tmp, "r/half.yaml"), "id: half\ntemplate: ./two\nfill:\n  who: Ada\n");
     const half = await check("--root", join(tmp, "r"), join(tmp, "r/half.yaml"));
     expect([half.code, half.stderr]).toEqual([1, expect.stringContaining("system.paths is not supported when loading confined to a folder")]);
+  });
+
+  test("a flow outside the root is refused before it is read: a FIFO never blocks, a missing file is outside", async () => {
+    mkdirSync(join(tmp, "r"));
+    execFileSync("mkfifo", [join(tmp, "fifo.yaml")]);
+    for (const path of [join(tmp, "fifo.yaml"), join(tmp, "missing.yaml")]) {
+      const { code, stdout, stderr } = await check("--root", join(tmp, "r"), path);
+      expect([code, stdout]).toEqual([1, ""]);
+      expect(stderr).toContain(`../${path.slice(tmp.length + 1)} is outside the root`);
+    }
+  });
+
+  test("a chain file whose label is the flow's own, from the root, is named by its place in the chain", async () => {
+    mkdirSync(join(tmp, "a/a"), { recursive: true });
+    writeFileSync(join(tmp, "a/base.yaml"), GREET2);
+    writeFileSync(join(tmp, "a/a/x.yaml"), "id: mid\ntemplate: ../base\nfill:\n  who: Mid\n");
+    writeFileSync(join(tmp, "a/x.yaml"), "id: top\ntemplate: ./a/x\nfill:\n  greeting: Hi\n");
+    const top = join(tmp, "a/x.yaml");
+    expect((await check("--root", tmp, top)).stdout).toBe(`${top}: ok\n  greeting  ${top}:4\n  who       ${join(tmp, "a/a/x.yaml")}:4\n`);
   });
 
   test("a --fill-file outside --root is read: it is input, as --inputs is, never confined", async () => {

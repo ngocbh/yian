@@ -31,7 +31,6 @@ import { isDeepStrictEqual } from "node:util";
 import { END_ID, START_ID } from "../compile/model.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
-import { FILL_LAYER } from "../compose/host_layer.ts";
 import { inspectTemplate, loadFlow, type TemplateReport } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkillDir, loadSkills } from "../compose/skills.ts";
 import { current, type Env } from "../defaults.ts";
@@ -98,7 +97,7 @@ import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
 import { McpConnectError, McpSdkMissingError, type McpServer, openTogether } from "../tools/mcp.ts";
 import { registeredTools, type ToolEntry } from "../tools/registry.ts";
-import { inspectConfined, layerPath, loadConfinedText, type RootFills } from "./confined_load.ts";
+import { confinedPath, inspectConfined, loadConfinedText, type RootFills } from "./confined_load.ts";
 import { loadMcpConfig, McpConfigError, userMcpConfig } from "./mcp_config.ts";
 import {
   accountHome,
@@ -134,6 +133,7 @@ import {
   fillOptions,
   flowFileOptions,
   freshLog,
+  holeFiller,
   loadFlowFile,
   NotUtf8Error,
   parseKv,
@@ -1592,18 +1592,13 @@ function runStartText(tools: readonly RunStartTool[]): string {
   return `; checked at run start: ${shown.join(", ")}${more}`;
 }
 
-/**
- * Return `report`'s holes, of the flow at `path`, in code-unit order of their names, each with who
- * filled it: `--fill` for a host's value, the `--fill-file` path, or a file of the flow's chain
- * (`layerPath`) at the fill's line.
- */
-function checkHoles(report: TemplateReport, path: string, fillFile: string | undefined): CheckHole[] {
+/** Return `report`'s holes, of the flow at `path`, by name in code-unit order, with who filled each (`holeFiller`). */
+function checkHoles(report: TemplateReport, path: string): CheckHole[] {
   const holes = [...report.holes].sort((a, b) => compareCodeUnits(a.name, b.name));
-  return holes.map(({ name, filledBy }) => {
-    if (filledBy === null) return { name, filled_by: null };
-    if (filledBy.label === FILL_LAYER) return { name, filled_by: { file: "--fill", line: null } };
-    const file = filledBy.label === fillFile ? fillFile : layerPath(report, path, filledBy.label);
-    return { name, filled_by: { file, line: BigInt(filledBy.line) } };
+  return holes.map((hole) => {
+    const by = holeFiller(report, hole, path);
+    const line = by?.line == null ? null : BigInt(by.line);
+    return { name: hole.name, filled_by: by === null ? null : { file: by.file, line } };
   });
 }
 
@@ -1620,12 +1615,12 @@ async function checkFlow(
   root: string | undefined,
   env: Env,
   fills: RootFills,
-  fillFile: string | undefined,
 ): Promise<CheckResult> {
   let report: TemplateReport;
   let flow: ComposedFlow | null;
   try {
-    const text = readFlowText(path);
+    // A flow outside the root is refused before it is read, as a confined load refuses it.
+    const text = readFlowText(root === undefined ? path : confinedPath(root, path));
     const open = (inspected: TemplateReport) => inspected.holes.some((hole) => hole.filledBy === null);
     if (root === undefined) {
       const options = { ...flowFileOptions(path, env), ...fills };
@@ -1644,7 +1639,7 @@ async function checkFlow(
     const diagnostic = new Diagnostic({ code: "compose.load", message: `can't read ${path}: ${reason}` });
     return { path, ok: false, diagnostic };
   }
-  const holes = checkHoles(report, path, fillFile);
+  const holes = checkHoles(report, path);
   // A flow template, a hole still open, is inspected only.
   if (flow === null) return { path, ok: true, template: true, holes };
   const inputs = flow.input.map((decl) => ({
@@ -1689,7 +1684,7 @@ export async function check(
   const filled = await fillOptions(fills, io.env);
   const resolvedRoot = root === undefined ? undefined : realpathSync(root);
   const results: CheckResult[] = [];
-  for (const path of flows) results.push(await checkFlow(path, resolvedRoot, io.env, filled, fills.fillFile));
+  for (const path of flows) results.push(await checkFlow(path, resolvedRoot, io.env, filled));
   if (json) {
     const documents = results.map((result) => {
       if (!result.ok) return { path: result.path, ok: false, diagnostics: [diagnosticJson(result.diagnostic)] };

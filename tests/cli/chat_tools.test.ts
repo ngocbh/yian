@@ -411,6 +411,18 @@ describe("check_flow", () => {
     ]);
   });
 
+  test("a chain file whose label is the flow's own is named by its place in the chain", async () => {
+    // From root/sub, `sub/half.yaml` names root/sub/sub/half.yaml, a file the flow's own label also names.
+    mkdirSync(join(root, "sub", "sub"), { recursive: true });
+    writeFileSync(join(root, "sub", "greet2.yaml"), GREET2);
+    writeFileSync(join(root, "sub", "sub", "half.yaml"), "id: mid\ntemplate: ../greet2\nfill:\n  who: Mid\n");
+    writeFileSync(join(root, "sub", "half.yaml"), "id: top\ntemplate: ./sub/half\nfill:\n  greeting: Hi\n");
+    expect(((await call("check_flow", { path: "sub/half.yaml" })) as FlowCheck).holes).toEqual([
+      { name: "greeting", filled_by: { file: "sub/half.yaml", line: 4 } },
+      { name: "who", filled_by: { file: "sub/sub/half.yaml", line: 4 } },
+    ]);
+  });
+
   test("a flow template that sets system.paths is refused, as a flow is", async () => {
     writeFileSync(join(root, "paths.yaml"), `system:\n  paths: [lib]\n${GREET}`);
     const text = await failed(call("check_flow", { path: "paths.yaml" }));

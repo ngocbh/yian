@@ -198,6 +198,8 @@ const HELLO_CHECK = {
   inputs: [{ name: "name", type: "str" }],
   run_start_tools: [],
   error: null,
+  template: false,
+  holes: [],
 };
 
 /** A flow that asks which region at once. */

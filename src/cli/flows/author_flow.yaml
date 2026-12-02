@@ -37,12 +37,16 @@ typedefs:
   Input: {name: str, type: str}
   Hint: {what: str, name: str}
   RunStartTool: {node: str, site: Optional(str), name: str, hint: Optional(Hint)}
+  FilledBy: {file: str, line: int}   # the file and line that filled a hole (check_flow takes no fills)
+  Hole: {name: str, filled_by: Optional(FilledBy)}
   Check:                   # what check_flow returns
     ok: bool
     name: Optional(str)
     inputs: list(Input)
     run_start_tools: list(RunStartTool)
     error: Optional(str)
+    template: bool         # a hole is still open: a flow template, with no name, inputs or tools
+    holes: list(Hole)
   Written: {written: bool, path: str, reason: Optional(str)}   # what write_flow returns
   Gate: {go: bool, why: str}
   Next: Literal(refine, write, stop)

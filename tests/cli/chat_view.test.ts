@@ -1092,6 +1092,14 @@ describe("the view's helpers", () => {
     const written = JSON.stringify({ written: true, path: "a.yaml", reason: null, run_start_tools: [] });
     expect(summary(written, 60)).toEqual(["written: true · path: a.yaml"]);
   });
+
+  test("summary leaves out a check's template: false, and shows a flow template's holes", () => {
+    const check = { ok: true, name: "hello", inputs: [], run_start_tools: [], error: null };
+    expect(summary(JSON.stringify({ ...check, template: false, holes: [] }), 60)).toEqual(["ok: true · name: hello"]);
+    const template = { ...check, name: null, template: true, holes: [{ name: "who", filled_by: null }] };
+    expect(summary(JSON.stringify(template), 80)).toEqual(['ok: true · template: true · holes: [{name: "who", filled_by: null}]']);
+    expect(summary(JSON.stringify({ written: false, path: "a.yaml" }), 60)).toEqual(["written: false · path: a.yaml"]);
+  });
 });
 
 /** A reply streamed in `chunks`. */

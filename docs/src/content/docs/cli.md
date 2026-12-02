@@ -608,9 +608,9 @@ says what is wrong. So does a run folder named for another run, such as a copy o
 default memory of input `NAME` of the flow file `FLOW`, or with `--at PATH`, a memory's folder or
 `.db` file. A change it makes is yours: history shows it as `user` and your user name.
 
-For a flow run with `--fill-id ID`, add the same `--fill-id ID` to `FLOW NAME`. A `FLOW` that is a
-[flow template](/flows/#flow-templates) is read, not filled: its id, or the `--fill-id`, and
-`NAME`'s type name the memory.
+For a flow run with `--fill-id ID`, add the same `--fill-id ID` to `FLOW NAME`; as with `yian run`,
+`FLOW` must have a hole open. A `FLOW` that is a [flow template](/flows/#flow-templates) is read,
+not filled: its id, or the `--fill-id`, and `NAME`'s type name the memory.
 
 ```sh
 yian memory list

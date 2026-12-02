@@ -103,16 +103,16 @@ export function memoryTagType(tag: string | null): MemoryTag | null {
 }
 
 /**
- * Return the id of the flow file at `path` and the memory type of its input `name`, or null when
- * it has no such memory input. A flow template, a hole still open, can't load, so it is read
- * (`inspectTemplate`): its id, and the input's tag. Any other flow is loaded, and a flow that
- * doesn't load prints its diagnostic and gives it back.
+ * Return the id of the flow file at `path`, whether it is a flow template, and the memory type of
+ * its input `name`, or null when it has no such memory input. A flow template, a hole still open,
+ * can't load, so it is read (`inspectTemplate`): its id, and the input's tag. Any other flow is
+ * loaded, and a flow that doesn't load prints its diagnostic and gives it back.
  */
 async function flowMemory(
   path: string,
   name: string,
   io: CliIo,
-): Promise<{ flowId: string | null; memory: MemoryTag | null } | Diagnostic> {
+): Promise<{ flowId: string | null; template: boolean; memory: MemoryTag | null } | Diagnostic> {
   let report: TemplateReport | null = null;
   try {
     report = await inspectTemplate(readFlowText(path), flowFileOptions(path, io.env));
@@ -122,13 +122,13 @@ async function flowMemory(
   }
   if (report !== null && report.holes.some((hole) => hole.filledBy === null)) {
     const tag = report.inputs.find((input) => input.name === name)?.tag ?? null;
-    return { flowId: report.id, memory: memoryTagType(tag) };
+    return { flowId: report.id, template: true, memory: memoryTagType(tag) };
   }
   const flow = await loadFlowFile(path, io, { engineTrace: false });
   if (flow instanceof Diagnostic) return flow;
   const typ = flow.input.find((param) => param.name === name)?.contract?.type;
   const memory = isMemoryType(typ) ? { memory: typ.memory, nullable: typ.nullable } : null;
-  return { flowId: flow.compiled.flowId, memory };
+  return { flowId: flow.compiled.flowId, template: false, memory };
 }
 
 /**
@@ -140,9 +140,9 @@ async function flowMemory(
  * diagnostic and gives it back.
  *
  * @throws {UsageError} When neither or both forms are given, `name` is missing, `fillId` isn't a
- *   plain id or comes with `at`, the flow has no such memory input, it is Optional (it has no
- *   default) or of a type yian memory doesn't open, or `at` is empty, names a file where a folder
- *   goes (or a folder where a store goes), or a folder that can't be a memory
+ *   plain id or comes with `at` or a FLOW with no hole open, the flow has no such memory input, it
+ *   is Optional (it has no default) or of a type yian memory doesn't open, or `at` is empty, names
+ *   a file where a folder goes (or a folder where a store goes), or a folder that can't be a memory
  *   (`checkMemoryFolder`). A leading `~/` in `at` is the home folder.
  * @throws {RangeError} When the input has no default identity (`defaultIdentity`) or location.
  */
@@ -191,6 +191,10 @@ export async function resolveTarget(
   if (name === undefined) throw new UsageError("Missing argument 'NAME'.");
   const found = await flowMemory(flowPath!, name, io);
   if (found instanceof Diagnostic) return found;
+  // `yian run --fill-id` needs a fill, and a fill a hole open: no such run has this flow's id.
+  if (fillId !== undefined && !found.template) {
+    throw new UsageError("Invalid value: --fill-id names a filled flow template's memory, and FLOW has no hole open");
+  }
   const typ = found.memory;
   if (typ === null) throw new UsageError(`Invalid value: the flow has no memory input \`${name}\``);
   if (typ.nullable) {

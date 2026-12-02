@@ -358,7 +358,9 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
   check: {
     spec: {
       name: "check",
-      summary: "Load each flow without running it and report whether it loads.",
+      summary:
+        "Load each flow without running it and report whether it loads; a flow template is reported " +
+        "with its holes, without loading it.",
       // No path check: a missing flow is a `compose.load` result, not a usage error.
       positionals: [{ name: "flows", help: "Paths to flow .yaml files.", variadic: true }],
       options: [

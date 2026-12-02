@@ -98,6 +98,14 @@ describe("resolveTarget", () => {
     );
   });
 
+  test("--fill-id with a FLOW that has no hole open is a usage error: no --fill-id run could make it", async () => {
+    const path = join(project, "plain.yaml");
+    writeFileSync(path, "id: plain\nname: plain\ninput:\n  notes: !FileMemory\nnodes: {}\noutput: x\n");
+    await expect(resolveTarget({ flow: path, name: "notes", fillId: "acme" }, testIo().io)).rejects.toThrow(
+      "Invalid value: --fill-id names a filled flow template's memory, and FLOW has no hole open",
+    );
+  });
+
   test("--fill-id with --at is a usage error: it names a FLOW NAME memory", async () => {
     await expect(resolveTarget({ at: join(tmp, "m"), fillId: "acme" }, testIo().io)).rejects.toThrow(
       "Invalid value: --fill-id names the memory of FLOW NAME, not of --at",

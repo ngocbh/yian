@@ -56,17 +56,6 @@ test("yian run refuses a flow template, naming its holes", async () => {
   expect(FLOW_TEMPLATE).toBe("compose.flow_template");
 });
 
-test("yian check refuses a flow template, naming its holes, with the code hosts tell it by", async () => {
-  writeFileSync(join(tmp, "greet.yaml"), GREET);
-  const plain = testIo();
-  expect(await main(["check", join(tmp, "greet.yaml")], plain.io)).toBe(1);
-  expect(plain.stderr() + plain.stdout()).toContain("greet.yaml is a flow template; fill who");
-  const json = testIo();
-  expect(await main(["check", "--json", join(tmp, "greet.yaml")], json.io)).toBe(1);
-  const [diagnostic] = JSON.parse(json.stdout()).flows[0].diagnostics;
-  expect([diagnostic.code, diagnostic.message]).toEqual([FLOW_TEMPLATE, "greet.yaml is a flow template; fill who"]);
-});
-
 test("yian check --json reports a bad {{ holding a lone surrogate as a clean diagnostic", async () => {
   // `\ud83d` in double quotes decodes to a lone surrogate, which the message shows escaped.
   writeFileSync(join(tmp, "s.yaml"), 'id: s\nname: s\nnodes:\n  v: !str "{{\\ud83d}}"\noutput: ${v.output}\n');
@@ -312,4 +301,171 @@ describe("yian run's chat with fills", () => {
     expect(same.code, same.stderr).toBe(0);
     expect(same.stdout).toContain("Yo: hi");
   }, 30_000);
+});
+
+/** A flow template with two holes, `who` before `greeting` in the file. */
+const GREET2 = 'id: greet2\nname: greet2\nnodes:\n  v: !str "{{who}}, {{greeting}}"\noutput: ${v.output}\n';
+
+/** Run `yian check` on `argv`; return the exit code and both streams. */
+async function check(...argv: string[]) {
+  const { io, stdout, stderr } = testIo();
+  const code = await main(["check", ...argv], io);
+  return { code, stdout: stdout(), stderr: stderr() };
+}
+
+describe("yian check, flow templates", () => {
+  test("a flow template is ok, with its open holes in name order", async () => {
+    writeFileSync(join(tmp, "greet2.yaml"), GREET2);
+    expect(await check(join(tmp, "greet2.yaml"))).toEqual({
+      code: 0,
+      stdout: `${join(tmp, "greet2.yaml")}: ok, a flow template; open holes: greeting, who\n`,
+      stderr: "",
+    });
+  });
+
+  test("a flow template with a hole in a refused place still fails", async () => {
+    writeFileSync(join(tmp, "bad.yaml"), "id: b\nname: b\nnodes: {{n}}\n");
+    const { code, stderr } = await check(join(tmp, "bad.yaml"));
+    expect([code, stderr]).toEqual([1, expect.stringContaining("a hole can't be the whole `nodes:`")]);
+  });
+
+  test("a filling that leaves a hole open is a flow template, its chain checked", async () => {
+    writeFileSync(join(tmp, "greet2.yaml"), GREET2);
+    writeFileSync(join(tmp, "half.yaml"), "id: half\ntemplate: ./greet2\nfill:\n  who: Ada\n");
+    expect((await check(join(tmp, "half.yaml"))).stdout).toBe(`${join(tmp, "half.yaml")}: ok, a flow template; open holes: greeting\n`);
+    writeFileSync(join(tmp, "typo.yaml"), "id: typo\ntemplate: ./greet2\nfill:\n  wh: Ada\n");
+    const typo = await check(join(tmp, "typo.yaml"));
+    expect([typo.code, typo.stderr]).toEqual([1, expect.stringContaining("greet2.yaml has no hole {{wh}}; did you mean {{who}}?")]);
+  });
+});
+
+describe("yian check, filled flows", () => {
+  test("a filled flow is checked in full, and each hole listed with the file and line that filled it", async () => {
+    writeFileSync(join(tmp, "greet.yaml"), GREET);
+    writeFileSync(join(tmp, "ada.yaml"), "id: ada\ntemplate: ./greet\nfill:\n  who: Ada\n");
+    const ada = join(tmp, "ada.yaml");
+    expect(await check(ada)).toEqual({ code: 0, stdout: `${ada}: ok\n  who  ${ada}:4\n`, stderr: "" });
+  });
+
+  test("the listing is in name order, the names padded to one width, each file named from the flow's folder", async () => {
+    mkdirSync(join(tmp, "t"));
+    writeFileSync(join(tmp, "t/greet2.yaml"), GREET2);
+    writeFileSync(join(tmp, "t/half.yaml"), "id: half\ntemplate: ./greet2\nfill:\n  greeting: Hi\n");
+    writeFileSync(join(tmp, "both.yaml"), "id: both\ntemplate: ./t/half\nfill:\n  who: Ada\n");
+    const both = join(tmp, "both.yaml");
+    expect((await check(both)).stdout).toBe(`${both}: ok\n  greeting  ${join(tmp, "t/half.yaml")}:4\n  who       ${both}:4\n`);
+  });
+
+  test("a filled flow that doesn't compile fails as a flow does", async () => {
+    writeFileSync(join(tmp, "greet.yaml"), GREET.replace("${msg.output}", "${nope.output}"));
+    writeFileSync(join(tmp, "ada.yaml"), "id: ada\ntemplate: ./greet\nfill:\n  who: Ada\n");
+    expect((await check(join(tmp, "ada.yaml"))).code).toBe(1);
+  });
+});
+
+describe("yian check --json, flow templates", () => {
+  test("a flow template's entry is template: true with its holes in name order; a flow's lists template: false", async () => {
+    writeFileSync(join(tmp, "greet.yaml"), GREET);
+    writeFileSync(join(tmp, "greet2.yaml"), GREET2);
+    writeFileSync(join(tmp, "ada.yaml"), "id: ada\ntemplate: ./greet\nfill:\n  who: Ada\n");
+    const { io, stdout } = testIo();
+    expect(await main(["check", "--json", join(tmp, "greet2.yaml"), join(tmp, "ada.yaml")], io)).toBe(0);
+    const [template, filled] = JSON.parse(stdout()).flows;
+    expect(template).toEqual({
+      path: join(tmp, "greet2.yaml"),
+      ok: true,
+      template: true,
+      holes: [
+        { name: "greeting", filled_by: null },
+        { name: "who", filled_by: null },
+      ],
+    });
+    expect([filled.template, filled.id, filled.holes]).toEqual([false, "ada", [{ name: "who", filled_by: { file: join(tmp, "ada.yaml"), line: 4 } }]]);
+  });
+
+  test("a --fill value is filled by --fill, with no line", async () => {
+    writeFileSync(join(tmp, "greet.yaml"), GREET);
+    const { io, stdout } = testIo();
+    expect(await main(["check", "--json", join(tmp, "greet.yaml"), "--fill", "who=Ada"], io)).toBe(0);
+    expect(JSON.parse(stdout()).flows[0].holes).toEqual([{ name: "who", filled_by: { file: "--fill", line: null } }]);
+  });
+});
+
+describe("yian check, the fill flags", () => {
+  test("yian check --fill checks one filled flow, and lists the fill", async () => {
+    writeFileSync(join(tmp, "greet.yaml"), GREET);
+    expect(await check(join(tmp, "greet.yaml"), "--fill", "who=Ada", "--fill-id", "ada_cli")).toEqual({
+      code: 0,
+      stdout: `${join(tmp, "greet.yaml")}: ok\n  who  --fill\n`,
+      stderr: "",
+    });
+  });
+
+  test("a --fill-file fill is listed at its own line", async () => {
+    writeFileSync(join(tmp, "greet2.yaml"), GREET2);
+    writeFileSync(join(tmp, "values.yaml"), "# Acme\ngreeting: Hi\n");
+    const values = join(tmp, "values.yaml");
+    expect((await check(join(tmp, "greet2.yaml"), "--fill-file", values, "--fill", "who=Ada")).stdout).toBe(
+      `${join(tmp, "greet2.yaml")}: ok\n  greeting  ${values}:2\n  who       --fill\n`,
+    );
+  });
+
+  test.each([
+    [["--fill", "who=Ada"], "Invalid value: --fill, --fill-file and --fill-id check one flow"],
+    [["--fill-id", "a b"], "Invalid value for --fill-id: 'a b' isn't a plain id"],
+    [["--fill", "who"], "Invalid value: --fill must be k=v (got 'who')"],
+  ])("%j is a usage error", async (flags, message) => {
+    writeFileSync(join(tmp, "greet.yaml"), GREET);
+    const flows = flags[0] === "--fill" && flags[1] === "who=Ada" ? [join(tmp, "greet.yaml"), join(tmp, "greet.yaml")] : [join(tmp, "greet.yaml")];
+    const { code, stderr } = await check(...flows, ...flags);
+    expect([code, stderr]).toEqual([2, expect.stringContaining(message)]);
+  });
+});
+
+describe("yian check --root, flow templates", () => {
+  test("a filling with a hole open is a flow template, its template inside the root", async () => {
+    mkdirSync(join(tmp, "t"));
+    writeFileSync(join(tmp, "t/greet.yaml"), 'id: greet\nname: greet\nnodes:\n  v: !str "{{who}} {{n}}"\noutput: ${v.output}\n');
+    writeFileSync(join(tmp, "t/ada.yaml"), "id: ada\ntemplate: ./greet\nfill:\n  who: Ada\n");
+    expect((await check("--root", tmp, join(tmp, "t/ada.yaml"))).stdout).toBe(`${join(tmp, "t/ada.yaml")}: ok, a flow template; open holes: n\n`);
+  });
+
+  test("a filled flow lists who filled each hole, the flow's own layer by its path", async () => {
+    mkdirSync(join(tmp, "t"));
+    writeFileSync(join(tmp, "t/greet.yaml"), GREET);
+    writeFileSync(join(tmp, "t/ada.yaml"), "id: ada\ntemplate: ./greet\nfill:\n  who: Ada\n");
+    const ada = join(tmp, "t/ada.yaml");
+    expect(await check("--root", tmp, ada)).toEqual({ code: 0, stdout: `${ada}: ok\n  who  ${ada}:4\n`, stderr: "" });
+  });
+
+  test("a flow template outside the root, or one that sets system.paths, is refused as a flow is", async () => {
+    mkdirSync(join(tmp, "r"));
+    writeFileSync(join(tmp, "out.yaml"), GREET);
+    const outside = await check("--root", join(tmp, "r"), join(tmp, "out.yaml"));
+    expect([outside.code, outside.stdout, outside.stderr]).toEqual([1, "", expect.stringContaining("../out.yaml is outside the root")]);
+    writeFileSync(join(tmp, "r/paths.yaml"), `system:\n  paths: [lib]\n${GREET}`);
+    const paths = await check("--root", join(tmp, "r"), join(tmp, "r/paths.yaml"));
+    expect([paths.code, paths.stdout, paths.stderr]).toEqual([
+      1,
+      "",
+      expect.stringContaining("system.paths is not supported when loading confined to a folder"),
+    ]);
+  });
+
+  test("a filling whose flow template sets system.paths is refused, though a hole is open", async () => {
+    mkdirSync(join(tmp, "r"));
+    writeFileSync(join(tmp, "r/two.yaml"), `system:\n  paths: [lib]\n${GREET2}`);
+    writeFileSync(join(tmp, "r/half.yaml"), "id: half\ntemplate: ./two\nfill:\n  who: Ada\n");
+    const half = await check("--root", join(tmp, "r"), join(tmp, "r/half.yaml"));
+    expect([half.code, half.stderr]).toEqual([1, expect.stringContaining("system.paths is not supported when loading confined to a folder")]);
+  });
+
+  test("a --fill-file outside --root is read: it is input, as --inputs is, never confined", async () => {
+    mkdirSync(join(tmp, "r/t"), { recursive: true });
+    writeFileSync(join(tmp, "r/t/greet.yaml"), GREET);
+    writeFileSync(join(tmp, "values.yaml"), "who: Ada\n");
+    const values = join(tmp, "values.yaml");
+    const result = await check("--root", join(tmp, "r"), join(tmp, "r/t/greet.yaml"), "--fill-file", values);
+    expect(result).toEqual({ code: 0, stdout: `${join(tmp, "r/t/greet.yaml")}: ok\n  who  ${values}:1\n`, stderr: "" });
+  });
 });

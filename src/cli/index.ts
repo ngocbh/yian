@@ -82,6 +82,29 @@ function memoryThen(last: { name: string; help: string }): PositionalSpec[] {
   return [flow, MEMORY_NAME, { ...last, optional: true }];
 }
 
+/** The fill flags `yian run` and `yian check` take. */
+const FILL_OPTIONS: readonly OptionSpec[] = [
+  {
+    name: "fill",
+    type: "string",
+    multiple: true,
+    metavar: "K=V",
+    help: "Fill a flow template's hole with text, taken as given (repeatable).",
+  },
+  {
+    name: "fill-file",
+    type: "string",
+    path: { exists: true, dir: false, readable: true },
+    help: "A YAML file of fills for a flow template's holes.",
+  },
+  {
+    name: "fill-id",
+    type: "string",
+    metavar: "ID",
+    help: "The filled flow's id, for its default memory; needs a fill.",
+  },
+];
+
 /** The commands by name, in the order the root help lists them. */
 export const COMMANDS: Readonly<Record<string, Command>> = {
   run: {
@@ -104,25 +127,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           path: { exists: true, dir: false, readable: true },
           help: "A JSON file of inputs.",
         },
-        {
-          name: "fill",
-          type: "string",
-          multiple: true,
-          metavar: "K=V",
-          help: "Fill a flow template's hole with text, taken as given (repeatable).",
-        },
-        {
-          name: "fill-file",
-          type: "string",
-          path: { exists: true, dir: false, readable: true },
-          help: "A YAML file of fills for a flow template's holes.",
-        },
-        {
-          name: "fill-id",
-          type: "string",
-          metavar: "ID",
-          help: "The filled flow's id, for its default memory; needs a fill.",
-        },
+        ...FILL_OPTIONS,
         {
           name: "inbox",
           type: "string",
@@ -356,14 +361,21 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           path: { exists: true, dir: true },
           help: "Load each flow, its uses: children and its CODE files only from inside this directory.",
         },
+        ...FILL_OPTIONS,
       ],
     },
     load: async () => {
       const { check } = await import("./run.ts");
-      return ({ args, options }, io) =>
+      return ({ args, options: o }, io) =>
         check(
           args["flows"] as string[],
-          { root: options["root"] as string | undefined, json: options["json"] === true },
+          {
+            root: o["root"] as string | undefined,
+            json: o["json"] === true,
+            fill: o["fill"] as string[],
+            fillFile: o["fill-file"] as string | undefined,
+            fillId: o["fill-id"] as string | undefined,
+          },
           io,
         );
     },

@@ -176,12 +176,30 @@
         }
       }
     },
+    "hole": {
+      "description": "One hole of a flow template, by name; filled_by is the file and line that filled it ({file: \"--fill\", line: null} for a --fill value), or null while open.",
+      "type": "object",
+      "required": ["name", "filled_by"],
+      "properties": {
+        "name": {"type": "string"},
+        "filled_by": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": ["file", "line"],
+              "properties": {"file": {"type": "string"}, "line": {"type": ["integer", "null"]}}
+            }
+          ]
+        }
+      }
+    },
     "flow_result": {
-      "description": "One flow `yian check` loaded; path is the argument exactly as given.",
+      "description": "One flow `yian check` loaded, or a flow template with a hole open (template: true, with no id, name, description, inputs or run_start_tools); path is the argument exactly as given. holes are in name order.",
       "oneOf": [
         {
           "type": "object",
-          "required": ["path", "ok", "id", "name", "description", "inputs", "run_start_tools"],
+          "required": ["path", "ok", "id", "name", "description", "inputs", "run_start_tools", "template", "holes"],
           "properties": {
             "path": {"type": "string"},
             "ok": {"const": true},
@@ -189,7 +207,20 @@
             "name": {"type": "string"},
             "description": {"type": ["string", "null"]},
             "inputs": {"type": "array", "items": {"$ref": "#/$defs/input"}},
-            "run_start_tools": {"type": "array", "items": {"$ref": "#/$defs/run_start_tool"}}
+            "run_start_tools": {"type": "array", "items": {"$ref": "#/$defs/run_start_tool"}},
+            "template": {"const": false},
+            "holes": {"type": "array", "items": {"$ref": "#/$defs/hole"}}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["path", "ok", "template", "holes"],
+          "additionalProperties": false,
+          "properties": {
+            "path": {"type": "string"},
+            "ok": {"const": true},
+            "template": {"const": true},
+            "holes": {"type": "array", "items": {"$ref": "#/$defs/hole"}}
           }
         },
         {

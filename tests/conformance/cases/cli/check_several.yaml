@@ -28,6 +28,8 @@ expect:
         inputs:
           - {name: n, type: int, required: true, has_default: false}
         run_start_tools: []
+        template: false
+        holes: []
       - path: bad.yaml
         ok: false
         diagnostics:

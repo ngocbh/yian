@@ -1493,6 +1493,8 @@ describe("check", () => {
       description: null,
       inputs: [],
       run_start_tools: [],
+      template: false,
+      holes: [],
     });
     expect(flows[1].diagnostics[0].message).toStartWith("defs entry 'refund': ");
   });
@@ -1613,8 +1615,10 @@ describe("check", () => {
             { name: "w", type: "int", required: false, has_default: true },
           ],
           run_start_tools: [],
+          template: false,
+          holes: [],
         },
-        { path: bare, ok: true, id: "bare", name: "bare", description: null, inputs: [], run_start_tools: [] },
+        { path: bare, ok: true, id: "bare", name: "bare", description: null, inputs: [], run_start_tools: [], template: false, holes: [] },
       ],
     });
   });
@@ -1686,6 +1690,8 @@ describe("check", () => {
           description: null,
           inputs: [{ name: "n", type: "int", required: true, has_default: false }],
           run_start_tools: [],
+          template: false,
+          holes: [],
         },
       ],
     });

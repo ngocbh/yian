@@ -179,9 +179,7 @@ export async function loadFlowFile(
 }
 
 /**
- * Load `text`, the flow file at `path`, as `yian run` and `yian check` load it: labelled with its
- * file name, its `uses:` refs and `system.paths` resolved from the file's real folder, symlinks
- * followed, as a child flow's and `yian check --root`'s are, and filled by `fills`.
+ * Load `text`, the flow file at `path`, as `yian run` loads it (`flowFileOptions`), filled by `fills`.
  *
  * @throws {LoadError} For a flow that doesn't load.
  * @throws {UsageError} As `fillOptions` does.
@@ -193,8 +191,18 @@ export async function loadFlowAt(
   env: Env,
   fills: CliFills = NO_FILLS,
 ): Promise<ComposedFlow> {
-  const searchPaths = [dirname(realpathSync(path))];
-  return loadFlow(text, { searchPaths, sourceLabel: basename(path), env, ...(await fillOptions(fills, env)) });
+  return loadFlow(text, { ...flowFileOptions(path, env), ...(await fillOptions(fills, env)) });
+}
+
+/**
+ * Return `loadFlow`'s options for the flow file at `path`, as `yian run` and `yian check` load it:
+ * labelled with its file name, its `uses:` refs and `system.paths` resolved from the file's real
+ * folder, symlinks followed, as a child flow's and `yian check --root`'s are.
+ *
+ * @throws {Error} A system error when `path` can't be resolved.
+ */
+export function flowFileOptions(path: string, env: Env): LoadOptions {
+  return { searchPaths: [dirname(realpathSync(path))], sourceLabel: basename(path), env };
 }
 
 /**

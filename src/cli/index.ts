@@ -72,6 +72,14 @@ const MEMORY_AT: OptionSpec = {
 
 const MEMORY_YES: OptionSpec = { name: "yes", type: "boolean", help: "Don't ask first." };
 
+/** `--fill-id` on a memory command: the id a filled flow ran under, for its default memory. */
+const MEMORY_FILL_ID: OptionSpec = {
+  name: "fill-id",
+  type: "string",
+  metavar: "ID",
+  help: "The id a filled flow ran under (yian run --fill-id), for its default memory.",
+};
+
 /**
  * The positionals of a `yian memory` command with an argument of its own after the memory:
  * `FLOW NAME <last>`, or with `--at` `<last>` alone. All are optional, as the parser fills them in
@@ -479,6 +487,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       positionals: [MEMORY_FLOW, MEMORY_NAME],
       options: [
         MEMORY_AT,
+        MEMORY_FILL_ID,
         { name: "all", type: "boolean", help: "Also print every file, or a store's every item." },
         JSON_OPTION,
       ],
@@ -495,6 +504,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       positionals: [MEMORY_FLOW, MEMORY_NAME],
       options: [
         MEMORY_AT,
+        MEMORY_FILL_ID,
         { name: "limit", type: "int", min: 0, help: "The most changes to list (20)." },
         JSON_OPTION,
       ],
@@ -509,7 +519,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "memory undo",
       summary: "Undo one change to a memory: FLOW NAME CHANGE, or --at PATH CHANGE.",
       positionals: memoryThen({ name: "change", help: "The change's id, as history lists it." }),
-      options: [MEMORY_AT, JSON_OPTION],
+      options: [MEMORY_AT, MEMORY_FILL_ID, JSON_OPTION],
     },
     load: async () => {
       const { memoryUndo } = await import("./memory_cmd.ts");
@@ -523,6 +533,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       positionals: [MEMORY_FLOW, MEMORY_NAME],
       options: [
         MEMORY_AT,
+        MEMORY_FILL_ID,
         { name: "file", type: "string", metavar: "FILE", help: "The file to edit (the memory's index by default)." },
         { name: "add", type: "string", metavar: "TEXT", help: "VectorDBMemory: add an item holding TEXT." },
         { name: "id", type: "int", min: 1, metavar: "N", help: "VectorDBMemory: the item whose text --text replaces." },
@@ -557,6 +568,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       positionals: memoryThen({ name: "target", help: "The file to erase from, or a VectorDBMemory's item id." }),
       options: [
         MEMORY_AT,
+        MEMORY_FILL_ID,
         { name: "text", type: "string", help: "Erase only this text from the file." },
         MEMORY_YES,
         JSON_OPTION,
@@ -572,7 +584,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "memory reset",
       summary: "Empty a memory, keeping its identity.",
       positionals: [MEMORY_FLOW, MEMORY_NAME],
-      options: [MEMORY_AT, MEMORY_YES, JSON_OPTION],
+      options: [MEMORY_AT, MEMORY_FILL_ID, MEMORY_YES, JSON_OPTION],
     },
     load: async () => {
       const { memoryReset } = await import("./memory_cmd.ts");
@@ -586,6 +598,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       positionals: [MEMORY_FLOW, MEMORY_NAME],
       options: [
         MEMORY_AT,
+        MEMORY_FILL_ID,
         { name: "embedding", type: "string", metavar: "PROVIDER/MODEL", help: "The model to embed with." },
         JSON_OPTION,
       ],
@@ -600,7 +613,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "memory compact",
       summary: "Rebuild a VectorDB store's file, giving back the space deleted items took.",
       positionals: [MEMORY_FLOW, MEMORY_NAME],
-      options: [MEMORY_AT, JSON_OPTION],
+      options: [MEMORY_AT, MEMORY_FILL_ID, JSON_OPTION],
     },
     load: async () => {
       const { memoryCompact } = await import("./memory_cmd.ts");

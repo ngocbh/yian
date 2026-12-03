@@ -350,23 +350,24 @@ test("the model lists its calls, waits on one, whose end its wait shows in place
   );
   expect(timeless(toolResultText(run.model.requests[4]!, "b2"))).toBe(`crawl 1 (handle \`${H1}\`) ended after N s: done.\n\nexit 0`);
   expect(toolResultText(run.model.requests[5]!, "b3")).toBe("Cancelled build 1.");
-  expect(backgroundSends(run)).toEqual([]); // the wait showed crawl's end, so no note went
+  // The wait showed crawl's end, so no note went; nor does one follow the model's own cancel.
+  expect(backgroundSends(run)).toEqual([]);
   expect([result.status, result.output, result.background]).toEqual(["succeeded", "crawled, and build cancelled", []]);
   expect(brief(views(run, result))).toEqual([[H1, "settled", "done", "shown", false], [H2, "settled", "cancelled", "none", false]]);
 }, TIMEOUT);
 
-test("Esc moves a call still in its window, whose end note then starts a turn; an Esc that cancels, and cancelBackground, cancel calls; a call past its time limit is stopped", async () => {
+test("Esc moves a call still in its window, whose end note then starts a turn; an Esc that cancels, and cancelBackground, cancel calls, each with a quiet note; a call past its time limit is stopped", async () => {
   const crawl = slowTool({ wait: 30 }, {}, { name: "crawl" });
   const probe = slowTool({ wait: 0, timeLimit: 3 }, {}, { name: "probe" });
   const replies = [
     callReply(["crawl", {}, "c1"]), // turn 1: "go", which Esc cuts
     callReply(["crawl", { wait: 0 }, "c2"]), textReply("started again"), // turn 2: c1's end note
-    callReply(["crawl", {}, "c3"]), // turn 3: "more", which an Esc that cancels cuts
-    callReply(["crawl", { wait: 0 }, "c4"], ["probe", {}, "p1"]), textReply("started"), // turn 4: "go on"
-    textReply("probe ran out of time"), // turn 5: probe's end note
+    callReply(["crawl", {}, "c3"]), // turn 3: "more", which an Esc that cancels cuts; turn 4 takes c2's cancel note, and is skipped
+    callReply(["crawl", { wait: 0 }, "c4"], ["probe", {}, "p1"]), textReply("started"), // turn 5: "go on"
+    textReply("probe ran out of time"), // turn 6: probe's end note, and c4's cancel note
   ];
-  const run = await start({ crawl: crawl.tool, probe: probe.tool }, ["crawl", "probe"], replies, 5);
-  const [H1, H2, H3, H4, P1] = ["r/loop#0/chat/1/0", "r/loop#1/chat/1/0", "r/loop#2/chat/1/0", "r/loop#3/chat/1/0", "r/loop#3/chat/1/1"];
+  const run = await start({ crawl: crawl.tool, probe: probe.tool }, ["crawl", "probe"], replies, 6);
+  const [H1, H2, H3, H4, P1] = ["r/loop#0/chat/1/0", "r/loop#1/chat/1/0", "r/loop#2/chat/1/0", "r/loop#4/chat/1/0", "r/loop#4/chat/1/1"];
 
   /** Send `text`, and press Esc (`options`) once the turn's crawl call, the `n`th, runs in its window. */
   const cut = async (text: string, n: number, options: { cancelBackground?: boolean } = {}) => {
@@ -402,17 +403,25 @@ test("Esc moves a call still in its window, whose end note then starts a turn; a
     [H2, "settled", "cancelled", "none", false],
     [H3, "settled", "cancelled", "none", false],
   ]);
+  // c2 gets a quiet note that it was cancelled; c3, whose result says so, none.
+  expect(backgroundSends(run).slice(-1)).toEqual([[`background:${H2}:cancelled`, { handle: H2, again: third.pressed.seq! }]]);
+  expect(run.notes.at(-1)).toEqual({ log: run.log, handle: H2, kind: "end", quiet: true, seq: third.pressed.seq! + 1, outcome: "cancelled" });
 
-  // cancelBackground cancels c4 alone; probe runs on to its 3 s time limit, and its note says so.
+  // cancelBackground cancels c4 alone, with a quiet note; probe runs on to its 3 s time limit, and its note says so.
   const fourth = await say(run, "go on");
+  // The turn reads c2's note, which the turn the note alone made kept.
+  expect(lastRead(run, 4, 2)).toEqual([["crawl 2", `crawl 2 (handle \`${H2}\`) was cancelled after N s: an interrupt cancelled it.`], [null, "go on"]]);
   expect(brief(views(run, fourth)).slice(3)).toEqual([[H4, "open", null, null, true], [P1, "open", null, null, true]]);
-  expect(await cancelBackground(run.log, "m", { env: run.env, handles: [H4] })).toEqual({ seq: expect.any(Number), handles: [H4] });
+  const cancelled = await cancelBackground(run.log, "m", { env: run.env, handles: [H4] });
+  expect(cancelled).toEqual({ seq: expect.any(Number), handles: [H4] });
   expect(crawl.calls[3]!.ctx.signal.reason).toMatchObject({ name: "BackgroundCancelled", why: "host" });
-  await until(() => run.notes.length === 2);
+  expect(run.notes.at(-1)).toEqual({ log: run.log, handle: H4, kind: "end", quiet: true, seq: cancelled.seq! + 1, outcome: "cancelled" });
+  await until(() => run.notes.length === 4);
   expect(isBackgroundTimedOut(probe.calls[0]!.ctx.signal.reason)).toBe(true);
-  expect(run.notes[1]).toEqual({ log: run.log, handle: P1, kind: "end", quiet: false, seq: sendsOf(run.log).at(-1)!.seq, outcome: "timed_out" });
+  expect(run.notes[3]).toEqual({ log: run.log, handle: P1, kind: "end", quiet: false, seq: sendsOf(run.log).at(-1)!.seq, outcome: "timed_out" });
   const last = await advance(run.drive);
-  // A timed-out call's note reads its limit as its time.
+  // c4's note comes with it, and a timed-out call's note reads its limit as its time.
+  expect(lastRead(run, 6, 2)[0]).toEqual(["crawl 4", `crawl 4 (handle \`${H4}\`) was cancelled after N s: the host cancelled it.`]);
   const note = run.model.requests[6]!.messages.at(-1)!;
   expect([note.author, note.text()]).toEqual(["probe 1", `probe 1 (handle \`${P1}\`) ended after 3 s: timed_out.\n\nIt was stopped at its time limit (3s).`]);
   expect([last.status, last.output, last.background]).toEqual(["succeeded", "probe ran out of time", []]);

@@ -429,7 +429,7 @@ A case can't hold code, so its host is declared under `host`.
   counting are a `sends` item's, and `after` is required. When the run reaches the point, the
   runner aborts the run's `signal` with a `ConformanceStop` error, so the run rejects with it: a
   `run` case expects `raises: {class: ConformanceStop, message: conformance stop}`, and its trace
-  ends with `run_stopped`, then, when background calls were open, the stop's `background_cancelled`. A stop whose point is never reached fails the case after the
+  ends with `run_stopped`, then, when background calls were open, the stop's `background_cancelled` and each call's cancel note. A stop whose point is never reached fails the case after the
   comparisons, like a leftover entry.
 - **`memory`**: memories the host binds to the flow's memory inputs, by input name. An entry is
   `{type: FileMemory, id: <identity>, files: {<path>: <text>}, held: {node: <node id>, <point>}}`
@@ -727,7 +727,7 @@ The runner's selection flags, each repeatable, are `--group`, `--kind`, `--case 
 one `FAIL` line per failing case and a summary, counts a failing `pending` case as expected, and
 exits 1 when any case fails. On every `run` and `resume` case with a log it also checks the log's
 invariants (in-flight nodes within `num_workers`, no record after the terminal outcome, only node
-steps and the stop's `background_cancelled` after a `run_stopped` until a `run_resumed`,
+steps and the stop's `background_cancelled` and cancel notes after a `run_stopped` until a `run_resumed`,
 `inspectRun` agreeing with a replay, a finished log resumed read-only).
 `--crash-sweep` also cuts each serial `run` case that expects `output`, isn't `pending`, and has no
 `host.stop`, no `host.sends` item sent at a point or while down (`after`, `down`), and no `held`

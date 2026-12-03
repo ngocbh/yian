@@ -36,10 +36,10 @@ import { isThenable } from "../tools/gate.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { isList, jsTypeName } from "../typesys/values.ts";
 import { defaultRunId } from "../typesys/seeding.ts";
-import type { BackgroundState } from "./background.ts";
+import type { BackgroundCall, BackgroundState } from "./background.ts";
 import { fileLease, freeLeases, type Lease, leasePath } from "./background_lease.ts";
-import { type EndNote, endNote, type NoteLimits, runningNote, timedOutEnd } from "./background_notes.ts";
-import { isMoot, type NoteCall, OwedNotes, refusedNote, type Told, warnsOf } from "./background_owed.ts";
+import { cancelNote, type EndNote, endNote, type NoteLimits, runningNote, timedOutEnd } from "./background_notes.ts";
+import { isMoot, type NoteCall, OwedNotes, refusedNote, type Sent, type Told, warnsOf } from "./background_owed.ts";
 import { type LooseCall, type ReconcilePorts, reconcile } from "./background_reconcile.ts";
 import { LogWatch } from "./background_watch.ts";
 import type { DeliveryOp } from "./engine.ts";
@@ -76,7 +76,8 @@ const DETACHED = "the call was detached";
  * note it sent while it ran landed (`note`), it ended while notes were held (`held`), the run
  * refused its end note (`refused`), or a host's withdraw took one of its notes (`taken`). After a
  * restart, a call whose re-attach the host's gate refused (`refused`, its end note says why) or held
- * (`held`, a lost note) is told with `reattach: true`.
+ * (`held`, a lost note) is told with `reattach: true`. A call a host, an interrupt or a stop
+ * cancelled is told of its quiet cancel note as an end, `outcome: "cancelled"`.
  */
 export interface NoteEvent {
   /** The run's log, as the host named it. */
@@ -85,10 +86,13 @@ export interface NoteEvent {
   readonly kind: "end" | "note" | "held" | "refused" | "taken";
   /** Whether the agent reads it only with its next turn: a quiet note, sent or taken. */
   readonly quiet: boolean;
-  /** The seq of its send, or of the `background_settled` that settled a `held` or `refused` call. */
+  /**
+   * The seq of its send, or of the `background_settled` that settled a `held` or `refused` call (of
+   * the cancel, for a cancel note held).
+   */
   readonly seq: number;
   /** How the call ended; `null` for a `note`. */
-  readonly outcome: CallEnd["outcome"] | "lost" | null;
+  readonly outcome: CallEnd["outcome"] | "lost" | "cancelled" | null;
   /** Present on a re-attach the host's gate refused or held. */
   readonly reattach?: true;
 }
@@ -134,6 +138,33 @@ interface OwnerPorts {
   readonly warn: (message: string) => void;
   readonly lease: (path: string) => Lease;
   readonly held: (key: string) => boolean;
+}
+
+/** What `BackgroundOwners.sendCancelNotes` reaches the run through, under the caller's lock. */
+export interface CancelNoteRun {
+  readonly runId: string;
+  /** The run's recorded limits on notes. */
+  readonly limits: NoteLimits;
+  /**
+   * Append `op` to the run at once; return its seq, or `null` when it appended nothing.
+   *
+   * @throws DeliveryRefused when the run refuses it; nothing was appended.
+   */
+  append(op: DeliveryOp): number | null;
+}
+
+/** What a cancel note sent under the caller's lock tells this process's owner of the log (`LogOwner.keeper`). */
+interface NoteKeeper {
+  /** The run's clock now, in epoch milliseconds. */
+  now(): number;
+  /** Whether a host's hold keeps the log's notes. */
+  held(): boolean;
+  /** Keep `sent`, sent at `seq`, as maybe unread, and tell the host. */
+  keep(seq: number, sent: Sent): void;
+  /** Owe `sent`, held under `seq`, until the hold's release, minding the lease of `call`'s owner; tell the host. */
+  owe(seq: number, sent: Sent, call: BackgroundCall): void;
+  tell(call: NoteCall, told: Told): void;
+  warn(what: string, error: unknown): void;
 }
 
 /** A hold of a log's notes (`BackgroundOwners.hold`). */
@@ -204,6 +235,54 @@ export class BackgroundOwners {
   }
 
   /**
+   * Send, under the caller's lock, the quiet cancel note of each call of the log at `key` (its real
+   * path) that the record at `seq` cancelled and owes one for (`background`, the run's calls after
+   * it): a host's, an interrupt's or a stop's cancel. Each is `cancelNote`, timed by the run's clock
+   * where this process has the log's owner, else by the owner's timers, and keyed
+   * `background:<handle>:cancelled` by the call's tool: a send of the note owed under `seq`. That
+   * owner keeps it, so a later hold withholds it, and tells its host; while a hold of it stands, the
+   * note is owed there instead, goes at the release, and the host hears `held`. A refused note
+   * follows `refusedNote`: one that can never go settles the call `refused`, which drops it; any
+   * other stays owed, for a reconcile. Never throws: a failed append is warned of, and stops the rest.
+   */
+  sendCancelNotes(key: string, background: BackgroundState, seq: number, run: CancelNoteRun): void {
+    const due = [...background.calls.values()].filter((call) => call.outcome === "cancelled" && call.settledAt === seq && call.owed.includes(seq));
+    if (due.length === 0) return;
+    const warn = (what: string, error: unknown) => warnOf(this.#ports.warn, what, error);
+    // With no owner of the log here, nothing holds, keeps or hears its notes.
+    const keeper: NoteKeeper = this.#logs.get(key)?.keeper() ?? { now: () => this.timers.now(), held: () => false, keep() {}, owe() {}, tell() {}, warn };
+    const now = keeper.now();
+    for (const call of due) {
+      const sent: Sent = { call, event: cancelNote(call, call.why!, now, run.limits), kind: "end", quiet: true, outcome: "cancelled" };
+      if (keeper.held()) {
+        keeper.owe(seq, sent, call);
+        continue;
+      }
+      const named = `background call ${call.label} (handle ${reprText(call.handle)})`;
+      const by: Author = { kind: "tool", name: call.tool, run: run.runId, node: call.node };
+      try {
+        let at: number;
+        try {
+          const sendKey = `background:${call.handle}:cancelled`;
+          at = run.append({ kind: "send", inbox: call.inbox, event: sent.event, key: sendKey, by, background: { handle: call.handle, again: seq } })!;
+        } catch (error) {
+          if (!(error instanceof DeliveryRefused)) throw error;
+          const how = refusedNote(error, true);
+          if (how !== "moot" && warnsOf(error)) keeper.warn(`${named}'s cancel note was refused`, error);
+          if (how !== "refuse") continue;
+          const settled = run.append({ kind: "background_settled", handle: call.handle, outcome: "cancelled", delivered: "refused", result: null })!;
+          keeper.tell(call, { kind: "refused", quiet: false, seq: settled, outcome: "cancelled" });
+          continue;
+        }
+        keeper.keep(at, sent);
+      } catch (error) {
+        // An append that failed may leave the log unwritable: the rest stay owed, for a reconcile.
+        return keeper.warn(`${named}'s cancel note wasn't sent`, error);
+      }
+    }
+  }
+
+  /**
    * Detach this process from the calls of the log at `key` (its real path), or of every log for
    * `null`, and forget the log (`LogOwner.detach`): a later segment starts it afresh.
    */
@@ -211,6 +290,15 @@ export class BackgroundOwners {
     const logs = key === null ? [...this.#logs.values()] : [this.#logs.get(key)].filter((log) => log !== undefined);
     for (const log of logs) this.#logs.delete(log.key);
     await Promise.all(logs.map((log) => log.detach()));
+  }
+}
+
+/** Warn through `warn` of `what`, then why; a host's warning sink that throws has nowhere to report to. */
+function warnOf(warn: (message: string) => void, what: string, error: unknown): void {
+  try {
+    warn(`${what}: ${error instanceof Error ? error.message : String(error)}`);
+  } catch {
+    // Nothing to do.
   }
 }
 
@@ -634,7 +722,7 @@ export class LogOwner {
 
   /**
    * Abort `call`, which a record cancelled as `why` says, once, and wait no longer for its end; forget
-   * the notes of it this owner owes or may withhold, since none follows a cancel.
+   * the notes of it this owner owes or may withhold, since only the cancel's own note follows it.
    */
   #cancel(call: AdoptedCall, why: BackgroundCancelWhy): void {
     if (this.#cancelled.has(call.handle)) return;
@@ -710,6 +798,26 @@ export class LogOwner {
   /** Whether a host's hold keeps this log's notes. */
   held(): boolean {
     return this.#ports.held(this.key);
+  }
+
+  /** @internal What a cancel note sent under the caller's lock tells this owner (`BackgroundOwners.sendCancelNotes`). */
+  keeper(): NoteKeeper {
+    return {
+      now: () => this.#segment.scheduler.now(),
+      held: () => this.held(),
+      keep: (seq, sent) => {
+        this.#notes.keep(seq, sent);
+        this.#tell(sent.call, { kind: sent.kind, quiet: sent.quiet, seq, outcome: sent.outcome });
+      },
+      owe: (seq, sent, call) => {
+        // So no other process's reconcile sends it while the hold stands; one alive keeps its own.
+        if (call.owner !== this.#id) this.#borrow(call.owner);
+        this.#notes.owe(seq, { ...sent, first: seq });
+        this.#tell(sent.call, { kind: "held", quiet: true, seq, outcome: sent.outcome });
+      },
+      tell: (call, told) => this.#tell(call, told),
+      warn: (what, error) => this.#warn(what, error),
+    };
   }
 
   /**
@@ -847,13 +955,9 @@ export class LogOwner {
     }
   }
 
-  /** Warn of `what`, then why; a host's warning sink that throws has nowhere to report to. */
+  /** Warn of `what`, then why. */
   #warn(what: string, error: unknown): void {
-    try {
-      this.#ports.warn(`${what}: ${error instanceof Error ? error.message : String(error)}`);
-    } catch {
-      // Nothing to do.
-    }
+    warnOf(this.#ports.warn, what, error);
   }
 
   /**

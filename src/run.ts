@@ -797,13 +797,33 @@ async function reconcileCalls(
   loose: readonly LooseCall[],
   { tools, signal }: { tools: ToolSet; signal: AbortSignal | null },
 ): Promise<void> {
-  const append = (op: DeliveryOp): number | null => {
+  await owner.reconcile(state.background, loose, { append: appendOp(appender, state), pickUp: (call) => pickUp(state, call, owner, tools, signal) });
+}
+
+/**
+ * Return what appends a delivery to the run in `state` at once, through `appender`, under the
+ * caller's lock: it gives the seq appended, or a repeat's first, or `null` when nothing was.
+ *
+ * @throws DeliveryRefused (from the returned function) when the run refuses it; nothing was appended.
+ */
+function appendOp(appender: RunLog, state: RunState): (op: DeliveryOp) => number | null {
+  return (op) => {
     const prepared = prepareDelivery(state, op);
     if (prepared === null || !(prepared instanceof PreparedTransition)) return prepared?.repeatOf ?? null;
     commitPrepared(appender, state, prepared);
     return prepared.expectedSequence;
   };
-  await owner.reconcile(state.background, loose, { append, pickUp: (call) => pickUp(state, call, owner, tools, signal) });
+}
+
+/**
+ * Send the quiet cancel notes the record at `seq` owes (a host's, an interrupt's or a stop's cancel
+ * of background calls), right after it and under the same lock, to the run in `state` of the log at
+ * `key` (its real path), through `append` (`BackgroundOwners.sendCancelNotes`).
+ */
+function sendCancelNotes(key: string, state: RunState, seq: number, append: (op: DeliveryOp) => number | null): void {
+  const { backgroundNoteChars: noteChars, maxEventBytes, backgroundMaxNotes: maxNotes } = state.runDefaults;
+  const limits = { noteChars, maxEventBytes, maxNotes };
+  BACKGROUND.sendCancelNotes(key, state.background, seq, { runId: requiredStateRunId(state), limits, append });
 }
 
 /**
@@ -2495,7 +2515,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // A stop while the segment was set up (its servers, modules or memories opening) ends the
       // run's background calls too; once its engine runs, the segment records that itself.
       if (settingUp !== null && signal?.aborted === true && error === signal.reason) {
-        stopBackground(settingUp, authority!, BACKGROUND.ownerOf(key), error);
+        stopBackground(settingUp, authority!, key, error);
       }
       throw error;
     } finally {
@@ -2753,7 +2773,8 @@ interface Delivered {
 /**
  * Deliver `op` to the run at `log`: through this process's engine when it is moving the run,
  * else under the log's lock, which is taken without blocking and released before this returns,
- * telling this process's owner of the run's background calls what it appended.
+ * telling this process's owner of the run's background calls what it appended. A cancel of
+ * background calls is followed, the same way, by the quiet notes it owes (`sendCancelNotes`).
  * Offline, a waiting run's registry entry is reused while the log is the file it left; otherwise
  * `fromRecords`, when given, delivers from the opened log alone, else the recorded flow is
  * compiled and the log replayed, as `advance` does. A refused delivery keeps the entry. `before`
@@ -2789,7 +2810,10 @@ async function deliverTo(
     const found = await liveOrHold(key, (engine) => {
       before(engine.state);
       const delivered = engine.deliver(op);
-      if (delivered.record !== null) BACKGROUND.ownerOf(key)?.sawRecord(delivered.record, engine.state.background);
+      if (delivered.record !== null) {
+        BACKGROUND.ownerOf(key)?.sawRecord(delivered.record, engine.state.background);
+        sendCancelNotes(key, engine.state, delivered.seq!, (note) => engine.deliver(note).seq);
+      }
       return delivered;
     });
     if ("delivered" in found) return found.delivered;
@@ -2825,6 +2849,7 @@ async function deliverTo(
       const events = commitPrepared(authority, state, prepared);
       appended = true;
       BACKGROUND.ownerOf(key)?.sawRecord(prepared.record, state.background);
+      sendCancelNotes(key, state, prepared.expectedSequence, appendOp(authority, state));
       return { seq: prepared.expectedSequence, events, record: prepared.record };
     } catch (error) {
       primary = { error };
@@ -5724,7 +5749,7 @@ async function driveSegment(
     parts.hold?.live(engine);
     events.push(...(await running));
   } catch (error) {
-    if (options.signal?.aborted === true && error === options.signal.reason) stopBackground(state, appender, parts.background?.owner, error);
+    if (options.signal?.aborted === true && error === options.signal.reason) stopBackground(state, appender, parts.background?.owner.key ?? null, error);
     throw error;
   } finally {
     // The run's end, made in this segment, stops the calls it cancelled.
@@ -5735,16 +5760,20 @@ async function driveSegment(
 }
 
 /**
- * Record, after a host stop and while the segment still holds the log, that it ended the run's open
- * background calls: one `background_cancelled{why: stop}`, after which `owner`, this process's
- * owner of the log, aborts its own. A refused append is noted on `error`, and leaves the calls open.
+ * Record, after a host stop and while the segment still holds the log at `key` (its real path;
+ * `null` for a run with no background calls), that it ended the run's open background calls: one
+ * `background_cancelled{why: stop}`, after which this process's owner of the log aborts its own,
+ * then the quiet note each call is owed, which the agent reads as the run resumes. A refused
+ * append is noted on `error`, and leaves the calls open.
  */
-function stopBackground(state: RunState, appender: RunLog, owner: LogOwner | undefined, error: unknown): void {
+function stopBackground(state: RunState, appender: RunLog, key: string | null, error: unknown): void {
+  if (key === null) return;
   try {
     const prepared = prepareBackgroundCancelled(state, { inbox: null, handles: null, why: "stop" });
     if (prepared === null) return;
     commitPrepared(appender, state, prepared);
-    owner?.sawRecord(prepared.record, state.background);
+    BACKGROUND.ownerOf(key)?.sawRecord(prepared.record, state.background);
+    sendCancelNotes(key, state, prepared.expectedSequence, appendOp(appender, state));
   } catch (refusal) {
     noteCleanup(error, refusal, "recording the end of its background calls also raised");
   }

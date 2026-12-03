@@ -26,7 +26,7 @@ export interface Sent {
   readonly event: object;
   readonly kind: "end" | "note";
   readonly quiet: boolean;
-  readonly outcome: CallEnd["outcome"] | "lost" | null;
+  readonly outcome: CallEnd["outcome"] | "lost" | "cancelled" | null;
   /** The seq it was first owed under, which keeps its place among owed notes; absent until owed. */
   readonly first?: number;
 }
@@ -36,7 +36,7 @@ export interface Told {
   readonly kind: "end" | "note" | "held" | "refused" | "taken";
   readonly quiet: boolean;
   readonly seq: number;
-  readonly outcome: CallEnd["outcome"] | "lost" | null;
+  readonly outcome: CallEnd["outcome"] | "lost" | "cancelled" | null;
   /** Whether it tells of a re-attach after a restart that the host's gate refused or held. */
   readonly reattach?: true;
 }
@@ -116,7 +116,7 @@ export class OwedNotes {
     this.#ports.drained();
   }
 
-  /** Forget the notes of call `handle` this owner owes or may withhold: a cancel, after which none follows. */
+  /** Forget the notes of call `handle` this owner owes or may withhold: a cancel, after which only its own note follows. */
   forgetCall(handle: string): void {
     for (const notes of [this.#owed, this.#unread]) {
       for (const [seq, sent] of notes) if (sent.call.handle === handle) notes.delete(seq);

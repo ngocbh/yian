@@ -3588,7 +3588,8 @@ function goldenLog(log: string, ctx: CaseContext): void {
  * Throw a `CaseFailure` naming the first invariant the run log at `log` breaks (`at` says where in
  * a crash sweep): at every prefix, at most the segment's `num_workers` nodes are in flight (1 when
  * 0; a waiting node isn't, nor a woken TOOL node); no record follows the run's terminal outcome;
- * after a `run_stopped` only node steps, and the stop's `background_cancelled`, until a `run_resumed`; `inspectRun` with the flow reads a
+ * after a `run_stopped` only node steps, and the stop's `background_cancelled` and the cancel notes
+ * it owes, until a `run_resumed`; `inspectRun` with the flow reads a
  * replay's status, in-flight nodes, crashed counts, failure, waits and unread sends, and the log's
  * run id, schema, flow fingerprint and last seq, and without it the same except in its one blind
  * corner (nothing in flight, a node still ready, and END succeeded or proved unreachable); a finished
@@ -3616,15 +3617,20 @@ async function checkInvariants(
   const inFlight = new Set<string>();
   let workers = 1;
   let stopped = false;
+  let stopCancel: number | null = null;
   envelopes.forEach(({ kind, payload }, seq) => {
     const stopsCalls = kind === "background_cancelled" && payload["why"] === "stop";
-    if (stopped && kind !== "node_step" && kind !== "run_resumed" && !stopsCalls) {
+    const owed = (payload["background"] as JsonObject | undefined)?.["again"];
+    const noted = kind === "pool_commit" && stopCancel !== null && owed !== undefined && Number(owed) === stopCancel;
+    if (stopped && kind !== "node_step" && kind !== "run_resumed" && !stopsCalls && !noted) {
       fail(`record ${seq} (${kind}) follows a run_stopped`);
     }
+    if (stopped && stopsCalls) stopCancel = seq;
     if (kind === "run_started" || kind === "run_resumed") {
       workers = Math.max(1, Number(payload["num_workers"]));
       inFlight.clear();
       stopped = false;
+      stopCancel = null;
     }
     if (kind === "run_stopped") stopped = true;
     if (kind === "node_started") inFlight.add(payload["node_id"] as string);
@@ -4531,8 +4537,10 @@ export async function crashSweep(
     const overran = [...overruns].some((label) => resumed.failure?.message === `\`${label}\` is used up`);
     if (strong && !changed) {
       compare(`output${at}`, output(resumed, flow), output(uncut, flow), { byValue: true });
-      // An end a hold held, written again at the reconcile, gives no time: when it ended is unknown there.
-      const untimed = (value: unknown) => (owedAt.length === 0 ? value : JSON.parse(JSON.stringify(value).replace(/\) ended after \d+ s: /g, ") ended: ")));
+      // An end a hold held, written again at the reconcile, gives no time: when it ended is unknown
+      // there. A cancel note the reconcile sends is timed by its cancel's record, on the log's clock.
+      const untimed = (value: unknown) =>
+        owedAt.length === 0 ? value : JSON.parse(JSON.stringify(value).replace(/\) (ended|was cancelled) after \d+ s: /g, ") $1: "));
       compare(`node outcomes${at}`, untimed(outcomes(log)), untimed(expected));
     } else if (resumed.status !== uncut.status && !(changed && overran) && !((lostMove || lostAt.length > 0) && waitsForNotes(resumed))) {
       // Without the strong oracle, a resume still ends as the uncut run did.

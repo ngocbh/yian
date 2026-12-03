@@ -1554,6 +1554,7 @@ function settleRefusal(state: RunState, record: BackgroundSettledRecord): { reas
   // Notes a settled call owes that can never go are dropped by a refused one of its own outcome.
   const drops = record.delivered === "refused" && call.owed.length > 0 && record.outcome === call.outcome;
   if (call.state !== "open" && !drops) return { reason: "settled", message: `background call ${handle} already settled` };
+  if (call.state === "open" && record.outcome === "cancelled") return { reason: "settled", message: `only a cancel settles background call ${handle} cancelled` };
   if (record.delivered === "held" && state.waits.inboxes.get(call.inbox)?.closed === true) {
     return { reason: "inbox_closed", message: `inbox ${reprText(call.inbox)} is closed, so no note of background call ${handle} can be held` };
   }

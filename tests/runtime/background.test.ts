@@ -526,25 +526,69 @@ test("a cancel delivery names open calls of its inbox, leaves settled ones out, 
   expect(() => prepareRecord(replayed, elsewhere)).toThrow(new RangeError(`the run has no background call '${H}' of inbox 'n'`));
 });
 
-test("a cancelled call owes no note: its cancel clears what it owed, its tool's withdraw owes nothing more, and a send again is refused", () => {
+test("a host's, an interrupt's or a stop's cancel owes the call's cancel note under its seq; the model's cancel and the run's end owe none", () => {
   const { log, state } = withOpenHandle();
   const note = (n: number) => prepareSend(state, "m", NOTE, `background:${H}:${n}`, BY, { handle: H, note: n }) as PreparedTransition;
   const commit = (prepared: PreparedTransition | null) => (commitPrepared(log, state, prepared!), prepared!.expectedSequence);
   const withdrawn = (seq: number) => commit(prepareDelivery(state, { kind: "withdraw", inbox: "m", events: [seq], by: BY }) as PreparedTransition);
+  const again = (seq: number, key = `background:${H}:end:again:${seq}`) => prepareSend(state, "m", NOTE, key, BY, { handle: H, again: seq });
   const first = commit(note(1));
   withdrawn(first);
   expect(state.background.calls.get(H)!.owed).toEqual([first]);
   const second = commit(note(2));
-  commit(prepareDelivery(state, { kind: "background_cancel", inbox: "m", why: "host" }) as PreparedTransition);
-  expect(state.background.calls.get(H)).toMatchObject({ outcome: "cancelled", owed: [] });
+  const cancelled = commit(prepareDelivery(state, { kind: "background_cancel", inbox: "m", why: "host" }) as PreparedTransition);
+  // The call's earlier notes never go again; its cancel note is owed under the cancel's seq.
+  expect(state.background.calls.get(H)).toMatchObject({ outcome: "cancelled", delivered: "none", owed: [cancelled] });
   withdrawn(second);
-  expect(state.background.calls.get(H)!.owed).toEqual([]);
+  expect(state.background.calls.get(H)!.owed).toEqual([cancelled]);
   for (const seq of [first, second]) {
-    const again = thrown(() => prepareSend(state, "m", NOTE, `background:${H}:end:again:${seq}`, BY, { handle: H, again: seq })) as DeliveryRefused;
-    expect([again.reason, again.message]).toEqual(["settled", `background call '${H}' was cancelled`]);
+    const refused = thrown(() => again(seq)) as DeliveryRefused;
+    expect([refused.reason, refused.message]).toEqual(["settled", `background call '${H}' owes no note ${seq}`]);
   }
+  // The cancel note pays it, under its own key; a tool's withdraw of it owes it again, as any note.
+  const sent = commit(again(cancelled, `background:${H}:cancelled`) as PreparedTransition);
+  expect(state.background.calls.get(H)).toMatchObject({ outcome: "cancelled", delivered: "none", owed: [], endSent: sent });
+  expect(again(cancelled, `background:${H}:cancelled`)).toEqual({ repeatOf: sent });
+  const taken = withdrawn(sent);
+  expect(state.background.calls.get(H)!.owed).toEqual([sent]);
+  const resent = commit(again(sent) as PreparedTransition);
+  expect(state.background.calls.get(H)).toMatchObject({ owed: [], endSent: resent });
+  expect(taken).toBeGreaterThan(sent);
   const replayed = replayRecords(new RunState(state.flow), readRunLog(log.path), { growBuilder: buildGrow });
   expect(replayed.background).toEqual(state.background);
+  // The model's own cancel owes nothing, nor does the run's end; a stop's and an interrupt's do.
+  const b = mapWithOpen(H, OTHER, `${RUN_ID}/chat/9/1`, `${RUN_ID}/chat/9/2`);
+  applyBackgroundRecord(b, { seq: 20, record: new BackgroundCancelledRecord({ inbox: "m", handles: [H], why: "model" }) });
+  applyBackgroundRecord(b, { seq: 21, record: new BackgroundCancelledRecord({ inbox: null, handles: [OTHER], why: "stop" }) });
+  applyBackgroundRecord(b, { seq: 22, record: new InterruptedRecord("m", ["chat"], { cancelBackground: true }) });
+  settleAtEnd(b, 23);
+  expect([...b.calls.values()].map((call) => [call.why, call.owed])).toEqual([["model", []], ["stop", [21]], ["interrupt", [22]], ["interrupt", [22]]]);
+  const atEnd = mapWithOpen(H);
+  settleAtEnd(atEnd, 23);
+  expect(atEnd.calls.get(H)!.owed).toEqual([]);
+});
+
+test("a cancel note that can never go is dropped by a refused settle naming the call cancelled, which nothing else may name", () => {
+  const { log, state } = withOpenHandle();
+  const settle = (delivered: "held" | "refused" | "none") => ({ kind: "background_settled", handle: H, outcome: "cancelled", delivered, result: null }) as const;
+  expect(() => new BackgroundSettledRecord(settle("held"))).toThrow("only a refused settle names a cancelled call: it drops the cancel note the call owes");
+  // An open call can't be settled cancelled by it.
+  expect((thrown(() => prepareDelivery(state, settle("refused"))) as DeliveryRefused).reason).toBe("settled");
+  const cancelled = prepareDelivery(state, { kind: "background_cancel", inbox: "m", why: "host" }) as PreparedTransition;
+  commitPrepared(log, state, cancelled);
+  const dropped = prepareDelivery(state, settle("refused")) as PreparedTransition;
+  commitPrepared(log, state, dropped);
+  expect(state.background.calls.get(H)).toMatchObject({ state: "settled", outcome: "cancelled", delivered: "none", owed: [], settledAt: cancelled.expectedSequence });
+  expect((thrown(() => prepareDelivery(state, settle("refused"))) as DeliveryRefused).reason).toBe("settled");
+  const records = readRunLog(log.path);
+  expect(replayRecords(new RunState(state.flow), records, { growBuilder: buildGrow }).background).toEqual(state.background);
+  const scan = emptyRunScan();
+  for (const envelope of records) foldRunScan(scan, envelope);
+  expect(scan.background).toEqual(state.background);
+  // A scan skips one that names an open call, as the run refuses it.
+  const b = mapWithOpen(H);
+  applyBackgroundRecord(b, { seq: 20, record: new BackgroundSettledRecord(settle("refused")) });
+  expect(b.calls.get(H)!.state).toBe("open");
 });
 
 test("a held end is owed under its settle's seq; a note sent again is taken only for what the call owes, and pays it", () => {

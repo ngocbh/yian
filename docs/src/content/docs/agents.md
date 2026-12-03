@@ -403,11 +403,12 @@ The file uses the `mcpServers` format other MCP clients use:
 - Every server stops when the run ends. The config files are read only when the flow names a tool
   yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
-  tools, and its system prompt says why. A call to it is a failed call, which the model reads; a
-  TOOL node's call fails the node.
+  tools, and its system prompt says the server didn't start. A call to it is a failed call, which
+  the model reads; a TOOL node starts it again on each of its `retries:`, then fails. The model
+  never reads what a server wrote or why it didn't start: the run log keeps that.
 - If a server dies mid-run, the next call starts it again (over HTTP, opens a new session), once.
-  A call it was running fails with its exit code and last stderr lines, and isn't sent again; the
-  model reads the failure.
+  A call it was running fails, with its exit code and last stderr lines in the run log, and isn't
+  sent again; the model reads only that the server stopped.
 - MCP needs the optional package `@modelcontextprotocol/client` 2.3.1 installed beside yian.
 
 ### Host tools

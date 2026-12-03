@@ -1252,13 +1252,17 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   - A server you pass unopened opens on first use: when an agent that grants it starts, or when a
     TOOL node calls it. yian closes it when the `runFlow` or `advance` call ends; the next call
     opens it again when it needs it. A bare tool name never reaches its tools: grant
-    `{github: [search]}` or `github`, and call `{github: search}`.
+    `{github: [search]}` or `github`, and call `{github: search}`. The call claims it for the
+    run, so another run given it meanwhile is refused at its start, as for one the run opened.
   - The first agent to list a server records its tools in the log, and the run keeps them: a later
     agent, a resume and `agentCall` read them there, and the server opens only for a call.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
-    a line of its system prompt says why; a call to it fails with `McpConnectError`, which the
-    model reads. A server that dies fails its calls with `McpServerClosed`, which the model reads
-    too.
+    a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why, with
+    the server's secrets scrubbed. A call to it fails with `McpConnectError`, and a call to one
+    that dies with `McpServerClosed`. The model reads only `MCP server 'github' didn't start
+    (McpConnectError)` or `... stopped (McpServerClosed)`, never what the server or the system
+    said. An interrupt or a stop ends a wait on the start. A missing MCP SDK
+    (`McpSdkMissingError`) rejects the run.
   - A server you opened yourself with `await server.open()` stays open, and you close it. Its
     tools are listed already, so a bare name reaches them. One that died is reconnected by its
     next call.

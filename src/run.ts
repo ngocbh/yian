@@ -3197,9 +3197,9 @@ export interface CancelBackgroundOptions extends DeliveryOptions {
  * Cancel background calls of the top-level inbox `inbox` of the run at `log`, without an
  * interrupt: those `options.handles` names, else every open one. One `background_cancelled` record
  * settles them `cancelled`, and the process that runs each aborts it with a `BackgroundCancelled`
- * (`why: "host"`) once it sees the record; no note follows. A named call that already settled is
- * left out, and nothing is appended when none is open. Delivered as `send` is, from any process,
- * so it also settles the calls of a process that exited.
+ * (`why: "host"`) once it sees the record; each call's quiet cancel note follows the record. A
+ * named call that already settled is left out, and nothing is appended when none is open. Delivered
+ * as `send` is, from any process, so it also settles the calls of a process that exited.
  *
  * @returns The record's seq (`null` when nothing was appended) and the handles it cancelled, sorted.
  * @throws TypeError when `inbox` isn't a string, `options.handles` isn't a list of handles, or
@@ -3299,7 +3299,8 @@ export interface InterruptOptions extends DeliveryOptions {
  * calls, in the same record (`cancel_background`). When it would append nothing, a
  * `background_cancelled` cancels them instead, if one is open or an agent reading the inbox is
  * still running; else nothing is appended. When `seen` finds the turn over and cuts no one, it
- * cancels only the open ones (`why: "host"`).
+ * cancels only the open ones (`why: "host"`). Each call either record cancels gets a quiet cancel
+ * note, right after it.
  *
  * @param log The run's JSONL log.
  * @param inbox The name of one of the flow's `Inbox(T)` inputs.

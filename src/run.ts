@@ -1243,8 +1243,8 @@ export interface BackgroundRunOptions {
  *   skill this run lacks; a TOOL node names a tool this run lacks, or its inputs or output can't
  *   fit that tool's types; `llmConfig` or an agent's resolved model config is invalid, an agent
  *   has no provider or model, or `llmConfig.api_key` has no `provider`; or the identity, worker
- *   count or prepared start state breaks its contract; or a `tools` server was opened by
- *   another run in progress. A message never echoes the key.
+ *   count or prepared start state breaks its contract; or a `tools` server was opened by, or
+ *   given to, another run in progress. A message never echoes the key.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
  * @throws AuthError when the credential store can't be read.
@@ -1837,6 +1837,7 @@ async function startRun(
   try {
     if (log === null) checkBackgroundLog(flow.compiled);
     runServers = new RunServers(split.servers, runToken());
+    claimServers(runServers);
     runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal);
     const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
     const hostTypes = memoryTypeTools(flow.memoryTypes);
@@ -2301,7 +2302,7 @@ export interface AdvanceOptions {
  *   `runFlow` fails, a granted tool's spec, a granted tool module's tool's spec or a skill's text
  *   differs from the recorded one (`resume refused: tools.<name> description differs from the
  *   recorded one`, `resume refused: tool_modules.<key>.<name> ...`), a `tools` server
- *   was opened by another run in progress, or a started call-time agent resolves to another config
+ *   was opened by, or given to, another run in progress, or a started call-time agent resolves to another config
  *   than the one it recorded (`node '<path>' llm_config: recorded config differs from the
  *   recomputed one; ...`), before its model call. Also when `learnable`, a removed option, is
  *   given; when `memory` names an input that isn't a memory input, or gives an instance to one
@@ -2437,6 +2438,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Skills need no server, so a changed one is refused before any server starts.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
       runServers = new RunServers(split.servers, runToken(), state.listedServers);
+      claimServers(runServers);
       runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal, (identity = { key, runId: opened.runId }));
       const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
       const hostTypes = memoryTypeTools(flow.memoryTypes);
@@ -4857,8 +4859,8 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
       // A grant naming another flow's memory input is a host grant here.
       const named = grants.some((grant) => memories.has(grant.kind === "name" ? grant.name : grant.group));
       let hint = named ? "; memory grants name the node's own flow inputs" : "";
-      const unknown = /^grants unknown tool or group '([^']*)'/.exec(error.message)?.[1];
-      if (unknown !== undefined) hint += serverHint(unknown, tools, (server) => `{${server}: [${unknown}]}`);
+      const unknown = error.unknownName;
+      if (unknown !== null) hint += serverHint(unknown, tools, (server) => `{${server}: [${unknown}]}`);
       throw new YianRangeError(`AGENT node ${reprText(nodeId)} ${error.message}${hint}`);
     }
     // A whole module grant lists its tools only now; one shown under a built-in's name would lose
@@ -4893,7 +4895,8 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
         const scope = tools.scope();
         const shown = new Map<string, [visible: string, written: string]>();
         for (const group of scope.groupNames()) {
-          for (const name of scope.group(group)!) {
+          // An MCP server the run opens on first use lists no tools yet.
+          for (const name of scope.group(group) ?? []) {
             shown.set(`{${group}: ${name}}`, [visibleToolName(group, name), writtenTool(group, name, call.site)]);
           }
         }
@@ -5873,6 +5876,16 @@ function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): Spl
     }
   }
   return { others, servers };
+}
+
+/**
+ * Claim the segment's unopened servers for the run, until it ends.
+ *
+ * @throws RangeError when another run in progress holds one, or it is opening.
+ */
+function claimServers(servers: RunServers): void {
+  const taken = servers.claim();
+  if (taken !== null) throw otherRunError(taken);
 }
 
 /** A new ownership token, unique to one segment of a run, under which it opens its servers. */

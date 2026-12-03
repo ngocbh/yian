@@ -27,7 +27,9 @@ import { memoryTools } from "../../memory/tools.ts";
 import { realScheduler } from "../../platform.ts";
 import { ASK, BUILTIN_TOOL_IDS, type BuiltinToolId, isPending, SLEEP, TAKE, toolCallId } from "../../tools/context.ts";
 import { isPermanentToolError, isToolCheckError, isTransientToolError, ToolCheckError } from "../../tools/errors.ts";
+import type { FunctionTool } from "../../tools/function_tools.ts";
 import { type MemoryGrant, visibleToolName } from "../../tools/grants.ts";
+import { McpSdkMissingError } from "../../tools/mcp.ts";
 import { checkedToolModule, moduleScope, splitModuleRef, type ToolModuleRef } from "../../tools/modules.ts";
 import { type ToolRef, ToolSet } from "../../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
@@ -530,7 +532,7 @@ export class ToolNode extends Node {
       return await this.callTool(inputs, caps, tools.withNodeScope(scope), callId);
     }
     const server = this.toolRef.group ?? this.toolRef.name;
-    if (tools.servers?.has(server) === true) return await this.callTool(inputs, caps, await this.serverToolSet(tools, server), callId);
+    if (tools.servers?.has(server) === true) return await this.callTool(inputs, caps, tools, callId, server);
     return await this.callTool(inputs, caps, tools, callId);
   }
 
@@ -540,9 +542,17 @@ export class ToolNode extends Node {
    * server, its tool of the server's name as a top-level tool.
    *
    * @throws McpConnectError when the server doesn't start; the run's stop reason once it stops.
+   * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed: the
+   *   host's setup, which rejects the run.
    */
   private async serverToolSet(tools: ToolSet, key: string): Promise<ToolSet> {
-    const listed = (await tools.servers!.open(key, tools.signal)).tools;
+    let listed: readonly FunctionTool[];
+    try {
+      listed = (await tools.servers!.open(key, tools.signal)).tools;
+    } catch (error) {
+      if (error instanceof McpSdkMissingError) throw new CapabilityFault(error);
+      throw error;
+    }
     if (this.toolRef.group !== null) return tools.withNodeScope({ groups: new Map([[key, listed]]), tools: [] });
     return tools.withNodeScope({ groups: new Map(), tools: listed.filter((tool) => tool.name === key) });
   }
@@ -777,13 +787,16 @@ export class ToolNode extends Node {
 
   /**
    * Call the host tool, retrying failed attempts, and return its result; a `pending()` result
-   * records the call and waits.
+   * records the call and waits. The tool of `server`, an MCP server the run opens on first use,
+   * opens it in each attempt until it starts, so `retries:` covers its start; its arguments are
+   * checked once it has.
    */
   private async callTool(
     inputs: Record<string, unknown>,
     caps: NodeCaps,
     tools: ToolSet,
     callId: string | null,
+    server: string | null = null,
   ): Promise<Output | Pending> {
     const scheduler = caps.scheduler ?? realScheduler;
     const random = caps.random ?? Math.random;
@@ -798,25 +811,36 @@ export class ToolNode extends Node {
       steps?.record(step);
     };
 
-    // Nothing checks a TOOL node's call, so a tool that never runs unchecked doesn't run here.
-    // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
-    const refusal = tools.resolve([this.toolRef])[0]!.refuseUngated ?? null;
-    if (refusal !== null) {
-      const why = "never runs unchecked, and nothing checks a TOOL node's call";
-      throw new ToolCheckError(`tool ${reprText(this.toolId)} ${why}: ${refusal}`);
-    }
-    const call = await tools.validate(this.toolRef, inputs, { signal });
+    const checked = async (set: ToolSet) => {
+      // Nothing checks a TOOL node's call, so a tool that never runs unchecked doesn't run here.
+      // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
+      const refusal = set.resolve([this.toolRef])[0]!.refuseUngated ?? null;
+      if (refusal !== null) {
+        const why = "never runs unchecked, and nothing checks a TOOL node's call";
+        throw new ToolCheckError(`tool ${reprText(this.toolId)} ${why}: ${refusal}`);
+      }
+      return { set, call: await set.validate(this.toolRef, inputs, { signal }) };
+    };
+    let ready = server === null ? await checked(tools) : null;
     const last = history.at(-1);
     // The previous start recorded a failure and stopped before the retry finished: wait again.
     if (last?.event === "failed") await scheduler.sleep(Number(last.retry_in) * 1000, signal);
     let result: unknown;
     for (;;) {
+      // Set while the call is checked, whose failure is never retried.
+      let checking = false;
       try {
-        result = await tools.invoke(call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
+        if (ready === null) {
+          const set = await this.serverToolSet(tools, server!);
+          checking = true;
+          ready = await checked(set);
+          checking = false;
+        }
+        result = await ready.set.invoke(ready.call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
         break;
       } catch (error) {
         // A stop or a host fault is neither retried nor recorded.
-        if (signal?.aborted || error instanceof CapabilityFault) throw error;
+        if (checking || signal?.aborted || error instanceof CapabilityFault) throw error;
         const retryable = !isPermanentToolError(error) && !isToolCheckError(error);
         if (retryable) failures += 1;
         if (!retryable || failures > this.retries) {

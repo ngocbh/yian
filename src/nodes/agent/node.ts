@@ -1039,7 +1039,7 @@ export class AgentNode extends Node {
         sources: new Map([...sources, ...flows.sources, ...modules.sources, ...servers.sources]),
       });
     }
-    return { tools: withoutServers(tools, servers.unavailable), toolset };
+    return { tools: withoutServers(withoutServers(tools, servers.unavailable), servers.unlisted), toolset };
   }
 
   /**
@@ -1205,7 +1205,10 @@ export class AgentNode extends Node {
     const models = caps.models ?? defaultModelAccess();
     const env = models.env;
     checkStopped(caps);
-    const servers = await listServers(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps);
+    const servers = await listServers(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps, {
+      nodeId: this.id,
+      interrupt: steerInbox?.interrupt,
+    });
     checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {
       inputs,

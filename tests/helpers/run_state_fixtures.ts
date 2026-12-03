@@ -960,6 +960,7 @@ export function snapshot(state: RunState): Snapshot {
       background: structuredClone(state.background.toJSON()),
       inboxEvents: [...state.inboxEvents].map(([seq, value]) => [seq, logJson(value.toWire())]),
       sendBy: [...state.sendBy].map(([seq, by]) => [seq, { ...by }]),
+      listedServers: structuredClone(state.listedServers),
     },
     roots: roots(state),
   };

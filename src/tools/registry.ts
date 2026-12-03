@@ -877,7 +877,8 @@ export class ToolSet {
         return (this.toolMap ?? TOOL_REGISTRY).has(name);
       },
       groupsHolding: (name) => this.holders(name).map(({ group }) => group),
-      groupNames: () => this.groups,
+      // The MCP servers the run opens on first use are groups too, whose tools aren't listed yet.
+      groupNames: () => [...this.groups, ...(this.serverSet?.keys ?? [])],
       identity: (group, tool) => (group === null ? tool : this.recordName({ group, name: tool })),
     };
   }

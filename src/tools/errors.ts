@@ -199,6 +199,24 @@ export function isTransientToolError(error: unknown): boolean {
   return toolErrorKinds(error).includes("transient");
 }
 
+/**
+ * The brand of the text an AGENT's model reads for a reported tool error, in place of its message:
+ * for an error whose message holds what only the host may read, such as what an MCP server wrote
+ * to its stderr.
+ */
+export const MODEL_TEXT = Symbol.for("yian.model_text");
+
+/** Return the text an AGENT's model reads for `error`: its `MODEL_TEXT` text, else its message. Never throws. */
+export function modelText(error: unknown): string {
+  try {
+    const text = (error as Record<symbol, unknown> | null)?.[MODEL_TEXT];
+    if (typeof text === "string") return text;
+  } catch {
+    // A hostile object (a throwing getter or proxy trap) has no model text.
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** Return whether `error` is branded reported, from any copy of yian. */
 export function isReportedToolError(error: unknown): boolean {
   return toolErrorKinds(error).includes("reported");

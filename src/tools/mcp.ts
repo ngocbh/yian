@@ -41,7 +41,7 @@ import {
   writeAsText,
 } from "../typesys/values.ts";
 import type { ToolContext } from "./context.ts";
-import { TOOL_ERROR, ToolCheckError, type ToolErrorKind } from "./errors.ts";
+import { MODEL_TEXT, TOOL_ERROR, ToolCheckError, type ToolErrorKind } from "./errors.ts";
 import { FunctionTool } from "./function_tools.ts";
 import { inputTypeFromJsonSchema } from "./types.ts";
 
@@ -72,11 +72,13 @@ Object.defineProperty(McpError.prototype, MCP_ERROR, { value: true });
  * The message names the server's label. For a stdio server it ends with the last lines the server
  * wrote to stderr; for an HTTP server it names only the error type and HTTP status, never the URL,
  * which may hold a token. As a call's error, when a run opens the server on first use, an AGENT's
- * model reads it as the call's result.
+ * model reads it as the call's result: only `MCP server '<label>' didn't start (McpConnectError)`,
+ * never what the server or the system said.
  */
 export class McpConnectError extends McpError {
   override name = "McpConnectError";
   readonly [TOOL_ERROR]: readonly ToolErrorKind[] = REPORTED;
+  [MODEL_TEXT] = "An MCP server didn't start (McpConnectError)";
 }
 
 /** The MCP SDK, which opening an MCP server needs, isn't installed; the import error is the `cause`. */
@@ -175,12 +177,20 @@ export class McpTransportError extends McpError {
  * `McpServer`); when that fails, the calls that waited on it get the reason, and later calls,
  * like calls to a server yian closed, throw it at once. The host still closes the server.
  *
- * An AGENT's model reads it as the call's result, since one server serves many calls; it is
- * permanent, since a call the server may have been running is never sent again.
+ * An AGENT's model reads it as the call's result, since one server serves many calls: only
+ * `MCP server '<label>' stopped (McpServerClosed)`, never what the server wrote. It is permanent,
+ * since a call the server may have been running is never sent again.
  */
 export class McpServerClosed extends McpError {
   override name = "McpServerClosed";
   readonly [TOOL_ERROR]: readonly ToolErrorKind[] = REPORTED_PERMANENT;
+  [MODEL_TEXT] = "An MCP server stopped (McpServerClosed)";
+}
+
+/** Return `error` with the text an AGENT's model reads for it: that the server `label` didn't start. */
+function didntStart(error: McpConnectError, label: string): McpConnectError {
+  error[MODEL_TEXT] = `MCP server '${label}' didn't start (McpConnectError)`;
+  return error;
 }
 
 /** The calling run stopped while the tool call waited, so the call was cancelled. */
@@ -616,6 +626,8 @@ export class McpServer {
   private readonly secrets: readonly string[];
   /** How an HTTP server negotiates the protocol era; tests set `"legacy"`. Stdio is always legacy. */
   private mode: "auto" | "legacy" = "auto";
+  /** The token of the run in progress that was given the server unopened (`claimForRun`). */
+  private claimedBy: string | undefined;
 
   /** Keep a spec `mcpServer` checked; build a server with `mcpServer`, not this constructor. */
   constructor(spec: McpServerSpec) {
@@ -644,6 +656,24 @@ export class McpServer {
   /** @internal The `concurrencySafe` option: whether all, or which, of its tools may run beside other calls. */
   get concurrencySafe(): boolean | readonly string[] {
     return this.spec.concurrencySafe;
+  }
+
+  /**
+   * @internal Claim the unopened server for the run `token` until it releases it
+   * (`releaseClaim`), so no other run, nor the host, opens it meanwhile.
+   *
+   * @returns Whether it is claimed for `token`: `false` when it is open or opening, or another
+   *   run holds it.
+   */
+  claimForRun(token: string): boolean {
+    if (this.generation !== undefined || (this.claimedBy !== undefined && this.claimedBy !== token)) return false;
+    this.claimedBy = token;
+    return true;
+  }
+
+  /** @internal Release the run `token`'s claim (`claimForRun`); another's stays. */
+  releaseClaim(token: string): void {
+    if (this.claimedBy === token) this.claimedBy = undefined;
   }
 
   /** Whether a run, not the host, opened the server and has not closed it. */
@@ -722,6 +752,9 @@ export class McpServer {
   private async start(owner: string, signal: AbortSignal | undefined): Promise<this> {
     // Checked and set before the first `await`, so two racing opens can't both start.
     if (this.generation !== undefined) throw new AlreadyOpenError(`MCP server '${this.label}' is already open`);
+    if (this.claimedBy !== undefined && this.claimedBy !== owner) {
+      throw new AlreadyOpenError(`MCP server '${this.label}' was given to a run in progress`);
+    }
     this.closeRequested = false;
     const generation = newGeneration();
     this.generation = generation;
@@ -734,7 +767,8 @@ export class McpServer {
         this.generation = undefined;
         this.closeRequested = true;
       }
-      throw this.scrubbed(error);
+      const scrubbed = this.scrubbed(error);
+      throw scrubbed instanceof McpConnectError ? didntStart(scrubbed, this.label) : scrubbed;
     }
     return this;
   }
@@ -1142,6 +1176,13 @@ export class McpServer {
    * `detail` why.
    */
   private closedError(generation?: Generation, tool?: string, detail = false): McpServerClosed {
+    const error = this.closedDetail(generation, tool, detail);
+    error[MODEL_TEXT] = `MCP server '${this.label}' stopped (McpServerClosed)`;
+    return error;
+  }
+
+  /** The body of `closedError`, which gives the error the text a model reads. */
+  private closedDetail(generation?: Generation, tool?: string, detail = false): McpServerClosed {
     if (generation !== undefined) generation.gone = true;
     const current = generation ?? this.generation;
     const label = `MCP server '${this.label}'`;
@@ -1395,7 +1436,8 @@ export interface ServerToolSpec {
  * the tools the run recorded of each when it first listed it.
  *
  * A server opens once for every use that waits on it; a failed open isn't kept, so the next use
- * tries again. One server under two keys opens once.
+ * tries again. One server under two keys opens once. The run claims its servers (`claim`) until
+ * the segment ends, so no other run is given them meanwhile.
  */
 export class RunServers {
   readonly #servers: ReadonlyMap<string, McpServer>;
@@ -1421,6 +1463,27 @@ export class RunServers {
     this.#servers = new Map(servers);
     this.#token = token;
     this.#listed = new Map(Object.entries(listed));
+  }
+
+  /**
+   * Claim every server for the run, until `close`.
+   *
+   * @returns The key of the first server another run holds, or that is open or opening, having
+   *   claimed none; else `null`.
+   */
+  claim(): string | null {
+    for (const [key, server] of this.#servers) {
+      // `?.`: a server from an older copy of yian can't be claimed.
+      if (server.claimForRun?.(this.#token) !== false) continue;
+      this.#release();
+      return key;
+    }
+    return null;
+  }
+
+  /** Release the run's claims. */
+  #release(): void {
+    for (const server of this.#servers.values()) server.releaseClaim?.(this.#token);
   }
 
   /** Whether `key` names one of these servers. */
@@ -1462,8 +1525,9 @@ export class RunServers {
    * come while it opens wait on the same open.
    *
    * @param signal The run's stop, which stops the open.
-   * @throws {McpConnectError} The server doesn't start or doesn't list its tools, or another run
+   * @throws {McpConnectError} The server doesn't start or doesn't list its tools, or someone else
    *   opened it.
+   * @throws {McpSdkMissingError} The MCP SDK is not installed: the host's setup.
    * @throws The signal's reason once it aborts.
    */
   open(key: string, signal?: AbortSignal): Promise<McpServer> {
@@ -1490,11 +1554,9 @@ export class RunServers {
       await server.openForRun(this.#token, { signal: stop });
     } catch (error) {
       if (stop.aborted && error === stop.reason) throw error;
-      if (error instanceof McpConnectError) throw error;
-      const why = isAlreadyOpenError(error)
-        ? 'another run opened it; open it with "await server.open()" to share it between runs'
-        : describeError(error);
-      throw new McpConnectError(`MCP server '${server.label}' didn't start: ${why}`, { cause: error });
+      if (error instanceof McpConnectError || error instanceof McpSdkMissingError) throw error;
+      const why = isAlreadyOpenError(error) ? "it was opened elsewhere" : describeError(error);
+      throw didntStart(new McpConnectError(`MCP server '${server.label}' didn't start: ${why}`, { cause: error }), server.label);
     }
     this.#opened.add(server);
     return server;
@@ -1503,12 +1565,14 @@ export class RunServers {
   /**
    * Return stand-ins for the tools `specs` of the server under `key`, as a model is shown them.
    * Each call opens the server (`open`, with `signal`) and sends through its listed tool of that
-   * name.
+   * name. A stop or an interrupt of the call ends its wait on the open, which goes on for the
+   * run's other uses.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
    */
   tools(key: string, specs: readonly ServerToolSpec[], signal?: AbortSignal): FunctionTool[] {
-    const safe = this.#servers.get(key)!.concurrencySafe;
+    // `??`: a server from an older copy of yian has no `concurrencySafe`.
+    const safe = this.#servers.get(key)!.concurrencySafe ?? false;
     return specs.map(({ name, description, parameters }) => {
       const marked = safe === true || (safe !== false && safe.includes(name));
       return new FunctionTool({
@@ -1517,7 +1581,7 @@ export class RunServers {
         parametersJsonSchema: parameters,
         isConcurrencySafe: marked ? () => true : null,
         execute: async (args, ctx) => {
-          const server = await this.open(key, signal);
+          const server = await untilCut(this.open(key, signal), ctx, name);
           const listed = server.tools.find((tool) => tool.name === name);
           if (listed === undefined) {
             throw new McpToolError(`MCP server '${server.label}' no longer lists the tool ${reprText(name)}`);
@@ -1528,13 +1592,45 @@ export class RunServers {
     });
   }
 
-  /** Stop the opens in flight, then close the servers this segment opened. Never rejects. */
+  /** Stop the opens in flight, close the servers this segment opened, and release the run's claims. Never rejects. */
   async close(): Promise<void> {
     this.#closing.abort(new Error("the run's MCP servers closed"));
     await Promise.all([...this.#opening.values()].map((opening) => opening.catch(() => null)));
     await Promise.all([...this.#opened].map((server) => server.close()));
     this.#opened.clear();
+    this.#release();
   }
+}
+
+/**
+ * Wait for `opening`, the open a call to `name` needs, until the call's stop or interrupt: then
+ * throw the call's `McpCallCancelled` or `McpCallInterrupted`, never sent, and leave the open to
+ * its other waiters.
+ */
+function untilCut<T>(opening: Promise<T>, ctx: ToolContext<unknown>, name: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      ctx.signal.removeEventListener("abort", cut);
+      ctx.interrupted.removeEventListener("abort", cut);
+    };
+    function cut(): void {
+      done();
+      reject(ctx.signal.aborted ? cancelledError(name) : interruptedError(name, ctx.attempt > 1));
+    }
+    if (ctx.signal.aborted || ctx.interrupted.aborted) return cut();
+    ctx.signal.addEventListener("abort", cut, { once: true });
+    ctx.interrupted.addEventListener("abort", cut, { once: true });
+    opening.then(
+      (value) => {
+        done();
+        resolve(value);
+      },
+      (error: unknown) => {
+        done();
+        reject(error);
+      },
+    );
+  });
 }
 
 /**

@@ -30,11 +30,14 @@ export type MemoryGrant = { readonly input: string; readonly tools: readonly str
 export class GrantError extends YianRangeError {
   /** The index of the `tools:` entry at fault, or `null` when no one entry is. */
   readonly index: number | null;
+  /** The name a bare grant gave that no scope knows, or `null` for any other fault. */
+  readonly unknownName: string | null;
 
-  constructor(message: string, index: number | null = null) {
+  constructor(message: string, index: number | null = null, unknownName: string | null = null) {
     super(message);
     this.name = "GrantError";
     this.index = index;
+    this.unknownName = unknownName;
   }
 }
 
@@ -327,6 +330,8 @@ function resolveGrant(grant: ToolGrant, scopes: readonly GrantScope[]): Resolved
     const hint = shown === null ? "" : `; did you mean \`{${shown.group}: [${shown.tool}]}\`?`;
     throw new GrantError(
       `grants unknown tool or group ${reprText(name)}; ${groupsText(scopes)}${hint}`,
+      null,
+      name,
     );
   }
   if (holders.length > 1) {
@@ -377,7 +382,9 @@ export function groupToolShownAs(
     for (const group of scope.groupNames()) {
       const tool = name.slice(group.length + 1);
       if (!name.startsWith(`${group}_`)) continue;
-      if (scope.group(group)!.includes(tool)) return { group, tool };
+      // A group a scope names before it lists its tools (an MCP server the run opens on first
+      // use) holds none yet.
+      if (scope.group(group)?.includes(tool) === true) return { group, tool };
     }
   }
   return null;

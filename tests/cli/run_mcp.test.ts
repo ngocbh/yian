@@ -891,6 +891,21 @@ test("a TypeError or RangeError yian didn't throw is a bug, with its stack", asy
   expect(rangeSetup!.output).toContain("run failed: a value out of range");
 });
 
+test("a missing mcp sdk is a host error when the run opens a server on first use too", async () => {
+  const cfg = config(join(tmp, "cfg.json"), { fake: stdio() });
+  const flow = toolFlow("{fake: echo}");
+  const openForRun = McpServer.prototype.openForRun;
+  McpServer.prototype.openForRun = () => Promise.reject(new McpSdkMissingError("MCP servers need the MCP SDK; install it"));
+  let reported;
+  try {
+    reported = await run([flow, "--mcp-config", cfg]);
+  } finally {
+    McpServer.prototype.openForRun = openForRun;
+  }
+  expect(reported.code).toBe(1);
+  expect(reported.output).toContain("run failed: MCP servers need the MCP SDK; install it");
+});
+
 test("only the missing mcp sdk import error is a host error", async () => {
   const cfg = config(join(tmp, "cfg.json"), { fake: stdio() });
   const flow = toolFlow();

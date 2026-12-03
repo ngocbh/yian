@@ -4,20 +4,32 @@
  */
 import { expect, test } from "bun:test";
 
+import { Node, NodeKind, Output } from "../../src/nodes/base.ts";
 import { commitPrepared, prepareNodeStarted, prepareNodeStep, type RunState } from "../../src/runtime/state.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { expectUnchanged, FINGERPRINT, FuncNode, snapshot } from "../helpers/run_state_fixtures.ts";
 import { paramFlow, started } from "../helpers/waits_fixtures.ts";
 
-/** A node that records steps; the reducer only sees its traits. */
+/** An AGENT that records steps; the reducer only sees its kind and traits. */
+class AgentNode extends Node {
+  readonly kind = NodeKind.AGENT;
+  override readonly needsSteps = true;
+
+  override forward(): Output {
+    return new Output("ok");
+  }
+}
+
+/** A CODE node that records steps. */
 class StepNode extends FuncNode {
   override readonly needsSteps = true;
 }
 
-/** A run with the node `a` started. */
+/** A run with the agent `a` and the CODE node `f` started. */
 function running() {
-  const run = started(paramFlow([], new StepNode("a", () => "ok")), { fingerprint: FINGERPRINT });
+  const run = started(paramFlow([], new AgentNode("a"), new StepNode("f", () => "ok")), { fingerprint: FINGERPRINT });
   commitPrepared(run.log, run.state, prepareNodeStarted(run.state, "a"));
+  commitPrepared(run.log, run.state, prepareNodeStarted(run.state, "f"));
   return run;
 }
 
@@ -46,6 +58,11 @@ test("the run keeps the first listing of each server, and an unavailable server'
   expect(refusal(state, () => prepareNodeStep(state, "a", listing("github")))).toBe(
     "an mcp_tools step for MCP server 'github', whose tools the run already recorded",
   );
+});
+
+test("only an agent records a step about an MCP server", () => {
+  const { state } = running();
+  expect(refusal(state, () => prepareNodeStep(state, "f", listing("github")))).toBe("an mcp_tools step on node 'f', which isn't an agent");
 });
 
 test.each<[string, JsonObject, string]>([

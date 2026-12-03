@@ -324,7 +324,7 @@ test(
     const error = await rejection(run(await agentFlow("echo"), { fake: first, other: second }));
     expect(error).toBeInstanceOf(RangeError);
     expect(error.message).toBe(
-      "AGENT node 'worker' grants unknown tool or group 'echo'; tool groups in this run: []; a bare name never " +
+      "AGENT node 'worker' grants unknown tool or group 'echo'; tool groups in this run: [fake, other]; a bare name never " +
         "reaches a tool of an MCP server the run opens on first use: name its MCP server, as `{<server>: [echo]}`",
     );
     await expectClosed(first);
@@ -493,17 +493,24 @@ test(
 );
 
 test(
-  "two runs racing for one unopened server start it once, and the other's call fails",
+  "two runs racing for one unopened server start it once",
   async () => {
     const file = marker();
     const server = fake("--marker", file);
-    // The second run finds the server already being opened (`openForRun` claims it before its first
-    // await); the slow tool keeps the winner's run alive meanwhile.
-    const flow = await toolFlow("{fake: slow}", "{seconds: 5}");
-    const results = await Promise.all([run(flow, { fake: server }), run(flow, { fake: server })]);
-    expect(results.map((result) => result.status).sort()).toEqual(["failed", "succeeded"]);
-    const loss = results.find((result) => result.status === "failed")!.failure!.message;
-    expect(loss).toContain("didn't start: another run opened it");
+    // The second run finds the server claimed by the first, which claims it as it starts; the slow
+    // tool keeps the winner's run alive meanwhile.
+    const outcomes = await Promise.allSettled([
+      run(await toolFlow("{a: slow}", "{seconds: 5}"), { a: server }),
+      run(await toolFlow("{b: slow}", "{seconds: 5}"), { b: server }),
+    ]);
+    const results = outcomes.filter((outcome) => outcome.status === "fulfilled");
+    const errors = outcomes.flatMap((outcome, i) => (outcome.status === "rejected" ? [[i, outcome.reason]] : []));
+    expect(results).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(results[0]!.value.status).toBe("succeeded");
+    const [loser, loss] = errors[0]! as [number, Error];
+    expect(loss).toBeInstanceOf(RangeError);
+    expect(loss.message).toBe(otherRun(loser === 0 ? "a" : "b"));
     expect(pids(file)).toHaveLength(1);
     await expectClosed(server, file);
   },
@@ -520,9 +527,9 @@ test(
     const server = copy.mcpServer(stdioOptions());
     const opening = server.open();
     try {
-      const result = await run(await toolFlow("{shared: echo}", '{text: "hi"}'), { shared: server });
-      expect(result.status).toBe("failed");
-      expect(result.failure!.message).toContain("didn't start: another run opened it");
+      const error = await rejection(run(await toolFlow("{shared: echo}", '{text: "hi"}'), { shared: server }));
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toBe(otherRun("shared"));
     } finally {
       await opening.catch(() => undefined);
       await server.close();

@@ -602,10 +602,10 @@ export class AgentNode extends Node {
    * call.
    *
    * The steer inbox binding (`__steer_inbox`) resolves through `options.bind` (else against
-   * `pool`) to the inbox's name. The node and own-flow `llm_config` layers resolve against `pool`
-   * with `options.declared`, merge over the base run start recorded, and are checked as run start
-   * checks a static agent's config (`callTimeConfig`). Nothing is rendered or sent to a model
-   * first.
+   * `pool` with `options.declared`) to the inbox's name. The node and own-flow `llm_config` layers
+   * resolve against `pool` with `options.declared`, merge over the base run start recorded, and
+   * are checked as run start checks a static agent's config (`callTimeConfig`). Nothing is
+   * rendered or sent to a model first.
    * `options.bind` is unused for the config: the bound value is the resolved config, not the values
    * it was read from.
    *

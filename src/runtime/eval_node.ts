@@ -669,7 +669,8 @@ function bindNode(
   const record = node.bindsPerItem
     ? {}
     : bindParams(params, wiring, pool, bindOptions);
-  // A source resolver reads each reserved value too, so a derived node's commit names it.
+  // Reserved values read as params do: through the declared types, and through the source
+  // resolver when there is one, so a derived node's commit names them.
   const bind: ReservedBinder = (name, source, normalize) =>
     normalize(resolveSource(source, pool, { name, sourceResolver, declared }));
   const reads = { bind, declared };

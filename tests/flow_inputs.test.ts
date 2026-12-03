@@ -344,6 +344,27 @@ ${BODY}`);
   });
 });
 
+test("checkInputs checks each value of a dict, and inputSchema gives a dict an open object, unless V has no schema", async () => {
+  const flow = await loadFlow(`id: dicts
+name: dicts
+input:
+  scores: !Optional(dict(str;int))
+  docs: !Optional(dict(str;file))
+${BODY}`);
+  expect(await checkInputs(flow, { scores: { b: [1], a: "x" } })).toEqual({
+    ok: false,
+    errors: [{ input: "scores", message: "input 'scores' at a: \"x\" does not match declared type int" }],
+  });
+  const form = { uri: "f", mime: null, name: null };
+  const check = await checkInputs(flow, { scores: { a: 1 }, docs: { d: form } });
+  expect(check).toEqual({ ok: true, inputs: { scores: { a: 1n }, docs: { d: new FileRef(form) } } });
+  expect(check.ok && check.inputs["docs"]).toEqual({ d: expect.any(FileRef) });
+  const open: JsonObject = { anyOf: [{ additionalProperties: true, type: "object" }, { type: "null" }] };
+  expect(inputSchema(flow)["properties"]).toEqual({ scores: { ...open, title: "Scores" }, docs: { ...open, title: "Docs" } });
+  const none = await loadFlow(`id: f\nname: f\ninput:\n  x: !dict(str;None)\n${BODY}`);
+  expect(() => inputSchema(none)).toThrow("input 'x' has no JSON Schema: type_to_schema: no structured mapping for segment type None");
+});
+
 test("checkInputs checks a memory's instance as the run does before it opens it", async () => {
   const flow = await loadFlow(BOUND);
   expect(await checkInputs(flow, { q: "hi", lessons: new FakeVectors() })).toEqual({

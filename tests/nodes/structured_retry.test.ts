@@ -41,7 +41,7 @@ import { AgentSteps, requestSha256 } from "../../src/nodes/agent/context.ts";
 import type { LiveSinks } from "../../src/nodes/agent/live.ts";
 import { NodeSteps } from "../../src/nodes/contracts.ts";
 import { virtualScheduler } from "../../src/platform.ts";
-import { Type, TypeCheckError, type ValueRecord, ValueKind } from "../../src/typesys/values.ts";
+import { dictType, Type, TypeCheckError, type ValueRecord, ValueKind } from "../../src/typesys/values.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { PLAIN_FLOW, runWith } from "../helpers/run_state_fixtures.ts";
@@ -297,6 +297,16 @@ test("contract path validation rejects foreign location shapes", () => {
   expect(isContractPath([0, "unknown"], listed)).toBe(false);
   expect(isContractPath([0, "age"], listed)).toBe(true);
   expect(isContractPath([], INT)).toBe(true);
+});
+
+test("a dict reply reads an int V's float with no fraction as an int, and a bad value is located at its key", async () => {
+  const ints = dictType(INT);
+  const model = scripted([text('{"value": {"b": "x", "a": 1}}'), text('{"value": {"b": 3.0, "a": 1}}')]);
+  expect(await generateStructured(model, [], ints, { retries: 1 })).toEqual({ a: 1n, b: 3n });
+  expect((await exhausted(ints, '{"value": {"a": 1, "b": "x"}}')).path).toEqual(["b"]);
+  expect((await exhausted(dictType(record({ age: INT })), '{"value": {"k": {"age": "x"}}}')).path).toEqual(["k", "age"]);
+  expect(isContractPath(["k", "age"], dictType(record({ age: INT })))).toBe(true);
+  expect(isContractPath([0], ints)).toBe(false);
 });
 
 describe("TS-only", () => {

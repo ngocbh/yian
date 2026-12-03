@@ -120,6 +120,17 @@ test("a record input's schema is closed and kept under $defs", async () => {
   });
 });
 
+test("a dict of files is refused as an AGENT's output and as a flow tool's input", async () => {
+  const agent = (output: string) => `id: f\nname: f\nnodes:\n  helper: {kind: agent, prompt: Help., output: !${output}}\noutput: \${helper.output}\n`;
+  for (const output of ["dict(str;file)", "Optional(dict(str;list(file)))"]) {
+    await expect(loadFlow(agent(output))).rejects.toThrow("an AGENT can't produce this `output:`");
+  }
+  const granted = FLOW.replace("ticket: !Ticket", "ticket: !Ticket\n      notes: !dict(str;file)");
+  await expect(loadFlow(granted, { searchPaths: [dir] })).rejects.toThrow(
+    "node 'helper': flow `classify` can't be a tool: type_to_schema: no structured mapping for segment type file",
+  );
+});
+
 test("a flow named by a group grant's tool is still the tool it names", async () => {
   // `{search: [summarize]}` names a group `search`, whose tool happens to share a flow's name.
   const flow = await loadFlow(FLOW.replace("tools: [search, summarize, classify, shout]", "tools: [{search: [summarize]}]"), {

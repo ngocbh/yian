@@ -1,0 +1,16 @@
+# A dict of files reads each value as a file: a file's whole JSON form, so a partial form is
+# refused at its key.
+kind: value
+type: dict(str, file)
+value:
+  a:
+    uri: f
+    mime: text/plain
+    name: null
+  b:
+    uri: g
+expect:
+  raises:
+    class: TypeCheckError
+    message: '{"uri":"g"} does not match declared type file'
+    path: [b]

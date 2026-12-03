@@ -1,0 +1,11 @@
+# Each value of a dict is checked as its value type, at its key.
+kind: value
+type: dict(str, int)
+value:
+  b: 1
+  a: x
+expect:
+  raises:
+    class: TypeCheckError
+    message: '"x" does not match declared type int'
+    path: [a]

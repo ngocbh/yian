@@ -319,6 +319,35 @@ describe("normalizeTypedFiles", () => {
   });
 });
 
+describe("a dict of files", () => {
+  test("a file's JSON form is read as a file, and a partial form is refused at its key", () => {
+    const typed = buildValueAs(t("dict(str, file)"), { a: form(), b: REF });
+    expect(typed.value).toStrictEqual({ a: REF, b: REF });
+    const partial = typeCheckError(() => buildValueAs(t("dict(str, file)"), { a: form(), b: { uri: "f" } }));
+    expect([partial.message, partial.path]).toEqual(['{"uri":"f"} does not match declared type file', ["b"]]);
+  });
+
+  test("a file in a dict of objects becomes its mapping", () => {
+    expect(buildValueAs(t("dict(str, object)"), { a: { f: REF } }).value).toStrictEqual({ a: { f: form() } });
+  });
+
+  test("a dict of files decoded from the wire holds FileRefs, and a dict with no file position is kept", () => {
+    const typ = t("dict(str, list(file))");
+    const decoded = TypedValue.fromWire(buildValueAs(typ, { a: [REF] }).toWire());
+    expect(decoded.value).toStrictEqual({ a: [form()] });
+    expect(normalizeFiles(typ, decoded.value)).toStrictEqual({ a: [REF] });
+    expect(normalizeTypedFiles(typ, decoded).value).toStrictEqual({ a: [REF] });
+    const ints = { a: 1n, b: REF };
+    expect(normalizeFiles(t("dict(str, int)"), ints)).toBe(ints);
+  });
+
+  test("a Message in a dict holds its media part's file as a FileRef", () => {
+    const media = { type: "media", mime: "image/png", file: form() };
+    const typed = buildValueAs(t("dict(str, Message)"), { a: { role: "user", parts: [media] } });
+    expect((typed.value as { a: { parts: { file: unknown }[] } }).a.parts[0]!.file).toStrictEqual(REF);
+  });
+});
+
 describe("untagged unions whose members can share a file", () => {
   test.each([
     ["file, object", FILE, OBJECT, true],

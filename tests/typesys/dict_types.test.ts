@@ -1,16 +1,15 @@
-/** The `dict(str, V)` type: its carrier, shape, labels, levels, resolution and overlap. */
+/** The `dict(str, V)` type: its carrier, shape, labels, levels, resolution, values and overlap. */
 import { describe, expect, test } from "bun:test";
 
 import { builtinType, readTypedefs, shownTypeLabel, typeFor } from "../../src/typesys/types.ts";
 import {
+  buildValueAs,
   canonicalTypeLabel,
   dictType,
-  FileRef,
   inboxType,
   isDictType,
   isPlainObject,
   memoryType,
-  normalizeFiles,
   Type,
   TypeCheckError,
   typeEquals,
@@ -18,6 +17,7 @@ import {
   typesOverlap,
   ValueKind,
 } from "../../src/typesys/values.ts";
+import { typeCheckError } from "../helpers/type_errors.ts";
 
 const INT = Type.scalar(ValueKind.INTEGER);
 const STR = Type.scalar(ValueKind.STRING);
@@ -149,13 +149,47 @@ describe("resolving dict(K, V)", () => {
   });
 });
 
-describe("values", () => {
-  test("a dict's values still read as object's do: a nested file becomes its mapping", () => {
-    const file = new FileRef({ uri: "file:///a.txt" });
-    const read = normalizeFiles(dictType(INT), { a: file }) as { a: unknown };
-    expect(normalizeFiles(OBJECT, { a: file })).toStrictEqual({ a: { uri: "file:///a.txt", mime: null, name: null } });
-    expect(read.a).not.toBeInstanceOf(FileRef);
-    expect(read).toStrictEqual({ a: { uri: "file:///a.txt", mime: null, name: null } });
+describe("a dict value", () => {
+  const ints = dictType(INT);
+  /** The message and path of the `TypeCheckError` building `value` as `typ` throws. */
+  const refused = (typ: Type, value: unknown) => {
+    const error = typeCheckError(() => buildValueAs(typ, value));
+    return [error.message, error.path];
+  };
+
+  test("each value is checked and built as V, and the dict is stored as an object", () => {
+    const typed = buildValueAs(dictType(Type.scalar(ValueKind.NUMBER)), { a: 1n, b: -0 });
+    expect([typed.kind, typed.value]).toEqual([ValueKind.OBJECT, { a: 1n, b: 0 }]);
+    expect(Object.is((typed.value as { b: number }).b, 0)).toBe(true);
+    expect(buildValueAs(ints, {}).value).toEqual({});
+    expect(buildValueAs(typeFor("Optional(dict(str, int))", NONE), null).kind).toBe(ValueKind.NONE);
+  });
+
+  test("a bad value is refused at its key, the first in code-unit key order", () => {
+    expect(refused(ints, { a: "x" })).toEqual(['"x" does not match declared type int', ["a"]]);
+    expect(refused(ints, { b: "x", a: "y" })).toEqual(['"y" does not match declared type int', ["a"]]);
+    expect(refused(typeFor("dict(str, dict(str, bool))", NONE), { a: { b: 1n } })).toEqual([
+      "1 does not match declared type bool",
+      ["a", "b"],
+    ]);
+  });
+
+  test("a value that isn't a mapping is refused at the dict", () => {
+    expect(refused(ints, [1n])).toEqual(["[1] is not an object for declared dict(str,int)", []]);
+  });
+
+  test("any well-formed key is data, `__proto__` and the empty key too; a lone surrogate is refused", () => {
+    const value = buildValueAs(dictType(STR), JSON.parse('{"__proto__": "p", "": "e"}')).value as object;
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    expect(Object.entries(value)).toEqual([["", "e"], ["__proto__", "p"]]);
+    expect(refused(typeFor("list(dict(str, int))", NONE), [{ "\uD800": 1n }])).toEqual([
+      "text holding a lone surrogate is not a yian value",
+      [0],
+    ]);
+  });
+
+  test("the built value holds its keys in code-unit order", () => {
+    expect(Object.keys(buildValueAs(ints, { b: 1n, B: 2n, a: 3n }).value as object)).toEqual(["B", "a", "b"]);
   });
 });
 

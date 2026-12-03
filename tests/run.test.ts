@@ -1156,6 +1156,31 @@ test("inspectRun counts the node in flight at a crash once", async () => {
   expect(readFileSync(path)).toEqual(before);
 });
 
+test("a dict of files reaches CODE as FileRefs live and after a crash and a resume", async () => {
+  const flow = await load(`id: docs
+name: docs
+input:
+  docs: !dict(str;file)
+nodes:
+  names:
+    kind: code
+    input:
+      docs: \${input.docs}
+    output: !list(str)
+    code: |
+      const docs = inputs["docs"]
+      return Object.keys(docs).map((key) => key + " " + docs[key].constructor.name + " " + docs[key].uri)
+output: \${names.output}
+`);
+  const docs = { b: { uri: "file:///b", mime: null, name: null }, a: { uri: "file:///a", mime: "text/plain", name: "a" } };
+  const uncut = await run(flow, { docs }, { log: join(dir, "uncut.jsonl"), numWorkers: 0 });
+  expect(uncut.output).toEqual(["a FileRef file:///a", "b FileRef file:///b"]);
+  const path = join(dir, "cut.jsonl");
+  await crashAfter(9, () => run(flow, { docs }, { log: path, numWorkers: 0 }));
+  expect(progressOf(inspectRun(path))).toMatchObject({ status: "crashed", inFlight: ["names"] });
+  expect((await resume(flow, { log: path })).output).toEqual(uncut.output);
+});
+
 test("inspectRun: a RunStopped covers its in-flight nodes", async () => {
   const path = join(dir, "stopped.jsonl");
   const flow = await load(STOP_FLOW);

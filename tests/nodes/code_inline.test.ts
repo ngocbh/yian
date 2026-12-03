@@ -1203,6 +1203,19 @@ test("inline flow loads and runs", async () => {
   expect(result.output).toBe("r=3.0");
 });
 
+test("a CODE result is checked against each value of a dict output", async () => {
+  const flow = INLINE_FLOW.replace("output: !str", "output: !dict(str;int)").replace(
+    `return "r=" + inputs['rating'].toFixed(1)`,
+    'return { b: 1, a: "not an int" }',
+  );
+  const result = await runFlow(await loadConformanceFlow(flow), { rating: 3.0 }, { env: hostEnv(helpers) });
+  expect(result.status).toBe("failed");
+  expect([result.failure!.code, result.failure!.message]).toEqual([
+    "contract.output",
+    'output at a: "not an int" does not match declared type int',
+  ]);
+});
+
 test("a huge thrown message is cut in the logged failure", async () => {
   const flow = INLINE_FLOW.replace(`return "r=" + inputs['rating'].toFixed(1)`, 'throw new Error("x".repeat(3000000))');
   const log = join(helpers, "huge_throw.jsonl");

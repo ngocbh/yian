@@ -90,6 +90,7 @@ import {
 } from "../../tools/gate.ts";
 import {
   asToolGrant,
+  checkVisibleNames,
   expandGrants,
   GrantError,
   type GrantedTool,
@@ -261,6 +262,8 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   let granted: GrantedTool[];
   try {
     granted = expandGrants(ctx.tools.map(asToolGrant), toolset.scopes());
+    // A server the run opens on first use lists its tools only now.
+    checkVisibleNames(granted);
   } catch (error) {
     if (!(error instanceof GrantError)) throw error;
     throw new YianRangeError(`agent node ${reprText(ctx.nodeId)} ${error.message}`, { cause: error });

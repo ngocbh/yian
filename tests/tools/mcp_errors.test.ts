@@ -266,7 +266,7 @@ describe("errors that end a call", () => {
       const error = await rejection(set.invoke("exit_now", {}));
       expect(error).toBeInstanceOf(McpServerClosed);
       expect(isPermanentToolError(error)).toBe(true);
-      expect(isReportedToolError(error)).toBe(false);
+      expect(isReportedToolError(error)).toBe(true);
       expect(error.message).toBe("MCP server 'quitter' exited (code 3) during tool 'exit_now'");
       expect(server.isClosed).toBe(true);
       expect(server.isOpen).toBe(true);

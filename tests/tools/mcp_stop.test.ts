@@ -45,7 +45,7 @@ input:
 nodes:
   call:
     kind: call
-    call: slow
+    call: {fake: slow}
     input: {seconds: "\${input.seconds}"}
 output: \${call.output}
 `;

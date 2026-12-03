@@ -595,8 +595,13 @@ test(
     // Cut after START (the run start's five records and START's three): the run records the
     // server's `echo` spec and the skill, and its AGENT never starts.
     const loaded = await loadFlow(grantingFlow("echo", "brief"), { searchPaths: [tmp], sourceLabel: "flow.yaml" });
-    const server = mcpServer(stdio("--marker", pid));
-    await crashAfter(8, () => runFlow(loaded, {}, { log, tools: { fake: server }, skills, env }));
+    // Opened here, as `yian run` opens a server a bare name needs, so the bare `echo` reaches it.
+    const server = await mcpServer(stdio("--marker", pid)).open();
+    try {
+      await crashAfter(8, () => runFlow(loaded, {}, { log, tools: { fake: server }, skills, env }));
+    } finally {
+      await server.close();
+    }
     // An edit the resume must not read: a tool no server has, a skill no folder holds.
     writeFileSync(flow, grantingFlow("nowhere", "missing-skill"));
 

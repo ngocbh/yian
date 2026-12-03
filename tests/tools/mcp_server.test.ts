@@ -259,14 +259,14 @@ describe("MCP errors", () => {
   test("each class has its tool error kinds", () => {
     const cases: [Error, readonly ToolErrorKind[]][] = [
       [new McpError("m"), []],
-      [new McpConnectError("m"), []],
+      [new McpConnectError("m"), ["reported"]],
       [new McpSdkMissingError("m"), []],
       [new McpToolError("m"), ["reported"]],
       [new McpRequestError("m", -32000), ["reported"]],
       [new McpInvalidRequestError("m", -32602), ["reported", "permanent"]],
       [new McpTimeoutError("m"), ["reported", "transient"]],
       [new McpTransportError("m"), ["reported", "transient"]],
-      [new McpServerClosed("m"), ["permanent"]],
+      [new McpServerClosed("m"), ["reported", "permanent"]],
       [new McpCallCancelled("m"), ["permanent"]],
       [new McpCallInterrupted("m"), ["reported", "permanent"]],
     ];
@@ -281,7 +281,7 @@ describe("MCP errors", () => {
     expect(isPermanentToolError(new McpInvalidRequestError("m", -32600))).toBe(true);
     expect(isTransientToolError(new McpTimeoutError("m"))).toBe(true);
     expect(isPermanentToolError(new McpTimeoutError("m"))).toBe(false);
-    expect(TOOL_ERROR in new McpConnectError("m")).toBe(false);
+    expect(TOOL_ERROR in new McpSdkMissingError("m")).toBe(false);
   });
 
   test("request errors keep the code and transient ones have no retryAfter", () => {

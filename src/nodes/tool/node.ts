@@ -529,7 +529,22 @@ export class ToolNode extends Node {
       const scope = moduleScope([this.module], tools, caps.console ?? null);
       return await this.callTool(inputs, caps, tools.withNodeScope(scope), callId);
     }
+    const server = this.toolRef.group ?? this.toolRef.name;
+    if (tools.servers?.has(server) === true) return await this.callTool(inputs, caps, await this.serverToolSet(tools, server), callId);
     return await this.callTool(inputs, caps, tools, callId);
+  }
+
+  /**
+   * Return `tools` with the tools of the run's MCP server under `key` in this node's scope, opening
+   * it now unless the run's segment has: as the group `key`, or, for a call that names only the
+   * server, its tool of the server's name as a top-level tool.
+   *
+   * @throws McpConnectError when the server doesn't start; the run's stop reason once it stops.
+   */
+  private async serverToolSet(tools: ToolSet, key: string): Promise<ToolSet> {
+    const listed = (await tools.servers!.open(key, tools.signal)).tools;
+    if (this.toolRef.group !== null) return tools.withNodeScope({ groups: new Map([[key, listed]]), tools: [] });
+    return tools.withNodeScope({ groups: new Map(), tools: listed.filter((tool) => tool.name === key) });
   }
 
   /**

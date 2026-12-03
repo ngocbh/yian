@@ -949,7 +949,7 @@ test("a resume whose tool changed its resumable flag is refused", async () => {
 });
 
 test(
-  "an unfinished resume refuses an MCP tool whose description changed, once the server opened",
+  "an unfinished resume refuses an MCP tool whose description changed, on a server the host opened",
   async () => {
     const echo = tool({
       name: "echo",
@@ -963,14 +963,17 @@ test(
     const before = readFileSync(log);
     const marker = join(logs, `marker-${markers.length + 1}`);
     markers.push(marker);
-    const server = mcpServer(stdioOptions("--only", "echo", "--marker", marker));
-
-    const error = await rejected(advance({ log, env: hostEnv(logs), tools: { fake: server }, models }));
+    // A server the run opens on first use isn't checked; one the host opened lists its tools first.
+    const server = await mcpServer(stdioOptions("--only", "echo", "--marker", marker)).open();
+    let error: unknown;
+    try {
+      error = await rejected(advance({ log, env: hostEnv(logs), tools: { fake: server }, models }));
+    } finally {
+      await server.close();
+    }
 
     expect(error).toBeInstanceOf(RangeError);
     expect((error as Error).message).toStartWith("resume refused: tools.fake_echo description");
-    // The server listed its tools before the check, and the resume closed it.
-    expect(readFileSync(marker, "utf8")).not.toBe("");
     await expectClosed(server, marker);
     expect(readFileSync(log).equals(before)).toBe(true);
   },

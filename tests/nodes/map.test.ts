@@ -6,19 +6,24 @@
  * but keeps their order.
  */
 
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { expect, test } from "bun:test";
 
 import { buildGrow } from "../../src/compile/expand.ts";
 import { type CompiledFlow, END_ID, START_ID } from "../../src/compile/model.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import { RunSucceeded } from "../../src/events.ts";
 import { Grow, NodeKind } from "../../src/nodes/base.ts";
 import type { CodeNode } from "../../src/nodes/code/node.ts";
 import { mapCallsite, ns } from "../../src/nodes/ids.ts";
 import { MapNode } from "../../src/nodes/map/node.ts";
-import { runFlow } from "../../src/run.ts";
+import { advance, runFlow } from "../../src/run.ts";
 import type { JsonValue } from "../../src/typesys/json.ts";
 import { loadConformanceFlow } from "../helpers/declarations.ts";
-import { childFlow, childResolver, engine } from "../helpers/run_state_fixtures.ts";
+import { childFlow, childResolver, crashAfter, engine } from "../helpers/run_state_fixtures.ts";
 
 // topic -> the topic (echo), so MAP results == the over list.
 const ECHO_CHILD = `
@@ -181,6 +186,39 @@ test("map over with coalesce resolves at run", async () => {
   const result2 = await runFlow(flow2, { topics: ["A"], alt: ["Z"] });
   expect(result2.status).toBe("succeeded");
   expect(result2.output).toEqual(["A"]);
+});
+
+test("map over reads an absent optional field as null, and a resumed run rebuilds the growth", async () => {
+  const text = `id: f
+name: f
+typedefs:
+  R: {xs: Optional(list(int))}
+input:
+  r: !R
+nodes:
+  m:
+    kind: map
+    over: \${input.r.xs :- [1, 2]}
+    input: {v: "\${item}"}
+    nodes:
+      e: {kind: code, input: {v: "\${input.v}"}, output: !int, code: "return inputs.v * 10"}
+    output: \${e.output}
+output: \${m.output}
+`;
+  const dir = mkdtempSync(join(tmpdir(), "yian-map-declared-"));
+  try {
+    const uncut = join(dir, "uncut.jsonl");
+    const first = await runFlow(await loadFlow(text), { r: {} }, { log: uncut });
+    expect([first.status, first.failure?.message, first.output]).toEqual(["succeeded", undefined, [10n, 20n]]);
+    const kinds = readFileSync(uncut, "utf8").trim().split("\n").map((line) => JSON.parse(line).kind);
+    // Cut right after the growth, so the resume folds it back through the binding.
+    const log = join(dir, "run.jsonl");
+    await crashAfter(kinds.indexOf("node_expanded") + 1, async () => runFlow(await loadFlow(text), { r: {} }, { log }));
+    const resumed = await advance({ log });
+    expect([resumed.status, resumed.output]).toEqual(["succeeded", [10n, 20n]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // --- MapNode.run -> seed; the compile builder reconstructs the ordered END-list fan-in --- //

@@ -17,6 +17,7 @@
  */
 
 import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
+import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
 import { HostConnection, mergeLlmConfig } from "../llm_clients/config.ts";
 import {
   type AgentConfig,
@@ -168,6 +169,15 @@ class RunInputs {
   private readonly params: ReadonlyMap<string, Parameter>;
   private readonly supplied: ReadonlyMap<string, unknown>;
   private readonly checked = new Map<string, unknown>();
+
+  /**
+   * The declared type at the end of a reference into the run's inputs, given its names: input
+   * `k`'s contract type, then its fields, as `poolDeclaredTypes` types `input.<k>`.
+   */
+  readonly declared: DeclaredTypes = (names) => {
+    if (names[0] !== "input" || names.length < 2) return null;
+    return declaredAt(this.params.get(names[1]!)?.contract?.type ?? null, names.slice(2));
+  };
 
   /** Hold `flow`'s declared inputs and the supplied values, none checked yet. */
   constructor(flow: CascadeFlow, supplied: Readonly<Record<string, unknown>>) {
@@ -565,7 +575,7 @@ function runStartFlowLayer(flow: CascadeFlow, root: boolean, inputs: RunInputs):
     const where = (field: ValuePath) => fieldWhere(FLOW_SUBJECT, field);
     const known = keepValues(authored, root ? readsOnlyInputs : () => false);
     const pool = root ? inputs.poolFor(known, where) : inputs.emptyPool();
-    layer = resolved(() => resolveLayer(known, pool, { where }));
+    layer = resolved(() => resolveLayer(known, pool, { where, declared: inputs.declared }));
     if (root) checkResolvedLayer(layer, FLOW_SUBJECT, { written: known });
   }
   validateLayer(layer);
@@ -595,7 +605,8 @@ function resolveCarried(
   const where = (field: ValuePath) => (field[0] === "node" ? nodeWhere : flowWhere)(field.slice(1));
 
   const pool = options.inputs.poolFor(carried.source, where);
-  const [nodeLayer, flowLayer] = resolved(() => resolveLayers(carried, pool, { nodeWhere, flowWhere }));
+  const declared = options.inputs.declared;
+  const [nodeLayer, flowLayer] = resolved(() => resolveLayers(carried, pool, { nodeWhere, flowWhere, declared }));
   const written = (carried.source as ValueTemplate).value as Record<string, unknown>;
   checkResolvedLayer(nodeLayer, subject, { written: Object.hasOwn(written, "node") ? written["node"] : null });
   checkResolvedLayer(flowLayer, FLOW_SUBJECT, { written: Object.hasOwn(written, "flow") ? written["flow"] : null });

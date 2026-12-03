@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
+import type { DeclaredTypes } from "../../src/expr/expressions.ts";
 import { AuthError, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { HostConnection, SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
@@ -390,6 +391,19 @@ test("resolveLayers names a flow field under the flow", () => {
 
   expect(error.failureCode).toBe("binding.type");
   expect(error.message.startsWith("flow llm_config.model: ")).toBe(true);
+});
+
+test("resolveLayers and resolveLayer read an absent field as null when the declared types declare it", () => {
+  const picked = record({ m: OPT_STR });
+  const declared: DeclaredTypes = (names) => (names.join(".") === "pick.output" ? picked : null);
+  const node = new ValueTemplate({ model: '${pick.output.m :- "gpt-default"}' });
+  const flow = new ValueTemplate({ model: "${pick.output.m}" });
+  const carried = splitLayers(node, flow, true, contractNullable)!;
+  const values = pool({}, { pick: {} });
+
+  expect(resolveLayers(carried, values, { ...WHERE, declared })).toEqual([{ model: "gpt-default" }, { model: null }]);
+  expect(resolveLayer(flow, values, { declared })).toEqual({ model: null });
+  expect(() => resolveLayer(flow, values)).toThrow("cannot read ${pick.output.m}: pick.output has no field 'm'");
 });
 
 test("a null whole record resolves to an empty layer", () => {

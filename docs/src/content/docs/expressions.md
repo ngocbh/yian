@@ -227,8 +227,8 @@ reads `[` and `:` itself.
 
 ## Null rules
 
-A value may be null: an optional input that was omitted, a node a `case` skipped, or a field
-that holds null. These forms handle it:
+A value may be null: an optional input that was omitted, an `Optional` record field that was
+left out, a node a `case` skipped, or a field that holds null. These forms handle it:
 
 | Write | Gives |
 |---|---|

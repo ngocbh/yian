@@ -2,6 +2,8 @@
 
 import { expect, test } from "bun:test";
 
+import { poolDeclaredTypes } from "../../src/compile/declared_types.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import { Node, NodeKind } from "../../src/nodes/base.ts";
 import { BindingError, type ReservedBinder } from "../../src/nodes/binding.ts";
@@ -88,6 +90,34 @@ test("MAP hands over, its source and its normalizer to a bind capability", () =>
     over: [1n, 2n],
   });
   expect(calls).toEqual([["over", "${items.output}"]]);
+});
+
+test("MAP over reads its source with the declared types it is given", async () => {
+  const flow = (
+    await loadFlow(`id: f
+name: f
+typedefs:
+  R: {xs: Optional(list(int))}
+input:
+  r: !R
+nodes:
+  m:
+    kind: map
+    over: \${input.r.xs :- [1]}
+    input: {v: "\${item}"}
+    nodes:
+      e: {kind: code, input: {v: "\${input.v}"}, output: !int, code: "return inputs.v"}
+    output: \${e.output}
+output: \${m.output}
+`)
+  ).compiled;
+  const pool = new VariablePool();
+  pool.set(pool.startId, { r: {} });
+  const wiring = flow.wiring.get("m")!;
+  const node = flow.nodes.get("m")!;
+
+  expect(node.bindReserved(wiring, pool, { declared: poolDeclaredTypes(flow) })).toEqual({ over: [1n] });
+  expect(() => node.bindReserved(wiring, pool)).toThrow("cannot read ${input.r.xs}: input.r has no field 'xs'");
 });
 
 test("MAP over holding NaN is a binding evaluate rejection", () => {

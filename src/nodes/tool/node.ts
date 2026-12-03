@@ -66,7 +66,7 @@ import {
   Output,
   Pending,
 } from "../base.ts";
-import { BindingError, type ReservedBinder } from "../binding.ts";
+import { BindingError, type ReservedReads } from "../binding.ts";
 import { acceptsNull, type CallableHint, type CallView, HostToolCall, outputContractType } from "../contracts.ts";
 import { staticPathOf } from "../ids.ts";
 import { dropRepeatedLabels, parseQuestions, type QuestionSpec } from "./questions.ts";
@@ -468,9 +468,9 @@ export class ToolNode extends Node {
   override bindReserved(
     nodeWiring: ReadonlyMap<string, unknown>,
     pool: VariablePool,
-    options: { bind?: ReservedBinder | null } = {},
+    options: ReservedReads = {},
   ): Record<string, unknown> {
-    return bindMemoryGrants(this.id, this.memoryGrants(), "call", nodeWiring, pool, options.bind ?? null);
+    return bindMemoryGrants(this.id, this.memoryGrants(), "call", nodeWiring, pool, options);
   }
 
   /** Name the reserved `__memory_<input>` key as the authored `call`. */

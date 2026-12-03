@@ -12,7 +12,7 @@
  */
 
 import { type OriginRef, reprText } from "../../diagnostics.ts";
-import { ExpressionError, exprRefsOf, scanTemplate } from "../../expr/index.ts";
+import { type DeclaredTypes, ExpressionError, exprRefsOf, scanTemplate } from "../../expr/index.ts";
 import { Span, type TemplateSegment } from "../../expr/template.ts";
 import {
   type HostConnection,
@@ -293,6 +293,8 @@ export function splitLayers(
  * @param options.nodeWhere Names a node-layer field in an error message, from its path in the
  *   layer, such as `node 'chat' llm_config.model`.
  * @param options.flowWhere Names a flow-layer field the same way, such as `flow llm_config.model`.
+ * @param options.declared The declared type of a reference root, given its names, so a declared
+ *   field that is absent reads null; `null` (the default) leaves every field read undeclared.
  * @returns The node layer and the flow layer.
  * @throws {BindingError} A value fails to evaluate, a typed value violates its tag
  *   (`binding.type`), or a whole record resolves to something other than a mapping or null
@@ -301,10 +303,14 @@ export function splitLayers(
 export function resolveLayers(
   template: Binding,
   pool: VariablePool,
-  options: { nodeWhere: FieldWhere; flowWhere: FieldWhere },
+  options: { nodeWhere: FieldWhere; flowWhere: FieldWhere; declared?: DeclaredTypes | null },
 ): [Record<string, unknown>, Record<string, unknown>] {
   const source = template.source as ValueTemplate;
-  return [resolvePart(source, "node", pool, options.nodeWhere), resolvePart(source, "flow", pool, options.flowWhere)];
+  const declared = options.declared ?? null;
+  return [
+    resolvePart(source, "node", pool, options.nodeWhere, declared),
+    resolvePart(source, "flow", pool, options.flowWhere, declared),
+  ];
 }
 
 /** Resolve the `part` layer of a `splitLayers` template, naming fields with `where`. */
@@ -313,6 +319,7 @@ function resolvePart(
   part: string,
   pool: VariablePool,
   where: FieldWhere,
+  declared: DeclaredTypes | null,
 ): Record<string, unknown> {
   const tree = source.value as Record<string, unknown>;
   if (!Object.hasOwn(tree, part)) return {};
@@ -320,7 +327,7 @@ function resolvePart(
   const origins = source.origins.filter(([path]) => path[0] === part);
   const template = new Binding(new ValueTemplate({ [part]: layer }, origins));
   const label = (path: ValuePath): string => where(path.slice(1));
-  const resolved = resolveSource(template, pool, { name: LLM_CONFIG_KEY, label }) as Record<string, unknown>;
+  const resolved = resolveSource(template, pool, { name: LLM_CONFIG_KEY, label, declared }) as Record<string, unknown>;
   return resolvedLayer(resolved[part], layer, where([]));
 }
 
@@ -360,20 +367,21 @@ export function keepValues(layer: unknown, keep: (leaf: unknown) => boolean): un
  * @param pool The pool the values read.
  * @param options.where Names a field in an error message, from its path in the layer, such as
  *   `flow llm_config.model`.
+ * @param options.declared As `resolveLayers` takes it.
  * @returns The resolved layer.
  * @throws {BindingError} As `resolveLayers` throws it.
  */
 export function resolveLayer(
   layer: unknown,
   pool: VariablePool,
-  options: { where?: FieldWhere } = {},
+  options: { where?: FieldWhere; declared?: DeclaredTypes | null } = {},
 ): Record<string, unknown> {
-  const { where } = options;
+  const { where, declared = null } = options;
   const [part, origins] = carried(layer);
   const layerOrigins = origins.map(([path, origin]) => [["layer", ...path], origin] as const);
   const template = new Binding(new ValueTemplate({ layer: part }, layerOrigins));
   const label = where === undefined ? null : (path: ValuePath) => where(path.slice(1));
-  const resolved = resolveSource(template, pool, { name: LLM_CONFIG_KEY, label }) as Record<string, unknown>;
+  const resolved = resolveSource(template, pool, { name: LLM_CONFIG_KEY, label, declared }) as Record<string, unknown>;
   return resolvedLayer(resolved["layer"], part, where === undefined ? null : where([]));
 }
 
@@ -539,6 +547,7 @@ export function invocationConfig(
  * @param options.label The authored site of a synthesized agent's `llm_config`, named instead of
  *   its path.
  * @param options.credentials The run's host key and header values.
+ * @param options.declared As `resolveLayers` takes it.
  * @returns The canonical config: no key or header value.
  * @throws {BindingError} A value breaks its tag (`binding.type`) or fails to resolve (its own
  *   code), or the resolved config is refused (`contract.input`). The message names the field,
@@ -551,9 +560,9 @@ export function callTimeConfig(
   template: Binding,
   pool: VariablePool,
   callTime: CallTimeLLM,
-  options: { label: string | null; credentials: HostConnection | null },
+  options: { label: string | null; credentials: HostConnection | null; declared?: DeclaredTypes | null },
 ): AgentConfig {
-  const { label, credentials } = options;
+  const { label, credentials, declared = null } = options;
   const path = callTime.path;
   const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
   const site = label || `node ${reprText(path)} llm_config`;
@@ -565,6 +574,7 @@ export function callTimeConfig(
   const [nodeLayer, flowLayer] = resolveLayers(template, pool, {
     nodeWhere: (field) => fieldWhere(site, field) + callsite,
     flowWhere: (field) => fieldWhere(flowSubject, field),
+    declared,
   });
   const parts = [
     ["node", nodeLayer, site, callsite],

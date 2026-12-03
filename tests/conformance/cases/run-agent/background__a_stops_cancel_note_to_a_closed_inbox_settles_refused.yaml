@@ -1,0 +1,57 @@
+# The host closes `m` before the run reads it. `chat` takes the queued `go`; its `build` call
+# (`background: {wait: 0}`, which never ends on its own) moves at once, and as `lookup` is called
+# the host stops the run. The engine records `run_stopped`; then `background_cancelled{why: stop}`
+# settles `build` `cancelled`, and its cancel note to the closed `m` is refused, so
+# `background_settled{outcome: cancelled, delivered: refused}` drops it, before the run lets go of
+# its log. A `host.stop`, so the case isn't swept.
+kind: run
+flow: |
+  id: bg
+  name: bg
+  llm_config: {provider: openai, model: gpt-5.5}
+  input:
+    m: !Inbox(Message)
+  nodes:
+    heard: {kind: call, call: take, input: {from: "${input.m}", take: all}}
+    chat:
+      kind: agent
+      input: {got: "${heard.output.events}"}
+      prompt: "heard ${got}"
+      tools: [build, lookup]
+      steer_inbox: ${input.m}
+      background_tools: true
+      output: !Optional(str)
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  tools:
+    build:
+      description: Build the project.
+      concurrency_safe: true
+      background: {wait: 0}
+      parameters: {type: object, properties: {}}
+      results:
+      - {return: built, ends: never}
+    lookup:
+      description: Look something up.
+      concurrency_safe: true
+      parameters: {type: object, properties: {}}
+      results:
+      - {return: found}
+  sends:
+  - {inbox: m, event: {role: user, parts: [{type: text, text: go}]}, hold: true}
+  - {close: m}
+  stop:
+    chat: {after: {tool_call: 2}}
+  models:
+    chat:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: tool_call, id: c1, name: build, arguments: {}}
+          - {type: tool_call, id: c2, name: lookup, arguments: {}}
+expect:
+  raises: {class: ConformanceStop, message: conformance stop}
+  trace: [[run_started, null, {effective_llm_by_static_path: {chat: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: r1}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {}}], [node_started, __start__], [pool_commit, __start__, {value: {m: {inbox: m}}}], [node_succeeded, __start__, {commit: 6}], [node_started, heard], [node_waiting, heard, {call_ids: [r1/heard], waits: [{call_id: r1/heard, inbox: m, mode: all, tool: take}]}], [run_waiting, null, {node_ids: [heard]}], [pool_commit, __start__, {key: __start__.m, value: {parts: [{text: go, type: text}], role: user}}], [inbox_closed, null, {inbox: m}], [node_woken, heard], [pool_commit, heard, {closed: true, events: [11], inbox: m}], [node_succeeded, heard, {commit: 14}], [node_started, chat], [node_step, chat, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {}, id: c1, name: build, type: tool_call}, {arguments: {}, id: c2, name: lookup, type: tool_call}], role: assistant}, purpose: chat, request_sha256: a4a7826b7b68ced0627d3a6cb509d6a216f0b5decb72ca2761a54b6034e3cab6, response_id: null, usage: null}}], [node_step, chat, {n: 2, step: {background: {attempt: 1, cancelled: false, handle: r1/chat/1/0, inbox: m, label: build 1, moved: at_once, owner: o1, tool: build}, call_id: c1, is_error: false, kind: tool_result, output: "Still running in the background as `build 1` (handle `r1/chat/1/0`, 0 s so far). You'll be told when it ends; don't poll it."}}], [run_stopped, null, {node_ids: [chat], reason: signal}], [background_cancelled, null, {handles: [r1/chat/1/0], why: stop}], [background_settled, null, {delivered: refused, handle: r1/chat/1/0, outcome: cancelled}]]

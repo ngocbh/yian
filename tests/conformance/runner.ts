@@ -601,7 +601,8 @@ function checkStop(stop: Value | undefined): void {
  * `cancel_background: true`, `interrupt(run, inbox, {cancelBackground: true})`), each optionally
  * with `after`, `{cancel_background}` items (`cancelBackground(run, inbox)`; with `handles`, the
  * run's yields by place in the log), `{complete, output}` or `{complete, error}` items, and
- * `{release, note}` items (`note` optional), optionally with `after`, and `{touch}` items (a file
+ * `{release, note}` items (`note` optional), optionally with `after`, `{hold_notes}` items, in a
+ * `resume` case optionally with `down: true`, `{release_notes}` items and `{touch}` items (a file
  * name the runner creates in the case's folder). Any item may say who makes it (`by`, a mapping).
  */
 function checkSends(value: Value | undefined, kind: Kind): void {
@@ -651,12 +652,13 @@ function checkSends(value: Value | undefined, kind: Kind): void {
       (fields === "complete,output" && completes) ||
       (fields === "complete,error" && completes && typeof (item as Case)["error"] === "string") ||
       (fields === "hold_notes" && (item as Case)["hold_notes"] === true) ||
+      (fields === "down,hold_notes" && (item as Case)["hold_notes"] === true && (item as Case)["down"] === true && kind === "resume") ||
       (fields === "release_notes" && (item as Case)["release_notes"] === true) ||
       (fields === "touch" && typeof (item as Case)["touch"] === "string" && /^(?!\.\.?$)[^\\/]+$/.test((item as Case)["touch"] as string)) ||
       (releases && (!Object.hasOwn(item as Case, "after") || isMapping((item as Case)["after"]))));
     if (!valid) {
       throw new Error(
-        "`host.sends` items are {inbox, event, after?|down?}, {close}, {withdraw, after? | sends?}, {interrupt, after?, until: now? | cancel_background: true?}, {cancel_background, handles?}, {complete, output | error}, {release, note?, after?}, {hold_notes: true}, {release_notes: true} or {touch: <file name>}, each with an optional `by` mapping; " +
+        "`host.sends` items are {inbox, event, after?|down?}, {close}, {withdraw, after? | sends?}, {interrupt, after?, until: now? | cancel_background: true?}, {cancel_background, handles?}, {complete, output | error}, {release, note?, after?}, {hold_notes: true, down?}, {release_notes: true} or {touch: <file name>}, each with an optional `by` mapping; " +
           "`hold: true` marks an item sent while the run waits that isn't followed by an advance",
       );
     }
@@ -3387,9 +3389,11 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
       scripted.abandon();
       // The stop ended the first run; aborted for good, it would stop each later advance at once.
       signal = {};
-      // The sends a host makes while the run is down.
+      // The sends, and the holds of notes, a host makes while the run is down.
       for (const item of get(spec, "sends", []) as Case[]) {
-        if (item["down"] === true) await send(log, item["inbox"] as string, item["event"], { env, by: get(item, "by", null) as Author | null });
+        if (item["down"] !== true) continue;
+        if (Object.hasOwn(item, "hold_notes")) await deliver(log, item, env);
+        else await send(log, item["inbox"] as string, item["event"], { env, by: get(item, "by", null) as Author | null });
       }
       events.length = 0;
       chunks.length = 0;
@@ -3423,7 +3427,8 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
   } finally {
     scripted.release();
   }
-  if (waitingSends && result?.status === "waiting") {
+  // A run that raised, a stop say, isn't waiting: its result is the advance's before the raise.
+  if (waitingSends && result?.status === "waiting" && !Object.hasOwn(caught, "raises")) {
     throw new CaseFailure("the run is still waiting after host.sends ran out");
   }
   // A call past a script's end is the case's own error, whatever it made differ.
@@ -3588,8 +3593,9 @@ function goldenLog(log: string, ctx: CaseContext): void {
  * Throw a `CaseFailure` naming the first invariant the run log at `log` breaks (`at` says where in
  * a crash sweep): at every prefix, at most the segment's `num_workers` nodes are in flight (1 when
  * 0; a waiting node isn't, nor a woken TOOL node); no record follows the run's terminal outcome;
- * after a `run_stopped` only node steps, and the stop's `background_cancelled` and the cancel notes
- * it owes, until a `run_resumed`; `inspectRun` with the flow reads a
+ * after a `run_stopped` only node steps, the stop's `background_cancelled`, and the cancel notes it
+ * owes or the refused settle or a hold's withdraw of them, until a `run_resumed`; `inspectRun` with
+ * the flow reads a
  * replay's status, in-flight nodes, crashed counts, failure, waits and unread sends, and the log's
  * run id, schema, flow fingerprint and last seq, and without it the same except in its one blind
  * corner (nothing in flight, a node still ready, and END succeeded or proved unreachable); a finished
@@ -3617,20 +3623,35 @@ async function checkInvariants(
   const inFlight = new Set<string>();
   let workers = 1;
   let stopped = false;
+  // The stop's `background_cancelled`, the calls it cancelled, and the seqs of their cancel notes.
   let stopCancel: number | null = null;
+  let stopHandles = new Set<string>();
+  const stopNotes = new Set<number>();
   envelopes.forEach(({ kind, payload }, seq) => {
     const stopsCalls = kind === "background_cancelled" && payload["why"] === "stop";
     const owed = (payload["background"] as JsonObject | undefined)?.["again"];
     const noted = kind === "pool_commit" && stopCancel !== null && owed !== undefined && Number(owed) === stopCancel;
-    if (stopped && kind !== "node_step" && kind !== "run_resumed" && !stopsCalls && !noted) {
+    // A closed steer inbox refuses a stop's cancel note, which a refused settle drops; a hold
+    // started after it landed withdraws it.
+    const refused =
+      kind === "background_settled" && payload["outcome"] === "cancelled" && payload["delivered"] === "refused" && stopHandles.has(payload["handle"] as string);
+    const withdrawn = kind === "inbox_withdrawn" ? (payload["events"] as unknown[]).map(Number) : [];
+    const withheld = withdrawn.length > 0 && withdrawn.every((event) => stopNotes.has(event));
+    if (stopped && kind !== "node_step" && kind !== "run_resumed" && !stopsCalls && !noted && !refused && !withheld) {
       fail(`record ${seq} (${kind}) follows a run_stopped`);
     }
-    if (stopped && stopsCalls) stopCancel = seq;
+    if (stopped && stopsCalls) {
+      stopCancel = seq;
+      stopHandles = new Set(payload["handles"] as string[]);
+    }
+    if (noted) stopNotes.add(seq);
     if (kind === "run_started" || kind === "run_resumed") {
       workers = Math.max(1, Number(payload["num_workers"]));
       inFlight.clear();
       stopped = false;
       stopCancel = null;
+      stopHandles = new Set();
+      stopNotes.clear();
     }
     if (kind === "run_stopped") stopped = true;
     if (kind === "node_started") inFlight.add(payload["node_id"] as string);

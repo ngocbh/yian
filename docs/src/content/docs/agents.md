@@ -384,6 +384,10 @@ The file uses the `mcpServers` format other MCP clients use:
   environment variable, `${VAR:-default}` gives a fallback, and `$$` is a literal `$`. An unset
   variable with no fallback is an error, so keep tokens in the environment, not the file.
 - A stdio server gets only a minimal environment (`PATH`, `HOME` and a few more) plus its `env`.
+- On Linux and macOS, if the process that started a stdio server dies, even by `kill -9`, a
+  watcher sends the server's process group SIGTERM and, 2 s later, SIGKILL. The watcher needs
+  `/bin/sh`; without it, yian warns once and the server runs unwatched. It can't reach a process
+  the server started in its own session or process group (`setsid`).
 - A result's text that holds half a character, as text cut inside an emoji does, reaches the model
   with `�` in its place. Structured content that isn't a yian value is reported as a failed call.
 - A server starts when the flow names it: a grant of `github` or `{github: [search]}`, or a TOOL

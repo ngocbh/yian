@@ -689,6 +689,8 @@ export interface BackgroundCallFacts extends BackgroundCallView, ListedBackgroun
    * (`claimed`), or its end came (`ended`); `null` for any other.
    */
   readonly claim: "free" | "claimed" | "ended" | null;
+  /** Whether a cancel settled it and the note that cancel owes hasn't gone, so a claimer's result may show the cancel instead. */
+  readonly cancelNoteOwed: boolean;
 }
 
 /** How an adopted call ended, in the text the agent rendered for it, or its owner's when its time limit stopped it. */
@@ -706,10 +708,10 @@ export interface ClaimedEnd {
   readonly text: string;
 }
 
-/** A background call's end a call's result shows. */
+/** A background call's end a call's result shows: how it ended, or that a cancel whose note it owes ended it. */
 export interface ShownEnd {
   readonly handle: string;
-  readonly outcome: CallEnd["outcome"];
+  readonly outcome: CallEnd["outcome"] | "cancelled";
 }
 
 /** A call whose yield committed: its facts, its end, and how to abort it. */

@@ -802,11 +802,44 @@ test("the calls open just before a seq: yielded before it, and settled after it 
 const claimerStep = (shows: unknown, fields: JsonObject = {}): JsonObject =>
   ({ kind: "tool_result", call_id: "c2", started_at: FIXED_AT, output: "read: ok", is_error: false, shows, ...fields }) as JsonObject;
 
+test("a claimer's result that shows a cancel pays the cancel note the call owes; the run refuses it for a call that owes none", () => {
+  const { log, state } = withOpenHandle();
+  const cancel = (why: "host" | "model") => prepareDelivery(state, { kind: "background_cancel", inbox: "m", why }) as PreparedTransition;
+  const shows = claimerStep([{ handle: H, outcome: "cancelled" }]);
+  const cancelled = cancel("host");
+  commitPrepared(log, state, cancelled);
+  // Showing it as done, though cancelled, is refused, as for any call that isn't open.
+  expect(() => prepareNodeStep(state, "chat", claimerStep([{ handle: H, outcome: "done" }]))).toThrow(`a tool_result shows background call '${H}', which isn't open`);
+  commitPrepared(log, state, prepareNodeStep(state, "chat", shows));
+  expect(state.background.calls.get(H)).toMatchObject({ state: "settled", outcome: "cancelled", delivered: "shown", owed: [], settledAt: cancelled.expectedSequence });
+  // Paid, the note owes nothing more: neither a second show nor the note itself.
+  expect(() => prepareNodeStep(state, "chat", shows)).toThrow(`a tool_result shows background call '${H}' cancelled, which owes no cancel note`);
+  const note = thrown(() => prepareSend(state, "m", NOTE, `background:${H}:cancelled`, BY, { handle: H, again: cancelled.expectedSequence })) as DeliveryRefused;
+  expect(note.reason).toBe("settled");
+  const records = readRunLog(log.path);
+  expect(replayRecords(new RunState(state.flow), records, { growBuilder: buildGrow }).background).toEqual(state.background);
+  const scan = emptyRunScan();
+  for (const envelope of records) foldRunScan(scan, envelope);
+  expect(scan.background).toEqual(state.background);
+  // The model's own cancel owes no note, so its cancel can't be shown; the fold skips such a show.
+  const own = withOpenHandle();
+  commitPrepared(own.log, own.state, prepareDelivery(own.state, { kind: "background_cancel", inbox: "m", why: "model" }) as PreparedTransition);
+  expect(() => prepareNodeStep(own.state, "chat", shows)).toThrow(`a tool_result shows background call '${H}' cancelled, which owes no cancel note`);
+  const b = mapWithOpen(H);
+  applyBackgroundRecord(b, { seq: 20, record: new BackgroundCancelledRecord({ inbox: "m", handles: [H], why: "model" }) });
+  applyBackgroundRecord(b, { seq: 30, record: new NodeStepRecord("chat", 3, shows) });
+  expect(b.calls.get(H)).toMatchObject({ delivered: "none", owed: [] });
+  const open = mapWithOpen(H);
+  applyBackgroundRecord(open, { seq: 30, record: new NodeStepRecord("chat", 3, shows) });
+  expect(open.calls.get(H)!.state).toBe("open");
+});
+
 test("a claimer's result settles each call it shows shown; the run refuses one that is no open call of its inbox, or shows no end", () => {
   const { log, state } = withOpenHandle();
   const refusals: [JsonObject, string][] = [
     [claimerStep([{ handle: H, outcome: null }]), "a shown call has ended: its outcome can't be null"],
-    [claimerStep([{ handle: H, outcome: "cancelled" }]), "a shown call's outcome must be one of done, failed, timed_out"],
+    [claimerStep([{ handle: H, outcome: "lost" }]), "a shown call's outcome must be one of done, failed, timed_out, cancelled"],
+    [claimerStep([{ handle: H, outcome: "cancelled" }]), `a tool_result shows background call '${H}' cancelled, which owes no cancel note`],
     [claimerStep([]), "a tool_result's shows must be a non-empty list of {handle, outcome}"],
     [claimerStep([{ handle: H }]), "a tool_result's shows must be a non-empty list of {handle, outcome}"],
     [claimerStep([{ handle: H, outcome: "done" }, { handle: H, outcome: "done" }]), "a tool_result shows each call once"],

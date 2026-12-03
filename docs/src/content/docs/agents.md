@@ -623,8 +623,9 @@ output: ${turns.output.said}
     Named calls that have ended return their whole results at once, read from the log, with the
     others still running listed. A call it can't wait on, as one that runs in another process or
     that another agent's wait waits on, is named with why, and the wait still waits: its note
-    comes as a new message. One a cancel ends while it waits reads that it was cancelled. An
-    interrupt ends it as it ends any call.
+    comes as a new message. A call the host cancels while it waits shows ``… was cancelled after
+    40 s: the host cancelled it.`` in place of its cancel note. An interrupt or a stop ends the
+    wait as it ends any call, so a call it cancels gets its cancel note.
   - `background_cancel(handle)` cancels the call: `Cancelled build 1.`, or how it ended when it
     already had.
 
@@ -681,7 +682,7 @@ background**:
   after 40 s: the host cancelled it.`` (or `an interrupt cancelled it`). It joins the agent's next
   model call and starts none. A call that interrupt's reply was still moving is cancelled as it
   moves, with no note: the model reads `Cancelled by the interrupt after 3 s.` as its result. The
-  model's own `background_cancel` sends none either.
+  model's own `background_cancel` sends none either, nor a cancel a `background_wait` showed.
 - A host stop settles the calls still running `cancelled`, each with a quiet cancel note, `… was
   cancelled after 40 s: the run was stopped.`, which the stopped agent reads as the run resumes. The
   run's end (success, failure or cancel) settles them `cancelled` with no note, since no agent is

@@ -156,6 +156,7 @@ import {
   cancelledSince,
   openOnInbox,
   openOnInboxAt,
+  owesCancelNote,
 } from "./runtime/background.ts";
 import { leasePath } from "./runtime/background_lease.ts";
 import {
@@ -490,9 +491,10 @@ export interface BackgroundCallInfo {
   /** When it started, in epoch milliseconds. */
   readonly startedAt: number;
   /**
-   * `open` until it settles; then `owed` while a note of it is owed (a hold withheld it, or it
-   * ended while held), `held` once a held end went after all, or once the run ended with a note of
-   * it still owed, which can never go now; `withdrawn` when a host took its end; else `settled`.
+   * `open` until it settles; then `owed` while a note of it is owed (a hold withheld it, it ended
+   * while held, or a cancel's note to it hasn't gone), `held` once a held end went after all, or
+   * once the run ended with a note of it still owed, a cancel note included, which can never go
+   * now; `withdrawn` when a host took its end; else `settled`.
    */
   readonly state: "open" | "owed" | "held" | "withdrawn" | "settled";
   /** How it ended; `null` while open. */
@@ -757,7 +759,7 @@ function segmentBackground(
         const adopted = owner.adopted(handle);
         const here = adopted !== null;
         const live = { here, progress: adopted?.progress() ?? null, held: here && owner.held(), claim: owner.claimState(handle) };
-        return { handle, tool, label, node, owner: id, startedAt, state: at, outcome, delivered, ...live };
+        return { handle, tool, label, node, owner: id, startedAt, state: at, outcome, delivered, cancelNoteOwed: owesCancelNote(call), ...live };
       }),
     result: (handle) => settledResult(key, state.background.calls.get(handle)),
     openAt: (inbox, seq) => openOnInboxAt(state.background, inbox, seq),

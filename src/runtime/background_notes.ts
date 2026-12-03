@@ -92,9 +92,18 @@ const CANCELLED: Readonly<Partial<Record<BackgroundCancelWhy, string>>> = {
 };
 
 /**
+ * Return what the agent reads of `call`, which `why` cancelled at `now` (the run's clock; `null`
+ * when unknown, which leaves out how long it ran): how long it ran, and who or what cancelled it,
+ * for a host, an interrupt or a stop.
+ */
+export function cancelText(call: Pick<AdoptedCall, "label" | "handle" | "startedAt">, why: BackgroundCancelWhy, now: number | null): string {
+  const by = CANCELLED[why];
+  return `${call.label} (handle \`${call.handle}\`) was cancelled${ranFor(call, now)}${by === undefined ? "" : `: ${by}`}.`;
+}
+
+/**
  * Return the quiet note of `call`, which a host, an interrupt or a stop (`why`) cancelled at `now`
- * (the run's clock; `null` when unknown, which leaves out how long it ran): an action of the tool
- * `background` signed by its label, cut as a running note is.
+ * (`cancelText`): an action of the tool `background` signed by its label, cut as a running note is.
  */
 export function cancelNote(
   call: Pick<AdoptedCall, "label" | "handle" | "tool" | "startedAt">,
@@ -102,8 +111,7 @@ export function cancelNote(
   now: number | null,
   limits: Cut,
 ): object {
-  const text = `${call.label} (handle \`${call.handle}\`) was cancelled${ranFor(call, now)}: ${CANCELLED[why] ?? why}.`;
-  return runningNote(call, text, true, limits);
+  return runningNote(call, cancelText(call, why, now), true, limits);
 }
 
 /** ` after <n> s`, how long `call` ran until `now`, in whole seconds; empty when `now` is `null`. */

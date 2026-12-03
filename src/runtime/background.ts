@@ -283,8 +283,16 @@ export function yieldFacts(step: Readonly<JsonObject>): YieldFacts {
   return { handle, inbox, tool, label, owner, moved: moved as BackgroundMove, attempt, cancelled, startedAt };
 }
 
-/** The outcomes of a call whose end a claimer's result may show: one that ran to its end. */
-const SHOWN_OUTCOMES: readonly BackgroundOutcome[] = ["done", "failed", "timed_out"];
+/**
+ * The outcomes of a call whose end a claimer's result may show: one that ran to its end, or a
+ * cancel whose note the call still owes (`owesCancelNote`).
+ */
+const SHOWN_OUTCOMES: readonly BackgroundOutcome[] = ["done", "failed", "timed_out", "cancelled"];
+
+/** Whether `call` was cancelled and still owes the note its cancel owes, under the cancel's seq. */
+export function owesCancelNote(call: BackgroundCall): boolean {
+  return call.outcome === "cancelled" && call.settledAt !== null && call.owed.includes(call.settledAt);
+}
 
 /**
  * Return the ends the claimer's `step` (a `tool_result` with `shows`) shows: `shows` a non-empty
@@ -361,7 +369,8 @@ function openedBy(seq: number, record: RunRecord): BackgroundCall | null {
  * `cancelled` when it was cancelled as it moved; an end note's send settles its open call `note`
  * (its result stays in the send, at `settledAt`), as a `background_settled` settles it as that
  * says (its result stays there), and a claimer's `tool_result` settles each open call it shows
- * `shown` (its output at `settledAt`); a note a call sends while it runs counts. A withdraw by a call's
+ * `shown` (its output at `settledAt`), or pays the cancel note of a cancelled call it shows; a note
+ * a call sends while it runs counts. A withdraw by a call's
  * own `by` makes the note it takes owed, as a held end's settle is, unless the call was cancelled
  * and it isn't the cancel note; any other that takes the send of its end leaves it `withdrawn`. A
  * `background_cancelled` settles each call it names `cancelled`, as an `interrupted` that cancels
@@ -460,7 +469,13 @@ export function applyBackgroundRecord(b: BackgroundState, envelope: { readonly s
     }
     for (const { handle, outcome } of ends) {
       const call = b.calls.get(handle);
-      if (call?.state === "open") Object.assign(call, { state: "settled", outcome, delivered: "shown", settledAt: seq });
+      if (call === undefined) continue;
+      if (outcome !== "cancelled") {
+        if (call.state === "open") Object.assign(call, { state: "settled", outcome, delivered: "shown", settledAt: seq });
+      } else if (owesCancelNote(call)) {
+        // The result showed the cancel, so its note doesn't go.
+        Object.assign(call, { delivered: "shown", owed: call.owed.filter((owed) => owed !== call.settledAt) });
+      }
     }
     return;
   }

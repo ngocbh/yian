@@ -96,6 +96,7 @@ import {
   BackgroundState,
   backgroundSendRefusal,
   openOnInbox,
+  owesCancelNote,
   settleAtEnd,
   shownEnds,
   yieldFacts,
@@ -5037,7 +5038,8 @@ function steerInboxOf(state: RunState, nodeId: string): string | undefined {
 /**
  * Require a claimer's `tool_result`, whose `shows` settles background calls `shown`, to be written
  * by a running node that lets its tools run in the background, in the shape `shownEnds` reads, each
- * call it shows open and of the steer inbox the state knows the node reads.
+ * call it shows open, or cancelled and owing its cancel note, and of the steer inbox the state knows
+ * the node reads.
  */
 function validateShowsStep(state: RunState, nodeId: string, step: Readonly<JsonObject>, idle: boolean): void {
   if (!state.flow.nodes.get(nodeId)!.allowsBackgroundTools()) {
@@ -5048,10 +5050,12 @@ function validateShowsStep(state: RunState, nodeId: string, step: Readonly<JsonO
   // has none it knows, so the check can't refuse its showing another inbox's call; the live loop
   // claims only calls of the agent's own inbox.
   const reads = steerInboxOf(state, nodeId);
-  for (const { handle } of shownEnds(step)) {
+  for (const { handle, outcome } of shownEnds(step)) {
     const call = state.background.calls.get(handle);
     const shows = `a tool_result shows background call ${reprText(handle)}`;
-    if (call?.state !== "open") throw new YianRangeError(`${shows}, which isn't open`);
+    if (outcome === "cancelled") {
+      if (call === undefined || !owesCancelNote(call)) throw new YianRangeError(`${shows} cancelled, which owes no cancel note`);
+    } else if (call?.state !== "open") throw new YianRangeError(`${shows}, which isn't open`);
     if (reads !== undefined && call.inbox !== reads) {
       throw new YianRangeError(`${shows} of inbox ${reprText(call.inbox)}; node ${reprText(nodeId)} reads ${reprText(reads)}`);
     }

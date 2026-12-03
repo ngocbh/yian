@@ -210,7 +210,8 @@ export class OwedNotes {
     for (const [seq, sent] of this.#owed) if (sent.call.handle === call.handle) this.#owed.delete(seq);
     try {
       const { seq } = await this.#ports.send({ kind: "background_settled", handle: call.handle, outcome, delivered: "refused", result: null });
-      this.#ports.tell(call, { kind: "refused", quiet: false, seq: seq!, outcome });
+      // A cancel note, like the cancel, is quiet.
+      this.#ports.tell(call, { kind: "refused", quiet: outcome === "cancelled", seq: seq!, outcome });
     } catch (error) {
       if (!isMoot(error)) this.#ports.warn(`background call ${call.label} (handle ${reprText(call.handle)}) wasn't settled refused`, error);
     }

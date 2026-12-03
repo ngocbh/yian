@@ -38,7 +38,7 @@ import { isList, jsTypeName } from "../typesys/values.ts";
 import { defaultRunId } from "../typesys/seeding.ts";
 import type { BackgroundCall, BackgroundState } from "./background.ts";
 import { fileLease, freeLeases, type Lease, leasePath } from "./background_lease.ts";
-import { cancelNote, type EndNote, endNote, type NoteLimits, runningNote, timedOutEnd } from "./background_notes.ts";
+import { cancelNote, cancelText, type EndNote, endNote, type NoteLimits, runningNote, timedOutEnd } from "./background_notes.ts";
 import { isMoot, type NoteCall, OwedNotes, refusedNote, type Sent, type Told, warnsOf } from "./background_owed.ts";
 import { type LooseCall, type ReconcilePorts, reconcile } from "./background_reconcile.ts";
 import { LogWatch } from "./background_watch.ts";
@@ -157,6 +157,10 @@ export interface CancelNoteRun {
 interface NoteKeeper {
   /** The run's clock now, in epoch milliseconds. */
   now(): number;
+  /** The id of the call whose claim on `handle` stands in this process, or `null`. */
+  claimer(handle: string): string | null;
+  /** Hold `sent`, owed under `seq`, until the claim of `claimer` lapses: then it goes unless that call's result showed the cancel. */
+  awaitClaim(claimer: string, seq: number, sent: Sent): void;
   /** Whether a host's hold keeps the log's notes. */
   held(): boolean;
   /** Keep `sent`, sent at `seq`, as maybe unread, and tell the host. */
@@ -239,21 +243,29 @@ export class BackgroundOwners {
    * path) that the record at `seq` cancelled and owes one for (`background`, the run's calls after
    * it): a host's, an interrupt's or a stop's cancel. Each is `cancelNote`, timed by the run's clock
    * where this process has the log's owner, else by the owner's timers, and keyed
-   * `background:<handle>:cancelled` by the call's tool: a send of the note owed under `seq`. That
-   * owner keeps it, so a later hold withholds it, and tells its host; while a hold of it stands, the
-   * note is owed there instead, goes at the release, and the host hears `held`. A refused note
-   * follows `refusedNote`: one that can never go settles the call `refused`, which drops it; any
-   * other stays owed, for a reconcile. Never throws: a failed append is warned of, and stops the rest.
+   * `background:<handle>:cancelled` by the call's tool: a send of the note owed under `seq`.
+   * This process's owner of the log keeps it, so a later hold withholds it, and tells its host;
+   * while a claim on the call stands there, the note waits for the claim to lapse, and goes only if
+   * the claimer's result didn't show the cancel; while a hold stands there, the note is owed instead,
+   * goes at the release, and the host hears `held`. A refused note follows `refusedNote`: one that
+   * can never go settles the call `refused`, which drops it; any other stays owed, for a reconcile.
+   * Never throws: a failed append is warned of, and stops the rest.
    */
   sendCancelNotes(key: string, background: BackgroundState, seq: number, run: CancelNoteRun): void {
     const due = [...background.calls.values()].filter((call) => call.outcome === "cancelled" && call.settledAt === seq && call.owed.includes(seq));
     if (due.length === 0) return;
     const warn = (what: string, error: unknown) => warnOf(this.#ports.warn, what, error);
-    // With no owner of the log here, nothing holds, keeps or hears its notes.
-    const keeper: NoteKeeper = this.#logs.get(key)?.keeper() ?? { now: () => this.timers.now(), held: () => false, keep() {}, owe() {}, tell() {}, warn };
+    // With no owner of the log here, nothing claims, holds, keeps or hears its notes.
+    const none: NoteKeeper = { now: () => this.timers.now(), claimer: () => null, awaitClaim() {}, held: () => false, keep() {}, owe() {}, tell() {}, warn };
+    const keeper = this.#logs.get(key)?.keeper() ?? none;
     const now = keeper.now();
     for (const call of due) {
       const sent: Sent = { call, event: cancelNote(call, call.why!, now, run.limits), kind: "end", quiet: true, outcome: "cancelled" };
+      const claimer = keeper.claimer(call.handle);
+      if (claimer !== null) {
+        keeper.awaitClaim(claimer, seq, sent);
+        continue;
+      }
       if (keeper.held()) {
         keeper.owe(seq, sent, call);
         continue;
@@ -271,7 +283,7 @@ export class BackgroundOwners {
           if (how !== "moot" && warnsOf(error)) keeper.warn(`${named}'s cancel note was refused`, error);
           if (how !== "refuse") continue;
           const settled = run.append({ kind: "background_settled", handle: call.handle, outcome: "cancelled", delivered: "refused", result: null })!;
-          keeper.tell(call, { kind: "refused", quiet: false, seq: settled, outcome: "cancelled" });
+          keeper.tell(call, { kind: "refused", quiet: true, seq: settled, outcome: "cancelled" });
           continue;
         }
         keeper.keep(at, sent);
@@ -382,6 +394,8 @@ export class LogOwner {
   readonly #warned = new Set<string>();
   /** The live calls a record cancelled, whose ends the run would refuse. */
   readonly #cancelled = new Set<string>();
+  /** By handle, the cancel notes that wait for a claim in this process to lapse, and the seq each is owed under. */
+  readonly #claimNotes = new Map<string, { readonly claimer: string; readonly seq: number; readonly sent: Sent }>();
   /** The notes this owner sent that may be unread, and those it owes. */
   readonly #notes: OwedNotes;
   /** Aborted, with a `BackgroundDetached`, once this process detached from the run's calls. */
@@ -481,7 +495,7 @@ export class LogOwner {
    * warned of.
    */
   #letGo(): void {
-    if (this.#lease === null || this.#claims.size > 0 || this.#notes.owes()) return;
+    if (this.#lease === null || this.#claims.size > 0 || this.#notes.owes() || this.#claimNotes.size > 0) return;
     for (const handle of this.#live.keys()) if (!this.#cancelled.has(handle)) return;
     const lease = this.#lease;
     this.#lease = null;
@@ -651,7 +665,9 @@ export class LogOwner {
     for (const call of background.calls.values()) {
       const mine = call.owner === this.#id;
       if (call.state === "open" && (mine ? this.adopted(call.handle) === null : isFree(call.owner))) loose.push({ kind: "pick_up", call });
-      else if (call.owed.length > 0 && (mine ? !this.#notes.owes(call.owed) : isFree(call.owner))) loose.push({ kind: "owed", call });
+      else if (call.owed.length > 0 && (mine ? !this.#notes.owes(call.owed) && !this.#claimNotes.has(call.handle) : isFree(call.owner))) {
+        loose.push({ kind: "owed", call });
+      }
     }
     return loose;
   }
@@ -721,8 +737,9 @@ export class LogOwner {
   }
 
   /**
-   * Abort `call`, which a record cancelled as `why` says, once, and wait no longer for its end; forget
-   * the notes of it this owner owes or may withhold, since only the cancel's own note follows it.
+   * Abort `call`, which a record cancelled as `why` says, once, and wait no longer for its end;
+   * forget the notes of it this owner owes or may withhold, since only the cancel's own note follows
+   * it. Its claims get the cancel note's text (`cancelText`), timed by the run's clock.
    */
   #cancel(call: AdoptedCall, why: BackgroundCancelWhy): void {
     if (this.#cancelled.has(call.handle)) return;
@@ -731,7 +748,10 @@ export class LogOwner {
     const live = this.#live.get(call.handle);
     live?.stopped.resolve(null);
     // A claim whose end came already keeps it.
-    for (const claimed of live?.claimed ?? []) claimed.resolve({ outcome: "cancelled", text: `${call.label} (handle \`${call.handle}\`) was cancelled.` });
+    if (live !== undefined && live.claimed.length > 0) {
+      const text = cancelText(call, why, this.#segment.scheduler.now());
+      for (const claimed of live.claimed) claimed.resolve({ outcome: "cancelled", text });
+    }
     this.#notes.forgetCall(call.handle);
     this.#letGo();
   }
@@ -777,6 +797,49 @@ export class LogOwner {
       live.claim = null;
       claim.shown.resolve(shown.includes(live.call.handle));
     }
+    for (const [handle, waiting] of this.#claimNotes) {
+      if (waiting.claimer !== claimer) continue;
+      this.#claimNotes.delete(handle);
+      // A result that showed the cancel paid its note.
+      if (shown.includes(handle)) continue;
+      const sending: Promise<void> = this.#sendCancel(waiting.seq, waiting.sent).finally(() => {
+        this.#ending.delete(sending);
+        this.#letGo();
+      });
+      this.#ending.add(sending);
+    }
+    this.#letGo();
+  }
+
+  /**
+   * Send `sent`, the cancel note owed under `seq`, now that the claim that held it lapsed unshown,
+   * as `BackgroundOwners.sendCancelNotes` sends one: owed while a hold stands, kept once it lands,
+   * and a refusal following `refusedNote`. Never rejects.
+   */
+  async #sendCancel(seq: number, sent: Sent): Promise<void> {
+    const { call } = sent;
+    if (this.held()) {
+      this.#notes.owe(seq, { ...sent, first: seq });
+      return this.#tell(call, { kind: "held", quiet: true, seq, outcome: "cancelled" });
+    }
+    const named = `background call ${call.label} (handle ${reprText(call.handle)})`;
+    let at: number;
+    try {
+      at = (await this.#send(this.#sendOp(call, sent.event, `background:${call.handle}:cancelled`, { handle: call.handle, again: seq }))).seq!;
+    } catch (error) {
+      const how = refusedNote(error, true);
+      if (how === "moot") return;
+      if (warnsOf(error)) this.#warn(`${named}'s cancel note ${error instanceof DeliveryRefused ? "was refused" : "wasn't sent"}`, error);
+      if (how !== "refuse") return;
+      try {
+        const { seq: settled } = await this.#send({ kind: "background_settled", handle: call.handle, outcome: "cancelled", delivered: "refused", result: null });
+        this.#tell(call, { kind: "refused", quiet: true, seq: settled!, outcome: "cancelled" });
+      } catch (refusal) {
+        if (!isMoot(refusal)) this.#warn(`${named} wasn't settled refused`, refusal);
+      }
+      return;
+    }
+    await this.#notes.landed(at, sent);
   }
 
   /**
@@ -804,6 +867,8 @@ export class LogOwner {
   keeper(): NoteKeeper {
     return {
       now: () => this.#segment.scheduler.now(),
+      claimer: (handle) => this.#live.get(handle)?.claim?.claimer ?? null,
+      awaitClaim: (claimer, seq, sent) => void this.#claimNotes.set(sent.call.handle, { claimer, seq, sent }),
       held: () => this.held(),
       keep: (seq, sent) => {
         this.#notes.keep(seq, sent);
@@ -848,6 +913,7 @@ export class LogOwner {
       live.claim?.shown.resolve(false);
     }
     this.#notes.forget();
+    this.#claimNotes.clear();
     await this.settledAll();
     this.#claims.clear();
     this.#letGo();

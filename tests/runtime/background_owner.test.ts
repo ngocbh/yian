@@ -721,7 +721,7 @@ test.each<[DeliveryRefusal | "error", string[], string[]]>([
   const calls = refusal === "error" ? 1 : 2;
   expect(ops.map((op): string => op.kind)).toEqual(appended.flatMap((kind) => Array<string>(calls).fill(kind)));
   if (appended.length > 0) expect(ops[0]).toEqual({ kind: "background_settled", handle: H, outcome: "cancelled", delivered: "refused", result: null });
-  expect(heard.map((note) => [note.kind, note.quiet, note.outcome])).toEqual(appended.length > 0 ? [["refused", false, "cancelled"], ["refused", false, "cancelled"]] : []);
+  expect(heard.map((note) => [note.kind, note.quiet, note.outcome])).toEqual(appended.length > 0 ? [["refused", true, "cancelled"], ["refused", true, "cancelled"]] : []);
   expect(warned).toEqual(refusal === "error" ? warns : warns.flatMap((each) => [each, each.replaceAll("build 1", "build 2").replace("r/chat/1/0", "r/chat/1/1")]));
 });
 

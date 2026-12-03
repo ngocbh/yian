@@ -198,7 +198,7 @@ function sendOwed(call: BackgroundCall, ports: ReconcilePorts, owner: ReconcileO
       if (how !== "moot" && warnsOf(error)) owner.warn(`background call ${call.label} (handle ${reprText(call.handle)})'s owed note wasn't sent`, error);
       if (how !== "refuse") continue;
       const settled = ports.append({ kind: "background_settled", handle: call.handle, outcome, delivered: "refused", result: null })!;
-      return owner.tell(call, { kind: "refused", quiet: false, seq: settled, outcome });
+      return owner.tell(call, { kind: "refused", quiet: outcome === "cancelled", seq: settled, outcome });
     }
     owner.notes.keep(again, sent);
     owner.tell(call, { kind: sent.kind, quiet: sent.quiet, seq: again, outcome: sent.outcome });

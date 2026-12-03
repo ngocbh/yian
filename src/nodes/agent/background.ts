@@ -118,10 +118,11 @@ const UNCLAIMED = {
 /**
  * What `background_wait` reads. For calls `args.handles` names that have ended, each one's whole
  * result, from the log, at once, then each named call still running. Else it claims each call it
- * may (by default of all the agent's open calls) and returns at the first end, which it shows, at a
- * steer, or after `args.seconds`, at most `YIAN_BACKGROUND_MAX_WAIT_SECONDS`, the default; with
- * nothing to claim it waits all the same, since the calls' notes come as steers. It says why it
- * claims the others. An interrupt or a stop rejects with its abort.
+ * may (by default of all the agent's open calls) and returns at the first end, which it shows, a
+ * host's cancel among them, at a steer, or after `args.seconds`, at most
+ * `YIAN_BACKGROUND_MAX_WAIT_SECONDS`, the default; with nothing to claim it waits all the same,
+ * since the calls' notes come as steers. It says why it claims the others. An interrupt or a stop
+ * rejects with its abort, a cancel it made included.
  *
  * @throws ReportedToolError for arguments it refuses, or a handle of none of the agent's calls.
  */
@@ -176,8 +177,9 @@ async function waitBuiltin(
       const still = running.length === 0 ? [] : [`Still running after ${seconds} s: ${running.map((call) => call.label).join(", ")}.`];
       return [...still, ...unclaimed].join("\n");
     }
-    // A cancelled call's end can't be shown: the cancel settled it.
-    if (first.end.outcome !== "cancelled") first.claim.show();
+    // An interrupt or a stop that cancelled it ends the wait too, which shows nothing: its note goes.
+    if (first.end.outcome === "cancelled") for (const signal of [ports.interrupted, ports.signal]) if (signal.aborted) throw signal.reason;
+    first.claim.show();
     return first.end.text;
   } finally {
     done.abort();
@@ -245,13 +247,16 @@ export function backgroundCallsOf(ctx: AgentRunContext, claimer: string): CallCl
       // Once this call settled or moved, its result is written: a show comes too late to count.
       const show = () => {
         if (end === null) throw new YianRangeError("show() comes after the call has ended");
-        if (end.outcome === "cancelled") throw new YianRangeError("the call was cancelled, so its end can't be shown");
         if (!settled && !shown.some((each) => each.handle === handle)) shown.push({ handle, outcome: end.outcome });
       };
       return { ended, show };
     },
-    // A call a record settled meanwhile, a cancel say, can't be shown.
-    shows: () => shown.filter((each) => background.calls(inbox).some((call) => call.handle === each.handle && call.state === "open")),
+    // An end shows while its call is open; a cancel while its note is owed. A call a cancel settled
+    // after its end came shows nothing, nor a cancel whose note went meanwhile.
+    shows: () =>
+      shown.filter((each) =>
+        background.calls(inbox).some((call) => call.handle === each.handle && (each.outcome === "cancelled" ? call.cancelNoteOwed : call.state === "open")),
+      ),
     settle: (written) => {
       settled = true;
       background.lapse(claimer, written.map((each) => each.handle));

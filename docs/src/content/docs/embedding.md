@@ -197,7 +197,7 @@ layer's.
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
-| `background` | none | `{people, reserved, signers, onNote}`: the names a background call's label may not read as (default `["the user"]`); label stems kept for the tools named, as `{shell: ["terminal_run"]}` (see [Background calls](/agents/#background-calls)); `signers()`, read at each call's move, which gives the labels others sign the run's inboxes with now, such as its [child runs'](#child-flows) (`owner.signers()`), which a call's label avoids as it does another call's (one that throws or gives anything but a list of text is warned of, and the call's label then avoids none; like `people`, it holds for the `runFlow` or `advance` call that passes it); and `onNote(note)`, called in this process as `{log, handle, kind, quiet, seq, outcome}` once a call's end note lands (`end`), a note it sent while it ran lands (`note`, with `quiet` and no `outcome`), it ended while you [held notes](#hold-background-notes) (`held`), the run refused its end note (`refused`; for both, the seq of the `background_settled` that settled it), or your `withdraw` took one of its notes (`taken`), so you can `advance` a run you don't drive. A cancel note this process sends is an `end` with `outcome: "cancelled"` and `quiet: true` (`held` with the cancel's seq, while you hold notes). yian never moves a waiting run itself. A note that lands while this process moves the run steers it instead, and an `advance` from `onNote` then throws `RunBusyError`. A promise `onNote` returns that rejects is warned of. The last `onNote` given for the run wins, an `advance` that leaves it out keeps it, and `null` clears it. `advance` takes it too. Never recorded |
+| `background` | none | `{people, reserved, signers, onNote}`: the names a background call's label may not read as (default `["the user"]`); label stems kept for the tools named, as `{shell: ["terminal_run"]}` (see [Background calls](/agents/#background-calls)); `signers()`, read at each call's move, which gives the labels others sign the run's inboxes with now, such as its [child runs'](#child-flows) (`owner.signers()`), which a call's label avoids as it does another call's (one that throws or gives anything but a list of text is warned of, and the call's label then avoids none; like `people`, it holds for the `runFlow` or `advance` call that passes it); and `onNote(note)`, called in this process as `{log, handle, kind, quiet, seq, outcome}` once a call's end note lands (`end`), a note it sent while it ran lands (`note`, with `quiet` and no `outcome`), it ended while you [held notes](#hold-background-notes) (`held`), the run refused its end note (`refused`; for both, the seq of the `background_settled` that settled it), or your `withdraw` took one of its notes (`taken`), so you can `advance` a run you don't drive. A cancel note this process sends is an `end` with `outcome: "cancelled"` and `quiet: true` (`held` with the cancel's seq, while you hold notes, and `refused`, quiet too, when the run refuses it). yian never moves a waiting run itself. A note that lands while this process moves the run steers it instead, and an `advance` from `onNote` then throws `RunBusyError`. A promise `onNote` returns that rejects is warned of. The last `onNote` given for the run wins, an `advance` that leaves it out keeps it, and `null` clears it. `advance` takes it too. Never recorded |
 | `onEvent`, `onStream` | none | Event callbacks (see [Events](#events)) |
 | `onConsole` | none | Takes each line the run's CODE nodes print, and what a tool module prints during a node's call, as `{ runId, node, method, text }`, instead of `console`; `advance` takes it too |
 | `live` | none | A `LiveChannel` a viewer follows |
@@ -530,8 +530,8 @@ const calls = backgroundCalls(log); // [{ handle, state: "open", live: false, ..
   reads the log's new records. It reads the run's end only while no process holds the log.
 - A call's `state` is `open` until it settles; then `owed` while a note of it is owed (a hold
   withheld it, it ended while held, or its cancel note hasn't gone); `held` once a held end went
-  after all, or once the run ended with a note still owed, which can never go now; `withdrawn` when
-  your `withdraw` took its end; else `settled`. `live` says whether its owner's lease is held.
+  after all, or once the run ended with a note still owed, a cancel note included, which can never
+  go now; `withdrawn` when your `withdraw` took its end; else `settled`. `live` says whether its owner's lease is held.
 - `backgroundCalls(log)` lists the calls a host must still mind, in yield order: those `open`,
   `owed` or `withdrawn`, and none once the run ended. It reads the log only and writes nothing.
   `inspectRun(log).background` gives every call of the run.
@@ -702,9 +702,12 @@ label, keyed `background:<handle>:cancelled`, saying
 [quiet note](/agents/#background-calls), it joins the agent's next model call and starts none. The
 cancel owes it, so each call gets one: a crash before it lands leaves it owed, and the next
 `advance` [reconciles](#after-a-restart) it; while you [hold notes](#hold-background-notes) here it
-is owed, and goes at the release. A closed steer inbox refuses it: `background_settled`
-(`outcome: cancelled`, `delivered: refused`) drops it, the call stays `cancelled`, and `onNote`
-hears `refused`.
+is owed, and goes at the release. Either way it goes as any owed note does, keyed
+`background:<handle>:end:again:<seq>`, `seq` being the cancel's. While a tool's
+[claim](#tools-and-skills) on the call stands here, as `background_wait`'s does, the note waits for
+the claim to lapse, and none goes if the tool's result showed the cancel. A closed steer inbox
+refuses it: `background_settled` (`outcome: cancelled`, `delivered: refused`) drops it, the call
+stays `cancelled`, and `onNote` hears `refused`, quiet.
 
 `cancel` ends the run with no output, and closes its open calls. If your process
 is running the run, its running nodes are stopped at once. Otherwise `cancel` reads only the
@@ -1256,14 +1259,15 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   `progress` (its latest, when here) and `held` (whether a [hold](#hold-background-notes) keeps its
   note). `claim(handle)` claims the end of a call this process runs, and throws a `RangeError` for
   any other, for one whose end came already, or for one another call claimed. While the claim
-  stands, no end note goes. It returns `{ended, show()}`. `ended` resolves with `{outcome, text}`,
-  `text` being the end note's text, uncut, or with `outcome: cancelled` once a record cancels the
-  call; it never rejects. To show the end, return its text in your result, then call `show()`: the
-  result settles the call `shown` (see [Reference](/reference/#run-log-records)), and no note goes.
-  `show()` throws before `ended` resolves or for a cancelled call, and does nothing once this call
-  has settled or moved to the background. A claim not shown lapses when this call settles or
-  moves, an error result or a stop included, and the end then goes as its note. `ended` still
-  resolves. `ListedBackgroundCall`, `BackgroundClaim` and `BackgroundCallsContext` are exported
+  stands, no end note goes, nor a [cancel note](#interrupt-and-cancel). It returns `{ended,
+  show()}`. `ended` resolves with `{outcome, text}`, `text` being the end note's text, uncut, or,
+  once a record cancels the call, `outcome: cancelled` and the cancel note's text; it never
+  rejects. To show the end, return its text in your result, then call `show()`: the result settles
+  the call `shown`, or, for a cancel, pays the cancel note the call owes (see
+  [Reference](/reference/#run-log-records)), and no note goes. `show()` throws before `ended`
+  resolves, and does nothing once this call has settled or moved to the background. A claim not
+  shown lapses when this call settles or moves, an error result or a stop included, and the end or
+  the cancel note then goes. `ended` still resolves. `ListedBackgroundCall`, `BackgroundClaim` and `BackgroundCallsContext` are exported
   from `@ngocbh/yian`.
 - **MCP servers.** `mcpServer({ command, args })` or `mcpServer({ url, headers })` describes a
   server (an `https` url; `http` only on `localhost`, `127.0.0.1` or `[::1]`); pass it as a

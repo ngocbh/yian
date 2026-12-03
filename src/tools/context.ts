@@ -96,10 +96,10 @@ export interface BackgroundClaim {
   readonly ended: Promise<{ readonly outcome: "done" | "failed" | "timed_out" | "cancelled"; readonly text: string }>;
   /**
    * Mark the end as shown: return its text in this call's result, then `show()`, and the result
-   * settles the call `shown`, so no note of it goes. It does nothing once this call has settled or
-   * moved to the background.
+   * settles the call `shown`, so no note of it goes; for a cancelled call, the cancel's note doesn't
+   * go. It does nothing once this call has settled or moved to the background.
    *
-   * @throws RangeError before `ended` resolved, or for a call that was cancelled.
+   * @throws RangeError before `ended` resolved.
    */
   show(): void;
 }

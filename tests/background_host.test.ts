@@ -793,6 +793,19 @@ test("a crash between a cancel and its note leaves the note owed: the next advan
   expect([cancelNotes(log).length, callOf(log, H)!.owed, backgroundCalls(log)]).toEqual([1, [], []]);
 });
 
+test("a cancel note owed under a hold whose inbox closes meanwhile is dropped at the release, and the host hears it refused, quiet", async () => {
+  const { log, env, notes, H } = await movedCallWithNotes();
+  const hold = await holdNotes(log);
+  const { seq } = await cancelBackground(log, "m", { env });
+  await close(log, "m", { env });
+  await hold.release();
+  await settleTicks();
+  expect([cancelNotes(log), callOf(log, H)!.owed]).toEqual([[], []]);
+  expect(readRunLog(log).at(-1)!.record).toEqual(new BackgroundSettledRecord({ handle: H, outcome: "cancelled", delivered: "refused", result: null }));
+  expect(notes.at(-1)).toEqual({ log, handle: H, kind: "refused", quiet: true, seq: readRunLog(log).at(-1)!.seq, outcome: "cancelled" });
+  expect(notes.find((note) => note.kind === "held")).toEqual({ log, handle: H, kind: "held", quiet: true, seq: seq!, outcome: "cancelled" });
+});
+
 test("a closed steer inbox refuses a cancel note: the call stays cancelled, a refused settle drops the note, and the host hears of it", async () => {
   const { log, env, notes, H } = await movedCallWithNotes();
   await close(log, "m", { env });
@@ -800,7 +813,7 @@ test("a closed steer inbox refuses a cancel note: the call stays cancelled, a re
   expect(cancelNotes(log)).toEqual([]);
   expect(readRunLog(log).at(-1)!.record).toEqual(new BackgroundSettledRecord({ handle: H, outcome: "cancelled", delivered: "refused", result: null }));
   expect(callOf(log, H)).toMatchObject({ state: "settled", outcome: "cancelled", why: "host", owed: [], settledAt: seq });
-  expect(notes.at(-1)).toEqual({ log, handle: H, kind: "refused", quiet: false, seq: seq! + 1, outcome: "cancelled" });
+  expect(notes.at(-1)).toEqual({ log, handle: H, kind: "refused", quiet: true, seq: seq! + 1, outcome: "cancelled" });
 });
 
 /** Deliver `op` to the waiting run of `flowText` at `log` as another process would: this process's owner never sees it. */
@@ -1476,29 +1489,59 @@ test("a claimer that moves to the background lets its claim go: the end goes as 
   expect(backgroundKeys(log).filter((key) => key.startsWith(`background:${h1}`))).toEqual([`background:${h1}:end`]);
 });
 
-test("a claimed call a host cancels resolves its claimer's ended as cancelled, which show() refuses", async () => {
+test.each([true, false])("a claimed call a host cancels resolves its claimer's ended as cancelled; shown, its cancel note doesn't go (show: %p)", async (shows) => {
   const build = slowTool({ wait: 0 });
   const claimed = Promise.withResolvers<void>();
-  const refused: string[] = [];
   const read = reader(async (claim) => {
     claimed.resolve();
     const end = await claim.ended;
-    try {
-      claim.show();
-    } catch (error) {
-      refused.push((error as Error).message);
-    }
+    if (shows) claim.show();
     return `read: ${end.outcome}, ${end.text}`;
   });
   const { log, env, drive } = await waitingChat({ build: build.tool, read }, [callReply(["build", {}, "c1"]), callReply(["read", {}, "c2"]), textReply("ok")]);
   const running = advance(drive);
   await claimed.promise;
   const h1 = handleOf(log, "c1");
-  await cancelBackground(log, "m", { env, handles: [h1] });
+  const { seq } = await cancelBackground(log, "m", { env, handles: [h1] });
+  // While the claim stands, the note waits for its claimer's result.
+  expect(cancelNotes(log)).toEqual([]);
   await running;
-  expect(resultText(stepsOf(log, "loop#0/chat"), "c2")).toBe(`read: cancelled, build 1 (handle \`${h1}\`) was cancelled.`);
-  expect(refused).toEqual(["the call was cancelled, so its end can't be shown"]);
-  expect(callOf(log, h1)).toMatchObject({ outcome: "cancelled", delivered: "none" });
+  await settleTicks();
+  const step = stepsOf(log, "loop#0/chat").find((each) => each["call_id"] === "c2")!;
+  expect(timeless(step["output"] as string)).toBe(`read: cancelled, build 1 (handle \`${h1}\`) was cancelled after N s: the host cancelled it.`);
+  if (shows) {
+    expect([step["shows"], cancelNotes(log)]).toEqual([[{ handle: h1, outcome: "cancelled" }], []]);
+    expect(callOf(log, h1)).toMatchObject({ outcome: "cancelled", delivered: "shown", owed: [] });
+  } else {
+    expect([step["shows"] ?? null, cancelNotes(log).map((sent) => [sent.key, sent.background])]).toEqual([null, [[`background:${h1}:cancelled`, { handle: h1, again: seq! }]]]);
+    expect(callOf(log, h1)).toMatchObject({ outcome: "cancelled", delivered: "none", owed: [] });
+  }
+});
+
+test("a claimed call a host cancels, its claim lapsing unshown while a hold stands: the cancel note is owed, and goes once at the release", async () => {
+  const build = slowTool({ wait: 0 });
+  const claimed = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  const read = reader(async (claim) => {
+    claimed.resolve();
+    await claim.ended;
+    await answer.promise;
+    return "read";
+  });
+  const { log, env, drive } = await waitingChat({ build: build.tool, read }, [callReply(["build", {}, "c1"]), callReply(["read", {}, "c2"]), textReply("ok")]);
+  const running = advance(drive);
+  await claimed.promise;
+  const h1 = handleOf(log, "c1");
+  const { seq } = await cancelBackground(log, "m", { env, handles: [h1] });
+  const hold = await holdNotes(log);
+  answer.resolve();
+  await running;
+  await settleTicks();
+  expect([cancelNotes(log), callOf(log, h1)!.owed]).toEqual([[], [seq!]]);
+  await hold.release();
+  await settleTicks();
+  expect(cancelNotes(log).map((sent) => [sent.key, sent.background])).toEqual([[`background:${h1}:end:again:${seq}`, { handle: h1, again: seq! }]]);
+  expect(callOf(log, h1)!.owed).toEqual([]);
 });
 
 test("a call cancelled after its end reached its claimer, before show(), shows nothing and sends no end note, only its cancel note", async () => {
@@ -1596,7 +1639,9 @@ test("a host stop while a claimer holds a claim settles the call once, whether i
     await settleTicks();
     const h1 = handleOf(log, "c1");
     expect(callOf(log, h1)!.state).toBe("settled");
-    expect(backgroundKeys(log).length).toBeLessThanOrEqual(1);
+    // The stop aborts the claimer, whose claim lapses unshown: an end that came goes as its note,
+    // and the stop finds the call settled; else the stop cancels it, and its cancel note goes.
+    expect(backgroundKeys(log)).toEqual([`background:${h1}:${ended ? "end" : "cancelled"}`]);
   }
 });
 
@@ -1639,20 +1684,44 @@ test("a crash between background_cancel's record and its result: the resend find
   expect(readRunLog(log).filter(({ record }) => record instanceof BackgroundCancelledRecord)).toHaveLength(1);
 });
 
-test("background_wait on a call a host cancels while it waits reads that it was cancelled, and shows nothing", async () => {
+/** The chat loop with `build` and `stall`, its agent waiting on its moved `build` call with `background_wait`; the caller cancels or stops. */
+async function waitingOnBuild(signal: AbortSignal | null = null) {
   const build = slowTool({ wait: 0 });
-  const { log, env, drive } = await waitingChat(
-    { build: build.tool },
-    [callReply(["build", {}, "c1"]), callReply(["background_wait", { seconds: 30 }, "w1"]), textReply("ok")],
-  );
-  const running = advance(drive);
+  const replies = [callReply(["build", {}, "c1"]), callReply(["background_wait", { seconds: 30 }, "w1"]), textReply("ok")];
+  const { log, env, drive } = await waitingChat({ build: build.tool, stall: slowTool(null, {}, { name: "stall" }).tool }, replies);
+  const running = advance({ ...drive, ...(signal === null ? {} : { signal }) });
   const waits = () => stepsOf(log, "loop#0/chat").some((step) => JSON.stringify(step["output"] ?? null).includes("background_wait"));
   await until(waits);
   await settleTicks();
-  await cancelBackground(log, "m", { env, handles: [handleOf(log, "c1")] });
+  return { log, env, running, H: handleOf(log, "c1"), wait: () => stepsOf(log, "loop#0/chat").find((each) => each["call_id"] === "w1") };
+}
+
+test("background_wait on a call a host cancels while it waits shows the cancel, with why and when, and the cancel note doesn't go", async () => {
+  const { log, env, running, H, wait } = await waitingOnBuild();
+  await cancelBackground(log, "m", { env, handles: [H] });
   await running;
-  const step = stepsOf(log, "loop#0/chat").find((each) => each["call_id"] === "w1")!;
-  expect([step["output"], step["shows"] ?? null]).toEqual([`build 1 (handle \`${handleOf(log, "c1")}\`) was cancelled.`, null]);
+  await settleTicks();
+  expect(timeless(wait()!["output"] as string)).toBe(`build 1 (handle \`${H}\`) was cancelled after N s: the host cancelled it.`);
+  expect([wait()!["shows"], cancelNotes(log)]).toEqual([[{ handle: H, outcome: "cancelled" }], []]);
+  expect(callOf(log, H)).toMatchObject({ outcome: "cancelled", delivered: "shown", owed: [] });
+});
+
+test("an interrupt that cancels, or a stop, while background_wait waits aborts the wait, which shows nothing, and the cancel note goes", async () => {
+  const pressed = await waitingOnBuild();
+  const { seq } = await interrupt(pressed.log, "m", { env: pressed.env, cancelBackground: true });
+  await pressed.running;
+  await settleTicks();
+  expect(pressed.wait()!["shows"]).toBeUndefined();
+  expect(cancelNotes(pressed.log).map((sent) => [sent.key, sent.background])).toEqual([[`background:${pressed.H}:cancelled`, { handle: pressed.H, again: seq! }]]);
+  expect(callOf(pressed.log, pressed.H)).toMatchObject({ outcome: "cancelled", why: "interrupt", owed: [] });
+  const stop = new AbortController();
+  const stopped = await waitingOnBuild(stop.signal);
+  stop.abort(new Error("stop"));
+  expect(((await rejected(stopped.running)) as Error).message).toBe("stop");
+  const cancel = lastCancel(stopped.log) as BackgroundCancelledRecord;
+  expect(cancel.why).toBe("stop");
+  expect(cancelNotes(stopped.log).map((sent) => sent.key)).toEqual([`background:${stopped.H}:cancelled`]);
+  expect(callOf(stopped.log, stopped.H)!.owed).toEqual([]);
 });
 
 test("two agents on one steer inbox wait on one call: the second reads that another call waits on it", async () => {
@@ -1831,19 +1900,21 @@ test("an owner keeps its lease while it owes a note: a lone call that ended unde
   expect(readdirSync(dirname(log)).filter((name) => name.includes(".bg-"))).toEqual([]);
 });
 
-test("once the run ends, a call that still owes its note reads held, and backgroundCalls lists nothing", async () => {
+test.each(["end", "cancel note"])("once the run ends, a call that still owes its %s reads held, and backgroundCalls lists nothing", async (owes) => {
   const build = slowTool({ wait: 0 });
   const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started"), textReply("bye")], CONFIG);
   const { log, env, drive } = await chat(chatLoop({ times: 2 }), { tools: { build: build.tool }, models: serving(model) }, "go");
   const H = handleOf(log, "c1");
   const hold = await holdNotes(log);
-  build.finish("built"); // it ends under the hold: settled held, its end owed
+  // Under the hold, it ends, settled held, or a host cancels it: its end or its cancel note is owed.
+  if (owes === "end") build.finish("built");
+  else await cancelBackground(log, "m", { env });
   await until(() => settled(log, H));
   expect(backgroundCalls(log).map((call) => call.state)).toEqual(["owed"]);
   await send(log, "m", userText("last"), { env });
   const result = await advance(drive); // the hold still stands as the run ends
   expect([result.status, result.background]).toEqual(["succeeded", []]);
-  expect(inspectRun(log).background.map((call) => [call.state, call.delivered])).toEqual([["held", "held"]]);
+  expect(inspectRun(log).background.map((call) => [call.state, call.delivered])).toEqual([["held", owes === "end" ? "held" : "none"]]);
   const flow = await loadRecordedFlow(log, { env });
   expect(inspectRun(log, { flow, env }).background.map((call) => call.state)).toEqual(["held"]);
   expect(backgroundCalls(log)).toEqual([]); // an ended run has nothing left to mind

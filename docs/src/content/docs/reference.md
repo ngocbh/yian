@@ -331,7 +331,11 @@ one record. `why` is `model` (`background_cancel`, by the agent), `host` (`cance
 an interrupt that cancels whose turn was over), `interrupt` (an interrupt that cancels, when it
 appends no `interrupted`) or `stop` (a host stop, whose record names every open call and no inbox).
 An `interrupted` record with `cancel_background: true` settles every open call of its inbox
-`cancelled`. A yield whose agent such an interrupt named, or an earlier `interrupted` of its inbox
+`cancelled`. Every cancel but the model's drops what a call owed and owes its quiet cancel note
+under the record's seq: a send keyed `background:<handle>:cancelled` (or
+`background:<handle>:end:again:<seq>`, sent later) holding `background: {handle, again: seq}`.
+When it can never go, `background_settled` (`outcome: cancelled`, `delivered: refused`, no
+`result`) drops it; no other record names `outcome: cancelled`. A yield whose agent such an interrupt named, or an earlier `interrupted` of its inbox
 named, after its reply's `model_call` holds `cancelled: true`: it opens and settles the call at
 once. One that names no agent, or a `background_cancelled` by an interrupt, does this for every
 reader of its inbox.

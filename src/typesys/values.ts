@@ -2969,7 +2969,7 @@ function shownLabel(typ: Type): string {
  * that field is missing or holds an unknown tag), or `null` when the members share no tag
  * field (an untagged union).
  */
-function taggedMember(
+export function taggedMember(
   members: readonly Type[],
   value: ValueRecord,
 ): [string, Type | null] | null {

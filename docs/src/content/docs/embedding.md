@@ -958,13 +958,15 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   each user message with no author that the model passes in an answer or a start's inputs, where
   the question's or the input's declared type allows an author, as Start says. A `{role: user,
   text}` record there, which a list prompt would splice in as a user turn with no author, becomes
-  a user `Message` holding its text, signed the same way, where the type takes a `Message`. It is
-  refused (`bad inputs:` for a start, the status's `note` for an answer) when it holds other
-  fields, or when its type takes it only as it is and a prompt can splice that type. A type no
-  prompt can splice, such as a record whose `text` may be null, gets it as data. To an
-  `Inbox(str)` the text goes as is, and the status's `note` says the run can't tell who wrote it.
-  The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve` sign
-  nothing and record no one.
+  a user `Message` holding its text, signed the same way, where the type takes a `Message`. Any
+  other user message the type takes is refused, as `bad inputs:` for a start and in the status's
+  `note` for an answer: a user `Message` where the type can't hold the author, as in a record
+  with no `author` field, and a `{role: user, text}` record that holds other fields, that the type
+  takes as it is, or that would nest past the limit once signed. A child can narrow, cast or widen
+  a value before a prompt splices it in, so no declared type keeps a user message from an agent.
+  To an `Inbox(str)` the text goes as is, and the status's `note` says the run can't tell who
+  wrote it. The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve`
+  sign nothing and record no one.
 - **Reach.** An owner acts on the runs it started, and every run they start, at any depth. Any
   other id is `no run '<id>'`.
 - **The group.** The model sees `<group>_status` and `<group>_wait`, which read a run's status, and
@@ -996,10 +998,11 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
      `{role, text}` record among them, may carry an `author` or an action part. A user message is
      signed with the owner's label where the input's type allows an author: a `Message`, a record
      whose `author` field takes text, or a type that doesn't say its shape (`Any`, `object`, a
-     `dict` or no type). Lists, record fields and union members are read through at any depth,
-     and a union signs when any member takes the message signed. Anywhere else, as in a record
-     with no `author` field, it is given as it is: the run reads it as data. A `{role: user,
-     text}` record is signed or refused as Who sent it says. Then
+     `dict` or no type). Lists and record fields are read through at any depth, and a union as
+     the member the check reads it as: the one its tag picks, else the first that takes the
+     message signed, else the first that takes it as it is. A user message the type takes but
+     can't sign, as in a record with no `author` field, is refused, and so is a `{role: user,
+     text}` record that can't be signed, as Who sent it says. Then
      [`checkInputs`](#check-inputs-before-a-run) checks the signed inputs as the run will, with the
      driver's `env` and `memoriesBoundLater`. An approved start can't fail at START on the inputs
      given, except on an `llm_config` value that reads an input.
@@ -1071,7 +1074,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   - A press the run refuses, or whose tool throws, records the summary `Ada's message to r1 was
     refused (invalid_value)` (or `failed`), never the refusal's message, and no result but an
     interrupt's take-back. The reason is the run's refusal code, or the driver's own: `disposed`,
-    `signed_message` or `held_call`.
+    `signed_message` (a message carries an author or an action part), `unsigned_message` (the driver
+    can't sign one) or `held_call`.
   - Pass `record: {summary, arguments, result}` to record your own. Replacing the arguments drops
     the result unless you give one, and `arguments: null` records neither.
   - It returns `{result, recorded, reason}`: the driver's result, whose `note` has the refusal for

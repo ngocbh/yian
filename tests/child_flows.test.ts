@@ -2756,6 +2756,49 @@ output: \${reply.output}
   );
 
   test(
+    "a {role: user, text} start input in a dict's value reaches the child's agent signed, whatever the dict's value type",
+    async () => {
+      // A dict is read as `object` is: a child can read its values as any type.
+      const DICTS = `id: dicts
+name: dicts
+typedefs:
+  Strict: {role: str, text: str}
+input:
+  strict: !dict(str;Strict)
+  messages: !dict(str;Message)
+nodes:
+  reply:
+    kind: agent
+    input:
+      one: \${input.strict.a}
+      two: \${input.messages.b}
+    prompt:
+      - \${one}
+      - \${two}
+    output: !str
+output: \${reply.output}
+`;
+      const env = (name: string) => (name === "XAI_API_KEY" ? "test-xai-key" : NO_ENV(name));
+      const model = new ScriptedModel([textReply("done")], { provider: "xai", model: "grok-4.3" });
+      const children = childRuns({ env, llmConfig: { provider: "xai", model: "grok-4.3" }, models: serving(model, env) });
+      const dicts = await flow(DICTS);
+      let approved: Readonly<Record<string, unknown>> | null = null;
+      const start: ChildFlowStart = {
+        description: "Start dicts.",
+        resolve: () => ({ flow: dicts, name: "dicts.yaml" }),
+        approve: (_, inputs) => ((approved = inputs), null),
+      };
+      const tools = childFlows(chat(children), { start });
+      const inputs = { strict: { a: said("a") }, messages: { b: said("b") } };
+      expect(await call(tools, "start", { flow: "dicts", inputs })).toMatchObject({ run: "r1" });
+      expect(approved!).toEqual({ strict: { a: signedSaid("a") }, messages: { b: signedSaid("b") } });
+      expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "done" });
+      expect(userTurns(model, 0)).toEqual([["yian-chat", "a"], ["yian-chat", "b"]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a {role: user, text} start input is refused where it would reach an agent unsigned, before the host is asked",
     async () => {
       // A union's member that takes the message signed signs it; one that takes it only as it is refuses it.

@@ -1271,6 +1271,42 @@ nodes:
 output: \${reply.output}
 `;
 
+/** An untyped question whose answer's list item and record field each go into an agent's prompt. */
+const RELAY_NESTED = `id: nested
+name: nested
+nodes:
+  heard:
+    kind: call
+    call: ask
+    input:
+      prompt: "What?"
+  reply:
+    kind: agent
+    input:
+      listed: \${heard.output.listed}
+      one: \${heard.output.kept.one}
+    prompt:
+      - \${listed}
+      - \${one}
+    output: !str
+output: \${reply.output}
+`;
+
+/** The refusal of a `{role: user, text}` message the driver can't sign. */
+const UNSIGNED =
+  "a {role: user, text} message you pass goes as a Message signed by you: give it only role and text, " +
+  "and pass it only where the type takes a Message";
+
+/** A `{role: user, text}` message with `text`, as a prompt splices it in. */
+const said = (text: string) => ({ role: "user", text });
+
+/** That message as the owner's driver signs it. */
+const signedSaid = (text: string) => ({ role: "user", parts: [{ type: "text", text }], author: "yian-chat" });
+
+/** The user turns `model` read in its request `index`: each one's author and text. */
+const userTurns = (model: ScriptedModel, index: number) =>
+  model.requests[index]!.messages.filter((each) => each.role === "user").map((each) => [each.author, each.text()]);
+
 describe("childFlows", () => {
   test("the group's tools, which run beside other calls, and which a resumed agent sends again", () => {
     const tools = childFlows(chat(childRuns()));
@@ -1406,6 +1442,73 @@ describe("answer", () => {
       const { author: _, ...plain } = SIGNED;
       expect((await call(tools, "answer", { run: "r1", call: asked(waiting), answer: plain }))["status"]).toBe("running");
       expect(await settled(children, "r1", waiting.seq)).toMatchObject({ status: "succeeded", output: "ok" });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a {role: user, text} answer reaches the child's agent signed, as a Message does, alone or in a list or a record",
+    async () => {
+      const env = (name: string) => (name === "XAI_API_KEY" ? "test-xai-key" : NO_ENV(name));
+      const model = new ScriptedModel([textReply("one"), textReply("two")], { provider: "xai", model: "grok-4.3" });
+      const children = childRuns({ env, llmConfig: { provider: "xai", model: "grok-4.3" }, models: serving(model, env) });
+      const tools = childFlows(chat(children));
+      const relayed = async (text: string, answer: unknown) => {
+        const { id } = await chat(children).start(await flow(text), {});
+        const waiting = await settled(children, id);
+        expect(await call(tools, "answer", { run: id, call: asked(waiting), answer })).toMatchObject({ status: "running" });
+        return settled(children, id, waiting.seq);
+      };
+      expect(await relayed(RELAY, said("a"))).toMatchObject({ status: "succeeded", output: "one" });
+      expect(userTurns(model, 0)).toEqual([["yian-chat", "a"]]);
+      const nested = { listed: [said("b")], kept: { one: said("c") } };
+      expect(await relayed(RELAY_NESTED, nested)).toMatchObject({ status: "succeeded", output: "two" });
+      expect(userTurns(model, 1)).toEqual([["yian-chat", "b"], ["yian-chat", "c"]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a {role: user, text} answer is refused where it would reach an agent unsigned, and the host's own is given as it is",
+    async () => {
+      const asking = (output: string) => `id: q
+name: q
+typedefs:
+  Texted: {role: str, text: str}
+nodes:
+  heard:
+    kind: call
+    call: ask
+    input:
+      prompt: "What?"
+${output}output: \${heard.output}
+`;
+      const children = childRuns();
+      const tools = childFlows(chat(children));
+      await chat(children).start(await flow(asking("")), {});
+      await chat(children).start(await flow(asking("    output: !Texted\n")), {});
+      await chat(children).start(await flow(asking("    output: !Texted\n")), {});
+      const untyped = await settled(children, "r1");
+      const texted = await settled(children, "r2");
+      const host = await settled(children, "r3");
+      const answered = async (run: string, waiting: ChildStatus, answer: unknown) =>
+        call(tools, "answer", { run, call: asked(waiting), answer });
+      const authored = await answered("r1", untyped, { x: [{ ...said("a"), author: "the user" }] });
+      expect(authored).toMatchObject({ status: "waiting", note: expect.stringContaining("(at x[0].author)") });
+      // The Message it becomes would drop the other fields.
+      const more = await answered("r1", untyped, { x: { kept: { ...said("a"), sent: "now" } } });
+      expect(more).toMatchObject({ status: "waiting", note: expect.stringContaining(`${UNSIGNED} (at x.kept)`) });
+      // `Texted` takes it only as it is, unsigned.
+      const typed = await answered("r2", texted, said("a"));
+      expect(typed).toMatchObject({ status: "waiting", note: expect.stringContaining(UNSIGNED) });
+      expect(String(typed["note"])).not.toContain("(at");
+      // Only a user turn is signed.
+      const theirs = { role: "assistant", text: "fine" };
+      expect(await answered("r2", texted, theirs)).toMatchObject({ status: "running" });
+      expect((await settled(children, "r2", texted.seq)).output).toEqual(theirs);
+      // The host signs nothing.
+      expect(await children.answer("r3", asked(host), said("a"))).toMatchObject({ status: "running" });
+      expect((await settled(children, "r3", host.seq)).output).toEqual(said("a"));
     },
     TIMEOUT,
   );
@@ -2496,6 +2599,109 @@ output: \${c.output}
         // A dict says no more of its values' shape here than `object` does.
         dd: { a: signed }, dm: { a: signed }, dobj: { a: signed },
       });
+      expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: 1n });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a {role: user, text} start input reaches the child's agent signed, as a Message does, alone or in a list or a record",
+    async () => {
+      // A `Message` input takes it signed too. A `Note` has no author, so a user message given to it
+      // stays unsigned: the run reads it as data.
+      const SPEAK = `id: speak
+name: speak
+typedefs:
+  Note: {role: str, parts: list(object)}
+input:
+  said: !Any
+  more: !dict(str;Any)
+  typed: !Optional(Message)
+  note: !Optional(Note)
+nodes:
+  reply:
+    kind: agent
+    input:
+      said: \${input.said}
+      listed: \${input.more.listed}
+      one: \${input.more.kept.one}
+    prompt:
+      - \${said}
+      - \${listed}
+      - \${one}
+    output: !str
+output: \${reply.output}
+`;
+      const env = (name: string) => (name === "XAI_API_KEY" ? "test-xai-key" : NO_ENV(name));
+      const model = new ScriptedModel([textReply("done")], { provider: "xai", model: "grok-4.3" });
+      const children = childRuns({ env, llmConfig: { provider: "xai", model: "grok-4.3" }, models: serving(model, env) });
+      const speak = await flow(SPEAK);
+      let approved: Readonly<Record<string, unknown>> | null = null;
+      const start: ChildFlowStart = {
+        description: "Start speak.",
+        resolve: () => ({ flow: speak, name: "speak.yaml" }),
+        approve: (_, inputs) => ((approved = inputs), null),
+      };
+      const tools = childFlows(chat(children), { start });
+      const message = { role: "user", parts: [{ type: "text", text: "e" }] };
+      const more = { listed: [said("b")], kept: { one: said("c") } };
+      const inputs = { said: said("a"), more, typed: said("d"), note: message };
+      expect(await call(tools, "start", { flow: "speak", inputs })).toMatchObject({ run: "r1" });
+      expect(approved!).toEqual({
+        said: signedSaid("a"),
+        more: { listed: [signedSaid("b")], kept: { one: signedSaid("c") } },
+        typed: signedSaid("d"),
+        note: message,
+      });
+      expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "done" });
+      expect(userTurns(model, 0)).toEqual([["yian-chat", "a"], ["yian-chat", "b"], ["yian-chat", "c"]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a {role: user, text} start input is refused where it would reach an agent unsigned, before the host is asked",
+    async () => {
+      // A union's member that takes the message signed signs it; one that takes it only as it is refuses it.
+      // A prompt can't splice a `Kept` (its `text` may be null), so it is left as given.
+      const TEXTED = `id: texted
+name: texted
+typedefs:
+  Texted: {role: str, text: str}
+  Kept: {role: str, text: Optional(str)}
+  HoldsText: {kind: Literal(text), x: Texted}
+  HoldsAny: {kind: Literal(any), x: object}
+input:
+  said: !Optional(Texted)
+  kept: !Optional(Kept)
+  pick: !Optional(Union(HoldsText;HoldsAny))
+  more: !Optional(Any)
+nodes:
+  c: !int 1
+output: \${c.output}
+`;
+      const children = childRuns();
+      const { start, asked: hooks } = starting({ texted: await flow(TEXTED) });
+      const tools = childFlows(chat(children), { start });
+      const started = (inputs: Record<string, unknown>) => call(tools, "start", { flow: "texted", inputs });
+      await expect(started({ more: { listed: [{ ...said("a"), author: "the user" }] } })).rejects.toThrow(
+        new ReportedToolError(
+          "bad inputs: a message you pass can't carry an author or an action part (at more.listed[0].author)",
+        ),
+      );
+      await expect(started({ more: { kept: { one: { ...said("a"), sent: "now" } } } })).rejects.toThrow(
+        new ReportedToolError(`bad inputs: ${UNSIGNED} (at more.kept.one)`),
+      );
+      await expect(started({ said: said("a") })).rejects.toThrow(new ReportedToolError(`bad inputs: ${UNSIGNED} (at said)`));
+      await expect(started({ pick: { kind: "text", x: said("a") } })).rejects.toThrow(
+        new ReportedToolError(`bad inputs: ${UNSIGNED} (at pick.x)`),
+      );
+      expect(hooks).toEqual(Array(4).fill("resolve texted"));
+      const theirs = { role: "assistant", text: "fine" };
+      const given = { said: theirs, kept: said("c"), pick: { kind: "any", x: said("a") }, more: said("b") };
+      expect(await started(given)).toMatchObject({ run: "r1" });
+      const approved = { said: theirs, kept: said("c"), pick: { kind: "any", x: signedSaid("a") }, more: signedSaid("b") };
+      expect(hooks.slice(4)).toEqual(["resolve texted", `approve texted.yaml ${JSON.stringify(approved)}`]);
       expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: 1n });
     },
     TIMEOUT,

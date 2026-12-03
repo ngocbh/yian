@@ -110,6 +110,7 @@ import {
   checkModelConversation,
   ConversationError,
   type ConversationMessage,
+  isTextMessage,
   messageSteps,
   rebuildMessages,
   type SteerRender,
@@ -225,11 +226,6 @@ function conversationForm(rendered: PromptMessage): ConversationMessage {
 /** Return the model message a rendered message sends, building a text message's here. */
 function modelMessage(rendered: PromptMessage): ModelMessage {
   return rendered.model ?? new ModelMessage({ role: rendered.role, parts: [new TextPart(rendered.text)] });
-}
-
-/** Whether `value` is a `{role, text}` prompt message: a record with `role` user or assistant and a string `text`. */
-function isTextMessage(value: unknown): value is { role: "user" | "assistant"; text: string } {
-  return isRecord(value) && (value.role === "user" || value.role === "assistant") && typeof value.text === "string";
 }
 
 /**

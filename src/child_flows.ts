@@ -56,6 +56,7 @@ import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
+import { holdsMessages } from "./compose/validate/references.ts";
 import { current, type Env, withEnv } from "./defaults.ts";
 import { reprText } from "./diagnostics.ts";
 import { NodeSucceeded, type RunEvent, RunStarted } from "./events.ts";
@@ -63,6 +64,7 @@ import { checkInputs, type InputCheck, type InputError } from "./flow_inputs.ts"
 import { labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
 import type { ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
+import { isTextMessage } from "./nodes/agent/messages.ts";
 import { NodeKind } from "./nodes/base.ts";
 import { checkInputNames } from "./nodes/binding.ts";
 import { outputContractType } from "./nodes/contracts.ts";
@@ -1553,14 +1555,16 @@ export class ChildFlows {
    * Answer child `id`'s open question `call` with `value` (any JSON but `null`). Returns its
    * status: `running` once the run took the answer, else the current one with a `note`. A held
    * call isn't a question: answering it would make up its tool's result, so the note refuses it.
-   * Nor may `value` sign a message: nothing in it that reads as a `Message` carries an `author` or
-   * an action part, whatever type the question declares, since only the driver signs one.
-   * With `options.resent`, the call may have been made before, as a resumed agent's call is: a
-   * refusal saying it landed or the run moved past it (`ended`, `unknown_call`, `call_settled`)
-   * returns the status with no note. The child's log records `options.from`'s `by` as who made
-   * the call, and each user message in `value` with no author is signed with its label where the
-   * question's declared type allows an author (`signedAs`, as a start's inputs are); without it
-   * (the default), the host itself, recorded as no one, signs nothing.
+   * Nor may `value` sign a message: nothing in it that reads as a `Message` or a `{role, text}`
+   * message carries an `author`, nor a `Message` an action part, whatever type the question
+   * declares, since only the driver signs one. With `options.resent`, the call may have been made
+   * before, as a resumed agent's call is: a refusal saying it landed or the run moved past it
+   * (`ended`, `unknown_call`, `call_settled`) returns the status with no note. The child's log
+   * records `options.from`'s `by` as who made the call, and each user message in `value` with no
+   * author is signed with its label where the question's declared type allows an author
+   * (`signedAs`, as a start's inputs are), a `{role: user, text}` one becoming a signed `Message`
+   * or, where a prompt could splice it in unsigned, refused by the note; without it (the
+   * default), the host itself, recorded as no one, signs nothing.
    *
    * @throws {RangeError} When no child has the id.
    * @throws {TypeError} When `value` is `undefined`.
@@ -1571,20 +1575,26 @@ export class ChildFlows {
     const child = this.#child(id);
     // A run refuses a value nested deeper, which `complete` reports, so the walks read no further.
     const levels = () => withEnv(this.#options.env, () => current().maxValueNesting);
-    // The call as the child's log lists it, read by the refusal, which goes first, for the answer.
-    let open: PendingCall | null = null;
+    const from = options.from ?? null;
+    // Signed by the refusal, which goes first and reads the call's type as the child's log lists it.
+    let output = value;
     const refusal = () => {
       const signed = signedMessageAt(value, levels());
       if (signed !== null) return { reason: "signed_message" as const, note: signedNote(signed) };
-      open = this.#openCall(child, call);
-      if (open?.held !== true) return null;
-      return { reason: "held_call" as const, note: `call '${call}' is a held tool call, not a question` };
+      const open = this.#openCall(child, call);
+      if (open?.held === true) {
+        return { reason: "held_call" as const, note: `call '${call}' is a held tool call, not a question` };
+      }
+      if (from === null) return null;
+      try {
+        output = signedAs(answerType(child.flow, open), value, from.label, levels(), []);
+      } catch (error) {
+        if (!(error instanceof UnsignedText)) throw error;
+        return { reason: "signed_message" as const, note: unsignedNote(error.path) };
+      }
+      return null;
     };
-    const from = options.from ?? null;
-    const answer = (log: string, delivery: DeliveryOptions) => {
-      const output = from === null ? value : signedAs(answerType(child.flow, open), value, from.label, levels());
-      return complete(log, call, { output }, delivery);
-    };
+    const answer = (log: string, delivery: DeliveryOptions) => complete(log, call, { output }, delivery);
     return this.#deliver(child, answer, { ...options, refusal });
   }
 
@@ -2908,10 +2918,12 @@ function checkedRecord(record: PressRecord | null): PressRecord {
 }
 
 /**
- * Where in `value` an object that reads as a `Message` (`checkMessage`) carries an author or an
- * action part, as a value path; `null` when none does. The value is read, not the type the question
- * declares: an untyped answer reaches an agent as a message too. Only the host signs a message.
- * Only `levels` levels below `value` are read: a run refuses a value that nests deeper.
+ * Where in `value` an object that reads as a message carries an author or an action part, as a
+ * value path; `null` when none does. A message is a `Message` (`checkMessage`), or a `{role, text}`
+ * one a prompt splices in (`isTextMessage`), whose author it would drop. The value is read, not the
+ * type the question declares: an untyped answer reaches an agent as a message too. Only the host
+ * signs a message. Only `levels` levels below `value` are read: a run refuses a value that nests
+ * deeper.
  */
 function signedMessageAt(
   value: unknown,
@@ -2920,10 +2932,12 @@ function signedMessageAt(
 ): (string | number)[] | null {
   if (typeof value !== "object" || value === null) return null;
   const { author, parts } = value as { author?: unknown; parts?: unknown };
+  const authored = author !== undefined && author !== null;
   const action = Array.isArray(parts) ? parts.findIndex((part) => (part as { type?: unknown } | null)?.type === "action") : -1;
+  if (authored && isTextMessage(value)) return [...path, "author"];
   // The shape first, as it is cheap; then the whole value must be a `Message`.
-  if (((author !== undefined && author !== null) || action !== -1) && isMessage(value)) {
-    return author !== undefined && author !== null ? [...path, "author"] : [...path, "parts", action];
+  if ((authored || action !== -1) && isMessage(value)) {
+    return authored ? [...path, "author"] : [...path, "parts", action];
   }
   if (levels <= 0) return null;
   for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
@@ -2933,19 +2947,34 @@ function signedMessageAt(
   return null;
 }
 
+/** A `{role: user, text}` message at `path` that would reach an agent unsigned: `signedText` can't sign it. */
+class UnsignedText extends Error {
+  readonly path: readonly (string | number)[];
+
+  constructor(path: readonly (string | number)[]) {
+    super("a {role: user, text} message the driver can't sign");
+    this.path = path;
+  }
+}
+
 /**
  * `value` with each user message in it that has no author signed by `label`: every object, at any
- * depth, that reads as a user `Message` with no `author` (`unsignedMessage`). What the owner's model
- * passes speaks as the owner, never as the child's own user. A message with an author is
+ * depth, that reads as a user `Message` with no `author` (`unsignedMessage`), and every
+ * `{role: user, text}` message, which becomes a signed `Message` (`signedText`). What the owner's
+ * model passes speaks as the owner, never as the child's own user. A message with an author is
  * `signedMessageAt`'s to refuse. Only `levels` levels below `value` are read, as there. A value
  * with nothing to sign comes back as it is, itself.
+ *
+ * @throws UnsignedText For a `{role: user, text}` message that holds more than `role` and `text`.
  */
-function signedBy(value: unknown, label: string, levels: number): unknown {
+function signedBy(value: unknown, label: string, levels: number, path: readonly (string | number)[]): unknown {
   // Only JSON's arrays and objects: a host's value, such as a `FileRef`, stays as it is.
   if (!Array.isArray(value) && !isRecord(value)) return value;
-  if (unsignedMessage(value)) return { ...value, author: label };
-  if (levels <= 0) return value;
-  return eachSigned(value, (item) => signedBy(item, label, levels - 1));
+  if (isUserText(value)) return signedText(null, value, label, path);
+  // A signed message's fields are read too: a flow may splice in any value inside it.
+  const own = unsignedMessage(value) ? { ...value, author: label } : value;
+  if (levels <= 0) return own;
+  return eachSigned(own, (item, at) => signedBy(item, label, levels - 1, [...path, at]));
 }
 
 /**
@@ -2953,36 +2982,98 @@ function signedBy(value: unknown, label: string, levels: number): unknown {
  * `label` where the type allows an author. A record type whose `author` field takes the label, such
  * as `Message`, signs a value that reads as a user `Message` with none (`unsignedMessage`). A type
  * that says nothing of its value's shape (`Any`, `object`, a `dict`, a list of no item type, or no
- * type: `null`) signs any, as `signedBy` does. A list, a record or a union is read through its items,
- * its fields or its members, at any depth: a union signs when any member takes the value signed,
- * which the run then reads as that member. Anything else is left as given, a closed record with no
- * `author` field among them: the run reads it as data, as it reads text. Only `levels` levels below
- * `value` are read, as `signedBy` reads them. A value with nothing to sign comes back as it is, itself.
+ * type: `null`) signs any, as `signedBy` does. A `{role: user, text}` message becomes a signed
+ * `Message` where the type takes one, and is refused where the type takes it only as it is and a
+ * prompt can splice it (`signedText`). A list, a record or a union is read through
+ * its items, its fields or its members, at any depth: a union signs when any member takes the value
+ * signed, which the run then reads as that member. Anything else is left as given, a closed record
+ * with no `author` field among them: the run reads it as data, as it reads text. Only `levels`
+ * levels below `value` are read, as `signedBy` reads them. A value with nothing to sign comes back
+ * as it is, itself.
+ *
+ * @throws UnsignedText For a `{role: user, text}` message a prompt could splice in unsigned.
  */
-function signedAs(type: Type | null, value: unknown, label: string, levels: number): unknown {
+function signedAs(
+  type: Type | null,
+  value: unknown,
+  label: string,
+  levels: number,
+  path: readonly (string | number)[],
+): unknown {
   if (!Array.isArray(value) && !isRecord(value)) return value;
-  if (type === null || shapeless(type)) return signedBy(value, label, levels);
+  if (type === null || shapeless(type)) return signedBy(value, label, levels, path);
+  if (isUserText(value)) return signedText(type, value, label, path);
   if (type.members !== undefined) {
+    let refused: UnsignedText | null = null;
     for (const member of type.members) {
-      const signed = signedAs(member, value, label, levels);
+      let signed: unknown;
+      try {
+        signed = signedAs(member, value, label, levels, path);
+      } catch (error) {
+        if (!(error instanceof UnsignedText)) throw error;
+        // Only a member the run could read the value as would take the message unsigned.
+        if (fits(member, value)) refused ??= error;
+        continue;
+      }
       if (signed !== value && fits(member, signed)) return signed;
     }
+    if (refused !== null) throw refused;
     return value;
   }
   if (type.fields !== undefined && isRecord(value)) {
     const author = type.fields.get("author");
-    if (author !== undefined && unsignedMessage(value) && fits(author, label)) return { ...value, author: label };
-    if (levels <= 0) return value;
+    const signs = author !== undefined && unsignedMessage(value) && fits(author, label);
+    const own = signs ? { ...value, author: label } : value;
+    if (levels <= 0) return own;
     // A field the type doesn't have is the check's to refuse.
-    return eachSigned(value, (item, key) => {
+    return eachSigned(own, (item, key) => {
       const field = type.fields!.get(key as string);
-      return field === undefined ? item : signedAs(field, item, label, levels - 1);
+      return field === undefined ? item : signedAs(field, item, label, levels - 1, [...path, key]);
     });
   }
   if (isListKind(type.kind) && type.element !== undefined && Array.isArray(value) && levels > 0) {
-    return eachSigned(value, (item) => signedAs(type.element!, item, label, levels - 1));
+    return eachSigned(value, (item, at) => signedAs(type.element!, item, label, levels - 1, [...path, at]));
   }
   return value;
+}
+
+/** Whether `value` is a `{role: user, text}` message, which a prompt splices in as a user turn with no author. */
+function isUserText(value: unknown): value is ValueRecord & { text: string } {
+  return isTextMessage(value) && value.role === "user";
+}
+
+/**
+ * The `{role: user, text}` message `value` as a user `Message` holding its text, signed by
+ * `label`, where `type` takes that `Message` (`null`, no type, takes any). Elsewhere `value` as
+ * given: as data where no prompt can splice it as its type holds it (`spliceable`), else for the
+ * check to refuse.
+ *
+ * @throws UnsignedText When `value` holds more than `role`, `text` and a null `author`, which the
+ *   `Message` would drop, or `type` takes `value` only as it is and a prompt can splice it: it
+ *   would be a user turn with no author.
+ */
+function signedText(
+  type: Type | null,
+  value: ValueRecord & { text: string },
+  label: string,
+  path: readonly (string | number)[],
+): unknown {
+  const kept = (key: string, item: unknown) => key === "role" || key === "text" || (key === "author" && item == null);
+  const plain = Object.entries(value).every(([key, item]) => kept(key, item));
+  const signed = { role: "user", parts: [{ type: "text", text: value.text }], author: label };
+  if (plain && (type === null || fits(type, signed))) return signed;
+  if (type === null || spliceable(type, value)) throw new UnsignedText(path);
+  return value;
+}
+
+/**
+ * Whether a prompt can splice `value` in as `type` holds it: `type`, or a union member of it,
+ * takes `value`, and a splice of that type loads (`holdsMessages`). A type whose `text` may be
+ * null, say, never reaches a prompt as a message.
+ */
+function spliceable(type: Type, value: unknown): boolean {
+  if (type.members !== undefined) return type.members.some((member) => spliceable(member, value));
+  return holdsMessages(type, false) && fits(type, value);
 }
 
 /**
@@ -3041,6 +3132,13 @@ function signedNote(path: readonly (string | number)[]): string {
   return `a message you pass can't carry an author or an action part (at ${renderValuePath(path)})`;
 }
 
+/** The note refusing a `{role: user, text}` message at `path` that the driver can't sign (`UnsignedText`). */
+function unsignedNote(path: readonly (string | number)[]): string {
+  const at = path.length === 0 ? "" : ` (at ${renderValuePath(path)})`;
+  const how = "give it only role and text, and pass it only where the type takes a Message";
+  return `a {role: user, text} message you pass goes as a Message signed by you: ${how}${at}`;
+}
+
 /**
  * Return `inputs` with each user message in them signed by `owner`'s label where its input's type
  * allows an author (`signedAs`), once a run of `flow` would start with them: `checkInputs` with the
@@ -3072,8 +3170,14 @@ async function checkStartInputs(
   // Checked as the run gets them, signed; an unknown input is left as given, for the check to refuse.
   const types = new Map(flow.input.map((param) => [param.name, param.contract?.type ?? null]));
   const sign = ([name, value]: [string, unknown]) =>
-    [name, types.has(name) ? signedAs(types.get(name)!, value, owner.label, levels - 1) : value];
-  const own = (isRecord(inputs) ? Object.fromEntries(Object.entries(inputs).map(sign)) : inputs) as Record<string, unknown>;
+    [name, types.has(name) ? signedAs(types.get(name)!, value, owner.label, levels - 1, [name]) : value];
+  let own: Record<string, unknown>;
+  try {
+    own = (isRecord(inputs) ? Object.fromEntries(Object.entries(inputs).map(sign)) : inputs) as Record<string, unknown>;
+  } catch (error) {
+    if (!(error instanceof UnsignedText)) throw error;
+    throw bad(unsignedNote(error.path));
+  }
   let check: InputCheck;
   try {
     check = await checkInputs(flow, own, { env, memoriesBoundLater: true });

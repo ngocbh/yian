@@ -32,6 +32,7 @@ import { isActionMessage } from "../base.ts";
 import {
   buildValueAs,
   FileRef,
+  isRecord,
   TypeCheckError,
   type TypedValue,
   type Value,
@@ -111,6 +112,15 @@ export function fromModelMessage(message: ModelMessage): Message {
     return { ...json, file: new FileRef(part.file) };
   });
   return checkMessage({ ...data, parts });
+}
+
+/**
+ * Whether `value` is a `{role, text}` message, which a prompt splices in as a message of its role
+ * holding only `text`: a record with `role` user or assistant and a string `text`, whatever else
+ * it holds.
+ */
+export function isTextMessage(value: unknown): value is ValueRecord & { role: "user" | "assistant"; text: string } {
+  return isRecord(value) && (value.role === "user" || value.role === "assistant") && typeof value.text === "string";
 }
 
 /** Return `value` as a `Message` when it is one, else `null`. */

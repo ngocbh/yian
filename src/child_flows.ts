@@ -3053,9 +3053,10 @@ function signedAs(
 
 /**
  * The member of a union of `members` that `signedAs` reads `value` as: the one its tag picks in a
- * tagged union, as the check picks it. In an untagged union, the first member that takes a user
- * `Message` signed by `label` (`unsignedMessage`), as the run then reads it, else the first that
- * takes `value` as it is. `null` when none does: the check refuses it.
+ * tagged union, as the check picks it. In an untagged union, when `value` is itself a user
+ * `Message` (`unsignedMessage`), the first member that takes it signed by `label`, as the run then
+ * reads it; else the first that takes `value` as it is. A message nested deeper is read only as
+ * that member's type says. `null` when no member does: the check refuses it.
  */
 function signingMember(members: readonly Type[], value: ValueRecord, label: string): Type | null {
   const tagged = taggedMember(members, value);
@@ -3076,7 +3077,7 @@ function isUserText(value: unknown): value is ValueRecord & { text: string } {
 /**
  * The `{role: user, text}` message `value` as a user `Message` holding its text, signed by
  * `label`, where `type` takes that `Message` (`null`, no type, takes any). Where `type` takes
- * neither, `value` as given, for the check to refuse.
+ * neither, or its text is no yian value, `value` as given, for the check to refuse.
  *
  * @throws Unsignable When `value` holds more than `role`, `text` and a null `author`, which the
  *   `Message` would drop; when `type` takes `value` as it is, so a child could splice it in as a
@@ -3090,6 +3091,8 @@ function signedText(
   levels: number,
   path: readonly (string | number)[],
 ): unknown {
+  // Not a yian value: the run's check refuses it at the text the model passed, not in its `Message`.
+  if (!value.text.isWellFormed()) return value;
   const kept = (key: string, item: unknown) => key === "role" || key === "text" || (key === "author" && item == null);
   const plain = Object.entries(value).every(([key, item]) => kept(key, item));
   const signed = { role: "user", parts: [{ type: "text", text: value.text }], author: label };
@@ -3151,9 +3154,14 @@ function fits(type: Type, value: unknown): boolean {
   }
 }
 
-/** Whether `value` reads as a `Message`. */
+/**
+ * Whether `value` reads as a `Message`. Its shape is read first, a record of `Message`'s fields with
+ * a list of parts, as `fits` copies all of a value: a record that isn't one, however much it holds,
+ * costs no more than its keys.
+ */
 function isMessage(value: unknown): boolean {
-  return fits(MESSAGE, value);
+  if (!isRecord(value) || !Array.isArray(value["parts"])) return false;
+  return Object.keys(value).every((key) => MESSAGE.fields!.has(key)) && fits(MESSAGE, value);
 }
 
 /** The note refusing a value that signs a message at `path`. */

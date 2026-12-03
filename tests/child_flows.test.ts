@@ -2840,7 +2840,7 @@ output: \${c.output}
   );
 
   test(
-    "a {role: user, text} message that would nest past the limit once signed is refused where it was passed",
+    "a {role: user, text} message the run would refuse once signed is refused where it was passed: too deep, or its text no yian value",
     async () => {
       const ANY = `id: any
 name: any
@@ -2862,6 +2862,12 @@ output: \${heard.output}
       await expect(call(tools, "start", { flow: "any", inputs: { said: deepest } })).rejects.toThrow(
         new ReportedToolError(`bad inputs: ${TOO_DEEP} (at said${at})`),
       );
+      // The run's own refusal, at the text the model passed.
+      const lone = { listed: [said("\ud800")] };
+      const notValue = "text holding a lone surrogate is not a yian value";
+      await expect(call(tools, "start", { flow: "any", inputs: { said: lone } })).rejects.toThrow(
+        new ReportedToolError(`bad inputs: input 'said' at listed[0].text: ${notValue}`),
+      );
       const [deep] = deepIn(97, said("a"));
       expect(await call(tools, "start", { flow: "any", inputs: { said: deep } })).toMatchObject({ run: "r1" });
       expect(hooks.at(-1)).toBe(`approve any.yaml ${JSON.stringify({ said: deepIn(97, signedSaid("a"))[0] })}`);
@@ -2869,6 +2875,8 @@ output: \${heard.output}
       const waiting = await settled(children, "r1");
       const answered = await call(tools, "answer", { run: "r1", call: asked(waiting), answer: deepest });
       expect(answered).toMatchObject({ status: "waiting", note: `${TOO_DEEP} (at ${at})` });
+      const surrogate = await call(tools, "answer", { run: "r1", call: asked(waiting), answer: lone });
+      expect(surrogate).toMatchObject({ status: "waiting", note: expect.stringContaining(`output at listed[0].text: ${notValue}`) });
       expect(await call(tools, "answer", { run: "r1", call: asked(waiting), answer: deep })).toMatchObject({ status: "running" });
       expect((await settled(children, "r1", waiting.seq)).output).toEqual(deepIn(97, signedSaid("a"))[0]);
     },
@@ -2920,6 +2928,26 @@ output: \${c.output}
       expect<unknown>(await call(tools, "start", { flow: "tagged", inputs })).toBe("not started: checked");
       const approved = { t: t(signed), u: u(signed) };
       expect(JSON.parse(hooks.at(-1)!.replace("approve tagged.yaml ", ""))).toEqual(approved);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a start's inputs are read in time linear in their size, many records with a user role over a large list among them",
+    async () => {
+      // None of these is a `Message`, as its shape says at once. Copying what is below each, as a
+      // full check of one does, takes some 25 s here, against well under 1 s; a test can't time out
+      // a walk that never yields, so the time is read.
+      const children = childRuns();
+      const { start, asked: hooks } = starting({ heard: await flow(HEARD) }, "checked");
+      const tools = childFlows(chat(children), { start });
+      let more: unknown = { big: Array.from({ length: 500_000 }, (_, n) => n) };
+      for (let level = 0; level < 90; level++) more = { role: "user", parts: [{ type: "action", tool: "t" }], x: more };
+      const inputs = { said: [], more };
+      const began = performance.now();
+      expect<unknown>(await call(tools, "start", { flow: "heard", inputs })).toBe("not started: checked");
+      expect(performance.now() - began).toBeLessThan(5_000);
+      expect(hooks.at(-1)!.startsWith("approve heard.yaml")).toBe(true);
     },
     TIMEOUT,
   );

@@ -1287,15 +1287,10 @@ test("an interrupt that cancels background calls is one record, or background_ca
   expect(record!.record).toEqual(new BackgroundCancelledRecord({ inbox: "m", handles: [h2], why: "interrupt" }));
   expect(note!.record).toMatchObject({ sendKey: `background:${h2}:cancelled`, background: { handle: h2, again: record!.seq } });
   expect([quiet.seq, quiet.nodes, quiet.cancelled]).toEqual([record!.seq, [], [h2]]);
-  // The note, unread, may still start a turn, so the next press leaves a Stop for it, with nothing
-  // open to cancel; then the run is already stopping, and nothing is appended. A plain interrupt
-  // says nothing of cancels.
-  const again = await interrupt(idle.log, "m", { env, cancelBackground: true });
-  expect([readRunLog(idle.log).at(-1)!.record, again]).toEqual([
-    new InterruptedRecord("m", [], { cancelBackground: true }),
-    { seq: note!.seq + 1, nodes: [], calls: [], released: [], cancelled: [] },
-  ]);
+  // Nothing to stop and nothing open: the note, an action, starts no turn, so the run still waits
+  // for the next message, and nothing is appended. A plain interrupt says nothing of cancels.
   expect(await interrupt(idle.log, "m", { env, cancelBackground: true })).toEqual({ seq: null, nodes: [], calls: [], released: [], cancelled: [] });
   expect(await interrupt(idle.log, "m", { env })).toEqual({ seq: null, nodes: [], calls: [], released: [] });
+  expect(readRunLog(idle.log).at(-1)!.seq).toBe(note!.seq);
   await expect(interrupt(idle.log, "m", { env, cancelBackground: "yes" as never })).rejects.toThrow("cancelBackground must be a boolean");
 });

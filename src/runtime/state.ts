@@ -46,7 +46,7 @@ import {
 } from "../events.ts";
 import { ExpressionError } from "../expr/expressions.ts";
 import { exprRefsOf } from "../expr/template.ts";
-import { type CompleteResult, ELSE_HANDLE, Grow, Node, NodeKind, Output } from "../nodes/base.ts";
+import { type CompleteResult, ELSE_HANDLE, Grow, isActionMessage, Node, NodeKind, Output } from "../nodes/base.ts";
 import { BindingError, copyValue } from "../nodes/binding.ts";
 import { ToolNode } from "../nodes/tool/node.ts";
 import {
@@ -1902,7 +1902,9 @@ function interruptNames(
   );
   // Offline no engine says which in-flight node opened the inbox, so any counts as a reader.
   const readersOpen = (running ?? [...state.inFlight]).some(counts) || bound.length > 0;
-  if (!readersOpen && awaitsNextMessage(w, inbox)) return null;
+  // Actions alone start no turn, so an inbox holding only them still waits for its next message.
+  const isAction = (seq: number) => isActionMessage(state.inboxEvents.get(seq)?.toObject());
+  if (!readersOpen && awaitsNextMessage(w, inbox, isAction)) return null;
   // Already stopping: a second Esc never carries a Stop into the next reply.
   if (w.stops.has(inbox)) return null;
   // Only an interrupt of this inbox makes a reader stopping: one holding it, or, in flight, having

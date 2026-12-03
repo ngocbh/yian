@@ -743,6 +743,34 @@ test.each([
   expect(inspectRun(log, { flow, env }).background).toEqual(inspectRun(log).background);
 });
 
+test.each([
+  ["a cancel note", false],
+  ["a cancel note", true],
+  ["a quiet running note", false],
+  ["a quiet running note", true],
+] as const)("with only %s unread, the agent idle, a press appends nothing, and the next message's turn isn't cut (an advance between: %p)", async (name, between) => {
+  const build = slowTool({ wait: 0 });
+  const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started"), textReply("a real answer")], CONFIG);
+  const { log, env, drive } = await chat(SKIPS_ACTION_ONLY_TURNS, { tools: { build: build.tool }, models: serving(model) }, "go");
+  if (name === "a cancel note") expect((await interrupt(log, "m", { env, cancelBackground: true })).cancelled).toHaveLength(1);
+  else expect(await build.calls[0]!.ctx.background!.note("50%", { quiet: true })).toEqual({ sent: true });
+  const last = readRunLog(log).at(-1)!.seq;
+  // An action starts no turn, so the run still waits for the next message: nothing to stop, and,
+  // the cancel note's call settled, nothing to cancel.
+  const presses = name === "a cancel note" ? [{ cancelBackground: true }, {}, { seen: last }] : [{}, { seen: last }];
+  for (const press of presses) expect((await interrupt(log, "m", { env, ...press })).seq).toBeNull();
+  expect(readRunLog(log).at(-1)!.seq).toBe(last);
+  if (between) {
+    expect((await advance(drive)).status).toBe("waiting"); // the take reads the note; the turn is skipped
+    expect(model.requests).toHaveLength(2);
+  }
+  await send(log, "m", userText("hello again"), { env });
+  await advance(drive);
+  expect(model.requests).toHaveLength(3);
+  const cut = ["loop#1/chat", "loop#2/chat"].some((node) => stepsOf(log, node).some((step) => step["kind"] === "interrupted"));
+  expect([cut, JSON.stringify(model.requests[2]).includes("hello again")]).toEqual([false, true]);
+});
+
 test("a crash between a cancel and its note leaves the note owed: the next advance sends it once", async () => {
   const { log, env, drive, notes, H } = await movedCallWithNotes();
   const crash = (_log: RunLog, record: unknown) => {

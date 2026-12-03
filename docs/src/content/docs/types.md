@@ -69,6 +69,12 @@ Types use parentheses, not brackets: `Optional[str]` is a load error.
 `list(X)` holds no null unless `X` allows it: write `list(Optional(int))` for a list that may
 hold null. A `list(int)` fits where a `list(Optional(int))` is expected, not the other way round.
 
+### Dicts
+
+A `dict(str, V)` holds any text keys and checks each value as a `V`, as a list checks its items.
+A bad value is reported at its key: `input 'scores' at a: "x" does not match declared type int`.
+A dict's files read as files, and its messages as messages.
+
 ## Records and typedefs
 
 Name types under `typedefs:`. A typedef is a mapping of field names to types (a record), or any
@@ -159,8 +165,9 @@ A `file` is a reference to a file, with three fields:
 | `name` | `Optional(str)` |
 
 Read them as `${f.uri}`, `${f.mime}` and `${f.name}`; any other field is a load error. Where a
-`file` is expected, a JSON mapping with exactly the keys `uri`, `mime` and `name` is read as a
-file, so you can pass one in an `--inputs` file. Write null for an unknown `mime` or `name`; a
+`file` is expected, at any depth (a list item, a record field, a dict's value), a JSON mapping
+with exactly the keys `uri`, `mime` and `name` is read as a file, so you can pass one in an
+`--inputs` file. Write null for an unknown `mime` or `name`; a
 mapping that leaves a key out isn't a file.
 
 ## YAML tags

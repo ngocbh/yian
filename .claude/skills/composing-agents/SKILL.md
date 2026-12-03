@@ -257,8 +257,9 @@ output:
   `{group: [tool, ...]}` for some tools of a group. `ask_user` lets the model ask a person when
   it chooses; for a question that must be asked, use an `ask` node.
 - **A group's tools show to the model as `<group>_<tool>`.** A bare tool name finds a group's tool
-  only when one group has it; when two do, grant `{github: [search]}`. A tool in two granted
-  groups is offered once, under the first grant's name.
+  only when one group has it; when two do, grant `{github: [search]}`. A host may open an MCP
+  server only when it is first used, and then a bare name doesn't reach its tools, so name the
+  server. A tool in two granted groups is offered once, under the first grant's name.
 - **An agent can grant a flow as a tool**: `tools: [summarize]` naming a `defs:` entry or `uses:`
   alias. The flow needs a `description:` and inputs a model can send (no Inbox, memory or `file`
   input); its inputs are the tool's arguments, and the model reads its output as JSON (text as

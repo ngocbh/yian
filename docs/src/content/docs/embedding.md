@@ -115,8 +115,8 @@ its embedding model and the function that embeds:
 `new VectorDBMemory({ path, embedding: { provider, model }, embed: defaultEmbed() })`.
 
 A flow that fails still resolves, with `status: "failed"`. `runFlow` rejects for problems in your
-program or setup: a bad option, a tool, provider or model the flow needs but the run lacks, an MCP
-server that doesn't start, a bad `YIAN_*` value, a callback that throws, a log it can't write.
+program or setup: a bad option, a tool, provider or model the flow needs but the run lacks, a bad
+`YIAN_*` value, a callback that throws, a log it can't write.
 A failure to close the log after a call has done its work, such as a `send` that was appended, is
 only a warning: the call still resolves, so your program doesn't repeat it.
 
@@ -1247,15 +1247,27 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   server (an `https` url; `http` only on `localhost`, `127.0.0.1` or `[::1]`); pass it as a
   `tools` entry and its tools become one group. `concurrencySafe: true` (or a list of tool names)
   lets those tools' calls in one reply run together, as `isConcurrencySafe` does for a host tool.
-  yian opens it for the run and closes it after, unless you opened it yourself with
-  `await server.open()`. It needs the optional peer package `@modelcontextprotocol/client`. An
-  interrupt cancels a waiting call on the server, and the model reads `McpCallInterrupted` as its
-  result. On Linux and macOS, if your process dies, even by SIGKILL, a watcher started beside a
-  stdio server gives it 2 s to exit, then sends its process group SIGTERM and, 2 s later, SIGKILL.
-  The watcher needs `/bin/sh` (without it, yian warns once and the server runs unwatched) and
-  `sleep` in `/usr/bin` or `/bin` for its waits. It can't reach a process the server started in
-  its own session or process group. Once the server exits by itself, its watcher goes too, so what
-  it left in its group isn't watched.
+  It needs the optional peer package `@modelcontextprotocol/client`. An interrupt cancels a
+  waiting call on the server, and the model reads `McpCallInterrupted` as its result.
+  - A server you pass unopened opens on first use: when an agent that grants it starts, or when a
+    TOOL node calls it. yian closes it when the `runFlow` or `advance` call ends; the next call
+    opens it again when it needs it. A bare tool name never reaches its tools: grant
+    `{github: [search]}` or `github`, and call `{github: search}`.
+  - The first agent to list a server records its tools in the log, and the run keeps them: a later
+    agent, a resume and `agentCall` read them there, and the server opens only for a call.
+  - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
+    a line of its system prompt says why; a call to it fails with `McpConnectError`, which the
+    model reads. A server that dies fails its calls with `McpServerClosed`, which the model reads
+    too.
+  - A server you opened yourself with `await server.open()` stays open, and you close it. Its
+    tools are listed already, so a bare name reaches them. One that died is reconnected by its
+    next call.
+  - On Linux and macOS, if your process dies, even by SIGKILL, a watcher started beside a stdio
+    server gives it 2 s to exit, then sends its process group SIGTERM and, 2 s later, SIGKILL. The
+    watcher needs `/bin/sh` (without it, yian warns once and the server runs unwatched) and `sleep`
+    in `/usr/bin` or `/bin` for its waits. It can't reach a process the server started in its own
+    session or process group. Once the server exits by itself, its watcher goes too, so what it left
+    in its group isn't watched.
 - **Skills.** `loadSkills(defaultSkillRoots())` reads the Claude Code and Codex skill folders
   into the `Map` that `skills` takes.
 

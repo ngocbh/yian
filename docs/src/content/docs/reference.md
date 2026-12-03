@@ -275,7 +275,7 @@ compact JSON with its keys sorted:
 | `run_cancelled` | The host cancelled the run. It is over |
 | `run_failed` | The run failed: nodes still wait, but nothing can reach its output |
 | `node_started` | A node starts |
-| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back |
+| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back. An agent's `mcp_tools` step records the tools of an MCP server the run lists for the first time, and its `mcp_unavailable` step why one didn't start |
 | `node_waiting` | A node waits on calls: host calls, a take or a sleep |
 | `node_woken` | A waiting node runs again, naming the calls that timed out |
 | `pool_commit` | A value written to the run: an input, a node's output, or a message an inbox received |

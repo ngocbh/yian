@@ -393,14 +393,21 @@ The file uses the `mcpServers` format other MCP clients use:
   group isn't watched.
 - A result's text that holds half a character, as text cut inside an emoji does, reaches the model
   with `�` in its place. Structured content that isn't a yian value is reported as a failed call.
-- A server starts when the flow names it: a grant of `github` or `{github: [search]}`, or a TOOL
-  node's `call: {github: search}`. A bare tool name, as `call: search` or a grant of
-  `search`, starts the servers in file order until one lists it, then stops those the flow
-  doesn't use, so name the server when one is slow to start or does something when it starts.
-- The run's servers start together and stop together when it ends. The config files are read
-  only when the flow names a tool yian doesn't already have.
+- A server the flow names (a grant of `github` or `{github: [search]}`, or a TOOL node's
+  `call: {github: search}`) starts on first use: when an agent that grants it starts, or when a
+  TOOL node calls it. A server nothing reaches never starts. The run lists each server's tools
+  once and keeps that list.
+- A bare tool name, as `call: search` or a grant of `search`, starts the servers before the run,
+  in file order, until one lists it, then stops those the flow doesn't use. So name the server
+  when one is slow to start or does something when it starts.
+- Every server stops when the run ends. The config files are read only when the flow names a tool
+  yian doesn't already have.
+- A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
+  tools, and its system prompt says why. A call to it is a failed call, which the model reads; a
+  TOOL node's call fails the node.
 - If a server dies mid-run, the next call starts it again (over HTTP, opens a new session), once.
-  A call it was running fails with its exit code and last stderr lines, and isn't sent again.
+  A call it was running fails with its exit code and last stderr lines, and isn't sent again; the
+  model reads the failure.
 - MCP needs the optional package `@modelcontextprotocol/client` 2.3.1 installed beside yian.
 
 ### Host tools

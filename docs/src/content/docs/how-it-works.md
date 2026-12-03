@@ -309,7 +309,7 @@ You give these again, since the log doesn't hold them:
 | Give again | Why |
 |---|---|
 | API keys, in the environment | Keys are never recorded |
-| The same MCP servers and skills | Agents' tools and skills must match the recorded descriptions, and tools their recorded `resumable` flags |
+| The same MCP servers and skills | Agents' tools and skills must match the recorded descriptions, and tools their recorded `resumable` flags. A server yian opens on first use isn't checked: the run keeps the tools it listed first |
 | The same tool modules, at the same paths | A resume imports each module again; agents' module tools must match the recorded ones, and a module granted whole must export the same tools |
 | The same `YIAN_*` settings | A resume refuses settings that differ from the recorded ones |
 | The same memories: the same `--memory` flags, or the same instances to a host's `advance` | A resume opens each again, and refuses one that is missing or differs from the recorded one. Agents keep the recall the run started with |

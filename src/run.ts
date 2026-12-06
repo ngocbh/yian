@@ -136,6 +136,7 @@ import {
   type StepExchange,
 } from "./nodes/agent/messages.ts";
 import { callEnd } from "./nodes/agent/background.ts";
+import { readRunFile, writeRunFile } from "./nodes/agent/context.ts";
 import { staticPathOf } from "./nodes/ids.ts";
 import { type CompleteResult, type LocalToolSpec, type Node, type NodeBackground, NodeKind, type RebuildCaps } from "./nodes/base.ts";
 import { applyDefaults, BindingError, checkInputNames, coerceInputs, copyValue } from "./nodes/binding.ts";
@@ -286,6 +287,7 @@ import { defaultRunId, seedSystemClock } from "./typesys/seeding.ts";
 import { newMessagesType, shownTypeLabel } from "./typesys/types.ts";
 import {
   canonicalTypeLabel,
+  FileRef,
   fromHost,
   isInboxType,
   isList,
@@ -3531,6 +3533,44 @@ export function runLogPath(runsDir: string, runId: string): string {
     throw error;
   }
   return join(runsDir, runId, "log.jsonl");
+}
+
+/**
+ * Store `bytes` as a media file of the run at `log`, so a `Message` sent to the run can hold it.
+ *
+ * The file goes in the `media` folder beside the log, named by its content hash, so the same bytes
+ * keep one file and a file left by a send that was refused is harmless.
+ *
+ * @param log The run's JSONL log; its folder must exist.
+ * @param bytes The file's content.
+ * @param mime The file's media type, such as `image/png`; it sets the file's extension.
+ * @returns The file's reference, for a media part's `file`.
+ * @throws Error, writing no file, when the run's `media` exists but isn't a folder (a symlink
+ *   included), or, on POSIX, is another user's or its group or others can write it.
+ */
+export function writeRunMedia(log: string, bytes: Uint8Array, mime: string): FileRef {
+  return writeRunFile(dirname(log), bytes, mime);
+}
+
+/**
+ * Copy the media file `file` of the run at `fromLog` into the run at `toLog`, so a `Message`
+ * holding it can be sent to that run.
+ *
+ * @param file The file's reference in the run at `fromLog`.
+ * @param fromLog The JSONL log of the run that holds the file.
+ * @param toLog The JSONL log of the run to copy it into; its folder must exist.
+ * @returns The file's reference in the run at `toLog`: the same `uri`, `mime` and `name`.
+ * @throws RangeError (as a rejection), writing no file, when `file.mime` is `null` (the file's
+ *   extension follows it), or when `file.uri`, as written or with symlinks followed, names no path
+ *   inside the `media` folder of the run at `fromLog`.
+ * @throws Error (as a rejection), writing no file, naming the path when the file can't be read, or
+ *   when the `media` folder of the run at `toLog` is refused as `writeRunMedia` refuses it.
+ */
+export async function copyRunMedia(file: FileRef, fromLog: string, toLog: string): Promise<FileRef> {
+  if (file.mime === null) throw new YianRangeError(`media file ${file.uri} has no mime type to copy it with`);
+  const bytes = await readRunFile(dirname(fromLog), file.uri);
+  const written = writeRunFile(dirname(toLog), bytes, file.mime);
+  return new FileRef({ uri: written.uri, mime: file.mime, name: file.name });
 }
 
 /** Where a run log stands, as `inspectRun` reads it. */

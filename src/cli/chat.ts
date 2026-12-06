@@ -61,6 +61,7 @@ import {
   modelMessage,
   sessionChoice,
   type SessionSeed,
+  seedMedia,
   sessionSeed,
 } from "./chat_sessions.ts";
 import { type ChatCommandOutcome, inboxChat, type InboxChatHost, type InboxNews } from "./inbox_chat.ts";
@@ -237,6 +238,22 @@ async function seedFrom(
     if (!(error instanceof Error) || error instanceof TypeError) throw error;
     await printStyled(io, `chat failed: can't go on from ${session.log}: ${error.message}`, "red");
     return null;
+  }
+}
+
+/**
+ * Copy the media files of `seed` into the new chat's run at `log` (`seedMedia`); false once
+ * `chat failed: ...` is printed for one that can't be copied.
+ */
+async function seedMediaOf(seed: SessionSeed, log: string, io: CliIo): Promise<boolean> {
+  try {
+    await seedMedia(seed, log);
+    return true;
+  } catch (error) {
+    // A bug isn't a file that can't be copied.
+    if (!(error instanceof Error) || error instanceof TypeError) throw error;
+    await printStyled(io, `chat failed: can't go on from ${seed.log}: ${error.message}`, "red");
+    return false;
   }
 }
 
@@ -674,10 +691,11 @@ class ModelPicker {
  * which the flow keeps in its state, so the log holds it; the children started after it get it
  * too, and the banner's and spinner's model follows it. `/resume` lists the folder's earlier chats
  * (`chatSessions`) the same way and ends this one (as `/exit` does) to go on from the one picked
- * in a new chat: its transcript and model are the new run's inputs (`sessionSeed`), and its
- * children left waiting are listed, not restarted; the model it chose carries over unless
- * `--provider` or `--model` is given, and a chat that chose none goes on with the defaults; the
- * compactions follow the model as the replies do. `options.continue` starts from the folder's
+ * in a new chat: its transcript and model are the new run's inputs (`sessionSeed`), the media
+ * files its messages hold are copied into the new run (`seedMedia`), and its children left waiting
+ * are listed, not restarted; the model it chose carries over unless `--provider` or `--model` is
+ * given, and a chat that chose none goes on with the defaults; the compactions follow the model as
+ * the replies do. `options.continue` starts from the folder's
  * latest chat, and `options.resume` from one picked at the start; with none, they print
  * `no earlier yian chat in this folder to resume` and exit 1.
  *
@@ -919,6 +937,8 @@ export async function chat(
         if (seed === null) return 1;
         goOn(seed);
       }
+      // Before the run starts, so its first reply can read them.
+      if (seed !== null && !(await seedMediaOf(seed, fresh.path, out))) return 1;
       await banner(models.current ?? defaults);
       if (seed !== null) {
         // The count `/resume` showed for it.

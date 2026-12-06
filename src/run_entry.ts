@@ -89,6 +89,7 @@ export {
   type ConsoleLine,
   type ConsoleMethod,
   ConversationError,
+  copyRunMedia,
   type DeliveryOp,
   type DeliveryOptions,
   type DeliveryRefusal,
@@ -195,4 +196,5 @@ export {
   type Withdrawal,
   type WithdrawnEvent,
   type WithdrawOptions,
+  writeRunMedia,
 } from "./run.ts";

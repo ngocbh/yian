@@ -213,10 +213,12 @@ output: ${answer.output}
 ```
 
 `Message` is the built-in message type (see [Types](/types/)); a record with `role` (`user` or
-`assistant`) and `text` works too. A spliced `Message` keeps its images. The last item must be a
-user message. An agent's `${answer.new_messages}` holds the
-messages its call added (replies, tool calls and their results), so a chat loop can append them
-to its history, and a `case` can route on them.
+`assistant`) and `text` works too. A spliced `Message` keeps its images. Each model call sends
+every image in the conversation. Once their inline bytes pass `YIAN_MODEL_MAX_IMAGE_BYTES`
+(25 MiB), the oldest become a short note until `YIAN_MODEL_IMAGE_TARGET_BYTES` (15 MiB) remain
+(see [Reference](/reference/#all-defaults-and-limits)). The last item must be a user message. An
+agent's `${answer.new_messages}` holds the messages its call added (replies, tool calls and their
+results), so a chat loop can append them to its history, and a `case` can route on them.
 
 ## Structured output
 

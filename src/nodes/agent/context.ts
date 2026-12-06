@@ -15,7 +15,7 @@ import { join, resolve, sep } from "node:path";
 import { reprText } from "../../diagnostics.ts";
 import type { ModelCallPurpose } from "../../events.ts";
 import { ProviderError } from "../../llm/errors.ts";
-import { MediaPart, Message, NamedTool, type Part, Request, Response, Usage } from "../../llm/messages.ts";
+import { MediaPart, Message, NamedTool, type Part, Request, Response, TextPart, Usage } from "../../llm/messages.ts";
 import { isStorageError } from "../../llm_clients/auth/store.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { type Scheduler, syncFolder, warn } from "../../platform.ts";
@@ -1073,6 +1073,50 @@ export async function fileToInline(request: Request, runDir: string): Promise<Re
     }
     messages.push(withParts(message, parts));
   }
+  return new Request({
+    messages,
+    tools: request.tools,
+    toolChoice: request.toolChoice,
+    parallelToolCalls: request.parallelToolCalls,
+    outputFormat: request.outputFormat,
+  });
+}
+
+/** The text an image too old for a request's image budget is replaced with (`boundImages`). */
+export const IMAGE_REMOVED =
+  "[An image was removed here to keep the request under its size budget. The model no longer sees it: " +
+  "don't describe it from memory; ask for it again if it is needed.]";
+
+/**
+ * Return `request` with its oldest inline images replaced by `IMAGE_REMOVED` once their base64
+ * bytes pass `most`, until at most `target` (capped at `most`) remain; every other part and
+ * message field stays. URL images and media that isn't an image never count and stay.
+ *
+ * The images are replayed in order and the cut moves only when the kept bytes pass `most`, so
+ * a new image moves it every `most - target` bytes, not on every request: the replaced prefix,
+ * and with it a provider's prompt cache, stays the same between cuts.
+ *
+ * A request whose images stay within `most` is returned as is.
+ */
+export function boundImages(request: Request, most: number, target: number): Request {
+  const counted = (part: Part): part is MediaPart =>
+    part instanceof MediaPart && part.data !== null && part.mime.toLowerCase().startsWith("image/");
+  const sizes = request.messages.flatMap((message) => message.parts.filter(counted).map((part) => part.data!.length));
+  const low = Math.min(target, most);
+  let cut = 0;
+  let kept = 0;
+  for (const size of sizes) {
+    kept += size;
+    if (kept <= most) continue;
+    while (kept > low) kept -= sizes[cut++]!;
+  }
+  if (cut === 0) return request;
+  let index = 0;
+  const messages = request.messages.map((message) => {
+    if (index >= cut || !message.parts.some(counted)) return message;
+    const parts = message.parts.map((part) => (counted(part) && index++ < cut ? new TextPart(IMAGE_REMOVED) : part));
+    return withParts(message, parts);
+  });
   return new Request({
     messages,
     tools: request.tools,

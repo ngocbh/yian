@@ -21,6 +21,7 @@
  *              context, typesys, peer AGENT modules.
  */
 
+import { current } from "../../defaults.ts";
 import type { FailureCode } from "../../diagnostics.ts";
 import {
   ModelCallFinished,
@@ -54,6 +55,7 @@ import { copyValue } from "../binding.ts";
 import {
   type AgentRunContext,
   type AgentSteps,
+  boundImages,
   fileToInline,
   inlineToFile,
   type PriorAttempts,
@@ -206,8 +208,9 @@ interface Called<N extends number | null> {
  * continues the failed attempts recorded after the last reply: it waits the last one's
  * `retry_in` and numbers its attempts after them (`AgentSteps.priorAttempts`).
  *
- * With `record`, the request goes to the model with its file media inlined (`fileToInline`), and
- * the call is written before anything acts on it: each failed attempt, before its
+ * The request goes to the model with its file media inlined (`fileToInline`, with `record`) and
+ * its oldest images replaced once they pass the image budget (`boundImages`). With `record`, the
+ * call is written before anything acts on it: each failed attempt, before its
  * `ModelCallFinished`, with its wait (`retry_in`, `null` when it isn't retried), what arrived and
  * its usage; the reply, with its media stored as run files (`inlineToFile`), before this returns
  * (as settled, since it arrived while the call was live); a reply a host interrupt cut, with
@@ -283,7 +286,8 @@ export async function callModel(
   const chunk = (text: string, final = false) =>
     new StreamChunk({ nodeId: identity.nodeId, key: STREAM_KEY, chunk: text, final, n, index: index++ });
   const runDir = record?.steps.runDir ?? null;
-  const sent = runDir === null ? request : await fileToInline(request, runDir);
+  const inlined = runDir === null ? request : await fileToInline(request, runDir);
+  const sent = boundImages(inlined, current().modelMaxImageBytes, current().modelImageTargetBytes);
   // The current attempt so far: whether no event arrived yet, the text shown, the latest usage,
   // when it started and its first event arrived, and what arrived, for its step.
   let first = true;

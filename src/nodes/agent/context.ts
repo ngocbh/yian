@@ -1006,6 +1006,35 @@ export function inlineToFile(message: Message, dir: string | null): Message {
 }
 
 /**
+ * Read the media file `uri` names, resolved against the run folder `runDir`.
+ *
+ * @returns The file's bytes.
+ * @throws RangeError (as a rejection) when `uri`, as written or with symlinks followed, names no
+ *   path inside the run's `media` folder (an absolute path elsewhere, a `..` escape, the log, a
+ *   symlink out, or a `media` folder that is itself a symlink).
+ * @throws Error (as a rejection) naming the path when the file can't be read.
+ */
+export async function readRunFile(runDir: string, uri: string): Promise<Buffer> {
+  const path = resolve(runDir, uri);
+  const outside = new YianRangeError(`media file ${uri} is not inside the run's media folder`);
+  // Checked on the path as written first, so an escaping uri is refused whether or not it exists.
+  if (!path.startsWith(resolve(runDir, "media") + sep)) throw outside;
+  try {
+    // Then on real paths, with only the run folder resolved, so neither a symlinked `media`
+    // folder nor a symlink inside it can lead a read out of the folder.
+    const media = join(await realpath(runDir), "media");
+    const real = await realpath(path);
+    if (!real.startsWith(media + sep)) throw outside;
+    return await readFile(real);
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
+    throw new Error(`media file ${path} can't be read: ${error instanceof Error ? error.message : String(error)}`, {
+      cause: error,
+    });
+  }
+}
+
+/**
  * Return `request` with each file media part given its bytes inline (`data`, read from the
  * file's `uri` resolved against the run folder `runDir`); its type, name and payload stay. This
  * is the form sent to a provider, so provider adapters never see a file reference.
@@ -1032,25 +1061,7 @@ export async function fileToInline(request: Request, runDir: string): Promise<Re
         parts.push(part);
         continue;
       }
-      const uri = part.file!.uri;
-      const path = resolve(runDir, uri);
-      const outside = new YianRangeError(`media file ${uri} is not inside the run's media folder`);
-      // Checked on the path as written first, so an escaping uri is refused whether or not it exists.
-      if (!path.startsWith(resolve(runDir, "media") + sep)) throw outside;
-      let bytes: Buffer;
-      try {
-        // Then on real paths, with only the run folder resolved, so neither a symlinked `media`
-        // folder nor a symlink inside it can lead a read out of the folder.
-        const media = join(await realpath(runDir), "media");
-        const real = await realpath(path);
-        if (!real.startsWith(media + sep)) throw outside;
-        bytes = await readFile(real);
-      } catch (error) {
-        if (error instanceof RangeError) throw error;
-        throw new Error(`media file ${path} can't be read: ${error instanceof Error ? error.message : String(error)}`, {
-          cause: error,
-        });
-      }
+      const bytes = await readRunFile(runDir, part.file!.uri);
       parts.push(
         new MediaPart({
           mime: part.mime,

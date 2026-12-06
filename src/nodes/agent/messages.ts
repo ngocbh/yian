@@ -125,14 +125,13 @@ function asMessage(value: unknown): Message | null {
 
 /**
  * Return the parts a steer `Message` keeps, each of its parts as a user message carries it: text
- * as is, a reasoning or refusal part's text, an action as its part (or its text form when no model
- * message can hold it), and any other part but media in its text form. Media is dropped (no route
- * sends it yet), each drop told to `onDrop`.
+ * as is, a reasoning or refusal part's text, media as its part, an action as its part (or its text
+ * form when no model message can hold it), and any other part in its text form.
  */
-function steerParts(message: Message, onDrop: (part: number) => void): Part[] {
+function steerParts(message: Message): Part[] {
   const parts: Part[] = [];
-  message.parts.forEach((part, index) => {
-    if (part.type === "media") onDrop(index);
+  message.parts.forEach((part) => {
+    if (part.type === "media") parts.push(mediaPart(part));
     else if (part.type === "text" || part.type === "reasoning" || part.type === "refusal") parts.push(new TextPart(part.text));
     else if (part.type === "action") parts.push(actionPart(part) ?? new TextPart(writeAsText(part as Value)));
     else {
@@ -141,6 +140,11 @@ function steerParts(message: Message, onDrop: (part: number) => void): Part[] {
     }
   });
   return parts;
+}
+
+/** Return a media part value as a model message part, its file the run-folder file it names. */
+function mediaPart(part: Extract<MessagePart, { type: "media" }>): MediaPart {
+  return new MediaPart({ mime: part.mime, file: part.file, name: part.name ?? null, providerPayload: part.provider_payload ?? null });
 }
 
 /** Return an action part value as a model message part, or `null` when the model message refuses it. */
@@ -168,39 +172,38 @@ export function steerValues(step: Readonly<Record<string, unknown>>): readonly u
 /** Renders one steer event to text: an AGENT's `render:` template over `${event}`. */
 export type SteerRender = (value: unknown) => string;
 
-/** How `steerMessages` renders a read, and who hears what it drops or falls back on. */
+/** How `steerMessages` renders a read, and who hears what it falls back on. */
 export interface SteerMessageOptions {
   /** The event renderer; `null` or omitted for the default rendering. */
   readonly render?: SteerRender | null;
-  /** Hears each media part a `Message` event drops: the event's and the part's index. */
-  readonly onDrop?: (event: number, part: number) => void;
   /** Hears each event whose `render` threw, which got its default rendering instead. */
   readonly onFallback?: (event: number, error: unknown) => void;
 }
 
 /** The parts an event's default rendering gives inside one message. */
-function defaultParts(value: unknown, onDrop: (part: number) => void): Part[] {
+function defaultParts(value: unknown): Part[] {
   const message = typeof value === "string" ? null : asMessage(value);
   if (message === null) return [new TextPart(writeAsText(value as Value))];
-  const parts = steerParts(message, onDrop);
+  const parts = steerParts(message);
   return parts.length > 0 ? parts : [new TextPart(writeAsText(value as Value))];
 }
 
 /**
  * Return the model messages one steer read sends. Without a render: each `Message` event (a value
- * `checkMessage` accepts) as a user message keeping its author, parts a user message can't carry
- * turned into text and media dropped (`onDrop(event, part)` hears each drop); each run of other
- * events as one user message with a text part per event (a `str` as is, anything else in its text
- * form, `writeAsText`). A `Message` left with no part holds its event's text form. With a render,
- * an event's part is `render(event)`, or its default rendering's parts when the render throws
- * (`onFallback(event, error)` hears it). A `Message` event with an author is still a user message
- * of its own keeping that author, so the adapter labels it as it labels an unrendered one; each run
- * of the other events is one user message, `Message` events without an author included. An action
- * (`isActionMessage`) skips the render and keeps its own message and author, so it stays signed.
+ * `checkMessage` accepts) as a user message keeping its author, its media kept and other parts a
+ * user message can't carry turned into text; each run of other events as one user message with a
+ * text part per event (a `str` as is, anything else in its text form, `writeAsText`). A `Message`
+ * left with no part holds its event's text form. With a render, an event's parts are
+ * `render(event)` followed by a `Message` event's media, or its default rendering's parts when the
+ * render throws (`onFallback(event, error)` hears it). A `Message` event with an author is still a
+ * user message of its own keeping that author, so the adapter labels it as it labels an unrendered
+ * one; each run of the other events is one user message, `Message` events without an author
+ * included. An action (`isActionMessage`) skips the render and keeps its own message and author,
+ * so it stays signed.
  * Never throws: the events are already consumed when it runs.
  */
 export function steerMessages(values: readonly unknown[], options: SteerMessageOptions = {}): ModelMessage[] {
-  const { render = null, onDrop = () => {}, onFallback = () => {} } = options;
+  const { render = null, onFallback = () => {} } = options;
   const messages: ModelMessage[] = [];
   let run: Part[] = [];
   const flush = (): void => {
@@ -209,14 +212,14 @@ export function steerMessages(values: readonly unknown[], options: SteerMessageO
   };
   values.forEach((value, event) => {
     const message = typeof value === "string" ? null : asMessage(value);
-    const drop = (part: number) => onDrop(event, part);
     let parts: Part[];
     if (render !== null && !(message !== null && isActionMessage(message))) {
       try {
-        parts = [new TextPart(render(value))];
+        const media = message?.parts.filter((part) => part.type === "media").map(mediaPart) ?? [];
+        parts = [new TextPart(render(value)), ...media];
       } catch (error) {
         onFallback(event, error);
-        parts = defaultParts(value, drop);
+        parts = defaultParts(value);
       }
       // The render shapes the text, not who sent it: only an event with no author joins the run.
       if (!message?.author) {
@@ -227,7 +230,7 @@ export function steerMessages(values: readonly unknown[], options: SteerMessageO
       run.push(new TextPart(writeAsText(value as Value)));
       return;
     } else {
-      parts = defaultParts(value, drop);
+      parts = defaultParts(value);
     }
     flush();
     // An empty author can't be sent; the message goes without it.

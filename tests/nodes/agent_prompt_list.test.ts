@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import { BUILTIN, forget, install } from "../../src/defaults.ts";
 import { ExpressionError } from "../../src/expr/expressions.ts";
+import { MediaPart, TextPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { type AgentPrompt, AgentNode, type PromptItem } from "../../src/nodes/agent/node.ts";
 import { type NodeCaps, Output } from "../../src/nodes/base.ts";
@@ -234,12 +235,13 @@ test("a spliced Message ending the list must be the user's", async () => {
   expect(models.built).toBe(0);
 });
 
-test("a spliced media part fails the node before any model call", async () => {
-  const history = [{ role: "user", parts: [{ type: "media", mime: "image/png", file: { uri: "media/a.png", mime: "image/png", name: null } }] }];
-  const models = serving(new ScriptedModel([textReply("done")], CONFIG));
-  const error = await rejected(agent(CHAT).forward({ history, message: "x" }, { models }));
-  expect(error).toEqual(new ExpressionError("node 'reply' prompt[0]: ${history} holds a media part; no model route sends media yet"));
-  expect(models.built).toBe(0);
+test("a spliced Message's media part reaches the model's request", async () => {
+  const file = { uri: "media/a.png", mime: "image/png", name: null };
+  const history = [{ role: "user", parts: [{ type: "text", text: "Look" }, { type: "media", mime: "image/png", file }] }];
+  const { model, result } = await run(agent(CHAT), history);
+
+  expect(result).toEqual(new Output("done"));
+  expect(model.requests[0]!.messages[1]!.parts).toEqual([new TextPart("Look"), new MediaPart({ mime: "image/png", file })]);
 });
 
 test.each([

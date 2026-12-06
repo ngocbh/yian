@@ -213,7 +213,8 @@ output: ${answer.output}
 ```
 
 `Message` is the built-in message type (see [Types](/types/)); a record with `role` (`user` or
-`assistant`) and `text` works too. The last item must be a user message. An agent's `${answer.new_messages}` holds the
+`assistant`) and `text` works too. A spliced `Message` keeps its images. The last item must be a
+user message. An agent's `${answer.new_messages}` holds the
 messages its call added (replies, tool calls and their results), so a chat loop can append them
 to its history, and a `case` can route on them.
 
@@ -737,8 +738,9 @@ output: ${worker.output :- "(stopped)"}
 ```
 
 - **Steers.** Before each model call, the agent reads everything queued in the inbox and sends it
-  with that request as a user message. A steer that arrives during the final answer gets one more
-  model call, within `max_tool_iterations`. An agent with
+  with that request as a user message. A `Message` keeps its images; a request holding an image
+  fails the node when its model takes none. A steer that arrives during the final answer gets one
+  more model call, within `max_tool_iterations`. An agent with
   [structured output](/agents/#structured-output) and no tools or skills reads its steers once,
   before its only call.
 - **Waiting tools.** A tool call that waits, such as a long command, can end early when a steer
@@ -748,7 +750,8 @@ output: ${worker.output :- "(stopped)"}
 - **Render.** `steer_inbox: {from: ${input.notes}, render: "From the owner: ${event}"}` wraps each
   message in a template. The template reads only `${event}`. A `Message` with an `author` keeps it:
   the model reads the rendered text inside that author's
-  [label](/embedding/#label-speakers-for-an-outside-agent), as it reads an unrendered one.
+  [label](/embedding/#label-speakers-for-an-outside-agent), as it reads an unrendered one. A
+  rendered `Message`'s images follow its text.
 - **A queue.** A message meant for the next turn goes to a second inbox, which only the `take`
   that starts a turn reads; see [A queue the steers don't read](/inboxes/#a-queue-the-steers-dont-read).
 - **Actions.** A `Message` whose parts are all `action` parts records something a person did with

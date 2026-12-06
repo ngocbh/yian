@@ -25,7 +25,7 @@ import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../.
 import type { HostConnection } from "../../llm_clients/config.ts";
 import { scrubCallCredentials } from "../../llm_clients/connection.ts";
 import { defaultModelAccess, type ModelAccess } from "../../llm_clients/factory.ts";
-import { MediaPart, Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
+import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
 import { structuredTarget } from "../../llm/structured.ts";
 import { checkSkillName, type Skill, SkillError } from "../../skills/catalog.ts";
 import { LOAD_SKILL, loadSkillTool, systemPromptWithSkills } from "../../skills/tool.ts";
@@ -236,7 +236,7 @@ function isTextMessage(value: unknown): value is { role: "user" | "assistant"; t
  * Return a spliced value's message: a record with a `text` field is a `{role, text}` message
  * (other fields ignored); anything else must be a built-in `Message`, sent with all its parts.
  *
- * @throws ExpressionError when it is neither, or holds a media part, which no model route sends yet.
+ * @throws ExpressionError when it is neither.
  */
 function splicedMessage(nodeId: string, index: number, ref: string, value: unknown): PromptMessage {
   if (isRecord(value) && Object.hasOwn(value, "text")) {
@@ -249,9 +249,6 @@ function splicedMessage(nodeId: string, index: number, ref: string, value: unkno
   } catch (error) {
     if (error instanceof TypeCheckError || error instanceof MessageFormatError) throw notAMessage(nodeId, index, ref, error.message);
     throw error;
-  }
-  if (model.parts.some((part) => part instanceof MediaPart)) {
-    throw new ExpressionError(`node ${reprText(nodeId)} prompt[${index}]: ${ref} holds a media part; no model route sends media yet`);
   }
   return { role: model.role as "user" | "assistant" | "tool", text: model.text(), model, item: index };
 }
@@ -270,10 +267,10 @@ function notAMessage(nodeId: string, index: number, ref: string, reason: string 
  * `Message` keeps every part.
  *
  * @throws ExpressionError when a template or splice names a missing value or reads a null, a
- *   spliced value isn't a message or a list of messages or holds a media part, or the list
- *   renders no message, ends in one that isn't the user's, or isn't a conversation a model route
- *   can send (`checkModelConversation`); that error names the prompt item holding the offending
- *   message, for an unanswered call the assistant message that made it.
+ *   spliced value isn't a message or a list of messages, or the list renders no message, ends in
+ *   one that isn't the user's, or isn't a conversation a model route can send
+ *   (`checkModelConversation`); that error names the prompt item holding the offending message,
+ *   for an unanswered call the assistant message that made it.
  */
 function renderPromptList(
   nodeId: string,
@@ -1176,9 +1173,9 @@ export class AgentNode extends Node {
    *   host interrupt when the declared output allows it (`Optional(...)`).
    * @throws RangeError when a variable collides with a declared or delivered input.
    * @throws ExpressionError when the prompt or system prompt names a missing value or renders a
-   *   null, a spliced value isn't a message (a `Message` or a `{role, text}` record) or holds a
-   *   media part, or a list prompt renders no message, ends in one that isn't the user's, or isn't
-   *   a conversation a model route can send.
+   *   null, a spliced value isn't a message (a `Message` or a `{role, text}` record), or a list
+   *   prompt renders no message, ends in one that isn't the user's, or isn't a conversation a model
+   *   route can send.
    * @throws SkillError when the node grants skills the host did not supply.
    * @throws CapabilityFault when the bound config differs from the one an earlier start recorded,
    *   or a recorded model call doesn't match the rebuilt request; the evaluator rethrows its

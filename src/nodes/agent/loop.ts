@@ -59,10 +59,12 @@
 
 import { reprText } from "../../diagnostics.ts";
 import { ReplayDegraded } from "../../events.ts";
+import { modelProfile } from "../../llm/capabilities.ts";
 import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
 import { scrubCallCredentials } from "../../llm_clients/connection.ts";
 import {
+  MediaPart,
   Message,
   Request,
   type Response,
@@ -96,7 +98,7 @@ import {
   requestToolSpecs,
 } from "../../tools/grants.ts";
 import { type CheckedCall, ToolSet } from "../../tools/registry.ts";
-import { YianRangeError } from "../../typesys/errors.ts";
+import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import { formatRecordTime, parseDuration } from "../../typesys/temporal.ts";
 import { rejectDeepNesting, type Type, TypeCheckError, type ValueRecord } from "../../typesys/values.ts";
@@ -186,6 +188,8 @@ import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, ty
  *   handler returned `pending()`, once the reply's other calls ran.
  * @throws RangeError when a grant names no tool of the run (`ToolSet.resolve`).
  * @throws TypeCheckError when a reply repeats a tool call id or its tool call arguments nest too deep.
+ * @throws TypeError before a model call holding an image when the model is a `RouteModel` that
+ *   takes no image input (`refuseImages`).
  * @throws AgentLoopError when a tool returns `pending()` outside a durable run, or when the host's
  *   `beforeToolCall` would be asked about a call outside a run.
  * @throws OutputTruncatedError when a reply was cut off at the token limit with no runnable call.
@@ -242,6 +246,8 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   };
   /** The structured call's checked value, or the honor of an interrupt that cut it. */
   const structured = async (): Promise<Output | Interrupted> => {
+    // Its retries add no image, so one check covers every call it makes.
+    refuseImages(ctx.nodeId, model, messages);
     try {
       return new Output(await generateStructured(model, messages, ctx.outputType!, structuredOptions));
     } catch (error) {
@@ -249,15 +255,13 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
       throw error;
     }
   };
-  const onDrop = (event: number, part: number) =>
-    warn(`node ${reprText(ctx.nodeId)}: steer event ${event} part ${part} is media, which no route sends yet; dropped`);
   // The events are already consumed, so a render that fails for one sends its default text instead.
   const onFallback = (event: number, error: unknown) =>
     warn(
       `node ${reprText(ctx.nodeId)}: steer event ${event} didn't render (${error instanceof Error ? error.message : String(error)}); ` +
         "sent as is",
     );
-  const steerOptions = { render: ctx.renderSteer ?? null, onDrop, onFallback };
+  const steerOptions = { render: ctx.renderSteer ?? null, onFallback };
   const toolset = ctx.toolset ?? new ToolSet();
   // A grant may name a host-filled group, whose tools the model sees as `<group>_<tool>`.
   let granted: GrantedTool[];
@@ -313,6 +317,7 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     if (!capped) {
       for (const values of steerReads(steps, ctx.steerInbox)) messages.push(...steerMessages(values, steerOptions));
     }
+    refuseImages(ctx.nodeId, model, messages);
     const request = new Request({ messages, tools: bound });
     let called: { response: Response; n: number; replayed: boolean };
     try {
@@ -384,6 +389,22 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     }
     if (pended.size > 0) return new Pending([...pended].sort(([a], [b]) => a - b).map(([, callId]) => callId));
   }
+}
+
+/**
+ * Refuse a request holding an image for a route model whose profile takes no image input. A model
+ * that isn't a `RouteModel`, such as a host's own, decides for itself.
+ *
+ * @throws TypeError naming the node, the model and the first message holding an image.
+ */
+function refuseImages(nodeId: string, model: ChatModel, messages: readonly Message[]): void {
+  if (!(model instanceof RouteModel) || modelProfile(model.protocol.name, model.model).imageInput) return;
+  const index = messages.findIndex((message) => message.parts.some((part) => part instanceof MediaPart));
+  if (index === -1) return;
+  throw new YianTypeError(
+    `node ${reprText(nodeId)}: model ${model.protocol.name}/${model.model} takes no image input, and the request holds ` +
+      `an image (message ${index})`,
+  );
 }
 
 /**

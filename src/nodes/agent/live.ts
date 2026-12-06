@@ -58,6 +58,7 @@ import {
   boundImages,
   fileToInline,
   inlineToFile,
+  noteUnreadImages,
   type PriorAttempts,
   type RetrySettings,
   STORAGE_ERROR_KIND,
@@ -208,13 +209,14 @@ interface Called<N extends number | null> {
  * continues the failed attempts recorded after the last reply: it waits the last one's
  * `retry_in` and numbers its attempts after them (`AgentSteps.priorAttempts`).
  *
- * The request goes to the model with its file media inlined (`fileToInline`, with `record`) and
- * its oldest images replaced once they pass the image budget (`boundImages`). With `record`, the
- * call is written before anything acts on it: each failed attempt, before its
- * `ModelCallFinished`, with its wait (`retry_in`, `null` when it isn't retried), what arrived and
- * its usage; the reply, with its media stored as run files (`inlineToFile`), before this returns
- * (as settled, since it arrived while the call was live); a reply a host interrupt cut, with
- * finish `interrupted`. A reply whose media can't be stored (data that isn't base64, a refused
+ * The request goes to the model with each image replaced by a note naming it when the model takes
+ * no image input (`noteUnreadImages`), its file media inlined (`fileToInline`, with `record`) and
+ * its oldest images replaced once they pass the image budget (`boundImages`); `record`'s digest is
+ * the request's as given. With `record`, the call is written before anything acts on it: each
+ * failed attempt, before its `ModelCallFinished`, with its wait (`retry_in`, `null` when it isn't
+ * retried), what arrived and its usage; the reply, with its media stored as run files
+ * (`inlineToFile`), before this returns (as settled, since it arrived while the call was live); a
+ * reply a host interrupt cut, with finish `interrupted`. A reply whose media can't be stored (data that isn't base64, a refused
  * `media` folder, a failed write) fails the call, unretried, as a last attempt's error does. A
  * call the stop cut writes nothing, nor does a retry wait an interrupt ended.
  *
@@ -286,7 +288,8 @@ export async function callModel(
   const chunk = (text: string, final = false) =>
     new StreamChunk({ nodeId: identity.nodeId, key: STREAM_KEY, chunk: text, final, n, index: index++ });
   const runDir = record?.steps.runDir ?? null;
-  const inlined = runDir === null ? request : await fileToInline(request, runDir);
+  const readable = noteUnreadImages(request, model);
+  const inlined = runDir === null ? readable : await fileToInline(readable, runDir);
   const sent = boundImages(inlined, current().modelMaxImageBytes, current().modelImageTargetBytes);
   // The current attempt so far: whether no event arrived yet, the text shown, the latest usage,
   // when it started and its first event arrived, and what arrived, for its step.

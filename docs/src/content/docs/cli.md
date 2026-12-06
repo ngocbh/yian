@@ -309,7 +309,9 @@ yian chat hello.yaml
 
 It needs a model: set one with `yian auth`, or pass `--provider` and `--model`. A chat going on from
 an earlier one keeps the model that chat chose with `/model`, unless you pass `--provider` or
-`--model`. A chat whose `--log` is outside `~/.yian/runs` can't be resumed. After its first
+`--model`. It also keeps that chat's images: yian copies them into the new chat's run folder, and
+if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
+outside `~/.yian/runs` can't be resumed. After its first
 reply, a new chat names itself in a few words with one more call to the reply's model, its input
 cut to 2,000 characters; `/resume` lists the chats by
 name and searches their names and first lines as you type, as `/model` and `/provider` search

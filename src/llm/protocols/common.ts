@@ -1,9 +1,10 @@
 /** Helpers the protocol adapters share. */
 
+import { YianTypeError } from "../../typesys/errors.ts";
 import { JSONDecodeError, type JsonValue } from "../../typesys/json.ts";
 import { encodeBody } from "../body.ts";
 import { type ErrorKind, kindForStatus, parseReceivedJson, ProviderError, receivedBound } from "../errors.ts";
-import { MessageFormatError, type Part, Usage } from "../messages.ts";
+import { MediaPart, type Message, MessageFormatError, type Part, Usage } from "../messages.ts";
 
 const BAD_REQUEST_CODES = [
   "invalid_prompt",
@@ -111,4 +112,36 @@ export function callId(id: string | null, n: number, taken: Set<string>): string
 export function wrongPart(protocol: string, part: Part, role: string): string {
   const article = role === "assistant" ? "an" : "a";
   return `the ${protocol} route cannot send a ${part.constructor.name} in ${article} ${role} message`;
+}
+
+/**
+ * The image types every route sends, inline as base64. The providers' lists differ, so this
+ * starts from the four that Anthropic, OpenAI and Ollama all take; Gemini documents HEIC and
+ * HEIF but not GIF.
+ */
+export const IMAGE_TYPES: readonly string[] = Object.freeze(["image/jpeg", "image/png", "image/gif", "image/webp"]);
+
+/**
+ * Refuse, before any other part check, a media part route `protocol` can't send: one outside a
+ * user message, one not given as inline data, or one whose type is not in `IMAGE_TYPES`.
+ *
+ * @throws {TypeError} Naming the first such part's reason.
+ */
+export function checkMedia(protocol: string, messages: readonly Message[]): void {
+  for (const message of messages) {
+    for (const part of message.parts) {
+      if (!(part instanceof MediaPart)) continue;
+      if (message.role !== "user") throw new YianTypeError(wrongPart(protocol, part, message.role));
+      if (part.data === null) {
+        const given = part.url !== null ? "url" : "file";
+        throw new YianTypeError(
+          `the ${protocol} route cannot send a media part given by ${given}; it sends inline base64 data only`,
+        );
+      }
+      if (!IMAGE_TYPES.includes(part.mime)) {
+        const listed = `${IMAGE_TYPES.slice(0, -1).join(", ")} or ${IMAGE_TYPES.at(-1)}`;
+        throw new YianTypeError(`the ${protocol} route cannot send ${part.mime} media; it sends ${listed}`);
+      }
+    }
+  }
 }

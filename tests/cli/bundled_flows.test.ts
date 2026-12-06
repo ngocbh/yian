@@ -19,6 +19,7 @@ import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { builtinType } from "../../src/typesys/types.ts";
 import { canonicalTypeLabel, isInboxType, typeEquals } from "../../src/typesys/values.ts";
+import { writeRunFile } from "../../src/nodes/agent/context.ts";
 import { NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { grantText } from "../../src/tools/grants.ts";
 
@@ -505,4 +506,109 @@ test("after a /model choice, compaction folds the history on the chosen model", 
   } finally {
     run.done();
   }
+});
+
+const PNG = new TextEncoder().encode("not really a png");
+
+/** Store `bytes` in the run folder as a file of type `mime`. */
+type Store = (bytes: Uint8Array, mime: string) => ReturnType<typeof writeRunFile>;
+
+/**
+ * Run the bundled compaction flow in a fresh run folder with `inputs`, its summarizer answering
+ * "S"; `build` makes the history, storing a file's bytes in that folder with `store`.
+ */
+async function compact(
+  build: (store: Store) => unknown[][],
+  inputs: Record<string, unknown>,
+) {
+  const dir = mkdtempSync(join(tmpdir(), "yian-compact-"));
+  try {
+    const flow = await loadFlow(flowText("compact_history.yaml"), { sourceLabel: "compact_history.yaml", env: NO_ENV });
+    const model = new ScriptedModel([textReply("S")], { provider: "xai", model: "grok-4.3" });
+    const history = build((bytes, mime) => writeRunFile(dir, bytes, mime));
+    const result = await runFlow(
+      flow,
+      { summary: "old", history, ...inputs },
+      { env: NO_ENV, log: join(dir, "log.jsonl"), llmConfig: { provider: "xai", model: "grok-4.3" }, models: serving(model) },
+    );
+    return { result, history, model };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const HEADER =
+  "Previous summary (context only; empty before the first fold):\nold\n\n" +
+  "New messages to fold in (context only), oldest first:\n";
+
+test("a folded image reaches the summarizer inline, right after the line that names it", async () => {
+  const { result, history, model } = await compact(
+    (store) => [
+      [
+        {
+          role: "user",
+          parts: [
+            { type: "text", text: "here is the diagram" },
+            { type: "media", mime: "image/png", name: "diagram.png", file: store(PNG, "image/png") },
+          ],
+        },
+        { role: "assistant", parts: [{ type: "text", text: "It shows a cache." }] },
+      ],
+      [said("next"), { role: "assistant", parts: [{ type: "text", text: "ok" }] }],
+    ],
+    { budget: 1n, keep: 1n },
+  );
+  expect(result.status).toBe("succeeded");
+  expect(result.output).toEqual({ summary: "S", history: [history[1]] });
+  expect(model.requests).toHaveLength(1);
+  const sent = userMessages(model.requests[0]!);
+  expect(sent).toEqual([
+    {
+      format: "yian.message.v1",
+      role: "user",
+      parts: [
+        { type: "text", text: `${HEADER}user: here is the diagram\nuser: [image: diagram.png]` },
+        { type: "media", mime: "image/png", data: Buffer.from(PNG).toString("base64"), name: "diagram.png" },
+        { type: "text", text: "assistant: It shows a cache." },
+      ],
+    },
+  ]);
+});
+
+test("a folded PDF reaches the summarizer only as a line naming it", async () => {
+  const { result, model } = await compact(
+    (store) => [
+      [
+        {
+          role: "user",
+          parts: [
+            { type: "text", text: "the spec" },
+            { type: "media", mime: "application/pdf", file: { ...store(PNG, "application/pdf"), name: "spec.pdf" } },
+          ],
+        },
+      ],
+    ],
+    { budget: 1n, keep: 0n },
+  );
+  expect(result.output).toEqual({ summary: "S", history: [] });
+  expect(userMessages(model.requests[0]!)).toEqual([
+    {
+      format: "yian.message.v1",
+      role: "user",
+      parts: [{ type: "text", text: `${HEADER}user: the spec\nuser: [file: spec.pdf (application/pdf)]` }],
+    },
+  ]);
+});
+
+test("the budget counts an image as the length of the line naming it", async () => {
+  const image = (store: Store) => [
+    [{ role: "user", parts: [{ type: "media", mime: "image/png", name: "a.png", file: store(PNG, "image/png") }] }],
+  ];
+  // "[image: a.png]" is 14 characters.
+  const at = await compact(image, { budget: 14n, keep: 0n });
+  expect(at.result.output).toEqual({ summary: "old", history: at.history });
+  expect(at.model.requests).toHaveLength(0);
+  const below = await compact(image, { budget: 13n, keep: 0n });
+  expect(below.result.output).toEqual({ summary: "S", history: [] });
+  expect(below.model.requests).toHaveLength(1);
 });

@@ -54,8 +54,9 @@ defs:
               if (p.result != null) line += " -> " + p.result;
               lines.push(line);
             } else if (p.type === "media") {
-              const name = p.name ?? p.file?.name ?? "image";
-              if (p.mime.toLowerCase().startsWith("image/")) {
+              const image = p.mime.toLowerCase().startsWith("image/");
+              const name = p.name ?? p.file?.name ?? (image ? "image" : "file");
+              if (image) {
                 lines.push(m.role + ": [image: " + name + "]");
                 flush();
                 parts.push(p);
@@ -96,7 +97,7 @@ nodes:
           len(input.history) > input.keep and len(join([p.text if p.type == "text"
             else str(p) if p.type == "action"
             else "[image: " + (p.name :- (p.file?.name :- "image")) + "]" if startswith(lower(p.mime), "image/")
-            else "[file: " + (p.name :- (p.file?.name :- "image")) + " (" + p.mime + ")]"
+            else "[file: " + (p.name :- (p.file?.name :- "file")) + " (" + p.mime + ")]"
             for t in input.history for m in t for p in m.parts
             if p.type == "text" or p.type == "action" or p.type == "media"], "")) > input.budget
         then: folded

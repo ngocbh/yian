@@ -600,6 +600,28 @@ test("a folded PDF reaches the summarizer only as a line naming it", async () =>
   ]);
 });
 
+test("a folded PDF with no name reaches the summarizer as a line naming it file", async () => {
+  const { result, model } = await compact(
+    (store) => [
+      [
+        {
+          role: "user",
+          parts: [{ type: "media", mime: "application/pdf", file: { ...store(PNG, "application/pdf"), name: null } }],
+        },
+      ],
+    ],
+    { budget: 1n, keep: 0n },
+  );
+  expect(result.output).toEqual({ summary: "S", history: [] });
+  expect(userMessages(model.requests[0]!)).toEqual([
+    {
+      format: "yian.message.v1",
+      role: "user",
+      parts: [{ type: "text", text: `${HEADER}user: [file: file (application/pdf)]` }],
+    },
+  ]);
+});
+
 test("the budget counts an image as the length of the line naming it", async () => {
   const image = (store: Store) => [
     [{ role: "user", parts: [{ type: "media", mime: "image/png", name: "a.png", file: store(PNG, "image/png") }] }],

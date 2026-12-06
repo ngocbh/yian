@@ -425,6 +425,18 @@ export const ENTRIES = Object.freeze([
     group: "setting",
     minimum: 1,
   }),
+  entry("MODEL_MAX_IMAGE_BYTES", {
+    default: 25 * 1024 * 1024,
+    description: "Most inline image bytes (base64) one model request carries; past it the oldest images become a short note",
+    group: "setting",
+    minimum: 0,
+  }),
+  entry("MODEL_IMAGE_TARGET_BYTES", {
+    default: 15 * 1024 * 1024,
+    description: "Inline image bytes a model request is cut down to once it passes MODEL_MAX_IMAGE_BYTES; at most that value",
+    group: "setting",
+    minimum: 0,
+  }),
   entry("MODEL_CHECK_TIMEOUT_SECONDS", {
     default: 30,
     description: "Longest wait in seconds for the reply `yian auth` checks a model with before it saves a login",

@@ -216,9 +216,10 @@ interface Called<N extends number | null> {
  * failed attempt, before its `ModelCallFinished`, with its wait (`retry_in`, `null` when it isn't
  * retried), what arrived and its usage; the reply, with its media stored as run files
  * (`inlineToFile`), before this returns (as settled, since it arrived while the call was live); a
- * reply a host interrupt cut, with finish `interrupted`. A reply whose media can't be stored (data that isn't base64, a refused
- * `media` folder, a failed write) fails the call, unretried, as a last attempt's error does. A
- * call the stop cut writes nothing, nor does a retry wait an interrupt ended.
+ * reply a host interrupt cut, with finish `interrupted`. A reply whose media can't be stored (data
+ * that isn't base64, a refused `media` folder, a failed write) fails the call, unretried, as a last
+ * attempt's error does. A call the stop cut writes nothing, nor does a retry wait an interrupt
+ * ended.
  *
  * With `interrupt`, a host interrupt cuts the call. Until an attempt's reply starts (`opensReply`:
  * any event but reasoning, usage and empty text) it aborts the request at once (a slow first

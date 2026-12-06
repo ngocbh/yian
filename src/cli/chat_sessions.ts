@@ -18,7 +18,7 @@ import type { WaitingChild } from "../child_flows.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
 import { withWarnings } from "../platform.ts";
-import { foldRunLog } from "../run.ts";
+import { copyRunMedia, foldRunLog } from "../run.ts";
 import {
   InboxWithdrawnRecord,
   iterRunRecords,
@@ -27,7 +27,7 @@ import {
   RunStartedRecord,
 } from "../runtime/log.ts";
 import { readRunIndex, type RunIndexRow, updateRunIndex } from "../runtime/run_index.ts";
-import { toHost } from "../typesys/values.ts";
+import { FileRef, toHost } from "../typesys/values.ts";
 import { CHAT_FLOW_FILE, CHAT_FLOW_ID, CHAT_INBOX, CHAT_PERSON, CHAT_QUEUE } from "./run.ts";
 import { sanitize } from "./sanitize.ts";
 import type { PickChoice } from "./terminal.ts";
@@ -290,6 +290,8 @@ export function chatSessions(runsDir: string, root: string): ChatSession[] {
 
 /** What a new chat starts from: an earlier one's transcript and model, and its children left. */
 export interface SessionSeed {
+  /** Its run log, beside which the media files its messages hold are. */
+  readonly log: string;
   /** Its summary, and its messages as turns. */
   readonly transcript: { summary: string; history: unknown[][] };
   readonly model: ModelChoice | null;
@@ -343,7 +345,23 @@ export async function sessionSeed(
     return [{ run: row.runId, kind, log }];
   });
   const { title, messages } = session;
-  return { transcript, model: session.chosen, title, messages, waiting };
+  return { log: session.log, transcript, model: session.chosen, title, messages, waiting };
+}
+
+/**
+ * Copy each media file the messages of `seed` hold into the run at `log`, whose folder must exist,
+ * so the new chat's replies can read them. A file keeps its `uri`, so the messages go on naming it.
+ *
+ * @throws What `copyRunMedia` throws for a file it can't copy.
+ */
+export async function seedMedia(seed: SessionSeed, log: string): Promise<void> {
+  for (const message of seed.transcript.history.flat()) {
+    const parts = (message as { parts?: unknown } | null)?.parts;
+    for (const part of Array.isArray(parts) ? parts : []) {
+      const file: unknown = part?.type === "media" ? part.file : null;
+      if (FileRef.isFileRef(file)) await copyRunMedia(file, seed.log, log);
+    }
+  }
 }
 
 /** Seconds in a minute, an hour and a day, and the days before a time ago is a date. */

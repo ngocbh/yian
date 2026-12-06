@@ -14,17 +14,20 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { chat, type ChatDeps, type ChatOptions } from "../../src/cli/chat.ts";
+import { chat, type ChatDeps, type ChatOptions, loadChatFlow } from "../../src/cli/chat.ts";
 import { main } from "../../src/cli/index.ts";
 import { type CliIo, UsageError, type Writer } from "../../src/cli/utils.ts";
 import { type ChatModel, EventStream, TextDelta } from "../../src/llm/events.ts";
-import { type Message, type Request, Response, ToolResultPart } from "../../src/llm/messages.ts";
+import { MediaPart, type Message, type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
-import { inspectRun } from "../../src/run.ts";
+import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
+import { Skill } from "../../src/skills/catalog.ts";
+import { tool } from "../../src/tools/function_tools.ts";
 import { NodeStepRecord, PoolCommitRecord, readRunLog } from "../../src/runtime/log.ts";
 import { toHost } from "../../src/typesys/values.ts";
 import {
@@ -1171,6 +1174,86 @@ test(
     expect((await homeChat(io, model, { resume: true })).code).toBe(0);
     expect(stderr()).toStartWith("Resume which chat?:\n  1. ");
     expect(shown(model.requests[0]!)).toContain("remember 9");
+  },
+  TIMEOUT,
+);
+
+const IMAGE = new TextEncoder().encode("not really a png");
+const IMAGE_FILE = `media/${createHash("sha256").update(IMAGE).digest("hex")}.png`;
+
+/**
+ * Run a chat in the home's runs folder, in `root`, where the user says a line, then sends `IMAGE`
+ * stored in its run folder in each of `images` messages, then end it; return its log.
+ */
+async function imageChat(images: number): Promise<string> {
+  const parameters = { type: "object", properties: {} };
+  const stub = (name: string) => tool({ name, description: name, parameters, execute: () => "" });
+  const granted = ["list_flows", "read_flow", "check_flow", "write_flow", "read_docs", "report_issue", "author_flow", "review_flow"];
+  const tools = { ...Object.fromEntries(granted.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")] };
+  const skill = new Skill({ name: "composing-agents", description: "Compose.", instructions: "." });
+  const replies = Array.from({ length: images + 1 },(_, i) => textReply(`re: ${i + 1}`));
+  replies.splice(1, 0, textReply("A drawing"));
+  const options = {
+    env,
+    tools,
+    skills: new Map([[skill.name, skill]]),
+    llmConfig: { provider: "xai", model: "grok-4.3" },
+    models: serving(new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" })),
+  };
+  const log = runLogPath(join(home, ".yian", "runs"), "earlier");
+  await runFlow(await loadChatFlow(env, root), { flow: null, focus: null }, { ...options, log, runId: "earlier" });
+  const file = writeRunMedia(log, IMAGE, "image/png");
+  expect(file.uri).toBe(IMAGE_FILE);
+  const image = [{ type: "text", text: "look" }, { type: "media", mime: "image/png", file }];
+  const lines = [[{ type: "text", text: "I'll show you a drawing" }], ...Array.from({ length: images }, () => image)];
+  for (const parts of lines) {
+    await send(log, "owner_messages", { role: "user", parts });
+    await advance({ ...options, log });
+  }
+  await close(log, "owner_messages");
+  await close(log, "queued");
+  expect((await advance({ ...options, log })).status).toBe("succeeded");
+  return log;
+}
+
+/** The base64 data of each media part `request` sends the model. */
+const sentImages = (request: Request): (string | null)[] =>
+  request.messages.flatMap((message) =>
+    message.parts.filter((part) => part instanceof MediaPart).map((part) => (part as MediaPart).data),
+  );
+
+test(
+  "--continue keeps the earlier chat's images: the new run holds their files and the model gets their bytes",
+  async () => {
+    const earlier = await imageChat(2);
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("what did I show you?\n/exit\n");
+    const model = new AnsweringModel(() => textReply("a square"));
+    expect((await homeChat(io, model, { continue: true })).code).toBe(0);
+    const log = /Run log: (.*)\n/.exec(stderr())![1]!;
+    expect(log).not.toBe(earlier);
+    const media = join(log, "..", "media");
+    // One file, though the history shows it twice, at the uri the history names.
+    expect(readdirSync(media).map((name) => `media/${name}`)).toEqual([IMAGE_FILE]);
+    expect(new Uint8Array(readFileSync(join(log, "..", IMAGE_FILE)))).toEqual(IMAGE);
+    const base64 = Buffer.from(IMAGE).toString("base64");
+    expect(sentImages(model.requests[0]!)).toEqual([base64, base64]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "--resume from a chat whose image file is gone fails naming it, and calls no model",
+  async () => {
+    const earlier = await imageChat(1);
+    rmSync(join(earlier, "..", IMAGE_FILE));
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("1\nwhat did I show you?\n/exit\n");
+    const model = new AnsweringModel(() => textReply("a square"));
+    expect((await homeChat(io, model, { resume: true })).code).toBe(1);
+    expect(stderr()).toContain(`chat failed: can't go on from ${earlier}: `);
+    expect(stderr()).toContain(IMAGE_FILE);
+    expect(model.requests).toEqual([]);
   },
   TIMEOUT,
 );

@@ -631,7 +631,7 @@ output: !Optional(Approval) ${lead.output | manager.output}
 
 ## compact_history.yaml
 
-Keep a chat history under a size budget by folding older turns into a rolling summary. `chat.yaml` calls it.
+Keep a chat history under a size budget by folding older turns into a rolling summary. The summarizer sees each folded image, and the summary names it. `chat.yaml` calls it.
 
 ```yaml title="compact_history.yaml" source=examples/compact_history.yaml
 # compact_history — keep a chat history's text under a budget by folding older turns into a

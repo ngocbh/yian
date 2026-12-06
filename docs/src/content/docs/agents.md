@@ -214,7 +214,8 @@ output: ${answer.output}
 
 `Message` is the built-in message type (see [Types](/types/)); a record with `role` (`user` or
 `assistant`) and `text` works too. A spliced `Message` keeps its images. Each model call sends
-every image in the conversation. Once their inline bytes pass `YIAN_MODEL_MAX_IMAGE_BYTES`
+every image in the conversation; a model without image input gets a short note naming each image
+instead, and the run goes on. Once their inline bytes pass `YIAN_MODEL_MAX_IMAGE_BYTES`
 (25 MiB), the oldest become a short note until `YIAN_MODEL_IMAGE_TARGET_BYTES` (15 MiB) remain
 (see [Reference](/reference/#all-defaults-and-limits)). The last item must be a user message. An
 agent's `${answer.new_messages}` holds the messages its call added (replies, tool calls and their
@@ -740,8 +741,8 @@ output: ${worker.output :- "(stopped)"}
 ```
 
 - **Steers.** Before each model call, the agent reads everything queued in the inbox and sends it
-  with that request as a user message. A `Message` keeps its images; a request holding an image
-  fails the node when its model takes none. A steer that arrives during the final answer gets one
+  with that request as a user message. A `Message` keeps its images, which a model without image
+  input reads as a note naming each. A steer that arrives during the final answer gets one
   more model call, within `max_tool_iterations`. An agent with
   [structured output](/agents/#structured-output) and no tools or skills reads its steers once,
   before its only call.

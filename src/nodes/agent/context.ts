@@ -2,9 +2,9 @@
  * Process-local context for one AGENT invocation, the steps it records, and the run files its
  * replies' media go to.
  *
- * Knows about: diagnostics, events, llm errors, llm messages, llm_clients factory, nodes/base,
- *              nodes/contracts, platform, skills, tools, typesys, peer AGENT modules, node's
- *              crypto and node's fs.
+ * Knows about: diagnostics, events, llm capabilities, llm errors, llm events, llm executor, llm
+ *              messages, llm_clients factory, nodes/base, nodes/contracts, platform, skills,
+ *              tools, typesys, peer AGENT modules, node's crypto and node's fs.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -14,7 +14,10 @@ import { join, resolve, sep } from "node:path";
 
 import { reprText } from "../../diagnostics.ts";
 import type { ModelCallPurpose } from "../../events.ts";
+import { modelProfile } from "../../llm/capabilities.ts";
 import { ProviderError } from "../../llm/errors.ts";
+import type { ChatModel } from "../../llm/events.ts";
+import { RouteModel } from "../../llm/executor.ts";
 import { MediaPart, Message, NamedTool, type Part, Request, Response, TextPart, Usage } from "../../llm/messages.ts";
 import { isStorageError } from "../../llm_clients/auth/store.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
@@ -1073,6 +1076,33 @@ export async function fileToInline(request: Request, runDir: string): Promise<Re
     }
     messages.push(withParts(message, parts));
   }
+  return new Request({
+    messages,
+    tools: request.tools,
+    toolChoice: request.toolChoice,
+    parallelToolCalls: request.parallelToolCalls,
+    outputFormat: request.outputFormat,
+  });
+}
+
+/**
+ * Return `request` with each image replaced by a note naming it when `model` is a `RouteModel`
+ * whose profile takes no image input; every other part and message field stays. The note names
+ * the part's own name, else its file's, else just "image". A model that isn't a `RouteModel`, such
+ * as a host's own, and a request with no image get `request` as is.
+ */
+export function noteUnreadImages(request: Request, model: ChatModel): Request {
+  if (!(model instanceof RouteModel) || modelProfile(model.protocol.name, model.model).imageInput) return request;
+  const isImage = (part: Part): part is MediaPart => part instanceof MediaPart && part.mime.toLowerCase().startsWith("image/");
+  if (!request.messages.some((message) => message.parts.some(isImage))) return request;
+  const note = (part: MediaPart) => {
+    const name = part.name ?? part.file?.name ?? null;
+    const shown = name === null ? "image" : JSON.stringify(name);
+    return new TextPart(`ERROR: Cannot read ${shown} (this model does not support image input). Inform the user.`);
+  };
+  const messages = request.messages.map((message) =>
+    message.parts.some(isImage) ? withParts(message, message.parts.map((part) => (isImage(part) ? note(part) : part))) : message,
+  );
   return new Request({
     messages,
     tools: request.tools,

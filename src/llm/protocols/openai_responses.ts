@@ -71,8 +71,6 @@ export const PROTOCOL = "openai_responses";
 /** The subscription's `instructions` when the conversation has no system text. */
 export const DEFAULT_INSTRUCTIONS = "You are a helpful assistant.";
 const ENCRYPTED_REASONING = "reasoning.encrypted_content";
-// The image types the API takes, sent inline as a data URL.
-const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 const SUBSCRIPTION_TEXT_ONLY = "OpenAI subscription instructions must contain only text";
 // The fields each part's replay record may hold besides its envelope.
 const ITEM_FIELDS = ["item"];
@@ -451,7 +449,7 @@ export class OpenAIResponses implements SseProtocol {
     const instructions: string[] = [];
     // The call ids of every function call sent so far, kept as items are appended.
     const callIds = new Set<string>();
-    checkMedia(PROTOCOL, messages, IMAGE_TYPES);
+    checkMedia(PROTOCOL, messages);
     for (const message of messages.map((each) => withAuthorWrapper(each))) {
       if (message.role === "system" && this.#stateless) {
         const text = instructionText(message, this.subscription);

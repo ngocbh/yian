@@ -468,7 +468,7 @@ describe("user images", () => {
     expect(sent).toEqual([{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] }]);
   });
 
-  for (const mime of ["image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]) {
+  for (const mime of ["image/jpeg", "image/png", "image/gif", "image/webp"]) {
     test(`an ${mime} image is sent with its media type`, () => {
       expect(contents([message("user", image(mime, "AAAA"))])).toEqual([
         { role: "user", parts: [{ inlineData: { mimeType: mime, data: "AAAA" } }] },
@@ -516,18 +516,18 @@ describe("refusals", () => {
   });
 
   const notAnImage = (mime: string): string =>
-    `the gemini route cannot send ${mime} media; it sends image/png, image/jpeg, image/webp, image/heic or image/heif`;
+    `the gemini route cannot send ${mime} media; it sends image/jpeg, image/png, image/gif or image/webp`;
 
-  test("media of a type other than PNG, JPEG, WebP, HEIC or HEIF is refused", () => {
-    for (const mime of ["image/gif", "image/svg+xml", "application/pdf", "audio/wav"]) {
+  test("media of a type other than JPEG, PNG, GIF or WebP is refused", () => {
+    for (const mime of ["image/heic", "image/svg+xml", "application/pdf", "audio/wav"]) {
       refuses(() => bodyOf([message("user", image(mime))]), notAnImage(mime));
     }
   });
 
   test("a media part is refused before a wrong part in an earlier message", () => {
     refuses(
-      () => bodyOf([message("user", call("call_1", {})), message("user", image("image/gif"))]),
-      notAnImage("image/gif"),
+      () => bodyOf([message("user", call("call_1", {})), message("user", image("image/svg+xml"))]),
+      notAnImage("image/svg+xml"),
     );
   });
 

@@ -66,10 +66,6 @@ import { callId, checkMedia, notIntMessage, tokenCount, usageOrProtocolError, wr
 
 /** The protocol id, in `Finish.protocol` and replay records. */
 export const PROTOCOL = "ollama_chat";
-// The image types both of Ollama's engines decode: its MLX runner registers the gif, jpeg, png and
-// webp decoders for every model (mlxrunner/model/media.go), and its llama.cpp runner reads JPEG,
-// PNG and GIF through stb_image and gets WebP converted to PNG first (llm/llama_server.go).
-const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 
 /** A text or reasoning part being streamed. */
 type Prose = { kind: "text" | "reasoning"; text: string };
@@ -154,7 +150,7 @@ export class OllamaChat implements NdjsonProtocol {
    *   role cannot carry.
    */
   buildBody(request: Request): JsonObject {
-    checkMedia(PROTOCOL, request.messages, IMAGE_TYPES);
+    checkMedia(PROTOCOL, request.messages);
     const messages: JsonObject[] = [];
     for (const message of request.messages.map((each) => withAuthorWrapper(each))) {
       if (message.role === "tool") messages.push(...message.parts.map(toolMessage));

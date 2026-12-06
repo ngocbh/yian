@@ -64,8 +64,6 @@ import { checkMedia, eventData, notIntMessage, tokenCount, usageOrProtocolError,
 
 /** The protocol id, in `Finish.protocol` and replay records. */
 export const PROTOCOL = "anthropic_messages";
-// The image types the API takes, sent inline as base64.
-const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 const EMPTY_USER = "an empty user message was not sent; Anthropic rejects empty content";
 // The `tool_choice` type for each choice yian names by string.
 const CHOICE_TYPES = { auto: "auto", required: "any", none: "none" } as const;
@@ -394,7 +392,7 @@ export class AnthropicMessages implements SseProtocol {
 
   /** Return the `system` field (or `null`) and the rendered turns, as LangChain formats them. */
   #messages(messages: readonly Message[]): [JsonValue | null, JsonObject[]] {
-    checkMedia(PROTOCOL, messages, IMAGE_TYPES);
+    checkMedia(PROTOCOL, messages);
     const turns = merge(messages);
     // A user turn with nothing to send is left out, so an assistant turn before it is final.
     const lastNonSystem = turns.findLastIndex(

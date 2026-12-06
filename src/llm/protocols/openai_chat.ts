@@ -73,8 +73,6 @@ import {
 
 /** The protocol id, in `Finish.protocol` and replay records. */
 export const PROTOCOL = "openai_chat";
-// The image types the API takes, sent inline as a data URL.
-const IMAGE_TYPES = ["image/jpeg", "image/png", "image/gif", "image/webp"];
 // The wire field a reasoning record names when its text may be echoed.
 const ECHOED_FIELD = "reasoning_content";
 // Error chunk codes: the OpenAI stream table, plus OpenRouter's content filter codes. Any other
@@ -451,7 +449,7 @@ export class OpenAIChat implements SseProtocol {
     // DeepSeek refuses a request with tools unless every earlier assistant turn carries
     // `reasoning_content`; without tools it ignores the field.
     const requireReasoning = this.options.echoReasoningContent && request.tools.length > 0;
-    checkMedia(PROTOCOL, request.messages, IMAGE_TYPES);
+    checkMedia(PROTOCOL, request.messages);
     const rendered: JsonObject[] = [];
     for (const message of request.messages) {
       // Folded inline, so a one-text message still goes as a string.

@@ -4,7 +4,7 @@
  *
  * Messages are formatted as LangChain's Google client formats them, so requests stay the same,
  * with its gaps closed: every system message's text joins `systemInstruction`, each user message
- * is its own `user` content of its texts and inline PNG, JPEG, WebP, HEIC or HEIF images as
+ * is its own `user` content of its texts and inline JPEG, PNG, GIF or WebP images as
  * `inlineData` parts (an empty one is not sent, with a warning), each run of tool messages
  * becomes one `user` content of `functionResponse` parts carrying the call ids, and an assistant
  * message is a `model` content of its text and `functionCall` parts in part order, its reasoning
@@ -69,8 +69,6 @@ import {
 
 /** The protocol id, in `Finish.protocol` and replay records. */
 export const PROTOCOL = "gemini";
-// The image types Gemini reads, sent inline as base64 (Gemini API docs, "Image understanding").
-const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"];
 const EMPTY_USER = "an empty user message was not sent; Gemini rejects empty content";
 // The fields of a text, call or reasoning part's replay record.
 const PART_FIELDS = ["thought_signature"];
@@ -194,8 +192,8 @@ export class Gemini implements SseProtocol {
    * yian's, its maps merge into them, and a `null` leaf is not sent.
    *
    * @throws {TypeError} If a message holds a media part this route can't send (checked first:
-   *   outside a user message, not inline, or not a PNG, JPEG, WebP, HEIC or HEIF image) or a part
-   *   its role cannot carry.
+   *   outside a user message, not inline, or not a JPEG, PNG, GIF or WebP image) or a part its
+   *   role cannot carry.
    */
   buildBody(request: Request): JsonObject {
     const [system, contents] = this.#contents(request.messages.map((message) => withAuthorWrapper(message)));
@@ -373,7 +371,7 @@ export class Gemini implements SseProtocol {
 
   /** Return the `systemInstruction` parts and the `contents`. */
   #contents(messages: readonly Message[]): [JsonObject[], JsonObject[]] {
-    checkMedia(PROTOCOL, messages, IMAGE_TYPES);
+    checkMedia(PROTOCOL, messages);
     const system: JsonObject[] = [];
     const contents: JsonObject[] = [];
     // The parts of the content the current run of tool messages goes into, or `null` outside a

@@ -13,7 +13,7 @@ import { type RunEvent, RunStarted } from "../../src/events.ts";
 
 import type { ChatModel } from "../../src/llm/events.ts";
 import { authorClose, authoredText, authorOpen, encodeBody, escapeAuthorTags, withAuthorWrapper } from "../../src/llm/body.ts";
-import { ActionPart, Message as ModelMessage, Request, type Response, TextPart, ToolResultPart } from "../../src/llm/messages.ts";
+import { ActionPart, MediaPart, Message as ModelMessage, Request, type Response, TextPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { Gemini } from "../../src/llm/protocols/gemini.ts";
 import { OllamaChat } from "../../src/llm/protocols/ollama_chat.ts";
@@ -128,14 +128,20 @@ test("a tool call part in a steer Message becomes text; nothing throws", () => {
   ]);
 });
 
-test("a Message steer's media is dropped and reported, never a failure", () => {
-  const media = { role: "user", parts: [{ type: "media", mime: "image/png", file: new FileRef({ uri: "files/a.png", mime: "image/png", name: null }) }] };
-  const drops: [number, number][] = [];
-  const messages = steerMessages(["first", media], { onDrop: (event, part) => drops.push([event, part]) });
-  expect(drops).toEqual([[1, 0]]);
+const IMAGE = { uri: "files/a.png", mime: "image/png", name: null };
+
+test("a Message steer keeps its media part as a media part", () => {
+  const media = { role: "user", parts: [{ type: "text", text: "see" }, { type: "media", mime: "image/png", file: new FileRef(IMAGE) }] };
+  const messages = steerMessages(["first", media]);
   expect(messages).toHaveLength(2);
-  expect(messages[1]!.parts).toHaveLength(1);
-  expect((messages[1]!.parts[0] as TextPart).text).toContain("image/png");
+  expect(messages[1]!.parts).toEqual([new TextPart("see"), new MediaPart({ mime: "image/png", file: IMAGE })]);
+});
+
+test("with a render, a Message steer's media follows its rendered text", () => {
+  const media = { role: "user", parts: [{ type: "text", text: "see" }, { type: "media", mime: "image/png", file: new FileRef(IMAGE) }] };
+  const messages = steerMessages(["first", media], { render: (value) => (typeof value === "string" ? `> ${value}` : "> image") });
+  expect(messages).toHaveLength(1);
+  expect(messages[0]!.parts).toEqual([new TextPart("> first"), new TextPart("> image"), new MediaPart({ mime: "image/png", file: IMAGE })]);
 });
 
 test("an empty author is left out", () => {
@@ -353,6 +359,15 @@ test("steers queued while a tool runs join the next request after the tool resul
   await runAgent(loopContext(model, { steerInbox: double.inbox, tool }));
   expect(model.requests[1]!.messages.slice(-3).map((message) => message.role)).toEqual(["assistant", "tool", "user"]);
   expect(sent(model.requests[1]!).at(-1)).toEqual(["user", ["x", "y"]]);
+});
+
+test("an image steered while a tool runs reaches the next request", async () => {
+  const double = inboxDouble();
+  const screenshot: Value = { role: "user", parts: [{ type: "text", text: "now" }, { type: "media", mime: "image/png", file: new FileRef(IMAGE) }] };
+  const tool = lookup(() => double.queue.push(screenshot));
+  const model = new ScriptedModel([callReply(["lookup", { topic: "t" }, "c1"]), textReply("done")], CONFIG);
+  await runAgent(loopContext(model, { steerInbox: double.inbox, tool }));
+  expect(model.requests[1]!.messages.at(-1)!.parts).toEqual([new TextPart("now"), new MediaPart({ mime: "image/png", file: IMAGE })]);
 });
 
 test("nothing queued: a read per iteration, no extra message", async () => {

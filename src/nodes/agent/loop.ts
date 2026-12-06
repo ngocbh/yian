@@ -249,15 +249,13 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
       throw error;
     }
   };
-  const onDrop = (event: number, part: number) =>
-    warn(`node ${reprText(ctx.nodeId)}: steer event ${event} part ${part} is media, which no route sends yet; dropped`);
   // The events are already consumed, so a render that fails for one sends its default text instead.
   const onFallback = (event: number, error: unknown) =>
     warn(
       `node ${reprText(ctx.nodeId)}: steer event ${event} didn't render (${error instanceof Error ? error.message : String(error)}); ` +
         "sent as is",
     );
-  const steerOptions = { render: ctx.renderSteer ?? null, onDrop, onFallback };
+  const steerOptions = { render: ctx.renderSteer ?? null, onFallback };
   const toolset = ctx.toolset ?? new ToolSet();
   // A grant may name a host-filled group, whose tools the model sees as `<group>_<tool>`.
   let granted: GrantedTool[];

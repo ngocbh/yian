@@ -435,6 +435,43 @@ describe("TS-only", () => {
       expect(rebuilt.requests).toHaveLength(1);
     }
   });
+
+  describe("a conversation ending on the model's own reply, as after tool calls", () => {
+    const ASK = "Give your final answer in the required format.";
+    const AFTER_TOOLS = [QUESTION, new Message({ role: "assistant", parts: [new TextPart("The period is day.")] })];
+
+    test("a native request ends on a user turn asking for the final answer", async () => {
+      const model = scripted([text('{"value": 1}')]);
+      await generateStructured(model, AFTER_TOOLS, INT, { retries: 0 });
+      const sent = model.requests[0]!.messages;
+      expect(sent.map((message) => message.role)).toEqual(["user", "assistant", "user"]);
+      expect(sent[2]!.text()).toBe(ASK);
+    });
+
+    test("a native request after a user message gets no extra turn", async () => {
+      const model = scripted([text('{"value": 1}')]);
+      await generateStructured(model, [QUESTION], INT, { retries: 0 });
+      expect(model.requests[0]!.messages).toEqual([QUESTION]);
+    });
+
+    test("the prompt strategy appends only its instruction", async () => {
+      const model = scripted([text('{"value": 1}')], PROMPTED);
+      await generateStructured(model, AFTER_TOOLS, INT, { retries: 0 });
+      const sent = model.requests[0]!.messages;
+      expect(sent.map((message) => message.role)).toEqual(["user", "assistant", "user"]);
+      expect(sent[2]!.text()).toStartWith("Respond with ONLY a JSON object matching this JSON schema");
+    });
+
+    test("the request rebuild matches the digests the native run recorded", async () => {
+      const model = scripted([text('{"value": 1}')]);
+      const recorded: ValueRecord[] = [];
+      const steps = new AgentSteps(new NodeSteps(1, [], (step) => recorded.push(step)), () => 0, null, (error) => error, "agent");
+      await generateStructured(model, AFTER_TOOLS, INT, { retries: 0, steps });
+      const rebuilt = rebuildStructuredRequests(structuredTarget(model), AFTER_TOOLS, INT, recorded);
+      expect(rebuilt.digestOk).toBe(true);
+      expect(rebuilt.requests.map(({ request }) => requestSha256(request!))).toEqual(model.requests.map(requestSha256));
+    });
+  });
 });
 
 // ---------- an AGENT whose reply skips the schema's tool, through the runner ----------

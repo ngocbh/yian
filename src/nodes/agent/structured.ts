@@ -548,8 +548,10 @@ interface StructuredConversation {
 /**
  * Start the structured conversation (`StructuredConversation`) for `typ` with the model `target`
  * describes after `messages`: the schema is sent the way `planStructured` picks for it, and the
- * prompt strategy appends its instruction as a user message. An invalid reply is kept: the next
- * request has the earlier messages, the reply and the correction.
+ * prompt strategy appends its instruction as a user message. Another strategy appends a user
+ * message asking for the final answer when `messages` ends on an assistant reply, which some
+ * models refuse as prefill. An invalid reply is kept: the next request has the earlier messages,
+ * the reply and the correction.
  */
 function structuredConversation(
   target: StructuredTarget,
@@ -558,7 +560,12 @@ function structuredConversation(
 ): StructuredConversation {
   const plan = planStructured(target, typeToSchema(typ)!);
   const prompted = plan.strategy === "prompt";
-  let conversation = [...messages, ...(prompted ? [userMessage(plan.instruction())] : [])];
+  const ask = prompted
+    ? [userMessage(plan.instruction())]
+    : messages.at(-1)?.role === "assistant"
+      ? [userMessage("Give your final answer in the required format.")]
+      : [];
+  let conversation = [...messages, ...ask];
   return {
     prompted,
     purpose: prompted ? "structured_fallback" : "structured_native",
@@ -579,7 +586,8 @@ function structuredConversation(
  * Generate a value of `typ` with `model`, correcting an invalid reply up to `retries` times.
  *
  * The schema is sent the way `planStructured` picks for the model; the prompt strategy appends its
- * instruction as a user message. Each call goes through `callModel` with purpose
+ * instruction as a user message, another strategy a user message asking for the final answer when
+ * `messages` ends on an assistant reply. Each call goes through `callModel` with purpose
  * `structured_fallback` for the prompt strategy, else `structured_native`. A reply
  * holding no valid answer (`StructuredOutputError`) or failing `checkReply` stays in the
  * conversation: the next call gets the earlier messages, the reply and a correction naming the

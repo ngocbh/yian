@@ -151,13 +151,14 @@ test("tool calling final answer is structured", async () => {
   expect(result.purposes).toEqual(["chat", "chat", "structured_native"]);
   // The mid-loop tool still ran.
   expect(seen).toEqual([{ topic: "ACME" }]);
-  // The structured call reads the conversation, the final reply included.
+  // The structured call reads the conversation, the final reply included, then asks for the answer.
   expect(model.requests[2]!.messages.map((message) => [message.role, message.parts])).toEqual([
     ["system", [new TextPart(DEFAULT_SYSTEM)]],
     ["user", [new TextPart("hi")]],
     ["assistant", [call]],
     ["tool", [new ToolResultPart({ callId: "1", name: "value", content: "px:ACME" })]],
     ["assistant", [new TextPart("done")]],
+    ["user", [new TextPart("Give your final answer in the required format.")]],
   ]);
 });
 

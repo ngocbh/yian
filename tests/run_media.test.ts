@@ -1,7 +1,7 @@
 /**
- * A host's media files for a run: `writeRunMedia` puts bytes where the run reads them, and
- * `copyRunMedia` carries a run's file into another run. Driven through whole runs whose agent
- * reads a `Message` sent to an inbox, over a scripted model.
+ * A host's media files for a run: `writeRunMedia` puts bytes where the run reads them,
+ * `readRunMedia` reads them back, and `copyRunMedia` carries a run's file into another run.
+ * Driven through whole runs whose agent reads a `Message` sent to an inbox, over a scripted model.
  */
 
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -13,7 +13,7 @@ import { afterAll, expect, test } from "bun:test";
 import { loadFlow } from "../src/compose/loader.ts";
 import { MediaPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
-import { advance, copyRunMedia, FileRef, runFlow, send, writeRunMedia } from "../src/run_entry.ts";
+import { advance, copyRunMedia, FileRef, readRunMedia, runFlow, send, writeRunMedia } from "../src/run_entry.ts";
 import { NO_ENV, serving, textReply } from "./helpers/run_state_fixtures.ts";
 
 const root = mkdtempSync(join(tmpdir(), "yian-run-media-"));
@@ -139,6 +139,7 @@ test("copyRunMedia of a missing file rejects with an Error that isn't a RangeErr
 
   expect(error).toBeInstanceOf(Error);
   expect(error).not.toBeInstanceOf(RangeError);
+  expect((error as NodeJS.ErrnoException).code).toBe("ENOENT");
   expect(mediaOf(to)).toEqual([]);
 });
 
@@ -151,4 +152,38 @@ test("copyRunMedia refuses a file without a mime type with a RangeError", async 
 
   await expect(copy).rejects.toBeInstanceOf(RangeError);
   expect(mediaOf(to)).toEqual([]);
+});
+
+test("readRunMedia returns the bytes writeRunMedia wrote", async () => {
+  const log = await waitingRun();
+  const file = writeRunMedia(log, PNG, "image/png");
+
+  const bytes = await readRunMedia(log, file);
+
+  expect(new Uint8Array(bytes)).toEqual(PNG);
+});
+
+test.each(["../log.jsonl", "media/../log.jsonl", "/etc/hosts"])(
+  "readRunMedia refuses a uri outside the media folder (%s) with a RangeError",
+  async (uri) => {
+    const log = await waitingRun();
+
+    const read = readRunMedia(log, new FileRef({ uri, mime: "image/png", name: null }));
+
+    await expect(read).rejects.toBeInstanceOf(RangeError);
+  },
+);
+
+test("readRunMedia of a missing file rejects with an Error with code ENOENT that isn't a RangeError", async () => {
+  const log = await waitingRun();
+  const missing = new FileRef({ uri: `media/${"0".repeat(64)}.png`, mime: "image/png", name: null });
+
+  const error = await readRunMedia(log, missing).then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+
+  expect(error).toBeInstanceOf(Error);
+  expect(error).not.toBeInstanceOf(RangeError);
+  expect((error as NodeJS.ErrnoException).code).toBe("ENOENT");
 });

@@ -21,7 +21,7 @@ import { RouteModel } from "../../llm/executor.ts";
 import { MediaPart, Message, NamedTool, type Part, Request, Response, TextPart, Usage } from "../../llm/messages.ts";
 import { isStorageError } from "../../llm_clients/auth/store.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
-import { type Scheduler, syncFolder, warn } from "../../platform.ts";
+import { isSystemError, type Scheduler, syncFolder, warn } from "../../platform.ts";
 import type { Skill } from "../../skills/catalog.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import type { ToolGrant } from "../../tools/grants.ts";
@@ -1015,7 +1015,8 @@ export function inlineToFile(message: Message, dir: string | null): Message {
  * @throws RangeError (as a rejection) when `uri`, as written or with symlinks followed, names no
  *   path inside the run's `media` folder (an absolute path elsewhere, a `..` escape, the log, a
  *   symlink out, or a `media` folder that is itself a symlink).
- * @throws Error (as a rejection) naming the path when the file can't be read.
+ * @throws Error (as a rejection, code `ENOENT`) when the file doesn't exist.
+ * @throws Error (as a rejection) naming the path for any other failed read.
  */
 export async function readRunFile(runDir: string, uri: string): Promise<Buffer> {
   const path = resolve(runDir, uri);
@@ -1031,9 +1032,10 @@ export async function readRunFile(runDir: string, uri: string): Promise<Buffer> 
     return await readFile(real);
   } catch (error) {
     if (error instanceof RangeError) throw error;
-    throw new Error(`media file ${path} can't be read: ${error instanceof Error ? error.message : String(error)}`, {
+    const wrapped = new Error(`media file ${path} can't be read: ${error instanceof Error ? error.message : String(error)}`, {
       cause: error,
     });
+    throw isSystemError(error) && error.code === "ENOENT" ? Object.assign(wrapped, { code: "ENOENT" }) : wrapped;
   }
 }
 

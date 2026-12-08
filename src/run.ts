@@ -3563,14 +3563,30 @@ export function writeRunMedia(log: string, bytes: Uint8Array, mime: string): Fil
  * @throws RangeError (as a rejection), writing no file, when `file.mime` is `null` (the file's
  *   extension follows it), or when `file.uri`, as written or with symlinks followed, names no path
  *   inside the `media` folder of the run at `fromLog`.
- * @throws Error (as a rejection), writing no file, naming the path when the file can't be read, or
- *   when the `media` folder of the run at `toLog` is refused as `writeRunMedia` refuses it.
+ * @throws Error (as a rejection, code `ENOENT`), writing no file, when the file doesn't exist.
+ * @throws Error (as a rejection), writing no file, naming the path when the file can't be read for
+ *   any other reason, or when the `media` folder of the run at `toLog` is refused as `writeRunMedia` refuses it.
  */
 export async function copyRunMedia(file: FileRef, fromLog: string, toLog: string): Promise<FileRef> {
   if (file.mime === null) throw new YianRangeError(`media file ${file.uri} has no mime type to copy it with`);
   const bytes = await readRunFile(dirname(fromLog), file.uri);
   const written = writeRunFile(dirname(toLog), bytes, file.mime);
   return new FileRef({ uri: written.uri, mime: file.mime, name: file.name });
+}
+
+/**
+ * Read the media file `file` of the run at `log`.
+ *
+ * @param log The JSONL log of the run that holds the file.
+ * @param file The file's reference in that run.
+ * @returns The file's bytes.
+ * @throws RangeError (as a rejection) when `file.uri`, as written or with symlinks followed, names
+ *   no path inside the `media` folder of the run at `log`.
+ * @throws Error (as a rejection, code `ENOENT`) when the file doesn't exist.
+ * @throws Error (as a rejection) naming the path for any other failed read.
+ */
+export async function readRunMedia(log: string, file: FileRef): Promise<Buffer> {
+  return readRunFile(dirname(log), file.uri);
 }
 
 /** Where a run log stands, as `inspectRun` reads it. */

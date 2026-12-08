@@ -147,6 +147,7 @@ export {
   pendingCalls,
   PoolCommitRecord,
   readRunIndex,
+  readRunMedia,
   type RecordedMemoryTool,
   release,
   type ReleaseOptions,

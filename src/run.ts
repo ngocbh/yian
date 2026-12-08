@@ -3565,7 +3565,8 @@ export function writeRunMedia(log: string, bytes: Uint8Array, mime: string): Fil
  *   inside the `media` folder of the run at `fromLog`.
  * @throws Error (as a rejection, code `ENOENT`), writing no file, when the file doesn't exist.
  * @throws Error (as a rejection), writing no file, naming the path when the file can't be read for
- *   any other reason, or when the `media` folder of the run at `toLog` is refused as `writeRunMedia` refuses it.
+ *   any other reason, or when the `media` folder of the run at `toLog` is refused as
+ *   `writeRunMedia` refuses it.
  */
 export async function copyRunMedia(file: FileRef, fromLog: string, toLog: string): Promise<FileRef> {
   if (file.mime === null) throw new YianRangeError(`media file ${file.uri} has no mime type to copy it with`);

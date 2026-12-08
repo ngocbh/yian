@@ -1,7 +1,7 @@
 /**
  * A host's media files for a run: `writeRunMedia` puts bytes where the run reads them,
- * `readRunMedia` reads them back, and `copyRunMedia` carries a run's file into another run. Driven through whole runs whose agent
- * reads a `Message` sent to an inbox, over a scripted model.
+ * `readRunMedia` reads them back, and `copyRunMedia` carries a run's file into another run.
+ * Driven through whole runs whose agent reads a `Message` sent to an inbox, over a scripted model.
  */
 
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";

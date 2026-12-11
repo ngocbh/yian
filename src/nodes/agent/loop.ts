@@ -76,7 +76,7 @@ import { type Skill, SkillError } from "../../skills/catalog.ts";
 import { invokeLoadSkill, LOAD_SKILL, loadSkillTool } from "../../skills/tool.ts";
 import { BACKGROUND_LIST, BACKGROUND_TOOL_NAMES, readWait } from "../../tools/background.ts";
 import { ASK_USER, type BackgroundContext, isPending } from "../../tools/context.ts";
-import { isReportedToolError, isToolCheckError, ReportedToolError } from "../../tools/errors.ts";
+import { isReportedToolError, isToolCheckError, ownModelText, ReportedToolError } from "../../tools/errors.ts";
 import {
   type BeforeToolCall,
   type FlowCallScope,
@@ -90,6 +90,7 @@ import {
 } from "../../tools/gate.ts";
 import {
   asToolGrant,
+  checkVisibleNames,
   expandGrants,
   GrantError,
   type GrantedTool,
@@ -261,6 +262,8 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   let granted: GrantedTool[];
   try {
     granted = expandGrants(ctx.tools.map(asToolGrant), toolset.scopes());
+    // A server the run opens on first use lists its tools only now.
+    checkVisibleNames(granted);
   } catch (error) {
     if (!(error instanceof GrantError)) throw error;
     throw new YianRangeError(`agent node ${reprText(ctx.nodeId)} ${error.message}`, { cause: error });
@@ -1648,7 +1651,10 @@ async function runGroup(
       if (!signal?.aborted) {
         // Only a result the model reads as the call's own shows the ends it claimed.
         const shows = reported ? [] : (planned.claims?.shows() ?? []);
-        turn.steps.toolResult({ callId: call.id, startedAt, output: content, isError: reported, note, shows }, { settled: true });
+        // What the model doesn't read of the error stays for the host.
+        const detail = reported && ownModelText(value) !== null ? (value as Error).message : null;
+        const result = { callId: call.id, startedAt, output: content, isError: reported, note, shows, detail };
+        turn.steps.toolResult(result, { settled: true });
         written.set(planned, shows);
       }
       return { content, reported };

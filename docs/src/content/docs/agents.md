@@ -393,14 +393,25 @@ The file uses the `mcpServers` format other MCP clients use:
   group isn't watched.
 - A result's text that holds half a character, as text cut inside an emoji does, reaches the model
   with `�` in its place. Structured content that isn't a yian value is reported as a failed call.
-- A server starts when the flow names it: a grant of `github` or `{github: [search]}`, or a TOOL
-  node's `call: {github: search}`. A bare tool name, as `call: search` or a grant of
-  `search`, starts the servers in file order until one lists it, then stops those the flow
-  doesn't use, so name the server when one is slow to start or does something when it starts.
-- The run's servers start together and stop together when it ends. The config files are read
-  only when the flow names a tool yian doesn't already have.
+- A server the flow names (a grant of `github` or `{github: [search]}`, or a TOOL node's
+  `call: {github: search}`) starts on first use: when an agent that grants it starts, or when a
+  TOOL node calls it. A server nothing reaches never starts. The run lists each server's tools
+  once and keeps that list.
+- A bare tool name, as `call: search` or a grant of `search`, starts the servers before the run,
+  in file order, until one lists it, then stops those the flow doesn't use. So name the server
+  when one is slow to start or does something when it starts.
+- Every server stops when the run ends. The config files are read only when the flow names a tool
+  yian doesn't already have.
+- A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
+  tools, and its system prompt says the server didn't start. A call to it is a failed call, which
+  the model reads. A TOOL node starts it again on each of its `retries:`, a failed start counting
+  as an attempt, then fails.
 - If a server dies mid-run, the next call starts it again (over HTTP, opens a new session), once.
-  A call it was running fails with its exit code and last stderr lines, and isn't sent again.
+  A call it was running fails and isn't sent again.
+- What a server replies to a call goes to the model: its result, an error result's content, and
+  a JSON-RPC error's message. What its process writes goes to the run log only: its stderr, its
+  exit status, and why it didn't start or couldn't be reached. The model reads only that the
+  server didn't start, stopped or failed to answer.
 - MCP needs the optional package `@modelcontextprotocol/client` 2.3.1 installed beside yian.
 
 ### Host tools

@@ -242,7 +242,7 @@ import {
 } from "./runtime/state.ts";
 import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
-import { isAlreadyOpenError, isMcpServer, type McpServer, openTogether } from "./tools/mcp.ts";
+import { isMcpServer, type McpServer, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
 import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
 import type { FunctionTool } from "./tools/function_tools.ts";
@@ -1032,7 +1032,7 @@ function idleRun(
  *
  * 1. Servers close, then tool module threads (but those with background calls, kept for the run's
  *    next segment), then memory sessions. None rejects
- *    (`closeRunServers`, `closeRunModules`, `RunMemories.close`): a memory's close error is noted on
+ *    (`RunServers.close`, `closeRunModules`, `RunMemories.close`): a memory's close error is noted on
  *    `primary`, else warned. Only log close errors are noted below.
  * 2. Then, in one synchronous step: the next idle entry is built (after every await, so it holds
  *    every record appended under this hold), the log closes, and the hold is released.
@@ -1043,7 +1043,7 @@ function idleRun(
  * then it is warned, since a host that saw an error would make the call again and repeat them.
  */
 async function closeAndRelease(parts: {
-  servers: readonly McpServer[];
+  servers: RunServers | null;
   modules: readonly StartedToolModule[];
   /** The run log, for whose next segment a module thread with background calls is kept. */
   log?: RunLogIdentity | null;
@@ -1061,7 +1061,7 @@ async function closeAndRelease(parts: {
     if (pending === null) pending = { error };
     else noteCleanup(pending.error, error, `${operation} also raised`);
   };
-  await closeRunServers(parts.servers);
+  await parts.servers?.close();
   await closeRunModules(parts.modules, parts.log ?? null);
   // A memory that fails to close can't change what the run recorded: it is noted on the call's
   // error, or else warned, as a host's other failed cleanups are, and never thrown.
@@ -1140,8 +1140,9 @@ export interface RunFlowOptions {
   llmConfig?: Readonly<Record<string, unknown>> | null;
   /**
    * The tools this run sees, keyed by tool id; `null` (the default) uses the registered tools.
-   * A record, even an empty one, is the whole set. An `McpServer` that isn't open is opened for
-   * this run and closed when it ends; one the host opened stays open.
+   * A record, even an empty one, is the whole set. An `McpServer` that isn't open is opened on
+   * first use (an agent that grants it starts, or a TOOL node calls it) and closed when the call
+   * ends; a bare tool name never reaches its tools. One the host opened stays open.
    */
   tools?: Readonly<Record<string, ToolEntry>> | null;
   /** The skills this run can grant, keyed by `Skill.name`. */
@@ -1242,9 +1243,8 @@ export interface BackgroundRunOptions {
  *   skill this run lacks; a TOOL node names a tool this run lacks, or its inputs or output can't
  *   fit that tool's types; `llmConfig` or an agent's resolved model config is invalid, an agent
  *   has no provider or model, or `llmConfig.api_key` has no `provider`; or the identity, worker
- *   count or prepared start state breaks its contract; or a `tools` server was opened by
- *   another run in progress. A message never echoes the key.
- * @throws McpConnectError when a `tools` server doesn't start or doesn't list its tools.
+ *   count or prepared start state breaks its contract; or a `tools` server was opened by, or
+ *   given to, another run in progress. A message never echoes the key.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
  * @throws AuthError when the credential store can't be read.
@@ -1269,10 +1269,10 @@ export async function runFlow(
     const runDefaults = current();
     if (!(flow instanceof ComposedFlow)) throw new YianTypeError("runFlow expects a ComposedFlow");
     if (flow.library !== null) throw new YianRangeError(libraryRunMessage(flow));
-    const unopened = checkDriveOptions(options);
+    const split = checkDriveOptions(options);
     checkStartOptions(options);
     const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
-    return await startRun(flow, inputs, { ...options, skills }, unopened, runDefaults, env);
+    return await startRun(flow, inputs, { ...options, skills }, split, runDefaults, env);
   });
 }
 
@@ -1329,7 +1329,7 @@ function refuseRemovedOptions(options: object, takesMemory = false): void {
  * Check the options `runFlow` and `advance` share before anything is opened or created, and split
  * off the servers the call opens.
  *
- * @returns The unopened `tools` servers, as `splitRunServers` returns them.
+ * @returns The `tools` entries and the unopened servers, as `splitRunServers` returns them.
  * @throws TypeError when `signal` isn't an `AbortSignal`, `live` isn't a `LiveChannel`, `onEvent`,
  *   `onStream` or `onConsole` isn't a function, `completesCalls` isn't a boolean, `scheduler` lacks
  *   `now` or `sleep`, `random` isn't a function, `models` lacks `env` or `createModel`, the
@@ -1339,7 +1339,7 @@ function refuseRemovedOptions(options: object, takesMemory = false): void {
  *   progress, or a removed option is given (`memory` unless `takesMemory`).
  * @throws The signal's reason when it has aborted.
  */
-function checkDriveOptions(options: DriveOptions, takesMemory = false): [string, McpServer][] {
+function checkDriveOptions(options: DriveOptions, takesMemory = false): SplitTools {
   refuseRemovedOptions(options, takesMemory);
   const { tools = null, context, signal = null, live = null, onEvent = null, onStream = null, onConsole = null } = options;
   const { scheduler = null, random = null, models = null } = options;
@@ -1363,10 +1363,10 @@ function checkDriveOptions(options: DriveOptions, takesMemory = false): [string,
   requireModels(models);
   backgroundLabels(options.background ?? null);
   signal?.throwIfAborted();
-  const [otherTools, unopened] = splitRunServers(tools);
-  // The other entries' errors come before anything is opened.
-  new ToolSet(otherTools, { context });
-  return unopened;
+  const split = splitRunServers(tools);
+  // The other entries' errors come before the run starts.
+  new ToolSet(split.others, { context });
+  return split;
 }
 
 /**
@@ -1437,7 +1437,7 @@ function checkBackgroundLabels(flow: CompiledFlow, tools: ToolSet, labels: Backg
  */
 function backgroundGrants(node: Node, tools: ToolSet): { tools: ToolSet; granted: { visible: string; ref: ToolRef; tool: FunctionTool }[] } {
   const own = tools.withNodeScope(moduleScope(node.toolModules(), tools));
-  const granted = expandGrants([...node.grantedTools(), ...node.moduleGrants()], own.scopes()).map(({ visible, group, tool: name }) => {
+  const granted = expandGrants([...hostGrants(node, tools), ...node.moduleGrants()], own.scopes()).map(({ visible, group, tool: name }) => {
     const ref = { group, name };
     return { visible, ref, tool: own.resolve([ref])[0]! };
   });
@@ -1808,24 +1808,25 @@ export function runStartLlm(
 }
 
 /**
- * Open the run's MCP servers and start its tool modules, check the tools, then record and drive a
- * fresh run. What this opened closes before the run is released, whatever fails.
+ * Start the run's tool modules, check the tools, then record and drive a fresh run, which opens its
+ * unopened MCP servers on first use. What this opened closes before the run is released, whatever
+ * fails.
  */
 async function startRun(
   flow: ComposedFlow,
   inputs: Readonly<Record<string, unknown>>,
   options: RunFlowOptions,
-  unopened: readonly [string, McpServer][],
+  split: SplitTools,
   runDefaults: Defaults,
   env: Env,
 ): Promise<RunResult> {
   const gate = options.beforeToolCall ?? null;
   const { log = null, runId = null, numWorkers = 8 } = options;
   const live = options.live ?? null;
-  const { tools = null, skills = null, context, completesCalls = false, signal = null } = options;
+  const { skills = null, context, completesCalls = false, signal = null } = options;
   const scheduler = options.scheduler ?? realScheduler;
   const models = options.models ?? defaultModelAccess(env);
-  let runServers: McpServer[] = [];
+  let runServers: RunServers | null = null;
   let runModules: StartedToolModule[] = [];
   let memories: RunMemories | null = null;
   let authority: RunLog | null = null;
@@ -1835,9 +1836,10 @@ async function startRun(
   let logKey: RunLogIdentity | null = null;
   try {
     if (log === null) checkBackgroundLog(flow.compiled);
-    runServers = await openRunServers(unopened, signal);
+    runServers = new RunServers(split.servers, runToken());
+    claimServers(runServers);
     runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal);
-    const runTools = runToolSet(tools, { context, modules: runModules, completesCalls, gate });
+    const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
     const hostTypes = memoryTypeTools(flow.memoryTypes);
     checkToolGrants(flow.compiled, runTools);
     checkMemoryGrantNames(flow.compiled, runTools, hostTypes);
@@ -1998,9 +2000,10 @@ async function startRun(
 }
 
 /**
- * Return the tool set a segment of a run gives its nodes: the host's `tools`, with `context`, the
- * tool modules the segment started, whether its host completes calls, and the host's check before
- * each agent tool call (`null` for none). `runFlow` and `advance` both build theirs here.
+ * Return the tool set a segment of a run gives its nodes: the host's `tools` but its unopened MCP
+ * servers, with `context`, the tool modules the segment started, whether its host completes calls,
+ * the host's check before each agent tool call (`null` for none), and the servers the segment
+ * opens on first use. `runFlow` and `advance` both build theirs here.
  */
 function runToolSet(
   tools: Readonly<Record<string, ToolEntry>> | null,
@@ -2009,10 +2012,37 @@ function runToolSet(
     modules: readonly StartedToolModule[];
     completesCalls: boolean;
     gate: BeforeToolCall | null;
+    servers: RunServers;
   },
 ): ToolSet {
-  const { context, modules, completesCalls, gate } = options;
-  return new ToolSet(tools, { context }).withModules(modules, { completesCalls }).withGate(gate);
+  const { context, modules, completesCalls, gate, servers } = options;
+  return new ToolSet(tools, { context }).withModules(modules, { completesCalls }).withGate(gate).withServers(servers);
+}
+
+/**
+ * Return the grants of `node` that resolve in the run's `tools`: all but those naming an MCP server
+ * the run opens on first use, whose tools an agent checks when it lists them.
+ */
+function hostGrants(node: Node, tools: ToolSet): readonly ToolGrant[] {
+  const servers = tools.servers;
+  const grants = node.grantedTools();
+  return servers === null ? grants : grants.filter((grant) => !servers.has(grant.kind === "group" ? grant.group : grant.name));
+}
+
+/** Whether a TOOL node's `call` names an MCP server the run opens on first use, which checks it at the call. */
+function servedCall(call: HostToolCall, tools: ToolSet): boolean {
+  return call.module === null && tools.servers?.has(call.group ?? call.toolId) === true;
+}
+
+/**
+ * Return what to add to the refusal of a bare `name` no tool of the run answers, when the run has
+ * MCP servers it opens on first use: a bare name never reaches their tools.
+ */
+function serverHint(name: string, tools: ToolSet, written: (server: string) => string): string {
+  const keys = tools.servers?.keys ?? [];
+  if (keys.length === 0) return "";
+  const server = keys.length === 1 ? keys[0]! : "<server>";
+  return `; a bare name never reaches a tool of an MCP server the run opens on first use: name its MCP server, as \`${written(server)}\``;
 }
 
 /**
@@ -2034,7 +2064,7 @@ function recordedTools(flow: CompiledFlow, tools: ToolSet, defaults: Defaults): 
     recorded.set(key, { name, description, parameters: tool.parametersJsonSchema, resumable, background });
   };
   for (const [, node] of staticNodes(flow)) {
-    const grants = node.grantedTools();
+    const grants = hostGrants(node, tools);
     for (const granted of expandGrants(grants, tools.scopes())) {
       record({ group: granted.group, name: granted.tool });
     }
@@ -2054,7 +2084,7 @@ function recordedTools(flow: CompiledFlow, tools: ToolSet, defaults: Defaults): 
 function recordedToolGroups(flow: CompiledFlow, tools: ToolSet): Record<string, readonly string[]> {
   const recorded = new Map<string, readonly string[]>();
   for (const [, node] of staticNodes(flow)) {
-    for (const { group } of reachedGroups(node.grantedTools(), tools.scopes())) {
+    for (const { group } of reachedGroups(hostGrants(node, tools), tools.scopes())) {
       const members = tools.scope().group(group)!;
       recorded.set(group, members.map((name) => tools.recordName({ group, name })));
     }
@@ -2157,8 +2187,8 @@ export interface AdvanceOptions {
    * The tools the resumed segment sees, with `runFlow`'s rules. Only the specs of the tools AGENTs
    * grant are recorded, so pass the tools the run used (`ask_user` included); for an unfinished
    * run, each granted tool's description and parameters must be the recorded ones. An unopened
-   * `McpServer` is opened only when the run is unfinished, after the log is replayed, and closed
-   * when the resume ends; a finished log opens none.
+   * `McpServer` is opened on first use, as `runFlow` opens one, and closed when the resume ends; a
+   * finished log opens none. Its tools aren't checked: the run keeps the ones it listed first.
    */
   tools?: Readonly<Record<string, ToolEntry>> | null;
   /**
@@ -2272,7 +2302,7 @@ export interface AdvanceOptions {
  *   `runFlow` fails, a granted tool's spec, a granted tool module's tool's spec or a skill's text
  *   differs from the recorded one (`resume refused: tools.<name> description differs from the
  *   recorded one`, `resume refused: tool_modules.<key>.<name> ...`), a `tools` server
- *   was opened by another run in progress, or a started call-time agent resolves to another config
+ *   was opened by, or given to, another run in progress, or a started call-time agent resolves to another config
  *   than the one it recorded (`node '<path>' llm_config: recorded config differs from the
  *   recomputed one; ...`), before its model call. Also when `learnable`, a removed option, is
  *   given; when `memory` names an input that isn't a memory input, or gives an instance to one
@@ -2284,7 +2314,6 @@ export interface AdvanceOptions {
  * @throws AuthError when a call-time agent resolves to the provider of the run's host key and
  *   `apiKey` (or a recorded header) wasn't given, before its model call, or the credential store
  *   can't be read.
- * @throws McpConnectError when a `tools` server doesn't start or doesn't list its tools.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
  * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
@@ -2304,11 +2333,11 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
   const env = options.env ?? processEnv;
   return withEnv(env, async () => {
     current();
-    const { log, tools = null, context, completesCalls = false, signal = null, flow: hostFlow = null } = options;
+    const { log, context, completesCalls = false, signal = null, flow: hostFlow = null } = options;
     if (hostFlow !== null && !(hostFlow instanceof ComposedFlow)) {
       throw new YianTypeError("advance's flow must be a ComposedFlow or null");
     }
-    const unopened = checkDriveOptions(options, true);
+    const split = checkDriveOptions(options, true);
     let { apiKey, headers } = hostCredentials(options.apiKey, options.headers);
     // The absolute path is taken once, so a later directory change can't move the log.
     const locator = resolve(log);
@@ -2323,7 +2352,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
     const root = resolvedRoot(options.codeRoot);
     const runHold = await holdForAdvance(key, locator);
     let authority: JsonlRunLog | null = null;
-    let runServers: McpServer[] = [];
+    let runServers: RunServers | null = null;
     let runModules: StartedToolModule[] = [];
     let memories: RunMemories | null = null;
     let primary: { error: unknown } | null = null;
@@ -2408,9 +2437,10 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       }
       // Skills need no server, so a changed one is refused before any server starts.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
-      runServers = await openRunServers(unopened, signal);
+      runServers = new RunServers(split.servers, runToken(), state.listedServers);
+      claimServers(runServers);
       runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal, (identity = { key, runId: opened.runId }));
-      const runTools = runToolSet(tools, { context, modules: runModules, completesCalls, gate });
+      const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
       const hostTypes = memoryTypeTools(flow.memoryTypes);
       checkToolGrants(flow.compiled, runTools);
       checkMemoryGrantNames(flow.compiled, runTools, hostTypes);
@@ -2801,7 +2831,7 @@ async function deliverTo(
       throw error;
     } finally {
       await closeAndRelease({
-        servers: [],
+        servers: null,
         modules: [],
         memories: null,
         authority,
@@ -4593,7 +4623,7 @@ function typeLabel(type: Type | null): string {
 function recordedGrants(
   state: RunState,
   dir: string | null,
-): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs"> {
+): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "serverSpecs"> {
   const skills = new Map(
     Object.entries(state.recordedSkills).map(([name, { description, instructions }]) => [
       name,
@@ -4636,7 +4666,9 @@ function recordedGrants(
       const key = moduleKey(path, dir);
       return Object.hasOwn(modules, key) ? modules[key]! : null;
     });
-  return { skills, toolSpecs, moduleSpecs };
+  const listed = state.listedServers;
+  const serverSpecs = (key: string) => (Object.hasOwn(listed, key) ? listed[key]! : null);
+  return { skills, toolSpecs, moduleSpecs, serverSpecs };
 }
 
 /**
@@ -4797,7 +4829,7 @@ function* streamedEnvelopes(log: string, maxLineBytes: number | null): Generator
 function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
   const memories = memoryInputNames(flow);
   for (const [nodeId, node] of staticNodes(flow)) {
-    const grants = node.grantedTools();
+    const grants = hostGrants(node, tools);
     for (const grant of grants) {
       if (grant.kind !== "name") continue;
       const toolId = grant.name;
@@ -4826,7 +4858,9 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
       if (!(error instanceof GrantError)) throw error;
       // A grant naming another flow's memory input is a host grant here.
       const named = grants.some((grant) => memories.has(grant.kind === "name" ? grant.name : grant.group));
-      const hint = named ? "; memory grants name the node's own flow inputs" : "";
+      let hint = named ? "; memory grants name the node's own flow inputs" : "";
+      const unknown = error.unknownName;
+      if (unknown !== null) hint += serverHint(unknown, tools, (server) => `{${server}: [${unknown}]}`);
       throw new YianRangeError(`AGENT node ${reprText(nodeId)} ${error.message}${hint}`);
     }
     // A whole module grant lists its tools only now; one shown under a built-in's name would lose
@@ -4837,7 +4871,7 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
       if (reserved !== null) throw new YianRangeError(`AGENT node ${reprText(nodeId)}: ${reserved}`);
     }
     const call = node.hostToolCall();
-    if (call === null || (call.group === null && isEngineBuiltin(call.toolId))) continue;
+    if (call === null || (call.group === null && isEngineBuiltin(call.toolId)) || servedCall(call, tools)) continue;
     try {
       callTools(call, tools).resolve([callRef(call)]);
     } catch (error) {
@@ -4861,7 +4895,8 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
         const scope = tools.scope();
         const shown = new Map<string, [visible: string, written: string]>();
         for (const group of scope.groupNames()) {
-          for (const name of scope.group(group)!) {
+          // An MCP server the run opens on first use lists no tools yet.
+          for (const name of scope.group(group) ?? []) {
             shown.set(`{${group}: ${name}}`, [visibleToolName(group, name), writtenTool(group, name, call.site)]);
           }
         }
@@ -4882,6 +4917,7 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
           const runFirst = closeness(call.toolId, close!) > call.hint.score;
           reason += `; did you mean ${runFirst ? `${run} or ${own}` : `${own} or ${run}`}?`;
         }
+        if (call.group === null) reason += serverHint(call.toolId, tools, (server) => writtenTool(server, call.toolId, call.site));
       }
       throw new YianRangeError(`${toolNodeName(nodeId, call)} names ${reason}`);
     }
@@ -4989,14 +5025,14 @@ function checkMemoryGrantNames(
     if (grants.length === 0) continue;
     const where = `${node.kind.toUpperCase()} node ${reprText(nodeId)}`;
     const own = ownGrants(node, tools);
-    const granted = expandGrants([...node.grantedTools(), ...own.grants], [...own.scopes, ...tools.scopes()]);
+    const granted = expandGrants([...hostGrants(node, tools), ...own.grants], [...own.scopes, ...tools.scopes()]);
     // What each other granted tool is, by the name it shows: the node's own, or the run's.
     const shown = new Map(
       granted.map((tool) => [tool.visible, tool.scope < own.scopes.length ? "another tool" : "a host tool"]),
     );
     for (const each of grants) {
       const { input, tools: listed } = each;
-      const host = scope.group(input) !== null ? "a tool group" : scope.hasTool(input) ? "a tool" : null;
+      const host = scope.group(input) !== null || tools.servers?.has(input) ? "a tool group" : scope.hasTool(input) ? "a tool" : null;
       if (host !== null) {
         throw new YianRangeError(`${where}: \`${input}\` is both a memory input and ${host} of this run; rename one`);
       }
@@ -5034,7 +5070,7 @@ function checkFlowGrantNames(flow: CompiledFlow, tools: ToolSet): void {
       ...node.toolModules().map(({ alias }): [string, string] => [alias, "a tool module it grants"]),
     ];
     for (const [name, what] of names) {
-      const host = scope.group(name) !== null ? "a tool group" : scope.hasTool(name) ? "a tool" : null;
+      const host = scope.group(name) !== null || tools.servers?.has(name) ? "a tool group" : scope.hasTool(name) ? "a tool" : null;
       if (host === null) continue;
       throw new YianRangeError(
         `${node.kind.toUpperCase()} node ${reprText(nodeId)}: \`${name}\` is both ${what} and ${host} of this run; rename one`,
@@ -5160,7 +5196,7 @@ function checkTemplateSource(binding: unknown, subject: string, types: ReadonlyM
 function checkToolTypes(flow: CompiledFlow, tools: ToolSet): void {
   for (const [nodeId, node] of staticNodes(flow)) {
     const call = node.hostToolCall();
-    if (call === null || (call.group === null && isEngineBuiltin(call.toolId))) continue;
+    if (call === null || (call.group === null && isEngineBuiltin(call.toolId)) || servedCall(call, tools)) continue;
     const declared = toolTypes(callTools(call, tools).resolve([callRef(call)])[0]!);
     if (declared.inputs !== null) checkToolInputs(nodeId, call, declared.inputs, declared.required, declared.extra);
     if (declared.output !== null) checkToolOutput(nodeId, call, declared.output);
@@ -5794,35 +5830,39 @@ function errorMessage(error: unknown): string {
   }
 }
 
-/** Return the error for the server under `key`, which another run has open or is opening. */
-function otherRunError(key: string, options?: ErrorOptions): RangeError {
+/** Return the error for the server under `key`, which another run has open or is opening (`opened`), or holds (`given`). */
+function otherRunError(key: string, why: "opened" | "given" = "opened"): RangeError {
   return new YianRangeError(
-    `tools[${JSON.stringify(key)}]: this MCP server was opened by another run; ` +
+    `tools[${JSON.stringify(key)}]: this MCP server was ${why === "opened" ? "opened by" : "given to"} another run; ` +
       'open it with "await server.open()" to share it between runs',
-    options,
   );
 }
 
+/** The run's `tools` option, split: the entries the run's `ToolSet` holds, and the unopened MCP servers by key. */
+interface SplitTools {
+  readonly others: Readonly<Record<string, ToolEntry>> | null;
+  readonly servers: readonly (readonly [string, McpServer])[];
+}
+
 /**
- * Split the run's tools into the entries that need no opening and the unopened servers.
+ * Split the run's tools into the entries that need no opening and the unopened servers, which
+ * the run opens on first use.
  *
  * An unopened server under a key `ToolSet` rejects (empty, or a reserved name: `take`, `sleep`,
  * `ask`, `ask_user`, `load_skill`) stays with the other entries, so `ToolSet` throws its usual error
- * before any server starts.
+ * before the run starts.
  *
  * @param tools The `tools` option of `runFlow`. Anything other than a record is returned as is,
  *   for `ToolSet` to reject.
- * @returns `tools` without its unopened `McpServer` entries, and those servers in key order with
- *   the first key each sits under, each once even when it sits under several keys.
+ * @returns `tools` without its unopened `McpServer` entries, and those servers by key, in key
+ *   order; one server may sit under several keys.
  * @throws RangeError when a server entry is open because another run in progress opened it.
  */
-function splitRunServers(
-  tools: Readonly<Record<string, ToolEntry>> | null,
-): [Readonly<Record<string, ToolEntry>> | null, [string, McpServer][]] {
-  if (!isRecord(tools)) return [tools, []];
+function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): SplitTools {
+  if (!isRecord(tools)) return { others: tools, servers: [] };
   // No prototype, so a `__proto__` key stays an entry.
   const others: Record<string, ToolEntry> = Object.create(null);
-  const unopened: [string, McpServer][] = [];
+  const servers: [string, McpServer][] = [];
   for (const key of Object.keys(tools)) {
     const entry = tools[key]!;
     if (!isMcpServer(entry) || key === "" || RESERVED_TOOL_NAMES.has(key)) {
@@ -5830,64 +5870,26 @@ function splitRunServers(
     } else if (entry.isOpen) {
       if (entry.openedByRun) throw otherRunError(key);
       others[key] = entry;
-    } else if (!unopened.some(([, seen]) => seen === entry)) {
-      unopened.push([key, entry]);
+    } else {
+      servers.push([key, entry]);
     }
   }
-  return [others, unopened];
+  return { others, servers };
 }
 
 /**
- * Open the servers for one run together (`openTogether`); if one fails, close the ones that
- * opened and throw the first failure in order.
+ * Claim the segment's unopened servers for the run, until it ends.
  *
- * Once `signal` aborts, the servers still opening stop: the ones already open close and the run
- * rejects with its reason, before anything is recorded.
- *
- * @param servers Unopened servers, each listed once with the `tools` key it sits under.
- * @param signal The run's stop.
- * @returns The opened servers, owned by a token unique to this run.
- * @throws RangeError when another caller opened or is opening a server since it was found
- *   unopened.
- * @throws Error when the MCP SDK is not installed.
- * @throws McpConnectError when a server doesn't start or doesn't list its tools.
- * @throws The signal's reason when it aborts before every server is open.
+ * @throws RangeError when another run in progress holds one, or it is opening.
  */
-async function openRunServers(
-  servers: readonly [string, McpServer][],
-  signal: AbortSignal | null,
-): Promise<McpServer[]> {
-  signal?.throwIfAborted();
-  const token = `run-${randomUUID().replaceAll("-", "")}`;
-  const outcomes = await openTogether(
-    servers.map(([, server]) => server),
-    signal ?? undefined,
-    (server, stop) => server.openForRun(token, { signal: stop }),
-  );
-  const opened = servers.filter((_, index) => outcomes[index]!.status === "fulfilled").map(([, server]) => server);
-  try {
-    const failed = outcomes.findIndex((outcome) => outcome.status === "rejected");
-    if (failed >= 0) {
-      const error: unknown = (outcomes[failed] as PromiseRejectedResult).reason;
-      if (isAlreadyOpenError(error)) throw otherRunError(servers[failed]![0], { cause: error });
-      throw error;
-    }
-    // A stop after the last open finished.
-    signal?.throwIfAborted();
-  } catch (error) {
-    await closeRunServers(opened);
-    throw error;
-  }
-  return opened;
+function claimServers(servers: RunServers): void {
+  const taken = servers.claim();
+  if (taken !== null) throw otherRunError(taken.key, taken.why);
 }
 
-/**
- * Close the run's servers together.
- *
- * `McpServer.close()` never rejects, so there is no close error to note on the run's.
- */
-async function closeRunServers(servers: readonly McpServer[]): Promise<void> {
-  await Promise.all(servers.map((server) => server.close()));
+/** A new ownership token, unique to one segment of a run, under which it opens its servers. */
+function runToken(): string {
+  return `run-${randomUUID().replaceAll("-", "")}`;
 }
 
 /** A tool module the static nodes of a flow reach, and how: as a group, and by which exports. */

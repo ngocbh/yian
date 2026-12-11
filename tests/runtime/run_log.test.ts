@@ -160,7 +160,7 @@ afterEach(() => {
 });
 
 test("the schema version is 42", () => {
-  expect(SCHEMA_VERSION).toBe(42);
+  expect(SCHEMA_VERSION).toBe(43);
 });
 
 test.each([7, 8, 9])("retired schema %d record is rejected by name", (schema) => {

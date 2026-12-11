@@ -974,14 +974,16 @@ output: \${more.output}
         `complete('chat-1-r1/count') output: "lots" does not match d…`,
         top("How many blue ones?"),
       ]);
-      // The assistant answers first, while the view still shows the question: it says why not.
+      // The assistant answers first, while the view still shows the question, and the run moves on:
+      // it says why not.
       await owner.answer("r1", "chat-1-r1/count", 3);
+      await settled();
       view.key(typed("4"));
       await pressing(view, ENTER);
       // Pressed here, it leaves with no other word.
       expect(rows().slice(-7, -4)).toEqual([
         "questions  [Anything else after 3?]",
-        "call 'chat-1-r1/count' is already answered",
+        "the run has no pending call 'chat-1-r1/count'",
         top("Anything else after 3?"),
       ]);
       expect(deciders(log)).toEqual([USER, { kind: "agent", name: "yian-chat", run: "chat-1" }]);

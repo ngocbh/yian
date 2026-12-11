@@ -106,6 +106,14 @@ import {
 import { rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
 import {
+  grantedServers,
+  listServers,
+  type ServerTools,
+  unavailableServers,
+  withoutServers,
+  withServerNotes,
+} from "./servers.ts";
+import {
   checkMessage,
   checkModelConversation,
   ConversationError,
@@ -960,9 +968,10 @@ export class AgentNode extends Node {
       skills: readonly Skill[];
       models: ModelAccess;
       steerInbox: SteerInbox | undefined;
+      servers: ServerTools;
     },
   ): AgentRunContext {
-    const { tools, toolset } = this.invocationTools(options.inputs, caps);
+    const { tools, toolset } = this.invocationTools(options.inputs, caps, options.servers);
     return {
       nodeId: this.id,
       messages,
@@ -992,11 +1001,12 @@ export class AgentNode extends Node {
 
   /**
    * Return the grants one invocation's model is given and the tool set they resolve in: every
-   * authored grant in its order, but none of a memory left out (an Optional one, null), and the
-   * run's tools with this node's own as its node scope: each bound memory's granted tools as a
-   * group over its run session, each granted library's defs as a group, the other granted flows
-   * as top-level tools, and each granted tool module's tools (`moduleScope`), whose modules print
-   * to `caps.console`; each with its source, which the host's check before a call reads.
+   * authored grant in its order, but none of a memory left out (an Optional one, null) or of a
+   * server that didn't start, and the run's tools with this node's own as its node scope: each
+   * bound memory's granted tools as a group over its run session, each granted library's defs as
+   * a group, the other granted flows as top-level tools, each granted tool module's tools
+   * (`moduleScope`), whose modules print to `caps.console`, and each listed server's tools
+   * (`servers`) as a group; each with its source, which the host's check before a call reads.
    *
    * @throws CapabilityFault carrying the error when a memory is bound but the evaluator gave no
    *   memory sessions, or none on that memory.
@@ -1005,6 +1015,7 @@ export class AgentNode extends Node {
   private invocationTools(
     inputs: Readonly<Record<string, unknown>>,
     caps: NodeCaps,
+    servers: ServerTools,
   ): { tools: ToolGrant[]; toolset: ToolSet | null } {
     const { tools, memories } = this.memoryPlan(inputs);
     const groups = new Map<string, FunctionTool[]>();
@@ -1017,18 +1028,18 @@ export class AgentNode extends Node {
       for (const { name } of local) sources.set(nodeScopeKey(input, name), { kind: "memory", input, tool: name });
     }
     let toolset = caps.tools ?? null;
-    if (groups.size > 0 || this.flowTools.length > 0 || this.moduleTools.length > 0) {
+    if (groups.size > 0 || this.flowTools.length > 0 || this.moduleTools.length > 0 || servers.groups.size > 0) {
       const run = toolset ?? new ToolSet();
       const flows = flowToolScope(this.flowTools, flowToolFunction);
       const modules = moduleScope(this.moduleTools, run, caps.console ?? null);
       toolset = run.withNodeScope({
-        groups: new Map([...groups, ...flows.groups, ...modules.groups]),
+        groups: new Map([...groups, ...flows.groups, ...modules.groups, ...servers.groups]),
         tools: [...flows.tools, ...modules.tools],
         identities: modules.identities,
-        sources: new Map([...sources, ...flows.sources, ...modules.sources]),
+        sources: new Map([...sources, ...flows.sources, ...modules.sources, ...servers.sources]),
       });
     }
-    return { tools, toolset };
+    return { tools: withoutServers(withoutServers(tools, servers.unavailable), servers.unlisted), toolset };
   }
 
   /**
@@ -1194,12 +1205,18 @@ export class AgentNode extends Node {
     const models = caps.models ?? defaultModelAccess();
     const env = models.env;
     checkStopped(caps);
+    const servers = await listServers(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps, {
+      nodeId: this.id,
+      interrupt: steerInbox?.interrupt,
+    });
+    checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {
       inputs,
-      systemPrompt: rendered.systemPrompt,
+      systemPrompt: withServerNotes(rendered.systemPrompt, servers.unavailable),
       skills: rendered.skills,
       models,
       steerInbox,
+      servers,
     });
     let result: Output | Pending | Interrupted;
     try {
@@ -1333,21 +1350,29 @@ export class AgentNode extends Node {
       if (!isRebuildRefusal(error)) throw error;
       return { ...none, digestOk: false };
     }
-    const system = new ModelMessage({ role: "system", parts: [new TextPart(rendered.systemPrompt)] });
     // This node's own tools as the live loop built them: its memories' from the values the run
-    // recorded, the flows it grants, and its tool modules' tools as the run recorded them.
+    // recorded, the flows it grants, its tool modules' tools as the run recorded them, and the
+    // tools the run recorded of each server it opens on first use, but one that didn't start.
     const { tools: grants, memories } = this.memoryPlan(inputs);
+    const unavailable = unavailableServers(steps);
+    const system = new ModelMessage({
+      role: "system",
+      parts: [new TextPart(withServerNotes(rendered.systemPrompt, unavailable))],
+    });
     const groups = new Map(
       [...memories].map(([input, value]) => [input, grantedMemorySpecs(value, { input, tools: this.grantedMemoryTools(input) })]),
     );
+    const listed = (name: string) => (unavailable.has(name) ? null : (caps.serverSpecs?.(name) ?? null));
+    const servers = grantedServers(grants, (name) => listed(name) !== null).map((name) => [name, listed(name)!] as const);
     const flows = flowToolScope(this.flowTools, ({ description, parameters }, name) => ({ name, description, parameters }));
     const modules = caps.moduleSpecs(this.moduleTools);
     const own = {
-      groups: new Map([...groups, ...flows.groups, ...modules.groups]),
+      groups: new Map([...groups, ...flows.groups, ...modules.groups, ...servers]),
       tools: [...flows.tools, ...modules.tools],
       identities: modules.identities,
     };
-    const tools = caps.toolSpecs(grants, rendered.skills.length > 0 ? loadSkillTool() : null, own, this.backgroundTools);
+    const loadSkill = rendered.skills.length > 0 ? loadSkillTool() : null;
+    const tools = caps.toolSpecs(withoutServers(grants, unavailable), loadSkill, own, this.backgroundTools);
     const contract = this.outputContract;
     const structured = async () => {
       const models = caps.models;

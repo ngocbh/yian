@@ -1089,6 +1089,12 @@ const NODE_STEPS_READERS = [
   "flowCalls",
 ] as const satisfies readonly (keyof NodeStepsReaders)[];
 
+/** The AGENT step that records an MCP server's tools, the first time a run lists the server. */
+export const MCP_TOOLS_STEP = "mcp_tools";
+
+/** The AGENT step that records why an MCP server didn't start for one invocation. */
+export const MCP_UNAVAILABLE_STEP = "mcp_unavailable";
+
 /**
  * The durable steps one start of a node reads and records, from the engine. Frozen.
  *

@@ -96,7 +96,7 @@ describe("an MCP server in a ToolSet", () => {
   test("an unopened server is rejected", () => {
     const unopened = mcpServer({ command: "fake" });
     expect(thrown(() => new ToolSet({ fake: unopened }), TypeError)).toBe(
-      `tools["fake"] is an MCP server that isn't open; open it with "await server.open()" or pass it to runFlow/advance, which open it`,
+      `tools["fake"] is an MCP server that isn't open; open it with "await server.open()" or pass it to runFlow/advance, which open it on first use`,
     );
   });
 
@@ -154,15 +154,13 @@ describe("an MCP server in a ToolSet", () => {
     expect(thrown(() => new ToolSet({ odd }), TypeError)).toBe('tools["odd"][1] must be a FunctionTool, got Object');
   });
 
-  test("a dead server is rejected", () => {
+  test("a dead server keeps its tools, for its next call to reconnect it", () => {
     const quitter = new FakeServer("quitter", [serverTool("exit_now")], { dead: true });
-    expect(thrown(() => new ToolSet({ fake: quitter }), RangeError)).toBe(
-      `tools["fake"]: MCP server 'quitter' is closed`,
-    );
+    expect(new ToolSet({ fake: quitter }).scope().group("fake")).toEqual(["exit_now"]);
   });
 
   test(
-    "a dead server is rejected with a real server",
+    "a dead server's next call through a new ToolSet reconnects it",
     async () => {
       const quitter = await mcpServer({ ...stdioOptions("--marker", marker), label: "quitter" }).open();
       try {
@@ -173,9 +171,9 @@ describe("an MCP server in a ToolSet", () => {
           error = caught;
         }
         expect(error).toBeInstanceOf(McpServerClosed);
-        expect(thrown(() => new ToolSet({ fake: quitter }), RangeError)).toBe(
-          `tools["fake"]: MCP server 'quitter' is closed`,
-        );
+        expect(quitter.isClosed).toBe(true);
+        expect(await new ToolSet({ fake: quitter }).invoke("echo", { text: "back" })).toBe("back");
+        expect(quitter.isClosed).toBe(false);
       } finally {
         await quitter[Symbol.asyncDispose]();
       }

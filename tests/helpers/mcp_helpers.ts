@@ -31,6 +31,13 @@ export function stdioOptions(...flags: string[]): { command: string; args: strin
   return { command: process.execPath, args: [...runtimeFlags, FAKE, ...flags] };
 }
 
+/** The command and arguments that start `named_server.ts` over stdio, its tools named `tools`. */
+export function namedOptions(...tools: string[]): { command: string; args: string[] } {
+  const runtimeFlags = process.versions.bun === undefined ? [] : ["--no-install"];
+  const named = join(ROOT, BUILT ? "dist" : "", "tests", "fixtures", "mcp", BUILT ? "named_server.js" : "named_server.ts");
+  return { command: process.execPath, args: [...runtimeFlags, named, ...tools] };
+}
+
 /** A TCP port on 127.0.0.1 that was free a moment ago. */
 export function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {

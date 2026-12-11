@@ -168,12 +168,12 @@ The log is append-only:
 Every line has the same envelope. This is the record that stores `greet`'s value:
 
 ```json
-{"at":"2026-10-27T08:43:00.746Z","kind":"pool_commit","payload":{"key":"greet","kind":"str","node_id":"greet","value":"hi Ada"},"run_id":"281f84a4cdb54f26a59aaa23c0f1b593","schema":42,"seq":9}
+{"at":"2026-10-27T08:43:00.746Z","kind":"pool_commit","payload":{"key":"greet","kind":"str","node_id":"greet","value":"hi Ada"},"run_id":"281f84a4cdb54f26a59aaa23c0f1b593","schema":43,"seq":9}
 ```
 
 | Field | Meaning |
 |---|---|
-| `schema` | The log format version. This yian reads and writes only schema 42 |
+| `schema` | The log format version. This yian reads and writes only schema 43 |
 | `run_id` | The run's id; the same on every line |
 | `seq` | The record's place in the log, from 0 with no gaps |
 | `at` | When the record was written (UTC). Use `seq` for order, since clocks can move |
@@ -309,7 +309,7 @@ You give these again, since the log doesn't hold them:
 | Give again | Why |
 |---|---|
 | API keys, in the environment | Keys are never recorded |
-| The same MCP servers and skills | Agents' tools and skills must match the recorded descriptions, and tools their recorded `resumable` flags |
+| The same MCP servers and skills | Agents' tools and skills must match the recorded descriptions, and tools their recorded `resumable` flags. A server yian opens on first use isn't checked: the run keeps the tools it listed first |
 | The same tool modules, at the same paths | A resume imports each module again; agents' module tools must match the recorded ones, and a module granted whole must export the same tools |
 | The same `YIAN_*` settings | A resume refuses settings that differ from the recorded ones |
 | The same memories: the same `--memory` flags, or the same instances to a host's `advance` | A resume opens each again, and refuses one that is missing or differs from the recorded one. Agents keep the recall the run started with |

@@ -7,6 +7,7 @@
  */
 
 import { reprText } from "../../diagnostics.ts";
+import { modelText } from "../../tools/errors.ts";
 import { fromHost, writeAsText } from "../../typesys/values.ts";
 import { errorName } from "./live.ts";
 
@@ -89,6 +90,5 @@ export function toolText(name: string, result: unknown): string {
  * @throws TypeCheckError when the message is not yian text (`toolText`).
  */
 export function reportedText(name: string, error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return toolText(name, message) || errorName(error);
+  return toolText(name, modelText(error)) || errorName(error);
 }

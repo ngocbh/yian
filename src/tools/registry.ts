@@ -53,7 +53,7 @@ import { isToolCheckError, ToolCheckError, toolErrorKinds } from "./errors.ts";
 import { FunctionTool, isFunctionTool, type StandardIssue, type StandardResult } from "./function_tools.ts";
 import type { BeforeToolCall, ToolSource } from "./gate.ts";
 import { GrantError, type GrantScope, type NodeScope, nodeScope, nodeScopeKey, visibleToolName } from "./grants.ts";
-import { isMcpServer, type McpServer } from "./mcp.ts";
+import { isMcpServer, type McpServer, type RunServers } from "./mcp.ts";
 import type { StartedToolModule } from "./modules.ts";
 import { inputTypeFromJsonSchema } from "./types.ts";
 
@@ -523,19 +523,18 @@ function groupTools(group: string, items: readonly unknown[]): FunctionTool[] {
 }
 
 /**
- * Return the tools of the MCP server passed as `tools[key]`, in the order it listed them.
+ * Return the tools of the MCP server passed as `tools[key]`, in the order it listed them. A
+ * server that has gone away keeps them: its next call reconnects it.
  *
  * @throws {TypeError} The server isn't open.
- * @throws {RangeError} The server was open but has gone away.
  */
 function serverTools(key: string, server: McpServer): readonly FunctionTool[] {
   if (!server.isOpen) {
     throw new YianTypeError(
       `tools[${JSON.stringify(key)}] is an MCP server that isn't open; open it with "await server.open()" ` +
-        "or pass it to runFlow/advance, which open it",
+        "or pass it to runFlow/advance, which open it on first use",
     );
   }
-  if (server.isClosed) throw new YianRangeError(`tools[${JSON.stringify(key)}]: MCP server '${server.label}' is closed`);
   return groupTools(key, server.tools);
 }
 
@@ -579,7 +578,7 @@ function serverTools(key: string, server: McpServer): readonly FunctionTool[] {
  *   an `McpServer` or not a `FunctionTool`; an `McpServer` entry isn't open; the ask entry is
  *   neither a function nor an `AskTool`; or both `ask` and `ask_user` are given.
  * @throws {RangeError} A key is `take`, `sleep` or `load_skill`; a `FunctionTool` entry's name
- *   differs from its key; an `McpServer` entry was open but has gone away; an `AskTool` input
+ *   differs from its key; an `AskTool` input
  *   shadows yian's ask surface or a required name isn't an input; a group tool's name is
  *   reserved or is a top-level key; a group holds two different tools of one name; or two
  *   different tools could show one name.
@@ -614,6 +613,8 @@ export class ToolSet {
   private hostCompletesCalls: boolean;
   // The host's check before each tool call an agent's model makes (`withGate`), or `null`.
   private gateHook: BeforeToolCall | null;
+  // The MCP servers the run opens on first use (`withServers`), or `null`.
+  private serverSet: RunServers | null;
 
   /**
    * Return a copy of `set` of its own class, holding its fields. Static: a copy made this way has
@@ -631,6 +632,7 @@ export class ToolSet {
     this.startedModules = new Map();
     this.hostCompletesCalls = false;
     this.gateHook = null;
+    this.serverSet = null;
     this.recordNames = new Map();
     this.boundRunId = "";
     this.boundSignal = undefined;
@@ -875,7 +877,8 @@ export class ToolSet {
         return (this.toolMap ?? TOOL_REGISTRY).has(name);
       },
       groupsHolding: (name) => this.holders(name).map(({ group }) => group),
-      groupNames: () => this.groups,
+      // The MCP servers the run opens on first use are groups too, whose tools aren't listed yet.
+      groupNames: () => [...this.groups, ...(this.serverSet?.keys ?? [])],
       identity: (group, tool) => (group === null ? tool : this.recordName({ group, name: tool })),
     };
   }
@@ -960,6 +963,23 @@ export class ToolSet {
   /** @internal The host's check before each model-made tool call (`withGate`), or `null`. */
   get gate(): BeforeToolCall | null {
     return this.gateHook;
+  }
+
+  /**
+   * @internal Return a copy holding the MCP servers the run's segment opens on first use, in place
+   * of any this set held; `null` holds none. They are no groups of this set: an agent that grants
+   * one, or a TOOL node that calls one, puts its tools in its node scope. The copy keeps
+   * everything else.
+   */
+  withServers(servers: RunServers | null): this {
+    const copy = ToolSet.#copy(this);
+    copy.serverSet = servers;
+    return copy;
+  }
+
+  /** @internal The MCP servers the run opens on first use (`withServers`), or `null`. */
+  get servers(): RunServers | null {
+    return this.serverSet;
   }
 
   /** @internal Return the started tool module at real path `path` (`withModules`), or `null`. */

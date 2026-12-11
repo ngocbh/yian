@@ -254,12 +254,12 @@ A run log is a JSON Lines file: one record per line, appended and never rewritte
 compact JSON with its keys sorted:
 
 ```json
-{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":42,"seq":8}
+{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":43,"seq":8}
 ```
 
 | Key | What it holds |
 |---|---|
-| `schema` | The record format, `42`. yian reads only this one. A log of schema 10 to 41 reads as `run log schema N predates schema 42 and is not supported`, any other as `unsupported run-record schema: N` |
+| `schema` | The record format, `43`. yian reads only this one. A log of schema 10 to 42 reads as `run log schema N predates schema 43 and is not supported`, any other as `unsupported run-record schema: N` |
 | `run_id` | The run's id |
 | `seq` | The record's place in the log, from 0 |
 | `at` | When the record was appended, in UTC with milliseconds. Use `seq`, not `at`, for order |
@@ -275,14 +275,14 @@ compact JSON with its keys sorted:
 | `run_cancelled` | The host cancelled the run. It is over |
 | `run_failed` | The run failed: nodes still wait, but nothing can reach its output |
 | `node_started` | A node starts |
-| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back |
+| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back. An agent's `mcp_tools` step records the tools of an MCP server the run lists for the first time, and its `mcp_unavailable` step why one didn't start. A `tool_result`'s `detail` keeps the full message of an error whose model read a shorter text |
 | `node_waiting` | A node waits on calls: host calls, a take or a sleep |
 | `node_woken` | A waiting node runs again, naming the calls that timed out |
 | `pool_commit` | A value written to the run: an input, a node's output, or a message an inbox received |
 | `node_succeeded` | A node succeeded, naming the `pool_commit` that holds its output |
 | `node_routed` | A node, such as a CASE, chose a route |
 | `node_expanded` | A CALL, MAP or LOOP added its child nodes to the graph, or an AGENT's flow call (`call_id`) its flow's |
-| `node_failed` | A node failed, with its failure. The run is over, unless the node is inside an AGENT's flow call (`call_id`, `scope`): that call fails and its scope's other nodes end |
+| `node_failed` | A node failed, with its failure. The run is over, unless the node is inside an AGENT's flow call (`call_id`, `scope`): that call fails and its scope's other nodes end. A failure's `model_text`, when there is one, is what an AGENT's model reads of it in place of its `message` |
 | `inbox_closed` | An inbox was closed; it takes no more messages |
 | `inbox_withdrawn` | Messages nobody had read yet were taken back from an inbox; `events` lists them. With `by`, they were sent with that `by`. `chosen: true` when the host named them, else they were all the unread ones |
 | `interrupted` | The agents reading an inbox were interrupted. `unopened` lists those of them bound to it that hadn't opened it yet. With `nodes` empty, the first agent to open the inbox before the next take is |

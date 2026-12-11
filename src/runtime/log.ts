@@ -43,12 +43,12 @@ import { formatRecordTime as recordTimeText, RECORD_TIME } from "../typesys/temp
 import { isList, isRecord, jsonPart, requireFields, valueRepr, writeAsText } from "../typesys/values.ts";
 
 /** The only run-record schema that this version writes and reads. */
-export const SCHEMA_VERSION = 42;
+export const SCHEMA_VERSION = 43;
 
 /** Older TS schemas, which this version names instead of reporting as unknown. */
 const RETIRED_SCHEMAS: ReadonlySet<number> = new Set([
   10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-  35, 36, 37, 38, 39, 40, 41,
+  35, 36, 37, 38, 39, 40, 41, 42,
 ]);
 
 /** A typed value's wire object `{kind, value}`. */
@@ -3277,7 +3277,8 @@ function failurePayload(failure: Failure): JsonObject {
  * @throws TypeError when a field has the wrong JSON type.
  */
 function failureFromPayload(value: unknown, label: string): Failure {
-  const wire = wireObject(value, label, ["code", "message", "node_id", "trace", "cause_type", "traceback"]);
+  const fields = ["code", "message", "node_id", "trace", "cause_type", "traceback"];
+  const wire = wireObject(value, label, isRecord(value) && Object.hasOwn(value, "model_text") ? [...fields, "model_text"] : fields);
   const code = requireText(wire["code"], `${label} code`);
   const message = requireText(wire["message"], `${label} message`);
   const nodeId = requireName(wire["node_id"], `${label} node_id`);
@@ -3292,6 +3293,7 @@ function failureFromPayload(value: unknown, label: string): Failure {
     trace,
     causeType: wireNullableText(wire["cause_type"], `${label} cause_type`),
     traceback: wireNullableText(wire["traceback"], `${label} traceback`),
+    modelText: Object.hasOwn(wire, "model_text") ? requireText(wire["model_text"], `${label} model_text`) : null,
   });
 }
 

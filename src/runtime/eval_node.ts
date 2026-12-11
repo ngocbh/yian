@@ -57,6 +57,7 @@ import {
 import type { NodeSteps } from "../nodes/contracts.ts";
 import type { Scheduler } from "../platform.ts";
 import type { Skill } from "../skills/catalog.ts";
+import { ownModelText } from "../tools/errors.ts";
 import { ToolSet } from "../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
@@ -100,6 +101,7 @@ export function evaluationFailure(
       trace: node.failureTrace(origin),
       causeType: error instanceof Error ? error.name : jsTypeName(error),
       traceback: tracebackText(error),
+      modelText: ownModelText(error),
     }),
   );
 }
@@ -126,8 +128,8 @@ function withAuthoredRoots(failed: EvaluationFailure, wiring: ReadonlyMap<string
     })
     .replace(CHILD_INPUT, "input");
   if (message === failure.message) return failed;
-  const { code, nodeId, trace, causeType, traceback } = failure;
-  return new EvaluationFailure(new Failure({ code, message, nodeId, trace, causeType, traceback }));
+  const { code, nodeId, trace, causeType, traceback, modelText } = failure;
+  return new EvaluationFailure(new Failure({ code, message, nodeId, trace, causeType, traceback, modelText }));
 }
 
 /** Return `error` as a capability fault: a `CapabilityFault` as it is, anything else wrapped. */

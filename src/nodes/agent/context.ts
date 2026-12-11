@@ -172,6 +172,11 @@ export interface ToolResultFields {
   readonly closed?: "skipped" | "refused" | CloserReason;
   /** The host's audit note on the call it let run (`beforeToolCall`); the model never reads it. */
   readonly note?: string | null;
+  /**
+   * The full message of the call's reported error, for the host, when the model read another
+   * text in its place (`MODEL_TEXT`), such as an MCP server's stderr; the model never reads it.
+   */
+  readonly detail?: string | null;
   /** Set only on a call's yield: the facts of its move to the background, which open its handle. */
   readonly background?: YieldFields | null;
   /** The background calls whose ends the call's result shows (`BackgroundClaim.show`), which it settles. */
@@ -593,7 +598,8 @@ export class AgentSteps {
 
   /**
    * Write a tool call's result as a `tool_result` step: `call_id`, `started_at`, `output`,
-   * `is_error`, and `closed`, `note`, a yield's `background` and the ends it `shows` when given.
+   * `is_error`, and `closed`, `note`, `detail`, a yield's `background` and the ends it `shows`
+   * when given.
    *
    * @returns The step's `n`.
    * @throws Whatever `NodeSteps.record` throws.
@@ -608,6 +614,7 @@ export class AgentSteps {
     };
     if (result.closed !== undefined) step["closed"] = result.closed;
     if (result.note != null) step["note"] = result.note;
+    if (result.detail != null) step["detail"] = result.detail;
     // An int is written as one.
     if (result.background != null) step["background"] = { ...result.background, attempt: BigInt(result.background.attempt) };
     if (result.shows !== undefined && result.shows.length > 0) step["shows"] = result.shows.map(({ handle, outcome }) => ({ handle, outcome }));

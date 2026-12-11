@@ -441,6 +441,11 @@ export interface RebuildCaps {
    */
   readonly moduleSpecs: (refs: readonly ToolModuleRef[]) => NodeScope<LocalToolSpec>;
   /**
+   * The tools the run recorded of the MCP server under `tools` key `key`, which it opens on first
+   * use, when it listed it; else `null`. Absent, the run recorded none.
+   */
+  readonly serverSpecs?: (key: string) => readonly LocalToolSpec[] | null;
+  /**
    * Gives the invocation's structured target (`ModelAccess.structuredTarget`), or builds its model
    * to read it off; the model is never called.
    */

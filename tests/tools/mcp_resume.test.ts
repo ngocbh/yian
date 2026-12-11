@@ -1,7 +1,7 @@
 /**
- * `advance` opens the MCP servers passed to it unopened only for an unfinished run, over the fake
- * server in `tests/fixtures/mcp/`. Every run sees only the test's credential store in its
- * environment.
+ * `advance` opens the MCP servers passed to it unopened on first use, only for an unfinished run,
+ * over the fake server in `tests/fixtures/mcp/`. Every run sees only the test's credential store in
+ * its environment.
  */
 
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
@@ -14,9 +14,10 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { type AdvanceOptions, type RunFlowOptions, advance, runFlow } from "../../src/run.ts";
 import type { ToolContext } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
-import { McpConnectError, type McpServer, mcpServer } from "../../src/tools/mcp.ts";
+import { type McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
-import { expectClosed, hostEnv, killMarkers, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
+import { NodeStepRecord } from "../../src/runtime/log.ts";
+import { expectClosed, hostEnv, killMarkers, pids, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
 import { Crash, rejected } from "../helpers/run_state_fixtures.ts";
 
 const SLOW = 30_000;
@@ -42,7 +43,7 @@ name: mcp_resume
 nodes:
   call:
     kind: call
-    call: whoami
+    call: {fake: whoami}
 output: \${call.output}
 `;
 
@@ -63,8 +64,8 @@ function fake(): [McpServer, string] {
   return [mcpServer(stdioOptions("--marker", file)), file];
 }
 
-/** Crash a run of `WHOAMI_FLOW` inside its TOOL node and return the call's context. */
-async function crashedRun(log: string): Promise<ToolContext> {
+/** Crash a run of `text` (`WHOAMI_FLOW`) inside its TOOL node and return the call's context. */
+async function crashedRun(log: string, text = WHOAMI_FLOW): Promise<ToolContext> {
   const seen: ToolContext[] = [];
   const crash = new Crash("simulated crash");
   let frozen = false;
@@ -81,8 +82,8 @@ async function crashedRun(log: string): Promise<ToolContext> {
   const freeze = () => {
     if (frozen) throw crash;
   };
-  const flow = await loadFlow(WHOAMI_FLOW);
-  const crashed = withAppendHook(freeze, () => run(flow, {}, { log, tools: { whoami }, runId: "run-5c2e" }));
+  const flow = await loadFlow(text);
+  const crashed = withAppendHook(freeze, () => run(flow, {}, { log, tools: { fake: [whoami] }, runId: "run-5c2e" }));
   expect(await rejected(crashed)).toBe(crash);
   expect(seen).toHaveLength(1);
   return seen[0]!;
@@ -117,7 +118,7 @@ test(
       parameters: { type: "object", properties: {} },
       execute: () => "local",
     });
-    const finished = await run(flow, {}, { log, tools: { whoami } });
+    const finished = await run(flow, {}, { log, tools: { fake: [whoami] } });
     expect(finished.status).toBe("succeeded");
     const [server, marker] = fake();
 
@@ -156,20 +157,31 @@ test(
 );
 
 test(
-  "a server that fails to open on resume closes the log",
+  "a server that doesn't start on resume is a failed attempt the call retries, and a later resume finishes it",
   async () => {
     const log = join(dir, "run.jsonl");
-    const flow = await loadFlow(WHOAMI_FLOW);
-    await crashedRun(log);
-    const bad = mcpServer({ command: "/nonexistent/x" });
+    const text = WHOAMI_FLOW.replace("call: {fake: whoami}", "call: {fake: whoami}\n    retries: 2");
+    const flow = await loadFlow(text);
+    await crashedRun(log, text);
+    const badFile = join(dir, "bad");
+    markers.push(badFile);
+    const bad = mcpServer({ ...stdioOptions("--marker", badFile, "--stderr", "boom"), label: "bad" });
+    // The host stops the resume once the call's failed attempt is in, while it waits to retry.
+    const stop = new AbortController();
+    const failed = (_log: unknown, record: unknown) => {
+      if (record instanceof NodeStepRecord && record.step["event"] === "failed") queueMicrotask(() => stop.abort(new Error("stopped")));
+    };
 
-    expect(await rejected(resume(flow, { log, tools: { fake: bad } }))).toBeInstanceOf(McpConnectError);
+    const error = await rejected(withAppendHook(failed, () => resume(flow, { log, tools: { fake: bad }, signal: stop.signal })));
 
-    expect(bad.isOpen).toBe(false);
-    const [server] = fake();
+    expect(error).toBe(stop.signal.reason);
+    expect(pids(badFile)).toHaveLength(1);
+    await expectClosed(bad, badFile);
+    const [server, marker] = fake();
     const resumed = await resume(flow, { log, tools: { fake: server } });
-    expect(resumed.status).toBe("succeeded");
-    await expectClosed(server);
+    expect(resumed.failure).toBeNull();
+    expect(resumed.output).toStartWith("run-5c2e/call ");
+    await expectClosed(server, marker);
   },
   SLOW,
 );

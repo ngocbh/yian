@@ -595,8 +595,13 @@ test(
     // Cut after START (the run start's five records and START's three): the run records the
     // server's `echo` spec and the skill, and its AGENT never starts.
     const loaded = await loadFlow(grantingFlow("echo", "brief"), { searchPaths: [tmp], sourceLabel: "flow.yaml" });
-    const server = mcpServer(stdio("--marker", pid));
-    await crashAfter(8, () => runFlow(loaded, {}, { log, tools: { fake: server }, skills, env }));
+    // Opened here, as `yian run` opens a server a bare name needs, so the bare `echo` reaches it.
+    const server = await mcpServer(stdio("--marker", pid)).open();
+    try {
+      await crashAfter(8, () => runFlow(loaded, {}, { log, tools: { fake: server }, skills, env }));
+    } finally {
+      await server.close();
+    }
     // An edit the resume must not read: a tool no server has, a skill no folder holds.
     writeFileSync(flow, grantingFlow("nowhere", "missing-skill"));
 
@@ -884,6 +889,21 @@ test("a TypeError or RangeError yian didn't throw is a bug, with its stack", asy
   expect([typeSetup!.code, rangeSetup!.code]).toEqual([1, 1]);
   expect(typeSetup!.output).toContain("run failed: a bad value");
   expect(rangeSetup!.output).toContain("run failed: a value out of range");
+});
+
+test("a missing mcp sdk is a host error when the run opens a server on first use too", async () => {
+  const cfg = config(join(tmp, "cfg.json"), { fake: stdio() });
+  const flow = toolFlow("{fake: echo}");
+  const openForRun = McpServer.prototype.openForRun;
+  McpServer.prototype.openForRun = () => Promise.reject(new McpSdkMissingError("MCP servers need the MCP SDK; install it"));
+  let reported;
+  try {
+    reported = await run([flow, "--mcp-config", cfg]);
+  } finally {
+    McpServer.prototype.openForRun = openForRun;
+  }
+  expect(reported.code).toBe(1);
+  expect(reported.output).toContain("run failed: MCP servers need the MCP SDK; install it");
 });
 
 test("only the missing mcp sdk import error is a host error", async () => {

@@ -56,6 +56,8 @@ import {
   fileFieldsType,
   isExactly,
   iterSourceStrings,
+  MCP_TOOLS_STEP,
+  MCP_UNAVAILABLE_STEP,
   type OutputContract,
   outputContractFieldError,
   outputContractFileType,
@@ -74,6 +76,7 @@ import { builtinType, newMessagesType } from "../typesys/types.ts";
 import {
   fromHost,
   isInboxType,
+  isList,
   isMemoryType,
   isRecord,
   jsTypeName,
@@ -147,6 +150,7 @@ import { LOAD_SKILL } from "../skills/tool.ts";
 import { ASK, ASK_USER, SLEEP, TAKE, toolCallId } from "../tools/context.ts";
 import { checkGateText, isToolSource } from "../tools/gate.ts";
 import { visibleToolName } from "../tools/grants.ts";
+import type { ServerToolSpec } from "../tools/mcp.ts";
 import {
   applyWaitsRecord,
   availableIn,
@@ -485,6 +489,12 @@ export class RunState {
   recordedToolGroups: Readonly<Record<string, readonly string[]>> = {};
   /** The tools of the tool modules `RunStarted` recorded, by module key, which the request rebuild sends. */
   recordedToolModules: Readonly<Record<string, readonly RecordedTool[]>> = {};
+  /**
+   * The tools of each MCP server the run opens on first use, by `tools` key, as an agent's
+   * `mcp_tools` step recorded them the first time the run listed it; a resume and the request
+   * rebuild read them.
+   */
+  listedServers: Readonly<Record<string, readonly ServerToolSpec[]>> = {};
   /**
    * The `yian.defaults` values `RunStarted` recorded, the built-in values overlaid with the
    * recorded ones; the reducer reads its limits here, never from the process.
@@ -3878,6 +3888,11 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       // In place: copying the list per step cost O(steps^2) for a wide reply, live and on fold.
       appendTo(state.nodeSteps, delta.nodeId, delta.step);
       appendTo(state.nodeStepSeqs, delta.nodeId, prepared.expectedSequence);
+      if (delta.step["kind"] === MCP_TOOLS_STEP) {
+        const server = delta.step["server"] as string;
+        // A computed key, so a `__proto__` server stays a key.
+        state.listedServers = { ...state.listedServers, [server]: delta.step["tools"] as unknown as ServerToolSpec[] };
+      }
       break;
     case "stopped":
       state.lastStopSequence = prepared.expectedSequence;
@@ -4825,6 +4840,8 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
     validatePendingStep(state, nodeId, step);
   } else if (step["kind"] === "steer") {
     validateSteerStep(state, nodeId, step);
+  } else if (step["kind"] === MCP_TOOLS_STEP || step["kind"] === MCP_UNAVAILABLE_STEP) {
+    validateServerStep(state, nodeId, step);
   }
   if (record.by !== null && !hostWritten(state, nodeId, step)) {
     throw new YianRangeError(
@@ -4878,6 +4895,47 @@ function bornClosedCalls(state: RunState, record: NodeStepRecord): string[] {
   const { step } = record;
   if (step["kind"] !== "pending" || !state.waits.interrupts.has(record.nodeId) || typeof step["call_id"] !== "string") return [];
   return [step["call_id"]];
+}
+
+/**
+ * Require an agent's step about an MCP server the run opens on first use to come from an AGENT
+ * and hold exactly its fields: an `mcp_tools` step `kind`, `server` (a server the run hasn't
+ * listed yet) and `tools`, each `{name, description, parameters}` with a name of its own; an
+ * `mcp_unavailable` step `kind`, `server` and `error`, a text.
+ */
+function validateServerStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  const kind = step["kind"] as string;
+  if (state.flow.nodes.get(nodeId)!.kind !== NodeKind.AGENT) {
+    throw new YianRangeError(`an ${kind} step on node ${reprText(nodeId)}, which isn't an agent`);
+  }
+  const fields = kind === MCP_TOOLS_STEP ? ["kind", "server", "tools"] : ["kind", "server", "error"];
+  if (Object.keys(step).length !== fields.length || !fields.every((field) => Object.hasOwn(step, field))) {
+    throw new YianRangeError(`an ${kind} step holds only ${fields.slice(0, -1).join(", ")} and ${fields.at(-1)!}`);
+  }
+  const server = step["server"];
+  if (typeof server !== "string" || server === "") throw new YianRangeError(`an ${kind} step's server must be a non-empty text`);
+  if (kind === MCP_UNAVAILABLE_STEP) {
+    if (typeof step["error"] !== "string") throw new YianRangeError("an mcp_unavailable step's error must be a text");
+    return;
+  }
+  if (Object.hasOwn(state.listedServers, server)) {
+    throw new YianRangeError(`an mcp_tools step for MCP server ${reprText(server)}, whose tools the run already recorded`);
+  }
+  const tools = step["tools"];
+  const shape = "an mcp_tools step's tools must be a list of {name, description, parameters}, each named once";
+  if (!isList(tools)) throw new YianRangeError(shape);
+  const names = new Set<unknown>();
+  for (const tool of tools) {
+    const valid =
+      isRecord(tool) &&
+      Object.keys(tool).length === 3 &&
+      typeof tool["name"] === "string" &&
+      tool["name"] !== "" &&
+      typeof tool["description"] === "string" &&
+      isRecord(tool["parameters"]);
+    if (!valid || names.has(tool["name"])) throw new YianRangeError(shape);
+    names.add(tool["name"]);
+  }
 }
 
 /** The keys a `steer` step holds. */

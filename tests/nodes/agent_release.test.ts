@@ -138,7 +138,8 @@ function hostTools(log: string, starts: Start[]) {
 }
 
 /** The call id of the first reply's call `index`. */
-const heldId = (index: number) => `r/reply/1/${index}`;
+// With the MCP server granted, the agent's listing of its tools is its first step.
+const heldId = (index: number, mcp = false) => `r/reply/${mcp ? 2 : 1}/${index}`;
 
 /** The steps node `reply` recorded in the log at `log`; none before the log exists. */
 const stepsOf = (log: string) =>
@@ -307,7 +308,7 @@ async function sweep(calls: readonly [string, string][], when: When, check: (cut
     const where = `${when}, cut at ${k}`;
     const results = stepsOf(cut.log).filter((step) => step["kind"] === "tool_result" && step["call_id"] === "c0");
     expect(results.length, where).toBe(1);
-    expect(cut.asked.filter((call) => call.callId === heldId(0)).length, where).toBe(1);
+    expect(cut.asked.filter((call) => call.callId === heldId(0, mcp)).length, where).toBe(1);
     check(cut, where);
   }
 }

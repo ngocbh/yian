@@ -964,9 +964,13 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   with no `author` field, and a `{role: user, text}` record that holds other fields, that the type
   takes as it is, or that would nest past the limit once signed. A child can narrow, cast or widen
   a value before a prompt splices it in, so no declared type keeps a user message from an agent.
-  To an `Inbox(str)` the text goes as is, and the status's `note` says the run can't tell who
-  wrote it. The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve`
-  sign nothing and record no one.
+  A `message` goes only to an inbox that can hold a `Message`: `Inbox(Message)`, `Inbox(Any)`,
+  or a union with `Message`, as a background call's notes do. Any other, such as an `Inbox(str)`,
+  would take the text with no author, and an agent steered by it would read the text as its own
+  user's, so the status's `note` refuses it as `unsigned_message` and the run gets nothing. Only
+  the host can send to such an inbox. The driver's own `answer`, `message`, `interrupt`,
+  `closeInbox`, `stop` and `approve` sign nothing and record no one: its `message` goes to an
+  `Inbox(Message)` as a user message with no author, and to any other inbox as is.
 - **Reach.** An owner acts on the runs it started, and every run they start, at any depth. Any
   other id is `no run '<id>'`.
 - **The group.** The model sees `<group>_status` and `<group>_wait`, which read a run's status, and
@@ -1062,7 +1066,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   is first; `person` must be one of the owner's `people`.
   - The run gets their words as they are, signed `Ada, via assistant` and recorded `by: {kind:
     "user", name: "Ada", run: <owner's run id>}`, so their `interrupt` takes back only their own
-    sends through this owner.
+    sends through this owner. Their `message`, like the model's, goes only to an inbox that can
+    hold a `Message`, as Who sent it says.
   - The owner's run gets one [action](#record-a-persons-action) from them in its `inbox`, without a
     turn. An owner with an inbox needs its run's `log`, which defaults to the run's own for a run
     the driver started. Pass `delivery: {env, codeRoot, flow}` when the owner's log is written

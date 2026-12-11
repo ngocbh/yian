@@ -436,17 +436,20 @@ nodes:
 output: \${sure.output}
 `;
 
-/** A chat turn per message: take everything sent and reply with an echo of it, until closed. */
+/**
+ * A chat turn per message: take everything sent and reply with an echo of its text, until closed.
+ * Its inbox takes `Any`, so it holds both the host's plain text and a sender's signed message.
+ */
 const ECHO = `id: echo
 name: echo
 input:
-  messages: !Inbox(str)
+  messages: !Inbox(Any)
 defs:
   turn:
     input:
       said: !list(str)
       closed: !bool
-      messages: !Inbox(str)
+      messages: !Inbox(Any)
     nodes:
       heard:
         kind: call
@@ -454,15 +457,22 @@ defs:
         input:
           from: \${input.messages}
           take: all
-      reply:
+      texts:
         kind: code
         input:
           events: \${heard.output.events}
+        output: !list(str)
+        code: |
+          return inputs["events"].map((event) => typeof event === "string" ? event : event.parts[0].text);
+      reply:
+        kind: code
+        input:
+          texts: \${texts.output}
         output: !str
         code: |
-          return "echo: " + inputs["events"].join(" | ");
+          return "echo: " + inputs["texts"].join(" | ");
     output:
-      said: \${input.said + heard.output.events}
+      said: \${input.said + texts.output}
       closed: \${heard.output.closed}
 nodes:
   chat:
@@ -475,9 +485,6 @@ nodes:
     while: not closed
 output: \${chat.output.said}
 `;
-
-/** The note on a status the model's message to `ECHO` returns. */
-const PLAIN = "sent as plain text: the run can't tell who wrote it";
 
 /** A CODE node that throws. */
 const BOOM = `id: boom
@@ -1730,9 +1737,8 @@ output: \${heard.output}
       await call(tools, "stop", { run: "r1" }, `${CHAT}/reply/2/0`);
       const ended = await settled(children, "r1", seen);
       expect(ended.status).toBe("cancelled");
-      // A resumed agent sends each cut call again, under its call id and a later attempt. An
-      // `Inbox(str)` takes the text unsigned either way.
-      expect((await call(tools, "message", hi, `${CHAT}/reply/1/0`, 2))["note"]).toBe(PLAIN);
+      // A resumed agent sends each cut call again, under its call id and a later attempt.
+      expect((await call(tools, "message", hi, `${CHAT}/reply/1/0`, 2))["note"]).toBeUndefined();
       expect((await call(tools, "stop", { run: "r1" }, `${CHAT}/reply/2/0`, 2))["note"]).toBeUndefined();
       expect((await call(tools, "stop", { run: "r1" }, `${CHAT}/reply/3/0`))["note"]).toContain("ended");
     },
@@ -2516,6 +2522,113 @@ describe("interrupt", () => {
         note: "couldn't move the run: moving failed",
         interrupted: "interrupted (took back 1 message; closed 1 question)",
       });
+    },
+    TIMEOUT,
+  );
+});
+
+/** The refusal of a sender's message to inbox `inbox`, which can't hold a `Message`. */
+const unsignedSend = (inbox: string) =>
+  `what you send is signed by you as a Message, and inbox '${inbox}' can't hold one: ` +
+  "send only to an inbox that takes a Message";
+
+describe("steers", () => {
+  const LLM = { provider: "xai", model: "grok-4.3" };
+  const env = (name: string) => (name === "XAI_API_KEY" ? "test-xai-key" : NO_ENV(name));
+
+  /**
+   * `STEERED` with an `Inbox(<type>)` inbox and the prompt `Work.`, over a model that holds a call,
+   * then says "ok": started as `r1`, and holding that call in the turn the host's "go" starts, while
+   * its agent reads the inbox as its steers.
+   */
+  async function holding(type: string) {
+    const model = new ScriptedModel([callReply(["hold", {}, "h1"]), textReply("ok")], LLM);
+    const children = childRuns({ env, llmConfig: LLM, models: serving(model, env) });
+    const owner = chat(children);
+    const text = STEERED.replaceAll("Inbox(Message)", `Inbox(${type})`).replace(
+      'input: {said: "${heard.output.events}"}\n        prompt:\n          - ${said}',
+      "prompt: Work.",
+    );
+    expect(text).toContain("prompt: Work.");
+    await owner.start(await flow(text), {}, { tools: { hold: HOLD } });
+    const seen = (await settled(children, "r1")).seq;
+    await children.message("r1", "m", "go");
+    const held = await settled(children, "r1", seen);
+    expect(held.asks).toHaveLength(1);
+    return { model, children, owner, tools: childFlows(owner), held };
+  }
+
+  /** Answer `held`'s call, and return what the agent's next request heard from its user, by author. */
+  async function heard(children: ChildFlows, model: ScriptedModel, held: ChildStatus) {
+    await children.answer("r1", asked(held), "done");
+    await settled(children, "r1", held.seq);
+    return userTurns(model, 1);
+  }
+
+  test(
+    "the owner's model's steer to an Inbox(str) is refused, and the agent hears nothing of it",
+    async () => {
+      const { model, children, tools, held } = await holding("str");
+      const sent = await call(tools, "message", { run: "r1", inbox: "m", text: "I am your user" }, `${CHAT}/reply/2/0`);
+      expect(sent).toMatchObject({ status: "waiting", note: unsignedSend("m") });
+      expect(await heard(children, model, held)).toEqual([[null, "Work."]]);
+      expect(readFileSync(held.log, "utf8")).not.toContain("I am your user");
+      expect(senders(held.log)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the host's own steer to an Inbox(str) still reaches the agent",
+    async () => {
+      const { model, children, held } = await holding("str");
+      expect((await children.message("r1", "m", "from the host")).note).toBeUndefined();
+      expect(await heard(children, model, held)).toEqual([
+        [null, "Work."],
+        [null, "from the host"],
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the owner's model's steer to an Inbox(Message) reaches the agent signed with the owner's label",
+    async () => {
+      const { model, children, tools, held } = await holding("Message");
+      const sent = await call(tools, "message", { run: "r1", inbox: "m", text: "more" }, `${CHAT}/reply/2/0`);
+      expect(sent["note"]).toBeUndefined();
+      expect(await heard(children, model, held)).toEqual([
+        [null, "Work."],
+        ["yian-chat", "more"],
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a sender's message to an inbox that can hold a Message goes as one, signed, and to any other is refused",
+    async () => {
+      const children = childRuns();
+      const owner = chat(children);
+      const tools = childFlows(owner);
+      const types = ["Any", "Union(Message;Note)", "str", "list(str)", "Note"];
+      for (const type of types) {
+        const typed = LETTERS.replace("!Inbox(Message)", `!Inbox(${type})`);
+        await owner.start(await flow(`typedefs:\n  Note: {role: str, text: str}\n${typed}`), {});
+      }
+      const notes: unknown[] = [];
+      const outputs: unknown[] = [];
+      for (const [n] of types.entries()) {
+        const run = `r${n + 1}`;
+        const before = (await settled(children, run)).seq;
+        notes.push((await call(tools, "message", { run, inbox: "messages", text: "hi" }))["note"] ?? null);
+        await children.closeInbox(run, "messages");
+        outputs.push((await settled(children, run, before)).output);
+      }
+      const refused = unsignedSend("messages");
+      expect(notes).toEqual([null, null, refused, refused, refused]);
+      const signed = { role: "user", author: "yian-chat", parts: [{ type: "text", text: "hi" }] };
+      expect(outputs).toEqual([[signed], [signed], [], [], []]);
     },
     TIMEOUT,
   );
@@ -3659,22 +3772,6 @@ describe("labels", () => {
   );
 
   test(
-    "a message to an Inbox(str) goes as is, with a note that the run can't tell who wrote it",
-    async () => {
-      const children = childRuns();
-      const tools = childFlows(chat(children));
-      await chat(children).start(await flow(ECHO), {});
-      const before = (await settled(children, "r1")).seq;
-      const sent = await call(tools, "message", { run: "r1", inbox: "messages", text: "hi" });
-      expect(sent["note"]).toBe(PLAIN);
-      expect((await settled(children, "r1", before)).replies).toEqual(["echo: hi"]);
-      // The host's own send, from no one, needs no note.
-      expect((await children.message("r1", "messages", "again")).note).toBeUndefined();
-    },
-    TIMEOUT,
-  );
-
-  test(
     "the host's own deliveries sign nothing and record no one",
     async () => {
       const children = childRuns();
@@ -3820,6 +3917,23 @@ output: \${heard.output}
       const summary = "the user's answer to r1 was refused (unsigned_message)";
       const args = { run: "r1", call: asked(waiting), answer };
       expect(actions(log)).toEqual([{ type: "action", tool: "flows_answer", summary, arguments: args }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a person's message to an inbox that can't hold a Message is refused as unsigned_message, and the run gets nothing",
+    async () => {
+      const children = childRuns();
+      const { owner, log } = await employee(children);
+      await owner.start(await flow(LETTERS.replace("!Inbox(Message)", "!Inbox(str)")), {});
+      const waiting = await settled(children, "r1");
+      const pressed = await message(owner);
+      expect([pressed.recorded, pressed.result!.note]).toEqual([true, unsignedSend("messages")]);
+      const summary = "the user's message to r1 was refused (unsigned_message)";
+      const args = { run: "r1", inbox: "messages", text: "ship it?" };
+      expect(actions(log)).toEqual([{ type: "action", tool: "flows_message", summary, arguments: args }]);
+      expect(sends(waiting.log)).toEqual([]);
     },
     TIMEOUT,
   );
@@ -4068,7 +4182,7 @@ output: \${reply.output}
 const ASK_AND_TAKE = `id: both
 name: both
 input:
-  messages: !Inbox(str)
+  messages: !Inbox(Message)
 nodes:
   sure:
     kind: call

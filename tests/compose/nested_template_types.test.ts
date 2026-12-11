@@ -137,6 +137,15 @@ test.each(["list(file)", "dict(str, file)"])("a %s tagged Any is disjoint, since
   expect(error.diagnostic.message).toBe(`node 'c' input 'x': declared Any, but the value is ${pOutput.replace(" ", "")}`);
 });
 
+test("a record source bound to a dict names the entry's missing field at its key", async () => {
+  const error = await loadErrorOf(codeFlow("!dict(str;Rec) ${p.output}", { pOutput: "{first: {a: str}}" }));
+
+  expect(error.diagnostic.message).toBe(
+    "node 'c' input 'x': declared dict(str,Rec), but the value is " +
+      '{"first":{"a":str}} (missing required `n` at `x.first`)',
+  );
+});
+
 test("tagged template with a str reference into a float fails", async () => {
   const error = await loadErrorOf(codeFlow("!Buy {conviction: '${p.output}'}"));
 

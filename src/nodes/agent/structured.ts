@@ -5,16 +5,17 @@
  * An AGENT declares `output:` as a typed `Type`. For an untagged `str`, nullable or not (`str`,
  * `Optional(str)`), the agent stays a text producer: `typeToSchema` returns `null` and the AGENT
  * loop takes the plain-text path. For any constrained or richer type (a `Literal(...)` variant,
- * record, union, scalar `int`/`float`/`bool`, or list) it returns the JSON Schema the model is
- * asked to fill, with ints as `bigint`; a `date` or `datetime` slot is a string whose
+ * record, dict, union, scalar `int`/`float`/`bool`, or list) it returns the JSON Schema the model
+ * is asked to fill, with ints as `bigint`; a `date` or `datetime` slot is a string whose
  * description gives the form the value check accepts.
  *
  * Scalars and lists can't be a top-level schema on their own, so they are wrapped in a
- * single-field object (`ScalarWrapper` with `value`, `ListWrapper` with `items`), and so is a
- * union. A record maps one property per declared field. A nested record goes to `$defs` under
- * its position name (`meta`, `item`, `lines_item`; `Record` for a nullable root record) and is
- * referenced by `$ref`. A union is an `anyOf` of its members' `$ref`s, each member named by its
- * tag or numbered (`buy`, `item_Member1`); members and every record inside them are closed
+ * single-field object (`ScalarWrapper` with `value`, `ListWrapper` with `items`), and so are a
+ * union and a dict. A record maps one property per declared field; a dict is an object whose
+ * `additionalProperties` is its value type's schema. A nested record goes to `$defs` under its
+ * position name (`meta`, `item`, `lines_item`, `lines_value`; `Record` for a nullable root record)
+ * and is referenced by `$ref`. A union is an `anyOf` of its members' `$ref`s, each member named by
+ * its tag or numbered (`buy`, `item_Member1`); members and every record inside them are closed
  * (`additionalProperties: false`), so a reply can't match a member by ignoring fields.
  *
  * A `$defs` key is the position name with every code point outside `[A-Za-z0-9_-]` replaced by
@@ -121,7 +122,7 @@ interface Definition {
 /**
  * The definitions of one schema, in the order they are made (a record after those inside it); the
  * schema a `file` slot gets, which `argumentsSchema` may be given (without one a file has none);
- * and whether a dict's value type is left unvisited (`typeToSchema`'s `openDicts`).
+ * and whether a dict is an open object, its value type unvisited (`typeToSchema`'s `openDicts`).
  */
 type Defs = Definition[] & { file?: () => JsonObject; openDicts?: boolean };
 
@@ -154,9 +155,10 @@ function anySchema(): JsonObject {
  *
  * A `STRING` with `tags` is a `const` or `enum`; a nested `OBJECT` with `fields` goes to `defs`
  * under its position name and is referenced by `$ref`; a union is an `anyOf` of `$ref`s to its
- * closed members, in member order; a `LIST_*` is an array of its element schema; a dict is an open
- * object; `Any` is an `anyOf` of the JSON types; a `FILE` is the schema `defs.file` gives, when it
- * has one.
+ * closed members, in member order; a `LIST_*` is an array of its element schema; a dict is an
+ * object whose `additionalProperties` is its value type's schema (an open object with
+ * `defs.openDicts`); `Any` is an `anyOf` of the JSON types; a `FILE` is the schema `defs.file`
+ * gives, when it has one.
  *
  * @param position The slot's position name, built by `nested`; `""` is the schema root.
  * @param closed Whether records reject unknown fields. Union members and everything inside
@@ -192,12 +194,8 @@ function nonNullSchema(typ: Type, defs: Defs, position: string, closed: boolean)
     };
   }
   if (isDictType(typ)) {
-    // A dict's schema stays open, but its value type is visited for what it throws, so a dict
-    // can't carry a `file` where a schema has none. The scratch definitions add nothing.
-    if (!defs.openDicts) {
-      schemaFor(typ.element, Object.assign([], { file: defs.file }), nested(position, "value"), closed);
-    }
-    return openObject();
+    if (defs.openDicts) return openObject();
+    return { additionalProperties: schemaFor(typ.element, defs, nested(position, "value"), closed), type: "object" };
   }
   if (kind === ValueKind.OBJECT) {
     if (!isRecord(typ)) return openObject();
@@ -372,12 +370,12 @@ function wrapper(title: string, field: string, typ: Type, defs: Defs): JsonObjec
  * producer (an untagged `str`, nullable or not).
  *
  * A non-nullable record (`OBJECT` with `fields`) maps directly to an object schema titled
- * `Record`. A scalar, a union, a list, or a nullable record can't be a standalone schema, so it
- * is wrapped in a single required property: `items` for a list (`ListWrapper`), else `value`
+ * `Record`. A scalar, a union, a dict, a list, or a nullable record can't be a standalone schema,
+ * so it is wrapped in a single required property: `items` for a list (`ListWrapper`), else `value`
  * (`ScalarWrapper`). Nested records are collected under `$defs`.
  *
- * @param options.openDicts Don't visit a dict's value type, so a `file` or `None` in a dict is let
- *   through.
+ * @param options.openDicts Give a dict an open object's schema without visiting its value type, so
+ *   a `file` or `None` in a dict is let through.
  * @throws RangeError when `typ` holds a kind with no structured mapping (`file`, `None`), inside a
  *   dict too unless `openDicts`, or a scalar with malformed bounds.
  */

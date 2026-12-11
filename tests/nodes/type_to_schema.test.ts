@@ -89,6 +89,12 @@ const HOLDER = readTypedefs({
   ...BUY_SELL_DEFS,
   Holder: { p: "Optional(Point)", u: "Optional(Union(Buy, Sell))", q: "Point" },
 });
+const DICTS = readTypedefs({
+  Line: { n: "int" },
+  Book: { lines: "dict(str, Line)", tags: "Optional(dict(str, Literal(a, b)))" },
+  Held: { kind: "Literal(held)", lines: "dict(str, Line)" },
+  Gone: { kind: "Literal(gone)" },
+});
 const ZED_ALPHA = readTypedefs({
   Zed: { t: "Literal(z)", u: "Union(Buy, Sell)" },
   Alpha: { t: "Literal(a)", p: "P" },
@@ -604,6 +610,36 @@ const CAPTURES: [string, () => Type, string][] = [
     "Union(Zed, Alpha) (members in canonical order)",
     () => t("Union(Zed, Alpha)", ZED_ALPHA),
     `{"$defs":{"a":{"additionalProperties":false,"properties":{"t":{"const":"a","title":"T","type":"string"},"p":{"$ref":"#/$defs/a_p"}},"required":["t","p"],"title":"a","type":"object"},"a_p":{"additionalProperties":false,"properties":{"x":{"title":"X","type":"integer"}},"required":["x"],"title":"a_p","type":"object"},"z":{"additionalProperties":false,"properties":{"t":{"const":"z","title":"T","type":"string"},"u":{"anyOf":[{"$ref":"#/$defs/z_u_buy"},{"$ref":"#/$defs/z_u_sell"}],"title":"U"}},"required":["t","u"],"title":"z","type":"object"},"z_u_buy":{"additionalProperties":false,"properties":{"action":{"const":"buy","title":"Action","type":"string"}},"required":["action"],"title":"z_u_buy","type":"object"},"z_u_sell":{"additionalProperties":false,"properties":{"action":{"const":"sell","title":"Action","type":"string"}},"required":["action"],"title":"z_u_sell","type":"object"}},"properties":{"value":{"anyOf":[{"$ref":"#/$defs/a"},{"$ref":"#/$defs/z"}],"title":"Value"}},"required":["value"],"title":"ScalarWrapper","type":"object"}`,
+  ],
+  [
+    "dict(str, int)",
+    () => t("dict(str, int)"),
+    `{"properties":{"value":{"additionalProperties":{"type":"integer"},"title":"Value","type":"object"}},"required":["value"],"title":"ScalarWrapper","type":"object"}`,
+  ],
+  [
+    "Optional(dict(str, dict(str, int)))",
+    () => t("Optional(dict(str, dict(str, int)))"),
+    `{"properties":{"value":{"anyOf":[{"additionalProperties":{"additionalProperties":{"type":"integer"},"type":"object"},"type":"object"},{"type":"null"}],"title":"Value"}},"required":["value"],"title":"ScalarWrapper","type":"object"}`,
+  ],
+  [
+    "dict(str, Line) (a record value)",
+    () => t("dict(str, Line)", DICTS),
+    `{"$defs":{"value":{"properties":{"n":{"title":"N","type":"integer"}},"required":["n"],"title":"value","type":"object"}},"properties":{"value":{"additionalProperties":{"$ref":"#/$defs/value"},"title":"Value","type":"object"}},"required":["value"],"title":"ScalarWrapper","type":"object"}`,
+  ],
+  [
+    "list(dict(str, Optional(Literal(a, b))))",
+    () => t("list(dict(str, Optional(Literal(a, b))))"),
+    `{"properties":{"items":{"items":{"additionalProperties":{"anyOf":[{"enum":["a","b"],"type":"string"},{"type":"null"}]},"type":"object"},"title":"Items","type":"array"}},"required":["items"],"title":"ListWrapper","type":"object"}`,
+  ],
+  [
+    "Book (dict fields)",
+    () => t("Book", DICTS),
+    `{"$defs":{"lines_value":{"properties":{"n":{"title":"N","type":"integer"}},"required":["n"],"title":"lines_value","type":"object"}},"properties":{"lines":{"additionalProperties":{"$ref":"#/$defs/lines_value"},"title":"Lines","type":"object"},"tags":{"anyOf":[{"additionalProperties":{"enum":["a","b"],"type":"string"},"type":"object"},{"type":"null"}],"default":null,"title":"Tags"}},"required":["lines"],"title":"Record","type":"object"}`,
+  ],
+  [
+    "Union(Held, Gone) (a dict in a member closes its records)",
+    () => t("Union(Held, Gone)", DICTS),
+    `{"$defs":{"gone":{"additionalProperties":false,"properties":{"kind":{"const":"gone","title":"Kind","type":"string"}},"required":["kind"],"title":"gone","type":"object"},"held":{"additionalProperties":false,"properties":{"kind":{"const":"held","title":"Kind","type":"string"},"lines":{"additionalProperties":{"$ref":"#/$defs/held_lines_value"},"title":"Lines","type":"object"}},"required":["kind","lines"],"title":"held","type":"object"},"held_lines_value":{"additionalProperties":false,"properties":{"n":{"title":"N","type":"integer"}},"required":["n"],"title":"held_lines_value","type":"object"}},"properties":{"value":{"anyOf":[{"$ref":"#/$defs/gone"},{"$ref":"#/$defs/held"}],"title":"Value"}},"required":["value"],"title":"ScalarWrapper","type":"object"}`,
   ],
 ];
 
@@ -1144,6 +1180,19 @@ describe("validate and unwrap halves, through checkReply", () => {
     const typ = record({ a: Type.scalar(ValueKind.INTEGER), b: Type.scalar(ValueKind.NUMBER) }, ["a"]);
     expect(checkReply({ a: 1n }, typ)).toEqual({ a: 1n });
   });
+
+  test("a dict reply is read as its schema says: values as V, records in it closed only in a union member", () => {
+    expect(checkReply({ value: { b: { n: 2, x: 1n }, a: { n: 1n } } }, t("dict(str, Line)", DICTS))).toEqual({
+      a: { n: 1n },
+      b: { n: 2n },
+    });
+    const held = t("Union(Held, Gone)", DICTS);
+    expect(checkReply({ value: { kind: "held", lines: { a: { n: 2 } } } }, held)).toEqual({
+      kind: "held",
+      lines: { a: { n: 2n } },
+    });
+    expect(refused(held, { value: { kind: "held", lines: { a: { n: 1n, x: 1n } } } }).path).toEqual(["lines", "a", "x"]);
+  });
 });
 
 describe("TS-only", () => {
@@ -1346,6 +1395,19 @@ describe("TS-only", () => {
       expect(Object.getPrototypeOf(defs)).toBe(Object.prototype);
       expect(defs.__proto__).toStrictEqual(parseJson(defX("__proto__"), "plain"));
     });
+  });
+
+  test("with openDicts, a dict is an open object whose value type isn't visited", () => {
+    const value = { additionalProperties: true, title: "Value", type: "object" };
+    for (const text of ["dict(str, int)", "dict(str, file)"]) {
+      expect(typeToSchema(t(text), { openDicts: true })).toEqual({
+        properties: { value },
+        required: ["value"],
+        title: "ScalarWrapper",
+        type: "object",
+      });
+    }
+    expect(() => typeToSchema(t("dict(str, file)"))).toThrow("no structured mapping for segment type file");
   });
 
   test("file and None have no structured mapping", () => {

@@ -250,8 +250,8 @@ output:
 
 ### Agents
 
-- **`output:` defaults to `!str`.** Any other type (a record, `Literal`, list, number) asks the
-  model for that type and checks the reply, retrying up to `retries:` (default 2). It can't
+- **`output:` defaults to `!str`.** Any other type (a record, `Literal`, list, dict, number) asks
+  the model for that type and checks the reply, retrying up to `retries:` (default 2). It can't
   hold `file` or `None`.
 - **`tools:` is always a list** of tool or group names, such as an MCP server's name, or
   `{group: [tool, ...]}` for some tools of a group. `ask_user` lets the model ask a person when

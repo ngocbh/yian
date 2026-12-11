@@ -1,0 +1,53 @@
+# env: YIAN_DEFAULT_MODEL/PROVIDER kept: the flow names no model, and without them the run fails before its model call.
+# The schema gives the dict's values their type, and the reply's 2.0 reads as the int 2.
+kind: run
+flow: |2
+
+  id: tally
+  name: tally
+  nodes:
+    a:
+      kind: agent
+      prompt: count the fruit
+      output: !dict(str;int)
+  output: ${a.output}
+env:
+  YIAN_DEFAULT_MODEL: gpt-5.5
+  YIAN_DEFAULT_PROVIDER: openai
+run:
+  num_workers: 0
+host:
+  models:
+    a:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - type: text
+            text: '{"value": {"pears": 2.0, "apples": 3}}'
+        request:
+          messages:
+          - format: yian.message.v1
+            role: system
+            parts:
+            - type: text
+              text: You are an analysis agent inside a larger workflow. Follow the instructions precisely, use the available tools to gather any facts you need, and return a clear, self-contained answer. Ask the user only through an explicitly granted tool.
+          - format: yian.message.v1
+            role: user
+            parts:
+            - type: text
+              text: count the fruit
+          schema:
+            properties:
+              value:
+                additionalProperties: {type: integer}
+                type: object
+            required: [value]
+            type: object
+expect:
+  output:
+    status: succeeded
+    output: {apples: 3, pears: 2}
+  trace: [[run_started, null, {effective_llm_by_static_path: {a: {_connection: {endpoint: https://api.openai.com/v1, method: api_key, source: missing}, model: gpt-5.5, provider: openai}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: <id:1>}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {}}], [node_started, __start__], [pool_commit, __start__, {value: {}}], [node_succeeded, __start__, {commit: 6}], [node_started, a], [node_step, a, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"value": {"pears": 2.0, "apples": 3}}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 391077bcb94cdd5df6fff3ae5f5e9595956c83281f830394a5179c67948b5091, response_id: null, usage: null}}], [pool_commit, a, {value: {apples: 3, pears: 2}}], [pool_commit, a, {key: a.new_messages, steps: [9]}], [node_succeeded, a, {commit: 10, messages: 11}], [node_started, __end__], [pool_commit, __end__, {value: {apples: 3, pears: 2}}], [node_succeeded, __end__, {commit: 14}]]
+  events: [[RunStarted], [NodeStarted, {node_id: __start__}], [NodeSucceeded, {interrupted: false, node_id: __start__, output: {}}], [NodeStarted, {node_id: a}], [ModelCallStarted, {model: gpt-5.5, n: 1, node_id: a, provider: openai, purpose: structured_native}], [ModelCallFinished, {model: gpt-5.5, n: 1, node_id: a, provider: openai, purpose: structured_native}], [NodeSucceeded, {interrupted: false, node_id: a, output: {apples: 3, pears: 2}}], [NodeStarted, {node_id: __end__}], [NodeSucceeded, {interrupted: false, node_id: __end__, output: {apples: 3, pears: 2}}], [RunSucceeded, {output: {apples: 3, pears: 2}}]]

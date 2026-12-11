@@ -227,6 +227,8 @@ else for (const { input, message } of check.errors) console.log(input ?? "assert
 - `required` lists the inputs that are neither Optional nor defaulted.
 - Each `file`, at any depth, is a file's JSON form, `{uri, mime, name}` with every key present,
   marked `"x-yian-kind": "file"`.
+- A `dict(str, V)` is an object whose `additionalProperties` is `V`'s schema, so each value of a
+  `dict(str, file)` is a file's JSON form, marked as a file.
 - A memory input is `{"x-yian-kind": "memory", "x-yian-memory": ...}` with its type, such as
   `FileMemory`, and its item type's schema as `items` for a `VectorDBMemory(T)`.
 - An inbox input is `{"x-yian-kind": "inbox", "items": ...}` with its message type's schema, and is

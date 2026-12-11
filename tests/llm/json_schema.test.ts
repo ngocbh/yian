@@ -1320,7 +1320,21 @@ describe("hasOpenSchema", () => {
     expect(hasOpenSchema(schema)).toBe(expected);
   });
 
-  test("reads only items, additionalProperties, properties, $defs, anyOf, oneOf and allOf", () => {
+  test("a schema-valued additionalProperties (a dict's) is open at any depth; a missing or false one is closed", () => {
+    const dict: JsonObject = { additionalProperties: { type: "integer" }, type: "object" };
+    expect(hasOpenSchema(dict)).toBe(true);
+    expect(hasOpenSchema({ type: "object", properties: { d: dict } })).toBe(true);
+    expect(hasOpenSchema({ type: "array", items: dict })).toBe(true);
+    expect(hasOpenSchema({ anyOf: [dict, { type: "null" }] })).toBe(true);
+    expect(hasOpenSchema({ $defs: { D: { type: "object", properties: { d: dict } } }, $ref: "#/$defs/D" })).toBe(true);
+    expect(hasOpenSchema({ type: "object", additionalProperties: dict })).toBe(true);
+    // An AGENT's record root names no `additionalProperties`; it stays closed.
+    const record: JsonObject = { properties: { a: { type: "integer" } }, required: ["a"], title: "Record", type: "object" };
+    expect(hasOpenSchema(record)).toBe(false);
+    expect(hasOpenSchema({ ...record, additionalProperties: false })).toBe(false);
+  });
+
+  test("walks only items, properties, $defs, anyOf, oneOf and allOf; an additionalProperties is open when true or a schema", () => {
     expect(hasOpenSchema({})).toBe(true);
     expect(hasOpenSchema({ $defs: { A: { type: "object", additionalProperties: true } } })).toBe(true);
     expect(hasOpenSchema({ oneOf: [{ type: "string" }, {}] })).toBe(true);

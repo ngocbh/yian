@@ -1049,7 +1049,7 @@ export class AgentDescriptor extends NodeDescriptor {
         if (!(error instanceof RangeError)) throw error;
         throw ctx.diagnostics.error(
           `node ${id}: an AGENT can't produce this \`output:\`; a model generates only str, int, float, ` +
-            "bool, date, datetime, Literal, record, union, object, Any, and list values, not `file` or " +
+            "bool, date, datetime, Literal, record, dict, union, object, Any, and list values, not `file` or " +
             "`None`. Produce the value in a CODE node.",
           { range: outputsRange, cause: error },
         );

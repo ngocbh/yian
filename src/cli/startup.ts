@@ -9,14 +9,14 @@
  */
 
 import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { knownCallTimeBaseUrls, knownCallTimeProviders } from "../compile/llm_cascade.ts";
 import { copyGraph } from "../compile/model.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
-import { loadFlow, type LoadOptions } from "../compose/loader.ts";
+import { loadFlow, type LoadOptions, type TemplateHole, type TemplateReport } from "../compose/loader.ts";
 import { hostFills } from "../compose/host_layer.ts";
 import { isPlainId, PLAIN_ID_RULE } from "../compose/template.ts";
 import { current, type Env, withEnv } from "../defaults.ts";
@@ -24,7 +24,14 @@ import { Diagnostic, reprText } from "../diagnostics.ts";
 import { AuthError } from "../llm_clients/auth/index.ts";
 import { type Connection, connectionCredentials, connectionSnapshot } from "../llm_clients/connection.ts";
 import { coerceInputs } from "../nodes/binding.ts";
-import { homeDir, isSystemError, readRegularFile, type RegularFileHead, syncFolder } from "../platform.ts";
+import {
+  homeDir,
+  isSystemError,
+  readRegularFile,
+  type RegularFileHead,
+  resolvedPath,
+  syncFolder,
+} from "../platform.ts";
 import { hostInputs, libraryRunMessage, runLogPath, runStartLlm } from "../run.ts";
 import { defaultRunId } from "../typesys/seeding.ts";
 import { printStyled, renderDiagnostic, writeEngineTrace } from "./render.ts";
@@ -179,9 +186,7 @@ export async function loadFlowFile(
 }
 
 /**
- * Load `text`, the flow file at `path`, as `yian run` and `yian check` load it: labelled with its
- * file name, its `uses:` refs and `system.paths` resolved from the file's real folder, symlinks
- * followed, as a child flow's and `yian check --root`'s are, and filled by `fills`.
+ * Load `text`, the flow file at `path`, as `yian run` loads it (`flowFileOptions`), filled by `fills`.
  *
  * @throws {LoadError} For a flow that doesn't load.
  * @throws {UsageError} As `fillOptions` does.
@@ -193,8 +198,51 @@ export async function loadFlowAt(
   env: Env,
   fills: CliFills = NO_FILLS,
 ): Promise<ComposedFlow> {
-  const searchPaths = [dirname(realpathSync(path))];
-  return loadFlow(text, { searchPaths, sourceLabel: basename(path), env, ...(await fillOptions(fills, env)) });
+  return loadFlow(text, { ...flowFileOptions(path, env), ...(await fillOptions(fills, env)) });
+}
+
+/**
+ * Return `loadFlow`'s options for the flow file at `path`, as `yian run` and `yian check` load it:
+ * labelled with its file name, its `uses:` refs and `system.paths` resolved from the file's real
+ * folder, symlinks followed, as a child flow's and `yian check --root`'s are.
+ *
+ * @throws {Error} A system error when `path` can't be resolved.
+ */
+export function flowFileOptions(path: string, env: Env): LoadOptions {
+  return { searchPaths: [dirname(realpathSync(path))], sourceLabel: basename(path), env };
+}
+
+/** Who filled a hole, as `yian check` and `check_flow` list it: a file and line, or `--fill` with no line. */
+export interface HoleFiller {
+  readonly file: string;
+  readonly line: number | null;
+}
+
+/**
+ * Return who filled `hole` of `report`, the flow file at `path` inspected as `flowFileOptions`
+ * (or a confined check) reads it, or null while it is open: `--fill` for a host's value from code;
+ * a fill text's label (`--fill-file`'s path) for one the host layer took from fill text; else the
+ * chain file that filled it (`layerPath`), at its line. A layer is told by its place in `chain`,
+ * never by its label, which may be anything.
+ */
+export function holeFiller(report: TemplateReport, hole: TemplateHole, path: string): HoleFiller | null {
+  const by = hole.filledBy;
+  if (by === null) return null;
+  if (hole.verbatim) return { file: "--fill", line: null };
+  // The host layer's other fills are fill text's, placed in the text's own lines under its label.
+  if (report.host && by.layer === 0) return { file: by.label, line: by.line };
+  return { file: layerPath(report, by.layer, path), line: by.line };
+}
+
+/**
+ * Return the path of `report`'s layer `layer`, for the flow file at `path`: `path` itself for the
+ * flow's own layer; else the chain file its label names from the flow's real folder, the folder
+ * `flowFileOptions` resolves from, relative to the working folder when `path` is relative.
+ */
+export function layerPath(report: TemplateReport, layer: number, path: string): string {
+  if (layer === (report.host ? 1 : 0)) return path;
+  const file = join(dirname(resolvedPath(path)), report.chain[layer]!);
+  return isAbsolute(path) ? file : relative(process.cwd(), file);
 }
 
 /**

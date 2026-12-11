@@ -31,6 +31,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
+import type { TemplateReport } from "../compose/loader.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits, type Diagnostic, reprText } from "../diagnostics.ts";
 import { isSystemError, leavesRoot, resolvedPath } from "../platform.ts";
@@ -39,10 +40,10 @@ import { isReportedToolError, ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
 import { shownTypeLabel } from "../typesys/types.ts";
 import { isInboxType } from "../typesys/values.ts";
-import { loadConfinedText } from "./confined_load.ts";
+import { inspectConfined, loadConfinedText } from "./confined_load.ts";
 import { unifiedDiff } from "./diff.ts";
 import { renderDiagnostic } from "./render.ts";
-import { decodeFlowText, NotUtf8Error, readFlowText } from "./startup.ts";
+import { decodeFlowText, holeFiller, NotUtf8Error, readFlowText } from "./startup.ts";
 import type { ApproveRequest } from "./terminal.ts";
 import { osReason } from "./utils.ts";
 
@@ -299,7 +300,9 @@ export async function renderedDiagnostic(diag: Diagnostic, env: Env): Promise<st
 /**
  * What `check_flow` finds of a flow: whether it loads (`ok`), and then its name, its inputs, each
  * with its type's label, and the tools left for run start, as `yian check --json` lists them; else
- * the error, as `yian check` writes it.
+ * the error, as `yian check` writes it. A flow template is ok with its holes, and no name, inputs
+ * or tools. The fields a flow template adds come last, so the ones the model reads first keep
+ * their place.
  */
 export interface FlowCheck {
   readonly ok: boolean;
@@ -307,6 +310,16 @@ export interface FlowCheck {
   readonly inputs: readonly { readonly name: string; readonly type: string }[];
   readonly run_start_tools: readonly RunStartTool[];
   readonly error: string | null;
+  /** Whether a hole is still open: a flow template, which isn't loaded. */
+  readonly template: boolean;
+  /** Each hole in name order, with the file (from the root) and line that filled it, or null while open. */
+  readonly holes: readonly { readonly name: string; readonly filled_by: FilledBy | null }[];
+}
+
+/** Where a hole was filled: a file, from the root, and a line. */
+interface FilledBy {
+  readonly file: string;
+  readonly line: number;
 }
 
 /** What `write_flow` did with a flow file: whether it `written` it at `path`, else why not. */
@@ -318,7 +331,7 @@ export interface FlowWrite {
 
 /** A `FlowCheck` of a flow that doesn't load, for `error`. */
 function failedCheck(error: string): FlowCheck {
-  return { ok: false, name: null, inputs: [], run_start_tools: [], error };
+  return { ok: false, name: null, inputs: [], run_start_tools: [], error, template: false, holes: [] };
 }
 
 /** Check `text` as the flow at `path`, confined to `root`, as `FlowCheck` says. */
@@ -333,20 +346,34 @@ async function checkedFlow(
   text: string,
   env: Env,
 ): Promise<{ check: FlowCheck; flow: ComposedFlow | null }> {
-  let flow: ComposedFlow;
+  let report: TemplateReport;
+  let flow: ComposedFlow | null;
   try {
-    flow = await loadConfinedText(root, path, text, env);
+    report = await inspectConfined(root, path, text, env);
+    flow = report.holes.some((hole) => hole.filledBy === null) ? null : await loadConfinedText(root, path, text, env);
   } catch (error) {
     if (error instanceof LoadError) {
       return { check: failedCheck(await renderedDiagnostic(error.diagnostic, env)), flow: null };
     }
     throw error;
   }
+  const holes = [...report.holes]
+    .sort((a, b) => compareCodeUnits(a.name, b.name))
+    .map((hole) => {
+      const by = holeFiller(report, hole, path);
+      // check_flow takes no fills, so a filled hole was filled by a file of the chain, at a line.
+      const filledBy = by === null ? null : { file: slashed(relative(root, by.file)), line: by.line! };
+      return { name: hole.name, filled_by: filledBy };
+    });
+  if (flow === null) {
+    const check = { ok: true, name: null, inputs: [], run_start_tools: [], error: null, template: true, holes };
+    return { check, flow };
+  }
   // A flow's `input:` entry always declares its type, so its contract is set.
   const inputs = flow.input.map((decl) => ({ name: decl.name, type: shownTypeLabel(decl.contract!.type) }));
   const tools = runStartTools(flow);
-  const check = { ok: true, name: flow.name ?? flow.compiled.flowId, inputs, run_start_tools: tools, error: null };
-  return { check, flow };
+  const name = flow.name ?? flow.compiled.flowId;
+  return { check: { ok: true, name, inputs, run_start_tools: tools, error: null, template: false, holes }, flow };
 }
 
 /** `text` cut to at most `FOCUS_BYTES` of UTF-8, between characters, with a note when it was cut. */
@@ -587,11 +614,14 @@ export function chatFileTools(host: ChatToolHost): FunctionTool[] {
       name: "check_flow",
       description:
         "Check that a flow file in the chat's folder loads, running nothing. Returns {ok, name, inputs, " +
-        "run_start_tools, error}: ok with its name, its inputs (each {name, type}) and the tools its call: " +
-        "names leave for run start (each {node, site, name, hint}: site names the call when it isn't the node " +
-        "at node, a call(...)'s site or the map or loop that runs the tool, else null; a hint {what, name} " +
-        "names a close name the flow defines, so the tool may be a typo); or not ok with " +
-        "the error. Flows it imports (uses:) and code files it references must also be inside the chat's " +
+        "run_start_tools, error, template, holes}: ok with its name, its inputs (each {name, type}) and the " +
+        "tools its call: names leave for run start (each {node, site, name, hint}: site names the call when " +
+        "it isn't the node at node, a call(...)'s site or the map or loop that runs the tool, else null; a " +
+        "hint {what, name} names a close name the flow defines, so the tool may be a typo); a flow template, " +
+        "a file with {{name}} holes still open, is ok with template true, its holes (each {name, filled_by}: " +
+        "filled_by null while open, else the {file, line} that filled it) and no name, inputs or tools; a " +
+        "filled flow lists who filled each hole the same way; or not ok with the error. Flows it imports " +
+        "(uses:) and code files it references must also be inside the chat's " +
         "folder; system.paths isn't supported. With content, checks that text as the file at path would be, " +
         "without writing it: a draft.",
       parameters: stringArguments(
@@ -610,8 +640,9 @@ export function chatFileTools(host: ChatToolHost): FunctionTool[] {
       name: "write_flow",
       description:
         "Write a flow file (.yaml, .yml) in the chat's folder, creating it (and any missing folders) or " +
-        "replacing it whole; read the file first when replacing it. The content must load (as check_flow " +
-        "checks it), and the user approves the write on their terminal first. Returns {written, path, " +
+        "replacing it whole; read the file first when replacing it. The content must pass check_flow (a " +
+        "flow template, with {{name}} holes still open, passes), and the user approves the write on their " +
+        "terminal first. Returns {written, path, " +
         "reason}: the reason says why it wasn't written; don't retry a rejected write unchanged.",
       parameters: {
         type: "object",

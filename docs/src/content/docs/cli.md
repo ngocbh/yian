@@ -124,13 +124,12 @@ yian run shared/sops/triage.yaml --fill-id acme_cli \
   tag, each name once.
 - `--fill-id` is the filled flow's id, which keys its default memory: letters, digits, `.`, `_`
   and `-`, starting with a letter or digit, at most 100 characters. It needs a fill. Without it,
-  the run takes the id of the file it fills: the flow template's, or a filling's own. Until
-  `yian memory` takes `--fill-id`, reach that memory through `yian memory list`, or with `--at`
-  and the folder the run printed when it made it.
+  the run takes the id of the file it fills: the flow template's, or a filling's own.
+  [`yian memory`](#yian-memory) names that memory with the same `--fill-id`.
 - A `--fill` name given twice, a malformed `--fill-id`, and a `--fill-file` that is larger than
   `YIAN_MAX_INCLUDE_BYTES`, isn't a regular file, can't be read, isn't UTF-8 or fills no hole are
   usage errors (exit 2). A name given twice in `--fill-file`, or in both flags, is a load error
-  (exit 1).
+  (exit 1), shown at its line in the file.
 
 The run records the fills as one more layer, which, its header included, must fit in
 `YIAN_MAX_INCLUDE_BYTES`. A resume runs with them.
@@ -355,8 +354,8 @@ compaction keeps who did what.
 | Tool | What it does |
 |---|---|
 | `list_flows`, `read_flow`, `read_docs` | Lists the flows in the folder, reads one, or reads a page of these docs |
-| `check_flow` | Loads a flow or a draft without running it, as `yian check` does |
-| `write_flow` | Writes a flow that loads, once you approve |
+| `check_flow` | Loads a flow or a draft without running it, as `yian check` does, a flow template included |
+| `write_flow` | Writes a flow that passes `check_flow`, a flow template included, once you approve |
 | `flows_start` | Starts a flow or a draft in the background, once you approve |
 | `flows_status`, `flows_wait`, `flows_answer`, `flows_message`, `flows_interrupt`, `flows_close_inbox`, `flows_stop` | Follows, answers, messages, interrupts or cancels a flow it started |
 | `flows_approve` | Approves or refuses a tool call a flow it started holds for approval. Nothing checks its approvals here, so it is always refused and asks you instead |
@@ -495,10 +494,33 @@ review.yaml: ok
 |---|---|---|
 | `FLOWS...` | paths | The flow files to check |
 | `--root` | dir | Load each flow, its `uses:` imports, its CODE files and the files it includes only from inside this folder |
+| `--fill`, `--fill-file`, `--fill-id` | | Fill one flow template, as [`yian run`](#filling-a-flow-template) does |
 | `--json` | | Print one JSON document |
 
 A flow that doesn't load prints its path and the located error on stderr, and the command exits 1.
 A [library](/flows/#library-files) is ok when every def loads.
+
+A [flow template](/flows/#flow-templates), a file with a hole still open, is ok when its YAML, its
+holes and their places, and its chain of fillings check: each file found, pins, each hole filled
+once, each name a hole. Nothing is compiled. Its open holes are listed in name order:
+
+```console
+$ yian check shared/sops/triage.yaml
+shared/sops/triage.yaml: ok, a flow template; open holes: company, llm, tools
+```
+
+A filled flow is checked in full, then each hole is listed in name order with the file and line
+that filled it, `--fill` for a `--fill` value:
+
+```console
+$ yian check acme/people/kai/sops/triage.yaml
+acme/people/kai/sops/triage.yaml: ok
+  company  acme/sops/triage.yaml:7
+  llm      acme/sops/triage.yaml:6
+  tools    acme/people/kai/sops/triage.yaml:4
+```
+
+The fill flags check one flow; with several, they are a usage error.
 
 A host or MCP tool is looked up only when a run starts, so a misspelled `call:` name loads. The
 ok line lists the tools its `call:` names leave for run start, each with its node (a `call(...)`
@@ -516,18 +538,24 @@ otherwise), a `uses:` ref loads only from the importing file's folder, resolved 
 resolves it (an absolute ref too), and a flow that sets
 `system.paths` is refused. Each `./file.ts:fn` CODE reference and each file an
 [`!include`](/agents/#prompts-in-files) reads must resolve inside `DIR` too, symlinks followed, as
-with `loadFlow`'s `codeRoot`; one outside fails with `compose.load`.
+with `loadFlow`'s `codeRoot`; one outside fails with `compose.load`. A flow template is held to the
+same rules: each file of its chain of fillings must be inside `DIR`, and a flow template that sets
+`system.paths` is refused. A `--fill-file` is input, as `--inputs` is, so `--root` doesn't
+confine it.
 
 With `--json`, `flows` holds one result per argument, in order. A flow that loads gives its `id`,
 `name`, `description`, `inputs`, each input with its `type`, `required` and `has_default`, and
 `run_start_tools`, each with its `node` path, `site`, `name` and `hint`. `site` names the call when
 it isn't the node at `node`: a `call(...)`'s site, or the `map` or `loop` that runs the tool
 (`map node 'm'`, and `node` is the map's path); otherwise it is `null`. `hint` is `{what, name}`,
-such as `{"what": "def", "name": "greet"}`, or `null` when nothing is close. A flow that doesn't
-load gives `diagnostics`:
+such as `{"what": "def", "name": "greet"}`, or `null` when nothing is close. Every ok result has
+`template` and `holes`: `holes` lists each hole in name order as `{name, filled_by}`, where
+`filled_by` is `{file, line}`, `{"file": "--fill", "line": null}` for a `--fill` value, or `null`
+while the hole is open. A flow template's result is only `path`, `ok`, `template: true` and
+`holes`. A flow that doesn't load gives `diagnostics`:
 
 ```json
-{"format":"yian.cli.v1","flows":[{"description":null,"id":"brief","inputs":[{"has_default":false,"name":"topic","required":true,"type":"str"}],"name":"brief","ok":true,"path":"brief.yaml","run_start_tools":[]}]}
+{"format":"yian.cli.v1","flows":[{"description":null,"holes":[],"id":"brief","inputs":[{"has_default":false,"name":"topic","required":true,"type":"str"}],"name":"brief","ok":true,"path":"brief.yaml","run_start_tools":[],"template":false}]}
 ```
 
 ## yian status
@@ -580,6 +608,10 @@ says what is wrong. So does a run folder named for another run, such as a copy o
 default memory of input `NAME` of the flow file `FLOW`, or with `--at PATH`, a memory's folder or
 `.db` file. A change it makes is yours: history shows it as `user` and your user name.
 
+For a flow run with `--fill-id ID`, add the same `--fill-id ID` to `FLOW NAME`; as with `yian run`,
+`FLOW` must have a hole open. A `FLOW` that is a [flow template](/flows/#flow-templates) is read,
+not filled: its id, or the `--fill-id`, and `NAME`'s type name the memory.
+
 ```sh
 yian memory list
 yian memory show answer.yaml lessons
@@ -589,6 +621,7 @@ yian memory edit --at ./memory/lessons --file notes/math.md
 yian memory erase answer.yaml lessons MEMORY.md --text 555-0100
 yian memory edit triage.yaml cases --add "Ask for the order id first." --fields '{"title": "refunds", "tags": ["billing"]}'
 yian memory reembed triage.yaml cases --embedding openai/text-embedding-3-large
+yian memory show shared/sops/triage.yaml notes --fill-id acme_cli
 ```
 
 | Command | What it does |

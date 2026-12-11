@@ -83,7 +83,8 @@ templates](https://yian.readthedocs.io/flows/#flow-templates)).
 - The filled flow runs as the outermost filling's `id`, the nearest `name`, and the outermost
   filling's own `version`: `yian run kai.yaml` runs it.
 - A flow template can't run until every hole is filled: loading one fails with
-  `compose.flow_template`, naming its open holes.
+  `compose.flow_template`, naming its open holes. `yian check` reports it as ok, with its open
+  holes, and lists who filled each hole of a filled flow.
 
 ## Node fields
 

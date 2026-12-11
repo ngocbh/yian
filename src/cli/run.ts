@@ -31,6 +31,7 @@ import { isDeepStrictEqual } from "node:util";
 import { END_ID, START_ID } from "../compile/model.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
+import { inspectTemplate, loadFlow, type TemplateReport } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkillDir, loadSkills } from "../compose/skills.ts";
 import { current, type Env } from "../defaults.ts";
 import { compareCodeUnits, Diagnostic, reprText, shellQuote } from "../diagnostics.ts";
@@ -96,7 +97,7 @@ import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
 import { McpConnectError, McpSdkMissingError, type McpServer, openTogether } from "../tools/mcp.ts";
 import { registeredTools, type ToolEntry } from "../tools/registry.ts";
-import { loadConfined } from "./confined_load.ts";
+import { confinedPath, inspectConfined, loadConfinedText, type RootFills } from "./confined_load.ts";
 import { loadMcpConfig, McpConfigError, userMcpConfig } from "./mcp_config.ts";
 import {
   accountHome,
@@ -128,8 +129,11 @@ import {
   cliLayer,
   defaultRunsDir,
   ensureProviderKeys,
+  type CliFills,
+  fillOptions,
+  flowFileOptions,
   freshLog,
-  loadFlowAt,
+  holeFiller,
   loadFlowFile,
   NotUtf8Error,
   parseKv,
@@ -1529,18 +1533,30 @@ interface CheckInput {
 }
 
 /**
- * One `yian check` result: the loaded flow's id, name, description, inputs and the tools only its
- * run supplies, or why it failed.
+ * A hole a `yian check` result lists, and who filled it: a file and line (an int, as `printJson`
+ * writes a `bigint`), `--fill` with no line, or null while open.
+ */
+interface CheckHole {
+  name: string;
+  filled_by: { file: string; line: bigint | null } | null;
+}
+
+/**
+ * One `yian check` result: a flow template's holes; the loaded flow's id, name, description,
+ * inputs, the tools only its run supplies, and its holes, each filled; or why it failed.
  */
 type CheckResult =
+  | { path: string; ok: true; template: true; holes: CheckHole[] }
   | {
       path: string;
       ok: true;
+      template: false;
       id: string | null;
       name: string | null;
       description: string | null;
       inputs: CheckInput[];
       runStart: RunStartTool[];
+      holes: CheckHole[];
     }
   | { path: string; ok: false; diagnostic: Diagnostic };
 
@@ -1576,19 +1592,43 @@ function runStartText(tools: readonly RunStartTool[]): string {
   return `; checked at run start: ${shown.join(", ")}${more}`;
 }
 
+/** Return `report`'s holes, of the flow at `path`, by name in code-unit order, with who filled each (`holeFiller`). */
+function checkHoles(report: TemplateReport, path: string): CheckHole[] {
+  const holes = [...report.holes].sort((a, b) => compareCodeUnits(a.name, b.name));
+  return holes.map((hole) => {
+    const by = holeFiller(report, hole, path);
+    const line = by?.line == null ? null : BigInt(by.line);
+    return { name: hole.name, filled_by: by === null ? null : { file: by.file, line } };
+  });
+}
+
 /**
- * Load the flow file `path` as `yian run` loads it, or confined to `root`, running nothing.
+ * Check the flow file `path` as `yian run` loads it, or confined to `root`, filled by `fills`,
+ * running nothing. Its chain is inspected first (`inspectTemplate`): a flow template, a hole still
+ * open, is ok with its holes; any other flow is loaded in full.
  *
  * A `LoadError`, a flow that isn't UTF-8 text, or one that can't be read is a failed result;
  * another error is thrown.
  */
-async function checkFlow(path: string, root: string | undefined, env: Env): Promise<CheckResult> {
-  let flow: ComposedFlow;
+async function checkFlow(
+  path: string,
+  root: string | undefined,
+  env: Env,
+  fills: RootFills,
+): Promise<CheckResult> {
+  let report: TemplateReport;
+  let flow: ComposedFlow | null;
   try {
+    // A flow outside the root is refused before it is read, as a confined load refuses it.
+    const text = readFlowText(root === undefined ? path : confinedPath(root, path));
+    const open = (inspected: TemplateReport) => inspected.holes.some((hole) => hole.filledBy === null);
     if (root === undefined) {
-      flow = await loadFlowAt(path, readFlowText(path), env);
+      const options = { ...flowFileOptions(path, env), ...fills };
+      report = await inspectTemplate(text, options);
+      flow = open(report) ? null : await loadFlow(text, options);
     } else {
-      flow = await loadConfined(root, path, new Set(), env);
+      report = await inspectConfined(root, path, text, env, fills);
+      flow = open(report) ? null : await loadConfinedText(root, path, text, env, fills);
     }
   } catch (error) {
     if (error instanceof LoadError) return { path, ok: false, diagnostic: error.diagnostic };
@@ -1599,6 +1639,9 @@ async function checkFlow(path: string, root: string | undefined, env: Env): Prom
     const diagnostic = new Diagnostic({ code: "compose.load", message: `can't read ${path}: ${reason}` });
     return { path, ok: false, diagnostic };
   }
+  const holes = checkHoles(report, path);
+  // A flow template, a hole still open, is inspected only.
+  if (flow === null) return { path, ok: true, template: true, holes };
   const inputs = flow.input.map((decl) => ({
     name: decl.name,
     // A flow's `input:` entry always declares its type, so its contract is set.
@@ -1607,7 +1650,8 @@ async function checkFlow(path: string, root: string | undefined, env: Env): Prom
     has_default: decl.hasDefault,
   }));
   const { name, description } = flow;
-  return { path, ok: true, id: flow.compiled.flowId, name, description, inputs, runStart: runStartTools(flow) };
+  const id = flow.compiled.flowId;
+  return { path, ok: true, template: false, id, name, description, inputs, runStart: runStartTools(flow), holes };
 }
 
 /**
@@ -1616,30 +1660,52 @@ async function checkFlow(path: string, root: string | undefined, env: Env): Prom
  *
  * With `root`, each flow, its `uses:` imports and its CODE references must be inside that
  * directory, a flow may not set `system.paths`, and its diagnostics are labelled with its path
- * relative to the root. As text, a loaded flow is a `<path>: ok` line on stdout, naming the tools
- * only its run supplies (`runStartText`), and a failure its `<path>:` line and diagnostic on
- * stderr, each line showing its control characters on a terminal; with `json`, one document lists
- * every result, each path as given, a loaded flow's tools as `run_start_tools`.
+ * relative to the root. The fill flags `fills` fill one flow, as `yian run`'s do; a `--fill-file`
+ * is input, never confined. As text, a flow template, a hole still open, is a `<path>: ok, a flow
+ * template; open holes: ...` line on stdout; a loaded flow is a `<path>: ok` line, naming the
+ * tools only its run supplies (`runStartText`), then a line for each hole with who filled it; and
+ * a failure its `<path>:` line and diagnostic on stderr, each line showing its control characters
+ * on a terminal. With `json`, one document lists every result, each path as given, with
+ * `template` and `holes`, a loaded flow's tools as `run_start_tools`. Holes are listed in
+ * code-unit order of their names.
+ *
+ * @throws {UsageError} For fill flags given with several flows, or that `yian run` refuses.
  */
 export async function check(
   flows: readonly string[],
-  { root, json }: { root?: string | undefined; json: boolean },
+  { root, json, ...fills }: { root?: string | undefined; json: boolean } & CliFills,
   io: CliIo,
 ): Promise<number> {
+  const filling = (fills.fill?.length ?? 0) > 0 || fills.fillFile !== undefined || fills.fillId !== undefined;
+  if (filling && flows.length !== 1) {
+    throw new UsageError("Invalid value: --fill, --fill-file and --fill-id check one flow");
+  }
+  validateFillOptions(fills);
+  const filled = await fillOptions(fills, io.env);
   const resolvedRoot = root === undefined ? undefined : realpathSync(root);
   const results: CheckResult[] = [];
-  for (const path of flows) results.push(await checkFlow(path, resolvedRoot, io.env));
+  for (const path of flows) results.push(await checkFlow(path, resolvedRoot, io.env, filled));
   if (json) {
     const documents = results.map((result) => {
       if (!result.ok) return { path: result.path, ok: false, diagnostics: [diagnosticJson(result.diagnostic)] };
+      if (result.template) return result;
       const { runStart, ...loaded } = result;
       return { ...loaded, run_start_tools: runStart };
     });
     await printJson({ flows: documents }, io.stdout);
   } else {
     for (const result of results) {
-      if (result.ok) {
+      if (result.ok && result.template) {
+        const open = result.holes.filter((hole) => hole.filled_by === null).map((hole) => hole.name);
+        const line = `${result.path}: ok, a flow template; open holes: ${open.join(", ")}`;
+        await io.stdout.write(`${showForTerminal(line, io.stdout)}\n`);
+      } else if (result.ok) {
         await io.stdout.write(`${showForTerminal(`${result.path}: ok${runStartText(result.runStart)}`, io.stdout)}\n`);
+        const width = Math.max(0, ...result.holes.map((hole) => hole.name.length));
+        for (const { name, filled_by: by } of result.holes) {
+          const where = by!.line === null ? by!.file : `${by!.file}:${by!.line}`;
+          await io.stdout.write(`${showForTerminal(`  ${name.padEnd(width)}  ${where}`, io.stdout)}\n`);
+        }
       } else {
         await printStyled(io, `${showForTerminal(result.path, io.stderr)}:`, "red");
         await renderDiagnostic(result.diagnostic, io.stderr, io.env);

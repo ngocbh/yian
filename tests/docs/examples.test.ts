@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { parseDocument } from "yaml";
 
-import { loadConfined } from "../../src/cli/confined_load.ts";
+import { loadConfinedText } from "../../src/cli/confined_load.ts";
 import { parseKv } from "../../src/cli/startup.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { LoadError } from "../../src/compose/helpers/errors.ts";
@@ -199,8 +199,9 @@ test("control-flow.md's uses: example loads confined to its page folder, but not
   if (report === undefined) throw new Error("control-flow.md has no app/report.yaml block");
   const [, path] = report;
   const page = realpathSync(join(PAGES_DIR, "control-flow.md"));
-  expect((await loadConfined(page, path, new Set(), NO_ENV)).name).toBe("report");
-  const error = await loadConfined(join(page, "app"), path, new Set(), NO_ENV).catch((e: unknown) => e);
+  const text = readFileSync(path, "utf8");
+  expect((await loadConfinedText(page, path, text, NO_ENV)).name).toBe("report");
+  const error = await loadConfinedText(join(page, "app"), path, text, NO_ENV).catch((e: unknown) => e);
   expect(error).toBeInstanceOf(LoadError);
   expect((error as LoadError).diagnostic.message).toContain("../common/clean.yaml is outside the root");
 });

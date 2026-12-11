@@ -24,6 +24,8 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 
+import { LoadError } from "../compose/helpers/errors.ts";
+import { inspectTemplate, type TemplateReport } from "../compose/loader.ts";
 import { type Env, processEnvNames } from "../defaults.ts";
 import { compareCodeUnits, Diagnostic } from "../diagnostics.ts";
 import { defaultEmbed } from "../llm_clients/factory.ts";
@@ -36,6 +38,7 @@ import { isReportedToolError } from "../tools/errors.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { type JsonObject, logJson, parseJson } from "../typesys/json.ts";
 import { isRecord } from "../typesys/index.ts";
+import { parseType, type TypeExpr } from "../typesys/types.ts";
 import { isMemoryType } from "../typesys/values.ts";
 import {
   accountHome,
@@ -48,7 +51,7 @@ import {
   projectFolder,
 } from "./memory_bind.ts";
 import { authorText, diagnosticJson, printStyled } from "./render.ts";
-import { defaultRunsDir, loadFlowFile } from "./startup.ts";
+import { checkFillId, defaultRunsDir, flowFileOptions, loadFlowFile, NotUtf8Error, readFlowText } from "./startup.ts";
 import { Terminal } from "./terminal.ts";
 import {
   atTerminal,
@@ -70,28 +73,94 @@ export interface MemoryTarget {
   readonly identity: string | null;
 }
 
+/** The memory type an input names, and whether it is optional. */
+interface MemoryTag {
+  readonly memory: string;
+  readonly nullable: boolean;
+}
+
+/**
+ * Return the memory type an input's `tag` names, as the run index reads one (`declaredMemories`):
+ * a memory type, alone or in `Optional(...)`, with whether it is optional; null for any other tag,
+ * one that doesn't parse, or none. A host's memory type isn't named here: a flow template's
+ * typedefs aren't read, and `yian memory` opens only FileMemory and VectorDBMemory.
+ */
+export function memoryTagType(tag: string | null): MemoryTag | null {
+  if (tag === null) return null;
+  let typ: TypeExpr;
+  try {
+    typ = parseType(tag);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return null;
+  }
+  let nullable = false;
+  while (typ.kind === "optional") {
+    nullable = true;
+    typ = typ.inner;
+  }
+  return typ.kind === "memory" ? Object.freeze({ memory: typ.type, nullable }) : null;
+}
+
+/**
+ * Return the id of the flow file at `path`, whether it is a flow template, and the memory type of
+ * its input `name`, or null when it has no such memory input. A flow template, a hole still open,
+ * can't load, so it is read (`inspectTemplate`): its id, and the input's tag. Any other flow is
+ * loaded, and a flow that doesn't load prints its diagnostic and gives it back.
+ */
+async function flowMemory(
+  path: string,
+  name: string,
+  io: CliIo,
+): Promise<{ flowId: string | null; template: boolean; memory: MemoryTag | null } | Diagnostic> {
+  let report: TemplateReport | null = null;
+  try {
+    report = await inspectTemplate(readFlowText(path), flowFileOptions(path, io.env));
+  } catch (error) {
+    // The load below reads the file again and says why, as it says it for any flow.
+    if (!(error instanceof LoadError || error instanceof NotUtf8Error || isSystemError(error))) throw error;
+  }
+  if (report !== null && report.holes.some((hole) => hole.filledBy === null)) {
+    const tag = report.inputs.find((input) => input.name === name)?.tag ?? null;
+    return { flowId: report.id, template: true, memory: memoryTagType(tag) };
+  }
+  const flow = await loadFlowFile(path, io, { engineTrace: false });
+  if (flow instanceof Diagnostic) return flow;
+  const typ = flow.input.find((param) => param.name === name)?.contract?.type;
+  const memory = isMemoryType(typ) ? { memory: typ.memory, nullable: typ.nullable } : null;
+  return { flowId: flow.compiled.flowId, template: false, memory };
+}
+
 /**
  * Return the memory `o` names: `flow` and `name` give that input's default memory, at its default
- * location under the home in `io.env`; `at` gives the memory in a folder, or the store a `.db`
- * path names. A store's embeddings go through `io.embed`, or `defaultEmbed` over `io.env`. Nothing
- * is opened or created. A flow that doesn't load prints its diagnostic and gives it back.
+ * location under the home in `io.env`, the flow's id taken from `fillId` when given (`yian run
+ * --fill-id`); `at` gives the memory in a folder, or the store a `.db` path names. A store's
+ * embeddings go through `io.embed`, or `defaultEmbed` over `io.env`. Nothing is opened or created.
+ * A flow template FLOW is read, not loaded (`flowMemory`). A flow that doesn't load prints its
+ * diagnostic and gives it back.
  *
- * @throws {UsageError} When neither or both forms are given, `name` is missing, the flow has no
- *   such memory input, it is Optional (it has no default) or of a type yian memory doesn't open, or
- *   `at` is empty, names a file where a folder goes (or a folder where a store goes), or a folder
- *   that can't be a memory (`checkMemoryFolder`). A leading `~/` in `at` is the home folder.
+ * @throws {UsageError} When neither or both forms are given, `name` is missing, `fillId` isn't a
+ *   plain id or comes with `at` or a FLOW with no hole open, the flow has no such memory input, it
+ *   is Optional (it has no default) or of a type yian memory doesn't open, or `at` is empty, names
+ *   a file where a folder goes (or a folder where a store goes), or a folder that can't be a memory
+ *   (`checkMemoryFolder`). A leading `~/` in `at` is the home folder.
  * @throws {RangeError} When the input has no default identity (`defaultIdentity`) or location.
  */
 export async function resolveTarget(
-  o: { flow?: string | undefined; name?: string | undefined; at?: string | undefined },
+  o: { flow?: string | undefined; name?: string | undefined; at?: string | undefined; fillId?: string | undefined },
   io: CliIo,
 ): Promise<MemoryTarget | Diagnostic> {
-  const { flow: flowPath, name, at } = o;
+  const { flow: flowPath, name, at, fillId } = o;
   if (flowPath === undefined && at === undefined) {
     throw new UsageError("Invalid value: give the memory as FLOW NAME or --at PATH");
   }
   if (flowPath !== undefined && at !== undefined) {
     throw new UsageError("Invalid value: give the memory as FLOW NAME or --at PATH, not both");
+  }
+  // As `yian run` checks it: a usage error naming the flag, never `defaultIdentity`'s message.
+  checkFillId(fillId);
+  if (at !== undefined && fillId !== undefined) {
+    throw new UsageError("Invalid value: --fill-id names the memory of FLOW NAME, not of --at");
   }
   const embed = io.embed ?? defaultEmbed(io.env);
   const home = homeDir(io.env);
@@ -120,10 +189,14 @@ export async function resolveTarget(
     return { memory, location: memory.root, identity: null };
   }
   if (name === undefined) throw new UsageError("Missing argument 'NAME'.");
-  const flow = await loadFlowFile(flowPath!, io, { engineTrace: false });
-  if (flow instanceof Diagnostic) return flow;
-  const typ = flow.input.find((param) => param.name === name)?.contract?.type;
-  if (!isMemoryType(typ)) throw new UsageError(`Invalid value: the flow has no memory input \`${name}\``);
+  const found = await flowMemory(flowPath!, name, io);
+  if (found instanceof Diagnostic) return found;
+  // `yian run --fill-id` needs a fill, and a fill a hole open: no such run has this flow's id.
+  if (fillId !== undefined && !found.template) {
+    throw new UsageError("Invalid value: --fill-id names a filled flow template's memory, and FLOW has no hole open");
+  }
+  const typ = found.memory;
+  if (typ === null) throw new UsageError(`Invalid value: the flow has no memory input \`${name}\``);
   if (typ.nullable) {
     throw new UsageError(
       `Invalid value: \`${name}\` is Optional, so it has no default memory; name its folder or store with --at`,
@@ -133,7 +206,7 @@ export async function resolveTarget(
     throw new UsageError(`Invalid value: \`${name}\` is a ${typ.memory}, which yian memory doesn't open`);
   }
   // yian memory names a memory with --at, not --memory.
-  const identity = defaultIdentity(projectFolder(flowPath!), flow.compiled.flowId, name, false);
+  const identity = defaultIdentity(projectFolder(flowPath!), fillId ?? found.flowId, name, false);
   const location = defaultLocation(home, identity, typ.memory);
   const memory =
     typ.memory === "FileMemory"
@@ -307,7 +380,8 @@ async function onMemory(command: ParsedArgs, io: CliIo, named: Named, body: Memo
   const json = options["json"] === true;
   let session: MemorySession | null = null;
   try {
-    const target = await resolveTarget({ ...named, at: options["at"] as string | undefined }, io);
+    const at = options["at"] as string | undefined;
+    const target = await resolveTarget({ ...named, at, fillId: options["fill-id"] as string | undefined }, io);
     if (target instanceof Diagnostic) {
       if (json) await printJson({ error: diagnosticJson(target) }, io.stdout);
       return 1;

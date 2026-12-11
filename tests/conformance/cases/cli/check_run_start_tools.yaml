@@ -37,3 +37,5 @@ expect:
             site: node 'o' input 'x' call(gret)
             name: gret
             hint: {what: def, name: greet}
+        template: false
+        holes: []

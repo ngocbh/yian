@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import {
   type ChatToolHost,
@@ -30,6 +31,8 @@ import {
   ToolRefused,
 } from "../../src/cli/chat_tools.ts";
 import type { ApproveRequest } from "../../src/cli/terminal.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
+import { runFlow } from "../../src/run.ts";
 import { ToolContext } from "../../src/tools/context.ts";
 import { isReportedToolError } from "../../src/tools/errors.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
@@ -293,7 +296,21 @@ describe("read_flow", () => {
 });
 
 /** What check_flow says of `parentFlow`'s flow `main`, which takes `n`. */
-const MAIN_CHECK = { ok: true, name: "main", inputs: [{ name: "n", type: "int" }], run_start_tools: [], error: null };
+const MAIN_CHECK = {
+  ok: true,
+  name: "main",
+  inputs: [{ name: "n", type: "int" }],
+  run_start_tools: [],
+  error: null,
+  template: false,
+  holes: [],
+};
+
+/** A flow template with two holes, `who` before `greeting` in the file. */
+const GREET2 = 'id: greet2\nname: greet2\nnodes:\n  v: !str "{{who}}, {{greeting}}"\noutput: ${v.output}\n';
+
+/** A flow template with one hole, `who`. */
+const GREET = 'id: greet\nname: greet\nnodes:\n  v: !str "Hello {{who}}"\noutput: ${v.output}\n';
 
 describe("check_flow", () => {
   test("a flow that loads is ok, with its name and inputs", async () => {
@@ -366,6 +383,55 @@ describe("check_flow", () => {
     expect(bad).toContain("a.yaml");
     expect(existsSync(join(root, "draft.yaml"))).toBe(false);
     expect(readFileSync(join(root, "sub", "a.yaml"), "utf8")).toBe("id: a\n");
+  });
+
+  test("a flow template is ok, with its holes in name order, and no name, inputs or tools", async () => {
+    writeFileSync(join(root, "greet2.yaml"), GREET2);
+    expect(await call("check_flow", { path: "greet2.yaml" })).toEqual({
+      ok: true,
+      name: null,
+      inputs: [],
+      run_start_tools: [],
+      error: null,
+      template: true,
+      holes: [
+        { name: "greeting", filled_by: null },
+        { name: "who", filled_by: null },
+      ],
+    });
+  });
+
+  test("a filled flow's check lists who filled each hole, each file from the chat's folder", async () => {
+    writeFileSync(join(root, "sub", "greet2.yaml"), GREET2);
+    writeFileSync(join(root, "sub", "half.yaml"), "id: half\ntemplate: ./greet2\nfill:\n  greeting: Hi\n");
+    writeFileSync(join(root, "ada.yaml"), "id: ada\ntemplate: ./sub/half\nfill:\n  who: Ada\n");
+    expect(((await call("check_flow", { path: "ada.yaml" })) as FlowCheck).holes).toEqual([
+      { name: "greeting", filled_by: { file: "sub/half.yaml", line: 4 } },
+      { name: "who", filled_by: { file: "ada.yaml", line: 4 } },
+    ]);
+  });
+
+  test("a chain file whose label is the flow's own is named by its place in the chain", async () => {
+    // From root/sub, `sub/half.yaml` names root/sub/sub/half.yaml, a file the flow's own label also names.
+    mkdirSync(join(root, "sub", "sub"), { recursive: true });
+    writeFileSync(join(root, "sub", "greet2.yaml"), GREET2);
+    writeFileSync(join(root, "sub", "sub", "half.yaml"), "id: mid\ntemplate: ../greet2\nfill:\n  who: Mid\n");
+    writeFileSync(join(root, "sub", "half.yaml"), "id: top\ntemplate: ./sub/half\nfill:\n  greeting: Hi\n");
+    expect(((await call("check_flow", { path: "sub/half.yaml" })) as FlowCheck).holes).toEqual([
+      { name: "greeting", filled_by: { file: "sub/half.yaml", line: 4 } },
+      { name: "who", filled_by: { file: "sub/sub/half.yaml", line: 4 } },
+    ]);
+  });
+
+  test("a flow template that sets system.paths is refused, as a flow is", async () => {
+    writeFileSync(join(root, "paths.yaml"), `system:\n  paths: [lib]\n${GREET}`);
+    const text = await failed(call("check_flow", { path: "paths.yaml" }));
+    expect(text).toContain("system.paths is not supported when loading confined to a folder");
+  });
+
+  test("the tool's description names the new fields, last", () => {
+    const description = chatFileTools(host()).find((each) => each.name === "check_flow")!.description;
+    expect(description).toContain("{ok, name, inputs, run_start_tools, error, template, holes}");
   });
 
   test("content is held to the same paths and size as a file", async () => {
@@ -454,6 +520,14 @@ function approving(answer: string | null, during: () => void = () => {}) {
 }
 
 describe("write_flow", () => {
+  test("a flow template passes check_flow, so an approved one is written", async () => {
+    const { chatHost } = approving("Approve");
+    expect(await call("write_flow", { path: "g.yaml", content: GREET }, chatHost)).toEqual({ written: true, path: "g.yaml", reason: null });
+    expect(readFileSync(join(root, "g.yaml"), "utf8")).toBe(GREET);
+    const description = chatFileTools(host()).find((each) => each.name === "write_flow")!.description;
+    expect(description).toContain("a flow template, with {{name}} holes still open, passes");
+  });
+
   test("content that doesn't load is not written, with its diagnostic, and never asks", async () => {
     const { chatHost, requests } = approving("Approve");
     const result = (await call("write_flow", { path: "a.yaml", content: "id: [\n" }, chatHost)) as FlowWrite;
@@ -728,5 +802,68 @@ describe("arguments and the root", () => {
       expect(isReportedToolError(error)).toBe(true);
       expect(error.message).toStartWith(`the chat's folder ${root} can't be used: `);
     }
+  });
+});
+
+/** `author_flow.yaml`'s typedefs, so the flow below types check_flow's result as the bundled author flow does. */
+const AUTHOR_TYPEDEFS = (
+  // Its tags are yian's, so YAML's warnings about them are off.
+  parseYaml(readFileSync(new URL("../../src/cli/flows/author_flow.yaml", import.meta.url), "utf8"), { logLevel: "error" }) as {
+    typedefs: Record<string, unknown>;
+  }
+).typedefs;
+
+/** A flow that calls check_flow on `path` with `output: !Check`, as `author_flow.yaml`'s `checked` node does. */
+const CHECKED = [
+  "id: checked",
+  "name: checked",
+  "input:",
+  "  path: !str",
+  "typedefs:",
+  ...stringifyYaml(AUTHOR_TYPEDEFS).trimEnd().split("\n").map((line) => `  ${line}`),
+  "nodes:",
+  "  c:",
+  "    kind: call",
+  "    call: check_flow",
+  "    input:",
+  "      path: ${input.path}",
+  "    output: !Check",
+  "output: ${c.output}",
+  "",
+].join("\n");
+
+describe("check_flow through author_flow.yaml's Check record", () => {
+  /** Run `CHECKED` on `path` with the chat's real check_flow tool. */
+  async function checked(path: string) {
+    const tool = chatFileTools(host()).find((each) => each.name === "check_flow")!;
+    const flow = await loadFlow(CHECKED, { env: NO_ENV });
+    const result = await runFlow(flow, { path }, { env: NO_ENV, numWorkers: 0, tools: { check_flow: tool } });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    return result.output as Record<string, unknown>;
+  }
+
+  test("a plain flow's check fits the record", async () => {
+    writeFileSync(join(root, "f.yaml"), FLOW);
+    expect((await checked("f.yaml"))["template"]).toBe(false);
+  });
+
+  test("a flow template's check fits the record", async () => {
+    writeFileSync(join(root, "greet.yaml"), GREET);
+    expect(await checked("greet.yaml")).toEqual({
+      ok: true,
+      name: null,
+      inputs: [],
+      run_start_tools: [],
+      error: null,
+      template: true,
+      holes: [{ name: "who", filled_by: null }],
+    });
+  });
+
+  test("a filled flow's check fits it too, a hole filled by file and line", async () => {
+    writeFileSync(join(root, "greet.yaml"), GREET);
+    writeFileSync(join(root, "ada.yaml"), "id: ada\ntemplate: ./greet\nfill:\n  who: Ada\n");
+    // The run's output is yian values: `line` is the int `4n`.
+    expect((await checked("ada.yaml"))["holes"]).toEqual([{ name: "who", filled_by: { file: "ada.yaml", line: 4n } }]);
   });
 });

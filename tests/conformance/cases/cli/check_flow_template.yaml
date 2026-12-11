@@ -1,0 +1,39 @@
+# A flow template is ok with its holes, none filled; a filling that fills them all is checked in
+# full, each hole with the file and line that filled it, in name order.
+kind: cli
+files:
+  greet.yaml: |
+    id: greet
+    name: greet
+    nodes:
+      msg: !str "{{who}}, {{greeting}}"
+    output: ${msg.output}
+  ada.yaml: |
+    id: ada
+    template: ./greet
+    fill:
+      who: Ada
+      greeting: Hi
+args: [check, --json, greet.yaml, ada.yaml]
+expect:
+  exit: 0
+  json:
+    format: yian.cli.v1
+    flows:
+      - path: greet.yaml
+        ok: true
+        template: true
+        holes:
+          - {name: greeting, filled_by: null}
+          - {name: who, filled_by: null}
+      - path: ada.yaml
+        ok: true
+        id: ada
+        name: greet
+        description: null
+        inputs: []
+        run_start_tools: []
+        template: false
+        holes:
+          - {name: greeting, filled_by: {file: ada.yaml, line: 5}}
+          - {name: who, filled_by: {file: ada.yaml, line: 4}}

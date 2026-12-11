@@ -4,15 +4,34 @@
  * (`defaultRunLogPath`).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
-import { cliLayer, defaultRunLogPath, freshLog, loadFlowFile, preflightKeys } from "../../src/cli/startup.ts";
+import {
+  cliLayer,
+  defaultRunLogPath,
+  flowFileOptions,
+  freshLog,
+  holeFiller,
+  loadFlowFile,
+  preflightKeys,
+} from "../../src/cli/startup.ts";
 import { type CliIo, CommandEnv } from "../../src/cli/utils.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
-import { loadFlow } from "../../src/compose/loader.ts";
+import { inspectTemplate, type LoadOptions, loadFlow } from "../../src/compose/loader.ts";
 import { Diagnostic } from "../../src/diagnostics.ts";
 import { AuthError } from "../../src/llm_clients/auth/index.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
@@ -235,5 +254,68 @@ describe("freshLog", () => {
     expect({ path: fresh.path, runDir: fresh.runDir }).toEqual({ path: "p", runDir: null });
     expect(fresh.runId).not.toBe("");
     expect(existsSync(join(tmp, ".yian"))).toBe(false);
+  });
+});
+
+describe("holeFiller", () => {
+  /** A flow template with two holes, `who` before `n`. */
+  const GREET2 = 'id: g\nname: g\nnodes:\n  v: !str "{{who}} {{n}}"\noutput: ${v.output}\n';
+
+  /** Who filled each hole of the flow file at `path`, inspected as `yian check` inspects it, by name. */
+  async function fillers(path: string, options: LoadOptions = {}) {
+    const real = realpathSync(tmp);
+    const report = await inspectTemplate(readFileSync(path, "utf8"), { ...flowFileOptions(path, NO_ENV), ...options });
+    const shown = report.holes.map((hole) => [hole.name, holeFiller(report, hole, path)]);
+    return JSON.parse(JSON.stringify(shown).replaceAll(real, "<tmp>"));
+  }
+
+  test("a chain file whose label is the flow's own is told apart by its place in the chain", async () => {
+    // The flow's own label is `a/x.yaml` (from tmp); the file it fills, `a/a/x.yaml`, is `a/x.yaml` from `a/`.
+    mkdirSync(join(tmp, "a/a"), { recursive: true });
+    writeFileSync(join(tmp, "a/base.yaml"), GREET2);
+    writeFileSync(join(tmp, "a/a/x.yaml"), "id: mid\ntemplate: ../base\nfill:\n  who: Mid\n");
+    writeFileSync(join(tmp, "a/x.yaml"), "id: top\ntemplate: ./a/x\nfill:\n  n: Top\n");
+    const report = await inspectTemplate(readFileSync(join(tmp, "a/x.yaml"), "utf8"), {
+      sourceLabel: "a/x.yaml",
+      baseDir: join(tmp, "a"),
+      env: NO_ENV,
+    });
+    expect(report.chain.slice(0, 2)).toEqual(["a/x.yaml", "a/x.yaml"]);
+    const path = join(realpathSync(tmp), "a/x.yaml");
+    expect(report.holes.map((hole) => holeFiller(report, hole, path))).toEqual([
+      { file: join(realpathSync(tmp), "a/a/x.yaml"), line: 4 },
+      { file: path, line: 4 },
+    ]);
+  });
+
+  test("a host's value from code is --fill, and fill text labelled <fill> is still the fill text", async () => {
+    writeFileSync(join(tmp, "g.yaml"), GREET2);
+    const fillText = { text: "# Acme\nn: two\n", label: "<fill>" };
+    expect(await fillers(join(tmp, "g.yaml"), { fill: { who: "Ada" }, fillText })).toEqual([
+      ["who", { file: "--fill", line: null }],
+      ["n", { file: "<fill>", line: 2 }],
+    ]);
+  });
+
+  test("a flow file reached through a symlink names its chain from its real folder", async () => {
+    mkdirSync(join(tmp, "real/a"), { recursive: true });
+    mkdirSync(join(tmp, "real/b"));
+    writeFileSync(join(tmp, "real/b/greet2.yaml"), GREET2);
+    writeFileSync(join(tmp, "real/b/mid.yaml"), "id: mid\ntemplate: ./greet2\nfill:\n  n: two\n");
+    writeFileSync(join(tmp, "real/a/top.yaml"), "id: top\ntemplate: ../b/mid\nfill:\n  who: Ada\n");
+    mkdirSync(join(tmp, "links"));
+    symlinkSync(join(tmp, "real/a/top.yaml"), join(tmp, "links/top.yaml"));
+    expect(await fillers(join(tmp, "links/top.yaml"))).toEqual([
+      ["who", { file: "<tmp>/links/top.yaml", line: 4 }],
+      ["n", { file: "<tmp>/real/b/mid.yaml", line: 4 }],
+    ]);
+  });
+
+  test("an open hole has no filler", async () => {
+    writeFileSync(join(tmp, "g.yaml"), GREET2);
+    expect(await fillers(join(tmp, "g.yaml"))).toEqual([
+      ["who", null],
+      ["n", null],
+    ]);
   });
 });

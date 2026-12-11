@@ -34,7 +34,7 @@ flowchart LR
 | `index.ts` | The package root: what a host needs to load, run and extend a flow |
 | `run.ts` | The run boundary: `runFlow`, `advance`, `inspectRun`, and the host calls on a log (`send`, `complete`, `close`, `withdraw`, `interrupt`, `cancel`) |
 | `run_entry.ts` | The `yian/run` entry: every name `run.ts`, the input checks, the child-flow toolkit and the label checks export, re-exported by name |
-| `flow_inputs.ts` | A flow's inputs before a run: their JSON Schema (`inputSchema`), `runFlow`'s check of them with no log and no run (`checkInputs`), which takes them as the run does and binds them with START's binder, and the memory tools the flow and its child flows can call on each memory input (`memoryUses`) |
+| `flow_inputs.ts` | A flow's inputs before a run: their JSON Schema (`inputSchema`), `runFlow`'s check of them with no log and no run (`checkInputs`), which takes them as the run does and binds them with START's binder, the user messages in them signed by who gave them (`signInputs`), through the walk of their declared types `child_flows.ts` signs a start's inputs and an answer with, and the memory tools the flow and its child flows can call on each memory input (`memoryUses`) |
 | `child_flows.ts` | The child flows runs start and own: their driver (`ChildFlows`), which takes what its host decides through hooks; an owner's hold on its children (`ChildFlowOwner`); the tool group its model drives them with (`childFlows`), whose `start` asks its host which flow a call names and whether it may start; and a child's status as that model reads it (`shownStatus`, `childEvent`) |
 | `compose/` | The YAML loader: source reading (`source/`, `parse/`), desugaring, per-kind node builders (`nodes/`), edges and validation |
 | `compile/` | The compiled flow, its validation, growth (`expand.ts`), origins and the fingerprint |
@@ -44,7 +44,7 @@ flowchart LR
 | `typesys/` | Typed values, the type language, the variable pool, the JSON codec, the plain shapes a memory value records (`memory.ts`), and how values and throws cross a worker thread (`crossing.ts`) |
 | `diagnostics.ts` | Failures, diagnostics and the closed list of failure codes (`FAILURE_CODES`) |
 | `confusables.ts` | Unicode's confusables (UTS #39), which `tests/fixtures/confusables.py` generates and `labels.ts` compares labels by |
-| `labels.ts` | The checks of the labels that name who speaks, which the child-flow toolkit refuses labels by and a host checks its own names with before a run: a label alone (`labelRefusal`), two labels that read alike (`labelsAlike`), and each label of a list that reads as an earlier one (`labelClashes`) |
+| `labels.ts` | The checks of the labels that name who speaks, which the child-flow toolkit refuses labels by and a host checks its own names with before a run: a label alone (`labelRefusal`, and `checkedLabel`, which throws for one), two labels that read alike (`labelsAlike`), and each label of a list that reads as an earlier one (`labelClashes`) |
 | `events.ts` | The observer events a run emits |
 | `defaults.ts` | Every default and limit, each overridable by a `YIAN_*` variable; an internal wait no one needs to tune, such as the 1 s the CLI waits for the run index's lock, stays in its module |
 | `llm/` | Provider-neutral messages, wire protocols, the HTTP transport and structured output |

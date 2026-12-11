@@ -70,7 +70,7 @@ import {
   SigningRefused,
   signedRefusal,
 } from "./flow_inputs.ts";
-import { labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
+import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
 import type { ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
@@ -974,20 +974,6 @@ export function shownStatus(status: ChildStatus): Record<string, unknown> {
   if (note !== undefined) shown["note"] = cutStatusText(note);
   if (more.length > 0) shown["not_shown"] = `${more.join(" and ")}; the run's log has all`;
   return shown;
-}
-
-/**
- * `label` once it may sign what `what` names: when `labelRefusal` doesn't refuse it.
- *
- * @throws {TypeError} When `label` isn't a string.
- * @throws {RangeError} When it is refused.
- */
-function checkedLabel(label: unknown, what: string): string {
-  if (typeof label !== "string") throw new YianTypeError(`${what} must be a non-empty string`);
-  const refusal = labelRefusal(label);
-  if (refusal?.code === "empty") throw new YianRangeError(`${what} must be a non-empty string`);
-  if (refusal !== null) throw new YianRangeError(`${what} ${reprText(label)} ${refusal.reason}`);
-  return label;
 }
 
 /**

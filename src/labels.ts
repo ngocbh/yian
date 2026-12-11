@@ -4,12 +4,15 @@
  * read as it looks, or reads as a label only yian gives (`labelRefusal`). Two labels clash when
  * they read alike (`labelsAlike`): after NFKC normalization and case folding, or by their skeletons
  * in Unicode's confusables (UTS #39). `labelClashes` finds each label of a list that reads as an
- * earlier one, in linear time.
+ * earlier one, in linear time. `checkedLabel` throws for a label refused alone, as yian refuses one
+ * a host gives it.
  *
- * Knows about: Unicode's confusables.
+ * Knows about: Unicode's confusables, and yian's errors and how they quote text.
  */
 
 import { CONFUSABLES } from "./confusables.ts";
+import { reprText } from "./diagnostics.ts";
+import { YianRangeError, YianTypeError } from "./typesys/errors.ts";
 
 /** Why yian refuses a label alone (`labelRefusal`). */
 export type LabelRefusalCode =
@@ -122,6 +125,20 @@ export function labelRefusal(label: string): LabelRefusal | null {
     return refused("child", "reads as a child run's (<flow> r<n>)");
   }
   return null;
+}
+
+/**
+ * `label` once it may sign what `what` names: when `labelRefusal` doesn't refuse it.
+ *
+ * @throws {TypeError} When `label` isn't a string.
+ * @throws {RangeError} When it is refused.
+ */
+export function checkedLabel(label: unknown, what: string): string {
+  if (typeof label !== "string") throw new YianTypeError(`${what} must be a non-empty string`);
+  const refusal = labelRefusal(label);
+  if (refusal?.code === "empty") throw new YianRangeError(`${what} must be a non-empty string`);
+  if (refusal !== null) throw new YianRangeError(`${what} ${reprText(label)} ${refusal.reason}`);
+  return label;
 }
 
 /** The first form (`LabelForm`) in which `label` and `other` read alike, or `null` for none. */

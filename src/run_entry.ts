@@ -45,6 +45,10 @@ export {
   inputSchema,
   type MemoryUse,
   memoryUses,
+  signInputs,
+  type SignInputsOptions,
+  type SigningRefusal,
+  SigningRefused,
 } from "./flow_inputs.ts";
 
 export {

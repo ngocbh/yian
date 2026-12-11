@@ -1,7 +1,8 @@
 /**
  * A flow's inputs as a host sees them before it starts a run: their JSON Schema (`inputSchema`),
  * `runFlow`'s check of a run's inputs made with no log and no run (`checkInputs`), so a host can
- * refuse a bad start before it makes anything of its own, and the memory tools the flow can call on
+ * refuse a bad start before it makes anything of its own, the inputs a model gave with each user
+ * message in them signed by who gave them (`signInputs`), and the memory tools the flow can call on
  * each memory input (`memoryUses`), so a host can hold a flow to its own policy on a memory.
  *
  * `checkInputs` takes the inputs as `runFlow` takes them (`boundaryInputs`), checks the memory
@@ -11,9 +12,10 @@
  *
  * The user messages a model passes a run, in its inputs or in an answer, are signed by who passed
  * them, or refused (`SigningRefused`), by one walk of their declared types (`inputsSignedBy`,
- * `signedAs`), which the child-flow driver uses.
+ * `signedAs`), which `signInputs` and the child-flow driver share.
  *
- * Knows about: compile, compose, defaults, diagnostics, memory, nodes, run, runtime and typesys.
+ * Knows about: compile, compose, defaults, diagnostics, labels, memory, nodes, run, runtime and
+ * typesys.
  */
 
 import { localTypes, poolDeclaredTypes } from "./compile/declared_types.ts";
@@ -21,8 +23,9 @@ import { type Flow, nodeChildren, nodesWithFlowInputs } from "./compile/model.ts
 import { directReferencePathParts } from "./compile/output_contracts.ts";
 import { ComposedFlow } from "./compose/build/pipeline.ts";
 import { memoryGrantTools, memoryTypeTools } from "./compose/helpers/memory.ts";
-import { type Env, processEnv, withEnv } from "./defaults.ts";
+import { current, type Env, processEnv, withEnv } from "./defaults.ts";
 import { compareCodeUnits, reprText } from "./diagnostics.ts";
+import { checkedLabel } from "./labels.ts";
 import type { MemoryContract } from "./memory/base.ts";
 import { FileMemory } from "./memory/file.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
@@ -82,6 +85,17 @@ export interface CheckInputsOptions {
    * Default `false`.
    */
   memoriesBoundLater?: boolean;
+}
+
+/** `signInputs` options. */
+export interface SignInputsOptions {
+  /** Who gave the inputs: the label each user message in them is signed with, one `labelRefusal` takes. */
+  author: string;
+  /**
+   * The environment whose `YIAN_*` values the walk reads: the `env` the run gets, so it reads as many
+   * levels as the run takes.
+   */
+  env?: Env | null;
 }
 
 /**
@@ -227,6 +241,36 @@ export async function checkInputs(
     }
     return { ok: true, inputs: checked };
   });
+}
+
+/**
+ * Return `inputs`, which a run of `flow` is to start with, as a new record with each user message in
+ * them signed by `options.author`, as a child flow's start signs its owner's model's (`ChildFlows`).
+ * Call it on inputs a model gave, before `checkInputs` and `runFlow`: unsigned, a user message there
+ * reaches the flow's agents as their own user's.
+ *
+ * Each input is read through its declared type. A user `Message` with no author is signed where the
+ * type allows an author, and a `{role: user, text}` message becomes a signed `Message` where the type
+ * takes one. Any other user message the type takes is refused, and so is a message of either role,
+ * in any input, that carries an author or an action part. An input `flow` doesn't declare, inputs
+ * that aren't a record and a memory input's instance come back as given, for the run to refuse or
+ * bind. No more levels are read than the run takes.
+ *
+ * @param options See `SignInputsOptions`.
+ * @throws SigningRefused For a message refused, with its `code` and its `path` in `inputs`.
+ * @throws TypeError when `flow` isn't a `ComposedFlow`, or the author isn't a string.
+ * @throws RangeError when `flow` is a library, or `labelRefusal` refuses the author.
+ * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
+ */
+export function signInputs(
+  flow: ComposedFlow,
+  inputs: Readonly<Record<string, unknown>>,
+  options: SignInputsOptions,
+): Record<string, unknown> {
+  checkFlow(flow, "signInputs");
+  const author = checkedLabel(options.author, "an author");
+  const levels = withEnv(options.env ?? processEnv, () => current().maxValueNesting);
+  return inputsSignedBy(flow, inputs, author, levels) as Record<string, unknown>;
 }
 
 /**

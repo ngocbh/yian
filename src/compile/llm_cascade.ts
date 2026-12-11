@@ -175,8 +175,9 @@ class RunInputs {
    * `k`'s contract type, then its fields, as `poolDeclaredTypes` types `input.<k>`.
    */
   readonly declared: DeclaredTypes = (names) => {
-    if (names[0] !== "input" || names.length < 2) return null;
-    return declaredAt(this.params.get(names[1]!)?.contract?.type ?? null, names.slice(2));
+    const [root, name, ...fields] = names;
+    if (root !== "input" || name === undefined) return null;
+    return declaredAt(this.params.get(name)?.contract?.type ?? null, fields);
   };
 
   /** Hold `flow`'s declared inputs and the supplied values, none checked yet. */

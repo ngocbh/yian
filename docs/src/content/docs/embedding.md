@@ -1250,7 +1250,12 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   yian opens it for the run and closes it after, unless you opened it yourself with
   `await server.open()`. It needs the optional peer package `@modelcontextprotocol/client`. An
   interrupt cancels a waiting call on the server, and the model reads `McpCallInterrupted` as its
-  result.
+  result. On Linux and macOS, if your process dies, even by SIGKILL, a watcher started beside a
+  stdio server gives it 2 s to exit, then sends its process group SIGTERM and, 2 s later, SIGKILL.
+  The watcher needs `/bin/sh` (without it, yian warns once and the server runs unwatched) and
+  `sleep` in `/usr/bin` or `/bin` for its waits. It can't reach a process the server started in
+  its own session or process group. Once the server exits by itself, its watcher goes too, so what
+  it left in its group isn't watched.
 - **Skills.** `loadSkills(defaultSkillRoots())` reads the Claude Code and Codex skill folders
   into the `Map` that `skills` takes.
 

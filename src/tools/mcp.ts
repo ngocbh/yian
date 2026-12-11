@@ -17,6 +17,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
+import type { Socket } from "node:net";
 import type { Writable } from "node:stream";
 
 import type * as Sdk from "@modelcontextprotocol/client";
@@ -26,7 +27,7 @@ import { reprText } from "../diagnostics.ts";
 import { scrub } from "../llm/auth.ts";
 import { encodeBody } from "../llm/body.ts";
 import { parseReceivedJson, receivedBound, scrubError } from "../llm/errors.ts";
-import { LOOPBACK_HOSTS, RedirectError, safeFetch, VERSION } from "../platform.ts";
+import { LOOPBACK_HOSTS, processWarn, RedirectError, safeFetch, VERSION } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import {
@@ -1629,6 +1630,43 @@ function oneDecimal(bytes: number, unit: number): string {
 const STDERR_KEEP_CHARS = 16 * 1024;
 const STDERR_LINES = 20;
 
+/**
+ * The script of a stdio server's watcher, run by `sh` with only `PATH` set, in its own process
+ * group; `$1` is the server's process group. It reads the lifeline, fd 3, whose other end only the
+ * host holds. A `close` line means the host ended the group, or the server exited by itself: it
+ * exits. The lifeline's end means the host died, even by SIGKILL: it runs close's sequence, giving
+ * the server 2 s to exit, as its stdin ended too, then sending the group SIGTERM and, 2 s later,
+ * SIGKILL. It polls the group each second, stops once it's gone, and checks it just before each
+ * signal, as its id may be reused. It ignores the signals a terminal sends. One line, so `ps` shows
+ * it whole.
+ */
+const WATCH_SCRIPT = [
+  "g=$1",
+  'grace() { i=0; while [ "$i" -lt 2 ] && kill -0 -"$g" 2>/dev/null; do command -p sleep 1; i=$((i + 1)); done; }',
+  "trap '' HUP INT QUIT USR1 USR2 ALRM",
+  'while IFS= read -r line <&3; do if [ "$line" = close ]; then exit 0; fi; done',
+  "grace",
+  'kill -0 -"$g" 2>/dev/null || exit 0',
+  'kill -TERM -"$g" 2>/dev/null',
+  "grace",
+  'kill -0 -"$g" 2>/dev/null || exit 0',
+  'kill -KILL -"$g" 2>/dev/null',
+].join("; ");
+
+/** Whether this process warned that a stdio server runs without its watcher. */
+let watchWarned = false;
+
+/** Warn, once per process, that a stdio server runs without its watcher, and `why`. */
+function watchLost(why: string): void {
+  if (!watchWarned) processWarn(`a stdio MCP server may outlive this process if it crashes: ${why}`);
+  watchWarned = true;
+}
+
+/** Forget that this process warned of a server without its watcher, so it warns again; for tests. */
+export function forgetWatchWarning(): void {
+  watchWarned = false;
+}
+
 /** The options of `StdioTransport`. */
 export interface StdioTransportOptions {
   /** The executable to start. */
@@ -1648,13 +1686,17 @@ export interface StdioTransportOptions {
   onOverflow?: (why: string) => void;
   /** The MCP SDK's `getDefaultEnvironment()`, the base of the server's environment. */
   defaultEnv: Readonly<Record<string, string>>;
+  /** The shell that runs the server's watcher (`WATCH_SCRIPT`); `/bin/sh` when absent. */
+  watchShell?: string;
 }
 
 /**
  * The stdio transport yian gives the MCP SDK client: it starts the server in its own process
  * group, writes and reads newline-delimited JSON-RPC with exact big ints, keeps the tail of the
  * server's stderr, and on close ends the whole group, so a wrapper (`npx`, `uvx`) leaves no
- * grandchildren behind. It has the SDK `Transport` shape without naming the SDK's types.
+ * grandchildren behind. Off Windows a watcher it starts beside the server ends the group should
+ * this process die, even by SIGKILL (`WATCH_SCRIPT`). It has the SDK `Transport` shape without
+ * naming the SDK's types.
  */
 export class StdioTransport {
   /** Called once when the server is gone: it exited, its stdout ended, or `close()` ran. */
@@ -1685,6 +1727,10 @@ export class StdioTransport {
   private closing: Promise<void> | undefined;
   /** Settles on stdin's next `drain` or `close`; every send waiting on a full pipe shares it. */
   private drained: Promise<void> | undefined;
+  /** This process's end of the watcher's lifeline, while the watcher watches. */
+  private lifeline: Socket | undefined;
+  /** Whether the watcher was told to exit or is gone; no watcher starts after. */
+  private unwatched = false;
   private readonly settled: Promise<void>;
   private settle!: () => void;
 
@@ -1744,6 +1790,7 @@ export class StdioTransport {
       let spawned = false;
       child.once("spawn", () => {
         spawned = true;
+        if (process.platform !== "win32" && !this.unwatched) this.watch(child.pid!);
         resolve();
       });
       child.on("error", (error) => {
@@ -1759,6 +1806,8 @@ export class StdioTransport {
         if (!this.closed) {
           this.exitCode = code;
           this.exitSignal = signal;
+          // It exited by itself: its watcher goes, and `close()` ends what it left in its group.
+          this.unwatch();
         }
         this.end();
       });
@@ -1779,6 +1828,54 @@ export class StdioTransport {
         this.checkEnded();
       });
     });
+  }
+
+  /**
+   * Start the watcher of the server's process group `group`, in its own group with a fixed
+   * environment, so neither the server's signals nor its env reach it; neither it nor its
+   * lifeline keeps this process alive. When it can't run, the server runs without it.
+   */
+  private watch(group: number): void {
+    const shell = this.options.watchShell ?? "/bin/sh";
+    let watcher: ChildProcess;
+    try {
+      // No `sh -p`: busybox ash refuses it, and with this fixed env there is nothing for it to guard.
+      watcher = spawn(shell, ["-c", WATCH_SCRIPT, "yian-mcp-watch", String(group)], {
+        cwd: "/",
+        env: { PATH: "/usr/bin:/bin" },
+        stdio: ["ignore", "ignore", "ignore", "pipe"],
+        detached: true,
+      });
+    } catch (error) {
+      // Bun may throw here where Node emits `error`.
+      return watchLost(`its watcher didn't start (${(error as Error).message})`);
+    }
+    // Bun has no lifeline for a watcher that didn't start, and emits `error`.
+    const lifeline = (watcher.stdio[3] ?? undefined) as Socket | undefined;
+    this.lifeline = lifeline;
+    const gone = (why: string) => {
+      if (this.unwatched) return;
+      this.unwatched = true;
+      this.lifeline = undefined;
+      lifeline?.destroy();
+      watchLost(why);
+    };
+    watcher.once("error", (error) => gone(`its watcher didn't start (${error.message})`));
+    watcher.once("exit", (code, signal) => {
+      const why = signal === null ? `exited (code ${code}); is ${shell} a POSIX shell?` : `was killed by ${signal}`;
+      gone(`its watcher ${why}`);
+    });
+    watcher.unref();
+    lifeline?.on("error", () => {});
+    lifeline?.unref();
+  }
+
+  /** Tell the watcher to exit without signalling the group, which is gone or ends by other means. */
+  private unwatch(): void {
+    this.unwatched = true;
+    const lifeline = this.lifeline;
+    this.lifeline = undefined;
+    lifeline?.end("close\n", () => lifeline.destroy());
   }
 
   /** Write `message` as one line; reject when closed or the write fails. */
@@ -1854,6 +1951,8 @@ export class StdioTransport {
       while (signalGroup(pid, 0) && Date.now() < deadline) await sleep(50);
       signalGroup(pid, "SIGKILL");
     }
+    // Only now: should this process die while closing, the watcher ends the group.
+    this.unwatch();
     await within(exit, 1000);
     // Let `onclose` fire with the stderr tail settled.
     await within(this.settled, 500);

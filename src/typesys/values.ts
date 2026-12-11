@@ -2313,16 +2313,16 @@ export function hasFile(typ: Type): boolean {
  * Whether every non-null value of `typ` holds a file, an inbox handle or a memory value, a value
  * that isn't plain JSON, so none is an `Any` value. An `Inbox(T)` and a memory always count.
  *
- * A list counts when its element is a non-nullable type that requires a file: the empty list
- * is shared by every list type and is not counted as a shared value. A record counts when a
- * required, non-nullable field requires a file; a union when every member does. Load treats
- * such a type as disjoint from `Any`, although a `file` slot reads a file's JSON form (an
- * `Any` value) at runtime, where load can't tell.
+ * A list or dict counts when its element is a non-nullable type that requires a file: the empty
+ * list or dict is shared by every list or dict type and is not counted as a shared value. A
+ * record counts when a required, non-nullable field requires a file; a union when every member
+ * does. Load treats such a type as disjoint from `Any`, although a `file` slot reads a file's JSON
+ * form (an `Any` value) at runtime, where load can't tell.
  */
 export function requiresFile(typ: Type): boolean {
   if (typ.kind === ValueKind.FILE || typ.kind === ValueKind.INBOX || typ.kind === ValueKind.MEMORY) return true;
   if (typ.members !== undefined) return typ.members.every(requiresFile);
-  if (isListKind(typ.kind)) {
+  if (isListKind(typ.kind) || isDictType(typ)) {
     const element = typ.element;
     return element !== undefined && !element.nullable && requiresFile(element);
   }

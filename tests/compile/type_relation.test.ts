@@ -183,9 +183,17 @@ test.each<[string, string, TypeRelation]>([
   },
 );
 
-/** Types no typedef spells: an inferred record that may omit its non-null field `a`. */
+/**
+ * Types no typedef spells: an inferred record that may omit its non-null field `a`, and one that
+ * requires its nullable field `a`, as a template's record does.
+ */
 const HAND_BUILT: Readonly<Record<string, Type>> = {
   "{a?: str}": new Type({ kind: ValueKind.OBJECT, fields: new Map([["a", t("str")]]), required: new Set() }),
+  "{a: Optional(str)}": new Type({
+    kind: ValueKind.OBJECT,
+    fields: new Map([["a", t("Optional(str)")]]),
+    required: new Set(["a"]),
+  }),
 };
 
 test.each<[string, string, TypeRelation]>([
@@ -194,9 +202,14 @@ test.each<[string, string, TypeRelation]>([
   ["dict(str, Optional(int))", "dict(str, int)", "narrower"],
   // Only the empty dict is shared, and it is not overlap.
   ["dict(str, int)", "dict(str, str)", "disjoint"],
+  // As for list items, values that share only null are not overlap.
+  ["dict(str, Optional(str))", "dict(str, Optional(int))", "disjoint"],
   ["dict(str, int)", "object", "fits"],
   ["object", "dict(str, int)", "narrower"],
-  ["dict(str, file)", "Any", "narrower"],
+  // Every non-empty value holds a file, as for `list(file)`.
+  ["dict(str, file)", "Any", "disjoint"],
+  ["Any", "dict(str, file)", "disjoint"],
+  ["dict(str, Optional(file))", "Any", "narrower"],
   ["dict(str, int)", "Any", "fits"],
   ["Any", "dict(str, int)", "narrower"],
   ["Optional(dict(str, int))", "dict(str, int)", "narrower"],
@@ -209,12 +222,17 @@ test.each<[string, string, TypeRelation]>([
   ["ABStr", "dict(str, int)", "disjoint"],
   // Every field is disjoint from the value type, so only `{}` is shared.
   ["{a?: str}", "dict(str, int)", "disjoint"],
+  // As for record fields, both sides may hold null at `a`.
+  ["{a: Optional(str)}", "dict(str, Optional(int))", "narrower"],
+  ["AOptStr", "dict(str, Optional(int))", "narrower"],
+  ["dict(str, Optional(int))", "AOptStr", "narrower"],
   ["dict(str, int)", "A", "narrower"],
   ["dict(str, int)", "AB", "narrower"],
   ["dict(str, int)", "AStr", "disjoint"],
   // No field of the record can hold an int, so only `{}` is shared.
   ["dict(str, int)", "AOptStr", "disjoint"],
-  ["dict(str, int)", "Empty", "disjoint"],
+  // `{}` is the record's only value, as it is for `object` into `{}`.
+  ["dict(str, int)", "Empty", "narrower"],
   ["list(int)", "dict(str, int)", "disjoint"],
   ["dict(str, int)", "list(int)", "disjoint"],
   ["dict(str, int)", "int", "disjoint"],

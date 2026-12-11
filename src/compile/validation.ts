@@ -330,8 +330,10 @@ function relateUnion(inferred: Type, declared: Type): TypeRelation {
  * A dict reads as a record whose every key is an optional field of its value type. Plain `object`
  * holds every dict and a dict only some objects. Otherwise each key both sides may hold relates
  * its two value types, and a key one side requires must share a value. A dict may hold any key,
- * so it fits a dict only. The empty object, which a dict shares with every dict and every record
- * that requires no field, is not overlap, as the empty list isn't.
+ * so it fits a dict only. Two dicts' values relate as list items do, while a record's field and a
+ * dict's values share `null` when both may hold it, as two records' fields do. The empty object a
+ * dict shares with another dict, or with a record that has fields but requires none, is not
+ * overlap, as the empty list isn't; it is a field-less record's only value, so that one counts.
  */
 function relateDict(inferred: Type, declared: Type): TypeRelation {
   if (inferred.kind !== ValueKind.OBJECT || declared.kind !== ValueKind.OBJECT) return "disjoint";
@@ -341,20 +343,17 @@ function relateDict(inferred: Type, declared: Type): TypeRelation {
   let keys: [required: boolean, relation: TypeRelation][];
   if (isDictType(inferred) && isDictType(declared)) {
     keys = [[false, typeRelation(inferred.element, declared.element)]];
-  } else if (isDictType(declared)) {
-    keys = [...inferred.fields!].map(([name, field]) => [
-      inferred.required?.has(name) === true,
-      typeRelation(field, declared.element),
-    ]);
   } else {
-    keys = [...declared.fields!].map(([name, field]) => [
-      declared.required?.has(name) === true,
-      typeRelation(inferred.element!, field),
-    ]);
+    const [record, value] = isDictType(declared) ? [inferred, declared.element] : [declared, inferred.element!];
+    keys = [...record.fields!].map(([name, field]) => {
+      const relation = record === inferred ? typeRelation(field, value) : typeRelation(value, field);
+      const bothNone = relation === "disjoint" && acceptsNone(field) && acceptsNone(value);
+      return [record.required?.has(name) === true, bothNone ? "narrower" : relation];
+    });
   }
   if (keys.some(([required, relation]) => required && relation === "disjoint")) return "disjoint";
   if (isDictType(declared) && keys.every(([, relation]) => relation === "fits")) return "fits";
-  if (keys.every(([, relation]) => relation === "disjoint")) return "disjoint";
+  if (keys.length > 0 && keys.every(([, relation]) => relation === "disjoint")) return "disjoint";
   return "narrower";
 }
 

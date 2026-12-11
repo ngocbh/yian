@@ -587,6 +587,20 @@ const placeModel = (closed: boolean) =>
     { output: STR },
   );
 
+test("a dict into a closed object with no properties starts, and the tool takes an empty one", async () => {
+  const closedEmpty = placeOrder(
+    { order: { type: "object", properties: {}, additionalProperties: false } },
+    (args) => `placed ${JSON.stringify(args.order)}`,
+    { output: STR },
+  );
+  const source = RECORD_FLOW.replace("!Order", "!dict(str;int)");
+
+  const result = await run(source, { order: {} }, { tools: { place_order: closedEmpty } });
+
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(result.output).toBe("placed {}");
+});
+
 /** A JSON Schema tool taking an int `qty` and nothing else. */
 const jsonSchemaTool = placeOrder({ qty: INT }, (args) => `placed ${args.qty}`, { additionalProperties: false });
 

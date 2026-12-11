@@ -377,13 +377,17 @@ test("text from an unproven source is not converted at the child start", async (
   expect(result.failure!.message).toContain('"3" does not match declared type int');
 });
 
-/** A CALL binding its `child` def's `t: !<type>` to CODE node `p`'s output, declared `source`. */
-function producedFlow(type: string, source: string): string {
+/**
+ * A CALL binding its `child` def's `t: !<type>` to CODE node `p`'s output, declared `source`, as
+ * `binding` (default the bare reference).
+ */
+function producedFlow(type: string, source: string, binding = "${p.output}"): string {
   return `id: p
 name: p
 typedefs:
   R:
     a: int
+  E: {}
 defs:
   child:
     input:
@@ -405,7 +409,7 @@ nodes:
     kind: call
     call: child
     input:
-      t: \${p.output}
+      t: ${binding}
 output: \${c.output}
 `;
 }
@@ -416,6 +420,7 @@ test.each([
   ["dict(str;int)", "{a: str}", `child expects 'dict(str,int)', source is '{"a":str}'`],
   ["dict(str;int)", "object", "child expects 'dict(str,int)', source is 'object'"],
   ["R", "dict(str, int)", `child expects '{"a":int}', source is 'dict(str,int)'`],
+  ["E", "dict(str, int)", "child expects '{}', source is 'dict(str,int)'"],
 ])("a %s child input refuses a %s source", (type, source, expected) => {
   expect(loadError(() => assembleText(producedFlow(type, source))).message).toContain(expected);
 });
@@ -426,6 +431,11 @@ test.each([
   ["object", "dict(str, int)"],
 ])("a %s child input takes a %s source", (type, source) => {
   expect(assembleText(producedFlow(type, source)).flow.compiled.nodes.has("c")).toBe(true);
+});
+
+test("a dict tagged as a field-less record loads, since the empty dict is that record's value", () => {
+  const text = producedFlow("E", "dict(str, int)", "!E ${p.output}");
+  expect(assembleText(text).flow.compiled.nodes.has("c")).toBe(true);
 });
 
 /** A CALL passing the top-level flow's `int`, `float` and `bool` inputs on to its child. */

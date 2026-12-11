@@ -640,4 +640,10 @@ describe("records", () => {
   ])("%s of a dict or an int at load (%#)", (name, typ, error) => {
     expect(builtinArgumentError(name, 0, typ)).toBe(error);
   });
+
+  test("len takes a dict only as a dict-typed operand", () => {
+    const D = dictType(Type.scalar(ValueKind.INTEGER));
+    expect(builtinArgumentError("len", 0, D, true)).toBeNull();
+    expect(builtinArgumentError("upper", 0, D, true)).toBe("upper() takes str, got dict(str,int)");
+  });
 });

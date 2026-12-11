@@ -15,8 +15,9 @@
  * `builtinFieldErrors` rejects a field read on a builtin whose result type is known
  * (`upper(x).f` reads a field of text), the same way, and `builtinArgumentErrors` an argument of a
  * kind the builtin never takes (`upper(n)` with `n` an int), and `subscriptErrors` a subscript of a
- * value that is no list or text (`r[0]` of a record), and `fieldReadErrors` a field read after a
- * subscript or parentheses that the base's type rules out (`xs[0].k` of a list of texts).
+ * value that is no list or text (`r[0]` of a record) or a dict's key that is never text (`d[0]`,
+ * `0 in d`), and `fieldReadErrors` a field read after a subscript or parentheses that the base's
+ * type rules out (`xs[0].k` of a list of texts).
  *
  * Given the types of the references an expression reads, a positional argument or a keyword field
  * whose inferred type is disjoint from the declared one is an error too. A narrower or unproven
@@ -40,6 +41,8 @@ import {
   argumentTypes,
   constructorShapeError,
   inferExprType,
+  isDictOperand,
+  isNamedOperand,
   ISINSTANCE,
   splitReference,
   stepsText,
@@ -175,7 +178,7 @@ export function builtinArgumentErrors(
     bound.forEach((arg, index) => {
       if (!(arg instanceof Tree || arg instanceof Token)) return;
       const typ = argumentType(arg, refType, typeFn ?? (() => null));
-      const error = typ === null ? null : builtinArgumentError(name, index, typ);
+      const error = typ === null ? null : builtinArgumentError(name, index, typ, isDictOperand(arg, () => typ));
       if (error !== null) errors.push(error);
     });
   }
@@ -185,7 +188,9 @@ export function builtinArgumentErrors(
 /**
  * Return why each subscript in one expression can never succeed: a base whose type is never a
  * list or a text (a record keeps its fields, read with a dot), or an index or slice bound whose
- * type is never an int. A part of unknown type is left to the evaluation.
+ * type is never an int. A dict-typed operand (`isDictOperand`) takes a key instead, in `d[key]` and
+ * `key in d`, so a key whose type is never text is refused, and so is a slice. A part of unknown
+ * type is left to the evaluation.
  *
  * @param tree A parsed `${...}` interior or condition.
  * @param refType Resolves a reference path to its proven type; `null` (the default) types only
@@ -200,24 +205,44 @@ export function subscriptErrors(
 ): string[] {
   if (!(tree instanceof Tree)) return [];
   const errors: string[] = [];
+  const typeOf = (node: ExprNode) => argumentType(node, refType, typeFn ?? (() => null));
   const kindsOf = (node: ExprNode) => {
     if (node instanceof Tree && node.data === "omitted") return null;
-    const typ = argumentType(node, refType, typeFn ?? (() => null));
+    const typ = typeOf(node);
     return typ === null ? null : { kinds: valueKinds(typ), label: canonicalTypeLabel(typ) };
   };
+  const keyError = (key: ExprNode) => {
+    const found = kindsOf(key);
+    if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("str")) {
+      errors.push(`a dict's keys are text; got ${found.label}`);
+    }
+  };
   for (const node of iterSubtreesTopdown(tree)) {
+    if ((node.data === "compare_in" || node.data === "compare_notin") && isDictOperand(node.children[2]!, typeOf)) {
+      keyError(node.children[0]!);
+    }
     if (node.data !== "subscript") continue;
     const [base, part] = node.children as [ExprNode, Tree];
-    const doing = part.data === "index" ? "indexing" : "slicing";
-    const baseKinds = kindsOf(base);
-    if (baseKinds?.kinds && baseKinds.kinds.size > 0 && !baseKinds.kinds.has("list") && !baseKinds.kinds.has("str")) {
-      const hint = baseKinds.kinds.has("record") ? "; read a record's field with a dot, as in `r.name`" : "";
-      errors.push(`${doing} takes a list or text, got ${baseKinds.label}${hint}`);
+    const index = part.data === "index";
+    const baseType = typeOf(base);
+    if (isDictOperand(base, () => baseType)) {
+      if (index) keyError(part.children[0]!);
+      else errors.push(`slicing takes a list or text, got ${canonicalTypeLabel(baseType!)}`);
+      continue;
     }
+    const baseKinds = baseType === null ? null : valueKinds(baseType);
+    if (baseKinds && baseKinds.size > 0 && !baseKinds.has("list") && !baseKinds.has("str")) {
+      const hint = baseKinds.has("record") ? "; read a record's field with a dot, as in `r.name`" : "";
+      const label = canonicalTypeLabel(baseType!);
+      errors.push(`${index ? "indexing" : "slicing"} takes a list or text, got ${label}${hint}`);
+    }
+    // A reference whose type isn't known here, as in a condition, may be a dict, keyed by text.
+    const mayBeDict = index && baseType === null && isNamedOperand(base);
     for (const bound of part.children) {
       const found = kindsOf(bound);
+      if (mayBeDict && found?.kinds?.has("str")) continue;
       if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("int") && !found.kinds.has("bool")) {
-        errors.push(`${part.data === "index" ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
+        errors.push(`${index ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
       }
     }
   }

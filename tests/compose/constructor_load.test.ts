@@ -524,6 +524,11 @@ describe("a field read after a subscript or parentheses is checked by its base's
     ],
     ["${(input.m).a.k}", "${input.m.a.k} reads field 'k' of input.m.a, which may be null; write input.m.a?.k"],
     ["${(input.m).a?.nope}", "reference ${input.m.a?.nope} reads unknown field 'nope' on record"],
+    [
+      '${input.m["a"].k}',
+      "${input.m[...].k} reads field 'k' of input.m[...], which may be null; write input.m[...]?.k",
+    ],
+    ['${input.m["a"]?.nope}', "reference ${input.m[...]?.nope} reads unknown field 'nope' on record"],
   ])("%s", (binding, message) => {
     const error = loadError(() => loadedNodes(typedConsumer(binding)));
     expect(error.message).toContain(`node 'c' input 'x' from: ${message}`);
@@ -557,8 +562,12 @@ describe("a subscript of a kind it never takes is a load error", () => {
       'indexing takes a list or text, got {"k":int}; read a record\'s field with a dot, as in `r.name`',
     ],
     ["${input.n[1:]}", "slicing takes a list or text, got int"],
+    ["${input.m[0]}", "a dict's keys are text; got int(0..0)"],
+    ["${input.m[input.n]}", "a dict's keys are text; got int"],
+    ["${1 in input.m}", "a dict's keys are text; got int(1..1)"],
+    ["${input.m[1:]}", 'slicing takes a list or text, got dict(str,{"k":int})'],
     [
-      "${input.m[0]}",
+      "${(input.m if true else input.m)[0]}",
       'indexing takes a list or text, got dict(str,{"k":int}); read a record\'s field with a dot, as in `r.name`',
     ],
     ['${input.xs["a"]}', "an index takes int, got Literal(a)"],
@@ -568,7 +577,18 @@ describe("a subscript of a kind it never takes is a load error", () => {
     expect(error.message).toBe(`flow has expressions that can never succeed:\n  node 'c' input 'x' from: ${message}`);
   });
 
-  test.each(["${input.xs[0]}", "${input.s[-1]}", "${input.s[1:]}", "${input.any[0]}", "${input.xs[input.n]}"])(
+  test.each([
+    "${input.xs[0]}",
+    "${input.s[-1]}",
+    "${input.s[1:]}",
+    "${input.any[0]}",
+    "${input.xs[input.n]}",
+    '${input.m["first-name"]?.k}',
+    "${input.m[input.s]}",
+    '${"a" in input.m}',
+    "${len(input.m)}",
+    "${1 in input.rec}",
+  ])(
     "%s loads",
     (binding) => {
       expect(() => loadedNodes(typedConsumer(binding))).not.toThrow();
@@ -586,7 +606,7 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     ["${split(input.s, sep=input.n)}", "split() takes str for sep, got int"],
     ["${int(input.xs)}", "int() takes str, int, float or bool, got list(str)"],
     ["${len(5)}", "len() takes str or list, got int(5..5)"],
-    ["${len(input.m)}", 'len() takes str or list, got dict(str,{"k":int})'],
+    ["${len(input.m if true else input.m)}", 'len() takes str or list, got dict(str,{"k":int})'],
     ["${keys(5)}", "keys() takes a record, got int(5..5)"],
     ['${round("2.5")}', 'round() takes a number, got Literal("2.5")'],
   ])("%s", (binding, message) => {
@@ -612,6 +632,13 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", 'upper(5) == "5"');
     const error = loadError(() => loadedNodes(text));
     expect(error.message).toBe("case node 'route' cases[0].when: upper() takes str, got int(5..5)");
+  });
+
+  test("in a condition, a text index loads on a reference, which may be a dict, and on nothing else", () => {
+    expect(() => loadedNodes(CASE_FLOW.replace("Buy(d.output).conviction > 0.4", 'd.output["k"] > 0.4'))).not.toThrow();
+    const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", '(d.output if true else 1)["k"] > 0.4');
+    const message = "case node 'route' cases[0].when: an index takes int, got Literal(k)";
+    expect(loadError(() => loadedNodes(text)).message).toBe(message);
   });
 });
 

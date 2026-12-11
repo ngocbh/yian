@@ -22,6 +22,7 @@ import { isExactly, sameItems, ValueContract } from "../../nodes/contracts.ts";
 import type { TypeRegistry } from "../../typesys/types.ts";
 import {
   canonicalUnionOrder,
+  isPlainObject,
   Type,
   TypeCheckError,
   typeEquals,
@@ -966,8 +967,7 @@ function factLabel(fact: Fact | null, fallback: Type | null, registry: TypeRegis
 
 /** Whether every value fits `typ`'s kind: `Any`, or a plain `object`. */
 function isOpen(typ: Type): boolean {
-  if (typ.kind === ValueKind.ANY) return true;
-  return typ.kind === ValueKind.OBJECT && typ.fields === undefined && typ.members === undefined;
+  return typ.kind === ValueKind.ANY || isPlainObject(typ);
 }
 
 /** The check that is always true when `literal` can never be true, if it needs it false. */

@@ -1,0 +1,34 @@
+# A spliced dict holds messages only when its values may be text, as `role` and `text` are.
+kind: load
+flow: |
+  id: chat
+  name: chat
+  typedefs:
+    Msg:
+      role: Literal(user, assistant)
+      text: str
+  input:
+    history: !dict(str;int)
+    message: !str
+  nodes:
+    reply:
+      kind: agent
+      input:
+        history: ${input.history}
+        message: ${input.message}
+      output: !str
+      system_prompt: You are a helpful conversational assistant.
+      prompt:
+        - ${history}
+        - user: ${message}
+  output: ${reply.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: |-
+        flow has unresolved references:
+          node 'reply' prompt[0]: ${history} is `dict(str,int)`, which can't hold messages; splice a `Message`, a record with `role` and `text: str`, or a list of them
+      frames:
+      - label: flow.yaml
+        range: [19, 9, 19, 19]

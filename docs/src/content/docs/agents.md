@@ -226,8 +226,8 @@ results), so a chat loop can append them to its history, and a `case` can route 
 ## Structured output
 
 An `output:` of `!str` or `!Optional(str)` keeps the reply as free text. Any other type, such as
-a record (`{name: !str, score: !int}`), a list, a number or a `Literal(...)`, asks the model for a
-value of that type and checks the reply against it.
+a record (`{name: !str, score: !int}`), a list, a dict, a number or a `Literal(...)`, asks the model
+for a value of that type and checks the reply against it.
 
 <!-- yian-test {"replies": ["{\"name\": \"Ada\", \"score\": 9}"]} -->
 
@@ -260,6 +260,9 @@ $ yian run extract.yaml --input text="Ada loved the new release."
   `agent.output_invalid`, or with `agent.output_truncated` when the provider cut the last reply
   off at the output token limit.
 - An `int` takes a whole number the model writes as a float, such as `2.0`.
+- A `dict(str, V)` asks for an object with any keys, and checks each value as a `V`. Strict
+  schema modes can't take it, as they can't take `object` or `Any`, so on Azure, OpenAI's
+  Responses API and Anthropic with thinking it goes as a tool that isn't strict.
 - A record reply keeps only the fields its type declares, and drops any other field without a
   correction. A [union](/types/#unions) member is stricter: a field it, or a record inside it,
   doesn't declare gets a correction and another try.

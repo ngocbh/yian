@@ -170,6 +170,34 @@ test("resume compares a recorded config holding a float", async () => {
   expect(result.status, result.failure?.message).toBe("succeeded");
 });
 
+test("a call time value reads an absent optional field as null, and resume agrees", async () => {
+  const text = `id: f
+name: f
+typedefs:
+  R: {a: Optional(str), t: Optional(float)}
+llm_config: {provider: openai, openai: {temperature: '\${pick.output.t :- 0.5}'}}
+nodes:
+  pick: {kind: code, output: !R, code: "return {}"}
+  chat:
+    kind: agent
+    prompt: Go.
+    llm_config: {model: !str '\${pick.output.a :- "gpt-fallback"}'}
+output: \${chat.output}
+`;
+  const log = fresh("optional.jsonl");
+  await crashAfter(await throughStep(text, "chat", ["ok"]), () => run(text, { log }));
+  const { models } = fakeModel();
+  const result = await resume(text, log, { models });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const [first, second] = steps(log);
+  expect(first).toEqual(second!);
+  expect([first!["effective_llm_config"]["model"], first!["effective_llm_config"]["openai"]]).toEqual([
+    "gpt-fallback",
+    { temperature: 0.5 },
+  ]);
+  expect(models.configs.map((config) => config["model"])).toEqual(["gpt-fallback"]);
+});
+
 test("resume refuses a recorded config that differs", async () => {
   const log = await crashedInChat();
   const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");

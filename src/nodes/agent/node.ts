@@ -74,7 +74,7 @@ import {
   type SteerInbox,
   type WaitResultOptions,
 } from "../base.ts";
-import { applyDefaults, BindingError, copyValue, type ReservedBinder, resolveSource, sourceOrigin } from "../binding.ts";
+import { applyDefaults, BindingError, copyValue, type ReservedReads, resolveSource, sourceOrigin } from "../binding.ts";
 import {
   acceptsNull,
   Binding,
@@ -602,9 +602,10 @@ export class AgentNode extends Node {
    * call.
    *
    * The steer inbox binding (`__steer_inbox`) resolves through `options.bind` (else against
-   * `pool`) to the inbox's name. The node and own-flow `llm_config` layers resolve against `pool`,
-   * merge over the base run start recorded, and are checked as run start checks a static agent's
-   * config (`callTimeConfig`). Nothing is rendered or sent to a model first.
+   * `pool` with `options.declared`) to the inbox's name. The node and own-flow `llm_config` layers
+   * resolve against `pool` with `options.declared`, merge over the base run start recorded, and
+   * are checked as run start checks a static agent's config (`callTimeConfig`). Nothing is
+   * rendered or sent to a model first.
    * `options.bind` is unused for the config: the bound value is the resolved config, not the values
    * it was read from.
    *
@@ -625,8 +626,9 @@ export class AgentNode extends Node {
   override bindReserved(
     nodeWiring: ReadonlyMap<string, unknown>,
     pool: VariablePool,
-    options: { bind?: ReservedBinder | null } = {},
+    options: ReservedReads = {},
   ): Record<string, unknown> {
+    const { bind = null, declared = null } = options;
     const reserved: Record<string, unknown> = {};
     if (this.steerInbox) {
       if (!nodeWiring.has(STEER_INBOX_KEY)) {
@@ -643,11 +645,10 @@ export class AgentNode extends Node {
         }
         return name;
       };
-      const { bind = null } = options;
       reserved[STEER_INBOX_KEY] =
-        bind === null ? normalize(resolveSource(source, pool)) : bind(STEER_INBOX_KEY, source, normalize);
+        bind === null ? normalize(resolveSource(source, pool, { declared })) : bind(STEER_INBOX_KEY, source, normalize);
     }
-    const memories = bindMemoryGrants(this.id, this.memoryGrants(), "tools", nodeWiring, pool, options.bind ?? null);
+    const memories = bindMemoryGrants(this.id, this.memoryGrants(), "tools", nodeWiring, pool, options);
     Object.assign(reserved, memories);
     if (this.callTime === null) return reserved;
     const template = nodeWiring.get(LLM_CONFIG_KEY);
@@ -657,6 +658,7 @@ export class AgentNode extends Node {
     reserved[LLM_CONFIG_KEY] = callTimeConfig(template, pool, this.callTime, {
       label: this.llmConfigLabel,
       credentials: this.hostCredentials,
+      declared,
     });
     return reserved;
   }

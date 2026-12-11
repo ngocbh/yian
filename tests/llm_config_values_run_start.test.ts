@@ -673,3 +673,39 @@ test("a block value out of bounds names the field once", async () => {
     /^node 'chat' llm_config\.openai\.temperature: Input should be less than or equal to 2$/,
   );
 });
+
+const OPTIONAL_FIELD = `id: f
+name: f
+typedefs:
+  R: {a: Optional(str)}
+input:
+  r: !R
+llm_config: FLOW
+nodes:
+  chat:
+    kind: agent
+    prompt: Go.
+    llm_config: NODE
+output: \${chat.output}
+`;
+
+const optionalField = (node: string, flow = "{provider: openai}") =>
+  OPTIONAL_FIELD.replace("NODE", node).replace("FLOW", flow);
+
+test.each([
+  ["node", optionalField("{model: !str '${input.r.a :- \"gpt-node\"}'}"), "gpt-node"],
+  ["flow", optionalField("{}", "{provider: openai, model: !str '${input.r.a :- \"gpt-flow\"}'}"), "gpt-flow"],
+])("an absent optional field a %s value reads is null, as a node input's read is", async (_layer, text, model) => {
+  const log = fresh("run.jsonl");
+  const result = await run(text, { r: {} }, { log });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(modelsOf(log)).toEqual({ chat: ["openai", model] });
+});
+
+test("an absent optional field read bare breaks the value's tag", async () => {
+  await failsBeforeAnyNode(
+    optionalField("{model: !str '${input.r.a}'}"),
+    { r: {} },
+    /^node 'chat' llm_config\.model: null does not match declared type str$/,
+  );
+});

@@ -25,7 +25,7 @@ import { YianTypeError } from "../../typesys/errors.ts";
 import type { VariablePool } from "../../typesys/pool.ts";
 import { isList, type Value, valueRepr } from "../../typesys/values.ts";
 import { Grow, type NodeCaps, NodeKind } from "../base.ts";
-import { BindingError, rejectInvalidBinding, type ReservedBinder, resolveSource, sourceOrigin } from "../binding.ts";
+import { BindingError, rejectInvalidBinding, type ReservedReads, resolveSource, sourceOrigin } from "../binding.ts";
 import { ChildFlowNode } from "../child_flow.ts";
 import { bindingSource, type Parameter } from "../contracts.ts";
 
@@ -84,8 +84,8 @@ export class MapNode extends ChildFlowNode {
   /**
    * Pre-resolve the MAP `over` source into the list `run` maps over.
    *
-   * Returns `{over: <list>}`: the `over` source rides `nodeWiring.get("over")`, evaluated against
-   * `pool`.
+   * Returns `{over: <list>}`: the `over` source rides `nodeWiring.get("over")`, evaluated through
+   * `options.bind`, else against `pool` with `options.declared`.
    *
    * @throws Error when the wiring has no `over` source.
    * @throws BindingError classified `contract.input` when the source resolves to `null` or a
@@ -95,9 +95,9 @@ export class MapNode extends ChildFlowNode {
   override bindReserved(
     nodeWiring: ReadonlyMap<string, unknown>,
     pool: VariablePool,
-    options: { bind?: ReservedBinder | null } = {},
+    options: ReservedReads = {},
   ): Record<string, unknown> {
-    const { bind = null } = options;
+    const { bind = null, declared = null } = options;
     if (!nodeWiring.has("over")) throw new Error(`MAP node ${reprText(this.id)} has no \`over\` wiring`);
     const overSrc = nodeWiring.get("over");
     const origin = sourceOrigin(overSrc);
@@ -111,7 +111,8 @@ export class MapNode extends ChildFlowNode {
       rejectInvalidBinding(items, label, origin);
       return items;
     };
-    const items = bind === null ? validate(resolveSource(overSrc, pool)) : bind("over", overSrc, validate);
+    const items =
+      bind === null ? validate(resolveSource(overSrc, pool, { declared })) : bind("over", overSrc, validate);
     return { over: items };
   }
 

@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { END_ID, START_ID } from "../../src/compile/model.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import { processEnv } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import { RunSucceeded } from "../../src/events.ts";
@@ -41,9 +42,9 @@ import {
 import { LoopNode } from "../../src/nodes/loop/node.ts";
 import { MapNode } from "../../src/nodes/map/node.ts";
 import { virtualScheduler } from "../../src/platform.ts";
-import { EvaluationFailure, evalNode } from "../../src/runtime/eval_node.ts";
+import { bindStarted, EvaluationFailure, evalNode } from "../../src/runtime/eval_node.ts";
 import { VariablePool } from "../../src/typesys/pool.ts";
-import { Type, type Value, ValueKind } from "../../src/typesys/values.ts";
+import { InboxRef, MemoryRef, Type, type Value, ValueKind } from "../../src/typesys/values.ts";
 import { drive, engine, FuncNode, graph, NO_ENV, nodeFlow, rejected, thrownBy as thrown } from "../helpers/run_state_fixtures.ts";
 import { YianRangeError, YianTypeError } from "../../src/typesys/errors.ts";
 
@@ -306,6 +307,83 @@ test("map over not a list message is byte identical through the evaluator", asyn
 
     expect(failure.message).toBe("MAP node 'm': `over` (${input.bad}) did not resolve to a list");
   }
+});
+
+describe("a reserved value reads a declared field as a node input does", () => {
+  /** A flow whose MAP `m` maps over `over`, with input `r` declaring an optional `xs`. */
+  const mapFlow = async (over: string) =>
+    (
+      await loadFlow(`id: f
+name: f
+typedefs:
+  R:
+    xs: Optional(list(int))
+input:
+  r: !R
+nodes:
+  m:
+    kind: map
+    over: ${over}
+    input: {v: "\${item}"}
+    nodes:
+      e: {kind: code, input: {v: "\${input.v}"}, output: !int, code: "return inputs.v"}
+    output: \${e.output}
+output: \${m.output}
+`)
+    ).compiled;
+
+  /** A pool whose START record leaves `r.xs` out. */
+  const absent = () => {
+    const pool = new VariablePool();
+    pool.set(START_ID, { r: {} });
+    return pool;
+  };
+
+  test("an absent optional field in a MAP over reads null, through the evaluator and the rebuild", async () => {
+    const flow = await mapFlow("${input.r.xs :- []}");
+    const node = flow.nodes.get("m")!;
+
+    expect(await drive(node, { pool: absent(), flow })).toEqual(new Grow([]));
+    // A resumed run rebuilds the growth through this binding, with no source resolver.
+    expect(bindStarted(node, flow, absent(), null)).toEqual({ over: [] });
+  });
+
+  test("a bare absent optional field in a MAP over is null, not a list", async () => {
+    const flow = await mapFlow("${input.r.xs}");
+    const failure = await driveFailure(flow.nodes.get("m")!, { pool: absent(), flow });
+
+    expect(failure.code).toBe("contract.input");
+    expect(failure.message).toBe("MAP node 'm': `over` (${input.r.xs}) did not resolve to a list");
+  });
+
+  test("a steer inbox and a memory grant still bind", async () => {
+    const flow = (
+      await loadFlow(`id: f
+name: f
+input:
+  notes: !Inbox(str)
+  lessons: !FileMemory
+nodes:
+  chat: {kind: agent, prompt: hi, steer_inbox: "\${input.notes}", tools: [lessons]}
+output: \${chat.output}
+`)
+    ).compiled;
+    const lessons = new MemoryRef({
+      identity: "t/a",
+      type: "FileMemory",
+      settings: {},
+      version: "v1",
+      recall: { text: "notes", cut: null, hint: null },
+      tools: [{ name: "read", write: false, description: "Read a file.", parameters: { type: "object" } }],
+    });
+    const pool = new VariablePool();
+    pool.set(START_ID, { notes: new InboxRef("notes"), lessons });
+
+    expect(bindStarted(flow.nodes.get("chat")!, flow, pool, null)).toEqual({
+      __steer_inbox: "notes",
+      __memory_lessons: lessons,
+    });
+  });
 });
 
 /** Reserve key `k`, whose binding always fails, and record steps. */

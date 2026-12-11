@@ -84,6 +84,17 @@ export type SourceResolver = RootResolver;
 /** Resolves a node's reserved source by name and applies the node's normalization to the value. */
 export type ReservedBinder = (name: string, source: unknown, normalize: (value: unknown) => unknown) => unknown;
 
+/** How `Node.bindReserved` reads its sources: through `bind` when given, else against the pool. */
+export interface ReservedReads {
+  /** Resolves a named source and applies the node's check; omitted for a direct read-hook call. */
+  readonly bind?: ReservedBinder | null;
+  /**
+   * The declared type of a reference root, given its names, so a declared field that is absent
+   * reads null; `null` (the default) leaves every field read undeclared.
+   */
+  readonly declared?: DeclaredTypes | null;
+}
+
 /** Names the place inside a parameter's value an error is at, from its path there. */
 export type ErrorLabel = string | ((path: ValuePath) => string);
 

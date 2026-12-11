@@ -50,6 +50,7 @@ import {
   BindingError,
   bindParams,
   type ReservedBinder,
+  type ReservedReads,
   resolveSource,
   type SourceResolver,
 } from "../nodes/binding.ts";
@@ -413,9 +414,9 @@ async function evaluateNode(
   try {
     bound = bindNode(node, flow, nodeWiring, pool, {
       sourceResolver,
-      bindReserved: (bind) => {
+      bindReserved: (reads) => {
         try {
-          return node.bindReserved(nodeWiring, pool, { bind });
+          return node.bindReserved(nodeWiring, pool, reads);
         } catch (error) {
           if (error instanceof BindingError && steps !== null && node.needsSteps === true && steps.prior.length > 0) {
             // A start records steps only after binding, and resume restores the pool, so the code
@@ -640,12 +641,12 @@ interface BoundNode {
 /**
  * Bind `node`'s params and reserved values from `pool` through `wiring`: the one binding both the
  * evaluator and the run reducer's rebuild run, so a rebuilt value is the one the evaluator bound.
- * With a `sourceResolver`, every reference root, the reserved values' included, is read through
- * it. Defaults aren't filled.
+ * Every reference, the reserved values' included, reads through `flow`'s declared types, and
+ * through `sourceResolver` when there is one. Defaults aren't filled.
  *
  * @param flow The flow whose declared types the reads go through; `null` declares none.
- * @param options.bindReserved Gives the reserved values from the binder (`null` without a
- *   `sourceResolver`) in place of `node.bindReserved(wiring, pool, { bind })`.
+ * @param options.bindReserved Gives the reserved values from the binder and the declared types,
+ *   in place of `node.bindReserved(wiring, pool, { bind, declared })`.
  * @returns The record, and a per-item binder that throws what binding an item throws.
  * @throws BindingError when a source doesn't evaluate, and what the reserved hook throws.
  */
@@ -656,7 +657,7 @@ function bindNode(
   pool: VariablePool,
   options: {
     sourceResolver: SourceResolver | null;
-    bindReserved?: ((bind: ReservedBinder | null) => Record<string, unknown>) | null;
+    bindReserved?: ((reads: ReservedReads) => Record<string, unknown>) | null;
   },
 ): BoundNode {
   const { sourceResolver, bindReserved = null } = options;
@@ -668,12 +669,12 @@ function bindNode(
   const record = node.bindsPerItem
     ? {}
     : bindParams(params, wiring, pool, bindOptions);
-  // A source resolver reads each reserved value too, so a derived node's commit names it.
-  const binder: ReservedBinder | null =
-    sourceResolver === null
-      ? null
-      : (name, source, normalize) => normalize(resolveSource(source, pool, { name, sourceResolver }));
-  const reserved = bindReserved !== null ? bindReserved(binder) : node.bindReserved(wiring, pool, { bind: binder });
+  // Reserved values read as params do: through the declared types, and through the source
+  // resolver when there is one, so a derived node's commit names them.
+  const bind: ReservedBinder = (name, source, normalize) =>
+    normalize(resolveSource(source, pool, { name, sourceResolver, declared }));
+  const reads = { bind, declared };
+  const reserved = bindReserved !== null ? bindReserved(reads) : node.bindReserved(wiring, pool, reads);
   for (const name of Object.keys(reserved)) setField(record, name, reserved[name] as Value);
   if (!node.bindsPerItem) return { record, bindItem: null };
   const bindItem = (element: Value): ValueRecord =>

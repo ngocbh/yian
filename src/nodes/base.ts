@@ -67,7 +67,7 @@ import {
   applyDefaults,
   BindingError,
   copyValue,
-  type ReservedBinder,
+  type ReservedReads,
   resolveSource,
   sourceOrigin,
   validateParameters,
@@ -169,8 +169,8 @@ export function memoryKey(input: string): string {
  * value it holds (`null` for an Optional memory left out), keyed by its reserved key.
  *
  * @param field The authored field the grants are in (`tools` or `call`), for the message.
- * @param bind Resolves a named source and applies the check, as `bindReserved`'s `bind`; `null`
- *   resolves against `pool`.
+ * @param reads How the bindings read, as `bindReserved` takes them: through `bind`, else against
+ *   `pool` with `declared`.
  * @throws Error when the wiring lacks a grant's reserved binding.
  * @throws BindingError (`contract.input`) when a binding holds something other than a memory, or
  *   two inputs hold one memory, which the node would reach twice.
@@ -181,8 +181,9 @@ export function bindMemoryGrants(
   field: string,
   nodeWiring: ReadonlyMap<string, unknown>,
   pool: VariablePool,
-  bind: ReservedBinder | null,
+  reads: ReservedReads,
 ): Record<string, unknown> {
+  const { bind = null, declared = null } = reads;
   const reserved: Record<string, unknown> = {};
   // The input each bound memory identity came through: one node reaches a memory by one input.
   const granted = new Map<string, string>();
@@ -197,7 +198,7 @@ export function bindMemoryGrants(
         origin: sourceOrigin(source),
       });
     };
-    const value = bind === null ? normalize(resolveSource(source, pool)) : bind(key, source, normalize);
+    const value = bind === null ? normalize(resolveSource(source, pool, { declared })) : bind(key, source, normalize);
     reserved[key] = value;
     if (!MemoryRef.isMemoryRef(value)) continue;
     const other = granted.get(value.identity);
@@ -1597,15 +1598,17 @@ export abstract class Node {
    *
    * @param nodeWiring The flow-owned wiring for this node.
    * @param pool The live pool the evaluator reads sources from.
-   * @param options.bind Resolves a named source through the evaluator's source resolver, so a
-   *   derived node's commit names what it read, and applies the node-owned check; it takes the
-   *   name, the source and the normalizing callable. Omitted without a source resolver and for
+   * @param options.bind Resolves a named source as the evaluator binds a param, through its source
+   *   resolver when it has one, so a derived node's commit names what it read, and applies the
+   *   node-owned check; it takes the name, the source and the normalizing callable. Omitted for
    *   direct read-hook calls, where the node resolves the source itself.
+   * @param options.declared The flow's declared types, which a source the node resolves itself
+   *   reads through, as `bind` does: a declared field that is absent reads null.
    */
   bindReserved(
     nodeWiring: ReadonlyMap<string, unknown>,
     pool: VariablePool,
-    options: { bind?: ReservedBinder | null } = {},
+    options: ReservedReads = {},
   ): Record<string, unknown> {
     return {};
   }

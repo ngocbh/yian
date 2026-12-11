@@ -1258,11 +1258,17 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     agent, a resume and `agentCall` read them there, and the server opens only for a call.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
     a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why, with
-    the server's secrets scrubbed. A call to it fails with `McpConnectError`, and a call to one
-    that dies with `McpServerClosed`. The model reads only `MCP server 'github' didn't start
-    (McpConnectError)` or `... stopped (McpServerClosed)`, never what the server or the system
-    said. An interrupt or a stop ends a wait on the start. A missing MCP SDK
-    (`McpSdkMissingError`) rejects the run.
+    the server's secrets scrubbed. A call to it fails with `McpConnectError`, a call to one that
+    dies with `McpServerClosed`, and one an HTTP server doesn't answer with `McpTransportError`.
+    An interrupt or a stop ends a wait on the start. A missing MCP SDK (`McpSdkMissingError`)
+    rejects the run.
+  - What a server replies to a call goes to the model: its result, an `isError` result's content
+    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`), the server's own secrets
+    scrubbed. What its process writes goes to the host only: stderr, exit status, spawn and
+    transport errors. For those the model reads only `MCP server 'github' didn't start
+    (McpConnectError)`, `... stopped (McpServerClosed)` or `... failed to answer
+    (McpTransportError)`; the full message stays on the call's `tool_result` step as `detail`,
+    and on a failed node's failure, whose `model_text` a flow tool's caller reads.
   - A server you opened yourself with `await server.open()` stays open, and you close it. Its
     tools are listed already, so a bare name reaches them. One that died is reconnected by its
     next call.

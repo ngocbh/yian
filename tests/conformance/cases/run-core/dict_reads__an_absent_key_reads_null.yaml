@@ -1,0 +1,25 @@
+# A dict's key reads null when the dict doesn't hold it, as an absent `Optional` field does, so
+# `:-` gives its default.
+kind: run
+flow: |
+  id: p
+  name: p
+  input:
+    scores: !dict(str;int)
+  nodes:
+    read:
+      kind: code
+      input:
+        a: ${input.scores.a :- 0}
+        b: ${input.scores.b}
+        c: ${input.scores.c}
+      code: return inputs
+  output: ${read.output}
+inputs:
+  scores: {b: 2}
+run:
+  num_workers: 0
+expect:
+  output:
+    status: succeeded
+    output: {a: 0, b: 2, c: null}

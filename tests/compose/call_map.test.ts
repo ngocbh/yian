@@ -325,6 +325,35 @@ test("a call accepts a proven null for a nullable child input", async () => {
   expect(contract.type.nullable).toBe(true);
 });
 
+/** A MAP over `items(input.m)`, `m` typed `dict`, feeding each value to a def taking `v: !int`. */
+const overItems = (dict: string) => `id: p
+name: p
+input:
+  m: !${dict}
+defs:
+  need:
+    input:
+      v: !int
+    nodes:
+      p: {kind: code, input: {o: "\${input.v}"}, output: !int, code: return 1}
+    output: \${p.output}
+nodes:
+  each:
+    kind: map
+    call: need
+    over: \${items(input.m)}
+    input:
+      v: \${item.value}
+output: \${each.output}
+`;
+
+test("a map over a dict's items feeds each value as the dict's value type", async () => {
+  expect(await loadFlow(overItems("dict(str;int)"))).toBeInstanceOf(ComposedFlow);
+  expect((await loadErrorAsync(loadFlow(overItems("dict(str;str)")))).message).toBe(
+    "map node 'each': binding 'v' — child expects 'int', source is 'str'",
+  );
+});
+
 // ---------- a composed call or map needs a resolver ----------
 
 test("a call or map without a resolver is loud", async () => {

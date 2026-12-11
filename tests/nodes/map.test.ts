@@ -221,6 +221,25 @@ output: \${m.output}
   }
 });
 
+test("map over reads a dict's absent key as null", async () => {
+  const text = `id: f
+name: f
+input:
+  m: !dict(str;list(int))
+nodes:
+  each:
+    kind: map
+    over: \${input.m.xs :- [1, 2]}
+    input: {v: "\${item}"}
+    nodes:
+      e: {kind: code, input: {v: "\${input.v}"}, output: !int, code: "return inputs.v * 10"}
+    output: \${e.output}
+output: \${each.output}
+`;
+  const result = await runFlow(await loadFlow(text), { m: {} });
+  expect([result.status, result.failure?.message, result.output]).toEqual(["succeeded", undefined, [10n, 20n]]);
+});
+
 // --- MapNode.run -> seed; the compile builder reconstructs the ordered END-list fan-in --- //
 test("map run returns grow", async () => {
   const n = new MapNode("m", { flowId: "c", child: childFlow(), childInputs: [] });

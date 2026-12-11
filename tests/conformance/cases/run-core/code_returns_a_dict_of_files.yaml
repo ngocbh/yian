@@ -12,7 +12,7 @@ flow: |
     second:
       kind: code
       input:
-        uri: ${first.output.a.uri}
+        uri: ${first.output.a?.uri}
       code: |
         return inputs['uri']
   output: ${second.output}

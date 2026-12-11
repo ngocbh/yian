@@ -478,6 +478,7 @@ input:
   xs: !list(str)
   maybe: !Optional(int)
   any: !object
+  m: !dict(str;R)
 nodes:
   c:
     kind: code
@@ -521,12 +522,20 @@ describe("a field read after a subscript or parentheses is checked by its base's
       "${input.orecs[0].k}",
       "${input.orecs[...].k} reads field 'k' of input.orecs[...], which may be null; write input.orecs[...]?.k",
     ],
+    ["${(input.m).a.k}", "${input.m.a.k} reads field 'k' of input.m.a, which may be null; write input.m.a?.k"],
+    ["${(input.m).a?.nope}", "reference ${input.m.a?.nope} reads unknown field 'nope' on record"],
   ])("%s", (binding, message) => {
     const error = loadError(() => loadedNodes(typedConsumer(binding)));
     expect(error.message).toContain(`node 'c' input 'x' from: ${message}`);
   });
 
-  test.each(["${input.recs[0].k}", "${input.orecs[0]?.k}", "${(input.rec).k + 1}", "${input.any[0].k}"])(
+  test.each([
+    "${input.recs[0].k}",
+    "${input.orecs[0]?.k}",
+    "${(input.rec).k + 1}",
+    "${input.any[0].k}",
+    "${(input.m).a?.k}",
+  ])(
     "%s loads",
     (binding) => {
       expect(() => loadedNodes(typedConsumer(binding))).not.toThrow();
@@ -541,6 +550,10 @@ describe("a subscript of a kind it never takes is a load error", () => {
       'indexing takes a list or text, got {"k":int}; read a record\'s field with a dot, as in `r.name`',
     ],
     ["${input.n[1:]}", "slicing takes a list or text, got int"],
+    [
+      "${input.m[0]}",
+      'indexing takes a list or text, got dict(str,{"k":int}); read a record\'s field with a dot, as in `r.name`',
+    ],
     ['${input.xs["a"]}', "an index takes int, got Literal(a)"],
     ["${input.xs[1.5:]}", "slice bounds take int, got float(1.5..1.5)"],
   ])("%s", (binding, message) => {
@@ -566,6 +579,8 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     ["${split(input.s, sep=input.n)}", "split() takes str for sep, got int"],
     ["${int(input.xs)}", "int() takes str, int, float or bool, got list(str)"],
     ["${len(5)}", "len() takes str or list, got int(5..5)"],
+    ["${len(input.m)}", 'len() takes str or list, got dict(str,{"k":int})'],
+    ["${keys(5)}", "keys() takes a record, got int(5..5)"],
     ['${round("2.5")}', 'round() takes a number, got Literal("2.5")'],
   ])("%s", (binding, message) => {
     const error = loadError(() => loadedNodes(typedConsumer(binding)));
@@ -580,6 +595,8 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     "${split(input.s, null)}",
     "${str(input.xs)}",
     "${sum([1, 2.5, true])}",
+    "${keys(input.m)}",
+    "${[v.k for v in values(input.m)]}",
   ])("%s loads: the argument may be one", (binding) => {
     expect(() => loadedNodes(typedConsumer(binding))).not.toThrow();
   });

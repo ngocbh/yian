@@ -331,6 +331,7 @@ function inputFlow(ref: string): string {
     "id: p\nname: p\n" +
     "typedefs:\n  R: {a: str}\n" +
     "input:\n  s: !str\n  r: !R\n  tags: !list(str)\n  o: !object\n  d: !file\n" +
+    "  m: !dict(str;R)\n  n: !dict(str;int)\n" +
     "nodes:\n" +
     "  step:\n" +
     "    kind: code\n" +
@@ -347,11 +348,22 @@ test.each([
   ["${input.tags.first}", "reads field 'first' on type list(str), which has no fields"],
   ["${input.r.b}", "reads unknown field 'b' on record"],
   ["${input.r.a.b}", "reads field 'b' on type str, which has no fields"],
+  ["${input.m.k?.b}", "reads unknown field 'b' on record"],
+  ["${input.n.k?.b}", "reads field 'b' on type int, which has no fields"],
 ])("flow input field reads are checked: %s", (ref, expected) => {
   expect(failure(inputFlow(ref))).toContain(`node 'step' input 'v' from: reference ${ref} ${expected}`);
 });
 
-test.each([["${input.r.a}"], ["${input.o.any.depth}"], ["${input.s}"], ["${input.d.uri}"]])(
+test.each([
+  ["${input.r.a}"],
+  ["${input.o.any.depth}"],
+  ["${input.s}"],
+  ["${input.d.uri}"],
+  ["${input.m.k?.a}"],
+  ["${input.n.k :- 0}"],
+  ["!int ${input.n.k}"],
+  ["${input.m.k.a if input.m.k != null else ''}"],
+])(
   "valid flow input reads still load: %s",
   (ref) => {
     load(inputFlow(ref));
@@ -517,6 +529,15 @@ const Nested = new Type({
   required: new Set(["r"]),
 });
 /** One root `x` of type `typ`, and an untyped root `u`. */
+test("a dict's key may be absent, so a . read below it needs ?.", () => {
+  const error = loadError(() => load(inputFlow("${input.m.k.a}")));
+  expect(error.diagnostic.code).toBe(NULLABLE_FIELD_READ);
+  expect(error.message).toContain(
+    "node 'step' input 'v': ${input.m.k.a} reads field 'a' of input.m.k, which may be null " +
+      "(key 'k' of a dict may be absent); write input.m.k?.a, or check input.m.k != null first",
+  );
+});
+
 const roots = (typ: Type, nullable = false): ReadRoots => ({
   contracts: (root) => (root === "x" ? [new ValueContract(typ)] : root === "u" ? [null] : undefined),
   baseContract: (root) => (root === "x" ? new ValueContract(typ) : root === "u" ? null : undefined),

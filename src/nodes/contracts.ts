@@ -29,6 +29,7 @@ import type { JsonObject } from "../typesys/json.ts";
 import {
   fileFieldType,
   hasFile,
+  isDictType,
   jsTypeName,
   setField,
   shownText,
@@ -690,8 +691,8 @@ export function outputContractFileType(contract: OutputContract | null): Type | 
   return null;
 }
 
-// Kinds a field read is not checked on: `object` is opaque unless it declares fields, and an
-// `Any` value may be an object.
+// Kinds a field read is not checked on: `object` is opaque unless it declares fields or is a
+// dict, and an `Any` value may be an object.
 const UNCHECKED_FIELD_KINDS: ReadonlySet<ValueKind> = new Set([ValueKind.OBJECT, ValueKind.ANY]);
 
 /**
@@ -853,6 +854,12 @@ export function outputContractFieldError(
       }
       if (read.type === null) return null;
       typ = read.type;
+      walked.push(fieldName);
+      continue;
+    }
+    if (isDictType(typ)) {
+      // Any key may be read, so the reads after it are checked against the value type.
+      typ = typ.element;
       walked.push(fieldName);
       continue;
     }

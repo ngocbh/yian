@@ -39,8 +39,10 @@ import {
   canonicalTypeLabel,
   codePointCount,
   fromHost,
+  isDictType,
   isListKind,
   isRecord,
+  listKindForElement,
   rejectDeepNesting,
   renderValuePath,
   valueRepr,
@@ -890,15 +892,6 @@ const FLOAT = Type.scalar(ValueKind.NUMBER);
 const DATE = Type.scalar(ValueKind.DATE);
 const DATETIME = Type.scalar(ValueKind.DATETIME);
 const ANY = Type.scalar(ValueKind.ANY);
-// `items` gives `{key, value}` records.
-const ITEM = new Type({
-  kind: ValueKind.OBJECT,
-  fields: new Map([
-    ["key", STR],
-    ["value", ANY],
-  ]),
-  required: new Set(["key", "value"]),
-});
 
 /** An argument at load: its inferred type, `null` when unknown, or `undefined` when the call leaves it out. */
 export type ArgType = Type | null | undefined;
@@ -933,7 +926,7 @@ export function valueKinds(typ: Type): ReadonlySet<string> | null {
   }
   if (typ.kind === ValueKind.NONE) return new Set();
   if (isListKind(typ.kind)) return new Set(["list"]);
-  if (typ.kind === ValueKind.OBJECT) return typ.fields !== undefined ? new Set(["record"]) : null;
+  if (typ.kind === ValueKind.OBJECT) return typ.fields !== undefined || isDictType(typ) ? new Set(["record"]) : null;
   if (typ.kind === ValueKind.NUMBER && typ.bounds !== undefined) {
     // Bounds that hold no whole number, as a literal `1.5`'s do, leave no int.
     const [lo, hi] = typ.bounds;
@@ -996,6 +989,25 @@ function sortedType([xs]: readonly ArgType[]): Type | null {
   return xs && isListKind(xs.kind) && xs.members === undefined ? xs.replace({ nullable: false }) : null;
 }
 
+/** `values` gives a list of a dict's value type, else of `Any`. */
+function valuesType([r]: readonly ArgType[]): Type {
+  const value = r && isDictType(r) ? r.element : ANY;
+  return new Type({ kind: listKindForElement(value), element: value });
+}
+
+/** `items` gives a list of `{key, value}` records, `value` typed as `values` types each value. */
+function itemsType(args: readonly ArgType[]): Type {
+  const item = new Type({
+    kind: ValueKind.OBJECT,
+    fields: new Map([
+      ["key", STR],
+      ["value", valuesType(args).element!],
+    ]),
+    required: new Set(["key", "value"]),
+  });
+  return new Type({ kind: ValueKind.LIST_OBJECT, element: item });
+}
+
 /** How a builtin's result type follows from its arguments' types, in parameter order. */
 type ResultType = (args: readonly ArgType[]) => Type | null;
 
@@ -1033,8 +1045,8 @@ const SHIPPED = new Map<TemplateFn | undefined, { name: string; type: Type | Res
     // Untyped: a constructor such as `Finding(parse_json(s))` checks it.
     parse_json: () => null,
     keys: new Type({ kind: ValueKind.LIST_STRING, element: STR }),
-    values: new Type({ kind: ValueKind.LIST_ANY, element: ANY }),
-    items: new Type({ kind: ValueKind.LIST_OBJECT, element: ITEM }),
+    values: valuesType,
+    items: itemsType,
   }).map(([name, type]) => [TEMPLATE_FNS.get(name), { name, type }]),
 );
 
@@ -1160,12 +1172,12 @@ export function isShipped(fn: TemplateFn): boolean {
  *
  * @param args Gives each parameter's argument type, in parameter order (`ArgType`), or `null`
  *   when the arguments don't bind; called only for a result that depends on them. Left out, only
- *   a result that doesn't depend on the arguments is given.
+ *   a result that holds whatever the arguments are is given, as for arguments of unknown type.
  */
 export function builtinResultType(name: string, args: (() => readonly ArgType[] | null) | null = null): Type | null {
   const type = SHIPPED.get(TEMPLATE_FNS.get(name))?.type;
   if (type === undefined) return null;
   if (type instanceof Type) return type;
-  const bound = args?.() ?? null;
+  const bound = args === null ? TEMPLATE_FNS.get(name)!.params.map(() => null) : args();
   return bound === null ? null : type(bound);
 }

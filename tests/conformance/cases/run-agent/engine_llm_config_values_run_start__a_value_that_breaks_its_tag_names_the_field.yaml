@@ -1,5 +1,4 @@
-# `dict(str, str)` reads as untyped `object`, so `.zzz` on a dict without it raises
-# before the tag check.
+# A dict's absent key reads null, so `.zzz` on a dict without it breaks the value's `str` tag.
 kind: run
 flow: |
   id: f
@@ -22,6 +21,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: "node 'chat' llm_config.model: cannot read ${input.d.zzz}: input.d has no field 'zzz'"
+    message: "node 'chat' llm_config.model: null does not match declared type str"
   trace: []
   events: []

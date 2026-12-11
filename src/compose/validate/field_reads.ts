@@ -43,6 +43,8 @@ import {
 import { tagSpelling, type TypeRegistry } from "../../typesys/types.ts";
 import {
   fileFieldType,
+  isDictType,
+  isPlainObject,
   joinedType,
   Type,
   TypeCheckError,
@@ -143,13 +145,9 @@ export interface ReadRoots {
   iterable?(root: string): { path: string; atRoot: boolean } | null;
 }
 
-/** Return whether `typ` is untyped for these rules: unknown, `Any`, or `object` with no fields. */
+/** Return whether `typ` is untyped for these rules: unknown, `Any`, or plain `object`. */
 export function isUntyped(typ: Type | null): boolean {
-  return (
-    typ === null ||
-    typ.kind === ValueKind.ANY ||
-    (typ.kind === ValueKind.OBJECT && typ.fields === undefined && typ.members === undefined)
-  );
+  return typ === null || typ.kind === ValueKind.ANY || isPlainObject(typ);
 }
 
 /**
@@ -372,8 +370,9 @@ function walk(
         }),
       );
     }
+    if (isDictType(typ)) why = `key '${step.name}' of a dict may be absent`;
+    else why = field.optional ? `field '${step.name}' is Optional` : `field '${step.name}' is not required`;
     typ = field.type?.replace({ nullable: field.nullable }) ?? null;
-    why = field.optional ? `field '${step.name}' is Optional` : `field '${step.name}' is not required`;
     path += "." + step.name;
     prefix += (step.optional ? "?." : ".") + step.name;
     fields.push(step.name);
@@ -394,9 +393,11 @@ function provesBelow(env: Env, path: string): boolean {
 
 /**
  * Return the type of field `name` of a non-null `typ` (`null` when untyped), whether it may be null
- * and whether that is because it is `Optional`; `null` when `typ` has no such field.
+ * and whether that is because it is `Optional`; `null` when `typ` has no such field. A dict's key
+ * reads its value type, and may be null, since any key may be absent.
  */
 function fieldRead(typ: Type, name: string): { type: Type | null; nullable: boolean; optional: boolean } | null {
+  if (isDictType(typ)) return { type: typ.element, nullable: true, optional: false };
   if (typ.members !== undefined) {
     const read = unionField(typ, name);
     if (read.kind === "absent") return null;

@@ -53,7 +53,7 @@ import {
 } from "../typesys/index.ts";
 import type { Node } from "../nodes/base.ts";
 import { messagesKey, NEW_MESSAGES } from "../typesys/pool.ts";
-import { fileFieldType, isListKind, joinedType, typeEquals } from "../typesys/values.ts";
+import { fileFieldType, isDictType, isListKind, joinedType, typeEquals } from "../typesys/values.ts";
 import { SYSTEM_AMBIENTS, typeRelation } from "./validation.ts";
 
 /** Marks a binding source that is a template, not a literal, in `literalValue`. */
@@ -66,8 +66,9 @@ export type TypeFn = (name: string) => Type | null;
  * Project a proven path from an exact or partial record output contract.
  *
  * A field read on a union projects to the members' shared field type; a field only some members
- * have, or whose types differ, projects to `null`. A file's `uri`, `mime` and `name` project to
- * their `fileFieldType`. A projected type is `Optional` when anything on the path may be absent.
+ * have, or whose types differ, projects to `null`. A dict's key projects to its value type, and
+ * may be absent. A file's `uri`, `mime` and `name` project to their `fileFieldType`. A projected
+ * type is `Optional` when anything on the path may be absent.
  *
  * @throws TypeError when `contract` is neither an exact `ValueContract` nor a
  *   `PartialRecordContract`.
@@ -96,6 +97,11 @@ export function projectOutputContract(contract: OutputContract, fields: readonly
       // The shared type is already nullable when any member's field may be absent.
       pathNullable = pathNullable || read.type.nullable;
       typ = read.type;
+      continue;
+    }
+    if (isDictType(typ)) {
+      pathNullable = true;
+      typ = typ.element;
       continue;
     }
     if (typ.fields === undefined) {

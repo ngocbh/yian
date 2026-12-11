@@ -1716,7 +1716,11 @@ export function inferExprType(
  * `infer`'s type for a given argument, `undefined` for one the call leaves out; `null` when the
  * arguments don't bind (`checkCalls` reports that).
  */
-function argumentTypes(name: string, callSuffix: Tree, infer: (node: ExprNode) => Type | null): ArgType[] | null {
+export function argumentTypes(
+  name: string,
+  callSuffix: Tree,
+  infer: (node: ExprNode) => Type | null,
+): ArgType[] | null {
   const args = callSuffix.children as Tree[];
   const positional = args.filter((arg) => arg.children.length === 1).map((arg) => arg.children[0]!);
   const keywords = new Map(

@@ -543,6 +543,13 @@ describe("a field read after a subscript or parentheses is checked by its base's
   );
 });
 
+test.each([
+  ["${values(input.m).f}", 'reference ${values(...).f} reads field \'f\' on type list({"k":int}), which has no fields'],
+  ["${values(input.rec).f}", "reference ${values(...).f} reads field 'f' on type list(Any), which has no fields"],
+])("a field read on a builtin's result names the type its arguments give: %s", (binding, message) => {
+  expect(loadError(() => loadedNodes(typedConsumer(binding))).message).toContain(`node 'c' input 'x' from: ${message}`);
+});
+
 describe("a subscript of a kind it never takes is a load error", () => {
   test.each([
     [

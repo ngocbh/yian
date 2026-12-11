@@ -502,7 +502,6 @@ export function validateReferences(
       return;
     }
     const trees = spanTrees(text);
-    addBuiltinFieldErrors(trees, where, rng);
     /** The proven type of one reference this site reads. */
     const refType = (path: string): Type | null => {
       const [head, ...fields] = path.split(".");
@@ -514,6 +513,7 @@ export function validateReferences(
       }
       return outputContractType(contract);
     };
+    addBuiltinFieldErrors(trees, where, rng, refType);
     for (const tree of trees) {
       const problems = [...builtinArgumentErrors(tree, refType, typeFn), ...subscriptErrors(tree, refType, typeFn)];
       for (const problem of problems) typeProblems.push([`${where}: ${problem}`, rng]);
@@ -727,10 +727,18 @@ export function validateReferences(
     });
   }
 
-  /** Add one error at `where` per field read on a builtin's result in `trees`. */
-  function addBuiltinFieldErrors(trees: readonly ExprNode[], where: string, rng: SourceRange | null): void {
+  /**
+   * Add one error at `where` per field read on a builtin's result in `trees`, its arguments typed
+   * by `refType` when given.
+   */
+  function addBuiltinFieldErrors(
+    trees: readonly ExprNode[],
+    where: string,
+    rng: SourceRange | null,
+    refType: ((path: string) => Type | null) | null = null,
+  ): void {
     for (const tree of trees) {
-      for (const problem of builtinFieldErrors(tree)) errors.push([`${where}: ${problem}`, rng]);
+      for (const problem of builtinFieldErrors(tree, refType, typeFn)) errors.push([`${where}: ${problem}`, rng]);
     }
   }
 

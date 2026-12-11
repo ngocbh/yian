@@ -633,11 +633,6 @@ describe("records", () => {
     expect(inferExprType(parseExpr("items(m)"), m)).toEqual(new Type({ kind: ValueKind.LIST_OBJECT, element: item }));
   });
 
-  test("values and items give a list whatever their argument, so a field read on one is refused", () => {
-    expect(builtinResultType("values")).toEqual(inferExprType(parseExpr("values(r)"), () => null));
-    expect(builtinResultType("items")).toEqual(inferExprType(parseExpr("items(r)"), () => null));
-  });
-
   test.each<[string, Type, string | null]>([
     ["keys", dictType(Type.scalar(ValueKind.INTEGER)), null],
     ["keys", Type.scalar(ValueKind.INTEGER), "keys() takes a record, got int"],

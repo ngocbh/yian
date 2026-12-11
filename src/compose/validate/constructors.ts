@@ -37,6 +37,7 @@ import {
   valueKinds,
 } from "../../expr/builtins.ts";
 import {
+  argumentTypes,
   constructorShapeError,
   inferExprType,
   ISINSTANCE,
@@ -107,20 +108,31 @@ export function constructorErrors(tree: ExprNode, registry: TypeRegistry, refTyp
 /**
  * Return why each field read on a builtin call's result in one expression fails.
  *
- * A builtin whose result type is unknown (`builtinResultType` gives `null`) is left unchecked.
+ * The result type follows from the arguments' types where it depends on them (`values(d)` of a
+ * dict); a builtin whose result type is unknown (`builtinResultType` gives `null`) is left
+ * unchecked.
  *
  * @param tree A parsed `${...}` interior or condition.
+ * @param refType Resolves a reference path to its proven type; `null` (the default) types only
+ *   literals and what they build.
+ * @param typeFn Resolves a constructor name to its type; `null` (the default) leaves them unknown.
  * @returns One message per field read the result type can't have, in source order.
  */
-export function builtinFieldErrors(tree: ExprNode): string[] {
+export function builtinFieldErrors(
+  tree: ExprNode,
+  refType: RefType | null = null,
+  typeFn: TypeFn | null = null,
+): string[] {
   if (!(tree instanceof Tree)) return [];
   const errors: string[] = [];
   for (const node of iterSubtreesTopdown(tree)) {
     if (node.data !== "refcall") continue;
     // A `${upper.f}` read of an input named `upper` is no call.
-    if (callSuffixOf(node) === undefined) continue;
+    const callSuffix = callSuffixOf(node);
+    if (callSuffix === undefined) continue;
     const name = String(node.children[0]);
-    const typ = builtinResultType(name);
+    const infer = (arg: ExprNode) => argumentType(arg, refType, typeFn ?? (() => null));
+    const typ = builtinResultType(name, () => argumentTypes(name, callSuffix, infer));
     if (typ === null) continue;
     const error = resultFieldError(node, name, typ);
     if (error !== null) errors.push(error);

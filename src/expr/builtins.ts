@@ -989,19 +989,24 @@ function sortedType([xs]: readonly ArgType[]): Type | null {
   return xs && isListKind(xs.kind) && xs.members === undefined ? xs.replace({ nullable: false }) : null;
 }
 
-/** `values` gives a list of a dict's value type, else of `Any`. */
+/** The type of the values `values` and `items` give: a dict's value type, else `Any`. */
+function valueOf(r: ArgType): Type {
+  return r && isDictType(r) ? r.element : ANY;
+}
+
+/** `values` gives a list of `valueOf` its argument. */
 function valuesType([r]: readonly ArgType[]): Type {
-  const value = r && isDictType(r) ? r.element : ANY;
+  const value = valueOf(r);
   return new Type({ kind: listKindForElement(value), element: value });
 }
 
-/** `items` gives a list of `{key, value}` records, `value` typed as `values` types each value. */
-function itemsType(args: readonly ArgType[]): Type {
+/** `items` gives a list of `{key, value}` records, `value` typed by `valueOf` its argument. */
+function itemsType([r]: readonly ArgType[]): Type {
   const item = new Type({
     kind: ValueKind.OBJECT,
     fields: new Map([
       ["key", STR],
-      ["value", valuesType(args).element!],
+      ["value", valueOf(r)],
     ]),
     required: new Set(["key", "value"]),
   });
@@ -1172,12 +1177,12 @@ export function isShipped(fn: TemplateFn): boolean {
  *
  * @param args Gives each parameter's argument type, in parameter order (`ArgType`), or `null`
  *   when the arguments don't bind; called only for a result that depends on them. Left out, only
- *   a result that holds whatever the arguments are is given, as for arguments of unknown type.
+ *   a result that doesn't depend on the arguments is given.
  */
 export function builtinResultType(name: string, args: (() => readonly ArgType[] | null) | null = null): Type | null {
   const type = SHIPPED.get(TEMPLATE_FNS.get(name))?.type;
   if (type === undefined) return null;
   if (type instanceof Type) return type;
-  const bound = args === null ? TEMPLATE_FNS.get(name)!.params.map(() => null) : args();
+  const bound = args?.() ?? null;
   return bound === null ? null : type(bound);
 }

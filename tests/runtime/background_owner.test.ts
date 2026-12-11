@@ -13,7 +13,8 @@ import { Failure } from "../../src/diagnostics.ts";
 import type { Message } from "../../src/llm/messages.ts";
 import type { AdoptedCall, CallEnd } from "../../src/nodes/base.ts";
 import { isLocked, lockFile, type Scheduler, virtualScheduler, withWarnings } from "../../src/platform.ts";
-import { BackgroundState } from "../../src/runtime/background.ts";
+import { applyBackgroundRecord, BackgroundState } from "../../src/runtime/background.ts";
+import { cancelNote } from "../../src/runtime/background_notes.ts";
 import { BackgroundCancelled, type BackgroundCancelWhy, BackgroundDetached, BackgroundTimedOut } from "../../src/tools/background.ts";
 import { freeLeases, leasePath } from "../../src/runtime/background_lease.ts";
 import {
@@ -631,6 +632,97 @@ test("a cancel forgets what the owner owes or may withhold for that call alone",
   expect(ops).toEqual(["send background:H:1", "withdraw [21]", "send background:r/chat/1/1:1", "withdraw [23]", "send background:r/chat/1/1:end:again:23"]);
   other.resolve(END);
   await log.settledAll();
+});
+
+// --- cancel notes ------------------------------------------------------------ //
+
+/** A run whose calls `labels` (`r/chat/1/<i>`, started at 0) one record at seq 30 cancelled as `why`. */
+function cancelledAt30(labels: readonly string[], why: "host" | "interrupt" | "stop" | "model"): BackgroundState {
+  const map = mapWith(labels);
+  const handles = [...map.calls.keys()];
+  applyBackgroundRecord(map, { seq: 30, record: new BackgroundCancelledRecord({ inbox: why === "stop" ? null : "m", handles, why }) });
+  return map;
+}
+
+/** A run that appends each op at the next seq from 40, or throws `refusal` for a send; `ops` lists them. */
+function appending(refusal: DeliveryRefusal | Error | null = null) {
+  const ops: DeliveryOp[] = [];
+  const append = (op: DeliveryOp) => {
+    if (refusal !== null && op.kind === "send") throw refusal instanceof Error ? refusal : new DeliveryRefused(refusal, `refused: ${refusal}`);
+    ops.push(op);
+    return 39 + ops.length;
+  };
+  return { ops, run: { runId: "r", limits: LIMITS, append } };
+}
+
+test("a cancel's notes go to each call it owes one, keyed and signed, timed by the run's clock, and the host hears each, quiet", () => {
+  const { owners: background } = owners();
+  const heard: NoteEvent[] = [];
+  background.forLog(LOG, { ...SEGMENT, scheduler: virtualScheduler(40_000), onNote: (note) => void heard.push(note) });
+  const { ops, run } = appending();
+  background.sendCancelNotes(LOG, cancelledAt30(["build 1", "build 2"], "host"), 30, run);
+  const by = { kind: "tool", name: "build", run: "r", node: "chat" } as const;
+  expect(ops).toEqual(["r/chat/1/0", "r/chat/1/1"].map((handle, index) => ({
+    kind: "send" as const,
+    inbox: "m",
+    event: cancelNote({ label: `build ${index + 1}`, handle, tool: "build", startedAt: 0 }, "host", 40_000, LIMITS),
+    key: `background:${handle}:cancelled`,
+    by,
+    background: { handle, again: 30 },
+  })));
+  expect(heard).toEqual([
+    { log: LOG, handle: "r/chat/1/0", kind: "end", quiet: true, seq: 40, outcome: "cancelled" },
+    { log: LOG, handle: "r/chat/1/1", kind: "end", quiet: true, seq: 41, outcome: "cancelled" },
+  ]);
+  // A record that owes none sends none: the model's own cancel, or one at another seq.
+  const none = appending();
+  background.sendCancelNotes(LOG, cancelledAt30(["build 1"], "model"), 30, none.run);
+  background.sendCancelNotes(LOG, cancelledAt30(["build 1"], "host"), 31, none.run);
+  expect(none.ops).toEqual([]);
+  // With no owner of the log here, the notes go all the same, timed by the owner's timers.
+  const elsewhere = appending();
+  owners({ timers: virtualScheduler(9_000) }).owners.sendCancelNotes(OTHER_LOG, cancelledAt30(["build 1"], "stop"), 30, elsewhere.run);
+  expect((elsewhere.ops[0] as { event: { parts: { summary: string }[] } }).event.parts[0]!.summary).toBe(`build 1 (handle \`${H}\`) was cancelled after 9 s: the run was stopped.`);
+});
+
+test("under a hold a cancel note is owed, under the cancel's seq, and goes at the release; one that landed is withheld by a later hold", async () => {
+  const { owners: background, ops: delivered } = holding();
+  const heard: NoteEvent[] = [];
+  background.forLog(LOG, { ...SEGMENT, onNote: (note) => void heard.push(note) });
+  const hold = await background.hold(LOG);
+  const { ops, run } = appending();
+  background.sendCancelNotes(LOG, cancelledAt30(["build 1"], "interrupt"), 30, run);
+  expect([ops, heard]).toEqual([[], [{ log: LOG, handle: H, kind: "held", quiet: true, seq: 30, outcome: "cancelled" }]]);
+  await hold.release();
+  expect(delivered).toEqual(["send background:H:end:again:30"]);
+  expect(heard.at(-1)).toEqual({ log: LOG, handle: H, kind: "end", quiet: true, seq: 21, outcome: "cancelled" });
+  // Sent with no hold, it may be unread: a later hold withdraws it by the call's own by.
+  const later = holding();
+  later.owners.sendCancelNotes(LOG, cancelledAt30(["build 1"], "host"), 30, appending().run);
+  later.unread.add(40);
+  await (await later.owners.hold(LOG)).release();
+  expect(later.ops).toEqual(["withdraw [40]", "send background:H:end:again:40"]);
+});
+
+test.each<[DeliveryRefusal | "error", string[], string[]]>([
+  ["inbox_closed", ["background_settled"], []],
+  ["key_reused", ["background_settled"], ["background call build 1 (handle 'r/chat/1/0')'s cancel note was refused: refused: key_reused"]],
+  ["settled", [], []],
+  ["too_large", [], ["background call build 1 (handle 'r/chat/1/0')'s cancel note was refused: refused: too_large"]],
+  ["error", [], ["background call build 1 (handle 'r/chat/1/0')'s cancel note wasn't sent: disk full"]],
+])("a cancel note refused %s: one that can never go settles refused, which drops it; any other stays owed", (refusal, appended, warns) => {
+  const warned: string[] = [];
+  const { owners: background } = owners({ warn: (message) => void warned.push(message) });
+  const heard: NoteEvent[] = [];
+  background.forLog(LOG, { ...SEGMENT, onNote: (note) => void heard.push(note) });
+  const { ops, run } = appending(refusal === "error" ? new Error("disk full") : refusal);
+  background.sendCancelNotes(LOG, cancelledAt30(["build 1", "build 2"], "host"), 30, run);
+  // A failed append stops the rest; a refusal doesn't.
+  const calls = refusal === "error" ? 1 : 2;
+  expect(ops.map((op): string => op.kind)).toEqual(appended.flatMap((kind) => Array<string>(calls).fill(kind)));
+  if (appended.length > 0) expect(ops[0]).toEqual({ kind: "background_settled", handle: H, outcome: "cancelled", delivered: "refused", result: null });
+  expect(heard.map((note) => [note.kind, note.quiet, note.outcome])).toEqual(appended.length > 0 ? [["refused", true, "cancelled"], ["refused", true, "cancelled"]] : []);
+  expect(warned).toEqual(refusal === "error" ? warns : warns.flatMap((each) => [each, each.replaceAll("build 1", "build 2").replace("r/chat/1/0", "r/chat/1/1")]));
 });
 
 test("the run's end forgets what the owner owes and may withhold, and a refused ended send stops the rest", async () => {

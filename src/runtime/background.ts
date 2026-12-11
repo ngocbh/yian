@@ -38,6 +38,8 @@ export type BackgroundDelivery = "note" | "shown" | "held" | "refused" | "withdr
 
 const OUTCOMES: readonly BackgroundOutcome[] = ["done", "failed", "cancelled", "timed_out", "lost"];
 const CANCEL_WHYS: readonly BackgroundCancelWhy[] = ["model", "host", "interrupt", "stop", "run_end"];
+/** The cancels that owe the call's agent a note: none for the model's own, or for the run's end. */
+const NOTED_CANCELS: readonly BackgroundCancelWhy[] = ["host", "interrupt", "stop"];
 const DELIVERIES: readonly BackgroundDelivery[] = ["note", "shown", "held", "refused", "withdrawn", "none"];
 
 /**
@@ -80,7 +82,8 @@ export interface BackgroundCall {
   sent: number[];
   /**
    * The seqs its notes are owed under, ascending: each of its sends a hold withdrew by the call's own
-   * `by`, and the settle of an end the hold held; each is sent again, then dropped.
+   * `by`, the settle of an end the hold held, and the cancel that owes its cancel note; each is sent
+   * (again), then dropped.
    */
   owed: number[];
   /** The seq of the send that took its end to its agent: its end note, or an owed end sent again; `null` while none did. */
@@ -280,8 +283,16 @@ export function yieldFacts(step: Readonly<JsonObject>): YieldFacts {
   return { handle, inbox, tool, label, owner, moved: moved as BackgroundMove, attempt, cancelled, startedAt };
 }
 
-/** The outcomes of a call whose end a claimer's result may show: one that ran to its end. */
-const SHOWN_OUTCOMES: readonly BackgroundOutcome[] = ["done", "failed", "timed_out"];
+/**
+ * The outcomes of a call whose end a claimer's result may show: one that ran to its end, or a
+ * cancel whose note the call still owes (`owesCancelNote`).
+ */
+const SHOWN_OUTCOMES: readonly BackgroundOutcome[] = ["done", "failed", "timed_out", "cancelled"];
+
+/** Whether `call` was cancelled and still owes the note its cancel owes, under the cancel's seq. */
+export function owesCancelNote(call: BackgroundCall): boolean {
+  return call.outcome === "cancelled" && call.settledAt !== null && call.owed.includes(call.settledAt);
+}
 
 /**
  * Return the ends the claimer's `step` (a `tool_result` with `shows`) shows: `shows` a non-empty
@@ -358,11 +369,14 @@ function openedBy(seq: number, record: RunRecord): BackgroundCall | null {
  * `cancelled` when it was cancelled as it moved; an end note's send settles its open call `note`
  * (its result stays in the send, at `settledAt`), as a `background_settled` settles it as that
  * says (its result stays there), and a claimer's `tool_result` settles each open call it shows
- * `shown` (its output at `settledAt`); a note a call sends while it runs counts. A withdraw by a call's
- * own `by` makes the note it takes owed, as a held end's settle is, unless the call was cancelled;
- * any other that takes the send of its end leaves it `withdrawn`. A `background_cancelled` settles
- * each call it names `cancelled`, which then owes nothing, as an `interrupted` that cancels
- * background calls settles each one open on its inbox. An `interrupted` that cancels is kept as
+ * `shown` (its output at `settledAt`), or pays the cancel note of a cancelled call it shows; a note
+ * a call sends while it runs counts. A withdraw by a call's
+ * own `by` makes the note it takes owed, as a held end's settle is, unless the call was cancelled
+ * and it isn't the cancel note; any other that takes the send of its end leaves it `withdrawn`. A
+ * `background_cancelled` settles each call it names `cancelled`, as an `interrupted` that cancels
+ * background calls settles each one open on its inbox; a call then owes only its cancel note, under
+ * the record's seq, unless the model cancelled it. That note is a send again of what it owes, and
+ * counts as its end. An `interrupted` that cancels is kept as
  * the latest interrupt-cancel of each agent it names or that an earlier one of its inbox named
  * (still stopping), or, naming none, of its inbox, as a `background_cancelled` by an interrupt
  * is; a node's is dropped as it settles. A handle already in the map is never opened again, and a
@@ -390,9 +404,10 @@ export function applyBackgroundRecord(b: BackgroundState, envelope: { readonly s
   if (record instanceof BackgroundSettledRecord) {
     const call = b.calls.get(record.handle);
     // A refused one drops what the call owes, whose notes can never go, and a held end, which
-    // never reached the agent, reads refused; the run refuses any other for a call that isn't open.
+    // never reached the agent, reads refused; the run refuses any other for a call that isn't open,
+    // and one that settles an open call cancelled, which only a cancel does.
     if (call?.state === "settled" && record.delivered === "refused") Object.assign(call, { delivered: call.delivered === "held" ? "refused" : call.delivered, owed: [] });
-    if (call?.state !== "open") return;
+    if (call?.state !== "open" || record.outcome === "cancelled") return;
     Object.assign(call, { state: "settled", outcome: record.outcome, delivered: record.delivered, settledAt: seq });
     if (record.delivered === "held") call.owed.push(seq);
     if (record.delivered === "refused") call.owed = [];
@@ -434,13 +449,13 @@ export function applyBackgroundRecord(b: BackgroundState, envelope: { readonly s
   }
   if (record instanceof InboxWithdrawnRecord) {
     // A withdraw by a call's own `by` is a hold's, so the note is owed, unless the call was
-    // cancelled; any other takes it for good.
+    // cancelled and it isn't the cancel note; any other takes it for good.
     for (const event of record.events) {
       const call = [...b.calls.values()].find((each) => each.sent.includes(event));
       if (call === undefined) continue;
       if (record.by?.kind !== "tool") {
         if (event === call.endSent) call.delivered = "withdrawn";
-      } else if (call.outcome !== "cancelled") call.owed = [...call.owed, event].sort((x, y) => x - y);
+      } else if (call.outcome !== "cancelled" || event === call.endSent) call.owed = [...call.owed, event].sort((x, y) => x - y);
     }
     return;
   }
@@ -454,7 +469,13 @@ export function applyBackgroundRecord(b: BackgroundState, envelope: { readonly s
     }
     for (const { handle, outcome } of ends) {
       const call = b.calls.get(handle);
-      if (call?.state === "open") Object.assign(call, { state: "settled", outcome, delivered: "shown", settledAt: seq });
+      if (call === undefined) continue;
+      if (outcome !== "cancelled") {
+        if (call.state === "open") Object.assign(call, { state: "settled", outcome, delivered: "shown", settledAt: seq });
+      } else if (owesCancelNote(call)) {
+        // The result showed the cancel, so its note doesn't go.
+        Object.assign(call, { delivered: "shown", owed: call.owed.filter((owed) => owed !== call.settledAt) });
+      }
     }
     return;
   }
@@ -465,8 +486,7 @@ export function applyBackgroundRecord(b: BackgroundState, envelope: { readonly s
 /**
  * Return why the run refuses a send to `inbox` that speaks for the background call `send` names,
  * or `null`: no call of the inbox has its handle (`unknown_call`), or the call already settled
- * (`settled`); a note sent again, settled or not, unless the call owes it and wasn't cancelled
- * (`settled`).
+ * (`settled`); a note sent again, settled or not, unless the call owes it (`settled`).
  */
 export function backgroundSendRefusal(
   b: BackgroundState,
@@ -478,17 +498,20 @@ export function backgroundSendRefusal(
   if (call === undefined) return { reason: "unknown_call", message: `the run has no background call ${handle}` };
   if (call.inbox !== inbox) return { reason: "unknown_call", message: `background call ${handle} isn't a call of inbox ${reprText(inbox)}` };
   if ("again" in send) {
-    if (call.outcome === "cancelled") return { reason: "settled", message: `background call ${handle} was cancelled` };
     return call.owed.includes(send.again) ? null : { reason: "settled", message: `background call ${handle} owes no note ${send.again}` };
   }
   if (call.state !== "open") return { reason: "settled", message: `background call ${handle} already settled` };
   return null;
 }
 
-/** Settle `call`, when it is open, `cancelled` at `seq` as `why` says; none was delivered. */
+/**
+ * Settle `call`, when it is open, `cancelled` at `seq` as `why` says; none was delivered. It owes its
+ * cancel note under `seq`, unless the model cancelled it or the run ended.
+ */
 function cancelAt(call: BackgroundCall | undefined, seq: number, why: BackgroundCancelWhy): void {
-  // A cancelled call's notes never go again: no note follows a cancel.
-  if (call?.state === "open") Object.assign(call, { state: "settled", outcome: "cancelled", delivered: "none", settledAt: seq, why, owed: [] });
+  // Its earlier notes never go again: the cancel note is its last word.
+  const owed = NOTED_CANCELS.includes(why) ? [seq] : [];
+  if (call?.state === "open") Object.assign(call, { state: "settled", outcome: "cancelled", delivered: "none", settledAt: seq, why, owed });
 }
 
 /** Settle every open call `cancelled` at `seq`, the commit that ended the run; none was delivered. */

@@ -43,12 +43,12 @@ import { formatRecordTime as recordTimeText, RECORD_TIME } from "../typesys/temp
 import { isList, isRecord, jsonPart, requireFields, valueRepr, writeAsText } from "../typesys/values.ts";
 
 /** The only run-record schema that this version writes and reads. */
-export const SCHEMA_VERSION = 43;
+export const SCHEMA_VERSION = 44;
 
 /** Older TS schemas, which this version names instead of reporting as unknown. */
 const RETIRED_SCHEMAS: ReadonlySet<number> = new Set([
   10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-  35, 36, 37, 38, 39, 40, 41, 42,
+  35, 36, 37, 38, 39, 40, 41, 42, 43,
 ]);
 
 /** A typed value's wire object `{kind, value}`. */
@@ -1036,15 +1036,19 @@ export type BackgroundSettledDelivery = "held" | "refused" | "none";
 
 const SETTLED_DELIVERIES: readonly BackgroundSettledDelivery[] = ["held", "refused", "none"];
 
-/** How a call a `background_settled` settles ended: as an end note says, or `lost` with its process. */
-export type BackgroundSettledOutcome = BackgroundEndOutcome | "lost";
+/**
+ * How a call a `background_settled` settles ended: as an end note says, or `lost` with its process;
+ * `cancelled` names a cancelled call whose cancel note a `refused` one drops.
+ */
+export type BackgroundSettledOutcome = BackgroundEndOutcome | "lost" | "cancelled";
 
-const SETTLED_OUTCOMES: readonly BackgroundSettledOutcome[] = [...BACKGROUND_END_OUTCOMES, "lost"];
+const SETTLED_OUTCOMES: readonly BackgroundSettledOutcome[] = [...BACKGROUND_END_OUTCOMES, "lost", "cancelled"];
 
 /**
  * A background call's end, settled with no note sent for it: it ended while the host held notes
  * (`held`), or the run refused its end note (`refused`); `none` is kept for an end no note is
- * meant for. A `refused` one also settles what a call owes when its notes can never go. Frozen.
+ * meant for. A `refused` one also settles what a call owes when its notes can never go, the cancel
+ * note of a cancelled call among them, which only it may name. Frozen.
  */
 export class BackgroundSettledRecord {
   /** The call's handle; non-empty. */
@@ -1056,13 +1060,16 @@ export class BackgroundSettledRecord {
 
   /**
    * @throws TypeError when the result isn't a string or null.
-   * @throws RangeError when the handle is empty, the outcome or `delivered` is unknown, or the
-   *   result holds a lone surrogate.
+   * @throws RangeError when the handle is empty, the outcome or `delivered` is unknown, the outcome
+   *   is `cancelled` and `delivered` isn't `refused`, or the result holds a lone surrogate.
    */
   constructor(fields: { handle: string; outcome: BackgroundSettledOutcome; delivered: BackgroundSettledDelivery; result: string | null }) {
     this.handle = requireName(fields.handle, "handle");
     if (!SETTLED_OUTCOMES.includes(fields.outcome)) throw new YianRangeError(`background outcome must be one of ${SETTLED_OUTCOMES.join(", ")}`);
     if (!SETTLED_DELIVERIES.includes(fields.delivered)) throw new YianRangeError(`delivered must be one of ${SETTLED_DELIVERIES.join(", ")}`);
+    if (fields.outcome === "cancelled" && fields.delivered !== "refused") {
+      throw new YianRangeError("only a refused settle names a cancelled call: it drops the cancel note the call owes");
+    }
     if (fields.result !== null && typeof fields.result !== "string") throw new YianTypeError("background result must be a string or null");
     if (fields.result?.isWellFormed() === false) throw new YianRangeError("background result must be well-formed text, with no lone surrogate");
     this.outcome = fields.outcome;

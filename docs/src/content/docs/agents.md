@@ -623,8 +623,9 @@ output: ${turns.output.said}
     Named calls that have ended return their whole results at once, read from the log, with the
     others still running listed. A call it can't wait on, as one that runs in another process or
     that another agent's wait waits on, is named with why, and the wait still waits: its note
-    comes as a new message. One a cancel ends while it waits reads that it was cancelled. An
-    interrupt ends it as it ends any call.
+    comes as a new message. A call the host cancels while it waits shows ``… was cancelled after
+    40 s: the host cancelled it.`` in place of its cancel note. An interrupt or a stop ends the
+    wait as it ends any call, so a call it cancels gets its cancel note.
   - `background_cancel(handle)` cancels the call: `Cancelled build 1.`, or how it ended when it
     already had.
 
@@ -676,15 +677,20 @@ background**:
   timed_out.` then `It was stopped at its time limit (30m).`; a value it gives later is dropped. A
   call a crash cut off before it moved, sent again, starts its limit over.
 - The host can cancel calls with `cancelBackground` or an interrupt that cancels them (see
-  [Interrupt and cancel](/embedding/#interrupt-and-cancel)): they settle `cancelled`, and no note
-  follows. A call that interrupt's reply was still moving is cancelled as it moves: the model reads
-  `Cancelled by the interrupt after 3 s.`
-- The run's end (success, failure or cancel) and a host stop settle the calls still running
-  `cancelled`, and no note follows; the run's result lists the calls its end cancelled
+  [Interrupt and cancel](/embedding/#interrupt-and-cancel)): they settle `cancelled`, and each gets
+  a quiet **cancel note**, an action signed by its label, ``build 1 (handle `…`) was cancelled
+  after 40 s: the host cancelled it.`` (or `an interrupt cancelled it`). It joins the agent's next
+  model call and starts none. A call that interrupt's reply was still moving is cancelled as it
+  moves, with no note: the model reads `Cancelled by the interrupt after 3 s.` as its result. The
+  model's own `background_cancel` sends none either, nor a cancel a `background_wait` showed.
+- A host stop settles the calls still running `cancelled`, each with a quiet cancel note, `… was
+  cancelled after 40 s: the run was stopped.`, which the stopped agent reads as the run resumes. The
+  run's end (success, failure or cancel) settles them `cancelled` with no note, since no agent is
+  left to read one; the run's result lists the calls its end cancelled
   ([`RunResult.background`](/embedding/#runresult)). So a flow whose answer ends the run gains
   nothing from `background_tools`. The process that runs a call stops it once it reads such a
   record: at once when it lands there, else within `YIAN_BACKGROUND_WATCH_SECONDS` (1 s), the
-  watch on the log. Until then the call runs on, and its note is dropped.
+  watch on the log. Until then the call runs on, and its end note is dropped.
 - A moved call runs beside the model's later calls, even for a tool whose calls never run together:
   such a tool must order its own work.
 - An agent whose steer inbox can't hold a `Message` (a def's `Inbox(Any)` given the run's

@@ -770,6 +770,20 @@ test.each<[string, RunRecord[], boolean]>([
   ["the take woke and hasn't committed", [takeWait("heard", "one"), new NodeWokenRecord("heard", ["r/heard"])], false],
 ])("awaitsNextMessage: %s", (_, records, idle) => expect(awaitsNextMessage(fold(...START, ...records), "msgs")).toBe(idle));
 
+test("awaitsNextMessage: actions alone, assigned to the waiting take or unread, start no turn, so the inbox still waits", () => {
+  // 2 the take waits, 3 an action is assigned to it, 4 another is unread for it.
+  const answered = fold(...START, takeWait("heard", "all"), send("msgs", "noted"));
+  const isAction = (seq: number) => seq === 3 || seq === 4;
+  expect([awaitsNextMessage(answered, "msgs"), awaitsNextMessage(answered, "msgs", isAction)]).toEqual([false, true]);
+  // A message besides them is a turn to stop.
+  const both = fold(...START, takeWait("heard", "all"), send("msgs", "noted"), send("msgs", "hello"));
+  expect(awaitsNextMessage(both, "msgs", (seq) => seq === 3)).toBe(false);
+  // Unread, with no take waiting for them, they wait for none.
+  expect(awaitsNextMessage(fold(...START, send("msgs", "noted")), "msgs", () => true)).toBe(false);
+  // Waking for them, the take is already moving.
+  expect(awaitsNextMessage(fold(...START, takeWait("heard", "all"), send("msgs", "noted"), new NodeWokenRecord("heard", ["r/heard"])), "msgs", isAction)).toBe(false);
+});
+
 test("a Stop between a take's wake and its commit stands through the commit", () => {
   // 2 take waits, 3 x -> heard, 4 woken, 5 Stop, 6 the take's commit, 7 its success, 8 the reply starts
   const w = fold(

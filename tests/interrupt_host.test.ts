@@ -1274,16 +1274,23 @@ test("an interrupt that cancels background calls is one record, or background_ca
   expect(readRunLog(live.log).find((e) => e.seq === cut.seq)!.record).toMatchObject({ inbox: "m", nodes: ["loop#0/chat"], cancelBackground: true });
   expect(cut.cancelled).toEqual([h1]);
   expect((live.build.calls[0]!.ctx.signal.reason as BackgroundCancelled).why).toBe("interrupt");
-  expect((await live.running).status).toBe("waiting");
+  // The engine moving the run takes the call's quiet cancel note right after the record.
+  expect(readRunLog(live.log).find((e) => e.seq === cut.seq! + 1)!.record).toMatchObject({ sendKey: `background:${h1}:cancelled`, background: { handle: h1, again: cut.seq } });
+  // A loop that doesn't skip a turn of actions only takes it, and its second, last, turn answers.
+  expect((await live.running).status).toBe("succeeded");
   // Idle at its take, a call open: the one record is background_cancelled.
   const idle = await withOpenCall();
   await idle.running;
   const h2 = handleOf(idle.log, "c1");
   const quiet = await interrupt(idle.log, "m", { env, cancelBackground: true });
-  expect(readRunLog(idle.log).at(-1)!.record).toEqual(new BackgroundCancelledRecord({ inbox: "m", handles: [h2], why: "interrupt" }));
-  expect([quiet.seq, quiet.nodes, quiet.cancelled]).toEqual([readRunLog(idle.log).at(-1)!.seq, [], [h2]]);
-  // Nothing to stop and nothing open: nothing is appended. A plain interrupt says nothing of cancels.
+  const [record, note] = readRunLog(idle.log).slice(-2);
+  expect(record!.record).toEqual(new BackgroundCancelledRecord({ inbox: "m", handles: [h2], why: "interrupt" }));
+  expect(note!.record).toMatchObject({ sendKey: `background:${h2}:cancelled`, background: { handle: h2, again: record!.seq } });
+  expect([quiet.seq, quiet.nodes, quiet.cancelled]).toEqual([record!.seq, [], [h2]]);
+  // Nothing to stop and nothing open: the note, an action, starts no turn, so the run still waits
+  // for the next message, and nothing is appended. A plain interrupt says nothing of cancels.
   expect(await interrupt(idle.log, "m", { env, cancelBackground: true })).toEqual({ seq: null, nodes: [], calls: [], released: [], cancelled: [] });
   expect(await interrupt(idle.log, "m", { env })).toEqual({ seq: null, nodes: [], calls: [], released: [] });
+  expect(readRunLog(idle.log).at(-1)!.seq).toBe(note!.seq);
   await expect(interrupt(idle.log, "m", { env, cancelBackground: "yes" as never })).rejects.toThrow("cancelBackground must be a boolean");
 });

@@ -1018,13 +1018,16 @@ export function withdrawableEvents(w: WaitsState, name: string): readonly number
 }
 
 /**
- * Return whether the run's records say it waits for the next message on inbox `name`: an open
- * take of it waits, nothing of it is withdrawable, and no waiting node reads it as its steer
- * inbox. Running readers are the caller's to check.
+ * Return whether the run's records say it waits for the next message on inbox `name`: a take of it
+ * waits, open or answered only by actions, everything of it that is withdrawable is an action, and
+ * no waiting node reads it as its steer inbox. `isAction` says whether the event at a seq is an
+ * action (`isActionMessage`), which starts no turn; by default none is. Running readers are the
+ * caller's to check.
  */
-export function awaitsNextMessage(w: WaitsState, name: string): boolean {
-  if (!waitedTakes(w, name).some((call) => call.state === "open")) return false;
-  if (withdrawableEvents(w, name).length > 0) return false;
+export function awaitsNextMessage(w: WaitsState, name: string, isAction: (seq: number) => boolean = () => false): boolean {
+  const waits = (call: Call) => call.state === "open" || (call.state === "answered" && call.assigned.every(isAction));
+  if (!waitedTakes(w, name).some(waits)) return false;
+  if (!withdrawableEvents(w, name).every(isAction)) return false;
   return ![...w.waiting.values()].some((waiting) => waiting.steerInbox === name);
 }
 

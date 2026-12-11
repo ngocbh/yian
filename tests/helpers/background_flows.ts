@@ -390,7 +390,8 @@ export function fakeBackground(
         const progress = here.get(handle);
         const runs = progress !== undefined && state === "open";
         const claim = !runs ? null : options.ended?.includes(label) ? "ended" : options.claimed?.includes(label) ? "claimed" : "free";
-        return { handle, tool, label, node, owner, startedAt, state, outcome, delivered, here: runs, progress: runs ? progress() : null, held: runs && options.held === true, claim } as const;
+        const held = runs && options.held === true;
+        return { handle, tool, label, node, owner, startedAt, state, outcome, delivered, here: runs, progress: runs ? progress() : null, held, claim, cancelNoteOwed: false } as const;
       }),
     openAt: (inbox, seq) => openOnInboxAt(run, inbox, seq),
     labels,

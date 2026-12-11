@@ -1,0 +1,60 @@
+# The host stops the run as `lookup` is called, after `build` (`background: {wait: 0}`, which never
+# ends on its own) moved: `background_cancelled{why: stop}` settles `build` `cancelled`, and its
+# quiet cancel note follows. While the run is down the host holds notes: the hold withdraws the
+# unread note by the call's own `by` (`inbox_withdrawn`), so the call owes it again. The run resumes
+# under the hold, so the stopped step's next model call doesn't read the note, and the run's end
+# leaves it owed for good.
+kind: resume
+flow: |
+  id: bg
+  name: bg
+  llm_config: {provider: openai, model: gpt-5.5}
+  input:
+    m: !Inbox(Message)
+  nodes:
+    chat:
+      kind: agent
+      steer_inbox: ${input.m}
+      background_tools: true
+      tools: [build, lookup]
+      prompt: Build it.
+      output: !Optional(str)
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  tools:
+    build:
+      description: Build the project.
+      concurrency_safe: true
+      background: {wait: 0}
+      parameters: {type: object, properties: {}}
+      results:
+      - {return: built, ends: never}
+    lookup:
+      description: Look something up.
+      concurrency_safe: true
+      parameters: {type: object, properties: {}}
+      results:
+      - {return: found}
+  stop:
+    chat: {after: {tool_call: 2}}
+  sends:
+  - {hold_notes: true, down: true}
+  models:
+    chat:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: tool_call, id: c1, name: build, arguments: {}}
+          - {type: tool_call, id: c2, name: lookup, arguments: {}}
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: text, text: resumed}
+expect:
+  output: {status: succeeded, output: resumed}
+  trace: [[run_started, null, {effective_llm_by_static_path: {chat: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: r1}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {}}], [node_started, __start__], [pool_commit, __start__, {value: {m: {inbox: m}}}], [node_succeeded, __start__, {commit: 6}], [node_started, chat], [node_step, chat, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {}, id: c1, name: build, type: tool_call}, {arguments: {}, id: c2, name: lookup, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 7fcd2977623a6ef76469cc0fb689ddf6496496738aa7db3ecb1c8b2a8031f82e, response_id: null, usage: null}}], [node_step, chat, {n: 2, step: {background: {attempt: 1, cancelled: false, handle: r1/chat/1/0, inbox: m, label: build 1, moved: at_once, owner: o1, tool: build}, call_id: c1, is_error: false, kind: tool_result, output: "Still running in the background as `build 1` (handle `r1/chat/1/0`, 0 s so far). You'll be told when it ends; don't poll it."}}], [run_stopped, null, {node_ids: [chat], reason: signal}], [background_cancelled, null, {handles: [r1/chat/1/0], why: stop}], [pool_commit, __start__, {background: {again: 12, handle: r1/chat/1/0}, by: {kind: tool, name: build, node: chat, run: r1}, key: __start__.m, value: {author: build 1, parts: [{arguments: {handle: r1/chat/1/0, tool: build}, summary: 'build 1 (handle `r1/chat/1/0`) was cancelled after 0 s: the run was stopped.', tool: background, type: action}], role: user}}], [inbox_withdrawn, null, {by: {kind: tool, name: build, node: chat, run: r1}, chosen: true, events: [13], inbox: m}], [run_resumed, null, {num_workers: 0, retry_node_ids: [chat]}], [node_started, chat], [node_step, chat, {n: 3, step: {call_id: c2, closed: crashed, is_error: true, kind: tool_result, output: The tool call was interrupted; its outcome is unknown. Check its effect before retrying.}}], [node_step, chat, {n: 4, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: resumed, type: text}], role: assistant}, purpose: chat, request_sha256: ad5af3d9051cbb545bae00dfd4fa98e4d9596bfe8b848b68de1caed7b8101e2b, response_id: null, usage: null}}], [pool_commit, chat, {value: resumed}], [pool_commit, chat, {key: chat.new_messages, steps: [9, 10, 17, 18]}], [node_succeeded, chat, {commit: 19, messages: 20}], [node_started, __end__], [pool_commit, __end__, {value: resumed}], [node_succeeded, __end__, {commit: 23}]]
+resume: {}

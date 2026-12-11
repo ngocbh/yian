@@ -254,12 +254,12 @@ A run log is a JSON Lines file: one record per line, appended and never rewritte
 compact JSON with its keys sorted:
 
 ```json
-{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":43,"seq":8}
+{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":44,"seq":8}
 ```
 
 | Key | What it holds |
 |---|---|
-| `schema` | The record format, `43`. yian reads only this one. A log of schema 10 to 42 reads as `run log schema N predates schema 43 and is not supported`, any other as `unsupported run-record schema: N` |
+| `schema` | The record format, `44`. yian reads only this one. A log of schema 10 to 43 reads as `run log schema N predates schema 44 and is not supported`, any other as `unsupported run-record schema: N` |
 | `run_id` | The run's id |
 | `seq` | The record's place in the log, from 0 |
 | `at` | When the record was appended, in UTC with milliseconds. Use `seq`, not `at`, for order |
@@ -331,16 +331,23 @@ one record. `why` is `model` (`background_cancel`, by the agent), `host` (`cance
 an interrupt that cancels whose turn was over), `interrupt` (an interrupt that cancels, when it
 appends no `interrupted`) or `stop` (a host stop, whose record names every open call and no inbox).
 An `interrupted` record with `cancel_background: true` settles every open call of its inbox
-`cancelled`. A yield whose agent such an interrupt named, or an earlier `interrupted` of its inbox
+`cancelled`. Every cancel but the model's drops what a call owed and owes its quiet cancel note
+under the record's seq: a send keyed `background:<handle>:cancelled` (or
+`background:<handle>:end:again:<seq>`, sent later) holding `background: {handle, again: seq}`.
+When it can never go, `background_settled` (`outcome: cancelled`, `delivered: refused`, no
+`result`) drops it; a claimer's result that shows the cancel (below) pays it. No other record names
+`outcome: cancelled`. A yield whose agent such an interrupt named, or an earlier `interrupted` of its inbox
 named, after its reply's `model_call` holds `cancelled: true`: it opens and settles the call at
 once. One that names no agent, or a `background_cancelled` by an interrupt, does this for every
 reader of its inbox.
 
 A call's `tool_result` that shows background calls' ends (a tool's `claim(handle).show()`) holds
 `shows: [{handle, outcome}]`, each `outcome` `done`, `failed` or `timed_out`. It settles each call
-it names `delivered: shown`, and no end note is sent; its `output` is what the model reads. The run
-refuses an entry with no outcome, one that names no open call of the agent's steer inbox, and
-`shows` on an error result.
+it names `delivered: shown`, and no end note is sent; its `output` is what the model reads. An
+entry with `outcome: cancelled` shows the cancel of a call that still owes its cancel note: the call
+reads `delivered: shown`, and the note is owed no more. The run refuses an entry with no outcome,
+one that names no open call of the agent's steer inbox (for `cancelled`, no call of it owing its
+cancel note), and `shows` on an error result.
 
 `yian status` reads these records to say where a run stands. See [How yian works](/how-it-works/)
 for how yian replays a log to recover a run.

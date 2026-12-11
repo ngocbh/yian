@@ -327,9 +327,11 @@ A case can't hold code, so its host is declared under `host`.
   `events` and `stream` cover the whole run. An item with `hold: true` is delivered with no
   `advance` after it, so the next item lands on the same waiting run. Any item may say who makes
   it, `by: {kind, name, run?, node?}`, which the runner passes as the call's `by`. A run still
-  waiting when the items run out fails the case. More forms of a send item:
+  waiting when the items run out fails the case, unless it raised (a `stop`, say). More forms of a send item:
   - `{hold_notes: true}` calls `holdNotes(log)` and keeps the hold; `{release_notes: true}`
-    releases the last hold kept, so its owed notes are sent. Both are sent while the run waits.
+    releases the last hold kept, so its owed notes are sent. Both are sent while the run waits;
+    in a `resume` case, `{hold_notes: true, down: true}` takes the hold after the cut and before
+    the resume.
   - `{touch: <file name>}` (a plain name, not `.` or `..`) creates that empty file in the case's
     folder, beside the run's log, while the run waits, as an outside event a tool module's tool
     may wait for. When a background call of the run runs in the runner's process, the runner then
@@ -429,7 +431,7 @@ A case can't hold code, so its host is declared under `host`.
   counting are a `sends` item's, and `after` is required. When the run reaches the point, the
   runner aborts the run's `signal` with a `ConformanceStop` error, so the run rejects with it: a
   `run` case expects `raises: {class: ConformanceStop, message: conformance stop}`, and its trace
-  ends with `run_stopped`, then, when background calls were open, the stop's `background_cancelled`. A stop whose point is never reached fails the case after the
+  ends with `run_stopped`, then, when background calls were open, the stop's `background_cancelled` and each call's cancel note. A stop whose point is never reached fails the case after the
   comparisons, like a leftover entry.
 - **`memory`**: memories the host binds to the flow's memory inputs, by input name. An entry is
   `{type: FileMemory, id: <identity>, files: {<path>: <text>}, held: {node: <node id>, <point>}}`
@@ -727,7 +729,8 @@ The runner's selection flags, each repeatable, are `--group`, `--kind`, `--case 
 one `FAIL` line per failing case and a summary, counts a failing `pending` case as expected, and
 exits 1 when any case fails. On every `run` and `resume` case with a log it also checks the log's
 invariants (in-flight nodes within `num_workers`, no record after the terminal outcome, only node
-steps and the stop's `background_cancelled` after a `run_stopped` until a `run_resumed`,
+steps, the stop's `background_cancelled`, and its cancel notes, their refused settles or a hold's
+withdraws of them after a `run_stopped` until a `run_resumed`,
 `inspectRun` agreeing with a replay, a finished log resumed read-only).
 `--crash-sweep` also cuts each serial `run` case that expects `output`, isn't `pending`, and has no
 `host.stop`, no `host.sends` item sent at a point or while down (`after`, `down`), and no `held`

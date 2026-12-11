@@ -46,7 +46,7 @@ import {
 } from "../events.ts";
 import { ExpressionError } from "../expr/expressions.ts";
 import { exprRefsOf } from "../expr/template.ts";
-import { type CompleteResult, ELSE_HANDLE, Grow, Node, NodeKind, Output } from "../nodes/base.ts";
+import { type CompleteResult, ELSE_HANDLE, Grow, isActionMessage, Node, NodeKind, Output } from "../nodes/base.ts";
 import { BindingError, copyValue } from "../nodes/binding.ts";
 import { ToolNode } from "../nodes/tool/node.ts";
 import {
@@ -96,6 +96,7 @@ import {
   BackgroundState,
   backgroundSendRefusal,
   openOnInbox,
+  owesCancelNote,
   settleAtEnd,
   shownEnds,
   yieldFacts,
@@ -1554,6 +1555,7 @@ function settleRefusal(state: RunState, record: BackgroundSettledRecord): { reas
   // Notes a settled call owes that can never go are dropped by a refused one of its own outcome.
   const drops = record.delivered === "refused" && call.owed.length > 0 && record.outcome === call.outcome;
   if (call.state !== "open" && !drops) return { reason: "settled", message: `background call ${handle} already settled` };
+  if (call.state === "open" && record.outcome === "cancelled") return { reason: "settled", message: `only a cancel settles background call ${handle} cancelled` };
   if (record.delivered === "held" && state.waits.inboxes.get(call.inbox)?.closed === true) {
     return { reason: "inbox_closed", message: `inbox ${reprText(call.inbox)} is closed, so no note of background call ${handle} can be held` };
   }
@@ -1901,7 +1903,9 @@ function interruptNames(
   );
   // Offline no engine says which in-flight node opened the inbox, so any counts as a reader.
   const readersOpen = (running ?? [...state.inFlight]).some(counts) || bound.length > 0;
-  if (!readersOpen && awaitsNextMessage(w, inbox)) return null;
+  // Actions alone start no turn, so an inbox holding only them still waits for its next message.
+  const isAction = (seq: number) => isActionMessage(state.inboxEvents.get(seq)?.toObject());
+  if (!readersOpen && awaitsNextMessage(w, inbox, isAction)) return null;
   // Already stopping: a second Esc never carries a Stop into the next reply.
   if (w.stops.has(inbox)) return null;
   // Only an interrupt of this inbox makes a reader stopping: one holding it, or, in flight, having
@@ -5034,7 +5038,8 @@ function steerInboxOf(state: RunState, nodeId: string): string | undefined {
 /**
  * Require a claimer's `tool_result`, whose `shows` settles background calls `shown`, to be written
  * by a running node that lets its tools run in the background, in the shape `shownEnds` reads, each
- * call it shows open and of the steer inbox the state knows the node reads.
+ * call it shows open, or cancelled and owing its cancel note, and of the steer inbox the state knows
+ * the node reads.
  */
 function validateShowsStep(state: RunState, nodeId: string, step: Readonly<JsonObject>, idle: boolean): void {
   if (!state.flow.nodes.get(nodeId)!.allowsBackgroundTools()) {
@@ -5045,10 +5050,12 @@ function validateShowsStep(state: RunState, nodeId: string, step: Readonly<JsonO
   // has none it knows, so the check can't refuse its showing another inbox's call; the live loop
   // claims only calls of the agent's own inbox.
   const reads = steerInboxOf(state, nodeId);
-  for (const { handle } of shownEnds(step)) {
+  for (const { handle, outcome } of shownEnds(step)) {
     const call = state.background.calls.get(handle);
     const shows = `a tool_result shows background call ${reprText(handle)}`;
-    if (call?.state !== "open") throw new YianRangeError(`${shows}, which isn't open`);
+    if (outcome === "cancelled") {
+      if (call === undefined || !owesCancelNote(call)) throw new YianRangeError(`${shows} cancelled, which owes no cancel note`);
+    } else if (call?.state !== "open") throw new YianRangeError(`${shows}, which isn't open`);
     if (reads !== undefined && call.inbox !== reads) {
       throw new YianRangeError(`${shows} of inbox ${reprText(call.inbox)}; node ${reprText(nodeId)} reads ${reprText(reads)}`);
     }

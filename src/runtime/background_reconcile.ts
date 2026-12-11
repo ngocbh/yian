@@ -13,13 +13,13 @@
 
 import { reprText } from "../diagnostics.ts";
 import type { Author } from "../memory/base.ts";
-import { type AdoptedCall, isActionMessage } from "../nodes/base.ts";
+import { type AdoptedCall, type CallEnd, isActionMessage } from "../nodes/base.ts";
 import { TypedValue } from "../typesys/values.ts";
 import type { BackgroundCall } from "./background.ts";
-import { endNote, type NoteLimits, runningNote } from "./background_notes.ts";
+import { cancelNote, endNote, type NoteLimits, runningNote } from "./background_notes.ts";
 import { type NoteCall, type OwedNotes, refusedNote, type Sent, type Told, warnsOf } from "./background_owed.ts";
 import type { DeliveryOp } from "./engine.ts";
-import { type BackgroundSend, type BackgroundSettledOutcome, BackgroundSettledRecord, PoolCommitRecord, runRecordAt } from "./log.ts";
+import { type BackgroundSend, type BackgroundSettledOutcome, BackgroundSettledRecord, PoolCommitRecord, recordTimeMs, runRecordAt } from "./log.ts";
 import { DeliveryRefused } from "./state.ts";
 
 /** A call of the run a reconcile takes up: an open one to pick up, or a settled one whose owed notes it sends. */
@@ -160,26 +160,28 @@ function settleWith(
 
 /**
  * Send again each note `call` owes (a settled call, or an open one before its pick-up), whose owner
- * is gone, in the order owed, read from the log: a send a hold took back, or an end it held,
- * written again with no time, since when it ended is unknown here. While a hold stands they are
- * owed here instead, under the dead owner's lease, and go at its release. A refused one follows
- * `refusedNote`: an end that can never go settles the call `refused`, which drops what it owes; any
- * other is dropped.
+ * is gone, in the order owed, read from the log: a send a hold took back, an end it held, written
+ * again with no time, since when it ended is unknown here, or the cancel note a cancel owes, timed
+ * by the cancel's record. While a hold stands they are owed here instead, under the dead owner's
+ * lease, and go at its release. A refused one follows `refusedNote`: an end that can never go
+ * settles the call `refused`, which drops what it owes; any other is dropped.
  */
 function sendOwed(call: BackgroundCall, ports: ReconcilePorts, owner: ReconcileOwner): void {
-  // A cancelled call owes nothing, so one that owes ended as an end note or a lost note says.
+  // A call that owes ended as an end note, a lost note or a cancel note says.
   const outcome = call.outcome as BackgroundSettledOutcome;
   const held = owner.held();
   if (held && !owner.borrow(call.owner)) return;
   for (const seq of call.owed) {
-    const record = runRecordAt(owner.key, seq)?.envelope.record;
+    const envelope = runRecordAt(owner.key, seq)?.envelope;
+    const record = envelope?.record;
     const end = seq === (call.endSent ?? call.settledAt);
     let event: object;
     if (record instanceof PoolCommitRecord && record.value !== null) event = TypedValue.fromWire(record.value).toObject() as object;
     else if (outcome === "lost") event = lostNote(call, owner.limits());
+    else if (outcome === "cancelled") event = cancelNote(call, call.why!, envelope?.at == null ? null : recordTimeMs(envelope.at), owner.limits());
     else {
       const result = record instanceof BackgroundSettledRecord ? (record.result ?? "") : "";
-      event = endNote(call, { outcome, text: result, result }, { ...owner.limits(), now: null }).message;
+      event = endNote(call, { outcome: outcome as CallEnd["outcome"], text: result, result }, { ...owner.limits(), now: null }).message;
     }
     const sent: Sent = { call, event, kind: end ? "end" : "note", quiet: isActionMessage(event), outcome: end ? outcome : null, first: seq };
     if (held) {
@@ -196,7 +198,7 @@ function sendOwed(call: BackgroundCall, ports: ReconcilePorts, owner: ReconcileO
       if (how !== "moot" && warnsOf(error)) owner.warn(`background call ${call.label} (handle ${reprText(call.handle)})'s owed note wasn't sent`, error);
       if (how !== "refuse") continue;
       const settled = ports.append({ kind: "background_settled", handle: call.handle, outcome, delivered: "refused", result: null })!;
-      return owner.tell(call, { kind: "refused", quiet: false, seq: settled, outcome });
+      return owner.tell(call, { kind: "refused", quiet: outcome === "cancelled", seq: settled, outcome });
     }
     owner.notes.keep(again, sent);
     owner.tell(call, { kind: sent.kind, quiet: sent.quiet, seq: again, outcome: sent.outcome });

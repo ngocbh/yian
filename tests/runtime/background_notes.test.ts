@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { endNote } from "../../src/runtime/background_notes.ts";
+import { cancelNote, endNote } from "../../src/runtime/background_notes.ts";
 import { canonicalTyped } from "../../src/runtime/log.ts";
 import { eventBytes } from "../../src/typesys/json.ts";
 import { builtinType } from "../../src/typesys/types.ts";
@@ -54,4 +54,21 @@ test("a lone surrogate in a call's text or result is made U+FFFD, so the note ca
   expect(note.text.endsWith("\n\na�b")).toBe(true);
   expect(note.result).toBe("c�");
   expect(eventSize(note.message)).toBeGreaterThan(0);
+});
+
+test("a cancel note is a quiet action signed by the label: how long the call ran, and who or what cancelled it", () => {
+  const call = { label: "build 1", handle: H, tool: "build", startedAt: 0 };
+  const limits = { noteChars: 16_000, maxEventBytes: 1024 * 1024 };
+  const summary = (note: object) => (note as { parts: { summary: string }[] }).parts[0]!.summary;
+  expect(cancelNote(call, "host", 40_000, limits)).toEqual({
+    role: "user",
+    author: "build 1",
+    parts: [{ type: "action", tool: "background", summary: `build 1 (handle \`${H}\`) was cancelled after 40 s: the host cancelled it.`, arguments: { handle: H, tool: "build" } }],
+  });
+  expect(summary(cancelNote(call, "interrupt", 2_600, limits))).toBe(`build 1 (handle \`${H}\`) was cancelled after 3 s: an interrupt cancelled it.`);
+  expect(summary(cancelNote(call, "stop", 0, limits))).toBe(`build 1 (handle \`${H}\`) was cancelled after 0 s: the run was stopped.`);
+  // With no time it says none; a head over the run's events is cut to fit.
+  expect(summary(cancelNote(call, "stop", null, limits))).toBe(`build 1 (handle \`${H}\`) was cancelled: the run was stopped.`);
+  const tight = cancelNote(call, "host", 40_000, { ...limits, maxEventBytes: 200 });
+  expect([eventSize(tight) <= 200, summary(tight)]).toEqual([true, expect.stringMatching(/^build 1 \(handle .*\n… cut at \d+ characters$/s)]);
 });

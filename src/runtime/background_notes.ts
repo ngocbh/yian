@@ -1,11 +1,13 @@
 /**
- * The texts of a background call's notes: its end note, and the notes it sends while it runs, each
- * cut to fit the run's recorded limits.
+ * The texts of a background call's notes: its end note, the notes it sends while it runs, and the
+ * note that a host, an interrupt or a stop cancelled it, each cut to fit the run's recorded limits.
  *
- * Knows about: nodes/base (`AdoptedCall`, `CallEnd`), typesys.
+ * Knows about: nodes/base (`AdoptedCall`, `CallEnd`), tools/background (`BackgroundCancelWhy`),
+ * typesys.
  */
 
 import type { AdoptedCall, CallEnd } from "../nodes/base.ts";
+import type { BackgroundCancelWhy } from "../tools/background.ts";
 import { eventBytes } from "../typesys/json.ts";
 import { codePointCount } from "../typesys/values.ts";
 
@@ -56,8 +58,7 @@ export function endNote(
   end: CallEnd,
   limits: Cut & { readonly now: number | null },
 ): EndNote {
-  const after = limits.now === null ? "" : ` after ${Math.max(0, Math.round((limits.now - call.startedAt) / 1000))} s`;
-  const head = `${call.label} (handle \`${call.handle}\`) ended${after}: ${end.outcome}.\n\n`;
+  const head = `${call.label} (handle \`${call.handle}\`) ended${ranFor(call, limits.now)}: ${end.outcome}.\n\n`;
   const message = (text: string) => ({ role: "user", author: call.label, parts: [{ type: "text", text }] }) as const;
   const text = noteText(head, end.text, limits, message, "; background_wait with its handle returns all of it");
   // A lone surrogate can't be written to the log, so it reads as U+FFFD.
@@ -81,6 +82,41 @@ export function runningNote(call: Pick<AdoptedCall, "label" | "handle" | "tool">
     parts: [{ type: "action", tool: "background", summary, arguments: { handle: call.handle, tool: call.tool } }],
   });
   return action(noteText("", text, limits, action));
+}
+
+/** What a cancel note says cancelled the call, by the cancel's `why`. */
+const CANCELLED: Readonly<Partial<Record<BackgroundCancelWhy, string>>> = {
+  host: "the host cancelled it",
+  interrupt: "an interrupt cancelled it",
+  stop: "the run was stopped",
+};
+
+/**
+ * Return what the agent reads of `call`, which `why` cancelled at `now` (the run's clock; `null`
+ * when unknown, which leaves out how long it ran): how long it ran, and who or what cancelled it,
+ * for a host, an interrupt or a stop.
+ */
+export function cancelText(call: Pick<AdoptedCall, "label" | "handle" | "startedAt">, why: BackgroundCancelWhy, now: number | null): string {
+  const by = CANCELLED[why];
+  return `${call.label} (handle \`${call.handle}\`) was cancelled${ranFor(call, now)}${by === undefined ? "" : `: ${by}`}.`;
+}
+
+/**
+ * Return the quiet note of `call`, which a host, an interrupt or a stop (`why`) cancelled at `now`
+ * (`cancelText`): an action of the tool `background` signed by its label, cut as a running note is.
+ */
+export function cancelNote(
+  call: Pick<AdoptedCall, "label" | "handle" | "tool" | "startedAt">,
+  why: BackgroundCancelWhy,
+  now: number | null,
+  limits: Cut,
+): object {
+  return runningNote(call, cancelText(call, why, now), true, limits);
+}
+
+/** ` after <n> s`, how long `call` ran until `now`, in whole seconds; empty when `now` is `null`. */
+function ranFor(call: Pick<AdoptedCall, "startedAt">, now: number | null): string {
+  return now === null ? "" : ` after ${Math.max(0, Math.round((now - call.startedAt) / 1000))} s`;
 }
 
 /**

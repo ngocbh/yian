@@ -14,7 +14,7 @@ input:
   proj: !str
 
 nodes:
-  # STATIC — a literal questions list; its text is a wiring template that reads the pool.
+  # STATIC — a literal questions list; its strings are text templates that read the pool.
   ask_static:
     kind: call
     call: ask

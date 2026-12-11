@@ -1,8 +1,8 @@
 /**
  * A `${...}` string is a text template, and a flow template is a file with `{{...}}` holes, so the
- * docs pages never say "template" alone for either. Code spans and fenced blocks hold names
- * (`template:`, `check=template`, a JSON field), not words, so they aren't read, and neither is a
- * link's target.
+ * docs pages and the `composing-agents` skill never say "template" alone for either. Code spans
+ * and fenced blocks hold names (`template:`, `check=template`, a JSON field), not words, so they
+ * aren't read, and neither is a link's target.
  */
 
 import { expect, test } from "bun:test";
@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PAGES = fileURLToPath(new URL("../../docs/src/content/docs", import.meta.url));
+const SKILL = fileURLToPath(new URL("../../.claude/skills/composing-agents", import.meta.url));
 
 /** "template" with no "text" or "flow" before it, a line break between them allowed. */
 const BARE = /(?<!\b(?:text|flow)[\s-]+)\btemplates?\b/gi;
@@ -48,6 +49,10 @@ function bareTemplates(dir: string): string[] {
 
 test("no docs page says a bare template", () => {
   expect(bareTemplates(PAGES)).toEqual([]);
+});
+
+test("the composing-agents skill says no bare template", () => {
+  expect(bareTemplates(SKILL)).toEqual([]);
 });
 
 test("code spans, fences and link targets aren't read; a qualifier may end the line before", () => {

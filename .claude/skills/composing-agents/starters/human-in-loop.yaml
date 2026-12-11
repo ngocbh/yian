@@ -27,7 +27,7 @@ nodes:
     kind: call
     call: ask
     input:
-      prompt: |-                   # a wiring template: it reads the pool, not local names
+      prompt: |-                   # a text template: it reads the pool, not local names
         Here is the draft:
 
         ${draft.output}

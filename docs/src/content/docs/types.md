@@ -263,15 +263,18 @@ the input's type:
 |---|---|---|
 | `list(int)` | `list(Optional(int))` | Yes |
 | `Buy` record | `object` | Yes |
+| `dict(str, int)` | `dict(str, float)` | Yes |
+| `{a: int}` | `dict(str, int)` | Yes: each field fits the value type |
 | `Literal(small)` | `Literal(small, large)` | Yes |
 | `int(1..10)` | `int(0..100)` | Yes |
 | `date` | `str` | Yes |
 | `str` | `Literal(small, large)` | No |
 | `Optional(str)` | `str` | No |
 | `int(0..)` | `int(0..100)` | No |
-| `object` or `Any` | `int` or a record | No |
+| `object` or `Any` | `int`, a record or `dict(str, int)` | No |
 | `Order` (a union) | `Buy` (a member) | No |
 | `{a: int, b: Optional(int)}` | `{a: int}` | No: records are closed |
+| `dict(str, int)` | `{a: int}` | No: a dict may lack `a` or hold other keys |
 
 To pass a wider value anyway, tag the binding, which checks it when it runs (`size: !Size
 ${input.s}`), or narrow it first. A tagged loop seed relaxes only the `Optional` row: under

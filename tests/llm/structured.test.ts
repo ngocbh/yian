@@ -137,6 +137,22 @@ const SCHEMAS: Record<string, JsonObject> = {
     title: "Record",
     type: "object",
   },
+  // A dict's values have a schema, so it is open as an `object` is, at the root or in a field.
+  "corpus:Dict": {
+    properties: { value: { additionalProperties: { type: "integer" }, title: "Value", type: "object" } },
+    required: ["value"],
+    title: "ScalarWrapper",
+    type: "object",
+  },
+  "corpus:Tally": {
+    properties: {
+      answer: { title: "Answer", type: "string" },
+      tally: { additionalProperties: { type: "integer" }, title: "Tally", type: "object" },
+    },
+    required: ["answer", "tally"],
+    title: "Record",
+    type: "object",
+  },
   // The record of the `run-agent` cases that script structured replies.
   "run-agent:Record": {
     properties: { name: { title: "Name", type: "string" }, score: { title: "Score", type: "integer" } },
@@ -309,7 +325,7 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
   // An open schema under thinking can go neither as an output format (its grammar rejects an
   // open schema) nor as a forced tool (thinking forbids forcing one).
   for (const type of ["adaptive", "enabled", "between_tools"]) {
-    for (const key of ["open_schema_test:object", "open_schema_test:Any", "open_schema_test:R"]) {
+    for (const key of ["open_schema_test:object", "open_schema_test:Any", "open_schema_test:R", "corpus:Dict", "corpus:Tally"]) {
       test(`row 2: thinking ${type} with ${key} sends an unforced tool that keeps its open part`, () => {
         const schema = SCHEMAS[key]!;
         const block: JsonObject = { thinking: { type, budget_tokens: 1024n }, max_tokens: 4096n };
@@ -466,6 +482,31 @@ describe("planStructured: row 11, every other route", () => {
   test("the subscription forces the tool even for a model without tool choice", () => {
     const plan = planStructured(target({ model: "deepseek-reasoner", subscription: true }), REC);
     expect(plan.strategy).toBe("forced_tool");
+  });
+});
+
+describe("planStructured: a dict is open, and a record root without additionalProperties closed", () => {
+  // Each strict route would refuse a dict's schema, or, under Anthropic's thinking, close it to `{}`.
+  test.each(["corpus:Dict", "corpus:Tally"])("%s takes an open object's tool on Azure and Responses", (key) => {
+    const schema = SCHEMAS[key]!;
+    const name = schema["title"] as string;
+    const azure = (model: string, protocol: string) => target({ provider: "azure", model, protocol });
+    const forced = (strict: boolean | null, parallel: boolean | null) =>
+      want({ strategy: "forced_tool", name, tools: [{ schema, strict }], named: name, parallel });
+    expectSame(fields(planStructured(azure("gpt-4o", "openai_chat"), schema)), forced(null, false));
+    expectSame(fields(planStructured(azure("gpt-5-codex", "openai_responses"), schema)), forced(false, null));
+    expectSame(fields(planStructured(target(), schema)), forced(false, false));
+    expectSame(fields(planStructured(target({ model: "gpt-5.5", subscription: true }), schema)), forced(false, false));
+  });
+
+  test("an AGENT's record root names no additionalProperties, so it keeps the strict routes", () => {
+    const thinking = target({ provider: "anthropic", model: "claude-opus-5-5", protocol: "anthropic_messages" });
+    const plan = planStructured({ ...thinking, block: { thinking: { type: "enabled" } } }, REC);
+    expectSame(fields(plan), want({ strategy: "json_schema", format: { schema: anthropicOutputSchema(REC) } }));
+    const azure = planStructured(target({ provider: "azure", model: "gpt-4o", protocol: "openai_chat" }), REC);
+    expectSame(fields(azure), want({ strategy: "json_schema", format: { schema: strictJsonSchema(REC), strict: true } }));
+    expect(planStructured(target(), REC).tools[0]!.strict).toBeNull();
+    expect(planStructured(target({ model: "gpt-5.5", subscription: true }), REC).tools[0]!.strict).toBeNull();
   });
 });
 

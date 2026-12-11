@@ -15,13 +15,14 @@ import { encodeBody } from "./body.ts";
 import { copyJson, isPlainObject, put, ToolSpec } from "./messages.ts";
 
 /**
- * Return whether a JSON schema has an open part: an empty `{}` subschema (any value) or
- * `additionalProperties: true`, anywhere, `$defs` included.
+ * Return whether a JSON schema has an open part: an empty `{}` subschema (any value), or an
+ * `additionalProperties` that is `true` or a schema, anywhere, `$defs` included. An object with no
+ * `additionalProperties` key is closed.
  *
- * These are the shapes `typeToSchema` emits for an `object`, `Any` or elementless-list output;
- * strict structured-output modes reject them. It reads the root and the subschemas under `items`,
- * `additionalProperties`, the `properties` and `$defs` maps, and the `anyOf`, `oneOf` and `allOf`
- * lists; other keywords (`prefixItems`, `not`) are not inspected.
+ * These are the shapes `typeToSchema` emits for an `object`, a dict, `Any` or an elementless-list
+ * output; strict structured-output modes reject them, or close a dict to `{}`. It reads the root
+ * and the subschemas under `items`, the `properties` and `$defs` maps, and the `anyOf`, `oneOf` and
+ * `allOf` lists; other keywords (`prefixItems`, `not`) are not inspected.
  *
  * @param schema The JSON schema; it is only read.
  * @returns `true` when it has an open part; `false` when it has none or is not an object.
@@ -31,11 +32,9 @@ export function hasOpenSchema(schema: JsonValue): boolean {
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (!isPlainObject(node)) continue;
-    if (Object.keys(node).length === 0 || node["additionalProperties"] === true) return true;
-    for (const key of ["items", "additionalProperties"]) {
-      const value = node[key];
-      if (isPlainObject(value)) stack.push(value);
-    }
+    const extra = node["additionalProperties"];
+    if (Object.keys(node).length === 0 || extra === true || isPlainObject(extra)) return true;
+    if (isPlainObject(node["items"])) stack.push(node["items"]);
     // Walk the maps by value, so an empty `properties: {}` is not itself open.
     for (const key of ["properties", "$defs"]) {
       const value = node[key];

@@ -1631,22 +1631,26 @@ const STDERR_KEEP_CHARS = 16 * 1024;
 const STDERR_LINES = 20;
 
 /**
- * The script of a stdio server's watcher, run by `sh -p` with only `PATH` set, in its own process
+ * The script of a stdio server's watcher, run by `sh` with only `PATH` set, in its own process
  * group; `$1` is the server's process group. It reads the lifeline, fd 3, whose other end only the
  * host holds. A `close` line means the host ended the group, or the server exited by itself: it
- * exits. The lifeline's end means the host died, even by SIGKILL: it sends the group SIGTERM and,
- * 2 s later, SIGKILL, checking just before each that the group still exists, as its id may have
- * been reused. It ignores the signals a terminal or a server's own group signal would send it. One
- * line, so `ps` shows it whole.
+ * exits. The lifeline's end means the host died, even by SIGKILL: it runs close's sequence, giving
+ * the server 2 s to exit, as its stdin ended too, then sending the group SIGTERM and, 2 s later,
+ * SIGKILL. It polls the group each second, stops once it's gone, and checks it just before each
+ * signal, as its id may be reused. It ignores the signals a terminal sends. One line, so `ps` shows
+ * it whole.
  */
 const WATCH_SCRIPT = [
+  "g=$1",
+  'grace() { i=0; while [ "$i" -lt 2 ] && kill -0 -"$g" 2>/dev/null; do command -p sleep 1; i=$((i + 1)); done; }',
   "trap '' HUP INT QUIT USR1 USR2 ALRM",
   'while IFS= read -r line <&3; do if [ "$line" = close ]; then exit 0; fi; done',
-  'kill -0 -"$1" 2>/dev/null || exit 0',
-  'kill -TERM -"$1" 2>/dev/null',
-  "command -p sleep 2",
-  'kill -0 -"$1" 2>/dev/null || exit 0',
-  'kill -KILL -"$1" 2>/dev/null',
+  "grace",
+  'kill -0 -"$g" 2>/dev/null || exit 0',
+  'kill -TERM -"$g" 2>/dev/null',
+  "grace",
+  'kill -0 -"$g" 2>/dev/null || exit 0',
+  'kill -KILL -"$g" 2>/dev/null',
 ].join("; ");
 
 /** Whether this process warned that a stdio server runs without its watcher. */
@@ -1656,6 +1660,11 @@ let watchWarned = false;
 function watchLost(why: string): void {
   if (!watchWarned) processWarn(`a stdio MCP server may outlive this process if it crashes: ${why}`);
   watchWarned = true;
+}
+
+/** Forget that this process warned of a server without its watcher, so it warns again; for tests. */
+export function forgetWatchWarning(): void {
+  watchWarned = false;
 }
 
 /** The options of `StdioTransport`. */
@@ -1830,7 +1839,8 @@ export class StdioTransport {
     const shell = this.options.watchShell ?? "/bin/sh";
     let watcher: ChildProcess;
     try {
-      watcher = spawn(shell, ["-p", "-c", WATCH_SCRIPT, "yian-mcp-watch", String(group)], {
+      // No `sh -p`: busybox ash refuses it, and with this fixed env there is nothing for it to guard.
+      watcher = spawn(shell, ["-c", WATCH_SCRIPT, "yian-mcp-watch", String(group)], {
         cwd: "/",
         env: { PATH: "/usr/bin:/bin" },
         stdio: ["ignore", "ignore", "ignore", "pipe"],
@@ -1852,7 +1862,8 @@ export class StdioTransport {
     };
     watcher.once("error", (error) => gone(`its watcher didn't start (${error.message})`));
     watcher.once("exit", (code, signal) => {
-      gone(signal === null ? `its watcher exited (code ${code})` : `its watcher was killed by ${signal}`);
+      const why = signal === null ? `exited (code ${code}); is ${shell} a POSIX shell?` : `was killed by ${signal}`;
+      gone(`its watcher ${why}`);
     });
     watcher.unref();
     lifeline?.on("error", () => {});

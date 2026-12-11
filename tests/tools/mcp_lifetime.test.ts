@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 
-import { StdioTransport } from "../../src/tools/mcp.ts";
+import { forgetWatchWarning, StdioTransport } from "../../src/tools/mcp.ts";
 import { childAlive, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 
 const SLOW = 60_000;
@@ -31,6 +31,7 @@ afterEach(async () => {
   await Promise.all(open.splice(0).map((t) => t.close()));
   for (const group of groups.splice(0)) for (const pid of watchers(group)) kill(pid);
   killMarkers(markers.splice(0));
+  forgetWatchWarning();
 });
 
 afterAll(() => {
@@ -81,9 +82,9 @@ function groupAlive(group: number): boolean {
   }
 }
 
-/** A transport running `command` in `cwd`, closed in `afterEach`. */
-function transport(command: { command: string; args: string[] }, cwd?: string): StdioTransport {
-  const t = new StdioTransport({ ...command, cwd, maxMessageBytes: 1024, defaultEnv: getDefaultEnvironment() });
+/** A transport running `command` in `cwd`, its watcher run by `watchShell`; closed in `afterEach`. */
+function transport(command: { command: string; args: string[] }, cwd?: string, watchShell?: string): StdioTransport {
+  const t = new StdioTransport({ ...command, cwd, watchShell, maxMessageBytes: 1024, defaultEnv: getDefaultEnvironment() });
   open.push(t);
   return t;
 }
@@ -123,7 +124,8 @@ async function host(
     ${then === "end" ? "bound.unref();" : ""}
   `;
   const runtimeFlags = process.versions.bun === undefined ? [] : ["--no-install"];
-  const child = spawn(process.execPath, [...runtimeFlags, "-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+  // In its own process group, which a test may SIGKILL whole.
+  const child = spawn(process.execPath, [...runtimeFlags, "-e", script], { stdio: ["ignore", "pipe", "pipe"], detached: true });
   hosts.push(child);
   let out = "";
   child.stdout!.on("data", (chunk: Buffer) => (out += chunk.toString()));
@@ -200,23 +202,41 @@ describe.skipIf(process.platform === "win32")("a stdio server and its host", () 
   );
 
   test(
-    "a server that signals its own process group with SIGHUP leaves the watcher running",
+    "a host killed with SIGKILL gives the server 2 s to exit at stdin's end, as a close does",
     async () => {
-      const file = marker("hup");
-      // It waits 1 s so its watcher has started, then sends its group SIGHUP; bounded to 60 s.
-      const command = shServer(
-        "hup",
-        `trap '' TERM HUP; echo $$ >> "$1"; sleep 1; kill -HUP 0; echo sent >> "$1.hup"
-i=0; while [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done`,
-      );
+      const file = marker("graceful");
+      // At stdin's end it takes 1 s to shut down; SIGTERM would cut that short. Bounded by stdin.
+      const command = shServer("graceful", `echo $$ >> "$1"; cat >/dev/null; echo eof >> "$1.log"; sleep 1; echo graceful >> "$1.log"`);
       const { host: started, pids: [group] } = await host([{ command, args: [file] }], [file]);
-      expect(await waitFor(() => existsSync(`${file}.hup`), 10_000)).toBe(true);
       const watcher = watchers(group!);
       expect(watcher).toHaveLength(1);
 
       started.kill("SIGKILL");
 
       expect(await waitFor(() => !groupAlive(group!) && !watcher.some(childAlive), 15_000)).toBe(true);
+      expect(readFileSync(`${file}.log`, "utf8")).toBe("eof\ngraceful\n");
+    },
+    SLOW,
+  );
+
+  test(
+    "the watcher outlives a terminal's signals, and a SIGKILL to its host's whole process group",
+    async () => {
+      const file = marker("signals");
+      const command = shServer("signals", `trap '' TERM; echo $$ >> "$1"; i=0; while [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done`);
+      const { host: started, pids: [group] } = await host([{ command, args: [file] }], [file]);
+      const [watcher] = watchers(group!);
+      expect(watcher).toBeNumber();
+      for (const signal of ["SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGALRM"] as const) {
+        process.kill(watcher!, signal);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(childAlive(watcher!)).toBe(true);
+
+      // As a reaper aimed at the host's group would.
+      process.kill(-started.pid!, "SIGKILL");
+
+      expect(await waitFor(() => !groupAlive(group!) && !childAlive(watcher!), 15_000)).toBe(true);
     },
     SLOW,
   );
@@ -371,28 +391,51 @@ done`,
   });
 
   test(
-    "with no shell for the watcher, the server still runs, with one warning",
+    "a shell that refuses -p, as busybox ash does, still runs the watcher",
     async () => {
       const warnings: string[] = [];
       const onWarning = (warning: Error) => warnings.push(warning.message);
       process.on("warning", onWarning);
       try {
-        const servers = [0, 1].map(() => {
-          const t = new StdioTransport({
-            command: "sh",
-            args: ["-c", "sleep 30"],
-            maxMessageBytes: 1024,
-            defaultEnv: getDefaultEnvironment(),
-            watchShell: join(dir, "no-such-shell"),
-          });
-          open.push(t);
-          return t;
-        });
+        const shell = shServer("no-p", `case "$1" in -p) echo "illegal option -p" >&2; exit 2;; esac; exec /bin/sh "$@"`);
+        const t = transport({ command: "sh", args: ["-c", "sleep 30"] }, undefined, shell);
+        await t.start();
+        groups.push(t.pid!);
+        expect(await waitFor(() => watchers(t.pid!).length === 1, 3_000)).toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(warnings).toEqual([]);
+      } finally {
+        process.off("warning", onWarning);
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "with no shell for the watcher, the server still runs, with one warning that says why",
+    async () => {
+      const warnings: string[] = [];
+      const onWarning = (warning: Error) => warnings.push(warning.message);
+      process.on("warning", onWarning);
+      try {
+        const missing = join(dir, "no-such-shell");
+        const servers = [0, 1].map(() => transport({ command: "sh", args: ["-c", "sleep 30"] }, undefined, missing));
         for (const t of servers) await t.start();
         await new Promise((resolve) => setTimeout(resolve, 500));
         expect(servers.every((t) => childAlive(t.pid!))).toBe(true);
         expect(warnings).toHaveLength(1);
-        expect(warnings[0]).toStartWith("a stdio MCP server may outlive this process if it crashes:");
+        expect(warnings[0]).toStartWith("a stdio MCP server may outlive this process if it crashes: its watcher didn't start (");
+        expect(warnings[0]).toContain("no-such-shell");
+
+        forgetWatchWarning();
+        const failing = shServer("fails", "exit 2");
+        const t = transport({ command: "sh", args: ["-c", "sleep 30"] }, undefined, failing);
+        await t.start();
+        expect(await waitFor(() => warnings.length === 2, 3_000)).toBe(true);
+        expect(childAlive(t.pid!)).toBe(true);
+        expect(warnings[1]).toBe(
+          `a stdio MCP server may outlive this process if it crashes: its watcher exited (code 2); is ${failing} a POSIX shell?`,
+        );
       } finally {
         process.off("warning", onWarning);
       }

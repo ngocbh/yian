@@ -709,3 +709,13 @@ test("an absent optional field read bare breaks the value's tag", async () => {
     /^node 'chat' llm_config\.model: null does not match declared type str$/,
   );
 });
+
+test.each([
+  ["node", tagged("{model: !str '${input.d.zzz :- \"gpt-node\"}'}"), "gpt-node"],
+  ["flow", tagged("{}", "{provider: openai, model: !str '${input.d.zzz :- \"gpt-flow\"}'}"), "gpt-flow"],
+])("a dict's absent key a %s value reads is null", async (_layer, text, model) => {
+  const log = fresh("run.jsonl");
+  const result = await run(text, { d: {} }, { log });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(modelsOf(log)).toEqual({ chat: ["openai", model] });
+});

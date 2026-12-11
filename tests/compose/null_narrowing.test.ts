@@ -360,6 +360,53 @@ test("an unnarrowed optional field still cannot fill a required input", () => {
   );
 });
 
+const DICT_KEY_HINT =
+  "child expects 'int', source is 'Optional(int)'; a dict's key may be absent, and a null check doesn't " +
+  "narrow it: write `:- <default>` after the read, or tag the slot (`v: !int ${...}`) to check it at runtime";
+
+test("a null check doesn't narrow a dict's key, so the hint names :- or a tag", () => {
+  const error = loadError(() => assembleText(nestedFlow("input.a.b != null", "dict(str;int)", "${input.a.b}", "int")));
+  expect(error.message).toBe(`node 'route' cases[0].then call(need) argument 'v' — ${DICT_KEY_HINT}`);
+});
+
+/** A flow whose CALL `c` passes `source` to a def `need` taking `v: !int`; the input `m` is a `dict`. */
+const dictCall = (source: string, dict = "dict(str;int)") =>
+  `id: p\nname: p\ninput:\n  m: !${dict}\n` +
+  `nodes:\n  c:\n    kind: call\n    call: need\n    input:\n      v: ${source}\n` +
+  "output: ${c.output}\n" +
+  "defs:\n  need:\n    input:\n      v: !int\n" +
+  "    nodes:\n      p:\n        kind: code\n        input:\n          o: ${input.v}\n        code: return 1\n" +
+  "    output: ${p.output}\n";
+
+test("a dict's key fills a required input once defaulted or tagged", () => {
+  expect(loadError(() => assembleText(dictCall("${input.m.a}"))).message).toBe(
+    `call node 'c': binding 'v' — ${DICT_KEY_HINT}`,
+  );
+  expect(loadError(() => assembleText(dictCall("${input.m?.a}"))).message).toBe(
+    `call node 'c': binding 'v' — ${DICT_KEY_HINT}`,
+  );
+  assembleText(dictCall("${input.m.a :- 0}"));
+  assembleText(dictCall("!int ${input.m.a}"));
+});
+
+test.each(["${input.m.a :- input.m.b}", "${input.m.a | input.m.b}"])(
+  "a dict's key as the fallback may be null too, and the hint says so: %s",
+  (source) => {
+    expect(loadError(() => assembleText(dictCall(source))).message).toBe(
+      "call node 'c': binding 'v' — child expects 'int', source is 'Optional(int)'; a dict's key may be absent, so " +
+        "the fallback may be null too: end with a fallback that can't be null, or tag the slot (`v: !int ${...}`) " +
+        "to check it at runtime",
+    );
+  },
+);
+
+test("a dict's Any key is told to take a tag, not to narrow with isinstance, which can't reach it", () => {
+  expect(loadError(() => assembleText(dictCall("${input.m.a}", "dict(str;Any)"))).message).toBe(
+    "call node 'c': binding 'v' — child expects 'int', source is 'Optional(Any)'; " +
+      "tag the slot (`v: !int ${...}`) to check it at runtime",
+  );
+});
+
 // --------------------------------------------------------------------------- //
 // Nested optional fields
 // --------------------------------------------------------------------------- //

@@ -12,12 +12,12 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-import { builtinResultType, TEMPLATE_FNS } from "../../src/expr/builtins.ts";
+import { builtinArgumentError, builtinResultType, TEMPLATE_FNS } from "../../src/expr/builtins.ts";
 import { evalExpr, inferExprType, type RootResolver } from "../../src/expr/expressions.ts";
 import { parseExpr } from "../../src/expr/grammar.ts";
 import { evalBinding } from "../../src/expr/template.ts";
 import type { Value, ValueRecord } from "../../src/typesys/index.ts";
-import { fieldOf, Type, ValueKind } from "../../src/typesys/values.ts";
+import { dictType, fieldOf, Type, ValueKind } from "../../src/typesys/values.ts";
 
 /** What CPython gave, by table. */
 const PYTHON = JSON.parse(readFileSync(new URL("../fixtures/python_builtins.json", import.meta.url), "utf8")) as Record<
@@ -613,5 +613,31 @@ describe("records", () => {
     ],
   ])("%s is typed at load", (text, want) => {
     expect(inferExprType(parseExpr(text), () => null)).toEqual(want);
+  });
+
+  test("a dict's values and items are typed by its value type", () => {
+    const INT = Type.scalar(ValueKind.INTEGER);
+    const m = (path: string) =>
+      path === "m" ? dictType(INT) : path === "om" ? dictType(INT).replace({ nullable: true }) : null;
+    const item = new Type({
+      kind: ValueKind.OBJECT,
+      fields: new Map([
+        ["key", Type.scalar(ValueKind.STRING)],
+        ["value", INT],
+      ]),
+      required: new Set(["key", "value"]),
+    });
+    expect(inferExprType(parseExpr("keys(m)"), m)).toEqual(builtinResultType("keys"));
+    expect(inferExprType(parseExpr("values(m)"), m)).toEqual(new Type({ kind: ValueKind.LIST_INTEGER, element: INT }));
+    expect(inferExprType(parseExpr("values(om)"), m)).toEqual(new Type({ kind: ValueKind.LIST_INTEGER, element: INT }));
+    expect(inferExprType(parseExpr("items(m)"), m)).toEqual(new Type({ kind: ValueKind.LIST_OBJECT, element: item }));
+  });
+
+  test.each<[string, Type, string | null]>([
+    ["keys", dictType(Type.scalar(ValueKind.INTEGER)), null],
+    ["keys", Type.scalar(ValueKind.INTEGER), "keys() takes a record, got int"],
+    ["len", dictType(Type.scalar(ValueKind.INTEGER)), "len() takes str or list, got dict(str,int)"],
+  ])("%s of a dict or an int at load (%#)", (name, typ, error) => {
+    expect(builtinArgumentError(name, 0, typ)).toBe(error);
   });
 });

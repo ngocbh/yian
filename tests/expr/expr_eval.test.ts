@@ -33,7 +33,7 @@ import {
 import { type ExprNode, parseExpr, Token, Tree } from "../../src/expr/grammar.ts";
 import { evalBinding, scanTemplate } from "../../src/expr/template.ts";
 import { FileRef, type Value, type ValueRecord } from "../../src/typesys/index.ts";
-import { fieldOf, listKindForElement, Type, typeEquals, ValueKind } from "../../src/typesys/values.ts";
+import { dictType, fieldOf, listKindForElement, Type, typeEquals, ValueKind } from "../../src/typesys/values.ts";
 
 /** Parse `text` then evaluate it, defaulting to an empty resolver (every reference misses). */
 function evaluate(
@@ -1324,6 +1324,20 @@ test("a read looks its declared type up only when a record lacks a key", () => {
 test("a declared field is null through a union when any member declares it", () => {
   expect(evalExpr(parseExpr("v.x"), rec({ v: { y: "b" } }), { declared: () => U })).toBeNull();
   expect(() => evalExpr(parseExpr("v.z"), rec({ v: { y: "b" } }), { declared: () => U })).toThrow("no field 'z'");
+});
+
+test("a dict declares every key, so an absent one reads null, through its values too", () => {
+  const M = dictType(Rec);
+  const declared = (names: readonly string[]) => (names[0] === "m" ? declaredAt(M, names.slice(1)) : null);
+  const evm = (text: string, m: ValueRecord) => evalExpr(parseExpr(text), rec({ m }), { declared });
+  expect(typeEquals(declaredAt(M, ["a", "opt"])!, str)).toBe(true);
+  expect(evm("m.a", {})).toBeNull();
+  expect(evm("m.a :- 'd'", {})).toBe("d");
+  expect(evm("m.b", { b: { k: "x" } })).toEqual({ k: "x" });
+  expect(evm("m.b.opt", { b: { k: "x" } })).toBeNull();
+  expect(() => evm("m.a.k", {})).toThrow("cannot read ${m.a.k}: m.a is null");
+  expect(evm("[v.opt for v in values(m)]", { b: { k: "x" } })).toEqual([null]);
+  expect(evm("[i.value.opt for i in items(m)]", { b: { k: "x" } })).toEqual([null]);
 });
 
 test("Any and object are untyped", () => {

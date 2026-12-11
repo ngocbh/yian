@@ -228,7 +228,8 @@ reads `[` and `:` itself.
 ## Null rules
 
 A value may be null: an optional input that was omitted, an `Optional` record field that was
-left out, a node a `case` skipped, or a field that holds null. These forms handle it:
+left out, a key a [dict](/types/#dicts) doesn't hold, a node a `case` skipped, or a field that
+holds null. These forms handle it:
 
 | Write | Gives |
 |---|---|
@@ -267,7 +268,7 @@ The default after `:-` is an expression, so quote text: `${input.when :- "today"
 | `any(xs)`, `all(xs)` | Whether any, or every, item of a list is true |
 | `sorted(xs, by=null, reverse=false)` | The list sorted: numbers or texts, or with `by`, records by that field |
 | `parse_json(s)` | The value JSON text holds, untyped |
-| `keys(r)`, `values(r)`, `items(r)` | A record's field names, values, or `{key, value}` records, in key order |
+| `keys(r)`, `values(r)`, `items(r)` | A record's or a dict's keys, values, or `{key, value}` records, in key order |
 | `add_days(d, n)` | The date or datetime `n` days after `d`; a negative `n` counts back |
 | `days_between(a, b)` | The whole days from `a` to `b`, negative when `b` is earlier |
 
@@ -310,7 +311,8 @@ ago is `${add_days(system.today, -7)}`; the days since a date `d` are
 The result types follow the table: `len`, `int` and `days_between` give an int, `float` a float,
 `round`, `abs` and `sum` an int or a float as above, `startswith`, `endswith`, `any` and `all` a
 boolean, `split` and `keys` a `list(str)`, `min` and `max` an item of their list, `sorted` its
-list, `values` a `list(Any)`, `items` a list of `{key: str, value: Any}`, `parse_json` an untyped
+list, `values` a `list(V)` for a `dict(str, V)` and a `list(Any)` otherwise, `items` a list of
+`{key: str, value: V}` or `{key: str, value: Any}` the same way, `parse_json` an untyped
 value, `add_days` a date for a date and a datetime for a datetime, and the others text, so
 `${upper(name).x}` is a load error.
 

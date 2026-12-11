@@ -43,6 +43,8 @@ import {
 import { tagSpelling, type TypeRegistry } from "../../typesys/types.ts";
 import {
   fileFieldType,
+  isDictType,
+  isPlainObject,
   joinedType,
   Type,
   TypeCheckError,
@@ -143,13 +145,9 @@ export interface ReadRoots {
   iterable?(root: string): { path: string; atRoot: boolean } | null;
 }
 
-/** Return whether `typ` is untyped for these rules: unknown, `Any`, or `object` with no fields. */
+/** Return whether `typ` is untyped for these rules: unknown, `Any`, or plain `object`. */
 export function isUntyped(typ: Type | null): boolean {
-  return (
-    typ === null ||
-    typ.kind === ValueKind.ANY ||
-    (typ.kind === ValueKind.OBJECT && typ.fields === undefined && typ.members === undefined)
-  );
+  return typ === null || typ.kind === ValueKind.ANY || isPlainObject(typ);
 }
 
 /**
@@ -331,6 +329,8 @@ function walk(
   const fields: string[] = [];
   // Whether a guard's fact gave the type at this step or an earlier one.
   let guarded = false;
+  // Whether the walk has read a dict's key, below which only a check in the same expression holds.
+  let belowDict = false;
   const narrowed = (): boolean => {
     const fact = env.get(path);
     if (fact !== undefined) {
@@ -353,7 +353,9 @@ function walk(
   }
   for (const step of read.rest) {
     if (typ === null || isUntyped(typ)) return null;
-    if (typ.nullable && !step.optional) return nullableError(nullableMessage(prefix, step.name, why, read.fix));
+    if (typ.nullable && !step.optional) {
+      return nullableError(nullableMessage(prefix, step.name, why, read.fix, belowDict));
+    }
     const field = fieldRead(typ, step.name);
     if (field === null) {
       // The name checks report a field a typed value lacks; below an untyped value they stop.
@@ -372,8 +374,10 @@ function walk(
         }),
       );
     }
+    belowDict ||= isDictType(typ);
+    if (isDictType(typ)) why = `key '${step.name}' of a dict may be absent`;
+    else why = field.optional ? `field '${step.name}' is Optional` : `field '${step.name}' is not required`;
     typ = field.type?.replace({ nullable: field.nullable }) ?? null;
-    why = field.optional ? `field '${step.name}' is Optional` : `field '${step.name}' is not required`;
     path += "." + step.name;
     prefix += (step.optional ? "?." : ".") + step.name;
     fields.push(step.name);
@@ -394,9 +398,11 @@ function provesBelow(env: Env, path: string): boolean {
 
 /**
  * Return the type of field `name` of a non-null `typ` (`null` when untyped), whether it may be null
- * and whether that is because it is `Optional`; `null` when `typ` has no such field.
+ * and whether that is because it is `Optional`; `null` when `typ` has no such field. A dict's key
+ * reads its value type, and may be null, since any key may be absent.
  */
 function fieldRead(typ: Type, name: string): { type: Type | null; nullable: boolean; optional: boolean } | null {
+  if (isDictType(typ)) return { type: typ.element, nullable: true, optional: false };
   if (typ.members !== undefined) {
     const read = unionField(typ, name);
     if (read.kind === "absent") return null;
@@ -466,13 +472,17 @@ function narrowedUntypedMessage(
 
 /**
  * Return the message for `.name` read on `prefix`, which may be null because of `why`, naming
- * the read's `fix`.
+ * the read's `fix`. Below a dict's key (`belowDict`), which no `case` narrows, a null check holds
+ * only in the same expression.
  */
-function nullableMessage(prefix: string, name: string, why: string, fix: ReadFix): string {
+function nullableMessage(prefix: string, name: string, why: string, fix: ReadFix, belowDict = false): string {
+  const check = belowDict
+    ? `check ${prefix} != null in the same expression (\`... if ${prefix} != null else ...\`)`
+    : `check ${prefix} != null first`;
   const write = {
     default: `write (${prefix}?.${name} :- <default>)`,
     optional: `write ${prefix}?.${name}`,
-    either: `write ${prefix}?.${name}, or check ${prefix} != null first`,
+    either: `write ${prefix}?.${name}, or ${check}`,
   }[fix];
   return `\${${prefix}.${name}} reads field '${name}' of ${prefix}, which may be null (${why}); ${write}`;
 }

@@ -6,7 +6,7 @@ import { registerTemplateFn, TEMPLATE_FNS } from "../../src/expr/builtins.ts";
 import { elementType, inferExprType } from "../../src/expr/expressions.ts";
 import { parseExpr } from "../../src/expr/grammar.ts";
 import { Type, ValueKind } from "../../src/typesys/index.ts";
-import { listKindForElement, typeEquals } from "../../src/typesys/values.ts";
+import { dictType, listKindForElement, typeEquals } from "../../src/typesys/values.ts";
 
 /** A reference lookup no test here should reach. */
 function unexpectedRef(path: string): Type | null {
@@ -187,6 +187,24 @@ test.each<[string, Type | null]>([
     d: Type.scalar(ValueKind.DATE),
   };
   expect(inferExprType(parseExpr(source), (path) => types[path] ?? null)).toEqual(want);
+});
+
+test.each<[string, Type]>([
+  ["(m).a", Type.scalar(ValueKind.INTEGER).replace({ nullable: true })],
+  ["(m)?.a", Type.scalar(ValueKind.INTEGER).replace({ nullable: true })],
+  ["(om).a", Type.scalar(ValueKind.INTEGER).replace({ nullable: true })],
+  ["(rs).a?.x", Type.scalar(ValueKind.INTEGER).replace({ nullable: true })],
+  ["[d.a for d in ds]", listOf(Type.scalar(ValueKind.INTEGER).replace({ nullable: true }))],
+])("a dict's key %s reads Optional of its value type", (source, want) => {
+  const INT = Type.scalar(ValueKind.INTEGER);
+  const X = new Type({ kind: ValueKind.OBJECT, fields: new Map([["x", INT]]), required: new Set(["x"]) });
+  const types: Record<string, Type> = {
+    m: dictType(INT),
+    om: dictType(INT).replace({ nullable: true }),
+    rs: dictType(X),
+    ds: listOf(dictType(INT)),
+  };
+  expect(typeEquals(inferExprType(parseExpr(source), (path) => types[path] ?? null)!, want)).toBe(true);
 });
 
 test.each<[string, Type | null]>([

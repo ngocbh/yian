@@ -76,6 +76,15 @@ A bad value is reported at its key: `input 'scores' at a: "x" does not match dec
 A dict's files read as files, and its messages as messages. Like a list, it holds no null unless
 `V` allows it: write `dict(str, Optional(Any))` for a dict of any JSON values.
 
+`d.k` reads the key `k` as an `Optional(V)`: a key the dict doesn't hold reads null, as an
+absent `Optional` field does, so `${d.k :- 0}` gives a default. A null check narrows a dict's key
+only in the same expression, as in `${d.k.x if d.k != null else 0}`; a `case` doesn't narrow it.
+So a slot that needs a `V`, such as a child flow's `int` input, takes `${d.k :- 0}` or a tag that
+checks it at run time, `!int ${d.k}`. `keys(d)` gives a `list(str)`, `values(d)` a `list(V)` and
+`items(d)` a list of `{key: str, value: V}` records, so a `map` runs over a dict with
+`over: ${items(d)}` and reads `${item.key}` and `${item.value}`. In a binding, `len(d)` and
+`d[...]` are load errors; count the keys with `len(keys(d))`.
+
 ## Records and typedefs
 
 Name types under `typedefs:`. A typedef is a mapping of field names to types (a record), or any

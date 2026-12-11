@@ -51,6 +51,7 @@ import type { TypeRegistry } from "../../typesys/types.ts";
 import {
   buildValueAs,
   canonicalTypeLabel,
+  isDictType,
   isInboxType,
   isList,
   isMemoryType,
@@ -71,7 +72,7 @@ import {
   resolveOutputBindingContract,
   type TypeFn,
 } from "../../compile/output_contracts.ts";
-import { anySourceHint, namedTypeLabel, yamlQuoted } from "../helpers/tags.ts";
+import { anySourceHint, namedTypeLabel, suggestTag, yamlQuoted } from "../helpers/tags.ts";
 import { formerBooleanFix, valueFits } from "../helpers/yaml_words.ts";
 import { type BuildResult, siteKey } from "../nodes/base.ts";
 import { carriedFieldTypes, loopEntryInputs } from "../nodes/loop.ts";
@@ -271,34 +272,36 @@ function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): string | 
   if (isInboxType(decl.contract!.type)) return inboxMismatch(src, decl, scope);
   if (isMemoryType(decl.contract!.type)) return memoryMismatch(src, decl, scope);
   const source = bindingSource(src);
-  if (!(src instanceof Binding && src.contract !== null)) {
+  const tagged = src instanceof Binding && src.contract !== null;
+  if (!tagged) {
     const literal = literalValue(source);
     if (literal !== NOT_LITERAL) return valueMismatch("value", literal, decl);
-    const tree = loneSpan(source);
-    if (tree !== null) {
-      const path = operandPath(tree);
-      if (
-        (path !== null && path.split(".")[0] === "item") ||
-        (tree instanceof Tree &&
-          (tree.data === "default_expr" || tree.data === "required_expr") &&
-          operandPath(tree.children[0]!) !== null)
-      ) {
-        return operandMismatch(tree, decl, scope, { nonNull: false });
-      }
-      if (tree instanceof Tree && tree.data === "coalesce") {
-        const message = operandMismatch(tree, decl, scope, { nonNull: false });
-        if (message !== null) return message;
-      }
+  }
+  const tree = tagged ? null : loneSpan(source);
+  if (tree !== null) {
+    const path = operandPath(tree);
+    if (
+      (path !== null && path.split(".")[0] === "item") ||
+      (tree instanceof Tree &&
+        (tree.data === "default_expr" || tree.data === "required_expr") &&
+        operandPath(tree.children[0]!) !== null)
+    ) {
+      return operandMismatch(tree, decl, scope, { nonNull: false });
+    }
+    if (tree instanceof Tree && tree.data === "coalesce") {
+      const message = operandMismatch(tree, decl, scope, { nonNull: false });
+      if (message !== null) return message;
     }
   }
   // A nullable source is fine for a non-nullable child input only when the binding guarantees a
   // non-null value: a non-null literal operand (`${a | 5}`) or text around a span. A present null
   // shadows the child's own `default:` (defaults fill only omitted inputs, never a bound null), so
   // it doesn't cover a null. `!bindingCoSkips` is exactly that non-null guarantee.
+  const dictKey = tree !== null && readsDictKey(tree, scope) ? "read" : null;
   return contractMismatch(
     resolveOutputBindingContract(src, scope.producers, scope.flowInputs, { typeFn: scope.typeFn }),
     decl,
-    { nonNull: !bindingCoSkips(source), registry: scope.registry },
+    { nonNull: !bindingCoSkips(source), registry: scope.registry, dictKey },
   );
 }
 
@@ -382,6 +385,21 @@ function operandPath(node: ExprNode): string | null {
   return parts === null ? null : parts.join(".");
 }
 
+/** Whether the plain reference `node` reads a dict's key on its way, a read that may be absent. */
+function readsDictKey(node: ExprNode, scope: Scope): boolean {
+  const parts = directReferenceParts(node);
+  if (parts === null) return false;
+  // `item` is the MAP's item; any other root is two names, as `input.<name>` or `<id>.output`.
+  const item = parts[0] === "item";
+  const used = item ? 1 : 2;
+  const root = item ? scope.item : referenceContract(parts.slice(0, 2).join("."), scope.producers, scope.flowInputs);
+  const fields = parts.slice(used);
+  return fields.some((_, end) => {
+    const contract = root === null ? null : projectOutputContract(root, fields.slice(0, end));
+    return isExactly(contract, ValueContract) && isDictType(contract.type);
+  });
+}
+
 /**
  * Return why one operand of a lone `${...}` can't fill `decl`, else `null`.
  *
@@ -396,15 +414,22 @@ function operandPath(node: ExprNode): string | null {
  * @param scope What the node's bindings read.
  * @param options.nonNull Whether a null from this operand falls through to another one, so only
  *   its non-null values reach the child.
+ * @param options.fallback Whether the operand is what a `:-` or `|` falls back to (default `false`).
  * @returns The mismatch, or `null` when it fits or is unproven.
  */
-function operandMismatch(node: ExprNode, decl: Parameter, scope: Scope, options: { nonNull: boolean }): string | null {
-  const { nonNull } = options;
-  if (operandPath(node) !== null) return referenceMismatch(node as Tree, decl, scope, { nonNull });
+function operandMismatch(
+  node: ExprNode,
+  decl: Parameter,
+  scope: Scope,
+  options: { nonNull: boolean; fallback?: boolean },
+): string | null {
+  const { nonNull, fallback = false } = options;
+  if (operandPath(node) !== null) return referenceMismatch(node as Tree, decl, scope, { nonNull, fallback });
   if (node instanceof Tree && node.data === "default_expr") {
-    const [head, fallback] = node.children as [ExprNode, ExprNode];
+    const [head, last] = node.children as [ExprNode, ExprNode];
     return (
-      operandMismatch(head, decl, scope, { nonNull: true }) ?? operandMismatch(fallback, decl, scope, { nonNull })
+      operandMismatch(head, decl, scope, { nonNull: true }) ??
+      operandMismatch(last, decl, scope, { nonNull, fallback: true })
     );
   }
   if (node instanceof Tree && node.data === "required_expr") {
@@ -416,7 +441,7 @@ function operandMismatch(node: ExprNode, decl: Parameter, scope: Scope, options:
       const message = operandMismatch(head, decl, scope, { nonNull: true });
       if (message !== null) return message;
     }
-    return operandMismatch(node.children.at(-1)!, decl, scope, { nonNull });
+    return operandMismatch(node.children.at(-1)!, decl, scope, { nonNull, fallback: true });
   }
   if (exprRefs(node).length > 0) return null;
   let value: unknown;
@@ -445,19 +470,26 @@ function operandMismatch(node: ExprNode, decl: Parameter, scope: Scope, options:
  * @param decl The child input, with a declared contract.
  * @param scope What the node's bindings read.
  * @param options.nonNull Whether a null read here falls through to another operand.
+ * @param options.fallback Whether the read is what a `:-` or `|` falls back to (default `false`).
  * @returns The mismatch, or `null` when it fits or is unproven.
  */
-function referenceMismatch(node: Tree, decl: Parameter, scope: Scope, options: { nonNull: boolean }): string | null {
-  const { nonNull } = options;
+function referenceMismatch(
+  node: Tree,
+  decl: Parameter,
+  scope: Scope,
+  options: { nonNull: boolean; fallback?: boolean },
+): string | null {
+  const { nonNull, fallback = false } = options;
   const { head, steps } = splitReference(node);
   const fields = steps.map((step) => step.name);
+  const dictKey = !readsDictKey(node, scope) ? null : fallback ? "fallback" : "read";
   if (head !== "item") {
     const contract = referenceContract([head, ...fields].join("."), scope.producers, scope.flowInputs);
-    return contractMismatch(contract, decl, { nonNull, registry: scope.registry });
+    return contractMismatch(contract, decl, { nonNull, registry: scope.registry, dictKey });
   }
   if (scope.item !== null) {
     const contract = projectOutputContract(scope.item, fields);
-    return contractMismatch(contract, decl, { nonNull, registry: scope.registry });
+    return contractMismatch(contract, decl, { nonNull, registry: scope.registry, dictKey });
   }
   for (const [index, element] of (scope.items ?? []).entries()) {
     const read = readElement(element, steps);
@@ -508,13 +540,17 @@ function readElement(element: unknown, steps: readonly RefStep[]): { value: unkn
  * Return why a source contract can't fill the child input `decl`, else `null`.
  *
  * An `Any` source gets advice to tag the binding or narrow it with `isinstance` when that can help
- * (see `anySourceHint`).
+ * (see `anySourceHint`), and only to tag it when it is a dict's key, which no `case` narrows. A
+ * dict's key that fails only for its null gets advice to default it or tag the binding, or, when it
+ * is itself the fallback of a `:-` or `|`, to end with a fallback that can't be null.
  *
  * @param contract The source's resolved contract.
  * @param decl The child input, with a declared contract.
  * @param options.nonNull Whether the binding guarantees a non-null value, so a nullable source is
  *   compared without its null.
  * @param options.registry The flow's typedefs, which spell a suggested tag by a typedef name.
+ * @param options.dictKey Whether the source reads a dict's key (`readsDictKey`), as the read
+ *   itself or as the fallback of a `:-` or `|`; `null` (the default) when it doesn't.
  * @returns The mismatch, or `null` when it fits or is unproven (a `null` contract, or a whole
  *   partial record with no exact type).
  * @throws TypeError when `contract` is neither `null`, an exact `ValueContract` nor a
@@ -523,9 +559,9 @@ function readElement(element: unknown, steps: readonly RefStep[]): { value: unkn
 function contractMismatch(
   contract: OutputContract | null,
   decl: Parameter,
-  options: { nonNull: boolean; registry?: TypeRegistry | null },
+  options: { nonNull: boolean; registry?: TypeRegistry | null; dictKey?: "read" | "fallback" | null },
 ): string | null {
-  const { nonNull, registry = null } = options;
+  const { nonNull, registry = null, dictKey = null } = options;
   if (contract === null || isExactly(contract, PartialRecordContract)) return null;
   if (!isExactly(contract, ValueContract)) {
     throw new YianTypeError("resolved source contract must be ValueContract, PartialRecordContract, or None");
@@ -537,8 +573,16 @@ function contractMismatch(
   let message =
     `child expects ${reprText(canonicalTypeLabel(childType))}, source is ` +
     reprText(canonicalTypeLabel(source));
-  const hint = anySourceHint(decl.name, source, childType, { registry });
+  const hint = anySourceHint(decl.name, source, childType, { registry, narrows: dictKey === null });
   if (hint !== null) message += `; ${hint}`;
+  else if (dictKey !== null && source.nullable && typesCompatible(source.replace({ nullable: false }), childType)) {
+    const tag = suggestTag(decl.name, childType, "${...}", { registry });
+    const fix =
+      dictKey === "fallback"
+        ? "so the fallback may be null too: end with a fallback that can't be null"
+        : "and a null check doesn't narrow it: write `:- <default>` after the read";
+    message += `; a dict's key may be absent, ${fix}, or tag the slot (${tag}) to check it at runtime`;
+  }
   return message;
 }
 

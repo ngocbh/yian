@@ -36,7 +36,9 @@ import {
   fieldOf,
   fileFieldType,
   fromHost,
+  isDictType,
   isListKind,
+  isPlainObject,
   isRecord,
   joinedType,
   listKindForElement,
@@ -146,13 +148,13 @@ export const MISSING_ROOT: RootResolver = () => ({ used: 1, present: false, valu
 export type DeclaredTypes = (names: readonly string[]) => Type | null;
 
 /**
- * A value's declared members, each non-null: none for an untyped type (`Any`, `object`, a file,
- * or unknown), a union's members, else the type itself.
+ * A value's declared members, each non-null: none for an untyped type (`Any`, plain `object`, a
+ * file, or unknown), a union's members, else the type itself.
  */
 function declaredOf(typ: Type | null): readonly Type[] {
   if (typ === null || typ.kind === ValueKind.ANY || typ.kind === ValueKind.FILE) return [];
   if (typ.members !== undefined) return typ.members.flatMap(declaredOf);
-  if (typ.kind === ValueKind.OBJECT && typ.fields === undefined) return [];
+  if (isPlainObject(typ)) return [];
   return [typ.nullable ? typ.replace({ nullable: false }) : typ];
 }
 
@@ -166,20 +168,25 @@ function membersBefore(membersOf: () => readonly Type[], steps: readonly RefStep
   return members;
 }
 
-/** Whether any of `members` declares field `name`. */
+/** Whether any of `members` declares field `name`; a dict declares every key. */
 function declares(members: readonly Type[], name: string): boolean {
-  return members.some((member) => member.fields?.has(name) === true);
-}
-
-/** The members after reading `name`: the declared members of the field in each member that declares it. */
-function projectDeclared(members: readonly Type[], name: string): readonly Type[] {
-  return members.flatMap((member) => declaredOf(member.fields?.get(name) ?? null));
+  return members.some((member) => member.fields?.has(name) === true || isDictType(member));
 }
 
 /**
- * Return `typ` projected through `names` by declared fields: a step strips `Optional`; a union
- * projects through the members that declare the name, joined; from `Any`, `object`, an opaque
- * field or a file onward, everything is untyped (`null`).
+ * The members after reading `name`: the declared members of the field in each member that declares
+ * it, a dict's value type for a dict.
+ */
+function projectDeclared(members: readonly Type[], name: string): readonly Type[] {
+  return members.flatMap((member) =>
+    declaredOf(isDictType(member) ? member.element : (member.fields?.get(name) ?? null)),
+  );
+}
+
+/**
+ * Return `typ` projected through `names` by declared fields: a step strips `Optional`; a dict's key
+ * projects to its value type; a union projects through the members that declare the name, joined;
+ * from `Any`, plain `object`, an opaque field or a file onward, everything is untyped (`null`).
  */
 export function declaredAt(typ: Type | null, names: readonly string[]): Type | null {
   let members = declaredOf(typ);
@@ -981,7 +988,8 @@ class EvalExpr {
    * Walk `steps` from a root's or a call's value by the step table, given the value's declared
    * members (`membersOf`, called only when a record lacks a key). `MISSING` is a missing root. `?.` on null or `MISSING` makes the whole read null,
    * where `.` raises. A record without the key gives null under `?.` or when a member declares the
-   * key; else `.` raises. Anything but a record (or a file's `uri` / `mime` / `name`) raises.
+   * key, as a dict declares every key; else `.` raises. Anything but a record (or a file's `uri` /
+   * `mime` / `name`) raises.
    * Only `fieldOf` reads, so a step never reaches a JS property such as `constructor`
    * (safety-critical).
    *
@@ -1708,7 +1716,11 @@ export function inferExprType(
  * `infer`'s type for a given argument, `undefined` for one the call leaves out; `null` when the
  * arguments don't bind (`checkCalls` reports that).
  */
-function argumentTypes(name: string, callSuffix: Tree, infer: (node: ExprNode) => Type | null): ArgType[] | null {
+export function argumentTypes(
+  name: string,
+  callSuffix: Tree,
+  infer: (node: ExprNode) => Type | null,
+): ArgType[] | null {
   const args = callSuffix.children as Tree[];
   const positional = args.filter((arg) => arg.children.length === 1).map((arg) => arg.children[0]!);
   const keywords = new Map(
@@ -1747,9 +1759,10 @@ export function elementType(iterable: Type | null): Type | null {
 /**
  * Return the type of reading field `name` on a value of type `typ`, if proven.
  *
- * A record's field is `Optional` when the record is, or the field is not required; a union's
- * field is the members' shared type when every member has it; a file's `uri`, `mime` or `name`
- * is its `fileFieldType`, `Optional` when the file is.
+ * A record's field is `Optional` when the record is, or the field is not required; a dict's key is
+ * `Optional` of its value type, since any key may be absent; a union's field is the members'
+ * shared type when every member has it; a file's `uri`, `mime` or `name` is its `fileFieldType`,
+ * `Optional` when the file is.
  */
 function fieldReadType(typ: Type, name: string): Type | null {
   let field: Type;
@@ -1760,6 +1773,8 @@ function fieldReadType(typ: Type, name: string): Type | null {
   } else if (typ.fields !== undefined && typ.fields.has(name)) {
     field = typ.fields.get(name)!;
     if (!typ.required?.has(name)) field = field.replace({ nullable: true });
+  } else if (isDictType(typ)) {
+    field = typ.element.replace({ nullable: true });
   } else if (typ.fields === undefined && typ.kind === ValueKind.FILE) {
     const fileField = fileFieldType(name);
     if (fileField === null) return null;

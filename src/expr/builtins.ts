@@ -782,8 +782,8 @@ function abs(x: Value): bigint | number {
 registerTemplateFn("abs", { params: [{ name: "x" }], call: abs });
 
 /**
- * Return the length of text (code points) or of a list (items). The evaluator counts a dict's keys
- * itself, since only a dict-typed operand is one; a record here fails.
+ * Return the length of text (code points) or of a list (items). A dict-typed operand reaches it as
+ * the list of its keys (`takesDictKeys`); a record here fails.
  */
 function len(value: Value): bigint {
   rejectNull("len", value, "[]");
@@ -1089,7 +1089,7 @@ interface Takes {
   readonly items?: ReadonlySet<string>;
   /** Whether a null leaves the parameter out. */
   readonly omittable?: boolean;
-  /** Whether it takes a dict-typed operand too, as `len` does (`isDictOperand`). */
+  /** Whether it takes a dict-typed operand too (`isDictOperand`), as the list of its keys. */
   readonly dicts?: boolean;
   /** The kinds as a message names them. */
   readonly label: string;
@@ -1168,6 +1168,16 @@ export function builtinArgumentError(name: string, index: number, typ: Type, dic
     return refused + canonicalTypeLabel(typ);
   }
   return null;
+}
+
+/**
+ * Return whether parameter `index` of builtin `fn` takes a dict-typed operand (`isDictOperand`) as
+ * the list of its keys, as the shipped `len` does, so `len(d)` counts them; a host's function never
+ * does.
+ */
+export function takesDictKeys(fn: TemplateFn, index: number): boolean {
+  const shipped = SHIPPED.get(fn);
+  return shipped !== undefined && TAKES[shipped.name]?.[index]?.dicts === true;
 }
 
 /**

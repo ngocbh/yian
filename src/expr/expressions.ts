@@ -54,6 +54,7 @@ import {
   overTextChars,
   kindName,
   roundQuotient,
+  takesDictKeys,
   TEMPLATE_FNS,
   type TemplateFn,
   textOverCap,
@@ -202,7 +203,8 @@ export function declaredAt(typ: Type | null, names: readonly string[]): Type | n
 /**
  * Whether `node` is a dict-typed operand, which `d[key]`, `key in d` and `len(d)` read as a dict: a
  * reference or a comprehension variable whose type (`typeOf`) is a dict, or `Optional` of one. Load
- * and run time both decide by this rule, each with its own types. Any other operand, such as a call's
+ * and run time both decide by this rule from the declared types, the only ones run time has, so
+ * narrowing never makes a value a dict, nor a dict a record. Any other operand, such as a call's
  * result or a conditional, keeps a record's rules, so a record evaluates as it always has.
  */
 export function isDictOperand(node: ExprNode, typeOf: (node: ExprNode) => Type | null): boolean {
@@ -1341,8 +1343,8 @@ class EvalExpr {
    * The arguments are evaluated in source order (a keyword argument carries a leading `NAME`),
    * bound to the builtin's parameters with `bindArguments`, and passed in parameter order. A
    * shipped builtin's result is taken as it is (`isShipped`); a host function's is read as a host
-   * value: a top-level `undefined` is `null`, anything else goes through `fromHost`. The shipped
-   * `len` of a dict-typed operand (`isDictOperand`) counts its keys.
+   * value: a top-level `undefined` is `null`, anything else goes through `fromHost`. A builtin that
+   * takes a dict (`takesDictKeys`), as `len` does, gets a dict-typed operand as the list of its keys.
    *
    * @throws {ExpressionError} If `callee` is no builtin, or the call fails: arguments that don't
    *   bind, an error the builtin throws, a result that is no yian value, or an int result over
@@ -1363,11 +1365,13 @@ class EvalExpr {
       new ExpressionError(`expression function ${reprText(callee)} failed: ${message}`, options);
     const bound = bindArguments(fn, positional, keywords);
     if (typeof bound === "string") throw failed(bound);
-    // A host may register its own `len`; only the shipped one counts a dict's keys. Its one
-    // argument bound, so the call holds exactly one.
-    if (callee === "len" && isShipped(fn) && isRecord(bound[0])) {
-      const arg = (callSuffix.children[0] as Tree).children.at(-1)!;
-      if (this.isDictOperand(arg)) return BigInt(Object.keys(bound[0]).length);
+    // Only a dict-typed operand is a dict, so a record's `len` still fails. The first argument is
+    // the first positional one, or the keyword for the first parameter.
+    if (takesDictKeys(fn, 0) && isRecord(bound[0])) {
+      const first = (callSuffix.children as Tree[]).find(
+        (arg) => arg.children.length === 1 || String(arg.children[0]) === fn.params[0]!.name,
+      )!;
+      if (this.isDictOperand(first.children.at(-1)!)) bound[0] = Object.keys(bound[0]);
     }
     let result: Value;
     try {

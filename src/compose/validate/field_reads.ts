@@ -453,21 +453,33 @@ function narrowedUntypedMessage(
   atRoot: boolean,
   options: { variable: boolean; iterable: { path: string; atRoot: boolean } | null },
 ): string {
+  return (
+    `\${${prefix}.${name}} reads field '${name}', which ${label} doesn't require, of ${prefix}, ` +
+    `which is untyped and only narrowed to ${label}; write ${prefix}?.${name}, or ` +
+    typeItAdvice(prefix, label, atRoot, options)
+  );
+}
+
+/**
+ * Return how to declare `prefix`, only narrowed to `label`, as a `label` where it is bound:
+ * `atRoot` says it is a root, which an `output:` or input declaration binds; a field is typed by its
+ * record, and a comprehension variable (`options.variable`) by the list it iterates, which
+ * `options.iterable` names when that is a reference.
+ */
+export function typeItAdvice(
+  prefix: string,
+  label: string,
+  atRoot: boolean,
+  options: { variable: boolean; iterable: { path: string; atRoot: boolean } | null },
+): string {
   const { variable, iterable } = options;
-  // Only a root is bound by an `output:` or input declaration; a field is typed by its record, and
-  // a comprehension variable by the list it iterates.
   const typeAs = (path: string, type: string, root: boolean) =>
     root
       ? `type ${path} as ${type} where it is bound (\`!${tagSpelling(type)}\`)`
       : `declare ${path} as ${type} in the type that holds it`;
-  let typeIt: string;
-  if (!variable) typeIt = typeAs(prefix, label, atRoot);
-  else if (iterable !== null) typeIt = typeAs(iterable.path, `list(${label})`, iterable.atRoot);
-  else typeIt = `type the list ${prefix} iterates as list(${label})`;
-  return (
-    `\${${prefix}.${name}} reads field '${name}', which ${label} doesn't require, of ${prefix}, ` +
-    `which is untyped and only narrowed to ${label}; write ${prefix}?.${name}, or ${typeIt}`
-  );
+  if (!variable) return typeAs(prefix, label, atRoot);
+  if (iterable !== null) return typeAs(iterable.path, `list(${label})`, iterable.atRoot);
+  return `type the list ${prefix} iterates as list(${label})`;
 }
 
 /**

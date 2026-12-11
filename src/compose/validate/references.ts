@@ -159,6 +159,8 @@ interface ScanOptions {
   siteInputs: ReadonlyMap<string, ValueContract>;
   /** The element contract of a MAP per-element input's `${item}`, when known. */
   itemContract?: ValueContract | null;
+  /** The same, from the un-narrowed contracts, which decide what is a dict (default `itemContract`). */
+  declaredItem?: ValueContract | null;
   /** The body-local scopes treated as lenient heads, e.g. `item` in a MAP per-element input. */
   extraHeads?: readonly string[];
   /** Lets a field only some union members have be read. */
@@ -229,6 +231,8 @@ interface ReferenceSites {
   readonly scanned: Set<string>;
   /** Resolves a constructor name to its type, else `null`. */
   readonly typeFn: TypeFn | null;
+  /** The un-narrowed producer and flow-input contracts, which run time types a reference by. */
+  readonly declared: Views;
 }
 
 /** Why most sites refuse a whole inbox read: only `take` reads its events. */
@@ -485,6 +489,7 @@ export function validateReferences(
       siteProducers,
       siteInputs,
       itemContract: elementContract = null,
+      declaredItem = elementContract,
       extraHeads = [],
       partialUnionFields = false,
       constructors = true,
@@ -513,9 +518,21 @@ export function validateReferences(
       }
       return outputContractType(contract);
     };
+    // The un-narrowed type, as run time reads it, which alone decides what is a dict.
+    const declaredType = (path: string): Type | null => {
+      const [head, ...fields] = path.split(".");
+      const contract =
+        head === "item"
+          ? declaredItem && projectOutputContract(declaredItem, fields)
+          : referenceContract(path, producers, inputContracts);
+      return outputContractType(contract);
+    };
     addBuiltinFieldErrors(trees, where, rng, refType);
     for (const tree of trees) {
-      const problems = [...builtinArgumentErrors(tree, refType, typeFn), ...subscriptErrors(tree, refType, typeFn)];
+      const problems = [
+        ...builtinArgumentErrors(tree, refType, typeFn, declaredType),
+        ...subscriptErrors(tree, refType, typeFn, declaredType),
+      ];
       for (const problem of problems) typeProblems.push([`${where}: ${problem}`, rng]);
       for (const problem of fieldReadErrors(tree, refType, typeFn)) errors.push([`${where}: ${problem}`, rng]);
     }
@@ -801,6 +818,7 @@ export function validateReferences(
     error: (message, rng) => void errors.push([message, rng]),
     scanned,
     typeFn,
+    declared: [producers, inputContracts],
   };
   for (const [nodeId, result] of buildResults) {
     const node = result.node;
@@ -1009,6 +1027,7 @@ function checkMapInputs(
   const inputRng = franges.get(siteKey("field", "inputs")) ?? result.nodeRange;
   const reserved = node.reservedWiringKeys();
   const item = itemContract(node, nwiring, nodeProducers, nodeInputs, sites.typeFn);
+  const declaredItem = itemContract(node, nwiring, ...sites.declared, sites.typeFn);
   for (const [param, src] of nwiring) {
     if (reserved.has(param)) continue;
     sites.scan(
@@ -1019,6 +1038,7 @@ function checkMapInputs(
         siteProducers: nodeProducers,
         siteInputs: nodeInputs,
         itemContract: item,
+        declaredItem,
         extraHeads: ["item"],
         partialUnionFields,
         inboxTail: MAP_TAIL,

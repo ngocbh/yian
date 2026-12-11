@@ -145,6 +145,7 @@ export function checkCallMapTypes(
       producers: nodeProducers,
       flowInputs: nodeInputs,
       item: itemContract(node, wiring, nodeProducers, nodeInputs),
+      declared: { producers, flowInputs, item: itemContract(node, wiring, producers, flowInputs) },
       items: literalItems(result, wiring),
       typeFn,
       registry,
@@ -221,21 +222,28 @@ function breaksZeroIterationOutput(
   return bindingMismatch(src, carriedDecl, scope) !== null;
 }
 
-/** What a CALL/MAP/LOOP node's bindings read, for the load check. */
-type Scope = Readonly<{
+/** The contracts a node's references read: its producers', its flow inputs' and its `${item}`'s. */
+type Views = Readonly<{
   /** Node output contracts by producer id. */
   producers: ReadonlyMap<string, OutputContract>;
   /** Flow input contracts by name. */
   flowInputs: ReadonlyMap<string, ValueContract>;
   /** The element contract `${item}` reads on a MAP over a proven list, else `null`. */
   item: ValueContract | null;
-  /** The elements of a MAP's literal `over:` list, which `${item}` reads by value, else `null`. */
-  items: readonly unknown[] | null;
-  /** Types a `T(...)` constructor source as `T`. */
-  typeFn: TypeFn | null;
-  /** The flow's typedefs, which spell a suggested tag by a typedef name. */
-  registry: TypeRegistry | null;
 }>;
+
+/** What a CALL/MAP/LOOP node's bindings read, for the load check: its views as narrowed there. */
+type Scope = Views &
+  Readonly<{
+    /** The same views un-narrowed, as run time types a reference, which decide what is a dict. */
+    declared: Views;
+    /** The elements of a MAP's literal `over:` list, which `${item}` reads by value, else `null`. */
+    items: readonly unknown[] | null;
+    /** Types a `T(...)` constructor source as `T`. */
+    typeFn: TypeFn | null;
+    /** The flow's typedefs, which spell a suggested tag by a typedef name. */
+    registry: TypeRegistry | null;
+  }>;
 
 /**
  * Return the elements of a MAP's literal `over:` list, else `null`.
@@ -397,20 +405,23 @@ function readsDictKey(node: ExprNode, scope: Scope): boolean {
   return fields.some((_, end) => isDictType(typeAfter(parts, end, scope)));
 }
 
-/** The type `d[key]` reads, `Optional(V)`, when `d` is a plain reference to a `dict(str, V)`; else `null`. */
+/**
+ * The type `d[key]` reads, `Optional(V)`, when `d` is a plain reference declared a `dict(str, V)`;
+ * else `null`. Narrowing doesn't make a dict, nor a dict a record, as run time reads neither.
+ */
 function dictKeyType(node: ExprNode, scope: Scope): Type | null {
   if (!(node instanceof Tree) || node.data !== "subscript" || (node.children[1] as Tree).data !== "index") return null;
   const parts = directReferenceParts(node.children[0]!);
-  const dict = parts === null ? null : typeAfter(parts, parts.length, scope);
+  const dict = parts === null ? null : typeAfter(parts, parts.length, scope.declared);
   return isDictType(dict) ? dict.element.replace({ nullable: true }) : null;
 }
 
-/** The exact type the plain reference `parts` reads after its first `end` fields; `null` when unproven. */
-function typeAfter(parts: readonly string[], end: number, scope: Scope): Type | null {
+/** The exact type the plain reference `parts` reads in `views` after its first `end` fields; `null` when unproven. */
+function typeAfter(parts: readonly string[], end: number, views: Views): Type | null {
   // `item` is the MAP's item; any other root is two names, as `input.<name>` or `<id>.output`.
   const item = parts[0] === "item";
   const used = item ? 1 : 2;
-  const root = item ? scope.item : referenceContract(parts.slice(0, 2).join("."), scope.producers, scope.flowInputs);
+  const root = item ? views.item : referenceContract(parts.slice(0, 2).join("."), views.producers, views.flowInputs);
   const contract = root === null ? null : projectOutputContract(root, parts.slice(used, used + end));
   return isExactly(contract, ValueContract) ? contract.type : null;
 }

@@ -134,7 +134,7 @@ test.each(["null", "null | null"])("a strict prompt rejects a final null, whole 
   const messages = [`\${${expression}}`, `value=\${${expression}}`].map(
     (template) => expectRenderError(template, {}).message,
   );
-  expect(messages).toEqual(["null value in strict template", "null value in strict template"]);
+  expect(messages).toEqual(["null value in a strict text template", "null value in a strict text template"]);
 });
 
 test.each([
@@ -146,7 +146,7 @@ test.each([
 ])("a strict prompt names the span a null comes from: %s", (template, span) => {
   const message = expectRenderError(template, { note: null, x: null, sig: {} }).message;
   const inner = span.slice(2, -1);
-  expect(message).toBe(`null value in strict template: ${span} is null; give it a default, e.g. \${${inner} :- "none"}`);
+  expect(message).toBe(`null value in a strict text template: ${span} is null; give it a default, e.g. \${${inner} :- "none"}`);
 });
 
 test("a binding's embedded null is still empty text", () => {

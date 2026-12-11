@@ -755,7 +755,7 @@ test("a lone list prompt item !include(str) reads fails without quoting the file
   expect(message).not.toContain("the whole file");
 });
 
-test("a steer render !include(str) reads fails at the tag: a render is a template", async () => {
+test("a steer render !include(str) reads fails at the tag: a render is a text template", async () => {
   write({ "render.md": "Steer: ${event}" });
   const flow =
     "id: f\nname: f\nllm_config: {provider: openai, model: gpt-test}\ninput:\n  s: !Inbox(str)\nnodes:\n  a:\n" +
@@ -763,7 +763,7 @@ test("a steer render !include(str) reads fails at the tag: a render is a templat
     "    output: !str\noutput: ${a.output}\n";
   const { message, line } = await failure(load(flow));
   expect(message).toBe(
-    "`!include(str)` file 'render.md': `render:` holds a template over each steer event, written in the flow; a file can't give it",
+    "`!include(str)` file 'render.md': `render:` holds a text template over each steer event, written in the flow; a file can't give it",
   );
   expect(line).toBe(11);
 });
@@ -849,6 +849,7 @@ test.each([
   ["a case's cases:", "nodes:\n  g:\n    kind: case\n    cases: !include(list(object)) c.yaml\n    else: a\n  a: !str done\noutput: ${a.output}\n", 6, "`cases:` holds `when:`, a condition"],
   ["a node's asserts:", "nodes:\n  c:\n    kind: code\n    code: return 1\n    output: !int\n    asserts:\n      - !include(str) c.txt\noutput: ${c.output}\n", 9, "`asserts:` holds assertions"],
   ["a flow's asserts:", "nodes: {}\noutput: done\nasserts:\n  - !include(str) c.txt\n", 6, "`asserts:` holds assertions"],
+  ["an ask's adaptive_questions:", "nodes:\n  q:\n    kind: call\n    call: ask\n    adaptive_questions:\n      prompt: !include(str) c.txt\noutput: ${q.output}\n", 8, "`prompt:` holds a text template"],
 ])("an !include(T) in %s, written in the flow, fails first, at the tag", async (_, yaml, line, words) => {
   write({ "c.txt": "${HOME} > 1", "c.yaml": "[{when: '${HOME}', then: a}]" });
   const { message, label, line: at } = await failure(load(`id: f\nname: f\n${yaml}`));
@@ -882,8 +883,8 @@ test("a case branch an !include(T) reads is a value branch", async () => {
 
 test.each([
   ["steer_inbox: !include(str) s.txt", "`steer_inbox:` holds an inbox reference"],
-  ["steer_inbox:\n      from: ${input.s}\n      render: !include(str) s.txt", "`render:` holds a template over each steer event"],
-  ["steer_inbox: !include(object) s.yaml", "`steer_inbox:` holds `render:`, a template over each steer event"],
+  ["steer_inbox:\n      from: ${input.s}\n      render: !include(str) s.txt", "`render:` holds a text template over each steer event"],
+  ["steer_inbox: !include(object) s.yaml", "`steer_inbox:` holds `render:`, a text template over each steer event"],
 ])("an agent's %p fails first, at the tag", async (steer, words) => {
   write({ "s.txt": "${input.s}", "s.yaml": "{from: '${input.s}'}" });
   const flow =

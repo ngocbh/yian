@@ -24,7 +24,7 @@ expect:
     - code: compose.load
       message: |-
         flow has unresolved references:
-          node 'a' llm_config: unbalanced '${' in template 'a${b'
+          node 'a' llm_config: unbalanced '${' in text template 'a${b'
       frames:
       - label: flow.yaml
         range: [16, 14, 16, 20]

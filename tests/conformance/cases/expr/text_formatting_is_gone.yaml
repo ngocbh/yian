@@ -4,4 +4,4 @@ expr: '"%s" % 1'
 expect:
   raises:
     class: ExpressionError
-    message: "text formatting with `%` was removed; use a template"
+    message: "text formatting with `%` was removed; use a text template"

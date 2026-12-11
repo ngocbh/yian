@@ -296,12 +296,13 @@ function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): string | 
   // A nullable source is fine for a non-nullable child input only when the binding guarantees a
   // non-null value: a non-null literal operand (`${a | 5}`) or text around a span. A present null
   // shadows the child's own `default:` (defaults fill only omitted inputs, never a bound null), so
-  // it doesn't cover a null. `!bindingCoSkips` is exactly that non-null guarantee.
+  // it doesn't cover a null. `!bindingCoSkips` is exactly that non-null guarantee. A dict's key read
+  // as `d[key]` is computed, but its absent key is a null no binding guarantees away.
   const dictKey = tree !== null && readsDictKey(tree, scope) ? "read" : null;
   return contractMismatch(
     resolveOutputBindingContract(src, scope.producers, scope.flowInputs, { typeFn: scope.typeFn }),
     decl,
-    { nonNull: !bindingCoSkips(source), registry: scope.registry, dictKey },
+    { nonNull: !bindingCoSkips(source) && dictKey === null, registry: scope.registry, dictKey },
   );
 }
 
@@ -385,19 +386,24 @@ function operandPath(node: ExprNode): string | null {
   return parts === null ? null : parts.join(".");
 }
 
-/** Whether the plain reference `node` reads a dict's key on its way, a read that may be absent. */
+/**
+ * Whether `node` reads a dict's key, a read that may be absent: a plain reference that reads one on
+ * its way, or `d[key]` of a plain reference `d` to a dict.
+ */
 function readsDictKey(node: ExprNode, scope: Scope): boolean {
-  const parts = directReferenceParts(node);
+  const keyed = node instanceof Tree && node.data === "subscript" && (node.children[1] as Tree).data === "index";
+  const parts = directReferenceParts(keyed ? (node as Tree).children[0]! : node);
   if (parts === null) return false;
   // `item` is the MAP's item; any other root is two names, as `input.<name>` or `<id>.output`.
   const item = parts[0] === "item";
   const used = item ? 1 : 2;
   const root = item ? scope.item : referenceContract(parts.slice(0, 2).join("."), scope.producers, scope.flowInputs);
   const fields = parts.slice(used);
-  return fields.some((_, end) => {
+  const dictAt = (end: number) => {
     const contract = root === null ? null : projectOutputContract(root, fields.slice(0, end));
     return isExactly(contract, ValueContract) && isDictType(contract.type);
-  });
+  };
+  return keyed ? dictAt(fields.length) : fields.some((_, end) => dictAt(end));
 }
 
 /**

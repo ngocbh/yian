@@ -41,7 +41,9 @@ import type { SourceCursor } from "../source/index.ts";
  *
  * @param tag The entry's tag type.
  * @param value The entry's value, unwrapped from any `ValueTemplate`.
- * @returns True when the tag is a bare, non-optional `object` (not a dict) and the value is a record.
+ * @returns True when the tag is a non-optional `object` with no fields and the value is a record: a
+ *   bare `object`, and also a `Union(...)`, whose entry is then typed as the record it spells, not
+ *   as the union. A dict's tag never infers one.
  */
 function infersRecord(tag: Type, value: unknown): boolean {
   const bare = tag.kind === ValueKind.OBJECT && tag.fields === undefined && !isDictType(tag);

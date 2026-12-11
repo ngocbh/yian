@@ -997,11 +997,11 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   3. No memory input may be given, as the host binds it (`memories.bind`), and no message, a
      `{role, text}` record among them, may carry an `author` or an action part. A user message is
      signed with the owner's label where the input's type allows an author: a `Message`, a record
-     whose `author` field takes text, or a type that doesn't say its shape (`Any`, `object` or no
-     type). Lists, dicts and record fields are read through at any depth, and a union as one
-     member: the one its tag picks; else, for a value that is itself a user message, the
-     first member that takes it signed; else the first that takes the value as it is. A message
-     nested deeper is read as that member's type says. A user message the type takes but can't
+     whose `author` field takes text, a dict whose values take text, or a type that doesn't say its
+     shape (`Any`, `object` or no type). Lists, dicts and record fields are read through at any
+     depth, and a union as one member: the one its tag picks; else, for a value that is itself a
+     user message, the first member that takes it signed; else the first that takes the value as
+     it is. A message nested deeper is read as that member's type says. A user message the type takes but can't
      sign, as in a record with no `author` field, is refused, and so is a `{role: user, text}`
      record that can't be signed, as Who sent it says. Then
      [`checkInputs`](#check-inputs-before-a-run) checks the signed inputs as the run will, with the

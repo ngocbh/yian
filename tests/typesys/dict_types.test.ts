@@ -6,6 +6,7 @@ import {
   buildValueAs,
   canonicalTypeLabel,
   dictType,
+  FileRef,
   inboxType,
   isDictType,
   isPlainObject,
@@ -172,6 +173,15 @@ describe("a dict value", () => {
       "1 does not match declared type bool",
       ["a", "b"],
     ]);
+  });
+
+  test("a dict of Any or object holds no null, and a dict of Any no file; a dict of Optional(Any) holds null", () => {
+    const file = new FileRef({ uri: "f" });
+    for (const value of ["Any", "object"]) {
+      expect(refused(typeFor(`dict(str, ${value})`, NONE), { a: null })).toEqual([`null does not match declared type ${value}`, ["a"]]);
+    }
+    expect(refused(typeFor("dict(str, Any)", NONE), { a: file })[1]).toEqual(["a"]);
+    expect(buildValueAs(typeFor("dict(str, Optional(Any))", NONE), { a: null }).value).toEqual({ a: null });
   });
 
   test("a value that isn't a mapping is refused at the dict", () => {

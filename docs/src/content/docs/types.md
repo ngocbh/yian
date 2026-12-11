@@ -73,7 +73,8 @@ hold null. A `list(int)` fits where a `list(Optional(int))` is expected, not the
 
 A `dict(str, V)` holds any text keys and checks each value as a `V`, as a list checks its items.
 A bad value is reported at its key: `input 'scores' at a: "x" does not match declared type int`.
-A dict's files read as files, and its messages as messages.
+A dict's files read as files, and its messages as messages. Like a list, it holds no null unless
+`V` allows it: write `dict(str, Optional(Any))` for a dict of any JSON values.
 
 ## Records and typedefs
 

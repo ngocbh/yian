@@ -120,9 +120,10 @@ test("a record input's schema is closed and kept under $defs", async () => {
   });
 });
 
-test("a dict of files is refused as an AGENT's output and as a flow tool's input", async () => {
-  const agent = (output: string) => `id: f\nname: f\nnodes:\n  helper: {kind: agent, prompt: Help., output: !${output}}\noutput: \${helper.output}\n`;
-  for (const output of ["dict(str;file)", "Optional(dict(str;list(file)))"]) {
+test("a dict of files or of None is refused as an AGENT's output, and a dict of files as a flow tool's input", async () => {
+  const agent = (output: string) =>
+    `id: f\nname: f\nnodes:\n  helper: {kind: agent, prompt: Help., output: !${output}}\noutput: \${helper.output}\n`;
+  for (const output of ["dict(str;file)", "Optional(dict(str;list(file)))", "dict(str;None)"]) {
     await expect(loadFlow(agent(output))).rejects.toThrow("an AGENT can't produce this `output:`");
   }
   const granted = FLOW.replace("ticket: !Ticket", "ticket: !Ticket\n      notes: !dict(str;file)");

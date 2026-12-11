@@ -253,7 +253,9 @@ export function memoryBindings(params: readonly Parameter[], inputs: Readonly<Re
     if (!isMemoryType(typ) || !Object.hasOwn(inputs, param.name)) continue;
     const instance: unknown = Object.getOwnPropertyDescriptor(inputs, param.name)!.value;
     if (!isMemory(instance)) continue;
-    const itemType = typ.element === undefined ? null : typeToSchema(typ.element);
+    // A VectorDB store compares its item schema byte for byte, so a dict field keeps the open
+    // schema stores already hold, and a dict of files, which an item may hold, isn't refused.
+    const itemType = typ.element === undefined ? null : typeToSchema(typ.element, { openDicts: true });
     bindings.push({ input: param.name, instance, type: typ.memory, itemType });
   }
   return bindings;

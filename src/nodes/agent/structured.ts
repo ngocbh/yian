@@ -50,6 +50,7 @@ import {
   type Bounds,
   buildValueAs,
   IDENTIFIER_PATTERN,
+  isDictType,
   isListKind,
   isRecord as isValueRecord,
   listElementKind,
@@ -118,10 +119,11 @@ interface Definition {
 }
 
 /**
- * The definitions of one schema, in the order they are made (a record after those inside it), and
- * the schema a `file` slot gets, which `argumentsSchema` may be given; without one a file has none.
+ * The definitions of one schema, in the order they are made (a record after those inside it); the
+ * schema a `file` slot gets, which `argumentsSchema` may be given (without one a file has none);
+ * and whether a dict's value type is left unvisited (`typeToSchema`'s `openDicts`).
  */
-type Defs = Definition[] & { file?: () => JsonObject };
+type Defs = Definition[] & { file?: () => JsonObject; openDicts?: boolean };
 
 /** Return an open object's schema: any mapping. */
 function openObject(): JsonObject {
@@ -152,14 +154,16 @@ function anySchema(): JsonObject {
  *
  * A `STRING` with `tags` is a `const` or `enum`; a nested `OBJECT` with `fields` goes to `defs`
  * under its position name and is referenced by `$ref`; a union is an `anyOf` of `$ref`s to its
- * closed members, in member order; a `LIST_*` is an array of its element schema; `Any` is an
- * `anyOf` of the JSON types; a `FILE` is the schema `defs.file` gives, when it has one.
+ * closed members, in member order; a `LIST_*` is an array of its element schema; a dict is an open
+ * object; `Any` is an `anyOf` of the JSON types; a `FILE` is the schema `defs.file` gives, when it
+ * has one.
  *
  * @param position The slot's position name, built by `nested`; `""` is the schema root.
  * @param closed Whether records reject unknown fields. Union members and everything inside
  *   them are always closed.
  * @throws RangeError when `typ` has no structured mapping (`NONE`, or `FILE` without
- *   `defs.file`), so a new `ValueKind` is loud, or a scalar's bounds are malformed.
+ *   `defs.file`), so a new `ValueKind` is loud, also inside a dict unless `defs.openDicts`; or
+ *   when a scalar's bounds are malformed.
  */
 function schemaFor(typ: Type, defs: Defs, position: string, closed = false): JsonObject {
   const schema = nonNullSchema(typ, defs, position, closed);
@@ -186,6 +190,14 @@ function nonNullSchema(typ: Type, defs: Defs, position: string, closed: boolean)
         return define(defs, name, recordSchema(member, defs, name, true));
       }),
     };
+  }
+  if (isDictType(typ)) {
+    // A dict's schema stays open, but its value type is visited for what it throws, so a dict
+    // can't carry a `file` where a schema has none. The scratch definitions add nothing.
+    if (!defs.openDicts) {
+      schemaFor(typ.element, Object.assign([], { file: defs.file }), nested(position, "value"), closed);
+    }
+    return openObject();
   }
   if (kind === ValueKind.OBJECT) {
     if (!isRecord(typ)) return openObject();
@@ -364,14 +376,16 @@ function wrapper(title: string, field: string, typ: Type, defs: Defs): JsonObjec
  * is wrapped in a single required property: `items` for a list (`ListWrapper`), else `value`
  * (`ScalarWrapper`). Nested records are collected under `$defs`.
  *
- * @throws RangeError when `typ` holds a kind with no structured mapping (`file`, `None`) or a
- *   scalar with malformed bounds.
+ * @param options.openDicts Don't visit a dict's value type, so a `file` or `None` in a dict is let
+ *   through.
+ * @throws RangeError when `typ` holds a kind with no structured mapping (`file`, `None`), inside a
+ *   dict too unless `openDicts`, or a scalar with malformed bounds.
  */
-export function typeToSchema(typ: Type): JsonObject | null {
+export function typeToSchema(typ: Type, options: { openDicts?: boolean } = {}): JsonObject | null {
   if (typ.kind === ValueKind.STRING && (typ.tags === undefined || typ.tags.size === 0)) {
     return null; // unconstrained text stays on the ordinary generation path
   }
-  const defs: Defs = [];
+  const defs: Defs = Object.assign([], { openDicts: options.openDicts });
   let schema: JsonObject;
   if (isBareRecord(typ)) {
     schema = recordSchema(typ, defs, "");
@@ -725,9 +739,10 @@ export function checkReply(data: JsonObject, typ: Type): Value {
  * A record is rebuilt in its declared field order: an absent nullable field becomes `null`, and
  * an unknown field is dropped from an open record but kept in a closed one, so the check refuses
  * it. Union members and everything inside them are closed; a tagged union reads the member its tag
- * names, an untagged one the first member whose normalized value passes the check. An `int`
- * slot reads a float with no fraction, within `Number.MAX_SAFE_INTEGER`, as that int. `Any`, a
- * field-less `object`, a flat list and a value of the wrong shape are kept as given.
+ * names, an untagged one the first member whose normalized value passes the check. A dict's values
+ * are normalized as its value type, and a list's items as its item type. An `int` slot reads a
+ * float with no fraction, within `Number.MAX_SAFE_INTEGER`, as that int. `Any`, a field-less
+ * `object`, a flat list and a value of the wrong shape are kept as given.
  */
 function normalize(value: Value, typ: Type, closed = false): Value {
   if (typ.members !== undefined) return isValueRecord(value) ? normalizeUnion(value, typ) : value;
@@ -746,6 +761,12 @@ function normalize(value: Value, typ: Type, closed = false): Value {
     if (closed) {
       for (const name of Object.keys(value)) if (!fields.has(name)) setField(record, name, value[name]!);
     }
+    return record;
+  }
+  if (isDictType(typ)) {
+    if (!isValueRecord(value)) return value;
+    const record: ValueRecord = {};
+    for (const name of Object.keys(value)) setField(record, name, normalize(value[name]!, typ.element, closed));
     return record;
   }
   if (isListKind(typ.kind) && typ.element !== undefined && Array.isArray(value)) {
@@ -794,8 +815,8 @@ function outputPath(error: Error, typ: Type): ValuePath | null {
 }
 
 /**
- * Whether `path` names a position of the output contract of `typ`: declared record fields,
- * non-negative list indices, through any union member.
+ * Whether `path` names a position of the output contract of `typ`: declared record fields, a
+ * dict's keys, non-negative list indices, through any union member.
  */
 export function isContractPath(path: ValuePath, typ: Type): boolean {
   if (path.length === 0) return true;
@@ -805,6 +826,7 @@ export function isContractPath(path: ValuePath, typ: Type): boolean {
     const field = typeof head === "string" ? typ.fields!.get(head) : undefined;
     return field !== undefined && isContractPath(tail, field);
   }
+  if (isDictType(typ)) return typeof head === "string" && isContractPath(tail, typ.element);
   if (isListKind(typ.kind)) {
     if (typeof head !== "number" || !Number.isInteger(head) || head < 0) return false;
     return typ.element === undefined ? tail.length === 0 : isContractPath(tail, typ.element);

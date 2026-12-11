@@ -16,11 +16,13 @@ import {
   memoryErrorKind,
   type MemorySession,
 } from "../../src/memory/base.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import { FileMemory } from "../../src/memory/file.ts";
-import { type MemoryBinding, RunMemories } from "../../src/runtime/memories.ts";
+import { VectorDBMemory } from "../../src/memory/vectordb.ts";
+import { type MemoryBinding, memoryBindings, RunMemories } from "../../src/runtime/memories.ts";
 import { type JsonObject, logJson } from "../../src/typesys/json.ts";
 import { jsonPart, MemoryRef } from "../../src/typesys/values.ts";
-import { FakeMemory, fileInfo, RecordingSession } from "../helpers/memory_fakes.ts";
+import { FakeMemory, fileInfo, RecordingSession, wordEmbed } from "../helpers/memory_fakes.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "yian-run-memories-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -300,4 +302,32 @@ test("tool names are compared one by one, never as joined text", async () => {
   await expect(RunMemories.open([bind("j", hostMemory(["find", "keep"], ["find,keep"]), "Joined")], fresh)).rejects.toThrow(
     "its session's tools (find,keep) aren't its contract's (find, keep)",
   );
+});
+
+test("a VectorDB item's dict fields keep the open schema a store already holds, a dict of files too", async () => {
+  // A store compares its item schema byte for byte, so this is the text earlier yian wrote.
+  const held =
+    '{"properties":{"meta":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"null"}],"default":null,' +
+    '"title":"Meta"},"tags":{"additionalProperties":true,"title":"Tags","type":"object"}},"required":["tags"],' +
+    '"title":"Record","type":"object"}';
+  const flow = await loadFlow(`id: m
+name: m
+typedefs:
+  Item: {tags: dict(str;int), meta: Optional(dict(str;list(str)))}
+  Kept: {files: dict(str;file)}
+input:
+  lessons: !VectorDBMemory(Item)
+  kept: !VectorDBMemory(Kept)
+nodes:
+  n: !int 1
+output: \${n.output}
+`);
+  const store = (path: string) =>
+    new VectorDBMemory({ path, id: "t/v", embedding: { provider: "openai", model: "small" }, embed: wordEmbed() });
+  const path = join(mkdtempSync(join(tmp, "v-")), "v.db");
+  await (await store(path).open({ create: true, itemType: JSON.parse(held), signal })).close();
+  const [lessons, kept] = memoryBindings(flow.input, { lessons: store(path), kept: store(`${path}2`) });
+  expect(logJson(lessons!.itemType)).toBe(held);
+  expect(kept!.itemType).toMatchObject({ properties: { files: { additionalProperties: true, type: "object" } } });
+  await (await lessons!.instance.open({ create: false, itemType: lessons!.itemType, signal })).close();
 });

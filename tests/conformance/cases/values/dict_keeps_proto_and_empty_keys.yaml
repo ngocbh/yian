@@ -1,0 +1,13 @@
+# Any text is a dict key: `__proto__` and the empty key are data. Keys are held in code-unit order.
+kind: value
+type: dict(str, int)
+value:
+  b: 1
+  __proto__: 2
+  "": 3
+expect:
+  value:
+    "": 3
+    __proto__: 2
+    b: 1
+  kind: object

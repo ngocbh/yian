@@ -1,0 +1,100 @@
+# A CODE node's dict of files holds each file's JSON form as a file, and a reader reads its fields.
+kind: run
+flow: |
+  id: p
+  name: p
+  nodes:
+    first:
+      kind: code
+      output: !dict(str;file)
+      code: |
+        return {b: {uri: "g", mime: null, name: null}, a: {uri: "f", mime: "text/plain", name: "f.txt"}}
+    second:
+      kind: code
+      input:
+        uri: ${first.output.a.uri}
+      code: |
+        return inputs['uri']
+  output: ${second.output}
+run:
+  num_workers: 0
+expect:
+  output:
+    status: succeeded
+    output: f
+  trace:
+  - - run_started
+    - null
+    - num_workers: 0
+  - - pool_commit
+    - __start__
+    - {key: system.now}
+  - - pool_commit
+    - __start__
+    - {key: system.run_id, value: <id:1>}
+  - - pool_commit
+    - __start__
+    - {key: system.today}
+  - - pool_commit
+    - __start__
+    - value: {}
+  - [node_started, __start__]
+  - - pool_commit
+    - __start__
+    - value: {}
+  - - node_succeeded
+    - __start__
+    - {commit: 6}
+  - [node_started, first]
+  - - pool_commit
+    - first
+    - value:
+        a: {mime: text/plain, name: f.txt, uri: f}
+        b: {mime: null, name: null, uri: g}
+  - - node_succeeded
+    - first
+    - {commit: 9}
+  - [node_started, second]
+  - - pool_commit
+    - second
+    - value: f
+  - - node_succeeded
+    - second
+    - {commit: 12}
+  - [node_started, __end__]
+  - - pool_commit
+    - __end__
+    - value: f
+  - - node_succeeded
+    - __end__
+    - {commit: 15}
+  events:
+  - [RunStarted]
+  - - NodeStarted
+    - node_id: __start__
+  - - NodeSucceeded
+    - interrupted: false
+      node_id: __start__
+      output: {}
+  - - NodeStarted
+    - node_id: first
+  - - NodeSucceeded
+    - interrupted: false
+      node_id: first
+      output:
+        a: {mime: text/plain, name: f.txt, uri: f}
+        b: {mime: null, name: null, uri: g}
+  - - NodeStarted
+    - node_id: second
+  - - NodeSucceeded
+    - interrupted: false
+      node_id: second
+      output: f
+  - - NodeStarted
+    - node_id: __end__
+  - - NodeSucceeded
+    - interrupted: false
+      node_id: __end__
+      output: f
+  - - RunSucceeded
+    - output: f

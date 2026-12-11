@@ -11,12 +11,12 @@
  *
  * The node's output contract is its tag, except that a bare `!object` over a written-out mapping
  * keeps the record the mapping spells, so reading a field it doesn't have is a load error.
- * `!object ${x.output}`, a value from elsewhere, stays `object`.
+ * `!object ${x.output}`, a value from elsewhere, stays `object`, and a `!dict(...)` stays its dict.
  *
  * An empty key in the record a bare `!object` keeps is a load error at the entry, since no record
- * field can be named "" and dropping the record would quietly stop checking its reads. A number
- * that is not finite needs no check here: infinity is a value, and the YAML reader refuses `.nan`
- * and a float too large to read.
+ * field can be named "" and dropping the record would quietly stop checking its reads. A `!dict`
+ * mapping keeps the same refusal. A number that is not finite needs no check here: infinity is a
+ * value, and the YAML reader refuses `.nan` and a float too large to read.
  *
  * Knows about: diagnostics, the compose helpers (errors, output contracts, tags), the CODE
  * descriptor, the compose source, node contracts, and typesys.
@@ -26,7 +26,7 @@ import { reprText } from "../../diagnostics.ts";
 import { type OutputContract, type ValueContract, ValueTemplate } from "../../nodes/contracts.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import type { TypeRegistry } from "../../typesys/types.ts";
-import { isRecord, type Type, ValueKind } from "../../typesys/values.ts";
+import { isDictType, isRecord, type Type, ValueKind } from "../../typesys/values.ts";
 import type { LoadDiagnostics } from "../helpers/errors.ts";
 import { literalContract } from "../../compile/output_contracts.ts";
 import { pathLabel, readTaggedValue, suggestTag } from "../helpers/tags.ts";
@@ -41,10 +41,13 @@ import type { SourceCursor } from "../source/index.ts";
  *
  * @param tag The entry's tag type.
  * @param value The entry's value, unwrapped from any `ValueTemplate`.
- * @returns True when the tag is a bare, non-optional `object` and the value is a record.
+ * @returns True when the tag is a non-optional `object` with no fields and the value is a record: a
+ *   bare `object`, and also a `Union(...)`, whose entry is then typed as the record it spells, not
+ *   as the union. A dict's tag never infers one.
  */
 function infersRecord(tag: Type, value: unknown): boolean {
-  return tag.kind === ValueKind.OBJECT && tag.fields === undefined && !tag.nullable && isRecord(value);
+  const bare = tag.kind === ValueKind.OBJECT && tag.fields === undefined && !isDictType(tag);
+  return bare && !tag.nullable && isRecord(value);
 }
 
 /** The fields `ValueEntryDescriptor`'s constructor takes: the CODE's and the entry's tag. */
@@ -158,7 +161,8 @@ export function readValueEntry(
       range: cursor.range ?? cursor.keyRange,
     });
   }
-  if (infersRecord(contract.type, cursor.value)) {
+  // A written `!dict` mapping can't hold an empty key either, as in a node input.
+  if (infersRecord(contract.type, cursor.value) || (isDictType(contract.type) && !contract.type.nullable)) {
     const empty = emptyRecordKeyError(cursor, (path) => reprText(pathLabel(nodeId, path)), diagnostics);
     if (empty !== null) throw empty;
   }

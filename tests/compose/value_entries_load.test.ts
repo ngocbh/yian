@@ -499,6 +499,14 @@ test.each([
   expect(errorLine(error)).toBe(lineOf(text, needle));
 });
 
+test("a dict entry keeps its dict type, checks its values and refuses an empty key", () => {
+  expect(labelOf(contractOf(recordFlow("  r: !dict(str;int) {a: 1}\n", "${r.output}"), "r"))).toBe("dict(str,int)");
+  expect(loadErrorOf(recordFlow("  r: !dict(str;int) {a: x}\n", "${r.output}")).message).toBe(
+    "'r': the value is not a valid dict(str;int): \"x\" does not match declared type int (at `r.a`)",
+  );
+  expect(loadErrorOf(recordFlow('  r: !dict(str;int) {"": 1}\n', "${r.output}")).message).toBe(`'r': ${EMPTY_KEY}`);
+});
+
 const EMPTY_KEY_OUTSIDE: [string, unknown][] = [
   ['  r: !Optional(object) {"": 1}\n', { "": 1n }],
   ['  r: !list(object) [{"": 1}]\n', [{ "": 1n }]],

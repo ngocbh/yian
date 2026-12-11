@@ -2745,7 +2745,8 @@ function inferList(items: Value[]): TypedValue {
  * type fails at the write rather than downstream. NaN and text holding a lone surrogate are
  * refused at any depth. An int filling a `float` slot stays an int at any depth: a `float`
  * slot given an int stores kind `int`, a `list(float)` keeps its int items, and a record's
- * `float` field keeps the int. Conversions apply at any depth (a record field, a list item):
+ * `float` field keeps the int. Conversions apply at any depth (a record field, a list item, a
+ * dict's value):
  * `-0` in a `float` slot becomes `0`; a file's JSON form `{uri, mime, name}` (exactly those
  * keys) filling a `file` slot becomes a `FileRef`; an inbox handle's JSON form `{inbox}`
  * (exactly that key) filling an `Inbox(T)` slot becomes an `InboxRef`; and a `FileRef` nested
@@ -2757,7 +2758,8 @@ function inferList(items: Value[]): TypedValue {
  * `object` value, a `list(object)` item and a `list[Any]` item must be JSON values (see
  * `jsonPart`); a `FileRef` or `InboxRef` is not one, so it fails anywhere in an `Any` or
  * `list[Any]` value, and a bare handle fails an `object` slot.
- * A record keeps the value's key order.
+ * A record keeps the value's key order; a dict holds its keys in code-unit order, the order the
+ * run log writes them.
  *
  * `declared` is a `Type`, or a bare `ValueKind` for a scalar or flat list. A `TypedValue`
  * input is unwrapped to its value first.
@@ -2767,7 +2769,8 @@ function inferList(items: Value[]): TypedValue {
  * @throws TypeCheckError at the failing value's path when the value does not satisfy
  *   `declared`: a wrong scalar, a value outside a `Literal`, an out-of-range number, a record
  *   with missing or unknown fields, a union value with a missing or unknown tag or matching no
- *   member, a bad list element, or a part that is not a JSON value where one is required.
+ *   member, a bad list element or dict value, or a part that is not a JSON value where one is
+ *   required.
  */
 export function buildValueAs(declared: ValueKind | Type, value: unknown): TypedValue {
   const typ = declared instanceof Type ? declared : Type.scalar(declared);
@@ -2843,6 +2846,21 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
     const record: ValueRecord = {};
     for (const name of names) {
       setField(record, name, buildForType(fields.get(name)!, value[name], [...path, name]).value);
+    }
+    return new TypedValue(ValueKind.OBJECT, record);
+  }
+
+  if (isDictType(typ)) {
+    if (!isRecord(value)) {
+      const label = canonicalTypeLabel(typ);
+      throw new TypeCheckError(`${floatSpelledRepr(value)} is not an object for declared ${label}`, { path });
+    }
+    const record: ValueRecord = {};
+    // Code-unit order, as the run log writes keys, so the first error doesn't depend on the host's
+    // key order and a live value lists its keys as its replay does.
+    for (const name of Object.keys(value).sort(compareCodeUnits)) {
+      if (!name.isWellFormed()) throw new TypeCheckError(LONE_SURROGATE_REASON, { path });
+      setField(record, name, buildForType(typ.element, value[name], [...path, name]).value);
     }
     return new TypedValue(ValueKind.OBJECT, record);
   }
@@ -3054,11 +3072,12 @@ function buildScalarOrList(declared: ValueKind, value: unknown, path: ValuePath)
  * handle's JSON form becomes an `InboxRef`, and at a memory position a memory value's JSON form
  * becomes a `MemoryRef`, which only a read of yian's own run log may ask; at an `object` position (a plain `object`
  * value, a `list(object)` item, an `object` record field) each nested `FileRef` becomes its
- * mapping. Nothing else converts: an int at a `float` position stays an int, and a
- * value that doesn't fit `typ` is walked as far as it fits and otherwise kept. A union member
- * is picked as `buildValueAs` picks it: by its tag, else the first member the value
- * satisfies. Only the containers on the path to a change are copied; `value` itself is
- * returned when nothing changes (always so when `typ` has no `file` and no `object` position).
+ * mapping. A dict's values are read through its value type. Nothing else converts: an int at a
+ * `float` position stays an int, and a value that doesn't fit `typ` is walked as far as it fits
+ * and otherwise kept. A union member is picked as `buildValueAs` picks it: by its tag, else the
+ * first member the value satisfies. Only the containers on the path to a change are copied;
+ * `value` itself is returned when nothing changes (always so when `typ` has no `file` and no
+ * `object` position).
  *
  * An `object` position reads its value with the write check's JSON walk, so a `-0` there
  * becomes `0` as the write check stores it, and a value there that isn't a JSON value (NaN, a
@@ -3087,6 +3106,15 @@ export function normalizeFiles(typ: Type, value: Value): Value {
     for (const name of Object.keys(value)) {
       setField(copy, name, changed.has(name) ? changed.get(name)! : value[name]!);
     }
+    return copy;
+  }
+  if (isDictType(typ)) {
+    if (!isRecord(value)) return value;
+    const names = Object.keys(value);
+    const read = names.map((name) => normalizeFiles(typ.element, value[name]!));
+    if (read.every((item, index) => Object.is(item, value[names[index]!]))) return value;
+    const copy: ValueRecord = {};
+    names.forEach((name, index) => setField(copy, name, read[index]!));
     return copy;
   }
   if (isListKind(typ.kind)) {
@@ -3136,10 +3164,10 @@ export function normalizeTypedFiles(typ: Type | null, typed: TypedValue): TypedV
 const READS_FILES = new WeakMap<Type, boolean>();
 
 /**
- * Whether `typ` has a `file`, `Inbox(T)`, memory, unrefined `object` or dict position at any depth,
- * so reading a value through it may change how a file, inbox handle or memory value is held. Unlike
- * `hasFile`, it also counts plain `object`, a dict and flat `list(object)`, whose nested `FileRef`s
- * are read as mappings.
+ * Whether `typ` has a `file`, `Inbox(T)`, memory or unrefined `object` position at any depth, so
+ * reading a value through it may change how a file, inbox handle or memory value is held. Unlike
+ * `hasFile`, it also counts plain `object` and flat `list(object)`, whose nested `FileRef`s are read
+ * as mappings. A list or dict counts when its element does.
  */
 function readsFiles(typ: Type): boolean {
   // `normalizeFiles` asks this of the same types for every item, so the answer is kept per type.
@@ -3154,8 +3182,7 @@ function readsFiles(typ: Type): boolean {
 /** `readsFiles` without the cache for `typ` itself. */
 function computeReadsFiles(typ: Type): boolean {
   if (typ.kind === ValueKind.FILE || typ.kind === ValueKind.INBOX || typ.kind === ValueKind.MEMORY) return true;
-  // A dict's values are read as plain `object`'s are: nested files as their mappings.
-  if (isPlainObject(typ) || isDictType(typ)) return true;
+  if (isPlainObject(typ)) return true;
   if (typ.kind === ValueKind.LIST_OBJECT && typ.element === undefined) return true;
   if (typ.element !== undefined && readsFiles(typ.element)) return true;
   if (typ.fields !== undefined && [...typ.fields.values()].some(readsFiles)) return true;

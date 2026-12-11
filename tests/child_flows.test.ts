@@ -1679,6 +1679,10 @@ output: \${go.output}
       expect(await answered(NESTED)).toMatchObject({ status: "waiting", note: UNAUTHORED });
       expect(await answered(asking("Message"))).toEqual({ ...said, author: "yian-chat" });
       expect(await answered(asking("dict(str;Message)"), { a: said })).toEqual({ a: { ...said, author: "yian-chat" } });
+      expect(await answered(asking("dict(str;Note)"), { a: said })).toMatchObject({
+        status: "waiting",
+        note: `${UNAUTHORED} (at a)`,
+      });
     },
     TIMEOUT,
   );
@@ -2669,6 +2673,8 @@ input:
   dd: !Optional(dict(str;int))
   dm: !Optional(dict(str;Message))
   dobj: !Optional(dict(str;object))
+  dn: !Optional(dict(str;Note))
+  dc: !Optional(dict(str;list(Counted)))
 nodes:
   c: !int 1
 output: \${c.output}
@@ -2680,27 +2686,29 @@ output: \${c.output}
       const said = { role: "user", parts: [{ type: "text", text: "hi" }] };
       const signed = { ...said, author: "yian-chat" };
       const theirs = { role: "assistant", parts: [{ type: "text", text: "ok" }] };
-      const refused = { note: said, notes: [said], counted: said, wrap: { said, note: said } };
-      const at = { note: "note", notes: "notes[0]", counted: "counted", wrap: "wrap.note" };
+      const refused = {
+        note: said, notes: [said], counted: said, wrap: { said, note: said }, dn: { a: said }, dc: { k: [said] },
+      };
+      const at = { note: "note", notes: "notes[0]", counted: "counted", wrap: "wrap.note", dn: "dn.a", dc: "dc.k[0]" };
       for (const [name, value] of Object.entries(refused)) {
         await expect(started({ [name]: value })).rejects.toThrow(
           new ReportedToolError(`bad inputs: ${UNAUTHORED} (at ${at[name as keyof typeof at]})`),
         );
       }
-      expect(hooks).toEqual(Array(4).fill("resolve kinds"));
+      expect(hooks).toEqual(Array(6).fill("resolve kinds"));
       // Only a user message is signed.
       const inputs = {
         note: theirs, signed: said, said, either: said, ns: said, n2s: said, wrap: { said, note: theirs }, data: said,
-        more: { note: said }, dd: { a: said }, dm: { a: said }, dobj: { a: said },
+        more: { note: said }, dd: { a: 1 }, dm: { a: said }, dobj: { a: said }, dn: { a: theirs },
       };
       expect(await started(inputs)).toMatchObject({ run: "r1" });
       const approved = {
         note: theirs, signed, said: signed, either: signed, ns: signed, n2s: signed, wrap: { said: signed, note: theirs },
         data: signed, more: { note: signed },
-        // A dict says no more of its values' shape here than `object` does.
-        dd: { a: signed }, dm: { a: signed }, dobj: { a: signed },
+        // A dict signs its values as its value type does.
+        dd: { a: 1 }, dm: { a: signed }, dobj: { a: signed }, dn: { a: theirs },
       };
-      expect(hooks.slice(4)).toEqual(["resolve kinds", `approve kinds.yaml ${JSON.stringify(approved)}`]);
+      expect(hooks.slice(6)).toEqual(["resolve kinds", `approve kinds.yaml ${JSON.stringify(approved)}`]);
       expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: 1n });
     },
     TIMEOUT,
@@ -2765,6 +2773,7 @@ typedefs:
 input:
   any: !Optional(Any)
   note: !Optional(Note)
+  dict: !Optional(dict(str;Any))
 nodes:
   c: !int 1
 output: \${c.output}
@@ -2783,14 +2792,18 @@ output: \${c.output}
       expect<unknown>(await started({ any: { listed: [message] } })).toBe("not started: checked");
       const signed = { ...message, author: "yian-chat" };
       expect(hooks.at(-1)).toBe(`approve media.yaml ${JSON.stringify({ any: { listed: [signed] } })}`);
+      // A dict of `Any` takes a media-only message itself, its `author` key filled.
+      const pictured = { role: "user", parts: [image] };
+      expect<unknown>(await started({ dict: pictured })).toBe("not started: checked");
+      expect(hooks.at(-1)).toBe(`approve media.yaml ${JSON.stringify({ dict: { ...pictured, author: "yian-chat" } })}`);
     },
     TIMEOUT,
   );
 
   test(
-    "a {role: user, text} start input in a dict's value reaches the child's agent signed, whatever the dict's value type",
+    "a {role: user, text} start input in a dict's value is signed where its value type takes a Message, else refused",
     async () => {
-      // A dict is read as `object` is: a child can read its values as any type.
+      // A dict's values are read as its value type: `Strict` takes the text message only as it is.
       const DICTS = `id: dicts
 name: dicts
 typedefs:
@@ -2821,11 +2834,54 @@ output: \${reply.output}
         approve: (_, inputs) => ((approved = inputs), null),
       };
       const tools = childFlows(chat(children), { start });
-      const inputs = { strict: { a: said("a") }, messages: { b: said("b") } };
+      const unsigned = { strict: { a: said("a") }, messages: { b: said("b") } };
+      await expect(call(tools, "start", { flow: "dicts", inputs: unsigned })).rejects.toThrow(
+        new ReportedToolError(`bad inputs: ${UNSIGNED} (at strict.a)`),
+      );
+      const theirs = { role: "assistant", text: "a" };
+      const inputs = { strict: { a: theirs }, messages: { b: said("b") } };
       expect(await call(tools, "start", { flow: "dicts", inputs })).toMatchObject({ run: "r1" });
-      expect(approved!).toEqual({ strict: { a: signedSaid("a") }, messages: { b: signedSaid("b") } });
+      expect(approved!).toEqual({ strict: { a: theirs }, messages: { b: signedSaid("b") } });
       expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "done" });
-      expect(userTurns(model, 0)).toEqual([["yian-chat", "a"], ["yian-chat", "b"]]);
+      expect(userTurns(model, 0)).toEqual([["yian-chat", "b"]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a whole user Message given to a dict of Any is signed, so the child's agent hears the owner",
+    async () => {
+      // A dict of `Any` takes the message itself as a dict whose `author` key the label fills.
+      const WHOLE = `id: whole
+name: whole
+input:
+  d: !dict(str;Any)
+nodes:
+  reply:
+    kind: agent
+    input:
+      m: \${input.d}
+    prompt:
+      - \${m}
+    output: !str
+output: \${reply.output}
+`;
+      const env = (name: string) => (name === "XAI_API_KEY" ? "test-xai-key" : NO_ENV(name));
+      const model = new ScriptedModel([textReply("done")], { provider: "xai", model: "grok-4.3" });
+      const children = childRuns({ env, llmConfig: { provider: "xai", model: "grok-4.3" }, models: serving(model, env) });
+      const whole = await flow(WHOLE);
+      let approved: Readonly<Record<string, unknown>> | null = null;
+      const start: ChildFlowStart = {
+        description: "Start whole.",
+        resolve: () => ({ flow: whole, name: "whole.yaml" }),
+        approve: (_, inputs) => ((approved = inputs), null),
+      };
+      const tools = childFlows(chat(children), { start });
+      const message = { role: "user", parts: [{ type: "text", text: "hi" }] };
+      expect(await call(tools, "start", { flow: "whole", inputs: { d: message } })).toMatchObject({ run: "r1" });
+      expect(approved!).toEqual({ d: { ...message, author: "yian-chat" } });
+      expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "done" });
+      expect(userTurns(model, 0)).toEqual([["yian-chat", "hi"]]);
     },
     TIMEOUT,
   );

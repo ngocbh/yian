@@ -40,7 +40,7 @@ flowchart LR
 | `compile/` | The compiled flow, its validation, growth (`expand.ts`), origins and the fingerprint |
 | `nodes/` | One folder per node kind (`agent`, `call`, `case`, `code`, `end`, `loop`, `map`, `start`, `tool`) and the node base contract (`base.ts`) |
 | `runtime/` | The engine, run state and its reducer, the record vocabulary and codec (`log.ts`), waits, the run index, and a run's sessions on its memories (`memories.ts`) |
-| `expr/` | The `${...}` expression engine, templates and built-in functions |
+| `expr/` | The `${...}` expression engine, text templates and built-in functions |
 | `typesys/` | Typed values, the type language, the variable pool, the JSON codec, the plain shapes a memory value records (`memory.ts`), and how values and throws cross a worker thread (`crossing.ts`) |
 | `diagnostics.ts` | Failures, diagnostics and the closed list of failure codes (`FAILURE_CODES`) |
 | `confusables.ts` | Unicode's confusables (UTS #39), which `tests/fixtures/confusables.py` generates and `labels.ts` compares labels by |

@@ -88,8 +88,8 @@ templates](https://yian.readthedocs.io/flows/#flow-templates)).
 
 ## Node fields
 
-**agent** ([Agents](https://yian.readthedocs.io/agents/)): `input`, `prompt` (a template, or a
-list of messages; `!include <file>` reads a template from a file, `!include(str) <file>` text sent
+**agent** ([Agents](https://yian.readthedocs.io/agents/)): `input`, `prompt` (a text template,
+or a list of messages; `!include <file>` reads a text template from a file, `!include(str) <file>` text sent
 as written), `system_prompt` (replaces the default instruction), `variables` (tagged values the
 prompts read, such as `tone: !str plain`, or `examples: !include(list(str)) examples.json`),
 `output`, `retries`, `tools` (tool, group, flow and memory input names, or `{group: [tool, ...]}`;

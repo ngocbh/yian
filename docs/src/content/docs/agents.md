@@ -43,7 +43,7 @@ it, and the loop goes on.
 | Field | What it holds |
 |---|---|
 | `input` | The values the prompts read, as bindings |
-| `prompt` | The user message: a template, or a list of messages |
+| `prompt` | The user message: a text template, or a list of messages |
 | `system_prompt` | The system message; replaces yian's default instruction |
 | `variables` | Typed local values the prompts read |
 | `output` | The reply's type (default `str`) |
@@ -57,7 +57,7 @@ it, and the loop goes on.
 
 ## Prompts
 
-`prompt:` and `system_prompt:` are templates. They read the node's own `input:` names and
+`prompt:` and `system_prompt:` are text templates. They read the node's own `input:` names and
 `variables:` by bare name, as `${review}`, never `${input.review}`; the [Expressions](/expressions/)
 page covers what goes inside `${...}`. An unknown name fails at load.
 
@@ -126,7 +126,7 @@ output: ${writer.output}
 - A run records the text, so a resume uses the text the run started with, whatever the file
   holds by then.
 
-To send a file exactly as written, read it with `!include(str)`. Its text is never a template:
+To send a file exactly as written, read it with `!include(str)`. Its text is never a text template:
 `$$`, `${...}` and its line endings stay as they are, so a prompt an optimizer rewrites, or one
 that writes math or shell, reaches the model unchanged. `!include(T)` reads a file as a value of
 type `T` wherever a tag goes, as if `!T` and the value were written there. That reads few-shot
@@ -162,14 +162,14 @@ output: ${tutor.output}
   naming `str`, `Optional(str)` or a `Literal`. The text is then checked against `T`.
 - Any other `T` reads the file as one YAML value, so JSON works too. It can't hold a tag, so it
   can't include another file, nor an anchor, an alias, a `<<:` merge key or a repeated key. Its
-  strings are never templates.
+  strings are never text templates.
 - The value is checked against `T` at load, as a literal after `!T` is. A file that doesn't hold
   one such value, or holds one that doesn't fit, fails at the tag; the error names the file, the
   line in it and the place in the value, such as `examples[2]`.
-- `${examples}` writes a variable's value as it is, without reading it as a template again.
+- `${examples}` writes a variable's value as it is, without reading it as a text template again.
 - A `T` that reads text works on any text value, as `!include` does, and gives the text exactly:
   `prompt:`, `system_prompt:`, a list prompt's messages, `code:`, `description:` and the like.
-  It fails at load where the flow writes a condition, an expression or a template of its own:
+  It fails at load where the flow writes a condition, an expression or a text template of its own:
   `when:`, `on:`, `while:`, `until:`, `times:`, `max:`, `asserts:`, a map's `over:`,
   `steer_inbox:` and its `render:`, and an ask's `adaptive_questions.prompt`. A case's `then:` or
   `else:` takes it in its own entry in `nodes:`.
@@ -191,7 +191,7 @@ system_prompt: "${rstrip(system_md)}\n\n## Skill: main\n\n${skill_main}"
 
 To send a conversation as real turns, give `prompt:` a list. Each item is either `${name}`
 alone, naming an input that holds a message or a list of messages, or a one-key `user:` or
-`assistant:` message whose text is a template.
+`assistant:` message whose text is a text template.
 
 ```yaml
 id: reply
@@ -771,8 +771,8 @@ output: ${worker.output :- "(stopped)"}
   watches [`ctx.steered`](/embedding/#tools-and-skills), which is already aborted when the steer
   came during the model call. An action, or a message to a queue, doesn't abort it.
 - **Render.** `steer_inbox: {from: ${input.notes}, render: "From the owner: ${event}"}` wraps each
-  message in a template. The template reads only `${event}`. A `Message` with an `author` keeps it:
-  the model reads the rendered text inside that author's
+  message in a text template. The text template reads only `${event}`. A `Message` with an
+  `author` keeps it: the model reads the rendered text inside that author's
   [label](/embedding/#label-speakers-for-an-outside-agent), as it reads an unrendered one. A
   rendered `Message`'s images follow its text.
 - **A queue.** A message meant for the next turn goes to a second inbox, which only the `take`

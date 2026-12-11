@@ -131,11 +131,11 @@ output:
   file, its path relative to the flow's folder, as if its text were written there quoted (its
   `${...}` checked at load). It works on any text value, never on a key, list or mapping or where
   a type goes (`input:` and `variables:` declarations, a node's `output:`, `typedefs:`).
-  `!include(str) file.md` sends the text exactly as written, never as a template (`$$`, `${...}`
+  `!include(str) file.md` sends the text exactly as written, never as a text template (`$$`, `${...}`
   and CRLF stay); so does any `T` whose values are text (`Optional(str)`, a typedef naming `str`).
   It works on any text value but a condition, `asserts:`, `over:`, `times:`/`max:`, `steer_inbox:`
-  or a template such as `render:`. `!include(T) file.json` of any other `T` reads a YAML or JSON
-  value where a tag goes, as
+  or a text template such as `render:`. `!include(T) file.json` of any other `T` reads a YAML or
+  JSON value where a tag goes, as
   `examples: !include(list(str)) examples.json` in `variables:`; write `list(str)`, not
   `list[str]`. See [Agents](https://yian.readthedocs.io/agents/#prompts-in-files).
 - **Order without data** with `depends_on: [a]` (skipped when `a` is skipped) or
@@ -155,7 +155,7 @@ output:
   `case` may skip. Write `${x?.qty :- 0}`, or check first: `x != null and x.qty > 0`.
 - **A null in a prompt fails the node.** Give it a default: `${note :- "none"}`.
 - **Arithmetic is numeric.** `+` also joins two texts or two lists; `*` and `%` on text fail
-  (put the value in a template instead); `/` always gives a float. Space it: `n / 2`, since
+  (put the value in a text template instead); `/` always gives a float. Space it: `n / 2`, since
   `n/2` reads as one name.
 - **Prompts may call only the builtins that give text**: `join`, `upper`, `lower`,
   `render_as_json`, `str`, `strip`, `lstrip`, `rstrip` and `replace`. Compute `len(...)`,

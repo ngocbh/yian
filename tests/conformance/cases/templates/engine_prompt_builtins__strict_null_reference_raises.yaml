@@ -7,4 +7,4 @@ mode: strict
 expect:
   raises:
     class: ExpressionError
-    message: 'null value in strict template: ${t} is null; give it a default, e.g. ${t :- "none"}'
+    message: 'null value in a strict text template: ${t} is null; give it a default, e.g. ${t :- "none"}'

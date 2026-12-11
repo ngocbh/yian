@@ -3,4 +3,4 @@ template: ${a
 expect:
   raises:
     class: ExpressionError
-    message: unbalanced '${' in template '${a'
+    message: unbalanced '${' in text template '${a'

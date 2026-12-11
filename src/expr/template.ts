@@ -128,9 +128,9 @@ function nullSource(tree: ExprNode): string | null {
 /** The strict render's refusal of a null span, naming the reference it comes from when there is one. */
 function strictNullError(tree: ExprNode): ExpressionError {
   const source = nullSource(tree);
-  if (source === null) return new ExpressionError("null value in strict template");
+  if (source === null) return new ExpressionError("null value in a strict text template");
   return new ExpressionError(
-    `null value in strict template: \${${source}} is null; give it a default, e.g. \${${source} :- "none"}`,
+    `null value in a strict text template: \${${source}} is null; give it a default, e.g. \${${source} :- "none"}`,
   );
 }
 
@@ -162,7 +162,7 @@ export function scanTemplate(text: string | Verbatim): TemplateSegment[] {
         literal = "";
       }
       const end = findSpanEnd(text, i + 2);
-      if (end === null) throw new ExpressionError(`unbalanced '\${' in template ${reprText(text)}`);
+      if (end === null) throw new ExpressionError(`unbalanced '\${' in text template ${reprText(text)}`);
       const interior = text.slice(i + 2, end);
       // Checked before parseExpr so the error shows the whole fixed span.
       rejectNestedSpans(interior, { inSpan: true });

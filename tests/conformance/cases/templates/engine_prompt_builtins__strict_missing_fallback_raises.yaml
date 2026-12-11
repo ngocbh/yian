@@ -8,4 +8,4 @@ mode: strict
 expect:
   raises:
     class: ExpressionError
-    message: 'null value in strict template: ${y} is null; give it a default, e.g. ${y :- "none"}'
+    message: 'null value in a strict text template: ${y} is null; give it a default, e.g. ${y :- "none"}'

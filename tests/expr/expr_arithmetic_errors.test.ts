@@ -75,7 +75,7 @@ test("an embedded int too large for text fails the run", async () => {
 
 test("a missing format key fails the run", async () => {
   const failure = await failed("r: !object", '${"%(k)s" % input.r}', { r: { j: 1n } });
-  expect(failure.message).toBe("text formatting with `%` was removed; use a template");
+  expect(failure.message).toBe("text formatting with `%` was removed; use a text template");
 });
 
 /** Return the flow binding `c`'s input `y` as `binding` over the int input `x`, outputting it as text. */

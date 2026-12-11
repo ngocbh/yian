@@ -4,4 +4,4 @@ mode: strict
 expect:
   raises:
     class: ExpressionError
-    message: null value in strict template
+    message: null value in a strict text template

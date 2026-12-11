@@ -1,7 +1,7 @@
 /**
  * Every shipped example loads and compiles (no live LLM), one test per `examples/*.yaml` loaded
- * with the examples directory as the search path, an example that is also a skill template holds
- * the template's flow, and the debate agents are tool-free. Also the
+ * with the examples directory as the search path, an example that is also a skill starter holds
+ * the starter's flow, and the debate agents are tool-free. Also the
  * shape of `human-approval.yaml`'s `ask` gate, `chat.yaml` on its `Inbox(Message)` input with a
  * steerable `Optional(str)` reply, run end to end on a scripted model, and `compact_history.yaml`
  * alone (pass-through, `keep`, a budget of text parts, a failed summary).
@@ -43,7 +43,7 @@ const EXAMPLES = readdirSync(EXAMPLES_DIR)
 const load = (name: string) =>
   loadFlow(readFileSync(join(EXAMPLES_DIR, name), "utf8"), { searchPaths: [EXAMPLES_DIR] });
 
-const TEMPLATES_DIR = fileURLToPath(new URL("../../.claude/skills/composing-agents/templates", import.meta.url));
+const STARTERS_DIR = fileURLToPath(new URL("../../.claude/skills/composing-agents/starters", import.meta.url));
 
 /** Return the YAML of `path` without its comments and blank lines, tags and values kept. */
 function withoutComments(path: string): string {
@@ -70,13 +70,13 @@ test("examples present", () => {
   }
 });
 
-// An example that is also a skill template is the same flow with other comments, so a fix to one
+// An example that is also a skill starter is the same flow with other comments, so a fix to one
 // can't miss the other.
-test("an example and the skill template of its name hold the same flow", () => {
-  const shared = readdirSync(TEMPLATES_DIR).filter((name) => EXAMPLES.includes(name)).sort();
+test("an example and the skill starter of its name hold the same flow", () => {
+  const shared = readdirSync(STARTERS_DIR).filter((name) => EXAMPLES.includes(name)).sort();
   expect(shared).toEqual(["chat.yaml", "compact_history.yaml"]);
   for (const name of shared) {
-    expect(withoutComments(join(TEMPLATES_DIR, name)), name).toBe(withoutComments(join(EXAMPLES_DIR, name)));
+    expect(withoutComments(join(STARTERS_DIR, name)), name).toBe(withoutComments(join(EXAMPLES_DIR, name)));
   }
 });
 
@@ -254,14 +254,14 @@ test("compact_history folds a person's actions as `<author> <tool>: <summary>` l
   }
 });
 
-// The template's comments sit above `id:`, so the flow below it, comments and all, is the example's.
-test("the compact_history skill template is examples/compact_history.yaml from its id on", () => {
+// The starter's comments sit above `id:`, so the flow below it, comments and all, is the example's.
+test("the compact_history skill starter is examples/compact_history.yaml from its id on", () => {
   const fromId = (path: string) => {
     const text = readFileSync(path, "utf8");
     return text.slice(text.search(/^id:/m));
   };
   const name = "compact_history.yaml";
-  expect(fromId(join(TEMPLATES_DIR, name))).toBe(fromId(join(EXAMPLES_DIR, name)));
+  expect(fromId(join(STARTERS_DIR, name))).toBe(fromId(join(EXAMPLES_DIR, name)));
 });
 
 test.each([

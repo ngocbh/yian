@@ -231,7 +231,7 @@ export class ToolDescriptor extends NodeDescriptor {
   static override readonly bindingFields: readonly string[] = ["inputs"];
   static override readonly writtenFields = [
     ...NodeDescriptor.writtenFields,
-    ["adaptive_questions.prompt", "a template"],
+    ["adaptive_questions.prompt", "a text template"],
   ] as const;
 
   /** The tool, looked up in the run's `ToolSet`: a bare id, or a group's tool. */

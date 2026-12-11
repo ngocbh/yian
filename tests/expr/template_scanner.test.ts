@@ -141,7 +141,7 @@ test("a whole single span is one Span", () => {
 });
 
 test("an unbalanced span raises", () => {
-  expectError(() => scanTemplate("${a"), "unbalanced '${' in template '${a'");
+  expectError(() => scanTemplate("${a"), "unbalanced '${' in text template '${a'");
 });
 
 test("an empty template has no segments and evaluates to empty text", () => {

@@ -136,7 +136,7 @@ test.each([
   expect(result.status).toBe("failed");
   expect(result.failure!.code).toBe("binding.evaluate");
   expect(result.failure!.nodeId).toBe("c");
-  expect(result.failure!.message).toBe("text formatting with `%` was removed; use a template");
+  expect(result.failure!.message).toBe("text formatting with `%` was removed; use a text template");
 });
 
 test.each([

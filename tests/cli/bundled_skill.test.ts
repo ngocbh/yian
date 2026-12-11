@@ -111,7 +111,7 @@ test("a folder missing one of the skill's files is written again", () => {
 test("the folder and its files are the owner's alone", () => {
   const folder = bundledSkill(env).directory!;
   expect(statSync(folder).mode & 0o777).toBe(0o700);
-  expect(statSync(join(folder, "templates")).mode & 0o777).toBe(0o700);
+  expect(statSync(join(folder, "starters")).mode & 0o777).toBe(0o700);
 });
 
 test("a folder whose files were emptied or cut short is written again", () => {
@@ -129,23 +129,23 @@ test("a folder whose files were emptied or cut short is written again", () => {
 
 test("a folder with one of the skill's files changed by hand is written again", () => {
   const folder = bundledSkill(env).directory!;
-  writeFileSync(join(folder, "templates", "minimal.yaml"), "changed\n");
+  writeFileSync(join(folder, "starters", "minimal.yaml"), "changed\n");
   bundledSkill(env);
   expectWhole(folder);
 });
 
 test("a folder with a folder in place of one of the skill's files is written again", () => {
   const folder = bundledSkill(env).directory!;
-  rmSync(join(folder, "templates", "minimal.yaml"));
-  mkdirSync(join(folder, "templates", "minimal.yaml"));
+  rmSync(join(folder, "starters", "minimal.yaml"));
+  mkdirSync(join(folder, "starters", "minimal.yaml"));
   bundledSkill(env);
   expectWhole(folder);
 });
 
 test("a folder with a file in place of one of the skill's folders is written again", () => {
   const folder = bundledSkill(env).directory!;
-  rmSync(join(folder, "templates"), { recursive: true });
-  writeFileSync(join(folder, "templates"), "not a folder\n");
+  rmSync(join(folder, "starters"), { recursive: true });
+  writeFileSync(join(folder, "starters"), "not a folder\n");
   bundledSkill(env);
   expectWhole(folder);
 });

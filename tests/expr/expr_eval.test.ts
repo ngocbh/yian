@@ -992,7 +992,7 @@ describe("a NaN result is an error", () => {
 
 describe("removed operators", () => {
   test.each([
-    ['"%s" % 1', "text formatting with `%` was removed; use a template"],
+    ['"%s" % 1', "text formatting with `%` was removed; use a text template"],
     ['"ab" * 3', 'type error evaluating "ab" * 3: unsupported operand kinds for `*`: `str` and `int`'],
     ["[0] * 3", "type error evaluating [0] * 3: unsupported operand kinds for `*`: `list` and `int`"],
     ['3 * "ab"', 'type error evaluating 3 * "ab": unsupported operand kinds for `*`: `int` and `str`'],

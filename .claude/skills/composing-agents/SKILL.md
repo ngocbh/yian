@@ -9,13 +9,13 @@ A flow is a YAML file that works like a typed function: typed `input:`, a graph 
 by id, and an `output:`. A node reads another with `${node.output}`, and that reference is the
 edge; yian works out the order. This skill gives the workflow and the rules authors most often get
 wrong. The docs at https://yian.readthedocs.io/ have every rule; [reference.md](reference.md) is a
-lookup sheet; [templates/](templates/) holds a flow that loads for each common shape.
+lookup sheet; [starters/](starters/) holds a flow that loads for each common shape.
 
 ## Workflow
 
 1. **State the signature.** One line on the job, then the typed inputs and the output. Name
    records, enums and unions under `typedefs:`.
-2. **Start from a template** (index in [reference.md](reference.md#templates)). Copy it beside
+2. **Start from a starter** (index in [reference.md](reference.md#starters)). Copy it beside
    your flow and edit it.
 3. **Write one node per step.** A model call is an `agent`; deterministic work is `code` (not a
    prompt); a branch is `case`; a child flow or a tool (a host tool, `ask`, `take`, `sleep`) is
@@ -131,11 +131,11 @@ output:
   file, its path relative to the flow's folder, as if its text were written there quoted (its
   `${...}` checked at load). It works on any text value, never on a key, list or mapping or where
   a type goes (`input:` and `variables:` declarations, a node's `output:`, `typedefs:`).
-  `!include(str) file.md` sends the text exactly as written, never as a template (`$$`, `${...}`
+  `!include(str) file.md` sends the text exactly as written, never as a text template (`$$`, `${...}`
   and CRLF stay); so does any `T` whose values are text (`Optional(str)`, a typedef naming `str`).
   It works on any text value but a condition, `asserts:`, `over:`, `times:`/`max:`, `steer_inbox:`
-  or a template such as `render:`. `!include(T) file.json` of any other `T` reads a YAML or JSON
-  value where a tag goes, as
+  or a text template such as `render:`. `!include(T) file.json` of any other `T` reads a YAML or
+  JSON value where a tag goes, as
   `examples: !include(list(str)) examples.json` in `variables:`; write `list(str)`, not
   `list[str]`. See [Agents](https://yian.readthedocs.io/agents/#prompts-in-files).
 - **Order without data** with `depends_on: [a]` (skipped when `a` is skipped) or
@@ -155,7 +155,7 @@ output:
   `case` may skip. Write `${x?.qty :- 0}`, or check first: `x != null and x.qty > 0`.
 - **A null in a prompt fails the node.** Give it a default: `${note :- "none"}`.
 - **Arithmetic is numeric.** `+` also joins two texts or two lists; `*` and `%` on text fail
-  (put the value in a template instead); `/` always gives a float. Space it: `n / 2`, since
+  (put the value in a text template instead); `/` always gives a float. Space it: `n / 2`, since
   `n/2` reads as one name.
 - **Prompts may call only the builtins that give text**: `join`, `upper`, `lower`,
   `render_as_json`, `str`, `strip`, `lstrip`, `rstrip` and `replace`. Compute `len(...)`,
@@ -289,12 +289,12 @@ output:
   provider, written as that API's request body: `anthropic: {max_tokens: 8000}`,
   `openai: {reasoning: {effort: high}}`. See [Models and providers](https://yian.readthedocs.io/models/).
 - **No `session` memory.** Carry a conversation as a `loop` field and compact it with a `call`;
-  see `templates/chat.yaml`.
+  see `starters/chat.yaml`.
 - **Memory across runs is a flow input** (`lessons: !FileMemory`) that the host binds. Pass it
   whole as an agent input, render `${lessons}` inside `<memory name="lessons">...</memory>` in the
   first user message, and grant only the tools the agent needs: `tools: [{lessons: [read,
   append]}]` shows `lessons_read` and `lessons_append`. A memory takes no default, field read or
-  expression. See `templates/memory.yaml` and [Memory](https://yian.readthedocs.io/memory/).
+  expression. See `starters/memory.yaml` and [Memory](https://yian.readthedocs.io/memory/).
   `yian run` keeps an unbound memory input per project; `--memory NAME=PATH` binds one to a path,
   inputs given one path share it, and a new store needs `--embedding provider/model`.
 - **`cases: !VectorDBMemory(Case)` holds items found by meaning**, each a text with `Case` fields.

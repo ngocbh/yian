@@ -286,7 +286,7 @@ function inferBindingString(source: string, walk: Walk): Type {
     throw inferenceError(
       walk.bindingLabel,
       walk.bindingRange,
-      `invalid binding template: ${error.message}`,
+      `invalid text template in a binding: ${error.message}`,
       walk.diagnostics,
       error,
     );

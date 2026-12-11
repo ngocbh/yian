@@ -549,7 +549,7 @@ type Walked = Value | typeof MISSING;
  */
 function applyStep(op: string, lhs: Value, rhs: Value): Value {
   if (op === "%" && typeof lhs === "string") {
-    throw new ExpressionError("text formatting with `%` was removed; use a template");
+    throw new ExpressionError("text formatting with `%` was removed; use a text template");
   }
   if (op === "+") {
     if (typeof lhs === "string" && typeof rhs === "string") {

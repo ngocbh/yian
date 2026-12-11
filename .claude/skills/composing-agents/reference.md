@@ -2,33 +2,33 @@
 
 A lookup sheet for [SKILL.md](SKILL.md). Each section links the docs page with the full rules.
 
-## Templates
+## Starters
 
-Each file in [templates/](templates/) loads with `yian check`. Copy one and edit it.
+Each file in [starters/](starters/) loads with `yian check`. Copy one and edit it.
 
-| Template | Shape |
+| Starter | Shape |
 |---|---|
-| [minimal.yaml](templates/minimal.yaml) | One agent, text in and out |
-| [compact.yaml](templates/compact.yaml) | The same flow in compact form, with no `nodes:` |
-| [typed_output.yaml](templates/typed_output.yaml) | An agent with a record `output:` (structured output, `retries:`) |
-| [pipeline.yaml](templates/pipeline.yaml) | An agent drafts text; a code node parses it into a record |
-| [inline-code.yaml](templates/inline-code.yaml) | An inline TypeScript `code:` body |
-| [branching.yaml](templates/branching.yaml) | Classify, route with `case`, read `${route.output}` |
-| [tool-use.yaml](templates/tool-use.yaml) | A host tool node feeding an agent |
-| [human-in-loop.yaml](templates/human-in-loop.yaml) | An `ask` node with a typed answer |
-| [human-questions.yaml](templates/human-questions.yaml) | An `ask` with `questions:` and `adaptive_questions:` |
-| [sleep-until.yaml](templates/sleep-until.yaml) | A `sleep` until a time, then a node ordered after it |
-| [child-summarize.yaml](templates/child-summarize.yaml) | A child flow that the next two call |
-| [call-child.yaml](templates/call-child.yaml) | `call` a sibling file once through `uses:` |
-| [map-fanout.yaml](templates/map-fanout.yaml) | `map` a sibling file over a list |
-| [expr-and-call.yaml](templates/expr-and-call.yaml) | Arithmetic in a binding, and an inline `call(...)` of a `defs:` entry |
-| [inline-composites.yaml](templates/inline-composites.yaml) | Inline `call`, `map` and `loop` bodies, no model |
-| [loop.yaml](templates/loop.yaml) | A `loop` that asks a person each turn until `bye` |
-| [chat.yaml](templates/chat.yaml) | A chat on an `Inbox(Message)`: `take`, a steerable reply, a history compacted each turn |
-| [compact_history.yaml](templates/compact_history.yaml) | Fold older turns into a rolling summary once the history passes a budget |
-| [memory.yaml](templates/memory.yaml) | An agent that reads a memory's recall and appends what it learns |
-| [llm-config-cascade.yaml](templates/llm-config-cascade.yaml) | Flow `llm_config:`, a node override, a value, `inherit: false` |
-| [node-env-config.yaml](templates/node-env-config.yaml) | Flow `env:` with a node override (`max_tool_iterations`) |
+| [minimal.yaml](starters/minimal.yaml) | One agent, text in and out |
+| [compact.yaml](starters/compact.yaml) | The same flow in compact form, with no `nodes:` |
+| [typed_output.yaml](starters/typed_output.yaml) | An agent with a record `output:` (structured output, `retries:`) |
+| [pipeline.yaml](starters/pipeline.yaml) | An agent drafts text; a code node parses it into a record |
+| [inline-code.yaml](starters/inline-code.yaml) | An inline TypeScript `code:` body |
+| [branching.yaml](starters/branching.yaml) | Classify, route with `case`, read `${route.output}` |
+| [tool-use.yaml](starters/tool-use.yaml) | A host tool node feeding an agent |
+| [human-in-loop.yaml](starters/human-in-loop.yaml) | An `ask` node with a typed answer |
+| [human-questions.yaml](starters/human-questions.yaml) | An `ask` with `questions:` and `adaptive_questions:` |
+| [sleep-until.yaml](starters/sleep-until.yaml) | A `sleep` until a time, then a node ordered after it |
+| [child-summarize.yaml](starters/child-summarize.yaml) | A child flow that the next two call |
+| [call-child.yaml](starters/call-child.yaml) | `call` a sibling file once through `uses:` |
+| [map-fanout.yaml](starters/map-fanout.yaml) | `map` a sibling file over a list |
+| [expr-and-call.yaml](starters/expr-and-call.yaml) | Arithmetic in a binding, and an inline `call(...)` of a `defs:` entry |
+| [inline-composites.yaml](starters/inline-composites.yaml) | Inline `call`, `map` and `loop` bodies, no model |
+| [loop.yaml](starters/loop.yaml) | A `loop` that asks a person each turn until `bye` |
+| [chat.yaml](starters/chat.yaml) | A chat on an `Inbox(Message)`: `take`, a steerable reply, a history compacted each turn |
+| [compact_history.yaml](starters/compact_history.yaml) | Fold older turns into a rolling summary once the history passes a budget |
+| [memory.yaml](starters/memory.yaml) | An agent that reads a memory's recall and appends what it learns |
+| [llm-config-cascade.yaml](starters/llm-config-cascade.yaml) | Flow `llm_config:`, a node override, a value, `inherit: false` |
+| [node-env-config.yaml](starters/node-env-config.yaml) | Flow `env:` with a node override (`max_tool_iterations`) |
 
 `call-child.yaml`, `map-fanout.yaml` and `chat.yaml` load their `uses:` siblings from the same
 folder, so copy those too.
@@ -88,8 +88,8 @@ templates](https://yian.readthedocs.io/flows/#flow-templates)).
 
 ## Node fields
 
-**agent** ([Agents](https://yian.readthedocs.io/agents/)): `input`, `prompt` (a template, or a
-list of messages; `!include <file>` reads a template from a file, `!include(str) <file>` text sent
+**agent** ([Agents](https://yian.readthedocs.io/agents/)): `input`, `prompt` (a text template,
+or a list of messages; `!include <file>` reads a text template from a file, `!include(str) <file>` text sent
 as written), `system_prompt` (replaces the default instruction), `variables` (tagged values the
 prompts read, such as `tone: !str plain`, or `examples: !include(list(str)) examples.json`),
 `output`, `retries`, `tools` (tool, group, flow and memory input names, or `{group: [tool, ...]}`;
@@ -253,7 +253,7 @@ unset, the model's name picks it (a `codex` or `gpt-5-pro` model goes to Respons
 
 ## Chat pattern
 
-`templates/chat.yaml` is the shape for a conversation. The flow takes
+`starters/chat.yaml` is the shape for a conversation. The flow takes
 `owner_messages: !Inbox(Message)`, and a `loop` carries `{summary, history, closed}` plus the
 inbox. Each turn:
 
@@ -268,7 +268,7 @@ inbox. Each turn:
    `closed: ${heard.output.closed}`; the loop runs `while: not closed`.
 
 The host ends the chat by closing the inbox (`/exit` in `yian run`'s chat). Try it with
-`yian run chat.yaml` from the templates folder.
+`yian run chat.yaml` from the starters folder.
 
 ## Where to look next
 

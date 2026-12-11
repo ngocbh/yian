@@ -638,7 +638,7 @@ output: \${wrap.output}
 
     expect(onlyFrame(error).range).toEqual(sourceRange);
     expect(error.message).toBe(
-      message("call.input.query", "invalid binding template: unbalanced '${' in template '${unterminated'"),
+      message("call.input.query", "invalid text template in a binding: unbalanced '${' in text template '${unterminated'"),
     );
   });
 

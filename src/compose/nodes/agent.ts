@@ -685,7 +685,7 @@ export class AgentDescriptor extends NodeDescriptor {
   static override readonly bindingFields: readonly string[] = ["inputs"];
   static override readonly writtenFields = [
     ...NodeDescriptor.writtenFields,
-    ["steer_inbox.render", "a template over each steer event"],
+    ["steer_inbox.render", "a text template over each steer event"],
     ["steer_inbox", "an inbox reference"],
   ] as const;
 

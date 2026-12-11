@@ -21,7 +21,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: "ask: unbalanced '${' in template 'x ${input.proj'"
+      message: "ask: unbalanced '${' in text template 'x ${input.proj'"
       frames:
       - label: flow.yaml
         range: [9, 15, 9, 31]

@@ -499,6 +499,18 @@ describe("planStructured: a dict is open, and a record root without additionalPr
     expectSame(fields(planStructured(target({ model: "gpt-5.5", subscription: true }), schema)), forced(false, false));
   });
 
+  test("Ollama, Gemini and a Chat Completions server get a dict's additionalProperties as written", () => {
+    const value: JsonObject = { additionalProperties: { const: "a", type: "string" }, title: "Value", type: "object" };
+    const schema: JsonObject = { ...SCHEMAS["corpus:Dict"]!, properties: { value } };
+    const ollama = planStructured(target({ provider: "ollama", model: "llama3", protocol: "ollama_chat" }), schema);
+    expectSame(ollama.outputFormat!.schema, schema);
+    const gemini = planStructured(target({ provider: "google", model: "gemini-2.5-pro", protocol: "gemini" }), schema);
+    const sent = (gemini.outputFormat!.schema["properties"] as JsonObject)["value"] as JsonObject;
+    expectSame(sent["additionalProperties"], { type: "string", enum: ["a"] });
+    const vllm = planStructured(target({ provider: "vllm", model: "m", protocol: "openai_chat" }), schema);
+    expectSame(vllm.tools.map((tool) => [tool.parameters, tool.strict]), [[functionTool(schema, null).parameters, null]]);
+  });
+
   test("an AGENT's record root names no additionalProperties, so it keeps the strict routes", () => {
     const thinking = target({ provider: "anthropic", model: "claude-opus-5-5", protocol: "anthropic_messages" });
     const plan = planStructured({ ...thinking, block: { thinking: { type: "enabled" } } }, REC);
@@ -537,6 +549,8 @@ describe("planStructured: the schema", () => {
     ["corpus:Bounded", "Bounded"],
     ["corpus:Open", "Open"],
     ["corpus:Union", "Union(Buy, Sell)"],
+    ["corpus:Dict", "dict(str, int)"],
+    ["corpus:Tally", "Tally"],
   ])("typeToSchema emits %s, and its title names the plan", (key, text) => {
     const typedefs = readTypedefs({
       Rec: { answer: "str", score: "int" },
@@ -544,6 +558,7 @@ describe("planStructured: the schema", () => {
       Open: { answer: "str", data: "object" },
       Buy: { kind: "Literal(buy)", x: "int" },
       Sell: { kind: "Literal(sell)", n: "int" },
+      Tally: { answer: "str", tally: "dict(str, int)" },
     });
     const schema = typeToSchema(typeFor(text, typedefs))!;
     expectSame(schema, SCHEMAS[key]);

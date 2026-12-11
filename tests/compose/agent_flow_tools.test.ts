@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { CompiledFlow } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
+import type { JsonObject } from "../../src/typesys/json.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-flow-tools-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -130,6 +131,25 @@ test("a dict of files or of None is refused as an AGENT's output, and a dict of 
   await expect(loadFlow(granted, { searchPaths: [dir] })).rejects.toThrow(
     "node 'helper': flow `classify` can't be a tool: type_to_schema: no structured mapping for segment type file",
   );
+});
+
+test("an AGENT's dict output loads and is a level, and a flow tool's dict input gets its values' schema", async () => {
+  const agent = (output: string) =>
+    `id: f\nname: f\nnodes:\n  helper: {kind: agent, prompt: Help., output: !${output}}\noutput: \${helper.output}\n`;
+  await loadFlow(agent("dict(str;int)"));
+  await expect(loadFlow(agent("dict(str;file)"))).rejects.toThrow(
+    "a model generates only str, int, float, bool, date, datetime, Literal, record, dict, union, object, Any, and list values",
+  );
+  const env = (name: string) => (name === "YIAN_MAX_AGENT_OUTPUT_NESTING" ? "1" : undefined);
+  await loadFlow(agent("dict(str;int)"), { env });
+  await expect(loadFlow(agent("dict(str;dict(str;int))"), { env })).rejects.toThrow("nests 2 levels, deeper than 1");
+  const granted = FLOW.replace("ticket: !Ticket", "ticket: !Ticket\n      notes: !dict(str;int)");
+  const classify = ((await loadFlow(granted, { searchPaths: [dir] })).compiled.nodes.get("helper") as AgentNode).flowTools[1]!;
+  expect((classify.parameters["properties"] as JsonObject)["notes"]).toEqual({
+    additionalProperties: { type: "integer" },
+    title: "Notes",
+    type: "object",
+  });
 });
 
 test("a flow named by a group grant's tool is still the tool it names", async () => {

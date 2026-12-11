@@ -9,13 +9,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
+
 import type { ComposedFlow } from "../src/compose/build/pipeline.ts";
 import { loadFlow } from "../src/compose/loader.ts";
 import { checkInputs, inputSchema } from "../src/flow_inputs.ts";
 import type { AgentNode } from "../src/nodes/agent/node.ts";
 import { VectorDBMemory } from "../src/memory/vectordb.ts";
 import { runFlow } from "../src/run.ts";
-import type { JsonObject } from "../src/typesys/json.ts";
+import { type JsonObject, logJson } from "../src/typesys/json.ts";
 import { FileRef } from "../src/typesys/values.ts";
 import { FakeMemory } from "./helpers/memory_fakes.ts";
 import { NO_ENV } from "./helpers/run_state_fixtures.ts";
@@ -76,6 +78,26 @@ input:
   doc: !file
   maybe: !Optional(file)
   docs: !list(file) []
+${BODY}`;
+
+/** Dicts of ints and of files: at the top, in a dict, in a list, in a record and in a union member. */
+const DICTS = `id: dicts
+name: dicts
+typedefs:
+  Shelf:
+    name: str
+    docs: dict(str, file)
+  Kept:
+    kind: Literal(kept)
+    docs: dict(str, Optional(file))
+  Lost: {kind: Literal(lost)}
+input:
+  scores: !dict(str;int)
+  docs: !Optional(dict(str;file))
+  nested: !Optional(dict(str;dict(str;file)))
+  shelves: !list(dict(str;file)) []
+  shelf: !Optional(Shelf)
+  pick: !Optional(Union(Kept;Lost))
 ${BODY}`;
 
 /** A fake memory of the `VectorDBMemory` type, whose sessions a run would refuse: never open one. */
@@ -344,7 +366,7 @@ ${BODY}`);
   });
 });
 
-test("checkInputs checks a dict's values; inputSchema gives a dict an open object, unless V has no schema", async () => {
+test("checkInputs checks a dict's values; inputSchema throws when V has no schema", async () => {
   const flow = await loadFlow(`id: dicts
 name: dicts
 input:
@@ -359,11 +381,6 @@ ${BODY}`);
   const check = await checkInputs(flow, { scores: { a: 1 }, docs: { d: form } });
   expect(check).toEqual({ ok: true, inputs: { scores: { a: 1n }, docs: { d: new FileRef(form) } } });
   expect(check.ok && check.inputs["docs"]).toEqual({ d: expect.any(FileRef) });
-  const open: JsonObject = { anyOf: [{ additionalProperties: true, type: "object" }, { type: "null" }] };
-  expect(inputSchema(flow)["properties"]).toEqual({
-    scores: { ...open, title: "Scores" },
-    docs: { ...open, title: "Docs" },
-  });
   const noSchema = (name: string) =>
     `input '${name}' has no JSON Schema: type_to_schema: no structured mapping for segment type None`;
   const none = await loadFlow(`id: f\nname: f\ninput:\n  x: !dict(str;None)\n${BODY}`);
@@ -373,6 +390,66 @@ ${BODY}`);
     `id: f\nname: f\ntypedefs:\n  Item: {x: dict(str;None)}\ninput:\n  m: !VectorDBMemory(Item)\n${BODY}`,
   );
   expect(() => inputSchema(item)).toThrow(noSchema("m"));
+});
+
+test("inputSchema gives a dict its values' schema, and marks a file in one at any depth", async () => {
+  const text = { anyOf: [{ type: "string" }, { type: "null" }] };
+  const file = {
+    additionalProperties: false,
+    properties: { uri: { type: "string" }, mime: text, name: text },
+    required: ["uri", "mime", "name"],
+    type: "object",
+    "x-yian-kind": "file",
+  };
+  const files = { additionalProperties: file, type: "object" };
+  const schema = inputSchema(await loadFlow(DICTS));
+  const properties = schema["properties"] as Record<string, JsonObject>;
+  const defs = schema["$defs"] as Record<string, Record<string, JsonObject>>;
+  expect(properties["scores"]).toEqual({ additionalProperties: { type: "integer" }, title: "Scores", type: "object" });
+  expect(properties["docs"]).toEqual({ anyOf: [files, { type: "null" }], title: "Docs" });
+  const nested = { additionalProperties: files, type: "object" };
+  expect(properties["nested"]).toEqual({ anyOf: [nested, { type: "null" }], title: "Nested" });
+  expect(properties["shelves"]).toEqual({ default: [], items: files, title: "Shelves", type: "array" });
+  expect(defs["shelf"]!["properties"]!["docs"]).toEqual({ ...files, title: "Docs" });
+  expect(defs["pick_kept"]!["properties"]!["docs"]).toEqual({
+    additionalProperties: { anyOf: [file, { type: "null" }] },
+    title: "Docs",
+    type: "object",
+  });
+});
+
+test("a JSON Schema validator given inputSchema takes exactly the dict inputs checkInputs takes", async () => {
+  const flow = await loadFlow(DICTS);
+  // The schema's ints are bigints, which the validator doesn't read.
+  const validate = new CfWorkerJsonSchemaValidator().getValidator(JSON.parse(logJson(inputSchema(flow))));
+  const form = '{"uri": "file:///a.txt", "mime": null, "name": "a.txt"}';
+  const candidates = [
+    '{"scores": {}}',
+    '{"scores": {"a": 1, "": 2, "__proto__": 3}}',
+    `{"scores": {"a": 1}, "docs": {"spec": ${form}}, "shelves": [{"x": ${form}}, {}], "shelf": {"name": "s", "docs": {"y": ${form}}}}`,
+    `{"scores": {"a": 1}, "docs": null, "pick": {"kind": "kept", "docs": {"a": ${form}, "b": null}}}`,
+    '{"scores": {"a": 1}, "pick": {"kind": "lost"}}',
+    `{"scores": {}, "nested": {"a": {"b": ${form}}, "c": {}}}`,
+    "{}",
+    '{"scores": {"a": "x"}}',
+    '{"scores": {"a": 1.5}}',
+    '{"scores": {"a": null}}',
+    '{"scores": [1]}',
+    '{"scores": {"a": 1}, "docs": {"spec": {"uri": "file:///a.txt"}}}',
+    '{"scores": {"a": 1}, "docs": {"spec": "file:///a.txt"}}',
+    '{"scores": {"a": 1}, "docs": {"spec": null}}',
+    '{"scores": {}, "nested": {"a": {"b": "file:///a.txt"}}}',
+    `{"scores": {"a": 1}, "shelves": [{"x": {"size": 1, "uri": "u", "mime": null, "name": null}}]}`,
+    '{"scores": {"a": 1}, "shelf": {"name": "s", "docs": {"y": 1}}}',
+    '{"scores": {"a": 1}, "pick": {"kind": "kept", "docs": {"a": 1}}}',
+  ];
+  const taken = new Set<boolean>();
+  for (const candidate of candidates) {
+    const check = await checkInputs(flow, JSON.parse(candidate));
+    taken.add(check.ok);
+    expect([candidate, validate(JSON.parse(candidate)).valid]).toEqual([candidate, check.ok]);
+  }
+  expect([...taken].sort()).toEqual([false, true]);
 });
 
 test("checkInputs checks a memory's instance as the run does before it opens it", async () => {

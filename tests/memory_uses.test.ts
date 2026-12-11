@@ -349,6 +349,44 @@ output: \${trade.output}
   });
 });
 
+test("loadFlow and memoryUses take a memory class whose constructor takes arguments, and never construct it", async () => {
+  /** A host's folder of notes at `path` in `store`; the type check holds that its arguments are allowed. */
+  class NotesFolder extends MemoryBase {
+    static override readonly contract: MemoryContract = {
+      type: "Notes",
+      tools: [
+        { name: "add", write: true, description: "Add a note.", parameters: { type: "object" } },
+        { name: "read", write: false, description: "Read the notes.", parameters: { type: "object" } },
+      ],
+    };
+    constructor(store: ReadonlyMap<string, string>, path: string) {
+      super();
+      throw new Error(`never constructed: ${path} in a store of ${store.size}`);
+    }
+    override open(): Promise<MemorySession> {
+      throw new Error("never opened");
+    }
+    override async reset(): Promise<void> {}
+  }
+  const flow = await loadFlow(
+    `id: notes
+name: notes
+input:
+  notes: !Notes
+nodes:
+  note:
+    kind: agent
+    tools: [notes]
+    prompt: Note.
+    output: !str
+output: \${note.output}
+`,
+    { memoryTypes: [NotesFolder] },
+  );
+  expect(flow.memoryTypes).toEqual([NotesFolder]);
+  expect(memoryUses(flow)).toEqual({ notes: { tools: ["add", "read"], writes: true } });
+});
+
 test("memoryUses counts a tool as a write when any class of its type marks it one, in either order", async () => {
   const text = `id: trades
 name: trades

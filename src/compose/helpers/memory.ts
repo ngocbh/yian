@@ -1,7 +1,7 @@
 /** The memory types a load knows, and how a flow input's tag reads one. */
 
 import { reprText } from "../../diagnostics.ts";
-import { BUILTIN_MEMORY_TOOLS, type MemoryBase } from "../../memory/base.ts";
+import { BUILTIN_MEMORY_TOOLS, type MemoryBase, type MemoryContract } from "../../memory/base.ts";
 import { sameNames } from "../../runtime/memories.ts";
 import {
   checkVisibleNames,
@@ -18,8 +18,11 @@ import { isMemoryType, type Type, TypeCheckError } from "../../typesys/values.ts
 import type { SourceCursor } from "../source/index.ts";
 import type { LoadDiagnostics } from "./errors.ts";
 
-/** A memory class a host passes to a load: its constructor, which declares the contract. */
-export type MemoryClass = typeof MemoryBase;
+/**
+ * A memory class a host passes to a load: its constructor, whatever arguments it takes, which
+ * declares the contract. yian reads only the contract and never constructs one.
+ */
+export type MemoryClass = (abstract new (...args: never[]) => MemoryBase) & { readonly contract: MemoryContract };
 
 /** How one file's flow inputs read memory types beyond the built-ins. */
 export interface MemoryTypeTable {

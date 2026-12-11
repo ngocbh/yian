@@ -529,13 +529,25 @@ const Nested = new Type({
   required: new Set(["r"]),
 });
 /** One root `x` of type `typ`, and an untyped root `u`. */
+const DICT_KEY_READ =
+  "${input.m.k.a} reads field 'a' of input.m.k, which may be null (key 'k' of a dict may be absent); write " +
+  "input.m.k?.a, or check input.m.k != null in the same expression (`... if input.m.k != null else ...`)";
+
 test("a dict's key may be absent, so a . read below it needs ?.", () => {
   const error = loadError(() => load(inputFlow("${input.m.k.a}")));
   expect(error.diagnostic.code).toBe(NULLABLE_FIELD_READ);
-  expect(error.message).toContain(
-    "node 'step' input 'v': ${input.m.k.a} reads field 'a' of input.m.k, which may be null " +
-      "(key 'k' of a dict may be absent); write input.m.k?.a, or check input.m.k != null first",
-  );
+  expect(error.message).toContain(`node 'step' input 'v': ${DICT_KEY_READ}`);
+});
+
+test("a case's null check doesn't reach a dict's key, so the read below it still needs ?.", () => {
+  const text =
+    "id: p\nname: p\ntypedefs:\n  R: {a: str}\ninput:\n  m: !dict(str;R)\n" +
+    "nodes:\n  route:\n    kind: case\n    cases:\n" +
+    '      - when: "input.m.k != null"\n        then: read\n    else: e\n' +
+    '  read: {kind: code, input: {v: "${input.m.k.a}"}, output: !str, code: return \'x\'}\n' +
+    "  e: {kind: code, output: !str, code: return 'y'}\n" +
+    "output: ${read.output | e.output}\n";
+  expect(failure(text)).toContain(`node 'read' input 'v': ${DICT_KEY_READ}`);
 });
 
 const roots = (typ: Type, nullable = false): ReadRoots => ({

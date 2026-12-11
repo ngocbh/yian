@@ -329,6 +329,8 @@ function walk(
   const fields: string[] = [];
   // Whether a guard's fact gave the type at this step or an earlier one.
   let guarded = false;
+  // Whether the walk has read a dict's key, below which only a check in the same expression holds.
+  let belowDict = false;
   const narrowed = (): boolean => {
     const fact = env.get(path);
     if (fact !== undefined) {
@@ -351,7 +353,9 @@ function walk(
   }
   for (const step of read.rest) {
     if (typ === null || isUntyped(typ)) return null;
-    if (typ.nullable && !step.optional) return nullableError(nullableMessage(prefix, step.name, why, read.fix));
+    if (typ.nullable && !step.optional) {
+      return nullableError(nullableMessage(prefix, step.name, why, read.fix, belowDict));
+    }
     const field = fieldRead(typ, step.name);
     if (field === null) {
       // The name checks report a field a typed value lacks; below an untyped value they stop.
@@ -370,6 +374,7 @@ function walk(
         }),
       );
     }
+    belowDict ||= isDictType(typ);
     if (isDictType(typ)) why = `key '${step.name}' of a dict may be absent`;
     else why = field.optional ? `field '${step.name}' is Optional` : `field '${step.name}' is not required`;
     typ = field.type?.replace({ nullable: field.nullable }) ?? null;
@@ -467,13 +472,17 @@ function narrowedUntypedMessage(
 
 /**
  * Return the message for `.name` read on `prefix`, which may be null because of `why`, naming
- * the read's `fix`.
+ * the read's `fix`. Below a dict's key (`belowDict`), which no `case` narrows, a null check holds
+ * only in the same expression.
  */
-function nullableMessage(prefix: string, name: string, why: string, fix: ReadFix): string {
+function nullableMessage(prefix: string, name: string, why: string, fix: ReadFix, belowDict = false): string {
+  const check = belowDict
+    ? `check ${prefix} != null in the same expression (\`... if ${prefix} != null else ...\`)`
+    : `check ${prefix} != null first`;
   const write = {
     default: `write (${prefix}?.${name} :- <default>)`,
     optional: `write ${prefix}?.${name}`,
-    either: `write ${prefix}?.${name}, or check ${prefix} != null first`,
+    either: `write ${prefix}?.${name}, or ${check}`,
   }[fix];
   return `\${${prefix}.${name}} reads field '${name}' of ${prefix}, which may be null (${why}); ${write}`;
 }

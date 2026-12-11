@@ -433,6 +433,8 @@ export function suggestTag(
  * @param source The source's type.
  * @param sink The slot's type.
  * @param options.registry The flow's typedefs, used to spell the tag by a typedef name.
+ * @param options.narrows Whether a `case` can narrow the value (default `true`); a dict's key
+ *   can't be narrowed, so its advice is the tag alone.
  * @returns Advice to tag the slot with `sink` or to narrow the value with `isinstance` in a
  *   `case`, or `null` when neither can help.
  */
@@ -440,16 +442,14 @@ export function anySourceHint(
   name: string,
   source: Type,
   sink: Type,
-  options: { registry?: TypeRegistry | null } = {},
+  options: { registry?: TypeRegistry | null; narrows?: boolean } = {},
 ): string | null {
   if (source.kind !== ValueKind.ANY || sink.kind === ValueKind.ANY || requiresFile(sink)) {
     return null;
   }
   const tag = suggestTag(name, sink, "${...}", { registry: options.registry });
-  return (
-    `tag the slot (${tag}) to check it at runtime, or narrow it with \`isinstance\` ` +
-    "in a `case`"
-  );
+  const narrow = (options.narrows ?? true) ? ", or narrow it with `isinstance` in a `case`" : "";
+  return `tag the slot (${tag}) to check it at runtime${narrow}`;
 }
 
 /**

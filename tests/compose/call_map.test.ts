@@ -354,6 +354,15 @@ test("a map over a dict's items feeds each value as the dict's value type", asyn
   );
 });
 
+test("a map over dicts reads a key of each as Optional, which a required input refuses", async () => {
+  const text = overItems("list(dict(str;int))").replace("${items(input.m)}", "${input.m}");
+  const message = (await loadErrorAsync(loadFlow(text.replace("${item.value}", '${item["k"]}')))).message;
+  expect(message).toStartWith(
+    "map node 'each': binding 'v' — child expects 'int', source is 'Optional(int)'; a dict's key may be absent",
+  );
+  expect(await loadFlow(text.replace("${item.value}", '${item["k"] :- 0}'))).toBeInstanceOf(ComposedFlow);
+});
+
 // ---------- a composed call or map needs a resolver ----------
 
 test("a call or map without a resolver is loud", async () => {

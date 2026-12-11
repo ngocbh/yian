@@ -389,7 +389,14 @@ test("a dict's key fills a required input once defaulted or tagged", () => {
   assembleText(dictCall("!int ${input.m.a}"));
 });
 
-test.each(["${input.m.a :- input.m.b}", "${input.m.a | input.m.b}"])(
+test.each([
+  "${input.m.a :- input.m.b}",
+  "${input.m.a | input.m.b}",
+  '${input.m["a"] :- input.m["b"]}',
+  '${input.m["a"] | input.m["b"]}',
+  '${input.m.a :- input.m["b"]}',
+  '${input.m["a"] :- input.m.b}',
+])(
   "a dict's key as the fallback may be null too, and the hint says so: %s",
   (source) => {
     expect(loadError(() => assembleText(dictCall(source))).message).toBe(
@@ -412,6 +419,7 @@ test("a dict's key read as d[key] fills a required input once defaulted or tagge
     `call node 'c': binding 'v' — ${DICT_KEY_HINT}`,
   );
   assembleText(dictCall('${input.m["a"] :- 0}'));
+  assembleText(dictCall('${input.m["a"] | input.m.b | 0}'));
   assembleText(dictCall('!int ${input.m["a"]}'));
 });
 

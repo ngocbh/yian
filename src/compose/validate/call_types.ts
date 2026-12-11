@@ -256,11 +256,12 @@ function literalItems(result: BuildResult, wiring: ReadonlyMap<string, unknown>)
  * Return why one binding can't fill the child input `decl`, else `null`.
  *
  * A literal is validated by value with no string conversion, as the child's start validates it:
- * `"2026-01-01"` fits a `date` input but `"3"` does not fit an `int` input. A lone `${item...}`, a
- * `${ref :- fallback}` or `${ref :? message}` over a reference, and a `|` coalesce are checked
- * operand by operand (see `operandMismatch`). Any other source is checked by its resolved
- * contract. An Inbox input takes only an inbox of this flow (see `inboxMismatch`), and a memory
- * input only a memory of this flow of the same type (see `memoryMismatch`).
+ * `"2026-01-01"` fits a `date` input but `"3"` does not fit an `int` input. A lone `${item...}` or
+ * dict key `${d[key]}`, a `${ref :- fallback}` or `${ref :? message}` over a reference or a dict
+ * key, and a `|` coalesce are checked operand by operand (see `operandMismatch`). Any other source
+ * is checked by its resolved contract. An Inbox input takes only an inbox of this flow (see
+ * `inboxMismatch`), and a memory input only a memory of this flow of the same type (see
+ * `memoryMismatch`).
  *
  * @param src The binding, raw or a `Binding`.
  * @param decl The child input, with a declared contract.
@@ -280,11 +281,14 @@ function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): string | 
   const tree = tagged ? null : loneSpan(source);
   if (tree !== null) {
     const path = operandPath(tree);
+    // A plain reference or a dict's `d[key]` is checked as an operand.
+    const operand = (node: ExprNode) => operandPath(node) !== null || dictKeyType(node, scope) !== null;
     if (
       (path !== null && path.split(".")[0] === "item") ||
+      dictKeyType(tree, scope) !== null ||
       (tree instanceof Tree &&
         (tree.data === "default_expr" || tree.data === "required_expr") &&
-        operandPath(tree.children[0]!) !== null)
+        operand(tree.children[0]!))
     ) {
       return operandMismatch(tree, decl, scope, { nonNull: false });
     }
@@ -296,13 +300,12 @@ function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): string | 
   // A nullable source is fine for a non-nullable child input only when the binding guarantees a
   // non-null value: a non-null literal operand (`${a | 5}`) or text around a span. A present null
   // shadows the child's own `default:` (defaults fill only omitted inputs, never a bound null), so
-  // it doesn't cover a null. `!bindingCoSkips` is exactly that non-null guarantee. A dict's key read
-  // as `d[key]` is computed, but its absent key is a null no binding guarantees away.
+  // it doesn't cover a null. `!bindingCoSkips` is exactly that non-null guarantee.
   const dictKey = tree !== null && readsDictKey(tree, scope) ? "read" : null;
   return contractMismatch(
     resolveOutputBindingContract(src, scope.producers, scope.flowInputs, { typeFn: scope.typeFn }),
     decl,
-    { nonNull: !bindingCoSkips(source) && dictKey === null, registry: scope.registry, dictKey },
+    { nonNull: !bindingCoSkips(source), registry: scope.registry, dictKey },
   );
 }
 
@@ -386,34 +389,40 @@ function operandPath(node: ExprNode): string | null {
   return parts === null ? null : parts.join(".");
 }
 
-/**
- * Whether `node` reads a dict's key, a read that may be absent: a plain reference that reads one on
- * its way, or `d[key]` of a plain reference `d` to a dict.
- */
+/** Whether the plain reference `node` reads a dict's key on its way, a read that may be absent. */
 function readsDictKey(node: ExprNode, scope: Scope): boolean {
-  const keyed = node instanceof Tree && node.data === "subscript" && (node.children[1] as Tree).data === "index";
-  const parts = directReferenceParts(keyed ? (node as Tree).children[0]! : node);
+  const parts = directReferenceParts(node);
   if (parts === null) return false;
+  const fields = parts.slice(parts[0] === "item" ? 1 : 2);
+  return fields.some((_, end) => isDictType(typeAfter(parts, end, scope)));
+}
+
+/** The type `d[key]` reads, `Optional(V)`, when `d` is a plain reference to a `dict(str, V)`; else `null`. */
+function dictKeyType(node: ExprNode, scope: Scope): Type | null {
+  if (!(node instanceof Tree) || node.data !== "subscript" || (node.children[1] as Tree).data !== "index") return null;
+  const parts = directReferenceParts(node.children[0]!);
+  const dict = parts === null ? null : typeAfter(parts, parts.length, scope);
+  return isDictType(dict) ? dict.element.replace({ nullable: true }) : null;
+}
+
+/** The exact type the plain reference `parts` reads after its first `end` fields; `null` when unproven. */
+function typeAfter(parts: readonly string[], end: number, scope: Scope): Type | null {
   // `item` is the MAP's item; any other root is two names, as `input.<name>` or `<id>.output`.
   const item = parts[0] === "item";
   const used = item ? 1 : 2;
   const root = item ? scope.item : referenceContract(parts.slice(0, 2).join("."), scope.producers, scope.flowInputs);
-  const fields = parts.slice(used);
-  const dictAt = (end: number) => {
-    const contract = root === null ? null : projectOutputContract(root, fields.slice(0, end));
-    return isExactly(contract, ValueContract) && isDictType(contract.type);
-  };
-  return keyed ? dictAt(fields.length) : fields.some((_, end) => dictAt(end));
+  const contract = root === null ? null : projectOutputContract(root, parts.slice(used, used + end));
+  return isExactly(contract, ValueContract) ? contract.type : null;
 }
 
 /**
  * Return why one operand of a lone `${...}` can't fill `decl`, else `null`.
  *
  * A reference is checked by its contract (`item...` through the element type of `over:`, or each
- * element of a literal `over:` by value). `head :- fallback` checks `head` without its null, then
- * `fallback`; `head :? message` checks `head` without its null; `a | b | c` checks every operand
- * but the last without its null. A constant is checked by value. A computed operand is left to the
- * child's start.
+ * element of a literal `over:` by value), and a dict's `d[key]` as `Optional(V)`, since the key may
+ * be absent. `head :- fallback` checks `head` without its null, then `fallback`; `head :? message`
+ * checks `head` without its null; `a | b | c` checks every operand but the last without its null. A
+ * constant is checked by value. A computed operand is left to the child's start.
  *
  * @param node The parsed operand.
  * @param decl The child input, with a declared contract.
@@ -431,6 +440,11 @@ function operandMismatch(
 ): string | null {
   const { nonNull, fallback = false } = options;
   if (operandPath(node) !== null) return referenceMismatch(node as Tree, decl, scope, { nonNull, fallback });
+  const keyType = dictKeyType(node, scope);
+  if (keyType !== null) {
+    const dictKey = fallback ? "fallback" : "read";
+    return contractMismatch(new ValueContract(keyType), decl, { nonNull, registry: scope.registry, dictKey });
+  }
   if (node instanceof Tree && node.data === "default_expr") {
     const [head, last] = node.children as [ExprNode, ExprNode];
     return (

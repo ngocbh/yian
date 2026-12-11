@@ -82,8 +82,14 @@ only in the same expression, as in `${d.k.x if d.k != null else 0}`; a `case` do
 So a slot that needs a `V`, such as a child flow's `int` input, takes `${d.k :- 0}` or a tag that
 checks it at run time, `!int ${d.k}`. `keys(d)` gives a `list(str)`, `values(d)` a `list(V)` and
 `items(d)` a list of `{key: str, value: V}` records, so a `map` runs over a dict with
-`over: ${items(d)}` and reads `${item.key}` and `${item.value}`. In a binding, `len(d)` and
-`d[...]` are load errors; count the keys with `len(keys(d))`.
+`over: ${items(d)}` and reads `${item.key}` and `${item.value}`.
+
+`d["key"]` reads any key, such as `d["first-name"]`, as `d.k` does: an `Optional(V)`, null when
+the dict doesn't hold the key. `"key" in d` tests whether it does, and `len(d)` counts the keys.
+A key that is never text, as in `d[1]` or `1 in d`, is a load error, and so is a slice. These
+work on a dict you read by name: an input, a node's output, `item`, or a comprehension variable.
+Any other value, such as a call's result, follows a record's rules, so `d["a"]["b"]` is refused;
+write `d.a["b"]`.
 
 ## Records and typedefs
 

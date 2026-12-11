@@ -106,6 +106,27 @@ test("a list template into a dict slot is disjoint, with no hint from its items"
   );
 });
 
+test("a template whose entry can't hold the dict's value type is disjoint", async () => {
+  const error = await loadErrorOf(codeFlow("!dict(str;int) {a: '${p.output}'}"));
+
+  expect(error.diagnostic.message).toBe(
+    "node 'c' input 'x': declared dict(str,int), but the value is " + '{"a":str}',
+  );
+});
+
+test("a template whose entries hold the dict's value type loads", async () => {
+  await loadConformanceFlow(codeFlow("!dict(str;float) {a: '${p.output}', b: 2}", { pOutput: "int" }));
+});
+
+test("a record entry of a dict template missing a required field names it at its key", async () => {
+  const error = await loadErrorOf(codeFlow("!dict(str;Rec) {first: {a: '${p.output}'}}"));
+
+  expect(error.diagnostic.message).toBe(
+    "node 'c' input 'x': declared dict(str,Rec), but the value is " +
+      '{"first":{"a":str}} (missing required `n` at `x.first`)',
+  );
+});
+
 test("tagged template with a str reference into a float fails", async () => {
   const error = await loadErrorOf(codeFlow("!Buy {conviction: '${p.output}'}"));
 

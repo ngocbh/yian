@@ -25,6 +25,7 @@ const REGISTRY = readTypedefs({
   Hold: { action: "Literal(hold)" },
   Decision: "Union(Buy, Sell, Hold)",
   X: { x: "int" },
+  Empty: {},
 });
 
 /** Resolve a type expression against the test typedefs. */
@@ -181,3 +182,52 @@ test.each<[string, string, TypeRelation]>([
     expect(typeRelation(t(inferred), t(declared))).toBe(expected);
   },
 );
+
+/** Types no typedef spells: an inferred record that may omit its non-null field `a`. */
+const HAND_BUILT: Readonly<Record<string, Type>> = {
+  "{a?: str}": new Type({ kind: ValueKind.OBJECT, fields: new Map([["a", t("str")]]), required: new Set() }),
+};
+
+test.each<[string, string, TypeRelation]>([
+  ["dict(str, int)", "dict(str, float)", "fits"],
+  ["dict(str, int)", "dict(str, Optional(int))", "fits"],
+  ["dict(str, Optional(int))", "dict(str, int)", "narrower"],
+  // Only the empty dict is shared, and it is not overlap.
+  ["dict(str, int)", "dict(str, str)", "disjoint"],
+  ["dict(str, int)", "object", "fits"],
+  ["object", "dict(str, int)", "narrower"],
+  ["dict(str, file)", "Any", "narrower"],
+  ["dict(str, int)", "Any", "fits"],
+  ["Any", "dict(str, int)", "narrower"],
+  ["Optional(dict(str, int))", "dict(str, int)", "narrower"],
+  ["A", "dict(str, int)", "fits"],
+  ["Empty", "dict(str, int)", "fits"],
+  ["AOpt", "dict(str, int)", "narrower"],
+  // `a` holds an int, and `b` may be left out.
+  ["AB", "dict(str, int)", "narrower"],
+  ["AStr", "dict(str, int)", "disjoint"],
+  ["ABStr", "dict(str, int)", "disjoint"],
+  // Every field is disjoint from the value type, so only `{}` is shared.
+  ["{a?: str}", "dict(str, int)", "disjoint"],
+  ["dict(str, int)", "A", "narrower"],
+  ["dict(str, int)", "AB", "narrower"],
+  ["dict(str, int)", "AStr", "disjoint"],
+  // No field of the record can hold an int, so only `{}` is shared.
+  ["dict(str, int)", "AOptStr", "disjoint"],
+  ["dict(str, int)", "Empty", "disjoint"],
+  ["list(int)", "dict(str, int)", "disjoint"],
+  ["dict(str, int)", "list(int)", "disjoint"],
+  ["dict(str, int)", "int", "disjoint"],
+  ["dict(str, Optional(str))", "file", "disjoint"],
+  ["file", "dict(str, Optional(str))", "disjoint"],
+  // Member by member: `A` fits, `AStr` is disjoint.
+  ["Union(A, AStr)", "dict(str, int)", "narrower"],
+  ["Union(A, AX)", "dict(str, int)", "fits"],
+  ["Union(AStr, ABStr)", "dict(str, int)", "disjoint"],
+  ["dict(str, int)", "Union(AStr, AX)", "narrower"],
+  ["dict(str, list(int))", "dict(str, list(float))", "fits"],
+  ["dict(str, A)", "dict(str, AStr)", "disjoint"],
+])("dict: %s into %s is %s", (inferred, declared, expected) => {
+  const ty = (text: string): Type => HAND_BUILT[text] ?? t(text);
+  expect(typeRelation(ty(inferred), ty(declared))).toBe(expected);
+});

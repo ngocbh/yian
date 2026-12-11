@@ -155,6 +155,28 @@ test.each(["${input.z}", "!int ${input.z}"])("a float returned into an int input
   );
 });
 
+/** The message of the load error a body taking `n: bodyIn` and returning `bodyOut` raises over a dict seed. */
+const dictMessage = (bodyIn: string, bodyOut: string, seed: string) =>
+  loadError(() => load(bodyIn, bodyOut, seed, { flowInput: "z: !dict(str;int)" })).message;
+
+test.each(["${input.z}", "!dict(str;int) ${input.z}"])("a dict seed into a body returning another value type is rejected (%s)", (seed) => {
+  expect(dictMessage("dict(str;int)", "dict(str, str)", seed)).toBe(
+    "loop node 'repeat': carried field 'n' — body output is 'dict(str,str)', carried source is " +
+      "'dict(str,int)' (a returned field must keep its carried type)",
+  );
+});
+
+test("a dict returned with a wider value type than the body takes is rejected", () => {
+  expect(dictMessage("dict(str;int)", "dict(str, float)", "${input.z}")).toBe(
+    "loop node 'repeat': the body 'step' returns 'n' as dict(str,float), but takes 'n' as dict(str,int); " +
+      "change the body's input or output type so they agree",
+  );
+});
+
+test("a dict returned with a value type that fits loads", () => {
+  load("dict(str;float)", "dict(str, int)", "${input.z}", { flowInput: "z: !dict(str;int)" });
+});
+
 test("an Any returned into an int input is rejected", () => {
   expect(message("int", "Any", "${input.z}")).toBe(
     "loop node 'repeat': the body 'step' returns 'n' as Any, but takes 'n' as int; " +

@@ -58,6 +58,7 @@ import type { TypeRegistry } from "../../typesys/types.ts";
 import {
   buildValueAs,
   canonicalTypeLabel,
+  isDictType,
   isList,
   isListKind,
   isRecord,
@@ -490,8 +491,8 @@ function templateLabel(node: unknown, stringContract: StringContract): string {
 /**
  * Find a record in a template tree that misses required fields of its declared type.
  *
- * The walk follows the declared type through record fields and list items, so a record nested at
- * any depth is named with its path in the value.
+ * The walk follows the declared type through record fields, list items and dict values, so a
+ * record nested at any depth is named with its path in the value.
  *
  * @param node One node of the binding's template tree.
  * @param declared The type declared for this node.
@@ -527,6 +528,13 @@ function missingInTree(
   if (isList(node) && isListKind(declared.kind) && declared.element !== undefined) {
     for (const [index, item] of node.entries()) {
       const found = missingInTree(item, declared.element, [...path, index], stringContract);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (isRecord(node) && isDictType(declared)) {
+    for (const [key, item] of Object.entries(node)) {
+      const found = missingInTree(item, declared.element, [...path, key], stringContract);
       if (found !== null) return found;
     }
     return null;

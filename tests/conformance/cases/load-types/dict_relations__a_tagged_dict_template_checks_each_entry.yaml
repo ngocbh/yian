@@ -1,0 +1,25 @@
+# A tagged dict template's entries are checked against the value type at load.
+kind: load
+flow: |
+  id: t
+  name: t
+  nodes:
+    p:
+      kind: code
+      output: !str
+      code: return "x"
+    use:
+      kind: code
+      input:
+        d: !dict(str;int) {a: "${p.output}"}
+      output: !int
+      code: return 1
+  output: ${use.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "node 'use' input 'd': declared dict(str,int), but the value is {\"a\":str}"
+      frames:
+      - label: flow.yaml
+        range: [11, 10, 11, 43]

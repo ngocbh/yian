@@ -24,6 +24,7 @@ import {
   parametersFromYaml,
   runCase,
 } from "../helpers/declarations.ts";
+import { outputTag } from "../helpers/output_tags.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-call-binding-types-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -374,6 +375,57 @@ test("text from an unproven source is not converted at the child start", async (
   expect(result.status).toBe("failed");
   expect(result.failure!.code).toBe("contract.input");
   expect(result.failure!.message).toContain('"3" does not match declared type int');
+});
+
+/** A CALL binding its `child` def's `t: !<type>` to CODE node `p`'s output, declared `source`. */
+function producedFlow(type: string, source: string): string {
+  return `id: p
+name: p
+typedefs:
+  R:
+    a: int
+defs:
+  child:
+    input:
+      t: !${type}
+    nodes:
+      n:
+        kind: code
+        input:
+          t: \${input.t}
+        output: !str
+        code: return JSON.stringify(inputs["t"])
+    output: \${n.output}
+nodes:
+  p:
+    kind: code
+    output: ${outputTag(source)}
+    code: return {}
+  c:
+    kind: call
+    call: child
+    input:
+      t: \${p.output}
+output: \${c.output}
+`;
+}
+
+test.each([
+  ["dict(str;int)", "dict(str, str)", "child expects 'dict(str,int)', source is 'dict(str,str)'"],
+  ["dict(str;int)", "dict(str, Optional(int))", "child expects 'dict(str,int)', source is 'dict(str,Optional(int))'"],
+  ["dict(str;int)", "{a: str}", `child expects 'dict(str,int)', source is '{"a":str}'`],
+  ["dict(str;int)", "object", "child expects 'dict(str,int)', source is 'object'"],
+  ["R", "dict(str, int)", `child expects '{"a":int}', source is 'dict(str,int)'`],
+])("a %s child input refuses a %s source", (type, source, expected) => {
+  expect(loadError(() => assembleText(producedFlow(type, source))).message).toContain(expected);
+});
+
+test.each([
+  ["dict(str;float)", "dict(str, int)"],
+  ["dict(str;int)", "{a: int}"],
+  ["object", "dict(str, int)"],
+])("a %s child input takes a %s source", (type, source) => {
+  expect(assembleText(producedFlow(type, source)).flow.compiled.nodes.has("c")).toBe(true);
 });
 
 /** A CALL passing the top-level flow's `int`, `float` and `bool` inputs on to its child. */

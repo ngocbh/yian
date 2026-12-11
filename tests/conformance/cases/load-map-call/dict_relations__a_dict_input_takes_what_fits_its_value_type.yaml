@@ -1,0 +1,58 @@
+# A dict input takes a record whose every field fits its value type, and a dict whose value type
+# fits; a dict fills an `object` input.
+kind: load
+flow: |
+  id: p
+  name: p
+  typedefs:
+    Scores:
+      math: int
+      art: int(0..10)
+  input:
+    s: !Scores
+    d: !dict(str;int)
+  defs:
+    child:
+      input:
+        t: !dict(str;float)
+      nodes:
+        n:
+          kind: code
+          input:
+            t: ${input.t}
+          output: !int
+          code: return Object.keys(inputs["t"]).length
+      output: ${n.output}
+    whole:
+      input:
+        t: !object
+      nodes:
+        n:
+          kind: code
+          input:
+            t: ${input.t}
+          output: !int
+          code: return Object.keys(inputs["t"]).length
+      output: ${n.output}
+  nodes:
+    record:
+      kind: call
+      call: child
+      input:
+        t: ${input.s}
+    dict:
+      kind: call
+      call: child
+      input:
+        t: ${input.d}
+    any:
+      kind: call
+      call: whole
+      input:
+        t: ${input.d}
+  output:
+    record: ${record.output}
+    dict: ${dict.output}
+    any: ${any.output}
+expect:
+  load: ok

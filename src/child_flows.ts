@@ -3004,8 +3004,8 @@ function signedBy(value: unknown, label: string, levels: number, path: readonly 
  * - A type that says nothing of its value's shape (`Any`, `object`, a list of no item type, or no
  *   type: `null`) signs any, as `signedBy` does.
  * - A record type whose `author` field takes the label, such as `Message`, signs a value that
- *   reads as a user `Message` with none (`unsignedMessage`). One that takes the value but not
- *   the label refuses it.
+ *   reads as a user `Message` with none (`unsignedMessage`), and so does a dict whose value type
+ *   takes it. One that takes the value but not the label refuses it.
  * - A `{role: user, text}` message becomes a signed `Message` where the type takes one, and is
  *   refused where the type takes it as it is (`signedText`).
  * - A list, a dict or a record is read through its items, values or fields; a union through the
@@ -3049,8 +3049,15 @@ function signedAs(
   if (isListKind(type.kind) && type.element !== undefined && Array.isArray(value) && levels > 0) {
     return eachSigned(value, (item, at) => signedAs(type.element!, item, label, levels - 1, [...path, at]));
   }
-  if (isDictType(type) && isRecord(value) && levels > 0) {
-    return eachSigned(value, (item, at) => signedAs(type.element, item, label, levels - 1, [...path, at]));
+  if (isDictType(type) && isRecord(value)) {
+    // A dict takes a user message itself as a dict whose `author` key is one of its values.
+    let own: ValueRecord = value;
+    if (unsignedMessage(value)) {
+      if (fits(type.element, label)) own = { ...value, author: label };
+      else if (fits(type, value)) throw new Unsignable(UNAUTHORED, path);
+    }
+    if (levels <= 0) return own;
+    return eachSigned(own, (item, at) => signedAs(type.element, item, label, levels - 1, [...path, at]));
   }
   return value;
 }

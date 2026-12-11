@@ -2773,6 +2773,7 @@ typedefs:
 input:
   any: !Optional(Any)
   note: !Optional(Note)
+  dict: !Optional(dict(str;Any))
 nodes:
   c: !int 1
 output: \${c.output}
@@ -2791,6 +2792,10 @@ output: \${c.output}
       expect<unknown>(await started({ any: { listed: [message] } })).toBe("not started: checked");
       const signed = { ...message, author: "yian-chat" };
       expect(hooks.at(-1)).toBe(`approve media.yaml ${JSON.stringify({ any: { listed: [signed] } })}`);
+      // A dict of `Any` takes a media-only message itself, its `author` key filled.
+      const pictured = { role: "user", parts: [image] };
+      expect<unknown>(await started({ dict: pictured })).toBe("not started: checked");
+      expect(hooks.at(-1)).toBe(`approve media.yaml ${JSON.stringify({ dict: { ...pictured, author: "yian-chat" } })}`);
     },
     TIMEOUT,
   );
@@ -2839,6 +2844,44 @@ output: \${reply.output}
       expect(approved!).toEqual({ strict: { a: theirs }, messages: { b: signedSaid("b") } });
       expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "done" });
       expect(userTurns(model, 0)).toEqual([["yian-chat", "b"]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a whole user Message given to a dict of Any is signed, so the child's agent hears the owner",
+    async () => {
+      // A dict of `Any` takes the message itself as a dict whose `author` key the label fills.
+      const WHOLE = `id: whole
+name: whole
+input:
+  d: !dict(str;Any)
+nodes:
+  reply:
+    kind: agent
+    input:
+      m: \${input.d}
+    prompt:
+      - \${m}
+    output: !str
+output: \${reply.output}
+`;
+      const env = (name: string) => (name === "XAI_API_KEY" ? "test-xai-key" : NO_ENV(name));
+      const model = new ScriptedModel([textReply("done")], { provider: "xai", model: "grok-4.3" });
+      const children = childRuns({ env, llmConfig: { provider: "xai", model: "grok-4.3" }, models: serving(model, env) });
+      const whole = await flow(WHOLE);
+      let approved: Readonly<Record<string, unknown>> | null = null;
+      const start: ChildFlowStart = {
+        description: "Start whole.",
+        resolve: () => ({ flow: whole, name: "whole.yaml" }),
+        approve: (_, inputs) => ((approved = inputs), null),
+      };
+      const tools = childFlows(chat(children), { start });
+      const message = { role: "user", parts: [{ type: "text", text: "hi" }] };
+      expect(await call(tools, "start", { flow: "whole", inputs: { d: message } })).toMatchObject({ run: "r1" });
+      expect(approved!).toEqual({ d: { ...message, author: "yian-chat" } });
+      expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "done" });
+      expect(userTurns(model, 0)).toEqual([["yian-chat", "hi"]]);
     },
     TIMEOUT,
   );

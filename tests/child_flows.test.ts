@@ -2756,6 +2756,38 @@ output: \${reply.output}
   );
 
   test(
+    "a user message with a media part is signed or refused as any user message is, which a prompt splices in with its media",
+    async () => {
+      const MEDIA = `id: media
+name: media
+typedefs:
+  Note: {role: str, parts: list(object)}
+input:
+  any: !Optional(Any)
+  note: !Optional(Note)
+nodes:
+  c: !int 1
+output: \${c.output}
+`;
+      const children = childRuns();
+      const { start, asked: hooks } = starting({ media: await flow(MEDIA) }, "checked");
+      const tools = childFlows(chat(children), { start });
+      const started = (inputs: Record<string, unknown>) => call(tools, "start", { flow: "media", inputs });
+      const image = { type: "media", mime: "image/png", file: { uri: "media/x.png", mime: "image/png", name: "x.png" } };
+      const message = { role: "user", parts: [{ type: "text", text: "look" }, image] };
+      await expect(started({ note: message })).rejects.toThrow(new ReportedToolError(`bad inputs: ${UNAUTHORED} (at note)`));
+      // Its text alone would reach the agent: a `{role, text}` message keeps no other part.
+      await expect(started({ any: { role: "user", text: "look", parts: [image] } })).rejects.toThrow(
+        new ReportedToolError(`bad inputs: ${UNSIGNED} (at any)`),
+      );
+      expect<unknown>(await started({ any: { listed: [message] } })).toBe("not started: checked");
+      const signed = { ...message, author: "yian-chat" };
+      expect(hooks.at(-1)).toBe(`approve media.yaml ${JSON.stringify({ any: { listed: [signed] } })}`);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a {role: user, text} start input in a dict's value reaches the child's agent signed, whatever the dict's value type",
     async () => {
       // A dict is read as `object` is: a child can read its values as any type.

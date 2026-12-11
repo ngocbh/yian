@@ -1,0 +1,36 @@
+# A dict's key reads `Optional(V)`, since the dict may not hold it, and a null check doesn't narrow
+# it. So a child's required `int` input refuses `${input.scores.a}`, and the hint names `:-` or a
+# tag, not a null check.
+kind: load
+flow: |
+  id: p
+  name: p
+  input:
+    scores: !dict(str;int)
+  defs:
+    child:
+      input:
+        n: !int
+      nodes:
+        e:
+          kind: code
+          input:
+            n: ${input.n}
+          output: !int
+          code: return inputs.n
+      output: ${e.output}
+  nodes:
+    c:
+      kind: call
+      call: child
+      input:
+        n: ${input.scores.a}
+  output: ${c.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "call node 'c': binding 'n' — child expects 'int', source is 'Optional(int)'; a dict's key may be absent, and a null check doesn't narrow it: write `:- <default>` after the read, or tag the slot (`n: !int ${...}`) to check it at runtime"
+      frames:
+      - label: flow.yaml
+        range: [22, 7, 23, 1]

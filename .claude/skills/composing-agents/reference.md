@@ -175,7 +175,7 @@ text, which prompts may call too: `upper`, `lower`, `join(value, sep="\n")`,
 `replace(s, old, new)`. In bindings and conditions only: `len`, `split(s, sep=null)`,
 `startswith`, `endswith`, `int`, `float`, `round(x, n=null)`, `abs`, `min`, `max`, `sum`, `any`,
 `all`, `sorted(xs, by=null, reverse=false)`, `parse_json(s)` (untyped: check it with a constructor,
-`Finding(parse_json(s))`), `keys`, `values` and `items` of a record, in key order, and in UTC
+`Finding(parse_json(s))`), `keys`, `values` and `items` of a record or a dict, in key order, and in UTC
 `add_days(d, n)` and `days_between(a, b)` (`${add_days(system.today, -7)}`). They give Python's results, but with ASCII digits only, no `nan` and no digit limit, and
 `str(x)` is the text `${x}` writes. A null argument fails the call: `${upper(name :- "")}`. See
 [Builtins](https://yian.readthedocs.io/expressions/#builtins).
@@ -190,7 +190,7 @@ text, which prompts may call too: `upper`, `lower`, `join(value, sep="\n")`,
 | `date`, `datetime` | Text such as `2026-10-14`, `2026-10-14T10:30:00Z` |
 | `int(1..12)`, `int(0..)`, `float(0.0..1.0)` | Inclusive ranges; one end may be open |
 | `object` | Any JSON object |
-| `dict(str, V)` | A JSON object whose keys are text and whose values are `V`s (any type but an inbox or a memory); `str` is the only key type |
+| `dict(str, V)` | A JSON object whose keys are text and whose values are `V`s (any type but an inbox or a memory); `str` is the only key type. `d.k` is `Optional(V)`, null when absent |
 | `Any` | Any JSON value but null; fills only an `Any` slot unless tagged or narrowed |
 | `None`, `Optional(X)` | Null; `X` or null |
 | `list(X)` | Holds null only if `X` does: `list(Optional(int))` |

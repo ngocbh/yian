@@ -256,8 +256,8 @@ When your program binds the memories only after the check, say once a person app
 pass `memoriesBoundLater: true`: a memory input left out then counts as bound, and the asserts
 still run.
 
-When a model gives the inputs, sign them first. Unsigned, a user message the model passes reaches
-the flow's agents as their own user's:
+When a model gives the inputs, sign what it gave, before anything else. Unsigned, a user message the
+model passes reaches the flow's agents as their own user's:
 
 ```ts check=fragment
 import { checkInputs, runFlow, signInputs, SigningRefused } from "@ngocbh/yian";
@@ -272,17 +272,22 @@ try {
 }
 ```
 
-`signInputs(flow, inputs, { author, env })` returns a new record with each user message in the
-inputs signed by `author`, read through each input's declared type as a
+`signInputs(flow, inputs, { author, people, env })` returns a new record with each user message in
+the inputs signed by `author`, read through each input's declared type as a
 [child flow's start](#child-flows) reads its owner's model's, as Who sent it says. It throws a
 `SigningRefused` for a message it won't pass, with its `code` and its `path` in the inputs:
 `signed_message` for one that already carries an author or an action part, and `unsigned_message`
-for a user message the type takes but can't sign. Its message names both, for the model.
+for a user message the type takes but can't sign, or an input that nests deeper than `env`'s limit.
+Its message names both, for the model.
 
-- `author` is a label `labelRefusal` takes, as a child's label is; another throws.
+- `author` is a label `labelRefusal` takes, as a child's label is, that reads as none of `people`
+  (`labelsAlike`); another throws.
+- `people` are the run's, as you give `runFlow` in `background.people` (default `["the user"]`).
 - `env` is the one you give `runFlow`: the walk reads as many levels as that run takes.
 - A memory input, an input the flow doesn't declare, and inputs that aren't a record come back as
   given, for `runFlow` to bind or refuse.
+- Sign the model's inputs, not what `checkInputs` returns: that holds the flow's defaults, which
+  are the flow's own words, and they would be signed as `author`'s too.
 
 `memoryUses(flow)` says, without a run, what the flow can do with each memory input, such as
 `{notes: {tools: ["append", "read"], writes: true}}`: the [memory tools](/memory/#memory-tools) an

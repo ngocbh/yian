@@ -14,8 +14,8 @@
  * them, or refused (`SigningRefused`), by one walk of their declared types (`inputsSignedBy`,
  * `signedAs`), which `signInputs` and the child-flow driver share.
  *
- * Knows about: compile, compose, defaults, diagnostics, labels, memory, nodes, run, runtime and
- * typesys.
+ * Knows about: compile, compose, defaults, diagnostics, labels, memory, nodes, run, runtime, tools'
+ * default people and typesys.
  */
 
 import { localTypes, poolDeclaredTypes } from "./compile/declared_types.ts";
@@ -25,7 +25,7 @@ import { ComposedFlow } from "./compose/build/pipeline.ts";
 import { memoryGrantTools, memoryTypeTools } from "./compose/helpers/memory.ts";
 import { current, type Env, processEnv, withEnv } from "./defaults.ts";
 import { compareCodeUnits, reprText } from "./diagnostics.ts";
-import { checkedLabel } from "./labels.ts";
+import { checkedLabel, labelsAlike } from "./labels.ts";
 import type { MemoryContract } from "./memory/base.ts";
 import { FileMemory } from "./memory/file.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
@@ -36,6 +36,7 @@ import { BindingError, bindParams, copyValue } from "./nodes/binding.ts";
 import { boundaryInputs, libraryRunMessage, startWiring } from "./run.ts";
 import { canonicalTyped } from "./runtime/log.ts";
 import { checkBindings, type MemoryBinding, memoryBindings } from "./runtime/memories.ts";
+import { DEFAULT_PEOPLE } from "./tools/background.ts";
 import { YianRangeError, YianTypeError } from "./typesys/errors.ts";
 import type { JsonObject, JsonValue } from "./typesys/json.ts";
 import { VariablePool } from "./typesys/pool.ts";
@@ -45,10 +46,12 @@ import {
   fromHost,
   isDictType,
   isInboxType,
+  isList,
   isListKind,
   isMemoryType,
   isPlainObject,
   isRecord,
+  rejectDeepNesting,
   renderValuePath,
   setField,
   taggedMember,
@@ -89,8 +92,13 @@ export interface CheckInputsOptions {
 
 /** `signInputs` options. */
 export interface SignInputsOptions {
-  /** Who gave the inputs: the label each user message in them is signed with, one `labelRefusal` takes. */
+  /**
+   * Who gave the inputs: the label each user message in them is signed with, one `labelRefusal`
+   * takes that reads as none of `people`.
+   */
   author: string;
+  /** The run's people, as `runFlow`'s `background.people` gives them; `null` (the default) for `["the user"]`. */
+  people?: readonly string[] | null;
   /**
    * The environment whose `YIAN_*` values the walk reads: the `env` the run gets, so it reads as many
    * levels as the run takes.
@@ -246,20 +254,24 @@ export async function checkInputs(
 /**
  * Return `inputs`, which a run of `flow` is to start with, as a new record with each user message in
  * them signed by `options.author`, as a child flow's start signs its owner's model's (`ChildFlows`).
- * Call it on inputs a model gave, before `checkInputs` and `runFlow`: unsigned, a user message there
- * reaches the flow's agents as their own user's.
+ * Call it on the inputs a model gave, before `checkInputs` and `runFlow`: unsigned, a user message
+ * there reaches the flow's agents as their own user's. Not on `checkInputs`' result, whose defaults,
+ * the flow's own, it would sign too.
  *
  * Each input is read through its declared type. A user `Message` with no author is signed where the
  * type allows an author, and a `{role: user, text}` message becomes a signed `Message` where the type
  * takes one. Any other user message the type takes is refused, and so is a message of either role,
- * in any input, that carries an author or an action part. An input `flow` doesn't declare, inputs
- * that aren't a record and a memory input's instance come back as given, for the run to refuse or
- * bind. No more levels are read than the run takes.
+ * in any input, that carries an author or an action part. An input that nests deeper than `env`'s
+ * limit is refused too: the walk reads no deeper, and a run under a higher limit would take it. An
+ * input `flow` doesn't declare, inputs that aren't a record and a memory input's instance come back
+ * as given, for the run to refuse or bind.
  *
  * @param options See `SignInputsOptions`.
  * @throws SigningRefused For a message refused, with its `code` and its `path` in `inputs`.
- * @throws TypeError when `flow` isn't a `ComposedFlow`, or the author isn't a string.
- * @throws RangeError when `flow` is a library, or `labelRefusal` refuses the author.
+ * @throws TypeError when `flow` isn't a `ComposedFlow`, the author isn't a string, or `people` isn't
+ *   a list of names.
+ * @throws RangeError when `flow` is a library, or `labelRefusal` refuses the author, or it reads as
+ *   one of `people` (`labelsAlike`).
  * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
  */
 export function signInputs(
@@ -269,8 +281,36 @@ export function signInputs(
 ): Record<string, unknown> {
   checkFlow(flow, "signInputs");
   const author = checkedLabel(options.author, "an author");
-  const levels = withEnv(options.env ?? processEnv, () => current().maxValueNesting);
-  return inputsSignedBy(flow, inputs, author, levels) as Record<string, unknown>;
+  const { people = null } = options;
+  const names = isList(people) && people.every((name) => typeof name === "string" && name !== "");
+  if (people !== null && !names) throw new YianTypeError("people must be a list of names");
+  const person = (people ?? DEFAULT_PEOPLE).find((each) => labelsAlike(author, each) !== null);
+  if (person !== undefined) throw new YianRangeError(`an author ${reprText(author)} reads as the person ${reprText(person)}`);
+  return withEnv(options.env ?? processEnv, () => {
+    const levels = current().maxValueNesting;
+    if (isRecord(inputs)) refuseDeeper(flow, inputs, levels);
+    return inputsSignedBy(flow, inputs, author, levels) as Record<string, unknown>;
+  });
+}
+
+/**
+ * Refuse a declared input in `inputs`, but a memory's, that nests deeper than `limit` levels, as a
+ * run under that limit refuses it: the walk reads no deeper, so a run under a higher limit would take
+ * a message there unsigned.
+ *
+ * @throws SigningRefused `unsigned_message`, at the first record or list past the limit.
+ */
+function refuseDeeper(flow: ComposedFlow, inputs: ValueRecord, limit: number): void {
+  for (const param of flow.input) {
+    if (isMemoryType(param.contract?.type) || !Object.hasOwn(inputs, param.name)) continue;
+    try {
+      rejectDeepNesting(inputs[param.name], `input ${reprText(param.name)}`, { limit });
+    } catch (error) {
+      if (!(error instanceof TypeCheckError)) throw error;
+      const why = `value nests deeper than ${limit} levels, the limit for signing it, where each record and list is a level`;
+      throw new SigningRefused("unsigned_message", why, [param.name, ...error.path]);
+    }
+  }
 }
 
 /**

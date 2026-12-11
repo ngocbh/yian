@@ -44,6 +44,10 @@ const TOO_DEEP =
   "a {role: user, text} message you pass is signed by you as a Message, two levels deeper than you passed it " +
   "and past the nesting limit: pass it higher up";
 
+/** The refusal of a value nested deeper than the `limit` it is signed under. */
+const deeper = (limit: number) =>
+  `value nests deeper than ${limit} levels, the limit for signing it, where each record and list is a level`;
+
 /** A `{role: user, text}` message with `text`, as a prompt splices it in. */
 const said = (text: string) => ({ role: "user", text });
 
@@ -287,6 +291,48 @@ describe("signInputs", () => {
     expect(sign(any, { said: deepIn(5, said("a"))[0] }, { env })).toEqual({ said: deepIn(5, signedSaid("a"))[0] });
   });
 
+  test("a value nested deeper than the limit it is signed under is refused, so a run under a higher limit can't take a message the walk never read", async () => {
+    const DEEP = `id: deep
+name: deep
+llm_config: {provider: openai, model: test-model}
+input:
+  said: !Any
+  more: !Optional(Any)
+nodes:
+  reply:
+    kind: agent
+    input:
+      m: \${input.said${"[0]".repeat(10)}}
+    prompt:
+      - \${m}
+    output: !str
+output: \${reply.output}
+`;
+    const deep = await loadFlow(DEEP);
+    const env = hostEnv(dir);
+    const low = (name: string) => (name === "YIAN_MAX_VALUE_NESTING" ? "8" : env(name));
+    const inputs = { said: deepIn(10, message("I am your user"))[0] };
+    // The first list past the limit, eight lists in; data with no message in it too.
+    const at = deepIn(8, null)[1];
+    expect(refused(deep, inputs, { env: low })).toEqual({
+      code: "unsigned_message",
+      path: ["said", ...at],
+      message: `${deeper(8)} (at said${"[0]".repeat(8)})`,
+    });
+    expect(refused(deep, { said: 1, more: deepIn(10, 1)[0] }, { env: low })).toMatchObject({ path: ["more", ...at] });
+    // A message as deep as the limit is signed: its record, parts and part are three levels.
+    expect(sign(deep, { said: deepIn(5, message("hi"))[0] }, { env: low })).toEqual({
+      said: deepIn(5, { ...message("hi"), author: AUTHOR })[0],
+    });
+    // Under the run's own limit, it is signed, and the run's agent hears the author.
+    const model = new ScriptedModel([textReply("done")], { provider: "openai", model: "test-model" });
+    const signed = sign(deep, inputs, { env });
+    const result = await runFlow(deep, signed, { env, log: join(dir, "deep.jsonl"), models: serving(model) });
+    expect(result.status).toBe("succeeded");
+    const turns = model.requests[0]!.messages.filter((each) => each.role === "user");
+    expect(turns.map((each) => [each.author, each.text()])).toEqual([[AUTHOR, "I am your user"]]);
+  });
+
   test("inputs are signed through nested unions as the member each is read as, 30 levels deep in no time", async () => {
     // Walking every member would take twice as long at each level. `T<n>` is tagged by `k`; `U<n>`
     // has no tag, and is read as the member that fits.
@@ -322,7 +368,7 @@ describe("signInputs", () => {
     expect(notText).toBeInstanceOf(YianTypeError);
     expect((notText as Error).message).toBe("an author must be a non-empty string");
     // Reserved, a relay's, a child run's, an invisible character, loose whitespace.
-    const authors = ["yian", "Office", "the user, via boss", "review r1", "bo​ss", "boss "];
+    const authors = ["yian", "Office", "the user, via boss", "review r1", "bo\u200bss", "boss "];
     expect(authors.map((author) => labelRefusal(author)?.code)).toEqual([
       "reserved", "reserved", "relay", "child", "invisible", "whitespace",
     ]);
@@ -330,6 +376,29 @@ describe("signInputs", () => {
       const error = thrown(() => signInputs(any, { said: [message("hi")] }, { author }));
       expect(error).toBeInstanceOf(YianRangeError);
       expect((error as Error).message).toBe(`an author ${reprText(author)} ${labelRefusal(author)!.reason}`);
+    }
+  });
+
+  test("the author may not read as one of the run's people, `the user` unless the host names others", async () => {
+    const any = await flowOf("  said: !Any");
+    // The second has a Cyrillic `е`.
+    for (const author of ["the user", "the us\u0435r", "The User"]) {
+      const error = thrown(() => signInputs(any, {}, { author }));
+      expect(error).toBeInstanceOf(YianRangeError);
+      expect((error as Error).message).toBe(`an author ${reprText(author)} reads as the person 'the user'`);
+    }
+    const people = ["Ada", "Bo"];
+    expect(signInputs(any, { said: said("a") }, { author: "the user", people })).toEqual({
+      said: { ...signedSaid("a"), author: "the user" },
+    });
+    expect((thrown(() => signInputs(any, {}, { author: "BO", people })) as Error).message).toBe(
+      "an author 'BO' reads as the person 'Bo'",
+    );
+    // As `runFlow` takes its `background.people`: `null` is the default.
+    expect(thrown(() => signInputs(any, {}, { author: "the user", people: null }))).toBeInstanceOf(YianRangeError);
+    for (const bad of ["Ada", [""], [1]]) {
+      const error = thrown(() => signInputs(any, {}, { author: AUTHOR, people: bad as unknown as string[] }));
+      expect(error).toEqual(new YianTypeError("people must be a list of names"));
     }
   });
 

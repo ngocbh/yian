@@ -146,15 +146,16 @@ nodes:
 output: \${sure.output}
 `;
 
+  /** A chat that echoes the text of each message it takes, as a reply, until its inbox closes. */
   const ECHO = `id: echo
 name: echo
 input:
-  messages: !Inbox(str)
+  messages: !Inbox(Message)
 defs:
   turn:
     input:
       closed: !bool
-      messages: !Inbox(str)
+      messages: !Inbox(Message)
     nodes:
       heard:
         kind: call
@@ -168,7 +169,8 @@ defs:
           events: \${heard.output.events}
         output: !str
         code: |
-          return "echo: " + inputs["events"].join(" | ");
+          const texts = inputs["events"].map((event) => event.parts.map((part) => part.text).join(""));
+          return "echo: " + texts.join(" | ");
     output:
       closed: \${heard.output.closed}
 nodes:

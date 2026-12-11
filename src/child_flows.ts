@@ -252,9 +252,9 @@ export interface ChildStatus {
    */
   readonly memory_notes?: readonly string[];
   /**
-   * Something the driver couldn't do with the run, in words: a delivery the run refused or one made
-   * after `dispose`, or a signed message that went as plain text (only on the status that call
-   * returns); or the error that stopped the driver of a failed child.
+   * Something the driver couldn't do with the run, in words: a delivery the run or the driver
+   * refused, or one made after `dispose` (only on the status that call returns); or the error that
+   * stopped the driver of a failed child.
    */
   readonly note?: string;
   /** The child's run log. */
@@ -605,8 +605,13 @@ export interface LiveChild {
   /** When it started, on the children's clock. */
   readonly since: number;
   readonly status: ChildStatus;
-  /** The inputs of its flow that are inboxes, by name, in the order declared: what a person can message. */
+  /** The inputs of its flow that are inboxes, by name, in the order declared. */
   readonly inboxes: readonly string[];
+  /**
+   * Those of `inboxes` that can't hold a signed message, such as an `Inbox(str)`: only the host can
+   * send to them (`ChildFlows.message`), though a person can still interrupt or close them.
+   */
+  readonly hostOnly: readonly string[];
 }
 
 /** A `next` call waiting for a status numbered after `after`. */
@@ -1496,9 +1501,10 @@ export class ChildFlows {
   live(): LiveChild[] {
     return [...this.#children.values()]
       .filter((child) => this.#driving(child))
-      .map(({ id, name, since, status, flow }) => {
-        const inboxes = flow.input.filter((input) => isInboxType(input.contract?.type ?? null));
-        return { id, name, since, status, inboxes: inboxes.map((input) => input.name) };
+      .map(({ id, name, since, status, flow, owner }) => {
+        const inboxes = flow.input.flatMap((input) => (isInboxType(input.contract?.type ?? null) ? [input.name] : []));
+        const hostOnly = inboxes.filter((inbox) => !fits(inboxElement(flow, inbox)!, signedMessage(owner.label, "")));
+        return { id, name, since, status, inboxes, hostOnly };
       });
   }
 
@@ -1601,29 +1607,34 @@ export class ChildFlows {
   }
 
   /**
-   * Send `text` to child `id`'s inbox `inbox`: to an `Inbox(Message)` as a user message holding it,
-   * authored by `options.from`'s label (unauthored without it); to another inbox, such as an
-   * `Inbox(str)`, as is, and then the status's `note` says the run can't tell who wrote it. Returns
-   * its status, and throws, as `answer` does. `options.key` is the send's idempotency key: a send
-   * repeated with it, by the same sender, appends nothing.
+   * Send `text` to child `id`'s inbox `inbox`. From `options.from`, it goes as a user message
+   * holding it, authored by the sender's label (`signedMessage`), and only to an inbox whose type
+   * takes that message: the status's `note` refuses any other, such as an `Inbox(str)`, as
+   * `unsigned_message`, since the text would reach an agent steered by it as its own user's. From
+   * the host itself (no sender), it goes to an `Inbox(Message)` as a user message with no author,
+   * and to any other inbox as is. Returns its status, and throws, as `answer` does. `options.key`
+   * is the send's idempotency key: a send repeated with it, by the same sender, appends nothing.
    *
    * @throws {RangeError} When no child has the id.
    */
   message(id: string, inbox: string, text: string, options: Sent & { key?: string | null } = {}): Promise<ChildStatus> {
     const child = this.#child(id);
-    const param = child.flow.input.find((input) => input.name === inbox);
-    const type = param?.contract?.type ?? null;
-    const message = isInboxType(type) && typeEquals(type!.element!, MESSAGE);
+    const element = inboxElement(child.flow, inbox);
     const from = options.from ?? null;
-    const author = from === null ? {} : { author: from.label };
-    const event = message ? { role: "user", ...author, parts: [{ type: "text", text }] } : text;
+    const parts = [{ type: "text", text }];
+    const host = element !== null && typeEquals(element, MESSAGE) ? { role: "user", parts } : text;
+    const event = from === null ? host : signedMessage(from.label, text);
+    // An inbox the flow doesn't declare is the run's to refuse, and so is a text that is no yian
+    // value, at its text: for one, the type is checked against the message's shape alone.
+    const shape = from === null || text.isWellFormed() ? event : signedMessage(from.label, "");
+    const unsigned = from !== null && element !== null && !fits(element, shape);
+    const note =
+      `what you send is signed by you as a Message, and inbox ${reprText(inbox)} can't hold one: ` +
+      "send only to an inbox that takes a Message";
+    const refusal = () => (unsigned ? { reason: "unsigned_message" as const, note } : null);
     const key = options.key ?? null;
     const sent = (log: string, delivery: DeliveryOptions) => send(log, inbox, event, { ...delivery, key });
-    return this.#deliver(child, sent, options).then((status) =>
-      from === null || message || status.note !== undefined
-        ? status
-        : { ...status, note: "sent as plain text: the run can't tell who wrote it" },
-    );
+    return this.#deliver(child, sent, { ...options, refusal });
   }
 
   /**
@@ -3175,6 +3186,17 @@ function isMessage(value: unknown): boolean {
   return Object.keys(value).every((key) => MESSAGE.fields!.has(key)) && fits(MESSAGE, value);
 }
 
+/** The element type of `flow`'s inbox input `inbox`; `null` when the flow declares no such inbox. */
+function inboxElement(flow: ComposedFlow, inbox: string): Type | null {
+  const type = flow.input.find((input) => input.name === inbox)?.contract?.type ?? null;
+  return isInboxType(type) ? type!.element! : null;
+}
+
+/** The user message holding `text`, signed with `label`, that a sender's `message` sends. */
+function signedMessage(label: string, text: string): ValueRecord {
+  return { role: "user", author: label, parts: [{ type: "text", text }] };
+}
+
 /** The note refusing a value that signs a message at `path`. */
 function signedNote(path: readonly (string | number)[]): string {
   return `a message you pass can't carry an author or an action part (at ${renderValuePath(path)})`;
@@ -3299,9 +3321,10 @@ function interruptText(group: string, inbox: string, done: ChildInterrupt): stri
  * The tools a run's model drives the child flows `owner` reaches with, for the host to pass under
  * `owner.group` in that run's tools, so the model sees `<group>_status`, and so on: `status` and
  * `wait` read a run's status, and `message`, `answer`, `interrupt`, `close_inbox`, `stop` and
- * `approve` deliver to it. `interrupt` first takes back the model's own unread sends to the inbox,
- * and adds to the status what it did (`interrupted`) and the first `LIST_ITEMS` texts it took back
- * (`taken_back`).
+ * `approve` deliver to it. `message` sends a user message signed with the owner's label, and only
+ * to an inbox that can hold one (`ChildFlows.message`). `interrupt` first takes back the model's own
+ * unread sends to the inbox, and adds to the status what it did (`interrupted`) and the first
+ * `LIST_ITEMS` texts it took back (`taken_back`).
  *
  * `approve` decides a run's held call (`ChildFlowOwner.approve`) only under the `beforeToolCall` of
  * the owner's run. That hook sees the held call itself as the call's `target`, read from the run's
@@ -3399,8 +3422,8 @@ export function childFlows<T extends ChildFlowTarget>(
     tool({
       name: "message",
       description:
-        "Send text to an Inbox input of a run you started, as a message to a flow that takes them; " +
-        `its status's waits name the inbox it waits on. ${status}`,
+        "Send text to an Inbox input of a run you started, as a message signed by you, so only to an " +
+        `inbox that takes a Message; its status's waits name the inbox it waits on. ${status}`,
       parameters: runArguments(["inbox", "The Inbox input's name."], ["text", "The message."]),
       resumable: true,
       execute: async (args, ctx) => {

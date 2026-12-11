@@ -1036,10 +1036,10 @@ describe("the user's lines", () => {
 describe("the run list", () => {
   const status = (fields: Partial<ChildStatus>): ChildStatus => ({ run: "r1", seq: 1, log: "l", status: "running", ...fields });
   const children: LiveChild[] = [
-    { id: "r1", name: "color.yaml", since: 0, status: status({}), inboxes: [] },
-    { id: "r2", name: "ask.yaml", since: 5_000, status: status({ status: "waiting", asks: [{ call: "c", question: "?" }] }), inboxes: [] },
-    { id: "r10", name: "notes.yaml", since: 0, status: status({ status: "waiting", waits: [{ tool: "take", settled: false }] }), inboxes: ["m"] },
-    { id: "r11", name: "nap.yaml", since: 0, status: status({ status: "waiting", waits: [{ tool: "sleep", settled: false }] }), inboxes: [] },
+    { id: "r1", name: "color.yaml", since: 0, status: status({}), inboxes: [], hostOnly: [] },
+    { id: "r2", name: "ask.yaml", since: 5_000, status: status({ status: "waiting", asks: [{ call: "c", question: "?" }] }), inboxes: [], hostOnly: [] },
+    { id: "r10", name: "notes.yaml", since: 0, status: status({ status: "waiting", waits: [{ tool: "take", settled: false }] }), inboxes: ["m"], hostOnly: [] },
+    { id: "r11", name: "nap.yaml", since: 0, status: status({ status: "waiting", waits: [{ tool: "sleep", settled: false }] }), inboxes: [], hostOnly: [] },
   ];
 
   test("has a row per run, its columns lined up, coloured by what the run does", () => {
@@ -2469,6 +2469,25 @@ describe("a run's view presses the assistant's tools as the user", () => {
   }
 
   test(
+    "an inbox that can't hold a signed message takes only the host's: Enter keeps the words and sends nothing",
+    async () => {
+      const plain = TWO.replaceAll("Inbox(Message)", "Inbox(str)");
+      const { stdin, rows, done, log } = await viewOf("plain.yaml", plain, () => textReply("noted."));
+      expect(rows().at(-2)).toBe("  only the host sends here · tab picks · /close · /stop");
+      stdin.write(`hi${ENTER}`);
+      await until(() => rows().includes("only the host sends to notes: it can't tell who wrote this"));
+      expect(rows()).toContain(row("> hi"));
+      expect([sends(log, "notes"), actions()]).toEqual([[], []]);
+      stdin.write(ESCAPE);
+      await pastEscape();
+      await until(() => !rows()[0]!.startsWith("r1  plain.yaml"));
+      stdin.write(`/exit${ENTER}`);
+      expect(await done).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a send is the user's words as they are, signed as relayed by the assistant; it adds one action, read with the next line",
     async () => {
       const { stdin, rows, model, done, open, log } = await viewOf("two.yaml", TWO, () => textReply("noted."));
@@ -2637,6 +2656,10 @@ describe("a run's view presses the assistant's tools as the user", () => {
       expect(records(log).filter((record) => record instanceof InboxClosedRecord).map((record) => [record.inbox, record.by])).toEqual([["notes", relayed]]);
       stdin.write(`late${ENTER}`);
       await until(() => rows().includes("inbox 'notes' is closed"));
+      // The words the run refused come back to the box.
+      await until(() => rows().includes(row("> late")));
+      stdin.write("\x7f".repeat(4));
+      await until(() => rows().includes(row(">")));
       stdin.write(`/stop${ENTER}`);
       await until(() => rows().includes("stop r1? its run ends (y/N)"));
       stdin.write("n");

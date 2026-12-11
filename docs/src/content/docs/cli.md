@@ -389,8 +389,9 @@ in the prompt.
 The flow loads with the chat's folder as its code root, so its CODE steps and tool modules import
 only files inside it ([Imports under a code root](/code-and-tools/#imports-under-a-code-root)).
 The assistant relays a flow's questions to you and sends your answers back, or you answer them in
-the flow's view. Its messages to the flow are signed `yian-chat`, except to an `Inbox(str)` input,
-which takes plain text and can't tell who wrote it. The keys the flow's agents need must already be
+the flow's view. Its messages to the flow are signed `yian-chat`, so it sends them only to an
+input that can hold a `Message`, such as `Inbox(Message)`: an `Inbox(str)` input couldn't tell who
+wrote them, and the assistant is told so. The keys the flow's agents need must already be
 set, and its memory inputs get their default memories (see [Memory](#memory)). Its log is
 `~/.yian/runs/<chat run id>-r<n>/log.jsonl`. It reports to the chat's inbox, signed `<flow> r<n>`,
 and records each message, answer, interrupt, close and stop as the assistant's. A try that
@@ -411,18 +412,18 @@ Enter on a flow in the list opens its view: its progress, each message sent to i
 its log, and a box under a strip of its inboxes, the questions it waits on and the tool calls it
 holds for approval. There you use the assistant's own tools (`flows_message`, `flows_answer`,
 `flows_interrupt`, `flows_close_inbox`, `flows_stop`, `flows_approve`) yourself. The flow gets your
-words as you typed them, signed `the user, via yian-chat`, and its log records each as yours,
-relayed by the chat. The assistant gets each as your action, signed `the user`, that starts no
-reply: it reads them in its next turn, whatever starts it. The view shows what each did, or why
-it was refused. A question or held call leaves the strip once it is settled, and when one you
-picked was settled elsewhere, the view says so. While the flow works, the one you picked stays
-picked, and Enter on it waits until the flow does. Once the flow has ended, the view says so in
-place of the box.
+words as you typed them, signed `the user, via yian-chat`, so only on an inbox that can hold a
+`Message`, and its log records each as yours, relayed by the chat. The assistant gets each as your
+action, signed `the user`, that starts no reply: it reads them in its next turn, whatever starts it.
+The view shows what each did, or why it was refused, and a refused message goes back in the box. A
+question or held call leaves the strip once it is settled, and when one you picked was settled
+elsewhere, the view says so. While the flow works, the one you picked stays picked, and Enter on it
+waits until the flow does. Once the flow has ended, the view says so in place of the box.
 
 | Key | What it does |
 |---|---|
 | Tab, Shift-Tab | Picks what the box goes to: an inbox, a question or a held call |
-| Enter on an inbox | Sends the box's text to it |
+| Enter on an inbox | Sends the box's text to it. An inbox that can't hold your signed words, such as an `Inbox(str)`, takes only the host's: the view says so and keeps the text |
 | Enter on a question | Answers a `prompt:` ask with the box's text. A form (`questions:`), or an agent's question with options, opens the chat's question card in place of the box, which Esc closes |
 | Enter on a held call | Shows the whole call on a card in place of the box: what it acts on, as its tool tells the check, else its arguments, then your reason, the box's text. `a` approves it and `r` refuses it; any other key leaves it held. A card too big for the screen approves nothing, nor does an `a` typed just after Esc or a resize. A host that gates its runs shows held calls here; `yian chat` doesn't |
 | `/close` | Closes the inbox picked once you press `y`: the flow reads no more from it |

@@ -208,13 +208,18 @@ export const MODEL_TEXT = Symbol.for("yian.model_text");
 
 /** Return the text an AGENT's model reads for `error`: its `MODEL_TEXT` text, else its message. Never throws. */
 export function modelText(error: unknown): string {
+  return ownModelText(error) ?? (error instanceof Error ? error.message : String(error));
+}
+
+/** Return `error`'s `MODEL_TEXT` text, or `null` when it carries none. Never throws. */
+export function ownModelText(error: unknown): string | null {
   try {
     const text = (error as Record<symbol, unknown> | null)?.[MODEL_TEXT];
-    if (typeof text === "string") return text;
+    return typeof text === "string" ? text : null;
   } catch {
     // A hostile object (a throwing getter or proxy trap) has no model text.
+    return null;
   }
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** Return whether `error` is branded reported, from any copy of yian. */

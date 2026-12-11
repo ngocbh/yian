@@ -5830,12 +5830,11 @@ function errorMessage(error: unknown): string {
   }
 }
 
-/** Return the error for the server under `key`, which another run has open or is opening. */
-function otherRunError(key: string, options?: ErrorOptions): RangeError {
+/** Return the error for the server under `key`, which another run has open or is opening (`opened`), or holds (`given`). */
+function otherRunError(key: string, why: "opened" | "given" = "opened"): RangeError {
   return new YianRangeError(
-    `tools[${JSON.stringify(key)}]: this MCP server was opened by another run; ` +
+    `tools[${JSON.stringify(key)}]: this MCP server was ${why === "opened" ? "opened by" : "given to"} another run; ` +
       'open it with "await server.open()" to share it between runs',
-    options,
   );
 }
 
@@ -5885,7 +5884,7 @@ function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): Spl
  */
 function claimServers(servers: RunServers): void {
   const taken = servers.claim();
-  if (taken !== null) throw otherRunError(taken);
+  if (taken !== null) throw otherRunError(taken.key, taken.why);
 }
 
 /** A new ownership token, unique to one segment of a run, under which it opens its servers. */

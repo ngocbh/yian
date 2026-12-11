@@ -82,16 +82,17 @@ export function flowToolScope<T extends { readonly name: string }>(
 
 /**
  * Return the error text the model reads for flow tool `name`'s call that failed: the node of the
- * flow that failed (its id inside the call's `scope`), the failure's code and message; for a
- * call whose scope couldn't grow, why it didn't start.
+ * flow that failed (its id inside the call's `scope`), the failure's code and its model text, else
+ * its message; for a call whose scope couldn't grow, why it didn't start.
  */
 export function flowFailureText(name: string, scope: string | null, failure: Failure): string {
   const prefix = scope === null ? null : `${scope}/`;
   const node = failure.nodeId;
+  const text = failure.modelText ?? failure.message;
   if (prefix === null || node === null || !node.startsWith(prefix)) {
-    return `Flow ${name} didn't start (${failure.code}): ${failure.message}`;
+    return `Flow ${name} didn't start (${failure.code}): ${text}`;
   }
-  return `Flow ${name} failed at node ${node.slice(prefix.length)} (${failure.code}): ${failure.message}`;
+  return `Flow ${name} failed at node ${node.slice(prefix.length)} (${failure.code}): ${text}`;
 }
 
 /**

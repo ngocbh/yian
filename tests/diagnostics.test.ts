@@ -354,7 +354,9 @@ describe("Failure", () => {
       "trace",
       "causeType",
       "traceback",
+      "modelText",
     ]);
+    expect(failure.modelText).toBeNull();
     expect(failure.code).toBe("contract.input");
     expect(failure.message).toBe("expected integer");
     expect(failure.nodeId).toBe("review/score");
@@ -368,6 +370,12 @@ describe("Failure", () => {
       // @ts-expect-error the trace is a readonly array
       failure.trace.push(outer);
     }
+  });
+
+  test("keeps a model text only when it has one, in its JSON too", () => {
+    const failure = new Failure({ code: "node.execute", message: "server stderr: x", nodeId: "work", modelText: "it stopped" });
+    expect(failure.toJSON().model_text).toBe("it stopped");
+    expect(Object.hasOwn(new Failure({ code: "node.execute", message: "boom", nodeId: "work" }).toJSON(), "model_text")).toBe(false);
   });
 
   test("copies its trace", () => {

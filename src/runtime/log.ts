@@ -3277,7 +3277,8 @@ function failurePayload(failure: Failure): JsonObject {
  * @throws TypeError when a field has the wrong JSON type.
  */
 function failureFromPayload(value: unknown, label: string): Failure {
-  const wire = wireObject(value, label, ["code", "message", "node_id", "trace", "cause_type", "traceback"]);
+  const fields = ["code", "message", "node_id", "trace", "cause_type", "traceback"];
+  const wire = wireObject(value, label, isRecord(value) && Object.hasOwn(value, "model_text") ? [...fields, "model_text"] : fields);
   const code = requireText(wire["code"], `${label} code`);
   const message = requireText(wire["message"], `${label} message`);
   const nodeId = requireName(wire["node_id"], `${label} node_id`);
@@ -3292,6 +3293,7 @@ function failureFromPayload(value: unknown, label: string): Failure {
     trace,
     causeType: wireNullableText(wire["cause_type"], `${label} cause_type`),
     traceback: wireNullableText(wire["traceback"], `${label} traceback`),
+    modelText: Object.hasOwn(wire, "model_text") ? requireText(wire["model_text"], `${label} model_text`) : null,
   });
 }
 

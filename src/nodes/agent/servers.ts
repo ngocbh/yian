@@ -125,7 +125,8 @@ export async function listServers(
     } else {
       checkShownNames(key, specs, options.nodeId);
     }
-    const own = servers.tools(key, specs, signal);
+    // A missing SDK found by a call's open is the host's setup, which rejects the run.
+    const own = servers.tools(key, specs, signal, (error) => (error instanceof McpSdkMissingError ? new CapabilityFault(error) : error));
     groups.set(key, own);
     for (const { name } of own) sources.set(nodeScopeKey(key, name), { kind: "mcp", server: key, tool: name });
   }

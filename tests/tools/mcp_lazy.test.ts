@@ -26,7 +26,7 @@ import {
   runFlow,
   type RunFlowOptions,
 } from "../../src/run.ts";
-import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
+import { NodeFailedRecord, NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
 import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
@@ -505,7 +505,7 @@ test(
       const error = (await rejected(run(await toolFlow("{shared: echo}", '{text: "hi"}'), { shared: server }))) as Error;
       expect(error).toBeInstanceOf(RangeError);
       expect(error.message).toBe(
-        'tools["shared"]: this MCP server was opened by another run; open it with "await server.open()" to share it between runs',
+        'tools["shared"]: this MCP server was given to another run; open it with "await server.open()" to share it between runs',
       );
     } finally {
       leave();
@@ -651,6 +651,145 @@ test(
     expect(existsSync(file)).toBe(false);
     expect((await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
     await expectClosed(second);
+  },
+  SLOW,
+);
+
+/** A flow whose agent is granted the flow `probe_flow`, whose TOOL node calls `call` with `input`, `retries` times again at most. */
+function flowToolFlow(call: string, input: string, retries = 0): Promise<ComposedFlow> {
+  return loadFlow(`
+id: mcp_lazy_flow_tool
+name: mcp_lazy_flow_tool
+llm_config: {provider: openai, model: test-model}
+defs:
+  probe_flow:
+    description: Call the server.
+    input:
+      text: !str
+    nodes:
+      inner:
+        kind: call
+        call: ${call}
+        retries: ${retries}
+        input: ${input}
+    output: \${inner.output}
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [probe_flow]
+output: \${worker.output}
+`);
+}
+
+/** The failures of the log at `log`'s `node_failed` records, as JSON. */
+function failures(log: string): JsonObject[] {
+  return readRunLog(log).flatMap(({ record }) => (record instanceof NodeFailedRecord ? [record.failure.toJSON() as unknown as JsonObject] : []));
+}
+
+const LEAK = "LEAKED-STDERR-LINE token=ENVSECRET-abcdef123456";
+
+for (const [what, call, retries, read] of [
+  ["doesn't start", "{bad: echo}", 0, "MCP server 'bad' didn't start (McpConnectError)"],
+  [
+    "doesn't start in any attempt",
+    "{bad: echo}",
+    1,
+    "tool 'bad_echo' failed after 2 attempts: attempt 1: McpConnectError: MCP server 'bad' didn't start (McpConnectError); " +
+      "attempt 2: McpConnectError: MCP server 'bad' didn't start (McpConnectError)",
+  ],
+] as const) {
+  test(
+    `a flow tool whose TOOL node's server ${what} reads only that, and the failure keeps what the server wrote`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const file = marker("bad");
+      const server = mcpServer({ ...stdioOptions("--marker", file, "--stderr", LEAK), env: { TOKEN: "ENVSECRET-abcdef123456" }, label: "bad" });
+      const model = new ScriptedModel([calling("probe_flow", { text: "hi" }), answer()]);
+      const result = await run(await flowToolFlow(call, '{text: "${input.text}"}', retries), { bad: server }, { log, models: serving(model) });
+      expect(result.failure).toBeNull();
+      expect(toolResults(model, 1)).toEqual([[`Flow probe_flow failed at node inner (node.execute): ${read}`, true]]);
+      const [failure] = failures(log) as [JsonObject];
+      expect(failure["model_text"]).toBe(read);
+      expect(failure["message"]).toContain("LEAKED-STDERR-LINE token=[REDACTED]");
+      await expectClosed(server, file);
+    },
+    SLOW,
+  );
+}
+
+test(
+  "a flow tool whose TOOL node's server dies reads only that it stopped",
+  async () => {
+    const file = marker("fake");
+    const server = fake("fake", file);
+    const model = new ScriptedModel([calling("probe_flow", { text: "hi" }), answer()]);
+    const result = await run(await flowToolFlow("{fake: exit_loudly}", "{}"), { fake: server }, { models: serving(model) });
+    expect(result.failure).toBeNull();
+    expect(toolResults(model, 1)).toEqual([["Flow probe_flow failed at node inner (node.execute): MCP server 'fake' stopped (McpServerClosed)", true]]);
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
+  "an agent's call to a server that dies keeps what the server wrote on its result, for the host",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const file = marker("fake");
+    const server = fake("fake", file);
+    const model = new ScriptedModel([calling("fake_exit_loudly", {}), answer()]);
+    const result = await run(await agentFlow("fake"), { fake: server }, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    const [[, step]] = stepsOf(log, "tool_result") as [[string, JsonObject]];
+    expect([step["output"], step["is_error"]]).toEqual(["MCP server 'fake' stopped (McpServerClosed)", true]);
+    expect(step["detail"]).toStartWith("MCP server 'fake' exited (code 3) during tool 'exit_loudly'\nserver stderr:\n");
+    // A result the model reads as is has no detail.
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
+  "a missing MCP SDK found by a call's open rejects the run",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await agentFlow("fake");
+    const hold = () => pending();
+    const first = fake("fake", marker("one"));
+    expect((await run(flow, { fake: first }, gated({ log, models: serving(new ScriptedModel([calling("fake_echo", { text: "hi" })])) }, hold))).status).toBe("waiting");
+    await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
+    const openForRun = McpServer.prototype.openForRun;
+    McpServer.prototype.openForRun = () => Promise.reject(new McpSdkMissingError("MCP servers need the MCP SDK"));
+    const second = fake("fake", marker("two"));
+    try {
+      const error = await rejected(advance(gated({ log, env: hostEnv(dir), tools: { fake: second }, models: serving(new ScriptedModel([answer()])) }, hold)));
+      expect(error).toBeInstanceOf(McpSdkMissingError);
+    } finally {
+      McpServer.prototype.openForRun = openForRun;
+    }
+    await expectClosed(first);
+    await expectClosed(second);
+  },
+  SLOW,
+);
+
+test(
+  "a TOOL node's arguments refused after a retried start fail as its attempts",
+  async () => {
+    const file = marker("flaky");
+    const counter = join(dir, "counter");
+    const fakeOptions = stdioOptions("--marker", file);
+    // The first start fails; later ones run the fake server.
+    const script = 'f=$1; shift; if [ ! -e "$f" ]; then : > "$f"; echo "first start fails" >&2; exit 1; fi; exec "$@"';
+    const server = mcpServer({ command: "/bin/sh", args: ["-c", script, "sh", counter, fakeOptions.command, ...fakeOptions.args], label: "flaky" });
+    const result = await run(await toolFlow("{flaky: echo}", "{wrong: 1}", 2), { flaky: server });
+    expect(result.status).toBe("failed");
+    expect(result.failure!.causeType).toBe("ToolAttemptsFailed");
+    expect(result.failure!.message).toStartWith("tool 'flaky_echo' failed after 2 attempts: attempt 1: McpConnectError: MCP server 'flaky' didn't start");
+    expect(result.failure!.message).toContain("; attempt 2: ");
+    expect(pids(file)).toHaveLength(1);
+    await expectClosed(server, file);
   },
   SLOW,
 );

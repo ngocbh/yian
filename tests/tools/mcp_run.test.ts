@@ -510,7 +510,9 @@ test(
     expect(results[0]!.value.status).toBe("succeeded");
     const [loser, loss] = errors[0]! as [number, Error];
     expect(loss).toBeInstanceOf(RangeError);
-    expect(loss.message).toBe(otherRun(loser === 0 ? "a" : "b"));
+    // The winner claimed it as it started, and may have opened it by the time the loser starts.
+    const key = loser === 0 ? "a" : "b";
+    expect([otherRun(key), otherRun(key).replace("was opened by", "was given to")]).toContain(loss.message);
     expect(pids(file)).toHaveLength(1);
     await expectClosed(server, file);
   },

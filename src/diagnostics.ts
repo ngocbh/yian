@@ -612,12 +612,18 @@ export class Failure {
   readonly causeType: string | null;
   /** The thrown error's `stack`, retained as opaque debugging text; it holds no lone surrogate. */
   readonly traceback: string | null;
+  /**
+   * What an AGENT's model reads of the failure in place of `message`, when the thrown error
+   * carried such a text: `message` then holds what only the host may read, such as what an MCP
+   * server wrote to its stderr. `null` when the model reads `message`.
+   */
+  readonly modelText: string | null;
 
   /**
    * Create a failure, rejecting values that cannot enter the canonical failure
-   * pipeline. `trace` defaults to empty and is copied; `causeType` and `traceback`
-   * default to `null`. A lone surrogate in `message`, `causeType` or `traceback` becomes
-   * U+FFFD, so a thrown error's text can always be written to the run log.
+   * pipeline. `trace` defaults to empty and is copied; `causeType`, `traceback` and `modelText`
+   * default to `null`. A lone surrogate in `message`, `causeType`, `traceback` or `modelText`
+   * becomes U+FFFD, so a thrown error's text can always be written to the run log.
    */
   constructor(options: {
     code: FailureCode;
@@ -626,8 +632,9 @@ export class Failure {
     trace?: readonly OriginRef[];
     causeType?: string | null;
     traceback?: string | null;
+    modelText?: string | null;
   }) {
-    const { code, message, nodeId, trace = [], causeType = null, traceback = null } = options;
+    const { code, message, nodeId, trace = [], causeType = null, traceback = null, modelText = null } = options;
     if (typeof code !== "string") throw new YianTypeError("failure code must be a string");
     if (!FAILURE_CODES.has(code)) throw new YianRangeError(`unknown failure code ${reprText(code)}`);
     if (typeof message !== "string") throw new YianTypeError("failure message must be a string");
@@ -646,15 +653,22 @@ export class Failure {
     if (traceback !== null && typeof traceback !== "string") {
       throw new YianTypeError("failure traceback must be a string or null");
     }
+    if (modelText !== null && typeof modelText !== "string") {
+      throw new YianTypeError("failure model_text must be a string or null");
+    }
     this.code = code;
     this.message = message.toWellFormed();
     this.nodeId = nodeId;
     this.trace = [...trace];
     this.causeType = causeType?.toWellFormed() ?? null;
     this.traceback = traceback?.toWellFormed() ?? null;
+    this.modelText = modelText?.toWellFormed() ?? null;
   }
 
-  /** Return the JSON form: snake_case keys in field order, every key present. */
+  /**
+   * Return the JSON form: snake_case keys in field order, every key present but `model_text`,
+   * which only a failure with a model text holds.
+   */
   toJSON(): {
     code: FailureCode;
     message: string;
@@ -662,6 +676,7 @@ export class Failure {
     trace: { key: string }[];
     cause_type: string | null;
     traceback: string | null;
+    model_text?: string;
   } {
     return {
       code: this.code,
@@ -670,11 +685,12 @@ export class Failure {
       trace: this.trace.map((origin) => ({ key: origin.key })),
       cause_type: this.causeType,
       traceback: this.traceback,
+      ...(this.modelText === null ? {} : { model_text: this.modelText }),
     };
   }
 }
 
-/** Whether two failures have the same code, message, node id, trace origin keys in order, cause type and traceback. */
+/** Whether two failures have the same code, message, node id, trace origin keys in order, cause type, traceback and model text. */
 export function sameFailure(a: Failure, b: Failure): boolean {
   return (
     a.code === b.code &&
@@ -683,7 +699,8 @@ export function sameFailure(a: Failure, b: Failure): boolean {
     a.trace.length === b.trace.length &&
     a.trace.every((origin, i) => origin.key === b.trace[i]!.key) &&
     a.causeType === b.causeType &&
-    a.traceback === b.traceback
+    a.traceback === b.traceback &&
+    a.modelText === b.modelText
   );
 }
 

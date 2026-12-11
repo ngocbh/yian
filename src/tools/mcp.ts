@@ -156,12 +156,14 @@ export class McpTimeoutError extends McpError {
 /**
  * A tool call failed because the HTTP connection to the server failed.
  *
- * The message names only the server and the error type, never the URL or the error text, which
- * may hold a token.
+ * The message names only the server and the error type or HTTP status, never the URL or the
+ * error text, which may hold a token. An AGENT's model reads only
+ * `MCP server '<label>' failed to answer (McpTransportError)`.
  */
 export class McpTransportError extends McpError {
   override name = "McpTransportError";
   readonly [TOOL_ERROR]: readonly ToolErrorKind[] = REPORTED_TRANSIENT;
+  [MODEL_TEXT] = "An MCP server failed to answer (McpTransportError)";
   /** Always `null`: the next attempt waits the computed backoff. */
   readonly retryAfter: number | null = null;
 }
@@ -185,6 +187,12 @@ export class McpServerClosed extends McpError {
   override name = "McpServerClosed";
   readonly [TOOL_ERROR]: readonly ToolErrorKind[] = REPORTED_PERMANENT;
   [MODEL_TEXT] = "An MCP server stopped (McpServerClosed)";
+}
+
+/** Return `error` with the text an AGENT's model reads for it: that the server `label` failed to answer. */
+function unanswered(error: McpTransportError, label: string): McpTransportError {
+  error[MODEL_TEXT] = `MCP server '${label}' failed to answer (McpTransportError)`;
+  return error;
 }
 
 /** Return `error` with the text an AGENT's model reads for it: that the server `label` didn't start. */
@@ -662,13 +670,14 @@ export class McpServer {
    * @internal Claim the unopened server for the run `token` until it releases it
    * (`releaseClaim`), so no other run, nor the host, opens it meanwhile.
    *
-   * @returns Whether it is claimed for `token`: `false` when it is open or opening, or another
-   *   run holds it.
+   * @returns `null` once it is claimed for `token`; else why not: `opened` when it is open or
+   *   opening, `given` when another run holds it.
    */
-  claimForRun(token: string): boolean {
-    if (this.generation !== undefined || (this.claimedBy !== undefined && this.claimedBy !== token)) return false;
+  claimForRun(token: string): "opened" | "given" | null {
+    if (this.generation !== undefined) return "opened";
+    if (this.claimedBy !== undefined && this.claimedBy !== token) return "given";
     this.claimedBy = token;
-    return true;
+    return null;
   }
 
   /** @internal Release the run `token`'s claim (`claimForRun`); another's stays. */
@@ -1099,10 +1108,10 @@ export class McpServer {
     }
     if (failure instanceof sdk.SdkHttpError) {
       if (sessionLost(generation, failure)) return this.closedError(generation);
-      return new McpTransportError(`MCP server '${label}' transport error (HTTP ${failure.status})`);
+      return unanswered(new McpTransportError(`MCP server '${label}' transport error (HTTP ${failure.status})`), label);
     }
     if (failure !== undefined) {
-      return new McpTransportError(`MCP server '${label}' transport error (connection failed)`);
+      return unanswered(new McpTransportError(`MCP server '${label}' transport error (connection failed)`), label);
     }
     if (error instanceof sdk.ProtocolError) {
       const text = `MCP server '${label}' tool '${name}': ${error.message} (code ${error.code})`;
@@ -1468,15 +1477,16 @@ export class RunServers {
   /**
    * Claim every server for the run, until `close`.
    *
-   * @returns The key of the first server another run holds, or that is open or opening, having
-   *   claimed none; else `null`.
+   * @returns The key of the first server that is open or opening (`opened`) or another run holds
+   *   (`given`), having claimed none; else `null`.
    */
-  claim(): string | null {
+  claim(): { key: string; why: "opened" | "given" } | null {
     for (const [key, server] of this.#servers) {
       // `?.`: a server from an older copy of yian can't be claimed.
-      if (server.claimForRun?.(this.#token) !== false) continue;
+      const why = server.claimForRun?.(this.#token) ?? null;
+      if (why === null) continue;
       this.#release();
-      return key;
+      return { key, why };
     }
     return null;
   }
@@ -1566,11 +1576,17 @@ export class RunServers {
    * Return stand-ins for the tools `specs` of the server under `key`, as a model is shown them.
    * Each call opens the server (`open`, with `signal`) and sends through its listed tool of that
    * name. A stop or an interrupt of the call ends its wait on the open, which goes on for the
-   * run's other uses.
+   * run's other uses. A failed open throws `hostFault(error)`, which may make a host's setup error
+   * (`McpSdkMissingError`) one the run rejects with.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
    */
-  tools(key: string, specs: readonly ServerToolSpec[], signal?: AbortSignal): FunctionTool[] {
+  tools(
+    key: string,
+    specs: readonly ServerToolSpec[],
+    signal?: AbortSignal,
+    hostFault: (error: unknown) => unknown = (error) => error,
+  ): FunctionTool[] {
     // `??`: a server from an older copy of yian has no `concurrencySafe`.
     const safe = this.#servers.get(key)!.concurrencySafe ?? false;
     return specs.map(({ name, description, parameters }) => {
@@ -1581,7 +1597,12 @@ export class RunServers {
         parametersJsonSchema: parameters,
         isConcurrencySafe: marked ? () => true : null,
         execute: async (args, ctx) => {
-          const server = await untilCut(this.open(key, signal), ctx, name);
+          let server: McpServer;
+          try {
+            server = await untilCut(this.open(key, signal), ctx, name);
+          } catch (error) {
+            throw hostFault(error);
+          }
           const listed = server.tools.find((tool) => tool.name === name);
           if (listed === undefined) {
             throw new McpToolError(`MCP server '${server.label}' no longer lists the tool ${reprText(name)}`);

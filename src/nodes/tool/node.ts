@@ -26,7 +26,14 @@ import { type FailureCode, reprText } from "../../diagnostics.ts";
 import { memoryTools } from "../../memory/tools.ts";
 import { realScheduler } from "../../platform.ts";
 import { ASK, BUILTIN_TOOL_IDS, type BuiltinToolId, isPending, SLEEP, TAKE, toolCallId } from "../../tools/context.ts";
-import { isPermanentToolError, isToolCheckError, isTransientToolError, ToolCheckError } from "../../tools/errors.ts";
+import {
+  isPermanentToolError,
+  isToolCheckError,
+  isTransientToolError,
+  MODEL_TEXT,
+  ownModelText,
+  ToolCheckError,
+} from "../../tools/errors.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import { type MemoryGrant, visibleToolName } from "../../tools/grants.ts";
 import { McpSdkMissingError } from "../../tools/mcp.ts";
@@ -81,6 +88,8 @@ import { dropRepeatedLabels, parseQuestions, type QuestionSpec } from "./questio
  */
 export class ToolAttemptsFailed extends Error {
   override name = "ToolAttemptsFailed";
+  /** The same list in the text an AGENT's model reads of each attempt, when one had such a text. */
+  [MODEL_TEXT]?: string;
 }
 
 /** A host completed the node's pending call with an error; final, never retried. */
@@ -120,8 +129,11 @@ export function backoff(failure: number, error: unknown, random: () => number): 
 /** The `kind` of each step a TOOL records. */
 const STEP_KIND = "tool_attempt";
 
-/** Return the recorded form of a failed attempt's error: its type name and message. */
-function errorStep(error: unknown): { type: string; message: string } {
+/**
+ * Return the recorded form of a failed attempt's error: its type name and message, and the text an
+ * AGENT's model reads in place of the message when it has one (`model_text`).
+ */
+function errorStep(error: unknown): { type: string; message: string; model_text?: string } {
   let name: string;
   // A thrown value may be anything, its `name` or `message` a throwing getter.
   try {
@@ -136,27 +148,33 @@ function errorStep(error: unknown): { type: string; message: string } {
   } catch {
     text = `<${type} object>`;
   }
-  return { type, message: shownText(jsonSafeText(text)) };
+  const model = ownModelText(error);
+  const step = { type, message: shownText(jsonSafeText(text)) };
+  return model === null ? step : { ...step, model_text: shownText(jsonSafeText(model)) };
 }
 
 /**
- * Return the final failure's message, naming every attempt's error up to `attempt`.
+ * Return the error the call fails with after attempt `attempt`, naming every attempt's error up
+ * to it; when one of them had a text an AGENT's model reads in place of its message, the error
+ * carries the same list in those texts (`MODEL_TEXT`). Its `cause` is `error`, the last one.
  *
  * Each error's text is capped by `shownText`, so the message grows only with the number of
  * attempts.
  */
-function attemptsMessage(toolId: string, history: readonly ValueRecord[], attempt: number, error: unknown): string {
+function attemptsFailed(toolId: string, history: readonly ValueRecord[], attempt: number, error: unknown): ToolAttemptsFailed {
   const failed = new Map<number, unknown>();
   for (const step of history) if (step.event === "failed") failed.set(Number(step.attempt), step.error);
-  const parts: string[] = [];
-  for (let number = 1; number < attempt; number++) {
-    const recorded = failed.get(number) as ValueRecord | null | undefined;
-    const shown = recorded == null ? "unfinished" : `${recorded.type}: ${recorded.message}`;
-    parts.push(`attempt ${number}: ${shown}`);
+  const all: (ValueRecord | null)[] = [];
+  for (let number = 1; number < attempt; number++) all.push((failed.get(number) as ValueRecord | null | undefined) ?? null);
+  all.push(errorStep(error) as ValueRecord);
+  const list = (shown: (recorded: ValueRecord) => unknown) =>
+    `tool ${reprText(toolId)} failed after ${attempt} attempts: ` +
+    all.map((recorded, index) => `attempt ${index + 1}: ${recorded === null ? "unfinished" : `${recorded.type}: ${shown(recorded)}`}`).join("; ");
+  const failure = new ToolAttemptsFailed(list((recorded) => recorded.message), { cause: error });
+  if (all.some((recorded) => recorded?.model_text !== undefined)) {
+    failure[MODEL_TEXT] = list((recorded) => recorded.model_text ?? recorded.message);
   }
-  const last = errorStep(error);
-  parts.push(`attempt ${attempt}: ${last.type}: ${last.message}`);
-  return `tool ${reprText(toolId)} failed after ${attempt} attempts: ` + parts.join("; ");
+  return failure;
 }
 
 /** Return a `contract.input` failure of a built-in's input. */
@@ -840,12 +858,13 @@ export class ToolNode extends Node {
         break;
       } catch (error) {
         // A stop or a host fault is neither retried nor recorded.
-        if (checking || signal?.aborted || error instanceof CapabilityFault) throw error;
-        const retryable = !isPermanentToolError(error) && !isToolCheckError(error);
+        if (signal?.aborted || error instanceof CapabilityFault) throw error;
+        // A failed check of the call is never retried, as one yian runs on its arguments.
+        const retryable = !checking && !isPermanentToolError(error) && !isToolCheckError(error);
         if (retryable) failures += 1;
         if (!retryable || failures > this.retries) {
           if (!history.some((step) => step.event === "failed")) throw error;
-          throw new ToolAttemptsFailed(attemptsMessage(this.toolId, history, attempt, error), { cause: error });
+          throw attemptsFailed(this.toolId, history, attempt, error);
         }
         const delay = backoff(failures, error, random);
         record({ kind: STEP_KIND, event: "failed", attempt: BigInt(attempt), error: errorStep(error), retry_in: delay });

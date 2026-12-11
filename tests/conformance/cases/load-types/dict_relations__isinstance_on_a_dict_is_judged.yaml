@@ -1,0 +1,31 @@
+# A dict input isn't open like `object`: an `isinstance` naming a type no dict can be is refused.
+kind: load
+flow: |
+  id: t
+  name: t
+  input:
+    d: !dict(str;int)
+  nodes:
+    route:
+      kind: case
+      cases:
+        - when: ${isinstance(input.d, int)}
+          then: a
+      else: b
+    a:
+      kind: code
+      output: !int
+      code: return 1
+    b:
+      kind: code
+      output: !int
+      code: return 2
+  output: ${a.output | b.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "case node 'route': `cases[0].when`: `isinstance(input.d, int)` can never be true: input.d is declared dict(str,int), and no dict(str,int) value fits int"
+      frames:
+      - label: flow.yaml
+        range: [9, 15, 9, 42]

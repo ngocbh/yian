@@ -35,7 +35,7 @@
  * (`case_outputs` to spell an expanded case value read as written).
  */
 
-import { classifyPath } from "../../compile/validation.ts";
+import { classifyPath, typeRelation } from "../../compile/validation.ts";
 import { compareCodeUnits, reprText, type SourceRange } from "../../diagnostics.ts";
 import { callSuffixOf, type ExprNode, iterSubtreesTopdown, slashedNameHint, Tree } from "../../expr/grammar.ts";
 import {
@@ -73,6 +73,7 @@ import { messagesKey, NEW_MESSAGES, poolRootLength } from "../../typesys/pool.ts
 import { builtinType, type TypeRegistry } from "../../typesys/types.ts";
 import {
   canonicalTypeLabel,
+  isDictType,
   isInboxType,
   isMemoryType,
   isRecord,
@@ -109,12 +110,14 @@ import { LocalInput, type ResolveOrigin } from "./typed_bindings.ts";
 
 /**
  * Return whether a value of `typ` can be a prompt message (the built-in `Message`, or a record with
- * non-null `role` and `text: str`) or, with `list`, a list of them. `object` and `Any` can; a union
- * can when every member can.
+ * non-null `role` and `text: str`) or, with `list`, a list of them. `object` and `Any` can, and a
+ * dict whose values may be text; a union can when every member can.
  */
 function holdsMessages(typ: Type, list: boolean): boolean {
   if (typ.members !== undefined) return typ.members.every((variant) => holdsMessages(variant, list));
   if (typ.kind === ValueKind.ANY) return true;
+  // A dict's keys may be `role` and `text`, so only its value type decides.
+  if (isDictType(typ)) return typeRelation(typ.element, Type.scalar(ValueKind.STRING)) !== "disjoint";
   if (typ.kind === ValueKind.OBJECT) {
     // Compared without `nullable`, as a nullable `{role, text}` record loads: the render refuses a spliced null.
     if (typeEquals(typ.replace({ nullable: false }), builtinType("Message")!)) return true;

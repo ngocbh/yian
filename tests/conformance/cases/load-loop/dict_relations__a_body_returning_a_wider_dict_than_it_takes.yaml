@@ -1,0 +1,37 @@
+# A LOOP body that returns a dict its own input can't take is refused: `dict(str, float)` values
+# may not be ints.
+kind: load
+flow: |
+  id: l
+  name: l
+  input:
+    z: !dict(str;int)
+  defs:
+    step:
+      input:
+        n: !dict(str;int)
+      nodes:
+        bump:
+          kind: code
+          input:
+            n: ${input.n}
+          output:
+            n: !dict(str;float)
+          code: 'return {"n": inputs["n"]}'
+      output: ${bump.output}
+  nodes:
+    repeat:
+      kind: loop
+      times: 2
+      call: step
+      input:
+        n: ${input.z}
+  output: ${repeat.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "loop node 'repeat': the body 'step' returns 'n' as dict(str,float), but takes 'n' as dict(str,int); change the body's input or output type so they agree"
+      frames:
+      - label: flow.yaml
+        range: [24, 10, 24, 20]

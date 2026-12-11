@@ -38,6 +38,16 @@ test("background_tools needs a steer_inbox whose events can be a Message", async
   }
 });
 
+test("a steer_inbox of dicts suits background_tools only when a Message can be one", async () => {
+  // A Message's `parts` is a list, which no `str` value can be.
+  for (const element of ["dict(str;str)", "dict(str;Optional(str))"]) {
+    await expect(loadFlow(chatLoop().replaceAll("Inbox(Message)", `Inbox(${element})`))).rejects.toThrow(
+      "background_tools needs a steer_inbox whose events can be a Message",
+    );
+  }
+  await loadFlow(chatLoop().replaceAll("Inbox(Message)", "Inbox(dict(str;Any))"));
+});
+
 test("a steer_inbox that isn't an inbox gets the reference error, not the Message one", async () => {
   const flow = chatLoop().replace("  m: !Inbox(Message)\n", "  m: !list(str)\n").replace(
     '      heard: {kind: call, call: take, input: {from: "${input.m}", take: all}}\n',

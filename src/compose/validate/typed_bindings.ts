@@ -58,6 +58,7 @@ import type { TypeRegistry } from "../../typesys/types.ts";
 import {
   buildValueAs,
   canonicalTypeLabel,
+  isDictType,
   isList,
   isListKind,
   isRecord,
@@ -490,8 +491,8 @@ function templateLabel(node: unknown, stringContract: StringContract): string {
 /**
  * Find a record in a template tree that misses required fields of its declared type.
  *
- * The walk follows the declared type through record fields and list items, so a record nested at
- * any depth is named with its path in the value.
+ * The walk follows the declared type through record fields, list items and dict values, so a
+ * record nested at any depth is named with its path in the value.
  *
  * @param node One node of the binding's template tree.
  * @param declared The type declared for this node.
@@ -531,6 +532,13 @@ function missingInTree(
     }
     return null;
   }
+  if (isRecord(node) && isDictType(declared)) {
+    for (const [key, item] of Object.entries(node)) {
+      const found = missingInTree(item, declared.element, [...path, key], stringContract);
+      if (found !== null) return found;
+    }
+    return null;
+  }
   if (typeof node === "string" && literalValue(node) === NOT_LITERAL) {
     const inferred = stringContract(node);
     if (isExactly(inferred, ValueContract)) return missingInType(inferred.type, declared, path);
@@ -541,7 +549,8 @@ function missingInTree(
 /**
  * Find a record in an inferred type that misses required fields of the declared one.
  *
- * The walk follows record fields that both types have and that can never fit.
+ * The walk follows record fields that both types have, or a record's fields into a dict's value
+ * type, and that can never fit.
  *
  * @returns The record's path and its missing required fields, or `null` when no record has that
  *   problem.
@@ -549,8 +558,12 @@ function missingInTree(
 function missingInType(inferred: Type, declared: Type, path: ValuePath): [ValuePath, string[]] | null {
   const missing = missingRequiredFields(inferred, declared);
   if (missing.length > 0) return [path, missing];
-  if (inferred.fields === undefined || declared.fields === undefined) return null;
-  for (const [name, field] of declared.fields) {
+  if (inferred.fields === undefined) return null;
+  const fields = isDictType(declared)
+    ? [...inferred.fields.keys()].map((name): [string, Type] => [name, declared.element])
+    : declared.fields;
+  if (fields === undefined) return null;
+  for (const [name, field] of fields) {
     const foundType = inferred.fields.get(name);
     if (foundType === undefined || typeRelation(foundType, field) !== "disjoint") continue;
     const found = missingInType(foundType, field, [...path, name]);

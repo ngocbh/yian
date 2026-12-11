@@ -73,7 +73,14 @@ test("literal turns, variables and a single message type load", () => {
   ]);
 });
 
-test.each(["!object", "!list(object)", "!Any", "!list(Any)"])("a %s history may hold messages", (type) => {
+test.each([
+  "!object",
+  "!list(object)",
+  "!Any",
+  "!list(Any)",
+  "!dict(str;str)",
+  "!list(dict(str;Optional(str)))",
+])("a %s history may hold messages", (type) => {
   expect(replyOf(chatFlow(["- ${history}"], type)).prompt).toEqual([{ splice: "history" }]);
 });
 
@@ -159,6 +166,9 @@ test.each([
   ["!str", "str"],
   ["!list(str)", "list(str)"],
   ["!int", "int"],
+  // A dict holds messages only when its values may be text, as `role` and `text` are.
+  ["!dict(str;int)", "dict(str,int)"],
+  ["!list(dict(str;list(str)))", "list(dict(str,list(str)))"],
 ])("a splice of a %s input is refused, naming the type", (type, label) => {
   const { message, line } = failure(chatFlow(["- ${history}", "- user: ${message}"], type));
 

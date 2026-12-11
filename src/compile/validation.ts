@@ -26,7 +26,9 @@ import {
   type Bound,
   buildValueAs,
   hasFile,
+  isDictType,
   isListKind,
+  isPlainObject,
   listElementKind,
   requiresFile,
   Type,
@@ -195,10 +197,13 @@ const STRING_STORED: ReadonlySet<ValueKind> = new Set([ValueKind.DATE, ValueKind
  *
  * Records are treated as closed, as the write-boundary check treats them (unknown fields are
  * rejected), so a record fits only when its fields are a subset of the declared fields at every
- * level. `date` and `datetime` fit `str`, since they are stored as strings. A `Literal` meets `date` or `datetime` only through tags that are valid ISO strings of that
- * kind. Unions are compared member-wise: each inferred member takes its best relation against
- * the declared members, so a union member over the union is narrower and a record matching no
- * member is disjoint. A type without a `file` in it fits `Any` (narrower when nullable); one
+ * level. A `dict(str, V)` reads as a record whose every key is an optional field of type `V`, so
+ * a record fits it when each field fits `V`; like the empty list, the empty dict two types share
+ * is not overlap. `date` and `datetime` fit `str`, since they are stored as strings. A `Literal`
+ * meets `date` or `datetime` only through tags that are valid ISO strings of that kind. Unions
+ * are compared member-wise: each inferred member takes its best relation against the declared
+ * members, so a union member over the union is narrower and a record matching no member is
+ * disjoint. A type without a `file` in it fits `Any` (narrower when nullable); one
  * whose every non-null value holds a `file` is disjoint from it, and one that only may hold a
  * `file` is narrower. `Any` is narrower than every other type except `None` and types whose
  * every non-null value holds a `file`, which are disjoint from it. Load treats `file` as
@@ -287,6 +292,7 @@ function relateNonNull(inferred: Type, declared: Type): TypeRelation {
     // The empty list is shared by every pair of list types; it is not overlap.
     return typeRelation(listElement(inferred), listElement(declared));
   }
+  if (isDictType(inferred) || isDictType(declared)) return relateDict(inferred, declared);
 
   const relation = relateKinds(inferred.kind, declared.kind);
   if (relation === "disjoint") return relation;
@@ -315,6 +321,39 @@ function relateUnion(inferred: Type, declared: Type): TypeRelation {
     ),
   );
   if (relations.size === 1) return [...relations][0]!;
+  return "narrower";
+}
+
+/**
+ * Classify the non-null values of `inferred` against `declared` when either is a dict.
+ *
+ * A dict reads as a record whose every key is an optional field of its value type. Plain `object`
+ * holds every dict and a dict only some objects. Otherwise each key both sides may hold relates
+ * its two value types, and a key one side requires must share a value. A dict may hold any key,
+ * so it fits a dict only. Two dicts' values relate as list items do, while a record's field and a
+ * dict's values share `null` when both may hold it, as two records' fields do. The empty object a
+ * dict shares with another dict, or with a record that has fields but requires none, is not
+ * overlap, as the empty list isn't; it is a field-less record's only value, so that one counts.
+ */
+function relateDict(inferred: Type, declared: Type): TypeRelation {
+  if (inferred.kind !== ValueKind.OBJECT || declared.kind !== ValueKind.OBJECT) return "disjoint";
+  if (isPlainObject(declared)) return "fits";
+  if (isPlainObject(inferred)) return "narrower";
+  // Each key both sides may hold: whether either side requires it, and how its values relate.
+  let keys: [required: boolean, relation: TypeRelation][];
+  if (isDictType(inferred) && isDictType(declared)) {
+    keys = [[false, typeRelation(inferred.element, declared.element)]];
+  } else {
+    const [record, value] = isDictType(declared) ? [inferred, declared.element] : [declared, inferred.element!];
+    keys = [...record.fields!].map(([name, field]) => {
+      const relation = record === inferred ? typeRelation(field, value) : typeRelation(value, field);
+      const bothNone = relation === "disjoint" && acceptsNone(field) && acceptsNone(value);
+      return [record.required?.has(name) === true, bothNone ? "narrower" : relation];
+    });
+  }
+  if (keys.some(([required, relation]) => required && relation === "disjoint")) return "disjoint";
+  if (isDictType(declared) && keys.every(([, relation]) => relation === "fits")) return "fits";
+  if (keys.length > 0 && keys.every(([, relation]) => relation === "disjoint")) return "disjoint";
   return "narrower";
 }
 

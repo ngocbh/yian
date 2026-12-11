@@ -1,0 +1,35 @@
+# A dict fills a child's dict input only when its value type fits. Two dict types share only the
+# empty dict, which doesn't count, so `dict(str, str)` can never fill `dict(str, int)`.
+kind: load
+flow: |
+  id: p
+  name: p
+  input:
+    scores: !dict(str;str)
+  defs:
+    child:
+      input:
+        t: !dict(str;int)
+      nodes:
+        n:
+          kind: code
+          input:
+            t: ${input.t}
+          output: !int
+          code: return Object.keys(inputs["t"]).length
+      output: ${n.output}
+  nodes:
+    c:
+      kind: call
+      call: child
+      input:
+        t: ${input.scores}
+  output: ${c.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "call node 'c': binding 't' — child expects 'dict(str,int)', source is 'dict(str,str)'"
+      frames:
+      - label: flow.yaml
+        range: [22, 7, 23, 1]

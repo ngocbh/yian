@@ -106,6 +106,46 @@ test("a list template into a dict slot is disjoint, with no hint from its items"
   );
 });
 
+test("a template whose entry can't hold the dict's value type is disjoint", async () => {
+  const error = await loadErrorOf(codeFlow("!dict(str;int) {a: '${p.output}'}"));
+
+  expect(error.diagnostic.message).toBe(
+    "node 'c' input 'x': declared dict(str,int), but the value is " + '{"a":str}',
+  );
+});
+
+test("a template whose entries hold the dict's value type loads", async () => {
+  await loadConformanceFlow(codeFlow("!dict(str;float) {a: '${p.output}', b: 2}", { pOutput: "int" }));
+});
+
+test("a template entry that may be null loads into a dict whose values may be null", async () => {
+  await loadConformanceFlow(codeFlow("!dict(str;Optional(int)) {a: '${p.output}'}", { pOutput: "Optional(str)" }));
+});
+
+test("a record entry of a dict template missing a required field names it at its key", async () => {
+  const error = await loadErrorOf(codeFlow("!dict(str;Rec) {first: {a: '${p.output}'}}"));
+
+  expect(error.diagnostic.message).toBe(
+    "node 'c' input 'x': declared dict(str,Rec), but the value is " +
+      '{"first":{"a":str}} (missing required `n` at `x.first`)',
+  );
+});
+
+test.each(["list(file)", "dict(str, file)"])("a %s tagged Any is disjoint, since every value but the empty one holds a file", async (pOutput) => {
+  const error = await loadErrorOf(codeFlow("!Any ${p.output}", { pOutput }));
+
+  expect(error.diagnostic.message).toBe(`node 'c' input 'x': declared Any, but the value is ${pOutput.replace(" ", "")}`);
+});
+
+test("a record source bound to a dict names the entry's missing field at its key", async () => {
+  const error = await loadErrorOf(codeFlow("!dict(str;Rec) ${p.output}", { pOutput: "{first: {a: str}}" }));
+
+  expect(error.diagnostic.message).toBe(
+    "node 'c' input 'x': declared dict(str,Rec), but the value is " +
+      '{"first":{"a":str}} (missing required `n` at `x.first`)',
+  );
+});
+
 test("tagged template with a str reference into a float fails", async () => {
   const error = await loadErrorOf(codeFlow("!Buy {conviction: '${p.output}'}"));
 

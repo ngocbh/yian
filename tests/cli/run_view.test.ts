@@ -240,8 +240,8 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /**
  * A view of run r1 (`pick.yaml`) with `status` (a function of it, read at each draw), the `inboxes`
- * given and a fixed progress; each press is kept in `presses` and answered by `answer`, or as sent;
- * its open calls are `calls`.
+ * given, of which only the host sends to `hostOnly`, and a fixed progress; each press is kept in
+ * `presses` and answered by `answer`, or as sent; its open calls are `calls`.
  */
 function viewOf(
   status: ChildStatus | (() => ChildStatus),
@@ -249,6 +249,7 @@ function viewOf(
   answer: ((tool: string) => Pressed<ChildStatus | ChildInterrupt>) | null = null,
   out = COLOR,
   calls: readonly PendingCall[] = [],
+  hostOnly: readonly string[] = [],
 ) {
   const now = typeof status === "function" ? status : () => status;
   const reply = answer ?? (() => ({ result: now(), recorded: true, reason: null }));
@@ -258,6 +259,7 @@ function viewOf(
     id: "r1",
     name: "pick.yaml",
     inboxes,
+    hostOnly,
     status: now,
     progress: () => ({ lines: ["✓ choose [0s]"], earlier: 0 }),
     pendingCalls: () => {
@@ -394,29 +396,57 @@ describe("a run's view", () => {
     expect(presses.length).toBe(1);
   });
 
-  test("a refused press shows its reason, and one the chat didn't get says so", async () => {
+  test("a refused press shows its reason, and one the chat didn't get says so; a message not sent comes back to the box", async () => {
     const refused = { ...status, note: "inbox 'notes' is closed" };
     const answers: Pressed<ChildStatus>[] = [
       { result: refused, recorded: true, reason: null },
       { result: null, recorded: false, reason: "ended" },
       { result: status, recorded: false, reason: "busy" },
     ];
-    const { view, rows } = viewOf(status, ["notes"], () => answers.shift()!);
     const said: string[] = [];
     for (const text of ["one", "two", "/close"]) {
+      const { view, rows } = viewOf(status, ["notes"], () => answers.shift()!);
       view.key(typed(text));
       view.key(ENTER);
       if (text === "/close") view.key({ ...named("y"), str: "y", paste: false });
       await settle();
-      // What the press did, on the rows between the strip and the box.
+      // What the press did, on the rows between the strip and the box, and what the box holds.
       const drawn = rows();
-      said.push(drawn.slice(drawn.indexOf("inboxes  [notes]") + 1, -5).join(" "));
+      said.push(drawn.slice(drawn.indexOf("inboxes  [notes]") + 1, -5).join(" "), drawn.at(-4)!);
     }
     expect(said).toEqual([
       "inbox 'notes' is closed",
+      boxRow("> one"),
       "not sent: the chat has ended",
+      boxRow("> two"),
       "closed notes; the assistant isn't told: the chat's log stayed busy",
+      boxRow(">"),
     ]);
+  });
+
+  test("Enter on an inbox only the host sends to keeps the words and says so; Esc and /close still act on it", async () => {
+    const none: ChildInterrupt = { seq: null, nodes: [], calls: [], released: [], status: running, landed: true, taken: [] };
+    const answer = (tool: string) => ({ result: tool === "interrupt" ? none : running, recorded: true, reason: null });
+    const { view, presses, rows } = viewOf(running, ["notes", "said"], answer, PLAIN, [], ["notes"]);
+    expect(rows().at(-2)).toBe("  only the host sends here · tab picks · /close · /stop");
+    view.key(typed("stop that"));
+    view.key(ENTER);
+    expect(presses).toEqual([]);
+    expect(rows().slice(-6)).toEqual([
+      "only the host sends to notes: it can't tell who wrote this",
+      top("notes"),
+      boxRow("> stop that"),
+      BOTTOM,
+      "  only the host sends here · tab picks · /close · /stop",
+      "esc interrupts notes · ctrl-c goes back to the chat",
+    ]);
+    view.key(ESC);
+    expect(presses).toEqual([["interrupt", { run: "r1", inbox: "notes" }]]);
+    // The other inbox takes the words.
+    await settle();
+    view.key(TAB);
+    view.key(ENTER);
+    expect(presses.at(-1)).toEqual(["message", { run: "r1", inbox: "said", text: "stop that" }]);
   });
 
   test("/stop asks first: y stops the run, any other key keeps it", async () => {

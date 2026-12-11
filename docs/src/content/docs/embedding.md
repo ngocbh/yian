@@ -964,13 +964,14 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   with no `author` field, and a `{role: user, text}` record that holds other fields, that the type
   takes as it is, or that would nest past the limit once signed. A child can narrow, cast or widen
   a value before a prompt splices it in, so no declared type keeps a user message from an agent.
-  A `message` goes only to an inbox that can hold a `Message`: `Inbox(Message)`, `Inbox(Any)`,
-  or a union with `Message`, as a background call's notes do. Any other, such as an `Inbox(str)`,
-  would take the text with no author, and an agent steered by it would read the text as its own
-  user's, so the status's `note` refuses it as `unsigned_message` and the run gets nothing. Only
-  the host can send to such an inbox. The driver's own `answer`, `message`, `interrupt`,
-  `closeInbox`, `stop` and `approve` sign nothing and record no one: its `message` goes to an
-  `Inbox(Message)` as a user message with no author, and to any other inbox as is.
+  A `message` goes only to an inbox whose type takes it as that signed `Message`, such as
+  `Inbox(Message)`, `Inbox(Any)` or a union with `Message`. The status's `note` refuses any other,
+  such as an `Inbox(str)` or a record with no `author` field, as `unsigned_message`, and the run
+  gets nothing: as plain text, the words would reach an agent steered by the inbox as its own
+  user's. Only the host can send to such an inbox; `live()` lists them as each child's `hostOnly`.
+  The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve` sign
+  nothing and record no one: its `message` goes to an `Inbox(Message)` as a user message with no
+  author, and to any other inbox as is.
 - **Reach.** An owner acts on the runs it started, and every run they start, at any depth. Any
   other id is `no run '<id>'`.
 - **The group.** The model sees `<group>_status` and `<group>_wait`, which read a run's status, and

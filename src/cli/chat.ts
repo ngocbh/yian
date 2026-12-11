@@ -385,6 +385,7 @@ function runList(
           id: child.id,
           name: child.name,
           inboxes: child.inboxes,
+          hostOnly: child.hostOnly,
           status: () => runs.status(child.id),
           progress: () => progress.rows(scheduler.now()),
           pendingCalls: () => pendingCalls(child.status.log),

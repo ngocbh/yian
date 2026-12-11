@@ -378,6 +378,8 @@ export interface RunViewHost {
   readonly name: string;
   /** Its flow's inbox inputs, in the order declared (`LiveChild.inboxes`). */
   readonly inboxes: readonly string[];
+  /** Those of `inboxes` only the host can send to (`LiveChild.hostOnly`); none when absent. */
+  readonly hostOnly?: readonly string[];
   status(): ChildStatus;
   /** Its progress as `RunProgress.rows` gives it now. */
   progress(): { readonly lines: readonly string[]; readonly earlier: number };
@@ -508,7 +510,8 @@ function heldCard(
  * the run's inboxes, the questions it waits on and the tool calls it holds for approval, the one
  * picked in brackets (Tab and Shift-Tab pick), what the last press did, and a box named after it,
  * which keeps its text and pastes as the chat's does. Each key presses the assistant's tool as the
- * person, never the chat's own. Enter on an inbox sends the box's text as it is (`message`); on a
+ * person, never the chat's own. Enter on an inbox sends the box's text as it is (`message`), or
+ * keeps it there and says why when only the host sends to the inbox (`RunViewHost.hostOnly`); on a
  * question, answers it with the text as it is (`answer`), or for a form (an ask's `questions`) or
  * an agent's question with options opens the chat's question card in place of the box, which
  * Escape closes; on a held call, shows the call on a card in place of the box, as the run's log
@@ -762,7 +765,9 @@ export class RunView {
     const target = this.#target();
     if (target === null) return "/stop ends the run";
     const tab = this.#targets().length > 1 ? " · tab picks" : "";
-    if (target.kind === "inbox") return `enter sends${tab} · /close · /stop`;
+    if (target.kind === "inbox") {
+      return `${this.#hostOnly(target.inbox) ? "only the host sends here" : "enter sends"}${tab} · /close · /stop`;
+    }
     if (target.kind === "held") return `enter approves or refuses${tab} · /stop`;
     const asked = this.#asked(target);
     const enter = asked === null ? "enter answers" : asked.questions === null ? "enter opens the choices" : "enter opens the form";
@@ -846,9 +851,18 @@ export class RunView {
     if (target.kind === "held") return this.#decide(target, text);
     if (target.kind === "question" && this.#asked(target) !== null) return this.#open(target);
     if (command === "") return;
+    if (target.kind === "inbox" && this.#hostOnly(target.inbox)) {
+      const why = `only the host sends to ${oneLine(target.inbox)}: it can't tell who wrote this`;
+      return this.#say({ text: why, style: "yellow" });
+    }
     this.#editor.set("");
-    if (target.kind === "inbox") this.#press("message", { run, inbox: target.inbox, text }, `sent to ${target.inbox}`);
-    else this.#answer(target, text);
+    if (target.kind !== "inbox") return this.#answer(target, text);
+    this.#press("message", { run, inbox: target.inbox, text }, `sent to ${target.inbox}`, text);
+  }
+
+  /** Whether only the host can send to the run's inbox `inbox`, which can't hold a person's signed message. */
+  #hostOnly(inbox: string): boolean {
+    return this.#host.hostOnly?.includes(inbox) ?? false;
   }
 
   /** Press `answer` on `target` with `value`. */
@@ -944,7 +958,8 @@ export class RunView {
 
   /**
    * Press `tool` with `args`, and say what it did once it is done: `did`, unless the run's note says
-   * more. A press that ran nothing puts `back`, its words, back in an empty box.
+   * more. A press that ran nothing, or that the run refused (a note on its status), puts `back`, its
+   * words, back in an empty box.
    */
   #press<K extends keyof PressArguments>(tool: K, args: PressArguments[K], did: string, back = ""): void {
     this.#busy = true;
@@ -957,7 +972,8 @@ export class RunView {
       .then(
         (pressed) => {
           this.#say(this.#outcome(tool, args, pressed, did));
-          if (pressed.result === null) giveBack();
+          const refused = tool !== "interrupt" && (pressed.result as ChildStatus | null)?.note !== undefined;
+          if (pressed.result === null || refused) giveBack();
         },
         (error: unknown) => {
           this.#say({ text: `${PRESSING[tool].not}: ${error instanceof Error ? error.message : String(error)}`, style: "red" });

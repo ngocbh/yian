@@ -536,7 +536,7 @@ test(
     await settled(children, "r2");
     const waiting = await settled(children, "r1");
     // The finished one is gone; the one waiting on its question stays.
-    const listed = { id: "r1", name: "ask.yaml", since: expect.any(Number), status: waiting, inboxes: [] };
+    const listed = { id: "r1", name: "ask.yaml", since: expect.any(Number), status: waiting, inboxes: [], hostOnly: [] };
     expect(children.live()).toEqual([listed]);
     await children.answer("r1", `${CHAT}-r1/sure`, "yes");
     await settled(children, "r1", waiting.seq);
@@ -556,7 +556,7 @@ test(
 );
 
 test(
-  "live names the inbox inputs of each child's flow, in the order declared",
+  "live names the inbox inputs of each child's flow, in the order declared, and those only the host can send to",
   async () => {
     const children = childRuns();
     const text =
@@ -564,7 +564,7 @@ test(
       '  heard: {kind: call, call: take, input: {from: "${input.notes}", take: one}}\n' +
       '  told: {kind: call, call: take, input: {from: "${input.said}", take: one}}\noutput: ${input.who}\n';
     await chat(children).start(await flow(text), { who: "ada" });
-    expect(children.live().map((child) => child.inboxes)).toEqual([["said", "notes"]]);
+    expect(children.live().map((child) => [child.inboxes, child.hostOnly])).toEqual([[["said", "notes"], ["notes"]]]);
   },
   TIMEOUT,
 );
@@ -2606,15 +2606,35 @@ describe("steers", () => {
   );
 
   test(
+    "a sender's text that is no yian value is the run's to refuse at its text, where the inbox can hold the message",
+    async () => {
+      const children = childRuns();
+      const owner = chat(children);
+      const tools = childFlows(owner);
+      for (const type of ["Message", "str"]) {
+        await owner.start(await flow(LETTERS.replace("!Inbox(Message)", `!Inbox(${type})`)), {});
+      }
+      const notes: unknown[] = [];
+      for (const run of ["r1", "r2"]) {
+        await settled(children, run);
+        notes.push((await call(tools, "message", { run, inbox: "messages", text: "lone \ud800" }))["note"]);
+      }
+      expect(notes).toEqual([expect.stringContaining("at parts[0].text: text holding a lone surrogate"), unsignedSend("messages")]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a sender's message to an inbox that can hold a Message goes as one, signed, and to any other is refused",
     async () => {
       const children = childRuns();
       const owner = chat(children);
       const tools = childFlows(owner);
-      const types = ["Any", "Union(Message;Note)", "str", "list(str)", "Note"];
+      // `NoAuthor` overlaps `Message`, but holds no author: refused, never sent unsigned.
+      const types = ["Any", "Union(Message;Note)", "str", "list(str)", "Note", "NoAuthor"];
+      const typedefs = "typedefs:\n  Note: {role: str, text: str}\n  NoAuthor: {role: str, parts: list(object)}\n";
       for (const type of types) {
-        const typed = LETTERS.replace("!Inbox(Message)", `!Inbox(${type})`);
-        await owner.start(await flow(`typedefs:\n  Note: {role: str, text: str}\n${typed}`), {});
+        await owner.start(await flow(`${typedefs}${LETTERS.replace("!Inbox(Message)", `!Inbox(${type})`)}`), {});
       }
       const notes: unknown[] = [];
       const outputs: unknown[] = [];
@@ -2626,9 +2646,9 @@ describe("steers", () => {
         outputs.push((await settled(children, run, before)).output);
       }
       const refused = unsignedSend("messages");
-      expect(notes).toEqual([null, null, refused, refused, refused]);
+      expect(notes).toEqual([null, null, refused, refused, refused, refused]);
       const signed = { role: "user", author: "yian-chat", parts: [{ type: "text", text: "hi" }] };
-      expect(outputs).toEqual([[signed], [signed], [], [], []]);
+      expect(outputs).toEqual([[signed], [signed], [], [], [], []]);
     },
     TIMEOUT,
   );

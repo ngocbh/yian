@@ -112,7 +112,6 @@ import {
   PoolCommitRecord,
   recordTimeMs,
 } from "./runtime/log.ts";
-import { holdsMessages } from "./runtime/state.ts";
 import { seqList, wakeAt } from "./runtime/waits.ts";
 import type { Skill } from "./skills/catalog.ts";
 import { DEFAULT_PEOPLE } from "./tools/background.ts";
@@ -606,8 +605,13 @@ export interface LiveChild {
   /** When it started, on the children's clock. */
   readonly since: number;
   readonly status: ChildStatus;
-  /** The inputs of its flow that are inboxes, by name, in the order declared: what a person can message. */
+  /** The inputs of its flow that are inboxes, by name, in the order declared. */
   readonly inboxes: readonly string[];
+  /**
+   * Those of `inboxes` that can't hold a signed message, such as an `Inbox(str)`: only the host can
+   * send to them (`ChildFlows.message`), though a person can still interrupt or close them.
+   */
+  readonly hostOnly: readonly string[];
 }
 
 /** A `next` call waiting for a status numbered after `after`. */
@@ -1497,9 +1501,10 @@ export class ChildFlows {
   live(): LiveChild[] {
     return [...this.#children.values()]
       .filter((child) => this.#driving(child))
-      .map(({ id, name, since, status, flow }) => {
-        const inboxes = flow.input.filter((input) => isInboxType(input.contract?.type ?? null));
-        return { id, name, since, status, inboxes: inboxes.map((input) => input.name) };
+      .map(({ id, name, since, status, flow, owner }) => {
+        const inboxes = flow.input.flatMap((input) => (isInboxType(input.contract?.type ?? null) ? [input.name] : []));
+        const hostOnly = inboxes.filter((inbox) => !fits(inboxElement(flow, inbox)!, signedMessage(owner.label, "")));
+        return { id, name, since, status, inboxes, hostOnly };
       });
   }
 
@@ -1603,8 +1608,8 @@ export class ChildFlows {
 
   /**
    * Send `text` to child `id`'s inbox `inbox`. From `options.from`, it goes as a user message
-   * holding it, authored by the sender's label, and only to an inbox that can hold a `Message`
-   * (`holdsMessages`): the status's `note` refuses any other, such as an `Inbox(str)`, as
+   * holding it, authored by the sender's label (`signedMessage`), and only to an inbox whose type
+   * takes that message: the status's `note` refuses any other, such as an `Inbox(str)`, as
    * `unsigned_message`, since the text would reach an agent steered by it as its own user's. From
    * the host itself (no sender), it goes to an `Inbox(Message)` as a user message with no author,
    * and to any other inbox as is. Returns its status, and throws, as `answer` does. `options.key`
@@ -1614,17 +1619,18 @@ export class ChildFlows {
    */
   message(id: string, inbox: string, text: string, options: Sent & { key?: string | null } = {}): Promise<ChildStatus> {
     const child = this.#child(id);
-    const type = child.flow.input.find((input) => input.name === inbox)?.contract?.type ?? null;
-    const element = isInboxType(type) ? type!.element! : null;
+    const element = inboxElement(child.flow, inbox);
     const from = options.from ?? null;
     const parts = [{ type: "text", text }];
     const host = element !== null && typeEquals(element, MESSAGE) ? { role: "user", parts } : text;
-    const event = from === null ? host : { role: "user", author: from.label, parts };
+    const event = from === null ? host : signedMessage(from.label, text);
+    // An inbox the flow doesn't declare is the run's to refuse, and so is a text that is no yian
+    // value, at its text: for one, the type is checked against the message's shape alone.
+    const shape = from === null || text.isWellFormed() ? event : signedMessage(from.label, "");
+    const unsigned = from !== null && element !== null && !fits(element, shape);
     const note =
       `what you send is signed by you as a Message, and inbox ${reprText(inbox)} can't hold one: ` +
       "send only to an inbox that takes a Message";
-    // An inbox the flow doesn't declare is the run's to refuse.
-    const unsigned = from !== null && element !== null && !holdsMessages(element);
     const refusal = () => (unsigned ? { reason: "unsigned_message" as const, note } : null);
     const key = options.key ?? null;
     const sent = (log: string, delivery: DeliveryOptions) => send(log, inbox, event, { ...delivery, key });
@@ -3178,6 +3184,17 @@ function fits(type: Type, value: unknown): boolean {
 function isMessage(value: unknown): boolean {
   if (!isRecord(value) || !Array.isArray(value["parts"])) return false;
   return Object.keys(value).every((key) => MESSAGE.fields!.has(key)) && fits(MESSAGE, value);
+}
+
+/** The element type of `flow`'s inbox input `inbox`; `null` when the flow declares no such inbox. */
+function inboxElement(flow: ComposedFlow, inbox: string): Type | null {
+  const type = flow.input.find((input) => input.name === inbox)?.contract?.type ?? null;
+  return isInboxType(type) ? type!.element! : null;
+}
+
+/** The user message holding `text`, signed with `label`, that a sender's `message` sends. */
+function signedMessage(label: string, text: string): ValueRecord {
+  return { role: "user", author: label, parts: [{ type: "text", text }] };
 }
 
 /** The note refusing a value that signs a message at `path`. */

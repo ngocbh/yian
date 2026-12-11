@@ -137,8 +137,8 @@ next turn:
 id: queue
 name: queue
 input:
-  messages: !Inbox(str)         # steers the running reply
-  queued: !Inbox(str)           # waits for the next turn
+  messages: !Inbox(Message)     # steers the running reply
+  queued: !Inbox(Message)       # waits for the next turn
 nodes:
   chat:
     kind: loop
@@ -166,7 +166,8 @@ nodes:
         steer_inbox: ${input.messages}
         input:
           said: ${[e.event for e in heard.output.events]}
-        prompt: "Answer: ${said}"
+        prompt:
+          - ${said}
         output: !Optional(str)
     output:
       closed: ${heard.output.closed}

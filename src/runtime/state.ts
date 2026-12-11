@@ -1497,12 +1497,7 @@ export function inboxElementType(state: RunState, name: string): Type | null {
 /** Whether the START's inbox `name` can hold a `Message`, as a background call's notes are. */
 export function inboxHoldsMessages(state: RunState, name: string): boolean {
   const element = inboxElementType(state, name);
-  return element !== null && holdsMessages(element);
-}
-
-/** Whether an `Inbox(element)` can hold a `Message`: `Message`, `Any`, a union with `Message`, but not `str`. */
-export function holdsMessages(element: Type): boolean {
-  return typeRelation(builtinType("Message")!, element) !== "disjoint";
+  return element !== null && typeRelation(builtinType("Message")!, element) !== "disjoint";
 }
 
 /**

@@ -86,9 +86,12 @@ checks it at run time, `!int ${d.k}`. `keys(d)` gives a `list(str)`, `values(d)`
 
 `d["key"]` reads any key, such as `d["first-name"]`, as `d.k` does: an `Optional(V)`, null when
 the dict doesn't hold the key. `"key" in d` tests whether it does, and `len(d)` counts the keys.
-A key that is never text, as in `d[1]` or `1 in d`, is a load error, and so is a slice. These
-work on a dict you read by name: an input, a node's output, `item`, or a comprehension variable.
-Any other value, such as a call's result, follows a record's rules, so `d["a"]["b"]` is refused;
+A key must be text: `d[1]` and `1 in d` are load errors, and so is a slice. A key that is null
+when the run reads it fails the run, while `null in d` is false. These work on a dict you read
+by name (an input, a node's output, `item`, or a comprehension variable) whose type is declared a
+dict where it is bound. Narrowing doesn't make one: on an `Any` input that `isinstance(x, M)`
+narrows to a dict, `x["k"]` and `len(x)` are load errors; declare the input `!M` instead. Any
+other value, such as a call's result, follows a record's rules, so `d["a"]["b"]` is refused;
 write `d.a["b"]`.
 
 ## Records and typedefs

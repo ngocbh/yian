@@ -1792,7 +1792,7 @@ test("a case condition with deeply alternating and/or nesting loads quickly, its
 /** A flow whose CASE `route` routes on `when`, over a `dict(str, int)` input `d`. */
 function dictCaseFlow(when: string): string {
   return (
-    "id: dicts\nname: dicts\ntypedefs:\n  Rec: {a: int}\ninput:\n  d: !dict(str;int)\nnodes:\n" +
+    "id: dicts\nname: dicts\ntypedefs:\n  Rec: {a: int}\n  Scores: dict(str, int)\ninput:\n  d: !dict(str;int)\nnodes:\n" +
     `  route:\n    kind: case\n    cases:\n      - when: "${when}"\n        then: a\n    else: b\n` +
     "  a:\n    kind: code\n    code: |\n      return 1\n" +
     "  b:\n    kind: code\n    code: |\n      return 2\n" +
@@ -1806,4 +1806,11 @@ test("an isinstance on a dict input is judged, not skipped as open", () => {
       "value fits int",
   );
   expect(assembleText(dictCaseFlow("isinstance(input.d, Rec)")).flow.compiled.nodes.has("route")).toBe(true);
+});
+
+test("a negated isinstance naming a dict's own type is always true", () => {
+  expect(loadError(() => assembleText(dictCaseFlow("not isinstance(input.d, Scores)"))).message).toContain(
+    "`not isinstance(input.d, Scores)` can never be true: input.d is declared dict(str,int), so " +
+      "`isinstance(input.d, Scores)` is always true",
+  );
 });

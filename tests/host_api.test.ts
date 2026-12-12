@@ -51,12 +51,14 @@ import {
   type PendingCall,
   pendingCalls,
   release,
+  replayCompiledRunLog,
+  replayRunLog,
   RunBusyError,
   runFlow,
   send,
   withdraw,
 } from "../src/run.ts";
-import { JsonlRunLog, PoolCommitRecord, readRunLog, RunCancelledRecord } from "../src/runtime/log.ts";
+import { JsonlRunLog, MemoryRunLog, PoolCommitRecord, readRunLog, RunCancelledRecord } from "../src/runtime/log.ts";
 import { pending } from "../src/tools/context.ts";
 import type { AskRequest } from "../src/tools/registry.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
@@ -673,6 +675,18 @@ describe("a host can't pass a key or connection settings", () => {
       expect(readFileSync(log).equals(before)).toBe(true);
     });
   }
+
+  test("a replay refuses them however they are given", async () => {
+    const { log, flow } = await waitingChat();
+    const records = MemoryRunLog.fromRecords(readRunLog(log));
+    for (const [option, message] of Object.entries(OPTIONS)) {
+      for (const [way, options] of holding(option, {})) {
+        expect(() => replayRunLog(flow, records, options), way).toThrow(new RangeError(message));
+        expect(() => replayCompiledRunLog(flow.compiled, records, options), way).toThrow(new RangeError(message));
+      }
+    }
+    expect(replayRunLog(flow, records).runId).toBe(records.runId);
+  });
 
   test("a delivery to a running run refuses them too", async () => {
     const log = freshLog();

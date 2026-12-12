@@ -142,8 +142,7 @@ test.each([
 test("a whole record type declaring base_url beside provider azure names the value rule", () => {
   expect(message(flow("    llm_config: ${input.az}\n"))).toBe(
     "node 'chat' llm_config: its type declares `base_url`; llm_config.base_url can't come from a value: it " +
-      "decides where the key is sent, which stays with the host or `yian auth`; write the Azure resource " +
-      "endpoint as literal text",
+      "decides where the key is sent; write the Azure resource endpoint as literal text",
   );
 });
 

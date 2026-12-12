@@ -5290,6 +5290,7 @@ function collectStaticNodes(graph: Flow, path: readonly string[], found: [string
  * `allowUnstarted` as `replayCompiledRunLog`'s.
  *
  * @throws TypeError when `flow` isn't a `ComposedFlow`.
+ * @throws RangeError when `options` holds `apiKey` or `headers` (`refuseCredentials`).
  * @throws RangeError, and the other errors of `replayCompiledRunLog`.
  */
 export function replayRunLog(
@@ -5301,6 +5302,7 @@ export function replayRunLog(
   } = {},
 ): RunState {
   if (!(flow instanceof ComposedFlow)) throw new YianTypeError("replayRunLog expects a ComposedFlow");
+  refuseCredentials(options);
   return replayCompiledRunLog(flow.compiled, log, { ...options, resultContract: childSignature(flow).output });
 }
 
@@ -5316,7 +5318,7 @@ export function replayRunLog(
  *   the prefix is empty, an envelope isn't in canonical form or breaks the run id or the sequence,
  *   the first record isn't `RunStarted`, the flow fingerprint differs, a record isn't the exact
  *   next transition, or, without `allowUnstarted`, the log ends inside its run start (before the
- *   START inputs' commit).
+ *   START inputs' commit). Also when `options` holds `apiKey` or `headers` (`refuseCredentials`).
  * @throws DefaultsMismatchError when the run recorded `YIAN_*` values that differ from the ones in
  *   effect.
  */
@@ -5330,6 +5332,7 @@ export function replayCompiledRunLog(
   } = {},
 ): RunState {
   const { resultContract = null, onPrepared = null, allowUnstarted = false } = options;
+  refuseCredentials(options);
   const sourceRunId = log.runId;
   const sourceSequence = log.nextSequence;
   if (typeof sourceRunId !== "string" || sourceRunId === "") {

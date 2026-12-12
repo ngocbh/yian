@@ -73,6 +73,7 @@ import {
   type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
+import { credentialFieldError } from "./llm_clients/config.ts";
 import type { ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
@@ -309,7 +310,7 @@ export interface ChildFlowsOptions {
   /** The folder each child's run folder goes in. */
   logDir: string;
   env: Env;
-  /** The `--provider`/`--model` layer, possibly empty; `setLlmConfig` replaces it. */
+  /** The `--provider`/`--model` layer, possibly empty; `setLlmConfig` replaces it and checks both. */
   llmConfig: Readonly<Record<string, string>>;
   /** For tests: the model builder AGENT nodes use. */
   models?: ModelAccess | null;
@@ -1083,7 +1084,7 @@ function relaySender(person: string, owner: Owned): ChildSender {
 export class ChildFlows {
   readonly #options: ChildFlowsOptions;
   /** The provider and model layer the children started from now on get. */
-  #llmConfig: Readonly<Record<string, string>>;
+  #llmConfig: Readonly<Record<string, string>> = {};
   readonly #children = new Map<string, Child>();
   /**
    * By the run id of each child a start began and didn't fail, the child as an owner: its label,
@@ -1106,9 +1107,10 @@ export class ChildFlows {
   /** Aborted by `haltAll`: a dispose waits no longer. */
   readonly #halting = new AbortController();
 
+  /** @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does. */
   constructor(options: ChildFlowsOptions) {
     this.#options = options;
-    this.#llmConfig = options.llmConfig;
+    this.setLlmConfig(options.llmConfig);
   }
 
   /**
@@ -1313,8 +1315,14 @@ export class ChildFlows {
     return { ...(replies.length > 0 ? { replies } : {}), ...(notes.length > 0 ? { memory_notes: notes } : {}) };
   }
 
-  /** Give the children started from now on the provider and model layer `layer`. */
+  /**
+   * Give the children started from now on the provider and model layer `layer`.
+   *
+   * @throws {RangeError} When `layer` holds a credential or where one is sent (`credentialFieldError`).
+   */
   setLlmConfig(layer: Readonly<Record<string, string>>): void {
+    const credential = credentialFieldError(layer);
+    if (credential !== null) throw new YianRangeError(credential[1]);
     this.#llmConfig = layer;
   }
 

@@ -32,6 +32,7 @@ import {
 } from "../events.ts";
 import type { SseProtocol } from "../executor.ts";
 import type { SSEEvent } from "../framing.ts";
+import { hasOpenSchema } from "../json_schema.ts";
 import {
   checkJsonValue,
   copyJson,
@@ -889,7 +890,11 @@ function instructionText(message: Message, subscription: boolean): string {
   return texts.join("");
 }
 
-/** Render a tool as a Responses function tool; `strict` only when set. */
+/**
+ * Render a tool as a Responses function tool, with `strict` when set. An unset `strict` is sent as
+ * `false` for an open schema (`hasOpenSchema`): Responses would otherwise try strict mode, which
+ * can't hold one.
+ */
 function tool(spec: ToolSpec): JsonObject {
   const rendered: JsonObject = {
     type: "function",
@@ -898,7 +903,8 @@ function tool(spec: ToolSpec): JsonObject {
     // Copied so changing a body cannot change the spec it came from.
     parameters: copyJson(spec.parameters),
   };
-  if (spec.strict !== null) rendered["strict"] = spec.strict;
+  const strict = spec.strict ?? (hasOpenSchema(spec.parameters) ? false : null);
+  if (strict !== null) rendered["strict"] = strict;
   return rendered;
 }
 

@@ -3,8 +3,10 @@
  *
  * Each function reads a schema as `typeToSchema` emits it (or one written by hand) and returns
  * what a route sends: whether the schema has an open part, the forced tool LangChain builds from
- * it, or the schema rewritten for a provider's subset. None changes its input. Ints in a schema
- * are `bigint`s and floats numbers, so numbers are compared as JSON values, never across kinds.
+ * it, or the schema rewritten for a provider's subset. `planStructured` reads the open part to pick
+ * a structured call's route, and the Responses adapter to send a tool whose `strict` is unset with
+ * `strict: false`. None changes its input. Ints in a schema are `bigint`s and floats numbers, so
+ * numbers are compared as JSON values, never across kinds.
  * Some transforms are ported from the provider SDKs and langchain-core; each such function names
  * its source.
  */
@@ -20,9 +22,13 @@ import { copyJson, isPlainObject, put, ToolSpec } from "./messages.ts";
  * `additionalProperties` key is closed.
  *
  * These are the shapes `typeToSchema` emits for an `object`, a dict, `Any` or an elementless-list
- * output; strict structured-output modes reject them, or close a dict to `{}`. It reads the root
- * and the subschemas under `items`, the `properties` and `$defs` maps, and the `anyOf`, `oneOf` and
- * `allOf` lists; other keywords (`prefixItems`, `not`) are not inspected.
+ * output or tool argument; strict structured-output modes reject them, or close a dict to `{}`.
+ * `planStructured` reads it to choose a non-strict route, and the Responses adapter to send a tool
+ * whose `strict` is unset with `strict: false`. It reads the root and the subschemas under
+ * `items`, the `properties` and `$defs` maps, and the `anyOf`, `oneOf` and `allOf` lists; other
+ * keywords (`prefixItems`, `not`, `patternProperties`, `definitions`) are not inspected. So an
+ * open schema written another way, such as `{type: "object"}` or a `{title}`-only subschema, reads
+ * as closed.
  *
  * @param schema The JSON schema; it is only read.
  * @returns `true` when it has an open part; `false` when it has none or is not an object.

@@ -27,6 +27,7 @@ import {
   pendingCalls,
   release,
   runFlow,
+  send,
 } from "../../src/run.ts";
 import { pending, type ToolContext } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
@@ -517,6 +518,57 @@ test(
     expect(nodesOf(log, "tools_listed")).toEqual(["worker", "later"]);
     await expectRebuilt(log);
     for (const server of [v1, v2]) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test(
+  "an agent waiting on a held call keeps the tools it was offered after another agent lists a new version",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_resume_held
+name: mcp_resume_held
+llm_config: {provider: openai, model: test-model}
+input:
+  m: !Inbox(str)
+nodes:
+  worker: {kind: agent, prompt: go, tools: [fake]}
+  heard:
+    kind: call
+    call: take
+    input:
+      from: \${input.m}
+  other: {kind: agent, prompt: go, runs_after: [heard], tools: [fake]}
+output: \${worker.output}
+`);
+    const at = (version: string, ...tools: string[]) => mcpServer({ ...namedOptions(...tools), label: "fake", version });
+    const servers = [at("v1", "echo", "old"), at("v2", "echo", "new"), at("v2", "echo", "new")] as const;
+    const toolsOf = (model: ScriptedModel) => model.requests.map((request) => request.tools.map((spec) => spec.name));
+    const held = new ScriptedModel([calling(["fake_echo", {}])]);
+    const waiting = await run(flow, {}, gated({ log, tools: { fake: servers[0] }, models: serving(held) }, () => pending()));
+    expect([waiting.failure, waiting.status]).toEqual([null, "waiting"]);
+
+    // `other` lists the new version while `worker` still waits.
+    await send(log, "m", "go", { env: hostEnv(dir) });
+    const other = new ScriptedModel([calling(["fake_new", {}]), answer()]);
+    const listed = await resume(flow, gated({ log, tools: { fake: servers[1] }, models: serving(other) }, () => undefined));
+    expect([listed.failure, listed.status]).toEqual([null, "waiting"]);
+    expect(toolsOf(other)).toEqual([["fake_echo", "fake_new"], ["fake_echo", "fake_new"]]);
+
+    await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
+    const model = new ScriptedModel([calling(["fake_old", {}]), answer()]);
+    const resumed = await resume(flow, gated({ log, tools: { fake: servers[2] }, models: serving(model) }, () => undefined));
+    expect([resumed.failure, resumed.status]).toEqual([null, "succeeded"]);
+    expect(toolsOf(model)).toEqual([["fake_echo", "fake_old"], ["fake_echo", "fake_old"]]);
+    expect(stepsOf(log, "tool_result").map((step) => step["output"])).toEqual([
+      "new ran",
+      "echo ran",
+      "MCP server 'fake' doesn't offer the tool 'old' now",
+    ]);
+    expect(nodesOf(log, "tools_offered")).toEqual(["worker", "other"]);
+    await expectRebuilt(log);
+    for (const server of servers) await expectClosed(server);
   },
   SLOW,
 );

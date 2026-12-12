@@ -1115,7 +1115,7 @@ test(
 
 /**
  * Each JSON record of the log at `log` without the host-only fields that may name a server's
- * command path or cwd: `mcp_unavailable`'s `error`, a `tool_result`'s `detail`, a TOOL node's
+ * command path or cwd: a `tools_offered` `left_out` entry's `error`, a `tool_result`'s `detail`, a TOOL node's
  * failed attempt's `error.message`, and a node failure's `message` with its `traceback`, whose
  * first line is that message.
  */

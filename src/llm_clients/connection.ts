@@ -11,14 +11,19 @@
  * internal, never a YAML option, and never contains a token, API key or header value; its keys
  * are snake_case because it goes into run logs, which spell keys that way.
  *
+ * Named connections: `envConnections` reads the environment's `env:` connections,
+ * `connectionView` joins them with a `ConnectionStore`'s as of now, and `resolveRequested`
+ * resolves the connection name and model an agent start requests against a view.
+ *
  * The `YIAN_*` limits, such as `YIAN_MAX_BASE_URL_CHARS`, come through `defaults.ts`'s `current()`;
  * everything else is read only through the `env` parameter (default `processEnv`), one variable
  * at a time: `YIAN_DEFAULT_PROVIDER`, `YIAN_DEFAULT_MODEL`, `OPENAI_BASE_URL` and `OPENAI_API_KEY`
  * for the snapshot and OpenAI's credentials; `YIAN_DEFAULT_EMBEDDING` for `defaultEmbedding`; for
  * `callCredentials`, each provider's key variables (`apiKeyEnvNames`, so `GEMINI_API_KEY` after
  * Google's), `AZURE_OPENAI_AD_TOKEN` for Azure and `OLLAMA_BASE_URL` for Ollama; and, through
- * `AuthStore`, `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path. An empty value
- * counts as unset.
+ * `AuthStore`, `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path; for the named
+ * connections, the variables of `ENV_CONNECTION_VARIABLES` and `PROVIDER_BASE_URL_ENV`,
+ * `YIAN_DEFAULT_CONNECTION` and `YIAN_DEFAULT_MODEL`. An empty value counts as unset.
  */
 
 import { createHash } from "node:crypto";
@@ -29,20 +34,23 @@ import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import { BasicAuth } from "../llm/auth.ts";
 import type { EmbeddingModel } from "../llm/embeddings.ts";
 import { scrubError } from "../llm/errors.ts";
-import type { Scheduler } from "../platform.ts";
+import { LOOPBACK_HOSTS, type Scheduler } from "../platform.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { isList, isRecord, valueRepr } from "../typesys/values.ts";
-import { apiKeyEnvNames } from "./api_key_env.ts";
+import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES, PROVIDER_BASE_URL_ENV } from "./api_key_env.ts";
 import {
   ApiKeyCredentials,
   AuthError,
+  checkRequestedName,
   type Credentials,
+  isUsableConnection,
   isUsableLogin,
   type OAuthCredentials,
   type ProviderSelection,
+  type SavedConnection,
 } from "./auth/common.ts";
 import { OpenAIAuth } from "./auth/openai.ts";
-import { AuthStore, StorageError } from "./auth/store.ts";
+import { AuthStore, type ConnectionStore, StorageError } from "./auth/store.ts";
 import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
@@ -57,7 +65,13 @@ import {
   validateEndpoint,
 } from "./config.ts";
 import { validateHeaderName, validateOrganization } from "./connection_settings.ts";
-import { OPENAI_API_ENDPOINT, OPENAI_COMPATIBLE, SUBSCRIPTION_ENDPOINT } from "./endpoints.ts";
+import {
+  defaultEndpoint,
+  OLLAMA_ENDPOINT,
+  OPENAI_API_ENDPOINT,
+  OPENAI_COMPATIBLE,
+  SUBSCRIPTION_ENDPOINT,
+} from "./endpoints.ts";
 import { blockSchema, checkBlock, type Issue } from "./provider_blocks.ts";
 import { redactKeys } from "./redact.ts";
 
@@ -1399,4 +1413,296 @@ export function scrubCallCredentials<T>(
     // Scrubbing is best effort; the provider error must survive it.
     return error;
   }
+}
+
+// Named connections: the environment's, and a view of them with a store's, which a run resolves
+// a requested connection name against.
+
+/**
+ * A read-only connection the environment gives, named `env:<VAR>`: a set provider key variable,
+ * Azure's AD token, or a keyless local server's URL variable (`ENV_CONNECTION_VARIABLES`).
+ *
+ * `id` is `env_` and 32 hex digits (`envConnectionId`). `endpoint` is where its calls go: the
+ * provider's base-URL variable (`PROVIDER_BASE_URL_ENV`) when set, else its built-in endpoint,
+ * never with credentials. It has no organization, project, headers or default model. Its secret
+ * stays in the environment.
+ */
+export interface EnvConnection {
+  readonly name: string;
+  readonly id: string;
+  readonly provider: string;
+  readonly method: "api_key" | "ad_token" | "none";
+  readonly endpoint: string;
+  readonly organization: null;
+  readonly project: null;
+  readonly headerNames: readonly string[];
+  readonly model: null;
+}
+
+/** A connection a run can bind: a saved one, or the environment's. */
+export type NamedConnection = SavedConnection | EnvConnection;
+
+/** The environment's connections, read once. */
+export interface EnvConnections {
+  /** The usable ones by name, in `ENV_CONNECTION_VARIABLES` order. */
+  readonly connections: ReadonlyMap<string, EnvConnection>;
+  /** Why each one whose variables are set but can't be used is refused, by name: it names variables, never values. */
+  readonly refused: ReadonlyMap<string, string>;
+}
+
+/**
+ * Return the id of the environment connection read from `variable`: `env_` and the first 32 hex
+ * digits of the sha256 of the variable, the endpoint and the secret (a keyless one's URL as
+ * written, credentials included), so it changes when any of them does.
+ */
+export function envConnectionId(variable: string, endpoint: string, secret: string): string {
+  const text = `yian env connection\0${variable}\0${endpoint}\0${secret}`;
+  return `env_${createHash("sha256").update(text, "utf8").digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * Return the endpoint the environment connections of `provider` read with a secret go to: its
+ * base-URL variable when set, else its built-in endpoint. Throws `RangeError` naming the variable,
+ * never its value, if the URL can't carry a secret (`validateEndpoint`; Azure's also
+ * `validateBaseUrl`), or Azure's is unset.
+ */
+function keyedEndpoint(provider: string, env: Env): string {
+  const variable = PROVIDER_BASE_URL_ENV[provider];
+  const value = variable === undefined ? null : env(variable) || null;
+  if (value === null) {
+    const builtIn = defaultEndpoint(provider, "api_key");
+    if (builtIn !== null) return builtIn;
+    throw new YianRangeError(
+      `set ${variable} to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)`,
+    );
+  }
+  return checkedUrl(variable!, () => (provider === "azure" ? validateBaseUrl(value) : validateEndpoint(value)));
+}
+
+/** Return what `check` returns; a `RangeError` it throws is rethrown as `variable`'s. */
+function checkedUrl(variable: string, check: () => string): string {
+  try {
+    return check();
+  } catch (error) {
+    if (error instanceof RangeError) throw new YianRangeError(error.message.replace(/^base_url\b/, variable));
+    throw error;
+  }
+}
+
+// A URL whose authority holds a user name or password, with or without its scheme.
+const USERINFO = /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/)?[^/?#]*@/;
+
+/** Whether `url`, a lowercase `scheme://host...`, uses https or goes to a loopback host. */
+function secureOrLoopback(url: string): boolean {
+  const [, scheme, host = ""] = /^([a-z]+):\/\/(\[[^\]]*\]|[^:/]*)/.exec(url) ?? [];
+  return scheme === "https" || LOOPBACK_HOSTS.includes(host.replace(/^\[(.*)\]$/, "$1"));
+}
+
+/**
+ * Return the keyless environment connection of `provider` read from `variable`'s URL, set or not,
+ * as `[endpoint, url]`: `url` as written, credentials included, else the built-in one. Ollama's
+ * URL is read as `splitOllamaBaseUrl` reads it, and its credentials leave the endpoint; with a
+ * user name or password, it must use https or go to loopback. Throws `RangeError` naming the
+ * variable, never its value, if the URL is invalid.
+ */
+function keylessEndpoint(provider: string, variable: string, env: Env): [endpoint: string, url: string] {
+  const value = env(variable) || null;
+  if (provider === "ollama") {
+    if (value === null) return [OLLAMA_ENDPOINT, OLLAMA_ENDPOINT];
+    const [endpoint] = splitOllamaBaseUrl(value);
+    // Credentials go only where a key may: over https, or plain http to loopback.
+    if (USERINFO.test(value) && !secureOrLoopback(endpoint)) {
+      throw new YianRangeError(
+        `${variable} with a user name or password must use https; http is allowed only for localhost, ` +
+          "127.0.0.1, and ::1",
+      );
+    }
+    return [endpoint, value];
+  }
+  if (value === null) return [defaultEndpoint(provider, "none")!, defaultEndpoint(provider, "none")!];
+  // No secret goes there, so plain http may name any host; credentials never show.
+  return [checkedUrl(variable, () => validateEndpoint(value, { plainHttp: true })), value];
+}
+
+/**
+ * Read the environment's connections from `env`: `env:<VAR>` for each set provider key variable
+ * and Azure AD token, at its provider's endpoint, and the keyless Ollama and vLLM servers, whose
+ * connections exist with their URL variable unset (vLLM's only while `VLLM_API_KEY` is unset).
+ * Only the variables of `ENV_CONNECTION_VARIABLES` count, and an empty value is unset.
+ *
+ * A connection whose variables are set but can't be used is refused, not dropped: a key or token
+ * beside a URL that isn't `https` (or `http` to loopback), or carries credentials, a query or a
+ * fragment; Azure's without `AZURE_OPENAI_ENDPOINT`; an invalid keyless URL, or an Ollama URL with
+ * a user name or password over plain `http` to another host.
+ *
+ * @throws {Error} `ENV_CONNECTION_VARIABLES` holds a variable twice, which no environment can fix.
+ */
+export function envConnections(env: Env = processEnv): EnvConnections {
+  const connections = new Map<string, EnvConnection>();
+  const refused = new Map<string, string>();
+  // Providers with a key set, whose keyless server connection then goes.
+  const keyed = new Set<string>();
+  const seen = new Set<string>();
+  for (const { variable, provider, method } of ENV_CONNECTION_VARIABLES) {
+    const name = `env:${variable}`;
+    // Refused rather than one read overwriting another.
+    if (seen.has(name)) throw new Error(`Two environment connections are read from ${variable}`);
+    seen.add(name);
+    const secret = method === "none" ? null : env(variable) || null;
+    if (method === "none" ? keyed.has(provider) : secret === null) continue;
+    if (method === "api_key") keyed.add(provider);
+    try {
+      const [endpoint, hashed] =
+        secret === null ? keylessEndpoint(provider, variable, env) : [keyedEndpoint(provider, env), secret];
+      const id = envConnectionId(variable, endpoint, hashed);
+      const fields = { organization: null, project: null, headerNames: Object.freeze([]), model: null };
+      connections.set(name, Object.freeze({ name, id, provider, method, endpoint, ...fields }));
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      refused.set(name, `The environment connection ${name} can't be used: ${error.message}`);
+    }
+  }
+  return { connections, refused };
+}
+
+/**
+ * The connections a run can bind now, read once: a store's and the environment's, as the host's
+ * allow-list leaves them. Every method is synchronous, so a caller can check and record a binding
+ * with no wait between.
+ */
+export interface ConnectionView {
+  /**
+   * The connection `name` names, saved or `env:`; `null` when there is none, the allow-list leaves
+   * it out, or this yian can't run it (`isUsableConnection`). Throws `RangeError` with the reason for
+   * an allowed `env:` connection whose variables are refused.
+   */
+  byName(name: string): NamedConnection | null;
+  /** The connection with `id`, under its current name, which the allow-list must hold; `null` otherwise. */
+  byId(id: string): NamedConnection | null;
+  /**
+   * The name a call of `provider` requests when it names no connection: the store's default of
+   * that provider, else its first set key variable's `env:` connection (`apiKeyEnvNames` order),
+   * else its keyless local server's; `null` if none. The name may resolve to nothing in `byName`.
+   */
+  providerDefault(provider: string): string | null;
+  /**
+   * The name a call requests when it names neither a connection nor a provider:
+   * `YIAN_DEFAULT_CONNECTION`, else the store's default; `null` if neither. Throws `RangeError`,
+   * never echoing the value, if `YIAN_DEFAULT_CONNECTION` isn't a name a run can request.
+   */
+  overallDefault(): string | null;
+  /** `YIAN_DEFAULT_MODEL`: the model of a call whose layers and connection set none; `null` if unset. */
+  readonly defaultModel: string | null;
+}
+
+/**
+ * Return the view of `store`'s connections (none with `false`) and `env`'s environment
+ * connections, as of now.
+ *
+ * A saved connection this yian can't run (`isUsableConnection`) is left out, as if absent, while
+ * the defaults naming it stay: a call that requests it, by name or by a default, resolves to no
+ * connection rather than to another. With `allow`, only the connections whose current names it
+ * lists are there; `null` or absent allows all. Throws `RangeError` if `allow` isn't a list of
+ * names a run can request, and the store's errors (`AuthError`) if it can't be read.
+ */
+export function connectionView(
+  store: ConnectionStore | false,
+  env: Env = processEnv,
+  options: { allow?: readonly string[] | null } = {},
+): ConnectionView {
+  const allow = options.allow ?? null;
+  if (allow !== null && !Array.isArray(allow)) throw new YianRangeError("allow must be a list of connection names");
+  const allowed = allow === null ? null : new Set(allow.map((name) => allowedName(name)));
+  const state = store === false ? null : store.read();
+  const environment = envConnections(env);
+  const byName = new Map<string, NamedConnection>();
+  for (const connection of state?.connections ?? []) {
+    if (isUsableConnection(connection)) byName.set(connection.name, connection);
+  }
+  for (const [name, connection] of environment.connections) byName.set(name, connection);
+  const byId = new Map(Array.from(byName.values(), (connection) => [connection.id, connection]));
+  // Read through a map: the store's provider defaults are a record any provider name may index.
+  const providerDefaults = new Map(Object.entries(state?.providerDefaults ?? {}));
+  const envDefault = env("YIAN_DEFAULT_CONNECTION") || null;
+  const visible = (connection: NamedConnection | undefined) =>
+    connection === undefined || (allowed !== null && !allowed.has(connection.name)) ? null : connection;
+  return Object.freeze({
+    byName(name: string): NamedConnection | null {
+      const refusal = environment.refused.get(name);
+      if (refusal !== undefined && (allowed === null || allowed.has(name))) throw new YianRangeError(refusal);
+      return visible(byName.get(name));
+    },
+    byId(id: string): NamedConnection | null {
+      return visible(byId.get(id));
+    },
+    providerDefault(provider: string): string | null {
+      const saved = providerDefaults.get(provider);
+      if (saved !== undefined) return saved;
+      for (const { variable, provider: owner, method } of ENV_CONNECTION_VARIABLES) {
+        const name = `env:${variable}`;
+        // An AD token is never a default: a call names it.
+        if (owner !== provider || method === "ad_token") continue;
+        if (environment.connections.has(name) || environment.refused.has(name)) return name;
+      }
+      return null;
+    },
+    overallDefault(): string | null {
+      if (envDefault === null) return state?.default ?? null;
+      try {
+        return checkRequestedName(envDefault);
+      } catch (error) {
+        if (error instanceof RangeError) throw new YianRangeError(`Invalid YIAN_DEFAULT_CONNECTION: ${error.message}`);
+        throw error;
+      }
+    },
+    defaultModel: env("YIAN_DEFAULT_MODEL") || null,
+  });
+}
+
+/** Return `name` if an allow-list may hold it; throw `RangeError` otherwise, never echoing it. */
+function allowedName(name: unknown): string {
+  try {
+    return checkRequestedName(name);
+  } catch (error) {
+    if (error instanceof RangeError) throw new YianRangeError(`allow lists connection names: ${error.message}`);
+    throw error;
+  }
+}
+
+/** What an agent start requests, resolved against a view. */
+export interface RequestedConnection {
+  /** The requested name, which a run's connection table is keyed by. */
+  readonly name: string;
+  /** The connection the name gives in the view now; `null` when it gives none. */
+  readonly connection: NamedConnection | null;
+  /** The connection's provider, else the layers'; a caller checks a layer's `provider` against the connection's. */
+  readonly provider: string | null;
+  /** The layers' model, else the connection's default, else `YIAN_DEFAULT_MODEL`; `null` if none. */
+  readonly model: string | null;
+}
+
+/**
+ * Resolve the connection a start whose layers set `layers` requests, in `view`: its `connection`
+ * when set; else, with a `provider`, that provider's default (`providerDefault`); else the overall
+ * default (`overallDefault`). Return `null` when none applies. Synchronous, as the view is.
+ *
+ * @throws {RangeError} `layers.connection` isn't a name a run can request (never echoed), the
+ *   name gives a refused `env:` connection, or `YIAN_DEFAULT_CONNECTION` is invalid.
+ */
+export function resolveRequested(
+  view: ConnectionView,
+  layers: { connection?: string | null; provider?: string | null; model?: string | null },
+): RequestedConnection | null {
+  const provider = layers.provider ?? null;
+  let name: string | null;
+  if (layers.connection !== undefined && layers.connection !== null) name = checkRequestedName(layers.connection);
+  else name = provider === null ? view.overallDefault() : view.providerDefault(provider);
+  if (name === null) return null;
+  const connection = view.byName(name);
+  return Object.freeze({
+    name,
+    connection,
+    provider: connection?.provider ?? provider,
+    model: layers.model ?? connection?.model ?? view.defaultModel,
+  });
 }

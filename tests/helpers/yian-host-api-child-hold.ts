@@ -57,8 +57,9 @@ export function processChatFlow(): ComposedFlow {
   );
 }
 
-/** The environment both processes run with: no `YIAN_*` values. */
-export const processEnv = (): undefined => undefined;
+/** The environment both processes run with: the test's auth store, and nothing else. */
+export const processEnv = (name: string): string | undefined =>
+  name === "YIAN_AUTH_FILE" ? process.env.YIAN_AUTH_FILE : undefined;
 
 /** Write `locked`, then wait for one stdin line, then stop reading stdin. */
 function holdUntilLine(): Promise<string> {

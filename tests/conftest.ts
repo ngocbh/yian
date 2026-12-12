@@ -11,7 +11,8 @@
  * environment as the baseline. Before each test, `process.env` is put back to the baseline, with
  * `YIAN_AUTH_FILE` at `auth.json` (not created) and `HOME` at `home/`, both in a fresh dir inside
  * one per-process `yian-test-*` dir, and the cached defaults are dropped, so the next `current()`
- * reads the built-in ones.
+ * reads the built-in ones. `os.userInfo()` gives that `HOME` as the account's home too, which
+ * `homeDir` uses for an environment without `HOME`, so no test opens a developer's auth store.
  *
  * Node also loads `--import` preloads in each worker thread, such as a CODE body's, which shares
  * the test's environment; there this module does nothing, since a reset would change the
@@ -20,7 +21,7 @@
  */
 
 import fs from "node:fs";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { isMainThread } from "node:worker_threads";
@@ -46,6 +47,8 @@ const BASELINE: Readonly<Record<string, string | undefined>> = { ...process.env 
 
 /** The per-process parent of the tests' dirs, made on first use. */
 let root: string | undefined;
+/** The current test's home. */
+let home = "";
 
 /**
  * Put `process.env` back to the baseline, with a fresh empty auth store and home, and drop the
@@ -60,9 +63,10 @@ function isolate(): void {
   // parent.
   root ??= fs.mkdtempSync(join(tmpdir(), "yian-test-"));
   const dir = fs.mkdtempSync(join(root, "test-"));
-  fs.mkdirSync(join(dir, "home"));
+  home = join(dir, "home");
+  fs.mkdirSync(home);
   process.env.YIAN_AUTH_FILE = join(dir, "auth.json");
-  process.env.HOME = join(dir, "home");
+  process.env.HOME = home;
   forget();
 }
 
@@ -80,6 +84,8 @@ function removeRoot(): void {
 // so there removal waits for `exit`.
 // A killed run, or a Bun run stopped by `--bail` (which runs neither hook), leaves that one dir.
 if (isMainThread) {
+  const { userInfo } = os;
+  os.userInfo = (() => ({ ...userInfo(), homedir: home })) as typeof userInfo;
   // A full run's dirs can take longer to remove than Bun's default 5 s hook timeout.
   if (runtime === "bun") afterAll(removeRoot, 600_000);
   else process.on("exit", removeRoot);

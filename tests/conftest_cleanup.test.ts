@@ -1,8 +1,8 @@
 /**
  * The preload's temp dirs and environment: a run puts every test's dir inside one `yian-test-*`
  * dir under `$TMPDIR`, a test file's own `afterAll` still sees its test's home, and the run
- * removes that dir when it ends; a test never sees the developer's provider credentials. A fixture
- * file runs in a child of the same runtime with the preload and its own `TMPDIR`.
+ * removes that dir when it ends; a test never sees the developer's provider credentials or home. A
+ * fixture file runs in a child of the same runtime with the preload and its own `TMPDIR`.
  */
 
 import { expect, test } from "bun:test";
@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import process from "node:process";
 
-import { runtime } from "../src/platform.ts";
+import { homeDir, runtime } from "../src/platform.ts";
 
 const FIXTURE = `import { afterAll, test } from "bun:test";
 import fs from "node:fs";
@@ -74,6 +74,12 @@ test("a run keeps its tests' dirs in one yian-test dir and removes it at the end
     fs.rmSync(work, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("an environment without HOME finds the test's home, not the account's", () => {
+  const home = process.env.HOME!;
+  expect(home.split(sep).at(-3)).toStartWith("yian-test-");
+  for (const value of [undefined, ""]) expect(homeDir(() => value)).toBe(home);
+});
 
 // The variables the conformance runner strips too, and Azure's AD token.
 const CREDENTIALS = {

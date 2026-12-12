@@ -33,7 +33,10 @@ const live = new LiveChannel();
 const model = new GatedModel({ a: ["a0", "a1", "a2"], b: ["b0", "b1"] });
 let sent = 0;
 live.subscribe((frame) => void (frame.type !== "start" && frame.type !== "end" && sent++));
-const env = (): undefined => undefined;
+// The test's auth store and nothing else: this process doesn't load the preload, so without it yian
+// would read the one in the account's home.
+const env = (name: string): string | undefined =>
+  name === "YIAN_AUTH_FILE" ? process.env.YIAN_AUTH_FILE : undefined;
 const run = runFlow(await loadFlow(MAP_AGENTS), { topics: ["a", "b"] }, {
   log: log!,
   env,

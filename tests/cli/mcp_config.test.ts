@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -63,7 +63,7 @@ test("user config is under the home yian directory", () => {
 });
 
 test.each<Record<string, string>>([{}, { HOME: "" }])("userMcpConfig falls back to the account's home (%j)", (vars) => {
-  expect(userMcpConfig(envOf(vars))).toBe(join(userInfo().homedir, ".yian", "mcp.json"));
+  expect(userMcpConfig(envOf(vars))).toBe(join(os.userInfo().homedir, ".yian", "mcp.json"));
 });
 
 describe.skipIf(process.platform === "win32")("the user config's owner and mode", () => {

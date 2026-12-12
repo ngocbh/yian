@@ -847,7 +847,8 @@ function confineBun(root: string, guard: ImportGuard): void {
 
 /**
  * @internal Return the user's home directory: `HOME` from `env` when set and non-empty, else the
- * account's home directory (`os.userInfo().homedir`), which throws when the account has none.
+ * account's home directory (`os.userInfo().homedir`), which throws when the account has none. On Bun
+ * that is the `HOME` the process started with, when it had one, so an `env` without `HOME` finds that.
  */
 export function homeDir(env: Env): string {
   return env("HOME") || os.userInfo().homedir;

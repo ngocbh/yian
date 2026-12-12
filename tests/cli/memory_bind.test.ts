@@ -4,6 +4,7 @@
  * `--memory NAME=PATH`; and memory inputs refused as values. Runs go through `main`, with `HOME`
  * a temporary folder.
  */
+import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   existsSync,
@@ -35,6 +36,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import type { Embed } from "../../src/llm/embeddings.ts";
 import type { FileMemory } from "../../src/memory/file.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
+import { runtime } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
 import { foreignHotJournal, foreignWal } from "../helpers/memory_fakes.ts";
 import { loadSchema, type Schema, validate } from "../helpers/schema.ts";
@@ -328,6 +330,22 @@ describe("--memory", () => {
     const flag = `lessons=${account}`;
     const unknown = await yian(["run", flow, "--quiet", "--memory", flag], {}, { accountHome: () => null });
     expect(unknown.code, unknown.stderr).toBe(0);
+  });
+
+  test("accountHome is the account's own home on both runtimes, whatever HOME the process starts with", () => {
+    const source = JSON.stringify(new URL("../../src/cli/memory_bind.ts", import.meta.url).href);
+    const flags = runtime === "bun" ? ["--no-install"] : ["--input-type=module"];
+    const shown = (script: string, env: Record<string, string>) => {
+      const child = spawnSync(process.execPath, [...flags, "-e", script], { env, encoding: "utf8", timeout: 20_000 });
+      expect(child.stderr).toBe("");
+      return child.stdout.trim();
+    };
+    // Without `HOME`, both runtimes ask the system.
+    const own = shown('import { userInfo } from "node:os"; console.log(userInfo().homedir);', {});
+    expect(own).toStartWith("/");
+    expect(own).not.toBe(home);
+    const script = `const { accountHome } = await import(${source}); console.log(accountHome());`;
+    expect(shown(script, { HOME: home })).toBe(own);
   });
 
   test("a flag naming no memory input, a .db for a FileMemory, a repeat or a bad form is a usage error", async () => {

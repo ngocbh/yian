@@ -170,6 +170,7 @@ const ALLOWED: Record<string, string> = {
   "tools/mcp.ts: MAX_PAGES": "tool-list pages read from an MCP server, as the SDK's cap",
   "tools/mcp.ts: TERMINATE_SESSION_MS": "wait for an HTTP MCP server to end its session on close",
   "tools/types.ts: MAX_NODES": "schema nodes one tool-type translation visits; past it the schema is unchecked, which only widens",
+  "cli/memory_bind.ts: ENTRY_TIMEOUT_MS": "wait for the system to look up the account's entry",
   "platform.ts: LOCK_POLL_MS": "sleep between tries on a busy file lock",
   "platform.ts: LOCK_BUSY_WAIT_MS": "wait a file lock attempt gives another connection's brief lock",
   "cli/index.ts: ORPHAN_EXIT_MS":

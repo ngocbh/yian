@@ -369,6 +369,13 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
     expectSame(fields(plan), want({ strategy: "unforced_tool", tools: [{ schema: REC, strict: null }] }));
   });
 
+  test("row 5: Fable and Mythos 5.2, which refuse a forced tool, get an unforced one", () => {
+    for (const model of ["claude-fable-5-2", "claude-mythos-5-2"]) {
+      const plan = planStructured(anthropic(model, null), REC);
+      expectSame(fields(plan), want({ strategy: "unforced_tool", tools: [{ schema: REC, strict: null }] }));
+    }
+  });
+
   test("thinking disabled falls to rows 4 and 5", () => {
     const block: JsonObject = { thinking: { type: "disabled" } };
     expect(planStructured(anthropic("claude-opus-4-8", block), OPEN).strategy).toBe("forced_tool");

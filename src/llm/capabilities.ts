@@ -128,10 +128,17 @@ const ROWS: readonly Row[] = Object.freeze([
     ["claude-fable-5", "claude-mythos-5", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5-5"].map(prefix),
     { inPlaceSystem: true },
   ),
-  // Models the Messages API refuses a forced tool choice for.
+  // Models the Messages API refuses a forced tool choice for (Anthropic's "Define tools" page).
   ...rows(
     ANTHROPIC,
-    ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-mythos-5-1"].map(prefix),
+    [
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-fable-5-1",
+      "claude-mythos-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+    ].map(prefix),
     { namedToolChoice: false },
   ),
   // Claude 3 and later take images (models.dev `modalities.input`). The flag is set only where the

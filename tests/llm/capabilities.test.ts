@@ -39,6 +39,23 @@ describe("modelProfile", () => {
     expect(modelProfile("anthropic_messages", "MiniMax-M2.7")).toEqual(DEFAULT);
   });
 
+  test("the models that refuse a forced tool choice take none, Fable and Mythos 5.2 among them", () => {
+    for (const model of [
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-fable-5-1",
+      "claude-mythos-5-1",
+      "claude-fable-5-2-20260101",
+    ]) {
+      expect(modelProfile("anthropic_messages", model).namedToolChoice, model).toBe(false);
+    }
+    for (const model of ["claude-haiku-5-5", "claude-opus-5", "claude-fable-5", "claude-sonnet-4-5"]) {
+      expect(modelProfile("anthropic_messages", model).namedToolChoice, model).toBe(true);
+    }
+  });
+
   test("max_tokens goes by exact id; the other Anthropic rows by prefix", () => {
     expect(modelProfile("anthropic_messages", "claude-sonnet-4-5-20250929").maxTokens).toBe(64000n);
     expect(modelProfile("anthropic_messages", "claude-sonnet-4-5-20990101").maxTokens).toBe(4096n);

@@ -715,6 +715,7 @@ const ROUND_TRIP_RECORDS: [string, RunRecord][] = [
   ["RunStartedRecord", roundTripRunStarted()],
   ["RunStartedRecord with its sources", sourcedRunStarted()],
   ["RunStartedRecord of a gated run", runStarted({ gated: true })],
+  ["RunStartedRecord of a run with per-start groups", runStarted({ perStart: { sets: [], groups: ["github"] } })],
   ["RunResumedRecord", new RunResumedRecord(["slow", "later"], 4)],
   ["RunResumedRecord closing calls", new RunResumedRecord(["slow"], 4, ["run/slow/1/0", "run/slow/1/1"])],
   ["RunResumedRecord of a gated run", new RunResumedRecord(["slow"], 4, [], { gated: true })],
@@ -1065,6 +1066,36 @@ test.each<[string, unknown, new (...args: never[]) => Error, string]>([
   const record = kind === "run_started" ? roundTripRunStarted() : new RunResumedRecord([], 0);
   const payload = { ...payloadOf(record), gated: value };
   const wire = { schema: BigInt(SCHEMA_VERSION), run_id: "run", seq: 0n, kind, payload };
+  expectError(() => decodeRecord(logJson(wire as JsonObject)), cls, message);
+});
+
+test("per_start round-trips, and a run that resolves nothing per agent start leaves it out", () => {
+  const perStart = { sets: ["mcp"], groups: ["github", "linear"] };
+  for (const fields of [{ perStart }, { perStart: { sets: [], groups: ["github"] } }]) {
+    const record = runStarted(fields);
+    expect(payloadOf(record)["per_start"]).toEqual(fields.perStart);
+    const decoded = decodeRecord(encodeRecord(new RecordEnvelope(SCHEMA_VERSION, "run", 0, record))).record as RunStartedRecord;
+    expect(decoded.perStart).toEqual(fields.perStart);
+    expect(Object.isFrozen(decoded.perStart.groups)).toBe(true);
+  }
+  for (const record of [roundTripRunStarted(), runStarted({ perStart: { sets: [], groups: [] } })]) {
+    expect(Object.hasOwn(payloadOf(record), "per_start")).toBe(false);
+    expect(record.perStart).toEqual({ sets: [], groups: [] });
+  }
+});
+
+test.each<[string, unknown, new (...args: never[]) => Error, string]>([
+  ["a list", ["github"], TypeError, "RunStarted per_start must be a mapping"],
+  ["a non-list", { sets: [], groups: "github" }, TypeError, "RunStarted per_start groups must be a list"],
+  ["a name that isn't text", { sets: [1n], groups: [] }, TypeError, "RunStarted per_start sets[0] must be a string"],
+  ["a duplicate", { sets: [], groups: ["github", "github"] }, RangeError, "RunStarted per_start groups names 'github' twice"],
+  ["an empty name", { sets: [""], groups: [] }, RangeError, "RunStarted per_start sets[0] must be a non-empty string"],
+  ["an unknown key", { sets: [], groups: ["github"], tools: [] }, RangeError, "RunStarted per_start holds only sets and groups, not 'tools'"],
+  ["a missing key", { groups: ["github"] }, TypeError, "RunStarted per_start sets must be a list"],
+  ["nothing", { sets: [], groups: [] }, RangeError, "run_started payload per_start must name a set or a group; a run with neither leaves it out"],
+])("decode refuses a run_started payload whose per_start is %s", (_name, value, cls, message) => {
+  const payload = { ...payloadOf(roundTripRunStarted()), per_start: value };
+  const wire = { schema: BigInt(SCHEMA_VERSION), run_id: "run", seq: 0n, kind: "run_started", payload };
   expectError(() => decodeRecord(logJson(wire as JsonObject)), cls, message);
 });
 

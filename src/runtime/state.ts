@@ -130,6 +130,7 @@ import {
   RecordEnvelope,
   type FlowSource,
   RECORDED_TOOL_FIELDS,
+  type PerStart,
   type RecordedSkill,
   type RunLog,
   RunCancelledRecord,
@@ -815,6 +816,8 @@ export interface RunStartData {
   yianVersion?: string;
   /** Whether the host checks each agent tool call before it runs; defaults to `false`. */
   gated?: boolean;
+  /** What the flow resolved per agent start when the run began; defaults to none. */
+  perStart?: PerStart;
 }
 
 /**
@@ -1263,6 +1266,7 @@ export function prepareRunStarted(state: RunState, data: RunStartData): Prepared
     toolModules: data.toolModules ?? {},
     yianVersion: data.yianVersion,
     gated: data.gated ?? false,
+    ...(data.perStart === undefined ? {} : { perStart: data.perStart }),
   });
   const { envelopeJson, envelope, canonical } = canonicalEnvelope(state, candidate, [RunStartedRecord], "run-start", data.runId);
   const plan: RunStartedPlan = Object.freeze({ kind: "runStarted", ...planAnchors(state, envelopeJson) });
@@ -3697,6 +3701,7 @@ export function replayRecords(
     toolModules: start.toolModules,
     yianVersion: start.yianVersion,
     gated: start.gated,
+    perStart: start.perStart,
   });
   commitPrepared(cursor, state, prepared);
 

@@ -592,6 +592,39 @@ test("a group grant records the whole group, each tool under its record name", a
   expect(started(log).tools["github_search"]).toMatchObject({ name: "search", description: "Look a word up." });
 });
 
+test("per_start names the MCP servers opened on first use that agents grant directly or TOOL nodes call, child flows' too", async () => {
+  const flow = await loadFlow(`
+id: per_start
+name: per_start
+llm_config: {provider: openai, model: gpt-test}
+defs:
+  inner:
+    nodes:
+      ask: {kind: agent, prompt: go, tools: [nested]}
+      fetch: {kind: call, call: {called: echo}, input: {text: hi}}
+    output: \${ask.output}
+nodes:
+  agent:
+    kind: agent
+    prompt: go
+    tools: [zeta, {alpha: [echo]}, t]
+  child: {kind: call, call: inner, runs_after: [agent]}
+output: \${agent.output}
+`);
+  const absent = join(logs, "no-such-command");
+  const servers = Object.fromEntries(["zeta", "alpha", "nested", "called", "idle"].map((key) => [key, mcpServer({ command: absent })]));
+  const log = freshLog();
+  // The run stops after its start: only run_started is read.
+  await crashAfter(1, () => runFlow(flow, {}, { log, env: hostEnv(logs), tools: { ...servers, t: lookup("t") }, models }));
+  expect(started(log).perStart).toEqual({ sets: [], groups: ["alpha", "called", "nested", "zeta"] });
+  for (const server of Object.values(servers)) await expectClosed(server);
+  expect(readFileSync(log, "utf8")).toContain('"per_start":{"groups":["alpha","called","nested","zeta"],"sets":[]}');
+  // A run that opens no server on first use leaves per_start out.
+  const plain = await runInto(await loadFlow(AGENT_FLOW), { tools: { t: lookup("t") }, skills: skill(), models }, {});
+  expect(started(plain).perStart).toEqual({ sets: [], groups: [] });
+  expect(readFileSync(plain, "utf8")).not.toContain("per_start");
+});
+
 test("run_started records no flow for a flow built in code", async () => {
   const record = started(await runInto(new ComposedFlow((await loadFlow(leaf("solo"))).compiled)));
 

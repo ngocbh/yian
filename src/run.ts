@@ -191,6 +191,7 @@ import {
   NodeSucceededRecord,
   NodeWaitingRecord,
   NodeWokenRecord,
+  type PerStart,
   PoolCommitRecord,
   readRunLog,
   runRecordAt,
@@ -1952,6 +1953,7 @@ async function startRun(
       toolModules: recordedToolModules(flow.compiled, runTools, runDefaults),
       yianVersion: VERSION,
       gated: gate !== null,
+      perStart: perStartNames(flow.compiled, runTools),
     });
 
     // Taken once, so a later directory change can't move the log.
@@ -2048,6 +2050,25 @@ function hostGrants(node: Node, tools: ToolSet): readonly ToolGrant[] {
   const servers = tools.servers;
   const grants = node.grantedTools();
   return servers === null ? grants : grants.filter((grant) => !servers.has(grant.kind === "group" ? grant.group : grant.name));
+}
+
+/**
+ * Return what `flow` resolves per agent start, as `run_started` records it: the MCP servers the run
+ * opens on first use that its agents grant directly or its TOOL nodes call, child flows' too, by
+ * name.
+ */
+function perStartNames(flow: CompiledFlow, tools: ToolSet): PerStart {
+  const servers = tools.servers;
+  const groups = new Set<string>();
+  for (const [, node] of servers === null ? [] : staticNodes(flow)) {
+    for (const grant of node.grantedTools()) {
+      const name = grant.kind === "group" ? grant.group : grant.name;
+      if (servers!.has(name)) groups.add(name);
+    }
+    const call = node.hostToolCall();
+    if (call !== null && servedCall(call, tools)) groups.add(call.group ?? call.toolId);
+  }
+  return { sets: [], groups: [...groups].sort(compareCodeUnits) };
 }
 
 /** Whether a TOOL node's `call` names an MCP server the run opens on first use, which checks it at the call. */

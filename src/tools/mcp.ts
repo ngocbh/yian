@@ -914,8 +914,8 @@ export class McpServer {
    * Return `error` as this server's users get it, its message, stack and causes changed in place:
    * this server's secrets scrubbed; then, when a model reads another text for it (`MODEL_TEXT`),
    * so only a host reads these, each cut to `ERROR_KEEP_CHARS` (`cutMiddle`); and a lone surrogate,
-   * which the run log can't hold, as U+FFFD. The scrub reads the whole text, so a cut never leaves
-   * part of a secret.
+   * which the run log can't hold, as U+FFFD, also one the cut makes. The scrub reads the whole
+   * text, so a cut never leaves part of a secret.
    */
   private scrubbed<T>(error: T): T {
     const hostOnly = ownModelText(error) !== null;
@@ -925,9 +925,12 @@ export class McpServer {
     });
   }
 
-  /** @internal `text` with this server's secrets scrubbed, as in its errors. */
+  /**
+   * @internal `text` with this server's secrets scrubbed, as in its errors. Its lone surrogates
+   * become U+FFFD first, as in the secrets' own forms: repaired later, one could complete a secret.
+   */
   scrubbedText(text: string): string {
-    return replaceForms(text, this.secrets);
+    return replaceForms(text.toWellFormed(), this.secrets);
   }
 
   /**
@@ -1465,13 +1468,16 @@ function secondsText(seconds: number): string {
  * letter case; and each of the `args` with the secrets inside it (`argSecrets`), in their own
  * letter case only, so an arg like `production` leaves `Production` alone. Shorter ones, like
  * `DEBUG=1`, `-y` or `x-test: v`, would garble messages and are rarely secrets; the default
- * environment's values (`HOME`, `PATH`) never count.
+ * environment's values (`HOME`, `PATH`) never count. A lone surrogate in a secret counts as
+ * U+FFFD, as its server gets it and as `scrubbedText` reads a text.
  */
 function secretFormsOf(spec: McpServerSpec): SecretForm[] {
   const anyCase = [...Object.values(spec.env ?? {}), ...Object.values(spec.headers ?? {}).flatMap(tokenSecrets)];
   if (spec.url !== undefined && URL.canParse(spec.url)) anyCase.push(...urlSecrets(new URL(spec.url)));
   const formsOf = (secrets: readonly string[]) =>
-    [...new Set(secrets)].filter((secret) => secret.length >= 8).flatMap((secret) => [...secretForms(secret), ...base64Forms(secret)]);
+    [...new Set(secrets.map((secret) => secret.toWellFormed()))]
+      .filter((secret) => secret.length >= 8)
+      .flatMap((secret) => [...secretForms(secret), ...base64Forms(secret)]);
   const exact = formsOf(spec.args.flatMap(argSecrets)).map((form) => ({ ...form, ignoreCase: false }));
   return [...formsOf(anyCase), ...exact];
 }

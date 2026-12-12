@@ -81,13 +81,16 @@ const offered = (group: string, tools = ECHO, source = "mcp", place: string | nu
 });
 
 /** A left-out group's entry. */
-const leftOut = (group: string, reason: string, error: string | null = null, source: string | null = "mcp"): JsonObject => ({
-  group,
-  place: null,
-  source,
-  reason,
-  error,
-});
+const leftOut = (
+  group: string,
+  reason: string,
+  error: string | null = null,
+  source: string | null = "mcp",
+  place: string | null = null,
+): JsonObject => ({ group, place, source, reason, error });
+
+/** A group's entry left out at `place`, its key held by another. */
+const clashing = (group: string, place: string | null) => leftOut(group, "name_clash", null, "mcp", place);
 
 /** Record `step` on `node`. */
 function record(run: ReturnType<typeof running>, node: string, step: JsonObject): void {
@@ -121,25 +124,41 @@ test("two host listings of one group with different digests are both kept", () =
   expect(run.state.listings.reuse).toEqual({});
 });
 
-test("an mcp and a host listing of one group with equal digests are both kept, and an offer names the server's", () => {
+test("an mcp and a host listing of one group with equal digests are both kept, and an offer names either", () => {
   const run = running();
   record(run, "a", listing("notes", ECHO));
   record(run, "b", listing("notes", ECHO, { source: "host" }));
   expect(Object.keys(run.state.listings.tools)).toHaveLength(2);
   record(run, "a", offer([offered("notes")]));
+  record(run, "b", offer([offered("notes", ECHO, "host")]));
 });
 
 test("an offer with sets, a group named directly at another place and each reason is kept", () => {
   const run = running();
   record(run, "a", listing("github", ECHO));
-  record(run, "a", listing("notes", ADD));
+  record(run, "a", listing("notes", ADD, { source: "host" }));
   record(run, "a", listing("lone", ECHO));
   const reasons = ["didnt_start", "not_passed", "name_clash", "reserved_name", "bad_name", "refused_label"];
   const left = reasons.map((reason, index) =>
     leftOut(`g${index}`, reason, reason === "didnt_start" ? "MCP server 'g0' didn't start: x" : null, reason === "not_passed" ? null : "mcp"),
   );
-  const groups = [offered("github", ECHO, "mcp", "mcp"), offered("notes", ADD, "mcp", "mcp"), offered("lone", ECHO, "mcp", "other")];
+  left.push(leftOut("g6", "name_clash", null, "host"));
+  const groups = [offered("github", ECHO, "mcp", "mcp"), offered("notes", ADD, "host", "mcp"), offered("lone", ECHO, "mcp", "other")];
   record(run, "a", offer(groups, left, { mcp: ["github", "notes"], empty: [] }));
+});
+
+test.each<[string, JsonObject]>([
+  ["a set's member left out, as a server passed directly has its key", offer([offered("github")], [clashing("github", "mcp")], { mcp: [] })],
+  [
+    "a key two sets hold, left out of the second",
+    offer([offered("github", ECHO, "mcp", "one")], [clashing("github", "two")], { one: ["github"], two: [] }),
+  ],
+  ["a key another tool has, left out of two sets", offer([], [clashing("github", "one"), clashing("github", "two")], { one: [], two: [] })],
+])("an offer with %s is kept", (_label, step) => {
+  const run = running();
+  record(run, "a", listing("github", ECHO));
+  record(run, "a", step);
+  expect(run.state.nodeSteps.get("a")!.at(-1)!["kind"]).toBe("tools_offered");
 });
 
 test("only an agent records either step", () => {
@@ -202,11 +221,16 @@ test.each<[string, JsonObject, string]>([
   ["a group entry with an empty place", offer([offered("github", ECHO, "mcp", "")]), GROUPS],
   ["a group entry of another source", offer([offered("github", ECHO, "flow")]), GROUPS],
   ["an unknown listing", offer([offered("github", ADD)]), `a tools_offered step offers group 'github' (mcp ${digestOf(ADD)}), a listing the run doesn't hold`],
-  ["a host group", offer([offered("notes", ECHO, "host")]), "a tools_offered step names group 'notes' of the host's; an agent binds only MCP servers when it starts"],
-  ["a host group left out", offer([], [leftOut("notes", "not_passed", null, "host")]), "a tools_offered step names group 'notes' of the host's; an agent binds only MCP servers when it starts"],
+  ["a listing of the other source", offer([offered("github", ECHO, "host")]), `a tools_offered step offers group 'github' (host ${digestOf(ECHO)}), a listing the run doesn't hold`],
   ["a group twice", offer([offered("github"), offered("github", ECHO, "mcp", "mcp")]), "a tools_offered step offers group 'github' twice"],
-  ["a group both offered and left out", offer([offered("github")], [leftOut("github", "not_passed")]), "a tools_offered step both offers and leaves out group 'github'"],
-  ["a group left out twice", offer([], [leftOut("x", "not_passed"), leftOut("x", "name_clash")]), "a tools_offered step leaves out group 'x' twice"],
+  ["a group both offered and left out, in no set", offer([offered("github")], [clashing("github", null)]), "a tools_offered step both offers and leaves out group 'github' at one place"],
+  [
+    "a group both offered and left out of one set",
+    offer([offered("github", ECHO, "mcp", "mcp")], [clashing("github", "mcp")], { mcp: ["github"] }),
+    "a tools_offered step both offers and leaves out group 'github' at one place",
+  ],
+  ["a group left out twice, in no set", offer([], [leftOut("x", "not_passed"), clashing("x", null)]), "a tools_offered step leaves out group 'x' twice at one place"],
+  ["a group left out of one set twice", offer([], [clashing("x", "mcp"), clashing("x", "mcp")]), "a tools_offered step leaves out group 'x' twice at one place"],
   ["a left-out entry without its error", offer([], [{ group: "x", place: null, source: null, reason: "not_passed" }]), LEFT_OUT],
   ["a left-out entry with an empty group", offer([], [leftOut("", "not_passed")]), LEFT_OUT],
   ["an unknown reason", offer([], [leftOut("x", "flaky")]), "a tools_offered step leaves out group 'x' for an unknown reason 'flaky'"],
@@ -218,7 +242,6 @@ test.each<[string, JsonObject, string]>([
 ])("a tools_offered step with %s is refused", (_label, step, message) => {
   const run = running();
   record(run, "a", listing("github", ECHO));
-  record(run, "a", listing("notes", ECHO, { source: "host" }));
   expect(refusal(run.state, () => prepareNodeStep(run.state, "a", step))).toBe(message);
 });
 

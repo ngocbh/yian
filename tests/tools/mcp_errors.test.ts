@@ -671,6 +671,17 @@ describe("scrubbing the server's secrets", () => {
     expect(scrubbed.message).toBe("[REDACTED] Production-DB [REDACTED]");
   });
 
+  // A program gets U+FFFD for half an emoji in its env, and an error's text shows either as U+FFFD.
+  test.each([
+    ["holding U+FFFD", "key-\ufffdvalue-9876543210"],
+    ["holding half an emoji", "key-\ud83dvalue-9876543210"],
+  ])("a secret %s is scrubbed however a server's error writes that character", (_what, secret) => {
+    const server = mcpServer({ command: "x", env: { T: secret } }) as unknown as { scrubbed(error: Error): Error };
+    const said = "no key-\ufffdvalue-9876543210, key-\ud83dvalue-9876543210 or \ud83d";
+    expect(server.scrubbed(new McpConnectError(said)).message).toBe("no [REDACTED], [REDACTED] or \ufffd");
+    expect(server.scrubbed(new McpRequestError(said, -32603)).message).toBe("no [REDACTED], [REDACTED] or \ufffd");
+  });
+
   const KEPT = 16 * 1024;
 
   test("a start error past 16 KiB keeps both its ends and says how much is cut, after the scrub, so no part of a secret shows", async () => {
@@ -706,6 +717,10 @@ describe("scrubbing the server's secrets", () => {
     expect(server.scrubbed(closed)).toBe(closed);
     expect(closed.message).toEndWith("x \ufffd");
     expect(closed.message.length).toBeLessThan(KEPT + 50);
+
+    // Each end kept is an even number of characters, so the cut splits an emoji at both its edges.
+    const split = server.scrubbed(new McpConnectError(`x${"\u{1f600}".repeat(KEPT)}x`));
+    expect(split.message).toMatch(/^x\u{1f600}+\ufffd… \(\d+ more characters\) …\ufffd\u{1f600}+x$/u);
   });
 
   test("a stop's own reason is left whole by an open it ends", async () => {

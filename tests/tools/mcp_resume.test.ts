@@ -696,13 +696,57 @@ for (const [what, kind] of [
   );
 }
 
-test("a start whose recorded offer names a server the call doesn't pass rejects the run, and records nothing", async () => {
+const HOST_GROUP = "agent node 'worker' was offered tool group 'one', an array of the host's tools, which this version of yian can't offer again";
+
+test(
+  "a log whose agent was offered a host's group, as a later yian writes, is read; its resume is refused, and fails nothing a later yian would resume",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    await cutBetweenCalls(log);
+    const listed = stepsOf(log, "tools_listed")[0]!;
+    const text = readFileSync(log, "utf8").replaceAll('"source":"mcp"', '"source":"host"');
+    writeFileSync(log, text);
+    expect([...stepsOf(log, "tools_listed"), ...(stepsOf(log, "tools_offered")[0]!["groups"] as JsonObject[])]).toEqual([
+      { ...listed, source: "host" },
+      { group: "one", place: null, source: "host", digest: listed["digest"]! },
+    ]);
+
+    const call = await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) });
+    expect(call.digestMismatch).toBe(false);
+    expect(call.request!.tools.map((spec) => spec.name)).toContain("one_echo");
+
+    const flow = await agentFlow("one");
+    const [one, marker] = fake();
+    const model = new ScriptedModel([answer("never")]);
+    const error = await rejected(resume(flow, { log, tools: { one }, models: serving(model) }));
+    expect((error as Error).message).toContain(HOST_GROUP);
+    expect(model.requests).toEqual([]);
+    expect(pids(marker)).toEqual([]);
+    const after = readFileSync(log, "utf8");
+    expect(after).toStartWith(text);
+    const added = after.slice(text.length).trimEnd().split("\n");
+    expect(added.map((line) => (JSON.parse(line) as JsonObject)["kind"])).toEqual(["run_resumed", "node_started"]);
+
+    // As a server's again, the offer is one this yian binds, as the later yian binds the host's.
+    writeFileSync(log, after.replaceAll('"source":"host"', '"source":"mcp"'));
+    const [again] = fake();
+    const resumed = await resume(flow, { log, tools: { one: again }, models: serving(new ScriptedModel([answer()])) });
+    expect([resumed.failure, resumed.status]).toEqual([null, "succeeded"]);
+    for (const server of [one, again]) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test.each([
+  ["a server the call doesn't pass", "mcp", "agent node 'worker' was offered MCP server 'one', which this call doesn't pass"],
+  ["a group of the host's", "host", HOST_GROUP],
+])("a start whose recorded offer names %s rejects the run, and records nothing", async (_what, source, message) => {
   const digest = listingDigest([]);
-  const offer = { kind: "tools_offered", sets: {}, groups: [{ group: "one", place: null, source: "mcp", digest }], left_out: [] };
+  const offer = { kind: "tools_offered", sets: {}, groups: [{ group: "one", place: null, source, digest }], left_out: [] };
   const recorded: unknown[] = [];
   const steps = new NodeSteps(2, [offer], (step) => recorded.push(step));
   const error = await rejected(bindToolGroups([{ kind: "name", name: "one" }], new ToolSet({}), steps, { nodeId: "worker" }));
   expect(error).toBeInstanceOf(CapabilityFault);
-  expect((error as Error).message).toContain("agent node 'worker' was offered MCP server 'one', which this call doesn't pass");
+  expect((error as Error).message).toContain(message);
   expect(recorded).toEqual([]);
 });

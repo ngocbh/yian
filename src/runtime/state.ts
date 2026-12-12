@@ -5034,8 +5034,9 @@ function checkListedTools(tools: unknown, source: ListingSource): void {
  * Require an agent's `tools_offered` step to hold exactly its keys, and to be its invocation's
  * only one, before its first model call: `groups`, each `{group, place, source, digest}` naming a
  * listing the run holds; `left_out`, each `{group, place, source, reason, error}` with a known
- * reason, a server that didn't start with its error; no group twice across the two, nor a host's;
- * and `sets`, each set's distinct members, each one offered at that set's place.
+ * reason, a server that didn't start with its error; and `sets`, each set's distinct members, each
+ * one offered at that set's place. A group is offered once, and left out once at a place, never
+ * where it is offered: a key two sets hold may be offered from one and left out of the other.
  */
 function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   requireAgentStep(state, nodeId, TOOLS_OFFERED_STEP);
@@ -5048,12 +5049,6 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
   if (priors.some((prior) => prior["kind"] === "model_call")) {
     throw new YianRangeError(`${what} on node ${reprText(nodeId)}, whose invocation has called its model already`);
   }
-  // A listing may be a host group's, but an agent binds none, so its offer would give a server's
-  // stand-ins the group's traits.
-  const requireServer = (group: string, source: ListingSource | null) => {
-    if (source !== "host") return;
-    throw new YianRangeError(`${what} names group ${reprText(group)} of the host's; an agent binds only MCP servers when it starts`);
-  };
   const { sets, groups, left_out: leftOut } = step;
   const isGroup = (entry: unknown) =>
     holdsExactly(entry, OFFERED_GROUP_KEYS) &&
@@ -5067,7 +5062,6 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
   const places = new Map<string, string | null>();
   // Checked above: each entry is a group, its place, its source and a digest.
   for (const { group, place, source, digest } of groups as unknown as ToolOffer["groups"]) {
-    requireServer(group, source);
     if (places.has(group)) throw new YianRangeError(`${what} offers group ${reprText(group)} twice`);
     if (!Object.hasOwn(state.listings.tools, listingId(group, source, digest))) {
       throw new YianRangeError(`${what} offers group ${reprText(group)} (${source} ${digest}), a listing the run doesn't hold`);
@@ -5085,11 +5079,13 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
     throw new YianRangeError(`${what}'s left_out must be a list of {group, place, source, reason, error}`);
   }
   const left = new Set<string>();
-  for (const { group, source, reason, error } of leftOut as unknown as ToolOffer["left_out"]) {
-    requireServer(group, source);
-    if (places.has(group)) throw new YianRangeError(`${what} both offers and leaves out group ${reprText(group)}`);
-    if (left.has(group)) throw new YianRangeError(`${what} leaves out group ${reprText(group)} twice`);
-    left.add(group);
+  for (const { group, place, reason, error } of leftOut as unknown as ToolOffer["left_out"]) {
+    if (places.get(group) === place) {
+      throw new YianRangeError(`${what} both offers and leaves out group ${reprText(group)} at one place`);
+    }
+    const key = JSON.stringify([group, place]);
+    if (left.has(key)) throw new YianRangeError(`${what} leaves out group ${reprText(group)} twice at one place`);
+    left.add(key);
     if (!LEFT_OUT_REASONS.includes(reason)) {
       throw new YianRangeError(`${what} leaves out group ${reprText(group)} for an unknown reason ${reprText(reason)}`);
     }

@@ -106,7 +106,8 @@ const NOTES: Readonly<Record<LeftOutReason, string>> = {
  * @param options.interrupt The agent's steer inbox's interrupt, when it reads one.
  * @throws RangeError naming the agent when a server's tool would show under a name yian reserves.
  * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed, or
- *   carrying a RangeError when the call doesn't pass a server the invocation was offered.
+ *   carrying a RangeError when the call doesn't pass a server the invocation was offered, or when
+ *   it was offered an array of the host's tools, which only a later version binds.
  * @throws The run's stop reason once it stops; what `steps.record` throws.
  */
 export async function bindToolGroups(
@@ -131,6 +132,14 @@ export async function bindToolGroups(
   };
   if (offer !== null) {
     for (const { group, source, digest } of offer.groups) {
+      if (source !== "mcp") {
+        throw new CapabilityFault(
+          new YianRangeError(
+            `agent node ${reprText(options.nodeId)} was offered tool group ${reprText(group)}, an array of the host's ` +
+              "tools, which this version of yian can't offer again; resume the run with the version that started it",
+          ),
+        );
+      }
       const specs = servers?.has(group) === true ? servers.listed(group, source, digest) : null;
       if (specs === null) {
         throw new CapabilityFault(

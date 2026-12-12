@@ -36,6 +36,7 @@ import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import {
   AuthStore,
+  type AuthStoreOptions,
   type ConnectionFields,
   ConnectionStore,
   StorageError,
@@ -48,6 +49,9 @@ import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 import { testNode } from "../helpers/test_node.ts";
 
 const PLATFORM_URL = pathToFileURL(join(import.meta.dirname, "..", "..", "src", "platform.ts")).href;
+const AUTH_DIR = join(import.meta.dirname, "..", "..", "src", "llm_clients", "auth");
+const COMMON_URL = pathToFileURL(join(AUTH_DIR, "common.ts")).href;
+const STORE_URL = pathToFileURL(join(AUTH_DIR, "store.ts")).href;
 
 /** Return the error `run` throws, failing the test if it throws none. */
 function thrown(run: () => unknown): Error {
@@ -1910,6 +1914,11 @@ const NAME_RULE =
   "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit";
 const RESERVED = "Connection names starting with env: are reserved for environment keys";
 
+/** Return the permission bits of `path`. */
+function mode(path: string): number {
+  return fs.statSync(path).mode & 0o777;
+}
+
 /** Subscription credentials for `accountId`, the refresh token named after the access token. */
 function oauthFor(accessToken: string, accountId = "acct"): OAuthCredentials {
   return new OAuthCredentials({ accessToken, refreshToken: `${accessToken}-refresh`, expiresAt: 9000, accountId });
@@ -2262,6 +2271,35 @@ describe("ConnectionStore", () => {
     expect(pointers(store)).toEqual(["me", { anthropic: "claude" }]);
   });
 
+  test("remove clears the pointers that named the connection and says which, never promoting another", async () => {
+    const store = new ConnectionStore(file);
+    const work = await store.add("work", openaiKey());
+    await store.add("me", subscription());
+    expect(await store.remove("work")).toEqual({ default: true, providerDefault: true });
+    expect(pointers(store)).toEqual([null, {}]);
+    expect(store.list().map((item) => item.name)).toEqual(["me"]);
+    expect(fs.readFileSync(file, "utf8")).not.toContain("sk-work");
+    expect(await store.remove("me")).toEqual({ default: false, providerDefault: false });
+    // Added back, it is another connection.
+    expect((await store.add("work", openaiKey())).connection.id).not.toBe(work.connection.id);
+  });
+
+  test("rename keeps the id and moves the pointers, and refuses a name in use", async () => {
+    const store = new ConnectionStore(file);
+    const work = await store.add("work", openaiKey());
+    await store.add("me", subscription());
+    const renamed = await store.rename("work", "team");
+    expect([renamed.name, renamed.id]).toEqual(["team", work.connection.id]);
+    expect(pointers(store)).toEqual(["team", { openai: "team" }]);
+    expect(store.get("work")).toBeNull();
+    for (const target of ["me", "team"]) {
+      const error = await rejected(store.rename("team", target));
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe(`There is already a connection '${target}'; remove it or pick another name`);
+    }
+    expect(store.get("team")).toEqual(renamed);
+  });
+
   test("setDefault sets the provider's default, and the store's unless providerOnly", async () => {
     const store = new ConnectionStore(file);
     await store.add("work", openaiKey());
@@ -2271,6 +2309,43 @@ describe("ConnectionStore", () => {
     expect(pointers(store)).toEqual(["work", { openai: "me", anthropic: "claude" }]);
     await store.setDefault("claude");
     expect(pointers(store)).toEqual(["claude", { openai: "me", anthropic: "claude" }]);
+  });
+
+  test("setDefaultEmbedding saves the embedding model, creating the store", async () => {
+    await new ConnectionStore(file).setDefaultEmbedding("openai/text-embedding-3-small");
+    expect(fs.readFileSync(file, "utf8")).toBe(
+      '{"connections": {}, "default": null, "default_embedding": "openai/text-embedding-3-small", ' +
+        '"provider_defaults": {}, "version": 2}\n',
+    );
+  });
+
+  test("each edit refuses an env: name, a bad name and a missing connection, and creates nothing", async () => {
+    const store = new ConnectionStore(file);
+    const edits: [string, (name: string) => Promise<unknown>][] = [
+      ["add", (name) => store.add(name, openaiKey())],
+      ["remove", (name) => store.remove(name)],
+      ["rename from", (name) => store.rename(name, "other")],
+      ["rename to", (name) => store.rename("work", name)],
+      ["setDefault", (name) => store.setDefault(name)],
+    ];
+    for (const [label, edit] of edits) {
+      const refusals: [string, string][] = [
+        ["env:OPENAI_API_KEY", RESERVED],
+        ["Bad_Name", NAME_RULE],
+      ];
+      for (const [name, message] of refusals) {
+        const error = await rejected(edit(name));
+        expect(error).toBeInstanceOf(AuthError);
+        expect([label, error.message]).toEqual([label, message]);
+      }
+    }
+    const missing = [() => store.remove("gone"), () => store.rename("gone", "other"), () => store.setDefault("gone")];
+    for (const edit of missing) {
+      const error = await rejected(edit());
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe("There is no connection 'gone'; run `yian connection list` to list them");
+    }
+    expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
   });
 
   test("add refuses what its provider can't use or a bad endpoint, without echoing it or writing", async () => {
@@ -2317,19 +2392,273 @@ describe("ConnectionStore", () => {
     expect(fs.readFileSync(file, "utf8")).toContain("sk-work");
   });
 
-  test("delete removes the file, keeps every lock, and creates nothing", async () => {
+  test("delete removes the file and stale temporaries, keeps every lock, and creates nothing", async () => {
     await new ConnectionStore(join(tmp, "missing", "auth.json")).delete();
     expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
     const store = new ConnectionStore(file);
     const { connection } = await store.add("work", openaiKey());
     // A connection's own lock, as a refresh takes it.
     fs.writeFileSync(`${file}.${connection.id}.lock`, "", { mode: 0o600 });
+    fs.writeFileSync(join(tmp, "auth", `.auth-auth.json-${"0".repeat(32)}`), "sk-stale", { mode: 0o600 });
     await store.delete();
     expect(fs.readdirSync(join(tmp, "auth")).sort()).toEqual([`auth.json.${connection.id}.lock`, "auth.json.lock"]);
     expect(store.read().connections).toEqual([]);
   });
 
+  test("an edit removes the temporaries a crashed write of this store left, never another store's", async () => {
+    const folder = join(tmp, "auth");
+    fs.mkdirSync(folder, { mode: 0o700 });
+    const hex = "0123456789abcdef".repeat(2);
+    const names = [`.auth-auth.json-${hex}`, `.auth-other.json-${hex}`, `.auth-${hex}`, `.auth-auth.json-${hex}0`];
+    for (const name of names) fs.writeFileSync(join(folder, name), "sk-stale", { mode: 0o600 });
+    await new ConnectionStore(file).add("work", openaiKey());
+    expect(fs.readdirSync(folder).sort()).toEqual([...names.slice(1), "auth.json", "auth.json.lock"].sort());
+  });
+
+  test(
+    "a crash during a save leaves the previous file whole, and the next edit sweeps its temporary",
+    async () => {
+      const store = new ConnectionStore(file);
+      await store.add("work", openaiKey("sk-old"));
+      const before = fs.readFileSync(file);
+      const source = join(tmp, "crash.ts");
+      fs.writeFileSync(
+        source,
+        `import fs from "node:fs";\n` +
+          `import { ApiKeyCredentials } from ${JSON.stringify(COMMON_URL)};\n` +
+          `import { ConnectionStore } from ${JSON.stringify(STORE_URL)};\n` +
+          // Killed after the temporary is written, before it replaces the store.
+          `fs.renameSync = () => {\n` +
+          `  process.kill(process.pid, "SIGKILL");\n` +
+          `  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);\n` +
+          `};\n` +
+          `const fields = { provider: "openai", credentials: new ApiKeyCredentials("sk-new"), model: "gpt" };\n` +
+          `await new ConnectionStore(process.argv[2]).add("work", fields);\n`,
+      );
+      const result = spawnSync(process.execPath, [source, file], {
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { HOME: tmp, TMPDIR: tmp },
+      });
+      expect(result.signal, result.stderr).toBe("SIGKILL");
+      expect(fs.readFileSync(file)).toEqual(before);
+      const left = fs.readdirSync(join(tmp, "auth")).filter((name) => name.startsWith(".auth-"));
+      expect(left).toHaveLength(1);
+      expect(fs.readFileSync(join(tmp, "auth", left[0]!), "utf8")).toContain("sk-new");
+      await store.setDefault("work");
+      expect(fs.readdirSync(join(tmp, "auth")).filter((name) => name.startsWith(".auth-"))).toEqual([]);
+      expect(fs.readFileSync(file)).toEqual(before);
+    },
+    30_000,
+  );
 });
+
+/** A store of either class, through what the private-file tests use. */
+interface EitherStore {
+  read(): unknown;
+  /** Save one openai key. */
+  edit(): Promise<unknown>;
+}
+
+const STORE_CLASSES: [string, (path: string, options?: AuthStoreOptions) => EitherStore][] = [
+  [
+    "AuthStore",
+    (path, options) => {
+      const store = new AuthStore(path, options);
+      return { read: () => store.read(), edit: () => store.save("openai", new ApiKeyCredentials("sk-secret"), "m") };
+    },
+  ],
+  [
+    "ConnectionStore",
+    (path, options) => {
+      const store = new ConnectionStore(path, options);
+      const fields = { provider: "openai", credentials: new ApiKeyCredentials("sk-secret"), model: "m" };
+      return { read: () => store.read(), edit: () => store.add("work", fields) };
+    },
+  ],
+];
+
+for (const [kind, open] of STORE_CLASSES) {
+  describe(`the private-file rules: ${kind}`, () => {
+    let tmp: string;
+    let folder: string;
+    let file: string;
+
+    beforeEach(async () => {
+      tmp = fs.mkdtempSync(join(tmpdir(), "yian-private-"));
+      folder = join(tmp, "auth");
+      file = join(folder, "auth.json");
+      await open(file).edit();
+    });
+
+    afterEach(() => {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    });
+
+    test("the folder, the file and its lock are private", () => {
+      expect([mode(folder), mode(file), mode(`${file}.lock`)]).toEqual([0o700, 0o600, 0o600]);
+    });
+
+    /** The refusal of `part` (`at <file>` or `lock <file>`) that isn't a regular file with one link. */
+    const regular = (part: string) =>
+      `Credential storage ${part} must be a regular file with one link, not a symbolic link`;
+    /** The refusal of `part` at `path` that others can read, and its chmod. */
+    const exposed = (part: string, path: string, chmod: number) =>
+      `Credential storage ${part} ${path} must be private to its owner; fix it with: chmod ${chmod} ${path}`;
+    // Each spoils the store and returns the refusal, and whether a read meets it too: only edits lock.
+    const unsafe: [string, () => [string, boolean]][] = [
+      [
+        "a file others can read",
+        () => {
+          fs.chmodSync(file, 0o644);
+          return [exposed("at", file, 600), true];
+        },
+      ],
+      [
+        "a folder others can read",
+        () => {
+          fs.chmodSync(folder, 0o755);
+          return [exposed("folder", folder, 700), true];
+        },
+      ],
+      [
+        "a file that is a symbolic link",
+        () => {
+          fs.renameSync(file, join(folder, "other.json"));
+          fs.symlinkSync(join(folder, "other.json"), file);
+          return [regular(`at ${file}`), true];
+        },
+      ],
+      [
+        "a folder that is a symbolic link",
+        () => {
+          fs.renameSync(folder, join(tmp, "real"));
+          fs.symlinkSync(join(tmp, "real"), folder);
+          return [`Credential storage folder ${folder} must be a folder, not a symbolic link or a file`, true];
+        },
+      ],
+      [
+        "a hard-linked file",
+        () => {
+          fs.linkSync(file, join(folder, "alias"));
+          return [regular(`at ${file}`), true];
+        },
+      ],
+      [
+        "a lock others can read",
+        () => {
+          fs.chmodSync(`${file}.lock`, 0o644);
+          return [exposed("lock", `${file}.lock`, 600), false];
+        },
+      ],
+      [
+        "a lock that is a symbolic link",
+        () => {
+          fs.renameSync(`${file}.lock`, join(folder, "other.lock"));
+          fs.symlinkSync(join(folder, "other.lock"), `${file}.lock`);
+          return [regular(`lock ${file}.lock`), false];
+        },
+      ],
+    ];
+    for (const [label, spoil] of unsafe) {
+      test(`refuses ${label}`, async () => {
+        const raw = fs.readFileSync(file);
+        const [message, reads] = spoil();
+        if (reads) expect(thrown(() => open(file).read()).message).toBe(message);
+        else open(file).read();
+        const error = await rejected(open(file).edit());
+        expect(error).toBeInstanceOf(StorageError);
+        expect(error.message).toBe(message);
+        expect(fs.readFileSync(file)).toEqual(raw);
+      });
+    }
+
+    test("a folder of another user says so, without a chmod", async () => {
+      const spy = spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1);
+      try {
+        const message =
+          `Credential storage folder ${folder} belongs to another user; keep logins in a folder of your own, ` +
+          "such as the default ~/.config/yian";
+        expect(thrown(() => open(file).read()).message).toBe(message);
+        expect((await rejected(open(file).edit())).message).toBe(message);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    test("a folder swapped during the file's open is refused", () => {
+      const real = fs.openSync;
+      let swapped = false;
+      const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+        if (target === file && !swapped) {
+          swapped = true;
+          fs.renameSync(folder, join(tmp, "moved"));
+          fs.mkdirSync(folder, { mode: 0o700 });
+          fs.copyFileSync(join(tmp, "moved", "auth.json"), file);
+        }
+        return Reflect.apply(real, fs, [target, ...rest]);
+      }) as typeof fs.openSync);
+      try {
+        const error = thrown(() => open(file).read());
+        expect(swapped).toBe(true);
+        expect(error.message).toBe(`Credential storage folder ${folder} changed while in use; try again`);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    test("a file over the size limit is refused", () => {
+      install({ ...BUILTIN, maxAuthStoreBytes: fs.statSync(file).size - 1 });
+      try {
+        expect(thrown(() => open(file).read()).message).toStartWith(
+          `Credential storage at ${file} exceeds its size limit; restore it, or `,
+        );
+      } finally {
+        install(BUILTIN);
+      }
+    });
+
+    test("an edit waits for the lock up to its timeout, while a read takes no lock", async () => {
+      const holder = lockFile(`${file}.lock`);
+      try {
+        open(file).read();
+        const scheduler = virtualScheduler(1_000_000);
+        const error = await rejected(open(file, { scheduler, lockTimeoutMs: 500 }).edit());
+        expect(error.message).toBe("Timed out waiting for credential storage");
+        expect(scheduler.now()).toBe(1_000_300);
+      } finally {
+        holder.release();
+      }
+      await open(file).edit();
+    });
+
+    test("an aborted signal stops a read and an edit before they touch storage", async () => {
+      const controller = new AbortController();
+      const reason = new Error("stopped");
+      controller.abort(reason);
+      const path = join(tmp, "missing", "auth.json");
+      expect(thrown(() => open(path, { signal: controller.signal }).read())).toBe(reason);
+      expect(await rejected(open(path, { signal: controller.signal }).edit())).toBe(reason);
+      expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
+    });
+
+    test("a failed rename keeps the previous file and leaves no temporary", async () => {
+      const raw = fs.readFileSync(file);
+      const spy = spyOn(fs, "renameSync").mockImplementation(() => {
+        throw Object.assign(new Error("sk-secret"), { code: "EIO" });
+      });
+      let error: Error;
+      try {
+        error = await rejected(open(file).edit());
+      } finally {
+        spy.mockRestore();
+      }
+      expect([error.message, error.cause]).toEqual(["Could not access private credential storage", undefined]);
+      expect(fs.readFileSync(file)).toEqual(raw);
+      expect(fs.readdirSync(folder).filter((name) => name.startsWith(".auth-"))).toEqual([]);
+    });
+  });
+}
 
 /** A request a local server received. */
 interface Received {

@@ -7,7 +7,7 @@ import { Buffer } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 // The default import keeps calls patchable by test spies.
 import fs from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 
 import { current, type Env, processEnv } from "../../defaults.ts";
@@ -402,6 +402,8 @@ class PrivateFile {
   readonly refreshMarginMs: number;
   readonly #lockTimeoutMs: number;
   readonly #fix: string;
+  // Named after the file, so a sweep never takes the temporary of another store in the folder.
+  readonly #temporary: string;
 
   constructor(path: string | null | undefined, options: AuthStoreOptions, fix: (quoted: string) => string) {
     const {
@@ -423,6 +425,7 @@ class PrivateFile {
     this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
     this.#fix = fix(shellQuote(this.path));
+    this.#temporary = `.auth-${basename(this.path)}-`;
     if (
       typeof lockTimeoutMs !== "number" ||
       !(lockTimeoutMs > 0 && lockTimeoutMs <= Number.MAX_VALUE) ||
@@ -576,7 +579,7 @@ class PrivateFile {
     if (raw.length > current().maxAuthStoreBytes) throw new AuthError(OVERSIZED);
     // Checked before the temporary file exists, so a swapped-in directory never receives it.
     this.checkSameDirectory(directory);
-    const temporary = join(dirname(this.path), `.auth-${randomBytes(16).toString("hex")}`);
+    const temporary = join(dirname(this.path), `${this.#temporary}${randomBytes(16).toString("hex")}`);
     const { O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY } = fs.constants;
     const fd = access(() => fs.openSync(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600));
     try {
@@ -606,12 +609,30 @@ class PrivateFile {
   }
 
   /**
-   * Delete the file under its lock, keeping the lock file.
+   * Remove the temporary files that writes which crashed left in `directory`. Hold the lock: every
+   * write makes and removes its temporary under it.
+   */
+  sweep(directory: Directory): void {
+    this.checkSameDirectory(directory);
+    const folder = dirname(this.path);
+    for (const name of access(() => fs.readdirSync(folder))) {
+      if (!name.startsWith(this.#temporary) || !/^[0-9a-f]{32}$/.test(name.slice(this.#temporary.length))) continue;
+      try {
+        fs.unlinkSync(join(folder, name));
+      } catch (error) {
+        if (!isMissing(error)) throw accessError();
+      }
+    }
+  }
+
+  /**
+   * Delete the file under its lock, keeping the lock file; with `sweep`, also the temporaries
+   * that crashed writes left.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
    * is removed, never followed.
    */
-  async delete(): Promise<void> {
+  async delete(sweep = false): Promise<void> {
     this.signal?.throwIfAborted();
     const directory = this.openDirectory();
     if (directory === null) return;
@@ -633,6 +654,7 @@ class PrivateFile {
       // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
       // the store goes.
       await this.locked(() => {
+        if (sweep) this.sweep(directory);
         // The unlink goes by path, not through the checked directory's descriptor, so check the
         // path still names that directory, as `write` does.
         this.checkSameDirectory(directory);
@@ -1181,10 +1203,10 @@ export interface StoreState {
  * default, and the default embedding model.
  *
  * The file follows `AuthStore`'s private-file rules, at the same path. Reads take no lock and
- * create nothing. Each edit holds the `<path>.lock` file lock only for its read-modify-write. A
- * version 1 file is refused, never migrated; `delete` removes it. Names are
- * `checkConnectionName`'s, so the environment's `env:` connections are never saved. Throws
- * `RangeError` if a timing option is out of range.
+ * create nothing. Each edit holds the `<path>.lock` file lock only for its read-modify-write,
+ * and first removes the temporaries that crashed writes left. A version 1 file is refused, never
+ * migrated; `delete` removes it. Names are `checkConnectionName`'s, so the environment's `env:`
+ * connections are never saved. Throws `RangeError` if a timing option is out of range.
  */
 export class ConnectionStore {
   /** The store file's absolute path. */
@@ -1212,6 +1234,7 @@ export class ConnectionStore {
     if (directory === null) return change(emptyStore());
     try {
       return await this.#file.locked(() => {
+        this.#file.sweep(directory);
         const saved = this.#file.load(directory, this.#parse) ?? emptyStore();
         const result = change(saved);
         this.#file.write(directory, dumpStoreV2(saved));
@@ -1306,6 +1329,50 @@ export class ConnectionStore {
   }
 
   /**
+   * Remove the saved connection `name`, and clear the store's default and its provider's when
+   * they name it; return which it cleared. No other connection takes their place.
+   *
+   * @throws AuthError The name is invalid or saves no connection, or storage fails.
+   */
+  async remove(name: string): Promise<{ default: boolean; providerDefault: boolean }> {
+    savedName(name);
+    return this.#edit((saved) => {
+      const [{ provider }] = found(saved, name);
+      saved.entries.delete(name);
+      const cleared = {
+        default: saved.default === name,
+        providerDefault: saved.providerDefaults.get(provider) === name,
+      };
+      if (cleared.default) saved.default = null;
+      if (cleared.providerDefault) saved.providerDefaults.delete(provider);
+      return cleared;
+    });
+  }
+
+  /**
+   * Rename the saved connection `from` to `to`, keeping its id, and move the defaults naming it.
+   *
+   * @throws AuthError A name is invalid, `from` saves no connection, `to` saves one, or storage
+   *   fails.
+   */
+  async rename(from: string, to: string): Promise<SavedConnection> {
+    savedName(from);
+    savedName(to);
+    return this.#edit((saved) => {
+      const [connection, credentials] = found(saved, from);
+      if (saved.entries.has(to)) {
+        throw new AuthError(`There is already a connection '${to}'; remove it or pick another name`);
+      }
+      const renamed = new SavedConnection({ ...connection, name: to });
+      saved.entries.delete(from);
+      saved.entries.set(to, [renamed, credentials]);
+      if (saved.default === from) saved.default = to;
+      if (saved.providerDefaults.get(renamed.provider) === from) saved.providerDefaults.set(renamed.provider, to);
+      return renamed;
+    });
+  }
+
+  /**
    * Make the saved connection `name` its provider's default and, unless `providerOnly`, the
    * store's.
    *
@@ -1320,12 +1387,25 @@ export class ConnectionStore {
   }
 
   /**
-   * Delete the whole store without reading it: the way out of a version 1 or damaged file. Every
-   * lock file stays, so a waiter and a newcomer never lock different files. Creates nothing when there is no store.
+   * Save `embedding`, a `provider/model` the caller checked, as the model a new VectorDB memory is
+   * made with, creating the store if there is none.
+   *
+   * @throws AuthError Storage fails.
+   */
+  async setDefaultEmbedding(embedding: string): Promise<void> {
+    await this.#edit((saved) => {
+      saved.defaultEmbedding = embedding;
+    }, true);
+  }
+
+  /**
+   * Delete the whole store, and the temporaries that crashed writes left, without reading it: the
+   * way out of a version 1 or damaged file. Every lock file stays, so a waiter and a newcomer
+   * never lock different files. Creates nothing when there is no store.
    *
    * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
    */
   delete(): Promise<void> {
-    return this.#file.delete();
+    return this.#file.delete(true);
   }
 }

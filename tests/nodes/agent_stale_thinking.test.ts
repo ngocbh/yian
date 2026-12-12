@@ -181,8 +181,7 @@ describe("an agent that starts on another's messages", () => {
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], ["S1", "S2"], ["S1", "S2", "S3"]]);
     expect(api.refused).toEqual([]);
-    // For the thinking after the blank texts, once for each agent.
-    expect(events).toEqual(["first", "second"].map((node_id) => ({ node_id, reason: "other_prefix" })));
+    expect(events).toEqual([]);
   });
 
   test("with other tools, the first agent's thinking is left out and the second's goes back, with one event", async () => {
@@ -193,7 +192,7 @@ describe("an agent that starts on another's messages", () => {
     expect(offered).toEqual([["lookup"], ["lookup"], ["lookup", "save"], ["lookup", "save"]]);
     expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], [], ["S3"]]);
     expect(api.refused).toEqual([]);
-    expect(events).toEqual(["first", "second"].map((node_id) => ({ node_id, reason: "other_prefix" })));
+    expect(events).toEqual([{ node_id: "second", reason: "other_prefix" }]);
   });
 
   test("a run cut between two records sends, once resumed, what the whole run sent", async () => {

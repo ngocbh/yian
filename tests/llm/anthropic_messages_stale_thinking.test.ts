@@ -12,6 +12,7 @@ import { collect } from "../../src/llm/events.ts";
 import { SSEEvent } from "../../src/llm/framing.ts";
 import {
   Message,
+  type Part,
   ReasoningPart,
   type ReplayDegradedReason,
   Request,
@@ -22,7 +23,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { requestSha256 } from "../../src/nodes/agent/context.ts";
-import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import { type JsonObject, type JsonValue, logJson, parseJson } from "../../src/typesys/json.ts";
 import {
   anthropicStream,
   CHECKED_MODELS,
@@ -287,35 +288,91 @@ describe("a reply whose own blocks don't all go back as written", () => {
     [{ type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "q" } }, []],
     [{ type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [] }, []],
   ];
-  const cited: StubBlock = [
-    { type: "text", text: "" },
-    [{ type: "text_delta", text: "Found." }, { type: "citations_delta", citation: { type: "page_location" } }],
-  ];
+  const found = (delta: object): StubBlock => [{ type: "text", text: "" }, [{ type: "text_delta", text: "Found." }, delta]];
+  const citation = { type: "page_location" };
+  const started = (field: object): StubBlock => [{ type: "tool_use", id: "toolu_0", name: "lookup", input: {}, ...field }, []];
   const cut: StubBlock = [{ type: "tool_use", id: "toolu_0", name: "lookup", input: {} }, [{ type: "input_json_delta", partial_json: '{"x": ' }]];
   const replies: [string, StubBlock[]][] = [
     ["a whitespace text", [textBlock("\n\n")]],
     ["an empty text", [[{ type: "text", text: "" }, []]]],
     ["a server tool's blocks", search],
-    ["a text with a citation", [cited]],
+    ["a block of an unknown type", [[{ type: "new_block", id: "new_1" }, []]]],
+    ["a text with a citation", [found({ type: "citations_delta", citation })]],
+    ["a text that starts with a citation", [[{ type: "text", text: "Found.", citations: [citation] }, []]]],
+    ["a delta of an unknown type", [found({ type: "new_delta", extra: 1 })]],
+    ["a call made by code", [started({ caller: { type: "code_execution_20260120", tool_id: "srvtoolu_1" } })]],
+    ["a toolset's call", [started({ toolset_name: "files" })]],
     ["a call whose arguments don't parse", [cut]],
     ["a call with an id the API refuses", [call("toolu 0")]],
   ];
   for (const [name, blocks] of replies) {
     test(`${name}: the thinking after it never goes back, and the thinking before it does`, async () => {
+      const after = [signedThinking("P2"), redactedThinking("Q2"), call("toolu_2"), signedThinking("P3"), call("toolu_3")];
       const chat = new Conversation(
         called("S1", "toolu_1"),
-        ["tool_use", signedThinking("S2"), ...blocks, signedThinking("P2"), redactedThinking("Q2"), call("toolu_2")],
+        ["tool_use", signedThinking("S2"), ...blocks, ...after],
         said("S3"),
         said("S4"),
       );
       await chat.ask("Go.");
       await chat.answer();
       expect(await chat.answer()).toEqual(["S1", "S2"]);
-      expect(chat.reasons).toEqual(["other_prefix"]);
       expect(await chat.ask("And?")).toEqual(["S1", "S2", "S3"]);
       expect(chat.api.refused).toEqual([]);
+      // Nothing changed, and the host can do nothing about it.
+      expect(chat.reasons).toEqual([]);
     });
   }
+
+  test("thinking after such a block stays out when it is the history's only thinking", async () => {
+    const chat = new Conversation(["tool_use", textBlock(" "), signedThinking("P1"), call("toolu_1")], said("S2"));
+    await chat.ask("Go.");
+    expect(await chat.answer()).toEqual([]);
+    expect(chat.assistantTurns()).toEqual([[{ type: "tool_use", id: "toolu_1", name: "lookup", input: { x: "a" } }]]);
+    expect(chat.api.refused).toEqual([]);
+    expect(chat.reasons).toEqual([]);
+  });
+
+  test("fields that hold their default don't count", async () => {
+    const plain: StubBlock = [{ type: "text", text: "", citations: null }, [{ type: "text_delta", text: "Looking." }]];
+    const chat = new Conversation(
+      ["tool_use", plain, started({ caller: { type: "direct" } }), signedThinking("S1"), call("toolu_1")],
+      said("S2"),
+    );
+    await chat.ask("Go.");
+    expect(await chat.answer()).toEqual(["S1"]);
+    expect(chat.api.refused).toEqual([]);
+  });
+
+  test("a delta of an unknown type inside thinking doesn't count, so the thinking next to it goes with it", async () => {
+    const [start, deltas] = signedThinking("S1");
+    const chat = new Conversation(
+      ["tool_use", [start, [{ type: "new_delta", extra: 1 }, ...deltas]], redactedThinking("R1"), textBlock("Looking."), signedThinking("P1"), call("toolu_1")],
+      said("S2"),
+    );
+    await chat.ask("Go.");
+    expect(await chat.answer()).toEqual(["S1+R1+P1"]);
+    expect(chat.api.refused).toEqual([]);
+  });
+
+  test("thinking after a text of its own reply goes when the system text changes", async () => {
+    const chat = new Conversation(["tool_use", textBlock("Looking."), signedThinking("S1"), call("toolu_1")], said("S2"));
+    await chat.ask("Go.");
+    expect(await chat.answer({ system: "Be thorough." })).toEqual([]);
+    expect(chat.reasons).toEqual(["other_prefix"]);
+  });
+
+  test("thinking after a call stays when the log's JSON brings the call's arguments back in another order", async () => {
+    const chat = new Conversation(
+      ["tool_use", toolUse("toolu_0", "lookup", { b: 1, a: 2 }), signedThinking("P1"), call("toolu_1")],
+      said("S2"),
+    );
+    await chat.ask("Go.");
+    chat.history = chat.history.map((message) => Message.fromJSON(parseJson(logJson(message.toJSON()), "plain")));
+    expect(Object.keys((chat.history[1]!.parts[0] as ToolCallPart).arguments!)).toEqual(["a", "b"]);
+    expect(await chat.answer()).toEqual(["P1"]);
+    expect(chat.api.refused).toEqual([]);
+  });
 
   test("text and calls that do go back keep all of the thinking between them", async () => {
     const chat = new Conversation(
@@ -330,12 +387,18 @@ describe("a reply whose own blocks don't all go back as written", () => {
     expect(chat.api.refused).toEqual([]);
   });
 
-  test("a text a flow edits before a thinking block of its own message makes it stale", async () => {
-    const chat = new Conversation(["tool_use", textBlock("Looking."), signedThinking("S1"), call("toolu_1")], said("S2"));
+  const edits: [string, StubBlock, Part][] = [
+    ["text", textBlock("Looking."), new TextPart("Edited.")],
+    ["call", call("toolu_0"), new ToolCallPart({ id: "toolu_0", name: "lookup", arguments: { x: "b" } })],
+  ];
+  test.each(edits)("a %s a flow edits before a thinking block of its own message makes it stale", async (_, block, edited) => {
+    const chat = new Conversation(["tool_use", signedThinking("S1"), block, signedThinking("P1"), call("toolu_1")], said("S2"));
     await chat.ask("Go.");
     const { parts, protocol, providerPayload } = chat.history[1]!;
-    chat.history[1] = new Message({ role: "assistant", parts: [new TextPart("Edited."), ...parts.slice(1)], protocol, providerPayload });
+    const changed = [parts[0]!, edited, ...parts.slice(2)];
+    chat.history[1] = new Message({ role: "assistant", parts: changed, protocol, providerPayload });
     expect(await chat.answer()).toEqual([]);
+    expect(chat.reasons).toEqual(["other_prefix"]);
     expect(chat.api.refused).toEqual([]);
   });
 

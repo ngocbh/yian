@@ -82,13 +82,18 @@ export const CHECKED_MODELS = [
 const thinkingId = (block: Block): string | null =>
   block["type"] === "thinking" ? String(block["signature"]) : block["type"] === "redacted_thinking" ? String(block["data"]) : null;
 
-/** The block a reply's stubbed `block` streams, whole, as the API wrote it. */
+/** The deltas a whole block is made of below; `finished` keeps any other as it came. */
+const JOINED = ["text_delta", "thinking_delta", "signature_delta", "input_json_delta"];
+
+/** The block a reply's stubbed `block` streams, whole, as the API wrote it, without the fields that hold their default. */
 function finished([start, deltas]: StubBlock): Block {
-  const block: Block = { ...start };
+  const { citations, caller, ...block } = start as Block;
   const joined = (key: string) => (deltas as Block[]).map((delta) => delta[key] ?? "").join("");
-  const citations = (deltas as Block[]).filter((delta) => delta["type"] === "citations_delta").map((delta) => delta["citation"]);
-  if (block["type"] === "text") block["text"] = joined("text");
-  if (citations.length > 0) block["citations"] = citations;
+  const others = (deltas as Block[]).filter((delta) => !JOINED.includes(String(delta["type"])));
+  if (citations) block["citations"] = citations;
+  if (caller && (caller as Block)["type"] !== "direct") block["caller"] = caller;
+  if (others.length > 0) block["others"] = others;
+  if (block["type"] === "text") block["text"] = `${block["text"]}${joined("text")}`;
   if (block["type"] === "thinking") block["signature"] = joined("signature");
   if (block["type"] === "tool_use" && deltas.length > 0) {
     const json = joined("partial_json");

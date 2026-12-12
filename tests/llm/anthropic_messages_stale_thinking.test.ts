@@ -454,7 +454,7 @@ describe("the key a thinking record holds", () => {
           { type: "text", text: "Second." },
         ],
       },
-      { role: "system", content: "Be kind." },
+      { role: "system", content: [{ type: "text", text: "Be kind." }, { type: "text", text: "Be fair." }] },
     ],
   };
   const REPLY: StubReply = ["end_turn", signedThinking("S1"), redactedThinking("R1"), textBlock("Fine.")];
@@ -535,6 +535,7 @@ describe("the key a thinking record holds", () => {
     ["a result turned into an error", (body) => (body["messages"][2].content[0].is_error = true)],
     ["two texts joined into one", (body) => body["messages"][2].content.splice(1, 2, { type: "text", text: "First.\nSecond." })],
     ["a message split in two", (body) => body["messages"].splice(3, 0, { role: "user", content: body["messages"][2].content.splice(1) })],
+    ["a message's only texts joined into one", (body) => (body["messages"][3].content = "Be kind.\nBe fair.")],
     ["another system message", (body) => (body["messages"][3].content = "Be harsh.")],
     ["one message fewer", (body) => body["messages"].pop()],
   ];

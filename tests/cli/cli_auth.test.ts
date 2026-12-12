@@ -2608,6 +2608,9 @@ describe("auth provider setup", () => {
     ["anthropic", "ANTHROPIC_BASE_URL", "http://gateway.example.com", "must use https"],
     ["vllm", "VLLM_BASE_URL", "http://gpu-box:8000/v1", "must use https"],
     ["anthropic", "ANTHROPIC_BASE_URL", "https://user:private-pw@gateway.example.com", "without credentials"],
+    ["vllm", "VLLM_BASE_URL", "http://my_vllm:8000/v1", "must use https"],
+    ["vllm", "VLLM_BASE_URL", "ftp://gpu-box/v1", "must be a lowercase https:// or http:// URL"],
+    ["ollama", "OLLAMA_BASE_URL", "http://gpu-box:11434/a|b", "may contain only ASCII URL characters"],
     ["ollama", "OLLAMA_BASE_URL", "https://user:private-pw@gpu-box:11434", "has a user name or password"],
     ["ollama", "OLLAMA_BASE_URL", "http://user:private-pw@gpu-box:11434", "has a user name or password"],
   ])("%s with %s=%s is refused before anything is sent", async (provider, variable, url, problem) => {
@@ -2673,6 +2676,17 @@ describe("auth provider setup", () => {
     const selected = c.store.get("ollama")!;
     expect([selected.method, selected.model, selected.endpoint]).toEqual(["none", "llama3", "http://localhost:9999"]);
     expect(result.out).toContain("Saved ollama login (none) with model llama3\n");
+  });
+
+  test.each([
+    ["vllm", "VLLM_BASE_URL", "http://my_vllm:8000/v1"],
+    ["ollama", "OLLAMA_BASE_URL", "http://my_ollama:11434"],
+  ])("a keyless %s login may go to a host with an underscore, as container names have", async (provider, variable, url) => {
+    const c = checks();
+    c.env[variable] = url;
+    expect(await runAuth(c, provider, { model: "m1" })).toMatchObject({ code: 0, err: "" });
+    expect(c.fake.listings).toEqual([[provider, null, url]]);
+    expect(c.store.get(provider)?.endpoint).toBe(url);
   });
 
   // Vllm key is optional.

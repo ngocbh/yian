@@ -37,6 +37,7 @@ import {
   splitOllamaBaseUrl,
   SUPPORTED_LLM_PROVIDERS,
   validateBaseUrl,
+  validateEndpoint,
 } from "../llm_clients/config.ts";
 import {
   validateHeaderName,
@@ -45,6 +46,7 @@ import {
   validateOrganization,
 } from "../llm_clients/connection_settings.ts";
 import {
+  checkedUrl,
   type Connection,
   ConnectionSnapshot,
   embeddingModel,
@@ -372,8 +374,8 @@ function textModels(models: readonly string[]): string[] {
  * Return where the calls of a login to `provider` go, which its check asks and the store keeps
  * with it: its base-URL variable when set, else its built-in endpoint. Azure's is asked for.
  *
- * @throws {AuthError} The variable's URL can't be called, or can't be sent a key; the message
- *   names the variable, never its value.
+ * @throws {AuthError} The variable's URL can't be called, saved, or sent a key; the message names
+ *   the variable, never its value.
  */
 function signInEndpoint(provider: string, keyed: boolean, env: CliIo["env"]): string {
   return asAuthError("", () => {
@@ -385,7 +387,10 @@ function signInEndpoint(provider: string, keyed: boolean, env: CliIo["env"]): st
           "runs --provider ollama and --model",
       );
     }
-    return keylessEndpoint(provider, env)[0];
+    const [endpoint] = keylessEndpoint(provider, env);
+    // Runs read Ollama's variable more loosely than a saved connection's endpoint.
+    if (provider !== "ollama") return endpoint;
+    return checkedUrl("OLLAMA_BASE_URL", () => validateEndpoint(endpoint, { plainHttp: true }));
   });
 }
 

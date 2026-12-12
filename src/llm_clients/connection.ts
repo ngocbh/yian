@@ -1203,7 +1203,7 @@ export function keyedEndpoint(provider: string, env: Env): string {
 }
 
 /** Return what `check` returns; a `RangeError` it throws is rethrown as `variable`'s. */
-function checkedUrl(variable: string, check: () => string): string {
+export function checkedUrl(variable: string, check: () => string): string {
   try {
     return check();
   } catch (error) {

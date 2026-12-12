@@ -11,6 +11,7 @@ import { join } from "node:path";
 
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import { ReplayDegraded, type RunEvent } from "../../src/events.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
@@ -36,6 +37,7 @@ import { tool } from "../../src/tools/function_tools.ts";
 import { listingDigest, type McpServer, mcpServer, RunServers } from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
+import { PreservedThinkingApi, signedThinking, textBlock, thinkingIn, toolUse } from "../helpers/anthropic_stub.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { NodeStartedRecord, NodeStepRecord, readRunLog, type RunRecord } from "../../src/runtime/log.ts";
 import { gated } from "../helpers/gate.ts";
@@ -1278,3 +1280,65 @@ for (const [what, stop, results] of [
 function withoutResults({ tools, messages }: ScriptedModel["requests"][number]) {
   return { tools, messages: messages.filter((message) => message.role !== "tool").map((message) => message.toJSON()) };
 }
+
+const OPUS = "provider: anthropic, model: claude-opus-5-5";
+
+/** `options` with every agent's Claude model on `api`, and `left`, why each request left thinking out. */
+function thinkingOn<T extends object>(api: PreservedThinkingApi, options: T) {
+  const left: string[] = [];
+  const models: ModelAccess = {
+    env: hostEnv(dir),
+    createModel: (_, { onReplayDegraded }) => api.model("claude-opus-5-5", { onReplayDegraded }),
+  };
+  const onEvent = (event: RunEvent) => {
+    if (event instanceof ReplayDegraded) left.push(event.reason);
+  };
+  return { options: { ...options, models, onEvent }, left };
+}
+
+test(
+  "a Claude model's earlier thinking is left out of a start whose server is gone or back, and sent by a start with the same tools",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await chatFlow("fake", OPUS);
+    const api = new PreservedThinkingApi(["S1", "S2", "S3", "S4"].map((each) => ["end_turn", signedThinking(each), textBlock(each)] as const));
+    const servers = [1, 2, 3, 4].map(() => mcpServer(namedOptions("echo")));
+    expect((await run(flow, {}, { log, tools: { fake: servers[0]! } })).status).toBe("waiting");
+    const lefts: string[][] = [];
+    for (const fake of [servers[1]!, null, servers[2]!, servers[3]!]) {
+      const { options, left } = thinkingOn(api, { tools: fake === null ? {} : ({ fake } as Record<string, McpServer>) });
+      await say(log, flow, "go", options);
+      lefts.push(left);
+    }
+    expect(api.sent.map((body) => (body.tools ?? []).map((each) => each.name))).toEqual([["fake_echo"], [], ["fake_echo"], ["fake_echo"]]);
+    expect(api.sent.map(thinkingIn)).toEqual([[], [], [], ["S3"]]);
+    expect(lefts).toEqual([[], ["other_prefix"], ["other_prefix"], ["other_prefix"]]);
+    expect(api.refused).toEqual([]);
+    await expectRebuilt(log);
+    for (const server of servers) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test(
+  "a running agent whose server is gone keeps its offer, so its Claude model's thinking goes back",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await agentFlow("ask_user, one");
+    const api = new PreservedThinkingApi([
+      ["tool_use", signedThinking("S1"), toolUse("c0", "ask_user", { question: "Go on?" })],
+      ["tool_use", signedThinking("S2"), toolUse("c1", "one_echo", { text: "hi" })],
+      ["end_turn", textBlock("done")],
+    ]);
+    const [one] = fake();
+    const ask_user = () => pending();
+    expect((await run(flow, {}, { log, ...thinkingOn(api, { tools: { ask_user, one } }).options })).status).toBe("waiting");
+    await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
+    const { options, left } = thinkingOn(api, { tools: { ask_user } });
+    expect((await resume(flow, { log, ...options })).output).toBe("done");
+    expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], ["S1", "S2"]]);
+    expect([left, api.refused]).toEqual([[], []]);
+    await expectClosed(one);
+  },
+  SLOW,
+);

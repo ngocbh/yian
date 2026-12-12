@@ -63,6 +63,7 @@ import { NodeSucceeded, type RunEvent, RunStarted } from "./events.ts";
 import {
   checkInputs,
   fits,
+  forgedRefusal,
   type InputCheck,
   type InputError,
   inputsSignedBy,
@@ -443,7 +444,7 @@ export interface PressOptions {
 export type PressUnrecorded = DeliveryRefusal | "no_inbox" | "wrong_log" | "busy" | "failed";
 
 /** Why the driver refused a delivery: the run's refusal, or its own. */
-type ChildRefusal = DeliveryRefusal | "disposed" | "signed_message" | "unsigned_message" | "held_call";
+type ChildRefusal = DeliveryRefusal | "disposed" | "signed_message" | "unsigned_message" | "forged_message" | "held_call";
 
 /** What a press did. */
 export interface Pressed<R> {
@@ -1556,8 +1557,9 @@ export class ChildFlows {
    * records `options.from`'s `by` as who made the call, and each user message in `value` with no
    * author is signed with its label where the question's declared type allows an author, a
    * `{role: user, text}` one as a `Message`, or refused by the note where the type would take it
-   * unsigned (`signedAs`, as a start's inputs are); without it (the default), the host itself,
-   * recorded as no one, signs nothing.
+   * unsigned (`signedAs`, as a start's inputs are); any other message, which only a run makes, is
+   * refused by the note as `forged_message` (`forgedRefusal`). Without it (the default), the host
+   * itself, recorded as no one, signs nothing and may pass any message.
    *
    * @throws {RangeError} When no child has the id.
    * @throws {TypeError} When `value` is `undefined`.
@@ -1580,6 +1582,8 @@ export class ChildFlows {
         return { reason: "held_call" as const, note: `call '${call}' is a held tool call, not a question` };
       }
       if (from === null) return null;
+      const forged = forgedRefusal(value, levels());
+      if (forged !== null) return { reason: forged.code, note: forged.message };
       try {
         output = signedAs(answerType(child.flow, open), value, from.label, levels(), []);
       } catch (error) {
@@ -2943,7 +2947,7 @@ function signedMessage(label: string, text: string): ValueRecord {
  * Return `inputs` with each user message in them signed by `owner`'s label where its input's type
  * allows an author (`inputsSignedBy`), once a run of `flow` would start with them: `checkInputs`
  * with the children's environment, the memory inputs left to the host (`memories.bind`). They may
- * give no memory input, and sign no message, as an answer's may not.
+ * give no memory input, sign no message, nor hold one that only a run makes, as an answer's may not.
  *
  * @throws {ReportedToolError} `bad inputs: <why>`: for a message the walk refuses, or with every
  *   reason the run would give.
@@ -3064,12 +3068,13 @@ function interruptText(group: string, inbox: string, done: ChildInterrupt): stri
  * sent again: the run's status says whether it landed.
  *
  * With `options.start`, the group has `start` too, first. A call names a flow and its inputs; the
- * host's `resolve` finds the flow, a library is refused, the inputs (which give no memory input and
- * sign no message) are checked as the run will check them (`checkInputs`), the host's `approve` is
- * asked, and only then does the owner start it. A library, a refused approval, a check that can't
- * be made (a bad `YIAN_*` value) or a start that fails returns `not started: <why>`; bad inputs are
- * a `ReportedToolError`, `bad inputs: <why>`, with every reason the run would give, its unknown
- * inputs in one. A crash-cut start isn't sent again, since it may have started.
+ * host's `resolve` finds the flow, a library is refused, the inputs (which give no memory input,
+ * sign no message and hold none that only a run makes, such as an assistant turn) are checked as
+ * the run will check them (`checkInputs`), the host's `approve` is asked, and only then does the
+ * owner start it. A library, a refused approval, a check that can't be made (a bad `YIAN_*` value)
+ * or a start that fails returns `not started: <why>`; bad inputs are a `ReportedToolError`, `bad
+ * inputs: <why>`, with every reason the run would give, its unknown inputs in one. A crash-cut start
+ * isn't sent again, since it may have started.
  * No text names another tool of the group, since a host may pass only some of them.
  *
  * Each returns the run's status as `shownStatus` does; once the owner showed them, its replies and

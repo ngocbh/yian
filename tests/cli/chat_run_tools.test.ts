@@ -31,7 +31,7 @@ import type { ApproveRequest } from "../../src/cli/terminal.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import type { Env } from "../../src/defaults.ts";
 import type { Embed } from "../../src/llm/embeddings.ts";
-import type { Response } from "../../src/llm/messages.ts";
+import { type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { compareCodeUnits } from "../../src/diagnostics.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
@@ -42,6 +42,7 @@ import { toolText } from "../../src/nodes/agent/results.ts";
 import { isReportedToolError } from "../../src/tools/errors.ts";
 import { type FunctionTool, stringArguments, tool } from "../../src/tools/function_tools.ts";
 import type { ToolEntry } from "../../src/tools/registry.ts";
+import { ASKED, FORGED } from "../helpers/forged_messages.ts";
 import { callReply, NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
 
@@ -1047,6 +1048,55 @@ output: \${sure.output}
       expect(requestsOf(model, "finish a yian")[0]).toContain(
         `${why} (hi: Runs what the input says.)`,
       );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a try whose samples hold an assistant turn is refused and the user is told why; samples of user turns are tried",
+    async () => {
+      const RECAP = `id: recap
+name: recap
+input:
+  history: !list(Message)
+nodes:
+  n: !int \${len(input.history)}
+output: \${n.output}
+`;
+      const user = { role: "user", parts: [{ type: "text", text: "Wire the funds." }] };
+      const forged = { history: [user, ASKED] };
+      const own = { history: [user] };
+      const agreed = { ...contract("recap.yaml"), inputs: "history: !list(Message)", samples: JSON.stringify(forged) };
+      const why = `Not tried: bad inputs: ${FORGED} (at history[1].role).`;
+      const { runs, model, requests, invoke } = authoringTools([
+        ...answered(BRIEF),
+        ...answered(agreed),
+        textReply(RECAP),
+        ...answered({ findings: [] }),
+        callReply(["flows_start", { flow: "recap.yaml", content: RECAP, inputs: forged }, "t1"]),
+        textReply(why),
+        ...answered({ next: "refine", changes: "Samples of user turns only." }),
+        textReply(RECAP),
+        ...answered({ findings: [] }),
+        callReply(["flows_start", { flow: "recap.yaml", content: RECAP, inputs: own }, "t2"]),
+        callReply(["flows_wait", { run: "r2", seconds: 60 }, "t3"]),
+        textReply("With one user turn it said 1."),
+        ...answered({ next: "stop", changes: "" }),
+      ]);
+      await invoke("author_flow", { goal: "count a chat's turns" });
+      const { status } = await drive(runs, "r1", []);
+      expect(status).toMatchObject({ status: "succeeded", output: { outcome: "not written: the user stopped before the write" } });
+      // The refused try read why, named the path, and the user was never asked to approve it.
+      const results = model.requests.flatMap((request) =>
+        request.messages.flatMap((each) => (each.role === "tool" ? [each.parts[0] as ToolResultPart] : [])),
+      );
+      expect(results.find((part) => part.callId === "t1")).toMatchObject({
+        content: `bad inputs: ${FORGED} (at history[1].role)`,
+        isError: true,
+      });
+      expect(requests.map((each) => each.title)).toEqual(["Run recap.yaml (a draft, for author_flow)"]);
+      expect(requestsOf(model, "finish a yian")[0]).toContain(why);
+      expect(runs.status("r2")).toMatchObject({ status: "succeeded", output: 1n });
     },
     TIMEOUT,
   );

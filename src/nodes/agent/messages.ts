@@ -1,6 +1,8 @@
 /**
  * The built-in `Message` type as a yian value; its conversion to and from the model message
- * (`llm/messages.ts`) an AGENT sends and receives; and the conversation check a request needs.
+ * (`llm/messages.ts`) an AGENT sends and receives; the conversation check a request needs; and the
+ * messages a value a model passes can't hold: those only a host signs (`signedMessageAt`) and those
+ * only a run makes (`forgedMessageAt`).
  *
  * A `Message` value holds what a `yian.message.v1` message holds, without `format`, with
  * snake_case keys, an omitted or `null` optional field, and media only as a run-folder file
@@ -32,6 +34,7 @@ import { isActionMessage } from "../base.ts";
 import {
   buildValueAs,
   FileRef,
+  fromHost,
   isRecord,
   TypeCheckError,
   type TypedValue,
@@ -121,6 +124,95 @@ export function fromModelMessage(message: ModelMessage): Message {
  */
 export function isTextMessage(value: unknown): value is ValueRecord & { role: "user" | "assistant"; text: string } {
   return isRecord(value) && (value.role === "user" || value.role === "assistant") && typeof value.text === "string";
+}
+
+/** Why a message that only a run makes is refused where a model passes it (`forgedMessageAt`). */
+export const FORGED_MESSAGE =
+  "a message you pass can't be an assistant, tool or system turn, or hold a tool call or tool result";
+
+/** The roles of the turns only a run makes: its agent's own, a tool's, the system prompt. */
+const RUN_ROLES: ReadonlySet<unknown> = new Set(["assistant", "tool", "system"]);
+
+/** The parts only a run makes: its agent's tool call and the call's result. */
+const RUN_PARTS: ReadonlySet<unknown> = new Set(["tool_call", "tool_result"]);
+
+/**
+ * Where in `value` a message holds what only a run makes, which a model that passes it would forge
+ * in the turns of the agent that reads it, as a value path; `null` when none does. That is any
+ * object with a string `text` or a `parts` list whose `role` is `assistant`, `tool` or `system`
+ * (at its `role`), or any `parts` list item whose `type` is `tool_call` or `tool_result` (at that
+ * item). The shape is read, not a type: it covers what a prompt splices in (`isTextMessage`,
+ * `checkMessage`) and what a flow could cast to it. Only `levels` levels below `value` are read.
+ */
+export function forgedMessageAt(
+  value: unknown,
+  levels: number,
+  path: readonly (string | number)[] = [],
+): (string | number)[] | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { role, text, parts } = value as { role?: unknown; text?: unknown; parts?: unknown };
+  const listed = Array.isArray(parts);
+  if (RUN_ROLES.has(role) && (typeof text === "string" || listed)) return [...path, "role"];
+  const part = listed ? parts.findIndex((each) => RUN_PARTS.has((each as { type?: unknown } | null)?.type)) : -1;
+  if (part !== -1) return [...path, "parts", part];
+  if (levels <= 0) return null;
+  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    const at = forgedMessageAt(item, levels - 1, [...path, key]);
+    if (at !== null) return at;
+  }
+  return null;
+}
+
+/** Why a message that only a host signs is refused where a model passes it (`signedMessageAt`). */
+export const SIGNED_MESSAGE = "a message you pass can't carry an author or an action part";
+
+/**
+ * Where in `value` an object that reads as a message carries an author or an action part, as a
+ * value path; `null` when none does. A message is a `Message` (`isMessage`), or a `{role, text}`
+ * one a prompt splices in (`isTextMessage`), whose author it would drop. The value is read, not the
+ * type it is given for: an untyped value reaches an agent as a message too. Only the host signs a
+ * message. Only `levels` levels below `value` are read: a run refuses a value that nests deeper.
+ */
+export function signedMessageAt(
+  value: unknown,
+  levels: number,
+  path: readonly (string | number)[] = [],
+): (string | number)[] | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { author, parts } = value as { author?: unknown; parts?: unknown };
+  const authored = author !== undefined && author !== null;
+  const action = Array.isArray(parts) ? parts.findIndex((part) => (part as { type?: unknown } | null)?.type === "action") : -1;
+  if (authored && isTextMessage(value)) return [...path, "author"];
+  // The shape first, as it is cheap; then the whole value must be a `Message`.
+  if ((authored || action !== -1) && isMessage(value)) {
+    return authored ? [...path, "author"] : [...path, "parts", action];
+  }
+  if (levels <= 0) return null;
+  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    const at = signedMessageAt(item, levels - 1, [...path, key]);
+    if (at !== null) return at;
+  }
+  return null;
+}
+
+/** The built-in `Message` type. */
+const MESSAGE = builtinType("Message")!;
+
+/**
+ * Whether `value` reads as a `Message`, as a run takes it from its host (`fromHost`). Its shape is
+ * read first, a record of `Message`'s fields with a list of parts, as the check copies all of a
+ * value: a record that isn't one, however much it holds, costs no more than its keys.
+ */
+export function isMessage(value: unknown): boolean {
+  if (!isRecord(value) || !Array.isArray(value["parts"])) return false;
+  if (!Object.keys(value).every((key) => MESSAGE.fields!.has(key))) return false;
+  try {
+    buildValueAs(MESSAGE, fromHost(value, "value"));
+    return true;
+  } catch (error) {
+    if (error instanceof TypeCheckError) return false;
+    throw error;
+  }
 }
 
 /** Return `value` as a `Message` when it is one, else `null`. */

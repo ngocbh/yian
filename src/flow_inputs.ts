@@ -12,7 +12,8 @@
  *
  * The user messages a model passes a run, in its inputs or in an answer, are signed by who passed
  * them, or refused (`SigningRefused`), by one walk of their declared types (`inputsSignedBy`,
- * `signedAs`), which `signInputs` and the child-flow driver share.
+ * `signedAs`), which `signInputs` and the child-flow driver share. Any other message there, which
+ * only a run makes, is refused (`forgedRefusal`).
  *
  * Knows about: compile, compose, defaults, diagnostics, labels, memory, nodes, run, runtime, tools'
  * default people and typesys.
@@ -29,7 +30,14 @@ import { checkedLabel, labelsAlike } from "./labels.ts";
 import type { MemoryContract } from "./memory/base.ts";
 import { FileMemory } from "./memory/file.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
-import { isTextMessage } from "./nodes/agent/messages.ts";
+import {
+  FORGED_MESSAGE,
+  forgedMessageAt,
+  isMessage,
+  isTextMessage,
+  SIGNED_MESSAGE,
+  signedMessageAt,
+} from "./nodes/agent/messages.ts";
 import { argumentsSchema } from "./nodes/agent/structured.ts";
 import { failureMessage, NodeAssertFailed } from "./nodes/base.ts";
 import { BindingError, bindParams, copyValue } from "./nodes/binding.ts";
@@ -40,7 +48,6 @@ import { DEFAULT_PEOPLE } from "./tools/background.ts";
 import { YianRangeError, YianTypeError } from "./typesys/errors.ts";
 import type { JsonObject, JsonValue } from "./typesys/json.ts";
 import { VariablePool } from "./typesys/pool.ts";
-import { builtinType } from "./typesys/types.ts";
 import {
   buildValueAs,
   fromHost,
@@ -261,7 +268,9 @@ export async function checkInputs(
  * Each input is read through its declared type. A user `Message` with no author is signed where the
  * type allows an author, and a `{role: user, text}` message becomes a signed `Message` where the type
  * takes one. Any other user message the type takes is refused, and so is a message of either role,
- * in any input, that carries an author or an action part. An input that nests deeper than `env`'s
+ * in any input, that carries an author or an action part, and one that only a run makes: an
+ * assistant, tool or system turn, or a tool call or tool result part (`forgedMessageAt`), which
+ * would reach the flow's agents as their own. An input that nests deeper than `env`'s
  * limit is refused too: the walk reads no deeper, and a run under a higher limit would take it. An
  * input `flow` doesn't declare, inputs that aren't a record and a memory input's instance come back
  * as given, for the run to refuse or bind.
@@ -436,12 +445,13 @@ async function checkAsserts(flow: ComposedFlow, record: ValueRecord, errors: Inp
 }
 
 /** Why a message a run is given is refused (`SigningRefused`). */
-export type SigningRefusal = "signed_message" | "unsigned_message";
+export type SigningRefusal = "signed_message" | "unsigned_message" | "forged_message";
 
 /**
  * A message refused where it was passed to a run: one that carries an author or an action part,
- * which only its host may sign (`signed_message`), or a user message that can't be signed, which
- * would reach an agent with no author (`unsigned_message`). Its message says why, to the model that
+ * which only its host may sign (`signed_message`), a user message that can't be signed, which
+ * would reach an agent with no author (`unsigned_message`), or one that only a run makes, which
+ * would reach an agent as its own turn (`forged_message`). Its message says why, to the model that
  * passed it, and where.
  */
 export class SigningRefused extends YianRangeError {
@@ -459,12 +469,6 @@ export class SigningRefused extends YianRangeError {
   }
 }
 
-/** Why a message that carries an author or an action part is refused. */
-const SIGNED = "a message you pass can't carry an author or an action part";
-
-/** The built-in `Message` type. */
-const MESSAGE = builtinType("Message")!;
-
 /**
  * `inputs`, given for a run of `flow`, with each user message in them signed by `label` where its
  * input's declared type allows an author (`signedAs`), as a new record. Inputs that aren't a record
@@ -473,16 +477,22 @@ const MESSAGE = builtinType("Message")!;
  * the inputs are read, the most a run takes.
  *
  * @throws SigningRefused `signed_message` for a message in them that carries an author or an action
- *   part (`signedMessageAt`), and `unsigned_message` for a user message an input's type would take
- *   unsigned.
+ *   part (`signedMessageAt`), `forged_message` for one that only a run makes (`forgedMessageAt`),
+ *   and `unsigned_message` for a user message an input's type would take unsigned.
  */
 export function inputsSignedBy(flow: ComposedFlow, inputs: unknown, label: string, levels: number): unknown {
   if (!isRecord(inputs)) return inputs;
   const types = new Map(flow.input.map((param) => [param.name, param.contract?.type ?? null]));
   const read = (name: string) => !isMemoryType(types.get(name));
   const entries = Object.entries(inputs);
-  const signed = signedMessageAt(Object.fromEntries(entries.filter(([name]) => read(name))), levels);
-  if (signed !== null) throw new SigningRefused("signed_message", SIGNED, signed);
+  const readable = Object.fromEntries(entries.filter(([name]) => read(name)));
+  const signed = signedMessageAt(readable, levels);
+  if (signed !== null) throw new SigningRefused("signed_message", SIGNED_MESSAGE, signed);
+  // Each input on its own: the record of inputs is no message, whatever its names.
+  for (const [name, value] of Object.entries(readable)) {
+    const forged = forgedRefusal(value, levels - 1, [name]);
+    if (forged !== null) throw forged;
+  }
   const sign = (name: string, value: unknown) =>
     types.has(name) && read(name) ? signedAs(types.get(name)!, value, label, levels - 1, [name]) : value;
   return Object.fromEntries(entries.map(([name, value]) => [name, sign(name, value)]));
@@ -494,37 +504,20 @@ export function inputsSignedBy(flow: ComposedFlow, inputs: unknown, label: strin
  */
 export function signedRefusal(value: unknown, levels: number): SigningRefused | null {
   const at = signedMessageAt(value, levels);
-  return at === null ? null : new SigningRefused("signed_message", SIGNED, at);
+  return at === null ? null : new SigningRefused("signed_message", SIGNED_MESSAGE, at);
 }
 
 /**
- * Where in `value` an object that reads as a message carries an author or an action part, as a
- * value path; `null` when none does. A message is a `Message` (`checkMessage`), or a `{role, text}`
- * one a prompt splices in (`isTextMessage`), whose author it would drop. The value is read, not the
- * type the question declares: an untyped answer reaches an agent as a message too. Only the host
- * signs a message. Only `levels` levels below `value` are read: a run refuses a value that nests
- * deeper.
+ * `value`'s first message that only a run makes (`forgedMessageAt`), refused as `forged_message` at
+ * its path below `path`; `null` when none is. Only `levels` levels below `value` are read.
  */
-function signedMessageAt(
+export function forgedRefusal(
   value: unknown,
   levels: number,
   path: readonly (string | number)[] = [],
-): (string | number)[] | null {
-  if (typeof value !== "object" || value === null) return null;
-  const { author, parts } = value as { author?: unknown; parts?: unknown };
-  const authored = author !== undefined && author !== null;
-  const action = Array.isArray(parts) ? parts.findIndex((part) => (part as { type?: unknown } | null)?.type === "action") : -1;
-  if (authored && isTextMessage(value)) return [...path, "author"];
-  // The shape first, as it is cheap; then the whole value must be a `Message`.
-  if ((authored || action !== -1) && isMessage(value)) {
-    return authored ? [...path, "author"] : [...path, "parts", action];
-  }
-  if (levels <= 0) return null;
-  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
-    const at = signedMessageAt(item, levels - 1, [...path, key]);
-    if (at !== null) return at;
-  }
-  return null;
+): SigningRefused | null {
+  const at = forgedMessageAt(value, levels, path);
+  return at === null ? null : new SigningRefused("forged_message", FORGED_MESSAGE, at);
 }
 
 /** Why a user `Message` is refused where its type takes it but can't hold the signer's author. */
@@ -716,16 +709,6 @@ export function fits(type: Type, value: unknown): boolean {
     if (error instanceof TypeCheckError) return false;
     throw error;
   }
-}
-
-/**
- * Whether `value` reads as a `Message`. Its shape is read first, a record of `Message`'s fields with
- * a list of parts, as `fits` copies all of a value: a record that isn't one, however much it holds,
- * costs no more than its keys.
- */
-function isMessage(value: unknown): boolean {
-  if (!isRecord(value) || !Array.isArray(value["parts"])) return false;
-  return Object.keys(value).every((key) => MESSAGE.fields!.has(key)) && fits(MESSAGE, value);
 }
 
 /** What a flow can do with one of its memory inputs. */

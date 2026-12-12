@@ -1,7 +1,4 @@
-/**
- * Private credential storage, with locked atomic writes: one saved login per provider (version 1,
- * with refresh), or named connections (version 2).
- */
+/** Private storage of named connections and their secrets, with locked atomic writes and refresh. */
 
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -29,33 +26,20 @@ import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
   AuthError,
-  type AuthState,
   checkConnectionName,
   checkRequestedName,
   ConnectionFault,
   type Credentials,
   isUsableConnection,
-  isUsableLogin,
   OAuthCredentials,
-  ProviderSelection,
   SavedConnection,
 } from "./common.ts";
 
-// Entry keys written only when set, so a login without them is stored as before.
-const OPTIONAL_ENTRY_KEYS = new Set(["endpoint", "organization", "project"]);
-const ENTRY_KEYS = ["method", "model", "credential_id", "credentials"];
-const STORE_KEYS = ["version", "default_provider", "providers"];
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
 const OAUTH_KEYS = ["access_token", "refresh_token", "expires_at", "account_id"];
 
 const OVERSIZED = "Credential storage exceeds its size limit";
-
-/** Saved logins by provider, in file order. */
-type Providers = Map<string, [ProviderSelection, Credentials | null]>;
-
-/** What a store holds: the default provider, the logins, and the default embedding model. */
-type Saved = [defaultProvider: string | null, providers: Providers, defaultEmbedding: string | null];
 
 /**
  * How a refresh flight ended: its credentials, the locked section's error, or `stopped` when the
@@ -63,9 +47,8 @@ type Saved = [defaultProvider: string | null, providers: Providers, defaultEmbed
  */
 type Outcome = { credentials: Credentials } | { error: unknown } | { stopped: true };
 
-// Refreshes in flight in this process, keyed by store path, provider and expected credential id
-// (version 1), or by store path, connection id and requested name (version 2), so parallel
-// callers share one refresh and a joiner only receives the login it pinned.
+// Refreshes in flight in this process, keyed by store path, connection id and requested name, so
+// parallel callers share one refresh and a joiner only receives the connection it pinned.
 const flights = new Map<string, Promise<Outcome>>();
 
 /**
@@ -106,8 +89,8 @@ interface Directory {
   ino: bigint;
 }
 
-/** Options of an `AuthStore`. */
-export interface AuthStoreOptions {
+/** Options of a `ConnectionStore`. */
+export interface ConnectionStoreOptions {
   /** The environment read for the default path and for `~` (`HOME`); default `processEnv`. */
   env?: Env;
   /** The clock for token expiry and the sleep for the lock wait; default `realScheduler`. */
@@ -153,32 +136,6 @@ export class StorageError extends AuthError {
  */
 export function isStorageError(error: unknown): error is StorageError {
   return error instanceof StorageError;
-}
-
-/**
- * Whether the saved login `previous` sends what `selection` with `credentials` would: the same
- * method, endpoint, organization and project and, for an API key, the same key and header names
- * and values. A subscription is never the same: a new sign-in brings new tokens. The secrets are
- * compared by digest, in constant time.
- */
-function sameLogin(
-  [saved, savedCredentials]: [ProviderSelection, Credentials | null],
-  selection: ProviderSelection,
-  credentials: Credentials | null,
-): boolean {
-  if (
-    saved.method !== selection.method ||
-    saved.method === "subscription" ||
-    saved.endpoint !== selection.endpoint ||
-    saved.organization !== selection.organization ||
-    saved.project !== selection.project
-  ) {
-    return false;
-  }
-  if (!(savedCredentials instanceof ApiKeyCredentials && credentials instanceof ApiKeyCredentials)) {
-    return savedCredentials === null && credentials === null;
-  }
-  return timingSafeEqual(keyDigest(savedCredentials), keyDigest(credentials));
 }
 
 /** Throw unless `credentials` is `null` or exactly an `ApiKeyCredentials` or `OAuthCredentials`. */
@@ -269,6 +226,14 @@ function unsafeLock(path: string): StorageError {
   else if (stats?.isBlockDevice() || stats?.isCharacterDevice()) what = ", not a device";
   else if (stats !== null && stats.nlink > 1) what = `, not a file with ${stats.nlink} links`;
   return new StorageError(`${named("lock", path)} must be a regular file with one link${what}`);
+}
+
+/** Return the way out of a store at `path` whose logins can't be read: remove it and sign in again. */
+function signInAgain(path: string): string {
+  return (
+    `remove it with \`yian auth --remove --auth-file ${shellQuote(path)}\` and sign in again with ` +
+    "`yian auth <provider>`"
+  );
 }
 
 /** Return the error for `part` at `path` being replaced while the store used it. */
@@ -401,53 +366,10 @@ function spacedJson(value: unknown): string {
   return `{${entries.map(([key, item]) => `${spacedJson(key)}: ${spacedJson(item)}`).join(", ")}}`;
 }
 
-/** Return the provider choice, saved logins and embedding model `text` holds; throw if it is not a v1 store. */
-function parseStore(text: string): Saved {
-  const value = parseJson(text, "plain");
-  if (!isRecord(value)) throw new YianTypeError("store");
-  const embedding = value[EMBEDDING_KEY];
-  if (!hasKeys(value, embedding === undefined ? STORE_KEYS : [...STORE_KEYS, EMBEDDING_KEY])) {
-    throw new YianTypeError("store");
-  }
-  if (embedding !== undefined && typeof embedding !== "string") throw new YianTypeError(EMBEDDING_KEY);
-  const providerEntries = value["providers"];
-  if (value["version"] !== 1n || !isRecord(providerEntries)) throw new YianTypeError("store");
-  const providers: Providers = new Map();
-  for (const [provider, entry] of Object.entries(providerEntries)) {
-    if (!isRecord(entry)) throw new YianTypeError("entry");
-    const optional = Object.keys(entry).filter((key) => OPTIONAL_ENTRY_KEYS.has(key));
-    if (!hasKeys(entry, [...ENTRY_KEYS, ...optional])) throw new YianTypeError("entry");
-    // The writer omits unset ids, so a stored null is not canonical. A null endpoint stays
-    // readable, as stores before these ids allowed it.
-    if (entry["organization"] === null || entry["project"] === null) throw new YianTypeError("entry");
-    const credentials = loadCredentials(entry["method"], entry["credentials"]);
-    const selection = new ProviderSelection({
-      provider,
-      method: entry["method"],
-      model: entry["model"],
-      credentialId: entry["credential_id"],
-      endpoint: entry["endpoint"],
-      organization: entry["organization"],
-      project: entry["project"],
-      headerNames: credentials instanceof ApiKeyCredentials ? credentials.headers.map(([name]) => name) : [],
-    });
-    providers.set(provider, [selection, credentials]);
-  }
-  const fallback = value["default_provider"];
-  if (fallback !== null && (typeof fallback !== "string" || !providers.has(fallback))) {
-    throw new YianTypeError("default_provider");
-  }
-  return [fallback, providers, embedding ?? null];
-}
-
 /**
  * A store's private JSON file: the checked folder and file, reads without a lock, the
- * `<path>.lock` file lock, and atomic writes. Reading a missing file creates nothing. POSIX-only.
- *
- * The path is `path`, else `YIAN_AUTH_FILE`, else `<XDG_CONFIG_HOME or ~/.config>/yian/auth.json`,
- * with `~` and a leading `~/` expanded from `HOME` (or the account's home directory) and made
- * absolute. `fix` gives the advice a damaged file's message ends with, from the quoted path.
- * Throws `RangeError` if a timing option is out of range.
+ * `<path>.lock` file lock, and atomic writes. Reading a missing file creates nothing. Its `path`
+ * and options are `ConnectionStore`'s.
  */
 class PrivateFile {
   /** The file's absolute path. */
@@ -459,12 +381,11 @@ class PrivateFile {
   /** How long before expiry a subscription token is refreshed, in milliseconds. */
   readonly refreshMarginMs: number;
   readonly #lockTimeoutMs: number;
-  readonly #fix: string;
   // Named after a digest of the file's name, so a sweep never takes another store's temporary in
   // the folder, and a long name leaves room for it.
   readonly #temporary: string;
 
-  constructor(path: string | null | undefined, options: AuthStoreOptions, fix: (quoted: string) => string) {
+  constructor(path: string | null | undefined, options: ConnectionStoreOptions) {
     const {
       env = processEnv,
       scheduler = realScheduler,
@@ -483,7 +404,6 @@ class PrivateFile {
     this.scheduler = scheduler;
     this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
-    this.#fix = fix(shellQuote(this.path));
     this.#temporary = `.auth-${createHash("sha256").update(basename(this.path)).digest("hex").slice(0, 16)}-`;
     if (
       typeof lockTimeoutMs !== "number" ||
@@ -497,7 +417,9 @@ class PrivateFile {
 
   /** Return the error for the file, whose contents can't be read, `problem` saying why. */
   damaged(problem: string): StorageError {
-    return new StorageError(`${named("file", this.path)} ${problem}; restore it, or ${this.#fix}`, { damaged: true });
+    return new StorageError(`${named("file", this.path)} ${problem}; restore it, or ${signInAgain(this.path)}`, {
+      damaged: true,
+    });
   }
 
   /**
@@ -695,13 +617,13 @@ class PrivateFile {
   }
 
   /**
-   * Delete the file under its lock, keeping the lock file; with `sweep`, also the temporaries
-   * that crashed writes left, an older yian's included.
+   * Delete the file under its lock, keeping the lock file, and the temporaries that crashed
+   * writes left, an older yian's included.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
    * is removed, never followed.
    */
-  async delete(sweep = false): Promise<void> {
+  async delete(): Promise<void> {
     this.signal?.throwIfAborted();
     const directory = this.openDirectory();
     if (directory === null) return;
@@ -723,7 +645,7 @@ class PrivateFile {
       // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
       // the store goes.
       await this.locked(() => {
-        if (sweep) this.sweep(directory, true);
+        this.sweep(directory, true);
         // The unlink goes by path, not through the checked directory's descriptor, so check the
         // path still names that directory, as `write` does.
         this.checkSameDirectory(directory);
@@ -741,331 +663,8 @@ class PrivateFile {
   }
 }
 
-/**
- * Persist one saved login per provider, with an optional default, and an optional default
- * embedding model, privately.
- *
- * A login holds an API key, a subscription, or no credential; an Azure login also holds its
- * endpoint. An API-key login may hold connection settings: extra request headers and, for
- * `openai`, an organization and project id. The store is a JSON file in a directory that, like
- * the file, must be private to its owner and not a symbolic link. Reading a missing store never
- * creates a directory or lock file. Selection and credentials are committed together by `save`;
- * `setDefaultEmbedding` also creates a store, while `remove`, `setDefault` and `delete` change a
- * saved store and never create one. Writes and
- * refreshes hold the `<path>.lock` file lock; a refresh reloads under it and cannot replace a newer
- * connection. The store is POSIX-only.
- *
- * The path is `path`, else `YIAN_AUTH_FILE`, else `<XDG_CONFIG_HOME or ~/.config>/yian/auth.json`,
- * with `~` and a leading `~/` expanded from `HOME` (or the account's home directory) and made
- * absolute. Throws `RangeError` if a timing option is out of range.
- */
-export class AuthStore {
-  /** The store file's absolute path. */
-  readonly path: string;
-  readonly #file: PrivateFile;
-  readonly #scheduler: Scheduler;
-  readonly #signal: AbortSignal | undefined;
-  readonly #refreshMarginMs: number;
-
-  constructor(path?: string | null, options: AuthStoreOptions = {}) {
-    this.#file = new PrivateFile(
-      path,
-      options,
-      (quoted) => `delete every saved login in it and log in again (yian auth --remove --auth-file ${quoted})`,
-    );
-    this.path = this.#file.path;
-    this.#scheduler = this.#file.scheduler;
-    this.#signal = this.#file.signal;
-    this.#refreshMarginMs = this.#file.refreshMarginMs;
-  }
-
-  /** Read what the store in `directory` holds; empty if none. */
-  #load(directory: Directory | null): Saved {
-    return this.#file.load(directory, parseStore) ?? [null, new Map(), null];
-  }
-
-  /** Load the store without the lock, creating nothing. */
-  #snapshot(): Saved {
-    return this.#file.snapshot(parseStore) ?? [null, new Map(), null];
-  }
-
-  /** Atomically replace the store in `directory` with `saved`. */
-  #write(directory: Directory, [defaultProvider, providers, defaultEmbedding]: Saved): void {
-    const value: Record<string, unknown> = {
-      version: 1,
-      default_provider: defaultProvider,
-      providers: Object.fromEntries(
-        Array.from(providers, ([provider, [selection, credentials]]) => {
-          const entry: Record<string, unknown> = {
-            method: selection.method,
-            model: selection.model,
-            credential_id: selection.credentialId,
-            credentials: dumpCredentials(credentials),
-          };
-          for (const key of ["endpoint", "organization", "project"] as const) {
-            if (selection[key] !== null) entry[key] = selection[key];
-          }
-          return [provider, entry];
-        }),
-      ),
-    };
-    if (defaultEmbedding !== null) value[EMBEDDING_KEY] = defaultEmbedding;
-    this.#file.write(directory, value);
-  }
-
-  /** Read a nonsecret snapshot without creating or changing storage. */
-  read(): AuthState {
-    const [defaultProvider, providers, defaultEmbedding] = this.#snapshot();
-    const selections = Object.freeze(Array.from(providers.values(), ([selection]) => selection));
-    return Object.freeze({ defaultProvider, selections, defaultEmbedding });
-  }
-
-  /** Find the explicit provider's selection, or the saved default's; `null` if there is none. */
-  selection(provider?: string | null): ProviderSelection | null {
-    const state = this.read();
-    const name = provider ?? state.defaultProvider;
-    return state.selections.find((item) => item.provider === name) ?? null;
-  }
-
-  /**
-   * Return a provider's saved secrets as stored, without refresh or writes.
-   *
-   * Reads without the lock and returns expired subscription tokens as they are, so callers can
-   * scrub every secret the login may send.
-   *
-   * @returns `[apiKey, ...headerValues]` for an API-key login, `[accessToken, refreshToken,
-   *   accountId]` for a subscription, and `[]` for a login without a credential or no login.
-   * @throws AuthError The store is malformed or cannot be read.
-   */
-  savedSecrets(provider: string): readonly string[] {
-    return secretStrings(this.#snapshot()[1].get(provider)?.[1] ?? null);
-  }
-
-  /**
-   * Atomically reconnect a provider and optionally make it the default.
-   *
-   * The new login replaces the old one with its settings: settings not given here are not kept.
-   * `credentials` is the validated credential (an API key's headers are saved with it), or `null`
-   * for a provider that needs none; `endpoint` is the provider's base URL, such as an Azure
-   * resource, or the endpoint an `openai` API key is for (default OpenAI's API); `organization`
-   * and `project` are OpenAI ids, for an `openai` API key only; `makeDefault` (default `true`)
-   * makes the provider the default.
-   *
-   * A login saved again unchanged keeps its credential id, so runs pinned to it go on: same method,
-   * key, header names and values, endpoint, organization and project, whatever the model. Any
-   * other save, a subscription's included, gets a new id.
-   *
-   * @returns The saved selection.
-   * @throws AuthError The values are invalid or storage cannot be written.
-   */
-  async save(
-    provider: string,
-    credentials: Credentials | null,
-    model: string,
-    options: {
-      endpoint?: string | null;
-      organization?: string | null;
-      project?: string | null;
-      makeDefault?: boolean;
-    } = {},
-  ): Promise<ProviderSelection> {
-    const { organization = null, project = null, makeDefault = true } = options;
-    const openaiKey = provider === "openai" && credentials instanceof ApiKeyCredentials;
-    const endpoint = options.endpoint === undefined ? (openaiKey ? OPENAI_API_ENDPOINT : null) : options.endpoint;
-    checkCredentialClass(credentials);
-    const fields = {
-      provider,
-      method: credentials === null ? "none" : credentials.method,
-      model,
-      endpoint,
-      organization,
-      project,
-      headerNames: credentials instanceof ApiKeyCredentials ? credentials.headers.map(([name]) => name) : [],
-    };
-    let selection = new ProviderSelection({ ...fields, credentialId: randomBytes(16).toString("hex") });
-    // The snapshot refuses such a login, so saving it would make every run throw. A provider this
-    // version doesn't run is never read, so its login isn't checked.
-    if ((SUPPORTED_LLM_PROVIDERS as readonly string[]).includes(provider) && !isUsableLogin(selection)) {
-      throw new AuthError(`A ${provider} login can't be saved with this credential or endpoint`);
-    }
-    this.#signal?.throwIfAborted();
-    const directory = this.#file.openDirectory(true)!;
-    try {
-      await this.#file.locked(() => {
-        const [defaultProvider, providers, defaultEmbedding] = this.#load(directory);
-        const previous = providers.get(provider);
-        if (previous !== undefined && sameLogin(previous, selection, credentials)) {
-          selection = new ProviderSelection({ ...fields, credentialId: previous[0].credentialId });
-        }
-        providers.set(provider, [selection, credentials]);
-        this.#write(directory, [makeDefault ? provider : defaultProvider, providers, defaultEmbedding]);
-      });
-    } finally {
-      closeFd(directory.fd);
-    }
-    return selection;
-  }
-
-  /** Remove `provider`'s saved login, or make it the default; throw if it has none. */
-  async #update(provider: string, remove: boolean): Promise<void> {
-    const missing = () => new AuthError(`There is no saved ${provider} login; run 'yian auth' to list them`);
-    this.#signal?.throwIfAborted();
-    const directory = this.#file.openDirectory();
-    if (directory === null) throw missing();
-    try {
-      await this.#file.locked(() => {
-        let [defaultProvider, providers, defaultEmbedding] = this.#load(directory);
-        if (!providers.has(provider)) throw missing();
-        if (remove) {
-          providers.delete(provider);
-          if (defaultProvider === provider) defaultProvider = null;
-        } else {
-          defaultProvider = provider;
-        }
-        this.#write(directory, [defaultProvider, providers, defaultEmbedding]);
-      });
-    } finally {
-      closeFd(directory.fd);
-    }
-  }
-
-  /**
-   * Delete a provider's saved login, clearing the default if it names it.
-   *
-   * @throws AuthError The provider has no saved login or storage fails.
-   */
-  remove(provider: string): Promise<void> {
-    return this.#update(provider, true);
-  }
-
-  /**
-   * Make a saved provider the default.
-   *
-   * @throws AuthError The provider has no saved login or storage fails.
-   */
-  setDefault(provider: string): Promise<void> {
-    return this.#update(provider, false);
-  }
-
-  /**
-   * Save `embedding`, a `provider/model` the caller checked, as the model a new VectorDB memory is
-   * made with, creating the store if there is none.
-   *
-   * @throws AuthError Storage fails.
-   */
-  async setDefaultEmbedding(embedding: string): Promise<void> {
-    this.#signal?.throwIfAborted();
-    const directory = this.#file.openDirectory(true)!;
-    try {
-      await this.#file.locked(() => {
-        const [defaultProvider, providers] = this.#load(directory);
-        this.#write(directory, [defaultProvider, providers, embedding]);
-      });
-    } finally {
-      closeFd(directory.fd);
-    }
-  }
-
-  /**
-   * Delete the whole saved store under its lock, keeping the lock file.
-   *
-   * Creates nothing when neither the store nor its lock file exists. A symbolic link at the
-   * store's path is removed, never followed.
-   *
-   * @throws AuthError The directory is not private, the lock wait times out, or storage fails.
-   */
-  delete(): Promise<void> {
-    return this.#file.delete();
-  }
-
-  /**
-   * Resolve a pinned connection, refreshing expiring subscription tokens under the lock.
-   *
-   * An API key, or a subscription token valid beyond the refresh margin, returns as saved, read
-   * without the lock. Otherwise this takes the lock, reloads, and, unless another caller has
-   * refreshed meanwhile, saves and returns `refresh(current)`, which must keep the account id and
-   * be fresh. `refresh`'s own errors propagate unchanged.
-   *
-   * Parallel calls in this process for the same store path, provider and credential id share one
-   * refresh flight: the first runs it, the others wait for its credentials or rethrow its error
-   * (a failed refresh is not retried). A waiting caller has no timeout of its own: it waits until
-   * the flight settles or its store signal aborts. If the leader's signal aborts, the leader
-   * rejects with its reason and the waiting callers start over.
-   *
-   * @throws AuthError The saved login is no longer `expectedCredentialId`, has no credential, has
-   *   expired without a `refresh`, the refresh is refused, or storage fails.
-   */
-  async credentials(
-    provider: string,
-    expectedCredentialId: string,
-    options: { refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials> } = {},
-  ): Promise<Credentials> {
-    const { refresh } = options;
-    const pinned = (providers: Providers) => {
-      const pair = providers.get(provider);
-      if (pair === undefined || pair[0].credentialId !== expectedCredentialId) {
-        throw new AuthError("The saved connection changed");
-      }
-      if (pair[1] === null) throw new AuthError(`${provider} has no saved credential`);
-      return [pair[0], pair[1]] as const;
-    };
-    const fresh = (credentials: Credentials) =>
-      credentials instanceof ApiKeyCredentials ||
-      credentials.expiresAt * 1000 > this.#scheduler.now() + this.#refreshMarginMs;
-    this.#signal?.throwIfAborted();
-    const directory = this.#file.openDirectory();
-    try {
-      const [, saved] = pinned(this.#load(directory)[1]);
-      if (fresh(saved)) return saved;
-      // A saved login means the directory exists.
-      const locked = () => this.#file.locked(async () => {
-        const [defaultProvider, providers, defaultEmbedding] = this.#load(directory!);
-        const [selection, credentials] = pinned(providers);
-        if (fresh(credentials)) return credentials;
-        if (refresh === undefined) throw new AuthError("Subscription credentials expired; sign in again");
-        this.#signal?.throwIfAborted();
-        const expired = credentials as OAuthCredentials;
-        const updated: unknown = await refresh(expired);
-        if (
-          typeof updated !== "object" ||
-          updated === null ||
-          Object.getPrototypeOf(updated) !== OAuthCredentials.prototype ||
-          (updated as OAuthCredentials).accountId !== expired.accountId
-        ) {
-          throw new AuthError("Subscription refresh changed account identity");
-        }
-        const checked = updated as OAuthCredentials;
-        if (!fresh(checked)) throw new AuthError("Subscription refresh returned expired credentials");
-        providers.set(provider, [selection, checked]);
-        this.#write(directory!, [defaultProvider, providers, defaultEmbedding]);
-        return checked;
-      });
-      // Without a refresh the locked section only returns a fresh token or fails: nothing to share.
-      if (refresh === undefined) return await locked();
-      const key = [this.path, provider, expectedCredentialId].join("\0");
-      for (;;) {
-        const existing = flights.get(key);
-        const signal = this.#signal;
-        const stopped = (error: unknown) => signal?.aborted === true && error === signal.reason;
-        const outcome = await (existing === undefined ? lead(key, locked, stopped) : joined(existing, signal));
-        if ("credentials" in outcome) return outcome.credentials;
-        // Never refresh again after a failure: a refresh that timed out may have rotated the
-        // token, and reusing the old one can revoke the login.
-        if ("error" in outcome) throw outcome.error;
-        if (existing === undefined) throw this.#signal!.reason;
-        // Only the leader's own stop ended the flight, so the token is still due: start over, and
-        // the first joiner back leads the next flight. A stop during the leader's refresh request
-        // can't tell whether the server already rotated the token; the next flight sends the saved
-        // one.
-      }
-    } finally {
-      if (directory !== null) closeFd(directory.fd);
-    }
-  }
-}
-
-// Version 2 stores named connections; optional keys are written only when set.
-const STORE_V2_KEYS = ["version", "connections", "default", "provider_defaults"];
+// Optional keys are written only when set.
+const STORE_KEYS = ["version", "connections", "default", "provider_defaults"];
 const CONNECTION_KEYS = ["id", "provider", "method", "endpoint", "model", "credentials"];
 const OPTIONAL_CONNECTION_KEYS = ["organization", "project"];
 
@@ -1088,8 +687,7 @@ function emptyStore(): SavedConnections {
 /** Return the refusal of the version 1 store at `path`, which this yian doesn't migrate. */
 function versionOne(path: string): StorageError {
   return new StorageError(
-    `${named("file", path)} holds version 1 logins, which this yian can't read; remove it with ` +
-      `\`yian auth --remove --auth-file ${shellQuote(path)}\` and sign in again with \`yian auth <provider>\``,
+    `${named("file", path)} holds version 1 logins, which this yian can't read; ${signInAgain(path)}`,
     { damaged: true },
   );
 }
@@ -1099,14 +697,14 @@ function versionOne(path: string): StorageError {
  * another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated
  * id, or a default that names no connection or one of another provider.
  */
-function parseStoreV2(text: string, path: string): SavedConnections {
+function parseStore(text: string, path: string): SavedConnections {
   const value = parseJson(text, "plain");
   if (!isRecord(value)) throw new YianTypeError("store");
   if (value["version"] === 1n) throw versionOne(path);
   const embedding = value[EMBEDDING_KEY];
   if (
     value["version"] !== 2n ||
-    !hasKeys(value, embedding === undefined ? STORE_V2_KEYS : [...STORE_V2_KEYS, EMBEDDING_KEY])
+    !hasKeys(value, embedding === undefined ? STORE_KEYS : [...STORE_KEYS, EMBEDDING_KEY])
   ) {
     throw new YianTypeError("store");
   }
@@ -1157,7 +755,7 @@ function parseStoreV2(text: string, path: string): SavedConnections {
 }
 
 /** Return the stored form of `saved`. */
-function dumpStoreV2(saved: SavedConnections): Record<string, unknown> {
+function dumpStore(saved: SavedConnections): Record<string, unknown> {
   const connections = Array.from(saved.entries, ([name, [connection, credentials]]) => {
     const { id, provider, method, endpoint, model, organization, project } = connection;
     const stored = dumpCredentials(credentials);
@@ -1250,9 +848,6 @@ function found(saved: SavedConnections, name: string): Entry {
   return entry;
 }
 
-/** Options of a `ConnectionStore`: those of an `AuthStore`. */
-export type ConnectionStoreOptions = AuthStoreOptions;
-
 /** What `ConnectionStore.add` saves. */
 export interface ConnectionFields {
   provider: string;
@@ -1303,24 +898,23 @@ export interface StoreState {
  * `SavedConnection` with its secret, plus the store's default connection, each provider's
  * default, and the default embedding model.
  *
- * The file follows `AuthStore`'s private-file rules, at the same path. Reads take no lock and
- * create nothing. Each edit holds the `<path>.lock` file lock only for its read-modify-write,
- * and first removes the temporaries that crashed writes left. A version 1 file is refused, never
- * migrated; `delete` removes it. Names are `checkConnectionName`'s, so the environment's `env:`
- * connections are never saved. Throws `RangeError` if a timing option is out of range.
+ * The file and its folder must be private to their owner and not symbolic links. The path is
+ * `path`, else `YIAN_AUTH_FILE`, else `<XDG_CONFIG_HOME or ~/.config>/yian/auth.json`, with `~` and
+ * a leading `~/` expanded from `HOME` (or the account's home directory) and made absolute. The
+ * store is POSIX-only. Reads take no lock and create nothing. Each edit holds the `<path>.lock`
+ * file lock only for its read-modify-write, and first removes the temporaries that crashed writes
+ * left. A version 1 file is refused, never migrated; `delete` removes it. Names are
+ * `checkConnectionName`'s, so the environment's `env:` connections are never saved. Throws
+ * `RangeError` if a timing option is out of range.
  */
 export class ConnectionStore {
   /** The store file's absolute path. */
   readonly path: string;
   readonly #file: PrivateFile;
-  readonly #parse = (text: string) => parseStoreV2(text, this.path);
+  readonly #parse = (text: string) => parseStore(text, this.path);
 
   constructor(path?: string | null, options: ConnectionStoreOptions = {}) {
-    this.#file = new PrivateFile(
-      path,
-      options,
-      (quoted) => `remove it with \`yian auth --remove --auth-file ${quoted}\` and sign in again with \`yian auth <provider>\``,
-    );
+    this.#file = new PrivateFile(path, options);
     this.path = this.#file.path;
   }
 
@@ -1338,7 +932,7 @@ export class ConnectionStore {
         this.#file.sweep(directory);
         const saved = this.#file.load(directory, this.#parse) ?? emptyStore();
         const result = change(saved);
-        this.#file.write(directory, dumpStoreV2(saved));
+        this.#file.write(directory, dumpStore(saved));
         return result;
       });
     } finally {
@@ -1508,7 +1102,7 @@ export class ConnectionStore {
    * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
    */
   delete(): Promise<void> {
-    return this.#file.delete(true);
+    return this.#file.delete();
   }
 
   /**
@@ -1631,7 +1225,7 @@ export class ConnectionStore {
                 const [connection, stored] = check(saved);
                 if (!sameRefreshToken(stored as OAuthCredentials, expired)) return stored as OAuthCredentials;
                 saved.entries.set(connection.name, [connection, checked]);
-                this.#file.write(directory!, dumpStoreV2(saved), null);
+                this.#file.write(directory!, dumpStore(saved), null);
                 return null;
               },
               { scheduler, signal: null },

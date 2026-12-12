@@ -21,7 +21,7 @@
  * for the snapshot and OpenAI's credentials; `YIAN_DEFAULT_EMBEDDING` for `defaultEmbedding`; for
  * `callCredentials`, each provider's key variables (`apiKeyEnvNames`, so `GEMINI_API_KEY` after
  * Google's), `AZURE_OPENAI_AD_TOKEN` for Azure and `OLLAMA_BASE_URL` for Ollama; and, through
- * `AuthStore`, `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path; for the named
+ * `ConnectionStore`, `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path; for the named
  * connections, the variables of `ENV_CONNECTION_VARIABLES` and `PROVIDER_BASE_URL_ENV`,
  * `YIAN_DEFAULT_CONNECTION` and `YIAN_DEFAULT_MODEL`. An empty value counts as unset.
  */
@@ -48,7 +48,6 @@ import {
   isUsableConnection,
   KEYLESS_LOGINS,
   type OAuthCredentials,
-  type ProviderSelection,
   SavedConnection,
 } from "./auth/common.ts";
 import { OpenAIAuth } from "./auth/openai.ts";
@@ -918,38 +917,6 @@ export function usedHostKey(config: Readonly<AgentConfig>): boolean {
 export function withoutHostKey(config: Readonly<AgentConfig>): Readonly<AgentConfig> {
   if (!usedHostKey(config)) return config;
   return Object.fromEntries(Object.entries(config).filter(([key]) => !HOST_KEY_FIELDS.has(key)));
-}
-
-/**
- * Check that the saved OpenAI API-key login `selection` was made for `endpoint`, where a call with
- * its key goes, so a key checked against a gateway is never sent to OpenAI's API, or the reverse.
- * Endpoints compare by scheme, host, port and path, trailing slashes aside.
- *
- * @throws {AuthError} The login was made for another endpoint, or doesn't record one (it was
- *   saved before logins did).
- */
-export function checkLoginEndpoint(selection: ProviderSelection, endpoint: string): void {
-  if (selection.endpoint === null) {
-    throw new AuthError(
-      "The saved OpenAI API-key login doesn't record its endpoint; run 'yian auth openai' again and start a new run",
-    );
-  }
-  const key = (url: string) => {
-    try {
-      const { origin, pathname } = new URL(url);
-      return origin + pathname.replace(/\/+$/, "");
-    } catch {
-      return null;
-    }
-  };
-  const saved = key(selection.endpoint);
-  if (saved === null || saved !== key(endpoint)) {
-    throw new AuthError(
-      "The saved OpenAI API-key login was made for another endpoint than this run's OPENAI_BASE_URL " +
-        "(unset is OpenAI's API); set OPENAI_BASE_URL to the endpoint 'yian auth' lists for it, or run " +
-        "'yian auth openai' again, and start a new run",
-    );
-  }
 }
 
 /** What a call on a recorded connection sends, and where. */

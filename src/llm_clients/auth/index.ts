@@ -1,5 +1,5 @@
 /**
- * Provider credentials, private selection storage, and explicit login effects.
+ * Provider credentials, private connection storage, and explicit login effects.
  *
  * This model-access leaf stages credentials before selection is committed. The store owns atomic
  * credential/default updates and refresh serialization; OpenAI services own authentication HTTP
@@ -8,8 +8,8 @@
  * guards the whole exchange with one deadline and cancellation, caps the reply, and never follows
  * redirects.
  *
- * Also exports the option types of the store (`AuthStoreOptions`) and of `OpenAIAuth`'s injected
- * sender (`AuthRequest`, `AuthRequestOptions`).
+ * Also exports the option types of the store (`ConnectionStoreOptions`) and of `OpenAIAuth`'s
+ * injected sender (`AuthRequest`, `AuthRequestOptions`).
  *
  * Knows about: Node's built-in modules (`node:net` for the browser callback listener,
  * `node:crypto`, the file system), `defaults.ts`, `platform.ts`'s scheduler and file lock, the
@@ -18,7 +18,7 @@
  * injected HTTP, clock, and host callbacks.
  */
 
-export type { AuthState, Credentials, SavedConnection } from "./common.ts";
+export type { Credentials, SavedConnection } from "./common.ts";
 export {
   ApiKeyCredentials,
   AuthError,
@@ -26,12 +26,9 @@ export {
   HttpResponse,
   isAuthFailure,
   OAuthCredentials,
-  ProviderSelection,
 } from "./common.ts";
 export { type AuthRequest, type AuthRequestOptions, OpenAIAuth } from "./openai.ts";
 export {
-  AuthStore,
-  type AuthStoreOptions,
   type ConnectionFields,
   ConnectionStore,
   type ConnectionStoreOptions,

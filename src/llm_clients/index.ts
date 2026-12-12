@@ -9,7 +9,7 @@
  * `/embeddings` client, with the same credentials). `provider_blocks.ts` holds the schema of each
  * provider block, the request body of the API that provider's calls reach, checked at load and
  * again when a model is built, then sent as written by the wire protocols in `llm/protocols/`.
- * `auth/` owns staged login, private storage of one saved login per provider, and refresh.
+ * `auth/` owns staged login, private storage of named connections, and refresh.
  * `connection.ts` snapshots the environment and saved defaults (there is no built-in provider or
  * model), records nonsecret connection identities, resolves pinned credentials for requests, and
  * lists them so errors can be scrubbed (`callCredentials`, `scrubCallCredentials`).
@@ -22,16 +22,21 @@
  * and the `typesys` and `diagnostics.ts` helpers.
  */
 
-export type { AuthRequest, AuthRequestOptions, AuthState, AuthStoreOptions, Credentials } from "./auth/index.ts";
+export type {
+  AuthRequest,
+  AuthRequestOptions,
+  ConnectionStoreOptions,
+  Credentials,
+  SavedConnection,
+} from "./auth/index.ts";
 export {
   ApiKeyCredentials,
   AuthError,
-  AuthStore,
+  ConnectionStore,
   HttpResponse,
   isStorageError,
   OAuthCredentials,
   OpenAIAuth,
-  ProviderSelection,
 } from "./auth/index.ts";
 export {
   azureResourceEndpoint,

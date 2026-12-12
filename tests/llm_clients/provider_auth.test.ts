@@ -29,16 +29,12 @@ import {
   HttpResponse,
   isAuthFailure,
   isUsableConnection,
-  isUsableLogin,
   OAuthCredentials,
-  ProviderSelection,
   SavedConnection,
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import {
-  AuthStore,
-  type AuthStoreOptions,
   type ConnectionFields,
   ConnectionStore,
   type ConnectionStoreOptions,
@@ -78,18 +74,16 @@ async function rejected(promise: Promise<unknown>): Promise<Error> {
 }
 
 test("auth/index.ts exports the auth package names", async () => {
-  // The types (AuthState, Credentials) have no runtime value.
+  // The types (Credentials, SavedConnection) have no runtime value.
   const names = Object.keys(await import("../../src/llm_clients/auth/index.ts")).sort();
   expect(names).toEqual([
     "ApiKeyCredentials",
     "AuthError",
-    "AuthStore",
     "ConnectionFault",
     "ConnectionStore",
     "HttpResponse",
     "OAuthCredentials",
     "OpenAIAuth",
-    "ProviderSelection",
     "isAuthFailure",
     "isStorageError",
   ]);
@@ -258,90 +252,6 @@ describe("OAuthCredentials", () => {
   });
 });
 
-describe("ProviderSelection", () => {
-  test("checks connection settings", () => {
-    const selection = new ProviderSelection({
-      provider: "openai",
-      method: "api_key",
-      model: "m",
-      credentialId: "c".repeat(32),
-      endpoint: null,
-      organization: "org-1",
-      project: "proj-1",
-      headerNames: ["X-B", "X-A"],
-    });
-    expect(selection.headerNames).toEqual(["X-A", "X-B"]);
-    expect(Object.isFrozen(selection)).toBe(true);
-    expect(Object.isFrozen(selection.headerNames)).toBe(true);
-    const plain = new ProviderSelection({ provider: "p", method: "api_key", model: "m", credentialId: "c".repeat(32) });
-    expect(plain.headerNames).toEqual([]);
-    expect(plain.endpoint).toBeNull();
-    expect(plain.organization).toBeNull();
-    expect(plain.project).toBeNull();
-  });
-
-  const refusals: [string, Record<string, unknown>, string][] = [
-    ["empty provider", { provider: "" }, "Invalid provider selection"],
-    ["unknown method", { method: "other" }, "Invalid provider selection"],
-    ["endpoint with space", { endpoint: "has space" }, "Invalid provider selection"],
-    ["headerNames a string", { headerNames: "X-A" }, "Invalid provider selection"],
-    [
-      "subscription with organization",
-      { method: "subscription", organization: "org-1" },
-      "organization and project are only for an openai API-key login",
-    ],
-    [
-      "anthropic with project",
-      { provider: "anthropic", project: "proj-1" },
-      "organization and project are only for an openai API-key login",
-    ],
-    [
-      "subscription with headers",
-      { method: "subscription", headerNames: ["X-A"] },
-      "Connection headers are only for an API-key login",
-    ],
-    ["none with headers", { method: "none", headerNames: ["X-A"] }, "Connection headers are only for an API-key login"],
-    [
-      "ollama with headers",
-      { provider: "ollama", headerNames: ["X-A"] },
-      "Connection headers are not sent to provider ollama",
-    ],
-    [
-      "organization with space",
-      { organization: "has space" },
-      "Invalid provider selection: organization must be non-empty visible ASCII, without spaces",
-    ],
-    [
-      "Authorization header",
-      { headerNames: ["Authorization"] },
-      "Invalid provider selection: header Authorization is refused: yian sends the credential itself",
-    ],
-    [
-      "OpenAI-Project header",
-      { headerNames: ["OpenAI-Project"] },
-      "Invalid provider selection: header OpenAI-Project is refused: save the id as the login's organization or project",
-    ],
-    [
-      "case-repeated header",
-      { headerNames: ["X-A", "x-a"] },
-      "Invalid provider selection: a header name is given more than once (names ignore case)",
-    ],
-    [
-      "33 headers",
-      { headerNames: Array.from({ length: 33 }, (_, n) => `X-${n}`) },
-      "Invalid provider selection: headers must have at most 32 headers",
-    ],
-  ];
-  for (const [label, fields, message] of refusals) {
-    test(`refuses ${label}`, () => {
-      const values = { provider: "openai", method: "api_key", model: "m", credentialId: "c".repeat(32), ...fields };
-      const error = thrown(() => new ProviderSelection(values));
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(message);
-    });
-  }
-});
-
 /** A provider error carrying an HTTP `status`, like the openai SDK's `APIStatusError`. */
 class StatusError extends Error {
   readonly status: unknown;
@@ -409,16 +319,6 @@ function wrapped401(depth: number): Error {
   return error;
 }
 
-describe("isUsableLogin", () => {
-  test("a login without a key is usable exactly for the providers the key list calls keyless", () => {
-    for (const provider of Object.keys(PROVIDER_API_KEY_ENV)) {
-      const keyless = PROVIDER_API_KEY_ENV[provider] === null || OPTIONAL_API_KEY_PROVIDERS.has(provider);
-      const selection = new ProviderSelection({ provider, method: "none", model: "m", credentialId: "c".repeat(32) });
-      expect([provider, isUsableLogin(selection)]).toEqual([provider, keyless]);
-    }
-  });
-});
-
 describe("isAuthFailure", () => {
   const rows: [string, unknown, boolean][] = [
     ["auth-error", new AuthError("Subscription credentials expired"), true],
@@ -468,8 +368,8 @@ describe("the test preload", () => {
     if (authFile === undefined || home === undefined) throw new Error("YIAN_AUTH_FILE and HOME must be set");
     expect(dirname(authFile).startsWith(tmpdir())).toBe(true);
     expect(fs.existsSync(authFile)).toBe(false);
-    expect(new AuthStore().path).toBe(authFile);
-    expect(new AuthStore(null, { env: NO_ENV }).path).toBe(authFile);
+    expect(new ConnectionStore().path).toBe(authFile);
+    expect(new ConnectionStore(null, { env: NO_ENV }).path).toBe(authFile);
     expect(home.startsWith(tmpdir())).toBe(true);
     expect(fs.readdirSync(home)).toEqual([]);
     expect(process.env.XDG_CONFIG_HOME).toBeUndefined();
@@ -492,1427 +392,6 @@ describe("the test preload", () => {
   test("gives the next test a fresh store and home and drops what the last one set", () => {
     checkIsolated();
   });
-});
-
-describe("AuthStore", () => {
-  let tmp: string;
-  let file: string;
-
-  beforeEach(() => {
-    tmp = fs.mkdtempSync(join(tmpdir(), "yian-auth-"));
-    file = join(tmp, "auth", "auth.json");
-  });
-
-  afterEach(() => {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  });
-
-  /** Write `value` as the store at `path`: its directory 0700, the file 0600. */
-  function writeStore(path: string, value: unknown): void {
-    writeRaw(path, JSON.stringify(value));
-  }
-
-  /** Write `contents` as the store at `path`: its directory 0700, the file 0600. */
-  function writeRaw(path: string, contents: string | Uint8Array): void {
-    const directory = dirname(path);
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    fs.chmodSync(directory, 0o700);
-    fs.writeFileSync(path, contents);
-    fs.chmodSync(path, 0o600);
-  }
-
-  /** Return a one-provider store's text, the entry overridden by `entry`. */
-  function entryStore(provider = "p", entry: Record<string, unknown> = {}): string {
-    const value = {
-      method: "api_key",
-      model: "m",
-      credential_id: "c".repeat(32),
-      credentials: { api_key: "do-not-echo" },
-      ...entry,
-    };
-    return JSON.stringify({ version: 1, default_provider: null, providers: { [provider]: value } });
-  }
-
-  /** The error a malformed or oversized store at `path` reports, its fix after `problem`. */
-  const damagedMessage = (path: string, problem = "is malformed") =>
-    `Credential storage at ${path} ${problem}; restore it, or delete every saved login in it and log ` +
-    `in again (yian auth --remove --auth-file ${path})`;
-  /** The error a store file or folder at `path` that is not the kind it must be reports. */
-  const notRegular = (path: string, what: "at" | "folder" = "at") =>
-    what === "folder"
-      ? `Credential storage folder ${path} must be a folder, not a symbolic link or a file`
-      : `Credential storage ${what} ${path} must be a regular file with one link, not a symbolic link`;
-  /** The error a store folder replaced while in use reports. */
-  const changed = () => `Credential storage folder ${join(tmp, "auth")} changed while in use; try again`;
-
-  /** A saved openai API-key login. */
-  const savedStore = {
-    version: 1,
-    default_provider: "openai",
-    providers: {
-      openai: { method: "api_key", model: "model", credential_id: "c".repeat(32), credentials: { api_key: "secret" } },
-    },
-  };
-
-  test("a v1 store without the new fields still loads", async () => {
-    writeRaw(
-      file,
-      '{"default_provider": "openai", "providers": {"openai": {"credential_id": ' +
-        '"0123456789abcdef0123456789abcdef", "credentials": {"api_key": "sk-old"}, ' +
-        '"method": "api_key", "model": "gpt-4o"}}, "version": 1}\n',
-    );
-    const store = new AuthStore(file);
-    const selection = store.selection();
-    expect(selection?.provider).toBe("openai");
-    expect(selection?.method).toBe("api_key");
-    expect(selection?.endpoint).toBeNull();
-    const credentials = (await store.credentials("openai", selection!.credentialId)) as ApiKeyCredentials;
-    expect(credentials.apiKey).toBe("sk-old");
-  });
-
-  const subscription = {
-    access_token: "a",
-    refresh_token: "r",
-    expires_at: 9000,
-    account_id: "acct",
-    residency: null,
-  };
-  const malformed: string[] = [
-    "{",
-    "[]",
-    '{"version":99}',
-    '{"secret":"do-not-echo"}',
-    entryStore("p", { method: "none" }),
-    entryStore("p", { credentials: null }),
-    entryStore("p", { endpoint: ["do-not-echo"] }),
-    entryStore("p", { secret: "do-not-echo" }),
-    entryStore("p", { header_names: ["X-Gateway"] }),
-    entryStore("openai", { organization: ["do-not-echo"] }),
-    entryStore("openai", { organization: "" }),
-    entryStore("openai", { project: "do not echo" }),
-    entryStore("p", { organization: "do-not-echo" }),
-    entryStore("openai", { organization: null }),
-    entryStore("openai", { project: null }),
-    entryStore("ollama", { credentials: { api_key: "k", headers: { X: "do-not-echo" } } }),
-    entryStore("openai", { method: "subscription", project: "do-not-echo", credentials: subscription }),
-    entryStore("p", { credentials: { api_key: "k", headers: [["X", "do-not-echo"]] } }),
-    entryStore("p", { credentials: { api_key: "k", headers: {} } }),
-    entryStore("p", { credentials: { api_key: "k", headers: { X: 1 } } }),
-    entryStore("p", { credentials: { api_key: "k", headers: { Authorization: "do-not-echo" } } }),
-    entryStore("p", { credentials: { api_key: "k", headers: { X: "do-not-echo\n" } } }),
-    entryStore("p", { credentials: { api_key: "k", headers: { X: "do-not-echo", x: "v" } } }),
-    entryStore("p", { credentials: { api_key: "k", secret: "do-not-echo" } }),
-    entryStore("openai", { credentials: { api_key: "k", headers: { "OpenAI-Project": "do-not-echo" } } }),
-    entryStore("p").replace('"version":1', '"version":1.0'),
-    entryStore("p").replace('"version":1', '"version":1,"version":1'),
-    entryStore("openai", { method: "subscription", credentials: { ...subscription, extra: "do-not-echo" } }),
-    entryStore("openai", { method: "subscription", credentials: { ...subscription, account_id: undefined } }),
-  ];
-  for (const [index, contents] of malformed.entries()) {
-    test(`a malformed store fails without echoing its payload: ${index} ${contents.slice(0, 50)}`, () => {
-      writeRaw(file, contents);
-      const error = thrown(() => new AuthStore(file).read());
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(damagedMessage(file));
-      expect(error.message).not.toContain("do-not-echo");
-      expect(error.cause).toBeUndefined();
-    });
-  }
-
-  test("a store that isn't UTF-8 is malformed", () => {
-    const text = new TextEncoder().encode(entryStore("p"));
-    const at = text.indexOf("m".charCodeAt(0));
-    text[at] = 0xff;
-    writeRaw(file, text);
-    expect(thrown(() => new AuthStore(file).read()).message).toBe(damagedMessage(file));
-  });
-
-  test("a store reads a null endpoint", () => {
-    writeRaw(file, entryStore("p", { endpoint: null }));
-    expect(new AuthStore(file).selection("p")?.endpoint).toBeNull();
-  });
-
-  for (const target of ["directory", "file", "symlink"]) {
-    test(`a store rejects an insecure path: ${target}`, () => {
-      writeStore(file, savedStore);
-      if (target === "directory") {
-        fs.chmodSync(join(tmp, "auth"), 0o755);
-      } else if (target === "file") {
-        fs.chmodSync(file, 0o644);
-      } else {
-        const other = join(tmp, "auth", "other.json");
-        fs.renameSync(file, other);
-        fs.symlinkSync(other, file);
-      }
-      const error = thrown(() => new AuthStore(file).read());
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toMatch(/private|regular|symbolic/);
-    });
-  }
-
-  test("a store whose directory is a symlink is refused", () => {
-    writeStore(join(tmp, "real", "auth.json"), savedStore);
-    fs.symlinkSync(join(tmp, "real"), join(tmp, "auth"));
-    const error = thrown(() => new AuthStore(file).read());
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe(notRegular(join(tmp, "auth"), "folder"));
-    expect(error.cause).toBeUndefined();
-  });
-
-  test("a store whose folder path is a file is refused", () => {
-    fs.writeFileSync(join(tmp, "auth"), "", { mode: 0o600 });
-    const error = thrown(() => new AuthStore(file).read());
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe(notRegular(join(tmp, "auth"), "folder"));
-  });
-
-  test("a store file that is a symlink is refused by name", () => {
-    writeStore(join(tmp, "auth", "other.json"), savedStore);
-    fs.symlinkSync(join(tmp, "auth", "other.json"), file);
-    expect(thrown(() => new AuthStore(file).read()).message).toBe(notRegular(file));
-  });
-
-  test("a store file others can read names the file and the chmod that fixes it", () => {
-    writeStore(file, savedStore);
-    fs.chmodSync(file, 0o644);
-    const error = thrown(() => new AuthStore(file).read());
-    expect(error).toBeInstanceOf(StorageError);
-    expect(error.message).toBe(`Credential storage at ${file} must be private to its owner; fix it with: chmod 600 ${file}`);
-  });
-
-  test("a missing store in a folder others can read names the folder for reads and saves", async () => {
-    const directory = join(tmp, "auth");
-    fs.mkdirSync(directory, { mode: 0o755 });
-    fs.chmodSync(directory, 0o755);
-    const message = `Credential storage folder ${directory} must be private to its owner; fix it with: chmod 700 ${directory}`;
-    expect(thrown(() => new AuthStore(file).read()).message).toBe(message);
-    expect((await rejected(new AuthStore(file).save("openai", new ApiKeyCredentials("k"), "m"))).message).toBe(message);
-    expect(fs.existsSync(file)).toBe(false);
-  });
-
-  test("a store folder of another user says so instead of a chmod", () => {
-    writeStore(file, savedStore);
-    const uid = process.getuid!();
-    const spy = spyOn(process, "getuid").mockReturnValue(uid + 1);
-    let error: Error;
-    try {
-      error = thrown(() => new AuthStore(file).read());
-    } finally {
-      spy.mockRestore();
-    }
-    expect(error.message).toBe(
-      `Credential storage folder ${join(tmp, "auth")} belongs to another user; keep logins in a folder of your ` +
-        "own, such as the default ~/.config/yian",
-    );
-    expect(error.message).not.toContain("chmod");
-  });
-
-  test("a path the shell would split is quoted in the advice", () => {
-    const directory = join(tmp, "my auth");
-    const path = join(directory, "auth.json");
-    writeRaw(path, "not json");
-    expect(thrown(() => new AuthStore(path).read()).message).toContain(`--auth-file '${path}')`);
-    fs.chmodSync(directory, 0o755);
-    expect(thrown(() => new AuthStore(path).read()).message).toContain(`chmod 700 '${directory}'`);
-  });
-
-  test("storage errors keep the name AuthError and say when the file's logins can't be read", () => {
-    // A failed model call is recorded by its error's name, and only "AuthError" replays as one.
-    writeRaw(file, "not json");
-    const damaged = thrown(() => new AuthStore(file).read());
-    expect(damaged).toBeInstanceOf(StorageError);
-    expect(damaged.name).toBe("AuthError");
-    expect((damaged as StorageError).damaged).toBe(true);
-    fs.chmodSync(file, 0o644);
-    const exposed = thrown(() => new AuthStore(file).read());
-    expect(exposed.name).toBe("AuthError");
-    expect((exposed as StorageError).damaged).toBe(false);
-  });
-
-  test("a store rejects a hard-linked file", () => {
-    writeStore(file, savedStore);
-    fs.linkSync(file, join(tmp, "auth", "alias"));
-    expect(thrown(() => new AuthStore(file).read()).message).toBe(notRegular(file));
-  });
-
-  test("a store rejects a FIFO", () => {
-    writeStore(file, savedStore);
-    fs.unlinkSync(file);
-    execFileSync("mkfifo", [file]);
-    fs.chmodSync(file, 0o600);
-    expect(thrown(() => new AuthStore(file).read()).message).toBe(notRegular(file));
-  });
-
-  test("a directory swapped during the file open is refused", () => {
-    writeStore(file, savedStore);
-    const directory = join(tmp, "auth");
-    const real = fs.openSync;
-    let swapped = false;
-    const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-      if (target === file && !swapped) {
-        swapped = true;
-        fs.renameSync(directory, join(tmp, "moved"));
-        writeStore(file, savedStore);
-      }
-      return Reflect.apply(real, fs, [target, ...rest]);
-    }) as typeof fs.openSync);
-    try {
-      const error = thrown(() => new AuthStore(file).read());
-      expect(swapped).toBe(true);
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(changed());
-    } finally {
-      spy.mockRestore();
-    }
-    expect(new AuthStore(file).selection()?.provider).toBe("openai");
-  });
-
-  test("a directory swapped before a missing file's open is refused", () => {
-    const directory = join(tmp, "auth");
-    fs.mkdirSync(directory, { mode: 0o700 });
-    const real = fs.openSync;
-    let swapped = false;
-    const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-      if (target === file && !swapped) {
-        swapped = true;
-        fs.renameSync(directory, join(tmp, "moved"));
-        fs.mkdirSync(directory, { mode: 0o700 });
-      }
-      return Reflect.apply(real, fs, [target, ...rest]);
-    }) as typeof fs.openSync);
-    try {
-      const error = thrown(() => new AuthStore(file).read());
-      expect(swapped).toBe(true);
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(changed());
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  test("a store that grew after its status was read is read whole, up to the size limit", () => {
-    writeStore(file, savedStore);
-    const real = fs.fstatSync;
-    // Every status reports one byte, as if the file grew from that before the read.
-    const spy = spyOn(fs, "fstatSync").mockImplementation(((...args: unknown[]) => {
-      const info = Reflect.apply(real, fs, args) as fs.BigIntStats;
-      return info.isFile() ? Object.assign(Object.create(info), { size: 1n }) : info;
-    }) as typeof fs.fstatSync);
-    try {
-      expect(new AuthStore(file).selection()?.provider).toBe("openai");
-      const size = fs.statSync(file).size;
-      install({ ...BUILTIN, maxAuthStoreBytes: size - 1 });
-      expect(() => new AuthStore(file).read()).toThrow("exceeds its size limit");
-    } finally {
-      spy.mockRestore();
-      install(BUILTIN);
-    }
-  });
-
-  test("a directory swapped before a write never receives the store file", async () => {
-    writeStore(file, savedStore);
-    const directory = join(tmp, "auth");
-    const real = fs.readSync;
-    let swapped = false;
-    // The swap lands after the load's directory compare, before the write creates its file.
-    const spy = spyOn(fs, "readSync").mockImplementation(((...args: unknown[]) => {
-      if (!swapped) {
-        swapped = true;
-        fs.renameSync(directory, join(tmp, "moved"));
-        fs.mkdirSync(directory, { mode: 0o700 });
-      }
-      return Reflect.apply(real, fs, args);
-    }) as typeof fs.readSync);
-    let error: Error;
-    try {
-      error = await rejected(new AuthStore(file).save("anthropic", new ApiKeyCredentials("new-key"), "new-model"));
-    } finally {
-      spy.mockRestore();
-    }
-    expect(swapped).toBe(true);
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe(changed());
-    expect(fs.readdirSync(directory).filter((name) => name === "auth.json" || name.startsWith(".auth-"))).toEqual(
-      [],
-    );
-    expect(new AuthStore(join(tmp, "moved", "auth.json")).selection()?.provider).toBe("openai");
-  });
-
-  const timings: [string, Record<string, number>][] = [
-    ["NaN lock timeout", { lockTimeoutMs: Number.NaN }],
-    ["infinite lock timeout", { lockTimeoutMs: Number.POSITIVE_INFINITY }],
-    ["zero lock timeout", { lockTimeoutMs: 0 }],
-    ["NaN refresh margin", { refreshMarginMs: Number.NaN }],
-    ["infinite refresh margin", { refreshMarginMs: Number.POSITIVE_INFINITY }],
-    ["negative refresh margin", { refreshMarginMs: -1 }],
-  ];
-  for (const [label, options] of timings) {
-    test(`a store rejects bad timings: ${label}`, () => {
-      const error = thrown(() => new AuthStore(join(tmp, "auth.json"), options));
-      expect(error).toBeInstanceOf(RangeError);
-      expect(error.message).toBe("Invalid credential-store timing");
-    });
-  }
-
-  test("the default path uses the composer environment only", () => {
-    const env = (values: Record<string, string>) => (name: string) => values[name];
-    const config = { XDG_CONFIG_HOME: join(tmp, "config"), CODEX_HOME: join(tmp, "native") };
-    expect(new AuthStore(null, { env: env(config) }).path).toBe(join(tmp, "config", "yian", "auth.json"));
-    expect(new AuthStore(undefined, { env: env({ ...config, YIAN_AUTH_FILE: "" }) }).path).toBe(
-      join(tmp, "config", "yian", "auth.json"),
-    );
-    const override = join(tmp, "specific", "tokens.json");
-    expect(new AuthStore(null, { env: env({ ...config, YIAN_AUTH_FILE: override }) }).path).toBe(override);
-    const home = join(tmp, "home");
-    expect(new AuthStore(null, { env: env({ HOME: home, XDG_CONFIG_HOME: "" }) }).path).toBe(
-      join(home, ".config", "yian", "auth.json"),
-    );
-    expect(new AuthStore(null, { env: env({ HOME: home, YIAN_AUTH_FILE: "~/x/../tokens.json" }) }).path).toBe(
-      join(home, "tokens.json"),
-    );
-    expect(new AuthStore("~", { env: env({ HOME: home }) }).path).toBe(home);
-    expect(new AuthStore("~x", { env: env({ HOME: home }) }).path).toBe(join(process.cwd(), "~x"));
-    expect(fs.readdirSync(tmp)).toEqual([]);
-  });
-
-  test("savedSecrets on a missing store is empty and creates nothing", () => {
-    const missing = new AuthStore(join(tmp, "missing", "auth.json"));
-    expect(missing.savedSecrets("anthropic")).toEqual([]);
-    expect(missing.read()).toEqual({ defaultProvider: null, selections: [], defaultEmbedding: null });
-    expect(missing.selection()).toBeNull();
-    expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
-  });
-
-  test("an aborted signal stops each read first", () => {
-    writeStore(file, savedStore);
-    const controller = new AbortController();
-    const reason = new Error("stopped");
-    controller.abort(reason);
-    const store = new AuthStore(file, { signal: controller.signal });
-    expect(thrown(() => store.read())).toBe(reason);
-    expect(thrown(() => store.selection())).toBe(reason);
-    expect(thrown(() => store.savedSecrets("openai"))).toBe(reason);
-  });
-
-  /** Return subscription credentials for account `accountId`. */
-  function oauth(accessToken: string, refreshToken: string, expiresAt: number, accountId = "acct"): OAuthCredentials {
-    return new OAuthCredentials({ accessToken, refreshToken, expiresAt, accountId });
-  }
-
-  /** A scheduler whose clock stays at `now` epoch milliseconds and whose sleeps are real. */
-  function fixedClock(now: number): Scheduler {
-    return { now: () => now, sleep: (ms, signal) => realScheduler.sleep(ms, signal) };
-  }
-
-  /** Return the permission bits of `path`. */
-  function mode(path: string): number {
-    return fs.statSync(path).mode & 0o777;
-  }
-
-  /** Save one login of each kind and return the selections by provider. */
-  async function savedKinds(store: AuthStore): Promise<Record<string, ProviderSelection>> {
-    await store.save("anthropic", new ApiKeyCredentials("k-anth"), "claude-x");
-    await store.save("ollama", null, "llama3");
-    await store.save("azure", new ApiKeyCredentials("k-az"), "dep", { endpoint: "https://r.openai.azure.com/" });
-    await store.save("openai", oauth("access", "refresh", 9000), "gpt");
-    return Object.fromEntries(store.read().selections.map((item) => [item.provider, item]));
-  }
-
-  /** An API key with two connection headers. */
-  function gateway(key = "sk-open"): ApiKeyCredentials {
-    return new ApiKeyCredentials(key, { "X-Gateway": "gw-secret", "A-Tag": "tag-secret" });
-  }
-
-  /** Write `source` as a script in the test's directory and return its path. */
-  function script(name: string, source: string): string {
-    const path = join(tmp, name);
-    fs.writeFileSync(path, source);
-    return path;
-  }
-
-  /** Start a child process that holds the lock on `lockPath`; resolve once it has it. */
-  async function spawnHolder(lockPath: string): Promise<{ child: ChildProcess; closed: Promise<unknown> }> {
-    const source =
-      `import { lockFile } from ${JSON.stringify(PLATFORM_URL)};\n` +
-      `const lock = lockFile(process.argv[2]);\n` +
-      `console.log("locked");\n` +
-      `for await (const _ of process.stdin);\n` +
-      `lock.release();\n`;
-    const child = spawn(process.execPath, [script("holder.ts", source), lockPath], { stdio: "pipe" });
-    const closed = new Promise((resolve) => child.on("close", resolve));
-    let stderr = "";
-    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(
-          () => reject(new Error(`the holder printed nothing for 5 s; stderr:\n${stderr}`)),
-          5000,
-        );
-        child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-          if (chunk.includes("locked")) {
-            clearTimeout(timer);
-            resolve();
-          }
-        });
-        child.on("error", (error) => {
-          clearTimeout(timer);
-          reject(error);
-        });
-        child.on("close", () => {
-          clearTimeout(timer);
-          reject(new Error(`the holder exited; stderr:\n${stderr}`));
-        });
-      });
-    } catch (error) {
-      child.kill("SIGKILL");
-      throw error;
-    }
-    return { child, closed };
-  }
-
-  test("a read creates no files and save commits the selection", async () => {
-    const path = join(tmp, "private", "auth.json");
-    const store = new AuthStore(path);
-    expect(store.read().selections).toEqual([]);
-    expect(fs.existsSync(join(tmp, "private"))).toBe(false);
-    const selection = await store.save("openai", new ApiKeyCredentials("secret-key"), "gpt-test");
-    expect(selection.provider).toBe("openai");
-    expect(selection.method).toBe("api_key");
-    expect(selection.model).toBe("gpt-test");
-    expect(selection.credentialId).toMatch(/^[0-9a-f]{32}$/);
-    expect(store.read().defaultProvider).toBe("openai");
-    expect(store.selection()).toEqual(selection);
-    const credentials = (await store.credentials("openai", selection.credentialId)) as ApiKeyCredentials;
-    expect(credentials.apiKey).toBe("secret-key");
-    expect(mode(path)).toBe(0o600);
-    expect(mode(join(tmp, "private"))).toBe(0o700);
-    expect(mode(`${path}.lock`)).toBe(0o600);
-    expect(inspect(store.read())).not.toContain("secret-key");
-  });
-
-  test("reconnection replaces the method and invalidates the previous identity", async () => {
-    const store = new AuthStore(file);
-    const first = await store.save("openai", new ApiKeyCredentials("old-secret"), "old-model");
-    const second = await store.save("openai", oauth("access", "refresh", 9000), "new-model");
-    expect(first.credentialId).not.toBe(second.credentialId);
-    expect(store.selection()).toEqual(second);
-    expect(fs.readFileSync(file, "utf8")).not.toContain("old-secret");
-    const error = await rejected(store.credentials("openai", first.credentialId));
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe("The saved connection changed");
-  });
-
-  test("saving the same login again keeps its identity, even with another model", async () => {
-    const store = new AuthStore(file);
-    const first = await store.save("vllm", gateway("k"), "m");
-    const again = await store.save("vllm", gateway("k"), "m");
-    const moved = await store.save("vllm", gateway("k"), "m2", { makeDefault: false });
-    expect([again.credentialId, moved.credentialId]).toEqual([first.credentialId, first.credentialId]);
-    expect(store.selection("vllm")).toEqual(moved);
-    expect(((await store.credentials("vllm", first.credentialId)) as ApiKeyCredentials).apiKey).toBe("k");
-    const openai = { organization: "org-a", project: "proj-a" };
-    const keyed = await store.save("openai", new ApiKeyCredentials("sk"), "gpt", openai);
-    expect((await store.save("openai", new ApiKeyCredentials("sk"), "gpt", openai)).credentialId).toBe(keyed.credentialId);
-    const azure = { endpoint: "https://r.openai.azure.com/" };
-    const deployed = await store.save("azure", new ApiKeyCredentials("az"), "dep", azure);
-    expect((await store.save("azure", new ApiKeyCredentials("az"), "dep2", azure)).credentialId).toBe(deployed.credentialId);
-    const keyless = await store.save("ollama", null, "llama3");
-    expect((await store.save("ollama", null, "llama3")).credentialId).toBe(keyless.credentialId);
-  });
-
-  test("a save that changes what a request sends gets a new identity, and the old pin is refused", async () => {
-    const changes: [string, () => Promise<ProviderSelection>, () => Promise<ProviderSelection>][] = [
-      ["key", () => new AuthStore(file).save("vllm", gateway("k"), "m"), () => new AuthStore(file).save("vllm", gateway("k2"), "m")],
-      [
-        "header value",
-        () => new AuthStore(file).save("vllm", new ApiKeyCredentials("k", { "X-Gateway": "a" }), "m"),
-        () => new AuthStore(file).save("vllm", new ApiKeyCredentials("k", { "X-Gateway": "b" }), "m"),
-      ],
-      [
-        "header name",
-        () => new AuthStore(file).save("vllm", new ApiKeyCredentials("k", { "X-Gateway": "a" }), "m"),
-        () => new AuthStore(file).save("vllm", new ApiKeyCredentials("k", { "X-Other": "a" }), "m"),
-      ],
-      [
-        "organization",
-        () => new AuthStore(file).save("openai", new ApiKeyCredentials("sk"), "gpt", { organization: "org-a" }),
-        () => new AuthStore(file).save("openai", new ApiKeyCredentials("sk"), "gpt", { organization: "org-b" }),
-      ],
-      [
-        "project",
-        () => new AuthStore(file).save("openai", new ApiKeyCredentials("sk"), "gpt", { project: "proj-a" }),
-        () => new AuthStore(file).save("openai", new ApiKeyCredentials("sk"), "gpt"),
-      ],
-      [
-        "endpoint",
-        () => new AuthStore(file).save("azure", new ApiKeyCredentials("az"), "dep", { endpoint: "https://r.openai.azure.com/" }),
-        () => new AuthStore(file).save("azure", new ApiKeyCredentials("az"), "dep", { endpoint: "https://s.openai.azure.com/" }),
-      ],
-      [
-        "subscription",
-        () => new AuthStore(file).save("openai", oauth("access", "refresh", 9000), "gpt"),
-        () => new AuthStore(file).save("openai", oauth("access", "refresh", 9000), "gpt"),
-      ],
-      [
-        "removal",
-        () => new AuthStore(file).save("vllm", gateway("k"), "m"),
-        async () => {
-          await new AuthStore(file).remove("vllm");
-          return new AuthStore(file).save("vllm", gateway("k"), "m");
-        },
-      ],
-    ];
-    for (const [change, before, after] of changes) {
-      const first = await before();
-      const second = await after();
-      expect(second.credentialId, change).not.toBe(first.credentialId);
-      const error = await rejected(new AuthStore(file).credentials(first.provider, first.credentialId));
-      expect(error.message, change).toBe("The saved connection changed");
-    }
-  });
-
-  test("refresh is serialized and preserves identity", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    const refreshed: OAuthCredentials[] = [];
-    const refresh = (credentials: OAuthCredentials) => {
-      refreshed.push(credentials);
-      return oauth("new", "new-refresh", 5000);
-    };
-    const results = await Promise.all(
-      Array.from({ length: 12 }, () => store.credentials("openai", selection.credentialId, { refresh })),
-    );
-    expect(refreshed.length).toBe(1);
-    expect(refreshed[0]!.accessToken).toBe("old");
-    expect(results.every((result) => (result as OAuthCredentials).accessToken === "new")).toBe(true);
-    expect(store.selection()).toEqual(selection);
-  });
-
-  /** Return a promise and the function that resolves it. */
-  function gate(): [Promise<void>, () => void] {
-    let open!: () => void;
-    const opened = new Promise<void>((resolve) => {
-      open = resolve;
-    });
-    return [opened, open];
-  }
-
-  /** Return a promise that rejects with `signal.reason` once `signal` aborts. */
-  function aborted(signal: AbortSignal): Promise<never> {
-    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
-  }
-
-  /** Return the access token of each resolved `credentials` result. */
-  function accessTokens(results: Credentials[]): string[] {
-    return results.map((result) => (result as OAuthCredentials).accessToken);
-  }
-
-  test("a refresh slower than the lock timeout doesn't fail parallel callers", async () => {
-    const scheduler = virtualScheduler(1_000_000);
-    const store = new AuthStore(file, { scheduler, lockTimeoutMs: 300 });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    let calls = 0;
-    const refresh = async () => {
-      calls++;
-      await scheduler.sleep(1000);
-      return oauth("new", "new-refresh", 5000);
-    };
-    const results = await Promise.all(
-      Array.from({ length: 5 }, () => store.credentials("openai", selection.credentialId, { refresh })),
-    );
-    expect(accessTokens(results)).toEqual(Array(5).fill("new"));
-    expect(calls).toBe(1);
-  });
-
-  test("a joiner whose signal aborts rejects with its reason and leaves the flight to the others", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    const [entered, enter] = gate();
-    const [finished, finish] = gate();
-    let calls = 0;
-    const refresh = async () => {
-      calls++;
-      enter();
-      await finished;
-      return oauth("new", "new-refresh", 5000);
-    };
-    const controller = new AbortController();
-    const reason = new Error("stopped");
-    const leader = store.credentials("openai", selection.credentialId, { refresh });
-    const joiner = new AuthStore(file, { scheduler: fixedClock(1_000_000), signal: controller.signal }).credentials(
-      "openai",
-      selection.credentialId,
-      { refresh },
-    );
-    const others = Array.from({ length: 3 }, () => store.credentials("openai", selection.credentialId, { refresh }));
-    await entered;
-    controller.abort(reason);
-    expect(await rejected(joiner)).toBe(reason);
-    finish();
-    expect(accessTokens(await Promise.all([leader, ...others]))).toEqual(Array(4).fill("new"));
-    expect(calls).toBe(1);
-  });
-
-  test("a stopped leader rejects with its reason and one joiner refreshes for the rest", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    const controller = new AbortController();
-    const reason = new Error("stopped");
-    const [entered, enter] = gate();
-    const calls: string[] = [];
-    const leader = new AuthStore(file, { scheduler: fixedClock(1_000_000), signal: controller.signal }).credentials(
-      "openai",
-      selection.credentialId,
-      {
-        refresh: () => {
-          calls.push("leader");
-          enter();
-          return aborted(controller.signal);
-        },
-      },
-    );
-    const refresh = async () => {
-      calls.push("joiner");
-      return oauth("new", "new-refresh", 5000);
-    };
-    const joiners = Array.from({ length: 4 }, () => store.credentials("openai", selection.credentialId, { refresh }));
-    await entered;
-    controller.abort(reason);
-    expect(await rejected(leader)).toBe(reason);
-    expect(accessTokens(await Promise.all(joiners))).toEqual(Array(4).fill("new"));
-    expect(calls).toEqual(["leader", "joiner"]);
-  });
-
-  test("a failed refresh is shared, and a later call refreshes again", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    const failure = new Error("refresh failed");
-    let calls = 0;
-    const refresh = async () => {
-      calls++;
-      if (calls === 1) throw failure;
-      return oauth("new", "new-refresh", 5000);
-    };
-    const results = await Promise.allSettled(
-      Array.from({ length: 5 }, () => store.credentials("openai", selection.credentialId, { refresh })),
-    );
-    expect(results.every((result) => result.status === "rejected" && result.reason === failure)).toBe(true);
-    expect(calls).toBe(1);
-    const later = (await store.credentials("openai", selection.credentialId, { refresh })) as OAuthCredentials;
-    expect(later.accessToken).toBe("new");
-    expect(calls).toBe(2);
-  });
-
-  test("a flight is per store path, provider and credential id", async () => {
-    const clock = fixedClock(1_000_000);
-    const other = join(tmp, "other", "auth.json");
-    const first = new AuthStore(file, { scheduler: clock });
-    const second = new AuthStore(other, { scheduler: clock });
-    // A copied store pins the same credential id on both paths, so only the path tells them apart.
-    const copied = await first.save("openai", oauth("old", "old-refresh", 900), "model");
-    writeRaw(other, fs.readFileSync(file));
-    // Each refresh waits until both have started, so they finish only if they run in parallel.
-    const [firstStarted, startFirst] = gate();
-    const [secondStarted, startSecond] = gate();
-    const both = Promise.all([firstStarted, secondStarted]);
-    const parallel = await Promise.all([
-      first.credentials("openai", copied.credentialId, {
-        refresh: async () => {
-          startFirst();
-          await both;
-          return oauth("first", "r", 5000);
-        },
-      }),
-      second.credentials("openai", copied.credentialId, {
-        refresh: async () => {
-          startSecond();
-          await both;
-          return oauth("second", "r", 5000);
-        },
-      }),
-    ]);
-    expect(accessTokens(parallel)).toEqual(["first", "second"]);
-
-    // Two providers on one path with the same credential id: each gets its own refresh, one after
-    // the other under the lock.
-    const path = join(tmp, "providers", "auth.json");
-    const store = new AuthStore(path, { scheduler: clock });
-    const a = await store.save("a", oauth("old", "r", 900), "model");
-    await store.save("b", oauth("old", "r", 900), "model");
-    const data = JSON.parse(fs.readFileSync(path, "utf8"));
-    data.providers.b.credential_id = a.credentialId;
-    writeRaw(path, JSON.stringify(data));
-    const providers = await Promise.all([
-      store.credentials("a", a.credentialId, { refresh: async () => oauth("new-a", "r", 5000) }),
-      store.credentials("b", a.credentialId, { refresh: async () => oauth("new-b", "r", 5000) }),
-    ]);
-    expect(accessTokens(providers)).toEqual(["new-a", "new-b"]);
-
-    // A caller pinned to another credential id of the same provider never receives this login.
-    const original = await first.save("openai", oauth("old", "old-refresh", 900), "model");
-    const [entered, enter] = gate();
-    const [finished, finish] = gate();
-    const pinnedFirst = first.credentials("openai", original.credentialId, {
-      refresh: async () => {
-        enter();
-        await finished;
-        return oauth("pinned", "r", 5000);
-      },
-    });
-    await entered;
-    // Replace the file while the first refresh holds the lock, so the next caller pins a different
-    // credential id of the same provider (a shared flight would hand it `pinned`).
-    const replacement = await second.save("openai", oauth("old", "old-refresh", 900), "model");
-    writeRaw(file, fs.readFileSync(other));
-    let replacementCalls = 0;
-    const pinnedReplacement = first.credentials("openai", replacement.credentialId, {
-      refresh: async () => {
-        replacementCalls++;
-        return oauth("replacement", "r", 5000);
-      },
-    });
-    finish();
-    expect(((await pinnedFirst) as OAuthCredentials).accessToken).toBe("pinned");
-    expect((await rejected(pinnedReplacement)).message).toBe("The saved connection changed");
-    expect(replacementCalls).toBe(0);
-  });
-
-  test("without a refresh, parallel callers each fail on an expired token", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    const errors = await Promise.all(
-      Array.from({ length: 5 }, () => rejected(store.credentials("openai", selection.credentialId))),
-    );
-    expect(errors.map((error) => error.message)).toEqual(
-      Array(5).fill("Subscription credentials expired; sign in again"),
-    );
-    expect(new Set(errors).size).toBe(5);
-  });
-
-  test("the store saves each credential kind", async () => {
-    const store = new AuthStore(file);
-    const saved = await savedKinds(store);
-    expect(store.read().selections.length).toBe(4);
-    expect(Object.fromEntries(Object.entries(saved).map(([name, item]) => [name, item.method]))).toEqual({
-      anthropic: "api_key",
-      ollama: "none",
-      azure: "api_key",
-      openai: "subscription",
-    });
-    expect(Object.fromEntries(Object.entries(saved).map(([name, item]) => [name, item.endpoint]))).toEqual({
-      anthropic: null,
-      ollama: null,
-      azure: "https://r.openai.azure.com/",
-      openai: null,
-    });
-    expect(saved["ollama"]!.model).toBe("llama3");
-    expect(mode(file)).toBe(0o600);
-    expect(inspect(store.read())).not.toContain("k-anth");
-  });
-
-  test("credentials for saved kinds", async () => {
-    const store = new AuthStore(file);
-    const saved = await savedKinds(store);
-    const anthropic = (await store.credentials("anthropic", saved["anthropic"]!.credentialId)) as ApiKeyCredentials;
-    expect(anthropic.apiKey).toBe("k-anth");
-    const azure = (await store.credentials("azure", saved["azure"]!.credentialId)) as ApiKeyCredentials;
-    expect(azure.apiKey).toBe("k-az");
-    const error = await rejected(store.credentials("ollama", saved["ollama"]!.credentialId));
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe("ollama has no saved credential");
-  });
-
-  test("savedSecrets returns each kind without refresh", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(10_000_000) });
-    await store.save("anthropic", new ApiKeyCredentials("k-anth"), "claude-x");
-    await store.save("openai", oauth("access", "refresh", 900), "gpt");
-    await store.save("ollama", null, "llama3");
-    const snapshot = () => [fs.statSync(file, { bigint: true }).mtimeNs, fs.readFileSync(file)];
-    const before = snapshot();
-    expect(store.savedSecrets("anthropic")).toEqual(["k-anth"]);
-    expect(store.savedSecrets("openai")).toEqual(["access", "refresh", "acct"]);
-    expect(store.savedSecrets("ollama")).toEqual([]);
-    expect(store.savedSecrets("google")).toEqual([]);
-    expect(snapshot()).toEqual(before);
-  });
-
-  test("an open snapshot survives a concurrent atomic replacement", async () => {
-    const store = new AuthStore(file);
-    const original = await store.save("openai", new ApiKeyCredentials("first"), "first-model");
-    const fd = fs.openSync(file, "r");
-    const newer = await store.save("openai", new ApiKeyCredentials("second"), "second-model");
-    const real = fs.openSync;
-    let handedOver = false;
-    const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-      if (target === file) {
-        handedOver = true;
-        return fd;
-      }
-      return Reflect.apply(real, fs, [target, ...rest]);
-    }) as typeof fs.openSync);
-    try {
-      expect(fs.fstatSync(fd).nlink).toBe(0);
-      expect(store.selection()).toEqual(original);
-    } finally {
-      spy.mockRestore();
-      // The store closes the descriptor it was handed.
-      if (!handedOver) fs.closeSync(fd);
-    }
-    expect(handedOver).toBe(true);
-    expect(store.selection()).toEqual(newer);
-  });
-
-  test("remove drops a provider and the default naming it", async () => {
-    const store = new AuthStore(file);
-    await store.save("openai", new ApiKeyCredentials("k-open"), "gpt");
-    await store.save("anthropic", new ApiKeyCredentials("k-anth"), "claude-x");
-    expect(store.read().defaultProvider).toBe("anthropic");
-    await store.remove("anthropic");
-    let state = store.read();
-    expect(state.defaultProvider).toBeNull();
-    expect(state.selections.map((item) => item.provider)).toEqual(["openai"]);
-    expect(fs.readFileSync(file, "utf8")).not.toContain("k-anth");
-    expect((await rejected(store.remove("anthropic"))).message).toBe(
-      "There is no saved anthropic login; run 'yian auth' to list them",
-    );
-
-    await store.save("ollama", null, "llama3", { makeDefault: false });
-    await store.save("azure", new ApiKeyCredentials("k-az"), "dep", { endpoint: "https://r.openai.azure.com/" });
-    await store.remove("ollama");
-    await store.remove("azure");
-    state = store.read();
-    expect(state.defaultProvider).toBeNull();
-    expect(state.selections.map((item) => item.provider)).toEqual(["openai"]);
-
-    const missing = new AuthStore(join(tmp, "missing", "auth.json"));
-    const error = await rejected(missing.remove("openai"));
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe("There is no saved openai login; run 'yian auth' to list them");
-    expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
-
-    const legacy = join(tmp, "legacy", "auth.json");
-    const entry = {
-      method: "api_key",
-      model: "m",
-      credential_id: "c".repeat(32),
-      credentials: { api_key: "k-legacy" },
-    };
-    writeStore(legacy, { version: 1, default_provider: "legacy-x", providers: { "legacy-x": entry, openai: entry } });
-    await new AuthStore(legacy).remove("legacy-x");
-    state = new AuthStore(legacy).read();
-    expect(state.defaultProvider).toBeNull();
-    expect(state.selections.map((item) => item.provider)).toEqual(["openai"]);
-  });
-
-  test("setDefault requires a saved provider", async () => {
-    const store = new AuthStore(file);
-    const first = await store.save("openai", new ApiKeyCredentials("k-open"), "gpt");
-    const second = await store.save("anthropic", new ApiKeyCredentials("k-anth"), "claude-x");
-    await store.setDefault("openai");
-    expect(store.read().defaultProvider).toBe("openai");
-    expect((await rejected(store.setDefault("google"))).message).toBe(
-      "There is no saved google login; run 'yian auth' to list them",
-    );
-    expect(store.read().defaultProvider).toBe("openai");
-    expect(store.selection("openai")).toEqual(first);
-    expect(store.selection("anthropic")).toEqual(second);
-
-    await store.save("ollama", null, "llama3", { makeDefault: false });
-    await store.save("azure", new ApiKeyCredentials("k-az"), "dep", {
-      endpoint: "https://r.openai.azure.com/",
-      makeDefault: false,
-    });
-    await store.setDefault("ollama");
-    expect(store.selection()?.provider).toBe("ollama");
-    await store.setDefault("azure");
-    expect(store.selection()?.endpoint).toBe("https://r.openai.azure.com/");
-
-    const missing = new AuthStore(join(tmp, "missing", "auth.json"));
-    expect((await rejected(missing.setDefault("openai"))).message).toBe(
-      "There is no saved openai login; run 'yian auth' to list them",
-    );
-    expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
-  });
-
-  test("delete removes the saved store and keeps its lock file", async () => {
-    const store = new AuthStore(file);
-    await store.save("openai", new ApiKeyCredentials("k-open"), "gpt");
-    await store.delete();
-    expect(fs.existsSync(file)).toBe(false);
-    expect(fs.existsSync(`${file}.lock`)).toBe(true);
-    expect(store.read().selections).toEqual([]);
-    await store.delete();
-    expect(fs.readdirSync(join(tmp, "auth"))).toEqual(["auth.json.lock"]);
-  });
-
-  test("delete waits for a held lock, then removes the store and keeps its lock file", async () => {
-    await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-    const scheduler = virtualScheduler(1_000_000);
-    const holder = lockFile(`${file}.lock`);
-    // Checked at +200, while the holder still has the lock; released at +250, between two of
-    // waitForLock's 100 ms polls, so the delete takes the lock on the +300 poll.
-    let stillThere = false;
-    void scheduler.sleep(200).then(() => {
-      stillThere = fs.existsSync(file);
-    });
-    void scheduler.sleep(250).then(() => holder.release());
-    await new AuthStore(file, { scheduler, lockTimeoutMs: 1_000 }).delete();
-    expect(stillThere).toBe(true);
-    expect(scheduler.now()).toBe(1_000_300);
-    expect(fs.existsSync(file)).toBe(false);
-    expect(fs.existsSync(`${file}.lock`)).toBe(true);
-  });
-
-  test("delete waits for a refresh in flight and the store stays deleted", async () => {
-    const scheduler = virtualScheduler(1_000_000);
-    const store = new AuthStore(file, { scheduler });
-    const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-    const [entered, enter] = gate();
-    const [finished, finish] = gate();
-    const refreshed = store.credentials("openai", selection.credentialId, {
-      refresh: async () => {
-        enter();
-        await finished;
-        return oauth("new", "new-refresh", 5000);
-      },
-    });
-    await entered;
-    let deleted = false;
-    const deleting = store.delete().then(() => {
-      deleted = true;
-    });
-    // Past waitForLock's +100 and +200 polls, the delete must still wait on the refresh's lock.
-    await scheduler.sleep(250);
-    expect(deleted).toBe(false);
-    finish();
-    expect(((await refreshed) as OAuthCredentials).accessToken).toBe("new");
-    await deleting;
-    expect(fs.existsSync(file)).toBe(false);
-    expect(fs.existsSync(`${file}.lock`)).toBe(true);
-    expect(store.read().selections).toEqual([]);
-  });
-
-  test("delete without a store or lock file creates nothing", async () => {
-    const missing = join(tmp, "missing");
-    await new AuthStore(join(missing, "auth.json")).delete();
-    expect(fs.existsSync(missing)).toBe(false);
-
-    const empty = join(tmp, "empty");
-    fs.mkdirSync(empty, { mode: 0o700 });
-    await new AuthStore(join(empty, "auth.json")).delete();
-    expect(fs.readdirSync(empty)).toEqual([]);
-  });
-
-  test("delete removes a store without its lock file", async () => {
-    await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-    fs.unlinkSync(`${file}.lock`);
-    await new AuthStore(file).delete();
-    expect(fs.existsSync(file)).toBe(false);
-    expect(fs.existsSync(`${file}.lock`)).toBe(true);
-  });
-
-  test("delete removes a symlink without following it", async () => {
-    await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-    const other = join(tmp, "auth", "other.json");
-    fs.renameSync(file, other);
-    fs.symlinkSync(other, file);
-    await new AuthStore(file).delete();
-    expect(() => fs.lstatSync(file)).toThrow(expect.objectContaining({ code: "ENOENT" }));
-    expect(fs.existsSync(other)).toBe(true);
-  });
-
-  for (const saved of [false, true]) {
-    test(`delete refuses a directory others can read: ${saved ? "saved" : "empty"}`, async () => {
-      if (saved) {
-        await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-      } else {
-        fs.mkdirSync(join(tmp, "auth"), { mode: 0o700 });
-      }
-      fs.chmodSync(join(tmp, "auth"), 0o755);
-      const error = await rejected(new AuthStore(file).delete());
-      expect(error).toBeInstanceOf(AuthError);
-      const directory = join(tmp, "auth");
-      expect(error.message).toBe(
-        `Credential storage folder ${directory} must be private to its owner; fix it with: chmod 700 ${directory}`,
-      );
-      expect(fs.existsSync(file)).toBe(saved);
-    });
-  }
-
-  test("an aborted signal stops delete before it touches storage", async () => {
-    await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-    const controller = new AbortController();
-    const reason = new Error("stopped");
-    controller.abort(reason);
-    expect(await rejected(new AuthStore(file, { signal: controller.signal }).delete())).toBe(reason);
-    expect(fs.existsSync(file)).toBe(true);
-  });
-
-  test("the store saves connection settings with a login", async () => {
-    const store = new AuthStore(file);
-    const selection = await store.save("openai", gateway(), "gpt", { organization: "org-1", project: "proj-1" });
-    expect([selection.organization, selection.project]).toEqual(["org-1", "proj-1"]);
-    expect(selection.headerNames).toEqual(["A-Tag", "X-Gateway"]);
-    expect(store.selection("openai")).toEqual(selection);
-    const credentials = (await store.credentials("openai", selection.credentialId)) as ApiKeyCredentials;
-    expect(credentials.apiKey).toBe("sk-open");
-    expect(credentials.headers).toEqual([
-      ["A-Tag", "tag-secret"],
-      ["X-Gateway", "gw-secret"],
-    ]);
-    let entry = JSON.parse(fs.readFileSync(file, "utf8"))["providers"]["openai"];
-    expect([entry.organization, entry.project]).toEqual(["org-1", "proj-1"]);
-    expect(entry.credentials).toEqual({
-      api_key: "sk-open",
-      headers: { "A-Tag": "tag-secret", "X-Gateway": "gw-secret" },
-    });
-
-    const anthropic = await store.save("anthropic", new ApiKeyCredentials("k", { "X-G": "v" }), "c");
-    expect(anthropic.headerNames).toEqual(["X-G"]);
-    expect([anthropic.organization, anthropic.project]).toEqual([null, null]);
-    expect(store.selection("openai")).toEqual(selection);
-
-    const plain = await store.save("openai", new ApiKeyCredentials("sk-open"), "gpt");
-    expect([plain.organization, plain.project, plain.headerNames]).toEqual([null, null, []]);
-    expect(((await store.credentials("openai", plain.credentialId)) as ApiKeyCredentials).headers).toEqual([]);
-    entry = JSON.parse(fs.readFileSync(file, "utf8"))["providers"]["openai"];
-    expect(Object.keys(entry)).toEqual(["credential_id", "credentials", "endpoint", "method", "model"]);
-    expect(entry.credentials).toEqual({ api_key: "sk-open" });
-    // An OpenAI key is saved for the endpoint its calls go to, OpenAI's API unless given.
-    expect(entry.endpoint).toBe("https://api.openai.com/v1");
-  });
-
-  test("save refuses a login its provider can't use and leaves the store unchanged", async () => {
-    const store = new AuthStore(file);
-    await store.save("openai", new ApiKeyCredentials("k-open"), "gpt");
-    const before = fs.readFileSync(file, "utf8");
-    const cases: [string, ApiKeyCredentials | OAuthCredentials | null, { endpoint?: string }][] = [
-      ["anthropic", new ApiKeyCredentials("k"), { endpoint: "https://r.openai.azure.com/" }],
-      ["openai", new ApiKeyCredentials("k"), { endpoint: "http://gateway.example.com/v1" }],
-      ["openai", oauth("access", "refresh", 900), { endpoint: "https://gateway.example.com/v1" }],
-      ["azure", new ApiKeyCredentials("k"), {}],
-      ["azure", new ApiKeyCredentials("k"), { endpoint: "http://r.openai.azure.com/" }],
-      ["ollama", new ApiKeyCredentials("k"), {}],
-      ["openai", null, {}],
-      ["anthropic", null, {}],
-      ["anthropic", oauth("access", "refresh", 900), {}],
-    ];
-    for (const [provider, credentials, options] of cases) {
-      const error = await rejected(store.save(provider, credentials, "model", options));
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(`A ${provider} login can't be saved with this credential or endpoint`);
-    }
-    expect(fs.readFileSync(file, "utf8")).toBe(before);
-    await store.save("vllm", null, "m", { makeDefault: false });
-    await store.save("azure", new ApiKeyCredentials("k-az"), "dep", { endpoint: "https://r.openai.azure.com/" });
-  });
-
-  test("a store without connection settings rewrites byte-identically", async () => {
-    const raw =
-      '{"default_provider": "openai", "providers": {"anthropic": {"credential_id": ' +
-      '"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "credentials": {"api_key": "k-anth"}, "method": "api_key", ' +
-      '"model": "claude-x"}, "azure": {"credential_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "credentials": ' +
-      '{"api_key": "k-az"}, "endpoint": "https://r.openai.azure.com/", "method": "api_key", "model": "dep"}, ' +
-      '"ollama": {"credential_id": "cccccccccccccccccccccccccccccccc", "credentials": null, "method": "none", ' +
-      '"model": "llama3"}, "openai": {"credential_id": "dddddddddddddddddddddddddddddddd", "credentials": ' +
-      '{"access_token": "access", "account_id": "acct", "expires_at": 9000, "refresh_token": "refresh", ' +
-      '"residency": null}, "method": "subscription", "model": "gpt"}}, "version": 1}\n';
-    writeRaw(file, raw);
-    const store = new AuthStore(file);
-    await store.setDefault("anthropic");
-    await store.setDefault("openai");
-    expect(fs.readFileSync(file, "utf8")).toBe(raw);
-    for (const item of store.read().selections) {
-      expect([item.organization, item.project, item.headerNames]).toEqual([null, null, []]);
-    }
-  });
-
-  test("save writes the store as sorted, spaced JSON", async () => {
-    const store = new AuthStore(file);
-    const subscription = await store.save("openai", oauth("access", "refresh", 9000), "gpt");
-    const key = await store.save("p", gateway(), "m", { endpoint: "https://e.example/", makeDefault: false });
-    const text = fs.readFileSync(file, "utf8");
-    expect(text).toBe(
-      '{"default_provider": "openai", "providers": {"openai": {"credential_id": ' +
-        `"${subscription.credentialId}", "credentials": {"access_token": "access", "account_id": "acct", ` +
-        '"expires_at": 9000, "refresh_token": "refresh", "residency": null}, "method": "subscription", ' +
-        `"model": "gpt"}, "p": {"credential_id": "${key.credentialId}", "credentials": {"api_key": "sk-open", ` +
-        '"headers": {"A-Tag": "tag-secret", "X-Gateway": "gw-secret"}}, "endpoint": "https://e.example/", ' +
-        '"method": "api_key", "model": "m"}}, "version": 1}\n',
-    );
-    const value = parseJson(text, "plain") as Record<string, unknown>;
-    expect(value["version"]).toBe(1n);
-    expect(value["default_provider"]).toBe("openai");
-    expect(Object.keys(value["providers"] as object)).toEqual(["openai", "p"]);
-  });
-
-  test("connection settings values stay out of inspection", async () => {
-    const store = new AuthStore(file);
-    const selection = await store.save("openai", gateway(), "gpt", { organization: "org-1" });
-    const credentials = await store.credentials("openai", selection.credentialId);
-    for (const text of [inspect(credentials), inspect(selection), inspect(store.read())]) {
-      expect(text).not.toContain("gw-secret");
-      expect(text).not.toContain("tag-secret");
-      expect(text).not.toContain("sk-open");
-    }
-    expect(inspect(selection)).toContain("X-Gateway");
-  });
-
-  test("savedSecrets lists header values", async () => {
-    const store = new AuthStore(file);
-    await store.save("openai", gateway(), "gpt");
-    expect(store.savedSecrets("openai")).toEqual(["sk-open", "tag-secret", "gw-secret"]);
-  });
-
-  const refusedSettings: [string, () => ApiKeyCredentials | OAuthCredentials | null, Record<string, string>][] = [
-    ["anthropic", () => new ApiKeyCredentials("k"), { organization: "org-1" }],
-    ["azure", () => new ApiKeyCredentials("k"), { project: "proj-1" }],
-    ["ollama", () => null, { organization: "org-1" }],
-    ["openai", () => oauth("a", "r", 9000), { project: "proj-1" }],
-    ["openai", () => new ApiKeyCredentials("k"), { organization: "has space" }],
-    ["openai", () => new ApiKeyCredentials("k"), { project: "" }],
-    ["openai", () => new ApiKeyCredentials("k"), { organization: "o".repeat(257) }],
-    ["openai", () => new ApiKeyCredentials("k", { "OpenAI-Organization": "o" }), {}],
-  ];
-  for (const [index, [provider, credentials, settings]] of refusedSettings.entries()) {
-    test(`the store refuses connection settings a login cannot send: ${index} ${provider}`, async () => {
-      const store = new AuthStore(file);
-      const error = await rejected(store.save(provider, credentials(), "m", settings));
-      expect(error).toBeInstanceOf(AuthError);
-      for (const value of Object.values(settings)) {
-        if (value) expect(error.message).not.toContain(value);
-      }
-      expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
-    });
-  }
-
-  test("save refuses a credential that isn't exactly a credential class", async () => {
-    class Subclass extends ApiKeyCredentials {}
-    const store = new AuthStore(file);
-    for (const credentials of [new Subclass("k"), { method: "api_key", apiKey: "k", headers: [] }, undefined]) {
-      const error = await rejected(store.save("p", credentials as unknown as ApiKeyCredentials, "m"));
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe("Unsupported credential type");
-    }
-    expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
-  });
-
-  test("the store refuses a lock file that isn't private", async () => {
-    const store = new AuthStore(file);
-    const selection = await store.save("openai", new ApiKeyCredentials("secret"), "model");
-    fs.chmodSync(`${file}.lock`, 0o644);
-    const error = await rejected(store.save("openai", new ApiKeyCredentials("new"), "model"));
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe(
-      `Credential storage lock ${file}.lock must be private to its owner; fix it with: chmod 600 ${file}.lock`,
-    );
-    expect(store.selection()).toEqual(selection);
-  });
-
-  const lockedOperations: [string, (store: AuthStore) => Promise<unknown>][] = [
-    ["save", (store) => store.save("openai", new ApiKeyCredentials("new"), "model-new")],
-    ["delete", (store) => store.delete()],
-  ];
-  for (const [name, operation] of lockedOperations) for (const cancel of [false, true]) {
-    test(`the lock wait is bounded and cancellable: ${name} ${cancel ? "cancel" : "timeout"}`, async () => {
-      await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-      const scheduler = virtualScheduler(1_000_000);
-      const controller = new AbortController();
-      const reason = new Error("stopped");
-      if (cancel) void scheduler.sleep(200).then(() => controller.abort(reason));
-      const holder = lockFile(`${file}.lock`);
-      try {
-        const store = new AuthStore(file, { scheduler, signal: controller.signal, lockTimeoutMs: 500 });
-        const error = await rejected(operation(store));
-        if (cancel) {
-          expect(error).toBe(reason);
-          expect(scheduler.now()).toBe(1_000_200);
-        } else {
-          expect(error).toBeInstanceOf(AuthError);
-          expect(error.message).toBe("Timed out waiting for credential storage");
-          // Three sleeps; each of the four tries' 50 ms busy waits counts too.
-          expect(scheduler.now()).toBe(1_000_300);
-        }
-      } finally {
-        holder.release();
-      }
-      expect(new AuthStore(file).selection()?.model).toBe("model");
-    });
-  }
-
-  test("an atomic write failure keeps the previous credentials and default", async () => {
-    const store = new AuthStore(file);
-    const before = await store.save("openai", new ApiKeyCredentials("old-key"), "old-model");
-    const raw = fs.readFileSync(file);
-    const spy = spyOn(fs, "renameSync").mockImplementation(() => {
-      throw Object.assign(new Error("secret-value"), { code: "EIO" });
-    });
-    let error: Error;
-    try {
-      error = await rejected(store.save("anthropic", new ApiKeyCredentials("new-key"), "new-model"));
-    } finally {
-      spy.mockRestore();
-    }
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe("Could not access private credential storage");
-    expect(error.cause).toBeUndefined();
-    expect(fs.readFileSync(file)).toEqual(raw);
-    expect(store.selection()).toEqual(before);
-    expect(fs.readdirSync(join(tmp, "auth")).filter((name) => name.startsWith(".auth-"))).toEqual([]);
-  });
-
-  test("a lock failure is not ignored", async () => {
-    fs.mkdirSync(join(tmp, "auth"), { mode: 0o700 });
-    fs.mkdirSync(`${file}.lock`);
-    const error = await rejected(new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model"));
-    expect(error).toBeInstanceOf(AuthError);
-    const lock = `${file}.lock`;
-    expect(error.message).toBe(`Credential storage lock ${lock} must be a regular file with one link, not a folder`);
-    expect(fs.existsSync(file)).toBe(false);
-  });
-
-  test("a failure of the lock itself is the access error", async () => {
-    const access = (error: Error) => {
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe("Could not access private credential storage");
-      expect(error.cause).toBeUndefined();
-    };
-    fs.mkdirSync(join(tmp, "auth"), { mode: 0o700 });
-    // A private regular file that is not a database: the lock mechanism fails, not the lock check.
-    fs.writeFileSync(`${file}.lock`, "not a database", { mode: 0o600 });
-    access(await rejected(new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model")));
-    expect(fs.existsSync(file)).toBe(false);
-
-    fs.rmSync(`${file}.lock`);
-    const store = new AuthStore(file);
-    await store.save("openai", new ApiKeyCredentials("key"), "model", { makeDefault: false });
-    await store.save("anthropic", new ApiKeyCredentials("other"), "model");
-    const raw = fs.readFileSync(file);
-    fs.rmSync(`${file}.lock`);
-    fs.writeFileSync(`${file}.lock`, "not a database", { mode: 0o600 });
-    access(await rejected(store.save("openai", new ApiKeyCredentials("new"), "model")));
-    access(await rejected(store.setDefault("openai")));
-    expect(fs.readFileSync(file)).toEqual(raw);
-  });
-
-  test("a changed connection prevents refresh and an account switch prevents the save", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const first = await store.save("openai", oauth("old", "refresh", 900), "model");
-    const second = await store.save("openai", oauth("new", "refresh", 900), "model");
-    const calls: OAuthCredentials[] = [];
-    const refresh = (credentials: OAuthCredentials) => {
-      calls.push(credentials);
-      return oauth("switched", "other-refresh", 5000, "other-account");
-    };
-    expect((await rejected(store.credentials("openai", first.credentialId, { refresh }))).message).toBe(
-      "The saved connection changed",
-    );
-    expect(calls).toEqual([]);
-    const raw = fs.readFileSync(file);
-    expect((await rejected(store.credentials("openai", second.credentialId, { refresh }))).message).toBe(
-      "Subscription refresh changed account identity",
-    );
-    expect(fs.readFileSync(file)).toEqual(raw);
-  });
-
-  test("a refresh is checked: absent, expired, or not exactly OAuthCredentials", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "refresh", 900), "model");
-    const raw = fs.readFileSync(file);
-    const resolve = (refresh?: () => OAuthCredentials) =>
-      rejected(store.credentials("openai", selection.credentialId, refresh && { refresh }));
-    expect((await resolve()).message).toBe("Subscription credentials expired; sign in again");
-    expect((await resolve(() => oauth("new", "refresh", 1000))).message).toBe(
-      "Subscription refresh returned expired credentials",
-    );
-    class Subclass extends OAuthCredentials {}
-    const subclass = new Subclass({ accessToken: "new", refreshToken: "r", expiresAt: 5000, accountId: "acct" });
-    expect((await resolve(() => subclass)).message).toBe("Subscription refresh changed account identity");
-    expect(fs.readFileSync(file)).toEqual(raw);
-  });
-
-  test("a refresh's own error propagates unchanged", async () => {
-    const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-    const selection = await store.save("openai", oauth("old", "refresh", 900), "model");
-    const failure = Object.assign(new Error("x"), { code: "EIO" });
-    const refresh = () => {
-      throw failure;
-    };
-    expect(await rejected(store.credentials("openai", selection.credentialId, { refresh }))).toBe(failure);
-  });
-
-  test("cancellation comes before file creation", async () => {
-    const controller = new AbortController();
-    const reason = new Error("stopped");
-    controller.abort(reason);
-    const path = join(tmp, "missing", "auth.json");
-    const store = new AuthStore(path, { signal: controller.signal });
-    expect(await rejected(store.save("openai", new ApiKeyCredentials("key"), "model"))).toBe(reason);
-    expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
-  });
-
-  test(
-    "the lock holds across processes while a call in this process polls for it",
-    async () => {
-      const store = new AuthStore(file, { scheduler: fixedClock(1_000_000) });
-      const selection = await store.save("openai", oauth("old", "old-refresh", 900), "model");
-      let entered!: () => void;
-      const inside = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      let finish!: () => void;
-      const finished = new Promise<void>((resolve) => {
-        finish = resolve;
-      });
-      const resolving = store.credentials("openai", selection.credentialId, {
-        refresh: async () => {
-          entered();
-          await finished;
-          return oauth("new", "new-refresh", 5000);
-        },
-      });
-      await inside;
-      const saving = store.save("anthropic", new ApiKeyCredentials("k-anth"), "claude-x", { makeDefault: false });
-      // Each poll opens and closes a connection on the lock file; none may drop the held lock.
-      await realScheduler.sleep(250);
-      const probe = script(
-        "probe.ts",
-        `import { isLocked } from ${JSON.stringify(PLATFORM_URL)};\n` +
-          `console.log(JSON.stringify(isLocked(process.argv[2])));\n`,
-      );
-      const result = spawnSync(process.execPath, [probe, `${file}.lock`], { encoding: "utf8", timeout: 10_000 });
-      finish();
-      const [credentials] = await Promise.all([resolving, saving]);
-      expect(result.stdout.trim()).toBe("true");
-      expect((credentials as OAuthCredentials).accessToken).toBe("new");
-      const state = store.read();
-      expect(state.defaultProvider).toBe("openai");
-      expect(state.selections.map((item) => item.provider)).toEqual(["anthropic", "openai"]);
-    },
-    20_000,
-  );
-
-  test(
-    "a lock held by another process makes save time out until that process exits",
-    async () => {
-      await new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model");
-      const { child, closed } = await spawnHolder(`${file}.lock`);
-      try {
-        const store = new AuthStore(file, { lockTimeoutMs: 300 });
-        const error = await rejected(store.save("openai", new ApiKeyCredentials("new"), "model-new"));
-        expect(error.message).toBe("Timed out waiting for credential storage");
-        child.kill("SIGKILL");
-        await closed;
-        await store.save("openai", new ApiKeyCredentials("new"), "model-new");
-        expect(store.selection()?.model).toBe("model-new");
-      } finally {
-        child.kill("SIGKILL");
-      }
-    },
-    20_000,
-  );
 });
 
 const ID_A = `c_${"a".repeat(32)}`;
@@ -2072,7 +551,6 @@ describe("SavedConnection", () => {
     ["an environment method", { method: "ad_token" }],
     ["no endpoint", { endpoint: null }],
     ["an empty model", { model: "" }],
-    ["an organization beside a subscription", { method: "subscription", organization: "org-1" }],
     ["plain http to another host for a key", { endpoint: "http://gateway.example/v1" }],
     ["plain http to another host for a subscription", { method: "subscription", endpoint: "http://chat.example/" }],
   ];
@@ -2090,6 +568,50 @@ describe("SavedConnection", () => {
   for (const [label, fields] of refusals) {
     test(`refuses ${label}`, () => {
       expect(thrown(() => make(fields))).toBeInstanceOf(AuthError);
+    });
+  }
+
+  const signedIn = { method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT };
+  const onlyOpenAI = "organization and project are only for an openai API-key login";
+  const onlyKeys = "Connection headers are only for an API-key login";
+  const settings: [string, Record<string, unknown>, string][] = [
+    ["an organization beside a subscription", { ...signedIn, organization: "org-1" }, onlyOpenAI],
+    ["a project of another provider", { provider: "anthropic", project: "proj-1" }, onlyOpenAI],
+    ["headers beside a subscription", { ...signedIn, headerNames: ["X-A"] }, onlyKeys],
+    ["headers without a credential", { provider: "vllm", method: "none", headerNames: ["X-A"] }, onlyKeys],
+    ["ollama's headers", { provider: "ollama", headerNames: ["X-A"] }, "Connection headers are not sent to provider ollama"],
+    [
+      "an organization with a space",
+      { organization: "has space" },
+      "Invalid connection: organization must be non-empty visible ASCII, without spaces",
+    ],
+    [
+      "a header yian sends itself",
+      { headerNames: ["Authorization"] },
+      "Invalid connection: header Authorization is refused: yian sends the credential itself",
+    ],
+    [
+      "a header for the project",
+      { headerNames: ["OpenAI-Project"] },
+      "Invalid connection: header OpenAI-Project is refused: save the id as the login's organization or project",
+    ],
+    [
+      "a header twice, in two cases",
+      { headerNames: ["X-A", "x-a"] },
+      "Invalid connection: a header name is given more than once (names ignore case)",
+    ],
+    [
+      "33 headers",
+      { headerNames: Array.from({ length: 33 }, (_, n) => `X-${n}`) },
+      "Invalid connection: headers must have at most 32 headers",
+    ],
+    ["header names that aren't a list", { headerNames: "X-A" }, "Invalid connection"],
+  ];
+  for (const [label, fields, message] of settings) {
+    test(`refuses ${label}, saying why`, () => {
+      const error = thrown(() => make(fields));
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe(message);
     });
   }
 
@@ -2149,7 +671,7 @@ describe("ConnectionStore", () => {
   });
 
   /** Write `contents` as the store: its folder 0700, the file 0600. */
-  function writeRaw(contents: string): void {
+  function writeRaw(contents: string | Uint8Array): void {
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, contents, { mode: 0o600 });
   }
@@ -2241,8 +763,30 @@ describe("ConnectionStore", () => {
     endpoint,
     credentials,
   });
-  const malformed: [string, string][] = [
+  /** A store whose key `do-not-echo` is saved with `headers`. */
+  const withHeaders = (headers: unknown) => v2({}, { credentials: { api_key: "do-not-echo", headers } });
+  const malformed: [string, string | Uint8Array][] = [
     ["not JSON", "{"],
+    ["a list", "[]"],
+    ["bytes that aren't UTF-8", Buffer.from(v2({ default_embedding: "\xff" }), "latin1")],
+    ["a repeated key", v2().replace('"version":2', '"version":2,"version":2')],
+    ["a key under another method", v2({}, { method: "none" })],
+    ["no key", v2({}, { credentials: null })],
+    ["a list of headers", withHeaders([["X", "do-not-echo"]])],
+    ["empty headers", withHeaders({})],
+    ["a header value that isn't text", withHeaders({ X: 1 })],
+    ["a header yian sends itself", withHeaders({ Authorization: "do-not-echo" })],
+    ["a header for the project", withHeaders({ "OpenAI-Project": "do-not-echo" })],
+    ["a line break in a header value", withHeaders({ X: "do-not-echo\n" })],
+    ["a header twice, in two cases", withHeaders({ X: "do-not-echo", x: "v" })],
+    ["an organization that isn't text", v2({}, { organization: ["do-not-echo"] })],
+    ["an empty organization", v2({}, { organization: "" })],
+    ["a project with a space", v2({}, { project: "do not echo" })],
+    ["an unknown subscription key", v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, extra: "do-not-echo" }))],
+    [
+      "a subscription without its account",
+      v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, account_id: undefined })),
+    ],
     ["an unknown key", v2({ secret: "do-not-echo" })],
     ["an unknown connection key", v2({}, { secret: "do-not-echo" })],
     ["stored header names", v2({}, { header_names: ["X-Team"] })],
@@ -2275,6 +819,8 @@ describe("ConnectionStore", () => {
       expect(error).toBeInstanceOf(StorageError);
       const { damaged, retryable } = error as StorageError;
       expect([error.message, damaged, retryable, error.cause]).toEqual([damagedMessage(), true, false, undefined]);
+      // A run failure shows this name as its cause.
+      expect(error.name).toBe("AuthError");
     });
   }
 
@@ -2442,6 +988,13 @@ describe("ConnectionStore", () => {
       { provider: "openai", credentials: secret, model: "m", endpoint: "https://e.example/v1?key=do-not-echo" },
       { provider: "openai", credentials: oauthFor("a"), model: "m", endpoint: "https://chatgpt.com/#do-not-echo" },
       { provider: "openai", credentials: secret, model: "m", organization: "do not-echo" },
+      { provider: "anthropic", credentials: secret, model: "m", organization: "do-not-echo" },
+      { provider: "azure", credentials: secret, model: "m", endpoint: "http://do-not-echo.openai.azure.com/" },
+      {
+        provider: "openai",
+        credentials: new ApiKeyCredentials("k", { "OpenAI-Organization": "do-not-echo" }),
+        model: "m",
+      },
     ];
     for (const fields of refused) {
       const error = await rejected(store.add("work", fields));
@@ -2450,8 +1003,11 @@ describe("ConnectionStore", () => {
     }
     // Exactly the credential classes: a subclass could change what is stored.
     class Subclass extends ApiKeyCredentials {}
-    const error = await rejected(store.add("work", { provider: "openai", credentials: new Subclass("k"), model: "m" }));
-    expect(error.message).toBe("Unsupported credential type");
+    for (const each of [new Subclass("k"), { method: "api_key", apiKey: "k", headers: [] }, undefined]) {
+      const credentials = each as unknown as ApiKeyCredentials;
+      const error = await rejected(store.add("work", { provider: "openai", credentials, model: "m" }));
+      expect(error.message).toBe("Unsupported credential type");
+    }
     expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
   });
 
@@ -2789,6 +1345,70 @@ describe("ConnectionStore credentials", () => {
     expect(((await first).credentials as OAuthCredentials).accessToken).toBe("new-a");
     expect([stored("a")["access_token"], stored("b")["access_token"]]).toEqual(["new-a", "new-b"]);
   });
+
+  test("a refresh slower than the lock timeout fails no joiner, and one that stops leaves the others theirs", async () => {
+    const scheduler = virtualScheduler(CLOCK);
+    const store = open({ scheduler, lockTimeoutMs: 300 });
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const stop = new AbortController();
+    const reason = new Error("stopped");
+    let calls = 0;
+    const refresh = async () => {
+      calls++;
+      await scheduler.sleep(500);
+      stop.abort(reason);
+      await scheduler.sleep(500);
+      return oauth("new", "new-refresh", 5000);
+    };
+    const call = (signal?: AbortSignal) => store.credentials(connection.id, { name: "me", refresh, signal });
+    const others = [call(), call()];
+    expect(await rejected(call(stop.signal))).toBe(reason);
+    const results = await Promise.all(others);
+    expect(results.map((result) => (result.credentials as OAuthCredentials).accessToken)).toEqual(["new", "new"]);
+    expect(calls).toBe(1);
+  });
+
+  test("a failed refresh is shared, its error unchanged, and a later call refreshes again", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const failure = Object.assign(new Error("refresh failed"), { code: "EIO" });
+    let calls = 0;
+    const refresh = async () => {
+      if (++calls === 1) throw failure;
+      return oauth("new", "new-refresh", 5000);
+    };
+    const call = () => store.credentials(connection.id, { name: "me", refresh });
+    expect(await Promise.all([call(), call(), call()].map(rejected))).toEqual([failure, failure, failure]);
+    expect(calls).toBe(1);
+    expect(((await call()).credentials as OAuthCredentials).accessToken).toBe("new");
+  });
+
+  test("a call that polls a refresh lock this process holds doesn't free it for other processes", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const [entered, enter] = gate();
+    const [released, release] = gate();
+    const refresh = async () => {
+      enter();
+      await released;
+      return oauth("new", "new-refresh", 5000);
+    };
+    const holder = store.credentials(connection.id, { name: "me", refresh });
+    await entered;
+    // Another requested name is another flight, which waits for the lock.
+    const waiter = store.credentials(connection.id, { name: "you", refresh });
+    await realScheduler.sleep(250);
+    const probe = join(tmp, "probe.ts");
+    fs.writeFileSync(
+      probe,
+      `import { isLocked } from ${JSON.stringify(PLATFORM_URL)};\nconsole.log(isLocked(process.argv[2]));\n`,
+    );
+    const lock = `${file}.${connection.id}.lock`;
+    const result = spawnSync(process.execPath, [probe, lock], { encoding: "utf8", timeout: 10_000 });
+    release();
+    await Promise.all([holder, waiter]);
+    expect(result.stdout.trim(), result.stderr).toBe("true");
+  }, 20_000);
 
   test("a write-back is skipped when the refresh token changed meanwhile, with one retry from the stored one", async () => {
     const store = open();
@@ -3149,224 +1769,377 @@ describe("ConnectionStore credentials", () => {
   });
 });
 
-/** A store of either class, through what the private-file tests use. */
-interface EitherStore {
-  read(): unknown;
-  /** Save one openai key. */
-  edit(): Promise<unknown>;
-}
+describe("a ConnectionStore's private-file rules", () => {
+  let tmp: string;
+  let folder: string;
+  let file: string;
 
-const STORE_CLASSES: [string, (path: string, options?: AuthStoreOptions) => EitherStore][] = [
-  [
-    "AuthStore",
-    (path, options) => {
-      const store = new AuthStore(path, options);
-      return { read: () => store.read(), edit: () => store.save("openai", new ApiKeyCredentials("sk-secret"), "m") };
-    },
-  ],
-  [
-    "ConnectionStore",
-    (path, options) => {
-      const store = new ConnectionStore(path, options);
-      const fields = { provider: "openai", credentials: new ApiKeyCredentials("sk-secret"), model: "m" };
-      return { read: () => store.read(), edit: () => store.add("work", fields) };
-    },
-  ],
-];
-
-for (const [kind, open] of STORE_CLASSES) {
-  describe(`the private-file rules: ${kind}`, () => {
-    let tmp: string;
-    let folder: string;
-    let file: string;
-
-    beforeEach(async () => {
-      tmp = fs.mkdtempSync(join(tmpdir(), "yian-private-"));
-      folder = join(tmp, "auth");
-      file = join(folder, "auth.json");
-      await open(file).edit();
-    });
-
-    afterEach(() => {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    });
-
-    test("the folder, the file and its lock are private", () => {
-      expect([mode(folder), mode(file), mode(`${file}.lock`)]).toEqual([0o700, 0o600, 0o600]);
-    });
-
-    /** The refusal of `part` (`at <file>` or `lock <file>`) that isn't a regular file with one link. */
-    const regular = (part: string) =>
-      `Credential storage ${part} must be a regular file with one link, not a symbolic link`;
-    /** The refusal of `part` at `path` that others can read, and its chmod. */
-    const exposed = (part: string, path: string, chmod: number) =>
-      `Credential storage ${part} ${path} must be private to its owner; fix it with: chmod ${chmod} ${path}`;
-    // Each spoils the store and returns the refusal, and whether a read meets it too: only edits lock.
-    const unsafe: [string, () => [string, boolean]][] = [
-      [
-        "a file others can read",
-        () => {
-          fs.chmodSync(file, 0o644);
-          return [exposed("at", file, 600), true];
-        },
-      ],
-      [
-        "a folder others can read",
-        () => {
-          fs.chmodSync(folder, 0o755);
-          return [exposed("folder", folder, 700), true];
-        },
-      ],
-      [
-        "a file that is a symbolic link",
-        () => {
-          fs.renameSync(file, join(folder, "other.json"));
-          fs.symlinkSync(join(folder, "other.json"), file);
-          return [regular(`at ${file}`), true];
-        },
-      ],
-      [
-        "a folder that is a symbolic link",
-        () => {
-          fs.renameSync(folder, join(tmp, "real"));
-          fs.symlinkSync(join(tmp, "real"), folder);
-          return [`Credential storage folder ${folder} must be a folder, not a symbolic link or a file`, true];
-        },
-      ],
-      [
-        "a hard-linked file",
-        () => {
-          fs.linkSync(file, join(folder, "alias"));
-          return [regular(`at ${file}`), true];
-        },
-      ],
-      [
-        "a lock others can read",
-        () => {
-          fs.chmodSync(`${file}.lock`, 0o644);
-          return [exposed("lock", `${file}.lock`, 600), false];
-        },
-      ],
-      [
-        "a lock that is a symbolic link",
-        () => {
-          fs.renameSync(`${file}.lock`, join(folder, "other.lock"));
-          fs.symlinkSync(join(folder, "other.lock"), `${file}.lock`);
-          return [regular(`lock ${file}.lock`), false];
-        },
-      ],
-    ];
-    for (const [label, spoil] of unsafe) {
-      test(`refuses ${label}`, async () => {
-        const raw = fs.readFileSync(file);
-        const [message, reads] = spoil();
-        if (reads) expect(thrown(() => open(file).read()).message).toBe(message);
-        else open(file).read();
-        const error = await rejected(open(file).edit());
-        expect(error).toBeInstanceOf(StorageError);
-        expect(error.message).toBe(message);
-        // Only fixing the file helps, so waiting and trying again doesn't.
-        expect((error as StorageError).retryable).toBe(false);
-        expect(fs.readFileSync(file)).toEqual(raw);
-      });
+  /** A store at `path`. */
+  const open = (path: string, options?: ConnectionStoreOptions) => new ConnectionStore(path, options);
+  /** Save one openai key in `store`. */
+  const edit = (store: ConnectionStore) =>
+    store.add("work", { provider: "openai", credentials: new ApiKeyCredentials("sk-secret"), model: "m" });
+  /** Run `body` with `fs[name]` replaced by what `replace` makes of the real one. */
+  async function patched<K extends "openSync" | "readSync" | "fstatSync" | "renameSync">(
+    name: K,
+    replace: (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
+    body: () => unknown,
+  ): Promise<void> {
+    const replacement = replace(fs[name] as never);
+    const spy = spyOn(fs, name).mockImplementation(replacement as never);
+    try {
+      await body();
+    } finally {
+      spy.mockRestore();
     }
+  }
 
-    test("a folder of another user says so, without a chmod", async () => {
-      const spy = spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1);
-      try {
-        const message =
-          `Credential storage folder ${folder} belongs to another user; keep logins in a folder of your own, ` +
-          "such as the default ~/.config/yian";
-        expect(thrown(() => open(file).read()).message).toBe(message);
-        expect((await rejected(open(file).edit())).message).toBe(message);
-      } finally {
-        spy.mockRestore();
-      }
+  beforeEach(async () => {
+    tmp = fs.mkdtempSync(join(tmpdir(), "yian-private-"));
+    folder = join(tmp, "auth");
+    file = join(folder, "auth.json");
+    await edit(open(file));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("the folder, the file and its lock are private", () => {
+    expect([mode(folder), mode(file), mode(`${file}.lock`)]).toEqual([0o700, 0o600, 0o600]);
+  });
+
+  /** The refusal of `part` (`at <file>` or `lock <file>`) that isn't a regular file with one link. */
+  const regular = (part: string) =>
+    `Credential storage ${part} must be a regular file with one link, not a symbolic link`;
+  /** The refusal of `part` at `path` that others can read, and its chmod. */
+  const exposed = (part: string, path: string, chmod: number) =>
+    `Credential storage ${part} ${path} must be private to its owner; fix it with: chmod ${chmod} ${path}`;
+  // Each spoils the store and returns the refusal, and whether a read meets it too: only edits lock.
+  const unsafe: [string, () => [string, boolean]][] = [
+    [
+      "a file others can read",
+      () => {
+        fs.chmodSync(file, 0o644);
+        return [exposed("at", file, 600), true];
+      },
+    ],
+    [
+      "a folder others can read",
+      () => {
+        fs.chmodSync(folder, 0o755);
+        return [exposed("folder", folder, 700), true];
+      },
+    ],
+    [
+      "a file that is a symbolic link",
+      () => {
+        fs.renameSync(file, join(folder, "other.json"));
+        fs.symlinkSync(join(folder, "other.json"), file);
+        return [regular(`at ${file}`), true];
+      },
+    ],
+    [
+      "a folder that is a symbolic link",
+      () => {
+        fs.renameSync(folder, join(tmp, "real"));
+        fs.symlinkSync(join(tmp, "real"), folder);
+        return [`Credential storage folder ${folder} must be a folder, not a symbolic link or a file`, true];
+      },
+    ],
+    [
+      "a hard-linked file",
+      () => {
+        fs.linkSync(file, join(folder, "alias"));
+        return [regular(`at ${file}`), true];
+      },
+    ],
+    [
+      "a lock others can read",
+      () => {
+        fs.chmodSync(`${file}.lock`, 0o644);
+        return [exposed("lock", `${file}.lock`, 600), false];
+      },
+    ],
+    [
+      "a lock that is a folder",
+      () => {
+        fs.rmSync(`${file}.lock`);
+        fs.mkdirSync(`${file}.lock`);
+        return [`Credential storage lock ${file}.lock must be a regular file with one link, not a folder`, false];
+      },
+    ],
+    [
+      // The lock mechanism fails, not the lock's check.
+      "a lock that isn't a lock file",
+      () => {
+        fs.writeFileSync(`${file}.lock`, "not a database", { mode: 0o600 });
+        return ["Could not access private credential storage", false];
+      },
+    ],
+    [
+      "a lock that is a symbolic link",
+      () => {
+        fs.renameSync(`${file}.lock`, join(folder, "other.lock"));
+        fs.symlinkSync(join(folder, "other.lock"), `${file}.lock`);
+        return [regular(`lock ${file}.lock`), false];
+      },
+    ],
+  ];
+  for (const [label, spoil] of unsafe) {
+    test(`refuses ${label}`, async () => {
+      const raw = fs.readFileSync(file);
+      const [message, reads] = spoil();
+      if (reads) expect(thrown(() => open(file).read()).message).toBe(message);
+      else open(file).read();
+      const error = await rejected(edit(open(file)));
+      expect(error).toBeInstanceOf(StorageError);
+      expect(error.message).toBe(message);
+      // Only fixing the file helps, so waiting and trying again doesn't.
+      const { name, damaged, retryable, cause } = error as StorageError;
+      expect([name, damaged, retryable, cause]).toEqual(["AuthError", false, false, undefined]);
+      expect(fs.readFileSync(file)).toEqual(raw);
     });
+  }
 
-    test("a folder swapped during the file's open is refused", () => {
-      const real = fs.openSync;
+  test("refuses a named pipe at the file and a file at the folder", () => {
+    fs.unlinkSync(file);
+    execFileSync("mkfifo", ["-m", "600", file]);
+    expect(thrown(() => open(file).read()).message).toBe(regular(`at ${file}`));
+    fs.rmSync(folder, { recursive: true });
+    fs.writeFileSync(folder, "", { mode: 0o600 });
+    expect(thrown(() => open(file).read()).message).toBe(
+      `Credential storage folder ${folder} must be a folder, not a symbolic link or a file`,
+    );
+  });
+
+  test("a folder others can read is refused with no store in it, and for a delete", async () => {
+    fs.chmodSync(folder, 0o755);
+    const message = exposed("folder", folder, 700);
+    expect((await rejected(open(file).delete())).message).toBe(message);
+    expect(fs.existsSync(file)).toBe(true);
+    fs.unlinkSync(file);
+    expect(thrown(() => open(file).read()).message).toBe(message);
+    expect((await rejected(edit(open(file)))).message).toBe(message);
+    expect((await rejected(open(file).delete())).message).toBe(message);
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  test("a path the shell would split is quoted in the advice", async () => {
+    const directory = join(tmp, "my auth");
+    const path = join(directory, "auth.json");
+    await edit(open(path));
+    fs.writeFileSync(path, "not json");
+    expect(thrown(() => open(path).read()).message).toContain(`--auth-file '${path}'\``);
+    fs.chmodSync(directory, 0o755);
+    expect(thrown(() => open(path).read()).message).toContain(`chmod 700 '${directory}'`);
+  });
+
+  test("a folder of another user says so, without a chmod", async () => {
+    const spy = spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1);
+    try {
+      const message =
+        `Credential storage folder ${folder} belongs to another user; keep logins in a folder of your own, ` +
+        "such as the default ~/.config/yian";
+      expect(thrown(() => open(file).read()).message).toBe(message);
+      expect((await rejected(edit(open(file)))).message).toBe(message);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  for (const saved of [true, false]) {
+    test(`a folder swapped during the open of a ${saved ? "saved" : "missing"} file is refused`, async () => {
+      if (!saved) fs.unlinkSync(file);
       let swapped = false;
-      const spy = spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
-        if (target === file && !swapped) {
+      const swap = (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+        if (args[0] === file && !swapped) {
           swapped = true;
           fs.renameSync(folder, join(tmp, "moved"));
           fs.mkdirSync(folder, { mode: 0o700 });
-          fs.copyFileSync(join(tmp, "moved", "auth.json"), file);
+          if (saved) fs.copyFileSync(join(tmp, "moved", "auth.json"), file);
         }
-        return Reflect.apply(real, fs, [target, ...rest]);
-      }) as typeof fs.openSync);
-      try {
+        return Reflect.apply(real, fs, args);
+      };
+      await patched("openSync", swap, () => {
         const error = thrown(() => open(file).read());
         expect(swapped).toBe(true);
         expect(error.message).toBe(`Credential storage folder ${folder} changed while in use; try again`);
         expect((error as StorageError).retryable).toBe(false);
-      } finally {
-        spy.mockRestore();
-      }
+      });
     });
+  }
 
-    test("a long file name saves, as the temporary's name doesn't grow with it", async () => {
-      for (const length of [217, 250]) {
-        const path = join(folder, "a".repeat(length));
-        await open(path).edit();
-        expect(mode(path)).toBe(0o600);
+  test("a folder swapped before a write never receives the file", async () => {
+    let swapped = false;
+    // After the load's check of the folder, before the write makes its temporary.
+    const swap = (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+      if (!swapped) {
+        swapped = true;
+        fs.renameSync(folder, join(tmp, "moved"));
+        fs.mkdirSync(folder, { mode: 0o700 });
       }
+      return Reflect.apply(real, fs, args);
+    };
+    await patched("readSync", swap, async () => {
+      const error = await rejected(open(file).remove("work"));
+      expect(swapped).toBe(true);
+      expect(error.message).toBe(`Credential storage folder ${folder} changed while in use; try again`);
     });
+    expect(fs.readdirSync(folder).filter((name) => name !== "auth.json.lock")).toEqual([]);
+    expect(open(join(tmp, "moved", "auth.json")).get("work")).not.toBeNull();
+  });
 
-    test("a file over the size limit is refused", () => {
+  test("a read holds one whole file while another save replaces it", async () => {
+    const before = open(file).get("work");
+    const fd = fs.openSync(file, "r");
+    await edit(open(file));
+    await open(file).remove("work");
+    expect(fs.fstatSync(fd).nlink).toBe(0);
+    let handed = false;
+    const hand = (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+      if (args[0] !== file) return Reflect.apply(real, fs, args);
+      handed = true;
+      return fd;
+    };
+    try {
+      await patched("openSync", hand, () => expect(open(file).get("work")).toEqual(before));
+    } finally {
+      // The store closes the descriptor it was handed.
+      if (!handed) fs.closeSync(fd);
+    }
+    expect([handed, open(file).get("work")]).toEqual([true, null]);
+  });
+
+  test("a file that grew after its status was read is read whole, up to the size limit", async () => {
+    // Every status reports one byte.
+    const shrink = (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+      const info = Reflect.apply(real, fs, args) as fs.BigIntStats;
+      return info.isFile() ? Object.assign(Object.create(info), { size: 1n }) : info;
+    };
+    await patched("fstatSync", shrink, () => {
+      expect(open(file).get("work")).not.toBeNull();
       install({ ...BUILTIN, maxAuthStoreBytes: fs.statSync(file).size - 1 });
       try {
-        expect(thrown(() => open(file).read()).message).toStartWith(
-          `Credential storage at ${file} exceeds its size limit; restore it, or `,
-        );
+        expect(() => open(file).read()).toThrow("exceeds its size limit");
       } finally {
         install(BUILTIN);
       }
     });
+  });
 
-    test("an edit waits for the lock up to its timeout, while a read takes no lock", async () => {
+  test("a long file name saves, as the temporary's name doesn't grow with it", async () => {
+    for (const length of [217, 250]) {
+      const path = join(folder, "a".repeat(length));
+      await edit(open(path));
+      expect(mode(path)).toBe(0o600);
+    }
+  });
+
+  test("a file over the size limit is refused", () => {
+    install({ ...BUILTIN, maxAuthStoreBytes: fs.statSync(file).size - 1 });
+    try {
+      expect(thrown(() => open(file).read()).message).toStartWith(
+        `Credential storage at ${file} exceeds its size limit; restore it, or `,
+      );
+    } finally {
+      install(BUILTIN);
+    }
+  });
+
+  const locked: [string, (store: ConnectionStore) => Promise<unknown>][] = [
+    ["an edit", edit],
+    ["a delete", (store) => store.delete()],
+  ];
+  for (const [label, call] of locked) {
+    test(`${label} waits for the lock up to its timeout or its stop, while a read takes no lock`, async () => {
+      const raw = fs.readFileSync(file);
+      const scheduler = virtualScheduler(1_000_000);
+      const stop = new AbortController();
+      const reason = new Error("stopped");
       const holder = lockFile(`${file}.lock`);
       try {
         open(file).read();
-        const scheduler = virtualScheduler(1_000_000);
-        const error = await rejected(open(file, { scheduler, lockTimeoutMs: 500 }).edit());
+        const error = await rejected(call(open(file, { scheduler, lockTimeoutMs: 500 })));
         expect(error.message).toBe("Timed out waiting for credential storage");
         expect((error as StorageError).retryable).toBe(true);
         expect(scheduler.now()).toBe(1_000_300);
+        void scheduler.sleep(200).then(() => stop.abort(reason));
+        expect(await rejected(call(open(file, { scheduler, signal: stop.signal })))).toBe(reason);
+        expect(scheduler.now()).toBe(1_000_500);
+        expect(fs.readFileSync(file)).toEqual(raw);
+        // Released between two polls, it goes to the next one.
+        void scheduler.sleep(250).then(() => holder.release());
+        await call(open(file, { scheduler }));
+        expect(scheduler.now()).toBe(1_000_800);
       } finally {
         holder.release();
       }
-      await open(file).edit();
     });
+  }
 
-    test("an aborted signal stops a read and an edit before they touch storage", async () => {
-      const controller = new AbortController();
-      const reason = new Error("stopped");
-      controller.abort(reason);
-      const path = join(tmp, "missing", "auth.json");
-      expect(thrown(() => open(path, { signal: controller.signal }).read())).toBe(reason);
-      expect(await rejected(open(path, { signal: controller.signal }).edit())).toBe(reason);
-      expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
-    });
-
-    test("a failed rename keeps the previous file and leaves no temporary", async () => {
-      const raw = fs.readFileSync(file);
-      const spy = spyOn(fs, "renameSync").mockImplementation(() => {
-        throw Object.assign(new Error("sk-secret"), { code: "EIO" });
-      });
-      let error: Error;
-      try {
-        error = await rejected(open(file).edit());
-      } finally {
-        spy.mockRestore();
-      }
-      expect([error.message, error.cause]).toEqual(["Could not access private credential storage", undefined]);
-      expect(fs.readFileSync(file)).toEqual(raw);
-      expect(fs.readdirSync(folder).filter((name) => name.startsWith(".auth-"))).toEqual([]);
-    });
+  test("a delete removes a link without following it, needs no lock file, and makes none in an empty folder", async () => {
+    const other = join(folder, "other.json");
+    fs.renameSync(file, other);
+    fs.symlinkSync(other, file);
+    fs.unlinkSync(`${file}.lock`);
+    await open(file).delete();
+    expect(fs.readdirSync(folder).sort()).toEqual(["auth.json.lock", "other.json"]);
+    const empty = join(tmp, "empty");
+    fs.mkdirSync(empty, { mode: 0o700 });
+    await open(join(empty, "auth.json")).delete();
+    expect(fs.readdirSync(empty)).toEqual([]);
   });
-}
+
+  test("an aborted signal stops a read, an edit and a delete before they touch storage", async () => {
+    const controller = new AbortController();
+    const reason = new Error("stopped");
+    controller.abort(reason);
+    const path = join(tmp, "missing", "auth.json");
+    expect(thrown(() => open(path, { signal: controller.signal }).read())).toBe(reason);
+    expect(await rejected(edit(open(path, { signal: controller.signal })))).toBe(reason);
+    expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
+    expect(await rejected(open(file, { signal: controller.signal }).delete())).toBe(reason);
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  test("a failed rename keeps the previous file and leaves no temporary", async () => {
+    const raw = fs.readFileSync(file);
+    const fail = () => () => {
+      throw Object.assign(new Error("sk-secret"), { code: "EIO" });
+    };
+    await patched("renameSync", fail, async () => {
+      const error = await rejected(edit(open(file)));
+      expect([error.message, error.cause]).toEqual(["Could not access private credential storage", undefined]);
+    });
+    expect(fs.readFileSync(file)).toEqual(raw);
+    expect(fs.readdirSync(folder).filter((name) => name.startsWith(".auth-"))).toEqual([]);
+  });
+
+  test("bad timings are refused", () => {
+    for (const lockTimeoutMs of [Number.NaN, Number.POSITIVE_INFINITY, 0]) {
+      expect(() => open(file, { lockTimeoutMs })).toThrow(new RangeError("Invalid credential-store timing"));
+    }
+    for (const refreshMarginMs of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      expect(() => open(file, { refreshMarginMs })).toThrow(new RangeError("Invalid credential-store timing"));
+    }
+  });
+
+  test("the default path comes from the given environment only", () => {
+    const path = (values: Record<string, string>, given: string | null = null) =>
+      new ConnectionStore(given, { env: (name) => values[name] }).path;
+    const home = join(tmp, "home");
+    const config = { HOME: home, XDG_CONFIG_HOME: join(tmp, "config"), CODEX_HOME: join(tmp, "native") };
+    expect(path(config)).toBe(join(tmp, "config", "yian", "auth.json"));
+    expect(path({ ...config, YIAN_AUTH_FILE: "" })).toBe(join(tmp, "config", "yian", "auth.json"));
+    expect(path({ ...config, YIAN_AUTH_FILE: join(tmp, "tokens.json") })).toBe(join(tmp, "tokens.json"));
+    expect(path({ HOME: home, XDG_CONFIG_HOME: "" })).toBe(join(home, ".config", "yian", "auth.json"));
+    expect(path({ HOME: home, YIAN_AUTH_FILE: "~/x/../tokens.json" })).toBe(join(home, "tokens.json"));
+    expect(path({ HOME: home }, "~")).toBe(home);
+    expect(path({ HOME: home }, "~x")).toBe(join(process.cwd(), "~x"));
+    expect(fs.readdirSync(tmp)).toEqual(["auth"]);
+  });
+});
 
 /** A request a local server received. */
 interface Received {

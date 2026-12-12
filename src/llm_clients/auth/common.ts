@@ -498,7 +498,7 @@ export class SavedConnection {
 }
 
 /** Providers whose saved login may hold no credential: those that take no key or may run without one. */
-const KEYLESS_LOGINS: ReadonlySet<string> = new Set([
+export const KEYLESS_LOGINS: ReadonlySet<string> = new Set([
   ...Object.keys(PROVIDER_API_KEY_ENV).filter((provider) => PROVIDER_API_KEY_ENV[provider] === null),
   ...OPTIONAL_API_KEY_PROVIDERS,
 ]);

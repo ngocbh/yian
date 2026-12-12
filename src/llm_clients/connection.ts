@@ -45,6 +45,7 @@ import {
   type Credentials,
   isUsableConnection,
   isUsableLogin,
+  KEYLESS_LOGINS,
   type OAuthCredentials,
   type ProviderSelection,
   type SavedConnection,
@@ -119,7 +120,8 @@ const HOST_KEY_FIELDS: ReadonlySet<string> = new Set([
  * with an API-key login, never a header value; older records carry none.
  */
 export interface Connection {
-  method: "api_key" | "subscription";
+  /** `none` is a saved connection without a credential, such as a local server's. */
+  method: "api_key" | "subscription" | "none";
   source: "store" | "environment" | "missing" | "legacy_environment";
   credential_id: string | null;
   endpoint: string | null;
@@ -570,18 +572,18 @@ function selectionSettings(selection: ProviderSelection): Partial<Connection> {
  * An OpenAI connection records its endpoint and may be a subscription, or a missing or legacy
  * environment key. Another keyed provider's connection is an API key, either a saved
  * login (`store`, pinned by credential id and store path, with the resource endpoint for `azure`)
- * or the provider's key environment variable (`environment`, unpinned). A saved API-key login may
- * also record the settings saved with it: `organization` and `project` (`openai` only) and the
- * sorted `header_names`. `provider`, the provider of the config that carries it, defaults to
- * `"openai"`.
+ * or the provider's key environment variable (`environment`, unpinned). A `store` connection of a
+ * provider that runs without a key (Ollama, vLLM) may also have no credential (`none`). A saved
+ * API-key login may also record the settings saved with it: `organization` and `project`
+ * (`openai` only) and the sorted `header_names`. `provider`, the provider of the config that
+ * carries it, defaults to `"openai"`.
  *
  * Throws `RangeError` if the metadata does not fit the schema for `provider`, or `provider` takes
  * no connection. Errors never echo values.
  */
 export function validateConnection(value: unknown, provider: unknown = "openai"): Connection {
-  if (typeof provider !== "string" || !KEYED.has(provider)) {
-    const name = isProvider(provider) ? `provider ${provider}` : "an unsupported provider";
-    throw new YianRangeError(`Internal connection metadata is not used for ${name}`);
+  if (!isProvider(provider)) {
+    throw new YianRangeError("Internal connection metadata is not used for an unsupported provider");
   }
   if (
     !isRecord(value) ||
@@ -661,18 +663,20 @@ function rethrowRange(check: () => unknown, message: string): void {
 }
 
 /**
- * Validate a non-OpenAI keyed provider's connection fields and return a deep copy of `value`.
+ * Validate a non-OpenAI provider's connection fields and return a deep copy of `value`.
  *
  * Throws `RangeError` if the method, source, identity, or endpoint is invalid.
  */
 function validateKeyedConnection(value: Readonly<Record<string, unknown>>, provider: string): Connection {
-  if (value["method"] !== "api_key" || (value["source"] !== "store" && value["source"] !== "environment")) {
+  const { method, source } = value;
+  const keyed = method === "api_key" && KEYED.has(provider) && (source === "store" || source === "environment");
+  if (!keyed && !(method === "none" && source === "store" && KEYLESS_LOGINS.has(provider))) {
     throw new YianRangeError("Invalid internal connection method or source");
   }
   const identity = value["credential_id"];
   const path = value["store_path"];
   const endpoint = value["endpoint"];
-  if (value["source"] === "environment") {
+  if (source === "environment") {
     if (identity !== null || path !== null || endpoint !== null) {
       throw new YianRangeError("Invalid environment connection identity");
     }

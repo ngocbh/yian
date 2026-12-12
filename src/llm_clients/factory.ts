@@ -39,7 +39,7 @@ import { type Scheduler, type Send, warn } from "../platform.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { fromHost } from "../typesys/values.ts";
-import { apiKeyEnvNames, getApiKeyEnv, OPTIONAL_API_KEY_PROVIDERS } from "./api_key_env.ts";
+import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS } from "./api_key_env.ts";
 import {
   ApiKeyCredentials,
   AuthError,
@@ -57,15 +57,7 @@ import {
   resolveModelConfig,
 } from "./connection.ts";
 import { openaiIdHeaders } from "./connection_settings.ts";
-import {
-  ANTHROPIC_ENDPOINT,
-  ANTHROPIC_VERSION,
-  GOOGLE_ENDPOINT,
-  OLLAMA_ENDPOINT,
-  type ChatApi,
-  PROVIDER_BASE_URL,
-  sendsToResponses,
-} from "./endpoints.ts";
+import { ANTHROPIC_VERSION, type ChatApi, defaultEndpoint, OLLAMA_ENDPOINT, sendsToResponses } from "./endpoints.ts";
 import { isKnownModel } from "./model_catalog.ts";
 
 /** Providers with a dedicated route. */
@@ -152,8 +144,13 @@ export interface Resolved {
    */
   subscription: Connection | null;
   /**
+   * Whether the connection is a saved one, whose calls send its own credential, or none: a key or
+   * token in the environment belongs to another connection, so the route never reads it.
+   */
+  saved: boolean;
+  /**
    * What the auth sends: a key, or a function reading it per request (OpenAI only); `null` leaves
-   * the key to the provider's environment default.
+   * the key to the environment, or for a `saved` connection sends none.
    */
   key: Secret | null;
   /** The key as read at build, for the replay account; outside OpenAI it equals `key`. */
@@ -228,31 +225,33 @@ function withHeaders(auth: Auth, headers: Record<string, string>): Auth {
   return Object.keys(headers).length > 0 ? new ExtraHeadersAuth(auth, headers) : auth;
 }
 
-/** The error for `provider` with no key, naming every environment variable that could hold it. */
-function missingKey(provider: string, variables: readonly string[]): RangeError {
-  return new YianRangeError(
-    `API key for provider '${provider}' is not set. Please set the ${variables.join(" or ")} environment ` +
-      `variable (e.g. add ${variables[0]}=your_key to your .env file).`,
-  );
-}
+/** The variable the calls of these providers read their base URL from. */
+const BASE_URL_VARIABLE: ReadonlyMap<string, string> = new Map([
+  ["anthropic", "ANTHROPIC_BASE_URL"],
+  ["vllm", "VLLM_BASE_URL"],
+]);
 
 /**
- * Return the key and base URL a Chat Completions vendor's calls use (xAI, DeepSeek, Qwen, GLM,
- * MiniMax, OpenRouter, vLLM).
+ * Return the key and base URL the calls of Anthropic, Google or a Chat Completions vendor (xAI,
+ * DeepSeek, Qwen, GLM, MiniMax, OpenRouter, vLLM) use.
  *
- * The key is the resolved one, else the provider's non-empty key variable, read only then, else
- * `null` for vLLM; the base URL is (vLLM) a non-empty `VLLM_BASE_URL` as written, else
- * `PROVIDER_BASE_URL`. Throws `RangeError` naming the key variable if no key is found.
+ * The key is a `saved` connection's own, else the first non-empty key variable (`apiKeyEnvNames`),
+ * else `null`, which only vLLM may call with. The base URL is the non-empty `BASE_URL_VARIABLE` as
+ * written, else the provider's `defaultEndpoint`. Throws `RangeError` naming the key variables if
+ * a key is needed and none is found.
  */
-function vendorAccess(provider: string, resolved: Resolved, env: Env): { key: string | null; baseUrl: string } {
-  // Every Chat Completions vendor has a key variable.
-  const variable = getApiKeyEnv(provider)!;
-  const key = resolved.keyAtBuild ?? (env(variable) || null);
+function keyedAccess(provider: string, resolved: Resolved, env: Env): { key: string | null; baseUrl: string } {
+  const variables = apiKeyEnvNames(provider);
+  let key = resolved.keyAtBuild;
+  if (!resolved.saved) for (const name of variables) key ??= env(name) || null;
   if (key === null && !OPTIONAL_API_KEY_PROVIDERS.has(provider)) {
-    throw missingKey(provider, [variable]);
+    throw new YianRangeError(
+      `API key for provider '${provider}' is not set. Please set the ${variables.join(" or ")} environment ` +
+        `variable (e.g. add ${variables[0]}=your_key to your .env file).`,
+    );
   }
-  const envBaseUrl = provider === "vllm" ? env("VLLM_BASE_URL") : undefined;
-  return { key, baseUrl: envBaseUrl || PROVIDER_BASE_URL[provider]! };
+  const variable = BASE_URL_VARIABLE.get(provider);
+  return { key, baseUrl: (variable !== undefined && env(variable)) || defaultEndpoint(provider, "api_key")! };
 }
 
 /** Build the OpenAI API-key route: Responses with a bearer key. */
@@ -279,12 +278,11 @@ function openaiModel(resolved: Resolved, wiring: Wiring): RouteModel {
  * Build a Chat Completions vendor's route (xAI, DeepSeek, Qwen, GLM, MiniMax, OpenRouter, vLLM):
  * `chat/completions`, or `responses` for a call `sendsToResponses`, with a bearer key.
  *
- * The key and base URL come from `vendorAccess`, which throws `RangeError` naming the key
- * variable if no key is found; a keyless vLLM sends `"EMPTY"`.
+ * The key and base URL come from `keyedAccess`; a keyless vLLM sends `"EMPTY"`.
  */
 function vendorModel(provider: string, resolved: Resolved, wiring: Wiring): RouteModel {
   const { model, block } = resolved;
-  const { key, baseUrl } = vendorAccess(provider, resolved, wiring.env);
+  const { key, baseUrl } = keyedAccess(provider, resolved, wiring.env);
   // `checkModelConfig` refused a block on a call to the Responses API.
   const responses = sendsToResponses(resolved.api, model);
   const route = new Route({
@@ -308,19 +306,20 @@ function vendorModel(provider: string, resolved: Resolved, wiring: Wiring): Rout
 }
 
 /**
- * Return the Azure auth, first match wins, and its replay account: the resolved key as `api-key`;
- * a non-empty `AZURE_OPENAI_AD_TOKEN` as a bearer token; a non-empty `AZURE_OPENAI_API_KEY` as
- * `api-key`. Each variable is read only when no earlier source matched.
+ * Return the Azure auth, first match wins, and its replay account: a saved connection's key as
+ * `api-key`; a non-empty `AZURE_OPENAI_AD_TOKEN` as a bearer token; a non-empty
+ * `AZURE_OPENAI_API_KEY` as `api-key`. Each variable is read only when no earlier source matched,
+ * and neither for a `saved` connection.
  *
  * Throws `RangeError` if none is found.
  */
-function azureAuth(key: string | null, endpoint: string, env: Env): [Auth, string] {
+function azureAuth({ keyAtBuild: key, saved }: Resolved, endpoint: string, env: Env): [Auth, string] {
   if (key !== null) return [new HeaderKeyAuth("api-key", key), accountHash(key)];
-  const adToken = env("AZURE_OPENAI_AD_TOKEN");
+  const adToken = saved ? null : env("AZURE_OPENAI_AD_TOKEN");
   // An AD token rotates about hourly while the reasoning stays bound to the resource, so the
   // replay account is the resource's.
   if (adToken) return [new BearerAuth(adToken), accountHash(endpoint)];
-  const envKey = env("AZURE_OPENAI_API_KEY");
+  const envKey = saved ? null : env("AZURE_OPENAI_API_KEY");
   if (envKey) return [new HeaderKeyAuth("api-key", envKey), accountHash(envKey)];
   throw new YianRangeError(
     "provider azure has no credential; run 'yian auth azure', or set AZURE_OPENAI_API_KEY or " +
@@ -340,7 +339,7 @@ function azureModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const { env } = wiring;
   // `checkModelConfig` requires an Azure config's base_url.
   const endpoint = azureResourceEndpoint(resolved.baseUrl!);
-  const [auth, account] = azureAuth(resolved.keyAtBuild, endpoint, env);
+  const [auth, account] = azureAuth(resolved, endpoint, env);
   const version = env("OPENAI_API_VERSION");
   if (!version) {
     throw new YianRangeError(
@@ -370,26 +369,22 @@ function azureModel(resolved: Resolved, wiring: Wiring): RouteModel {
  * Build the Anthropic route: `v1/messages` with the key as `x-api-key` and the API version as a
  * route header.
  *
- * The key is the resolved one, else a non-empty `ANTHROPIC_API_KEY`; the base URL a non-empty
- * `ANTHROPIC_BASE_URL` as written, else `https://api.anthropic.com`. The replay account is the
- * key's (thinking replays only to the same account). Throws `RangeError` naming
- * `ANTHROPIC_API_KEY` if no key is found.
+ * The key and base URL come from `keyedAccess`. The replay account is the key's (thinking replays
+ * only to the same account).
  */
 function anthropicModel(resolved: Resolved, wiring: Wiring): RouteModel {
-  const { env } = wiring;
-  const key = resolved.keyAtBuild ?? (env("ANTHROPIC_API_KEY") || null);
-  if (key === null) throw missingKey("anthropic", ["ANTHROPIC_API_KEY"]);
+  const { key, baseUrl } = keyedAccess("anthropic", resolved, wiring.env);
   const route = new Route({
     provider: "anthropic",
-    baseUrl: env("ANTHROPIC_BASE_URL") || ANTHROPIC_ENDPOINT,
+    baseUrl,
     path: "v1/messages",
-    auth: withHeaders(new HeaderKeyAuth("x-api-key", key), resolved.secretHeaders),
+    auth: withHeaders(new HeaderKeyAuth("x-api-key", key!), resolved.secretHeaders),
     headers: { "anthropic-version": ANTHROPIC_VERSION },
   });
   const protocol = new AnthropicMessages({
     model: resolved.model,
     provider: "anthropic",
-    account: accountHash(key),
+    account: accountHash(key!),
     block: resolved.block,
     onReplayDegraded: wiring.onReplayDegraded,
   });
@@ -412,25 +407,18 @@ function geminiPath(model: string): [path: string, id: string] {
 
 /**
  * Build the Gemini Developer API route: the model's `streamGenerateContent` with `alt=sse` and
- * the key as `x-goog-api-key`, never in the query.
- *
- * The key is the resolved one, else the first non-empty variable of `apiKeyEnvNames("google")`
- * (`GOOGLE_API_KEY`, then `GEMINI_API_KEY`); the base URL (the API root) is always
- * `https://generativelanguage.googleapis.com`. Throws `RangeError` naming both variables if no
- * key is found.
+ * the key as `x-goog-api-key`, never in the query. The key and base URL (the API root) come from
+ * `keyedAccess`.
  */
 function googleModel(resolved: Resolved, wiring: Wiring): RouteModel {
-  const { env } = wiring;
-  let key = resolved.keyAtBuild;
-  for (const name of apiKeyEnvNames("google")) key ??= env(name) || null;
-  if (key === null) throw missingKey("google", apiKeyEnvNames("google"));
+  const { key, baseUrl } = keyedAccess("google", resolved, wiring.env);
   const [path, id] = geminiPath(resolved.model);
   const route = new Route({
     provider: "google",
-    baseUrl: GOOGLE_ENDPOINT,
+    baseUrl,
     path,
     query: { alt: "sse" },
-    auth: withHeaders(new HeaderKeyAuth("x-goog-api-key", key), resolved.secretHeaders),
+    auth: withHeaders(new HeaderKeyAuth("x-goog-api-key", key!), resolved.secretHeaders),
   });
   const protocol = new Gemini({
     model: id,
@@ -445,8 +433,8 @@ function googleModel(resolved: Resolved, wiring: Wiring): RouteModel {
  * Build the native Ollama route: `api/chat` at a non-empty `OLLAMA_BASE_URL`, split by
  * `splitOllamaBaseUrl`, else at `http://localhost:11434`.
  *
- * Only the user name and password written in `OLLAMA_BASE_URL` are sent, as Basic auth. Throws
- * `RangeError` if `OLLAMA_BASE_URL` is malformed.
+ * Only the user name and password written in `OLLAMA_BASE_URL` are sent, as Basic auth, and never
+ * for a `saved` connection. Throws `RangeError` if `OLLAMA_BASE_URL` is malformed.
  */
 function ollamaModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const value = wiring.env("OLLAMA_BASE_URL");
@@ -457,7 +445,7 @@ function ollamaModel(resolved: Resolved, wiring: Wiring): RouteModel {
     provider: "ollama",
     baseUrl,
     path: "api/chat",
-    auth: credentials === null ? new NoAuth() : new BasicAuth(...credentials),
+    auth: credentials === null || resolved.saved ? new NoAuth() : new BasicAuth(...credentials),
   });
   const protocol = new OllamaChat({
     model: resolved.model,
@@ -544,7 +532,7 @@ export async function resolveProviderAccess(
   const structuredOutput = validated.structuredOutput ?? "native";
   const { api } = validated;
   if (connection !== null && connection.method === "subscription") {
-    const none = { key: null, keyAtBuild: null, baseUrl: null, idHeaders: {}, secretHeaders: {} };
+    const none = { saved: true, key: null, keyAtBuild: null, baseUrl: null, idHeaders: {}, secretHeaders: {} };
     return { provider, model, block, api, subscription: connection, ...none, structuredOutput };
   }
   const read = reader(env, signal, scheduler, savedKeys);
@@ -565,7 +553,7 @@ export async function resolveProviderAccess(
     keyAtBuild = first.apiKey;
     baseUrl = connection.endpoint;
     if (connection.header_names?.length) saved = first;
-  } else if (connection !== null && connection.source === "store") {
+  } else if (connection !== null && connection.source === "store" && connection.method !== "none") {
     saved = credentialsOf(await read(connection, provider), ApiKeyCredentials, provider);
     key = keyAtBuild = saved.apiKey;
   }
@@ -577,6 +565,7 @@ export async function resolveProviderAccess(
     block,
     api,
     subscription: null,
+    saved: login !== null,
     key,
     keyAtBuild,
     baseUrl,
@@ -709,14 +698,14 @@ function routeProtocol(provider: string, model: string, api: ChatApi | null, sub
  *
  * The provider and model are both required, never filled from the chat defaults. Credentials
  * resolve through `resolveProviderAccess`, saved logins included: OpenAI's key is read again on
- * every request; a vendor's key and base URL fall back as its chat route's do (`vendorAccess`),
+ * every request; a vendor's key and base URL are its chat route's (`keyedAccess`),
  * and a keyless vLLM sends no auth header. `send` and `scheduler` go to the client, `signal` to
  * every credential read the build makes.
  *
  * Throws `RangeError` for a config with a credential field (`credentialFieldError`), a provider
  * outside `OPENAI_COMPATIBLE` or an empty model, before anything is read; `AuthError` for an
  * OpenAI ChatGPT subscription login, which can't embed; and what `resolveProviderAccess` and
- * `vendorAccess` throw.
+ * `keyedAccess` throw.
  */
 export async function embedderFromConfig(
   config: EmbeddingModel,
@@ -745,7 +734,7 @@ export async function embedderFromConfig(
     baseUrl = resolved.baseUrl!;
     auth = new BearerAuth(resolved.key!);
   } else {
-    const access = vendorAccess(provider, resolved, env);
+    const access = keyedAccess(provider, resolved, env);
     baseUrl = access.baseUrl;
     auth = access.key === null ? new NoAuth() : new BearerAuth(access.key);
   }

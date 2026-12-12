@@ -171,7 +171,17 @@ test("connection metadata validation per provider", () => {
     rangeError(() => validateConnection(value, "azure"));
   }
 
-  expect(rangeError(() => validateConnection(ENVIRONMENT, "ollama")).message).toMatch(/not used for provider ollama/);
+  // A saved connection without a credential, only for a provider that runs without a key.
+  const keyless = withChanges(STORE, { method: "none" });
+  for (const provider of ["ollama", "vllm"]) {
+    expect(validateConnection(keyless, provider)).toEqual(keyless as unknown as Connection);
+    rangeError(() => validateConnection(withChanges(ENVIRONMENT, { method: "none" }), provider));
+  }
+  for (const [value, provider] of [[STORE, "ollama"], [ENVIRONMENT, "ollama"], [keyless, "anthropic"], [keyless, "azure"]]) {
+    expect(rangeError(() => validateConnection(value, provider)).message).toBe(
+      "Invalid internal connection method or source",
+    );
+  }
   for (const provider of ["unknown-secret", null, ["openai"]]) {
     expect(rangeError(() => validateConnection(ENVIRONMENT, provider)).message).toMatch(
       /not used for an unsupported provider$/,
@@ -782,6 +792,34 @@ test("non-OpenAI connection adds no OpenAI route", async () => {
   const { requests, send } = recorder();
   await ask({ provider: "anthropic", model: "m", _connection: ENVIRONMENT }, send);
   expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([[ANTHROPIC_URL, "env-key"]]);
+});
+
+describe("a saved connection's calls never send a key the environment holds", () => {
+  const ENV_SECRET = "env-secret-5d20";
+
+  /** Return the environment with every key and token variable set, and the servers' URLs. */
+  function keysSet(): void {
+    for (const { variable } of ENV_CONNECTION_VARIABLES) vars.set(variable, ENV_SECRET);
+    vars.set("OLLAMA_BASE_URL", `http://user:${ENV_SECRET}@127.0.0.1:11434`);
+    vars.delete("VLLM_BASE_URL");
+    vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
+  }
+
+  /** Return `provider`'s saved connection without a credential, as a run records it. */
+  const keyless = (provider: string) => ({
+    provider,
+    model: "m",
+    _connection: { ...STORE, method: "none", store_path: authStore().path },
+  });
+
+  test.each([["vllm"], ["ollama"]])("a %s connection without a credential sends none", async (provider) => {
+    keysSet();
+    const { requests, send } = recorder();
+    await ask(keyless(provider), send);
+    expect(requests).toHaveLength(1);
+    const sent = JSON.stringify([requests[0]!.url, ...requests[0]!.headers]);
+    for (const secret of [ENV_SECRET, btoa(`user:${ENV_SECRET}`)]) expect(sent).not.toContain(secret);
+  });
 });
 
 test("saved key reaches the client", async () => {

@@ -881,7 +881,10 @@ export class ToolSpec {
   readonly description: string;
   /** The JSON Schema of its arguments; checked and copied like a payload. */
   readonly parameters: JsonObject;
-  /** Ask the provider to enforce the schema; `null` leaves it to the provider. */
+  /**
+   * Ask the provider to enforce the schema; `null` leaves it to the provider, except that the
+   * Responses API is sent `false` for an open schema.
+   */
   readonly strict: boolean | null;
 
   constructor(options: { name: string; description: string; parameters: JsonObject; strict?: boolean | null }) {

@@ -2,7 +2,8 @@
  * An AGENT's call of a flow it grants as a tool: the call records a `pending` step holding its
  * arguments and its scope, the run grows the flow's scope under the agent and answers the call
  * from its END, cut to `YIAN_MAX_FLOW_RESULT_CHARS`; hosts never see the call, but its live
- * events name it and its scope as its records do.
+ * events name it and its scope as its records do. On the Responses API, a flow tool whose inputs
+ * take any keys goes with `strict: false`.
  */
 
 import { afterAll, expect, test } from "bun:test";
@@ -22,11 +23,17 @@ import {
   type StreamChunk,
   ToolCallFinished,
 } from "../../src/events.ts";
+import { NoAuth } from "../../src/llm/auth.ts";
 import { Finish, TextDelta } from "../../src/llm/events.ts";
+import { RouteModel } from "../../src/llm/executor.ts";
 import { ToolResultPart } from "../../src/llm/messages.ts";
+import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
+import { OpenAIChat } from "../../src/llm/protocols/openai_chat.ts";
+import { OpenAIResponses } from "../../src/llm/protocols/openai_responses.ts";
+import { Route } from "../../src/llm/route.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { flowResultText } from "../../src/nodes/agent/flow_tools.ts";
-import { advance, complete, interrupt, pendingCalls, runFlow } from "../../src/run.ts";
+import { advance, agentCall, agentCalls, complete, interrupt, pendingCalls, runFlow } from "../../src/run.ts";
 import {
   decodeRecord,
   InterruptedRecord,
@@ -39,7 +46,17 @@ import { DeliveryRefused } from "../../src/runtime/state.ts";
 import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
-import { callReply, crashAfter, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import {
+  anthropicText,
+  callReply,
+  chatText,
+  crashAfter,
+  recorder,
+  type Reply,
+  responsesText,
+  serving,
+  textReply,
+} from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-agent-flow-tools-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -188,6 +205,121 @@ output: \${helper.output}
     ["c1", '{"big":1180591620717411303424,"f":2.5,"none":null,"nums":[1,2],"pair":{"a":1,"b":4},"some":3,"whole":2}', false],
   ]);
   expect(helperSteps(log)[1]).toMatchObject({ kind: "pending", arguments: args });
+});
+
+/** A flow whose agent grants `tag`, taking an object, `count`, a dict of ints, and `sort`, a closed record. */
+const OPEN_INPUTS_FLOW = `
+id: sorting
+name: sorting
+llm_config: {provider: openai, model: gpt-5.5}
+typedefs:
+  Ticket: {title: str}
+defs:
+  tag:
+    description: Tag a text.
+    input:
+      labels: !object
+    nodes:
+      done: !str tagged
+    output: \${done.output}
+  count:
+    description: Count words.
+    input:
+      counts: !dict(str;int)
+    nodes:
+      done: !str counted
+    output: \${done.output}
+  sort:
+    description: Sort a ticket.
+    input:
+      ticket: !Ticket
+    nodes:
+      done: !str sorted
+    output: \${done.output}
+nodes:
+  helper:
+    kind: agent
+    prompt: go
+    tools: [tag, count, sort]
+output: \${helper.output}
+`;
+
+/** The parameters of `sort`, whose input is a closed record. */
+const SORT_PARAMETERS = {
+  $defs: {
+    ticket: {
+      additionalProperties: false,
+      properties: { title: { title: "Title", type: "string" } },
+      required: ["title"],
+      title: "ticket",
+      type: "object",
+    },
+  },
+  additionalProperties: false,
+  properties: { ticket: { $ref: "#/$defs/ticket" } },
+  required: ["ticket"],
+  type: "object",
+};
+
+/** A protocol a flow tool's route sends with. */
+type FlowToolProtocol = OpenAIResponses | OpenAIChat | AnthropicMessages;
+
+/** Each route a flow tool reaches, as the protocol it sends with, its path and the reply its stub transport gives. */
+const FLOW_TOOL_ROUTES: [string, () => FlowToolProtocol, string, Reply][] = [
+  ["OpenAI Responses", () => new OpenAIResponses({ model: "gpt-5.5", provider: "openai" }), "responses", responsesText("done")],
+  ["Azure Responses", () => new OpenAIResponses({ model: "gpt-5.5", provider: "azure" }), "responses", responsesText("done")],
+  [
+    "the ChatGPT subscription",
+    () => new OpenAIResponses({ model: "gpt-5.5", provider: "openai", subscription: true }),
+    "responses",
+    responsesText("done"),
+  ],
+  ["Chat Completions", () => new OpenAIChat({ model: "gpt-5.5", provider: "openai" }), "chat/completions", chatText("done")],
+  ["Anthropic", () => new AnthropicMessages({ model: "claude-x", provider: "anthropic" }), "messages", anthropicText("done")],
+];
+
+/** Run `OPEN_INPUTS_FLOW` on a route over a stub transport, to a log; return the tools its one request sent, and the log. */
+async function sentFlowTools(protocol: FlowToolProtocol, path: string, reply: Reply) {
+  const { requests, send } = recorder(reply);
+  const route = new Route({ provider: protocol.provider, baseUrl: "https://api.example", path, auth: new NoAuth() });
+  const model = new RouteModel({ route, protocol, send });
+  const log = freshLog();
+  const result = await runFlow(await loadFlow(OPEN_INPUTS_FLOW), {}, { log, models: serving(model), env: hostEnv(dir) });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(requests).toHaveLength(1);
+  return { tools: requests[0]!.body["tools"] as Record<string, unknown>[], log };
+}
+
+for (const [name, protocol, path, reply] of FLOW_TOOL_ROUTES) {
+  const responses = path === "responses";
+  test(`on ${name}, a flow tool taking an object or a dict goes ${responses ? "with strict: false" : "as it did"}, and a closed record's goes as it did`, async () => {
+    const { tools } = await sentFlowTools(protocol(), path, reply);
+    // Chat Completions nests a tool's fields under `function`.
+    const fields = tools.map((each) => (each["function"] ?? each) as Record<string, unknown>);
+    expect(fields.map((each) => [each["name"], each["strict"] ?? "unset"])).toEqual([
+      ["tag", responses ? false : "unset"],
+      ["count", responses ? false : "unset"],
+      ["sort", "unset"],
+    ]);
+    if (responses) {
+      expect(tools[2]).toEqual({ type: "function", name: "sort", description: "Sort a ticket.", parameters: SORT_PARAMETERS });
+    }
+  });
+}
+
+test("a flow tool's strict: false is the Responses body's alone: the recorded request, and its digest, are today's", async () => {
+  const [, protocol, path, reply] = FLOW_TOOL_ROUTES[0]!;
+  const { log } = await sentFlowTools(protocol(), path, reply);
+  const step = helperSteps(log).find((each) => each["kind"] === "model_call")!;
+  expect(step["request_sha256"]).toBe("54a8e86dd5413d7c9b7647d8faae4c4866c24c868c3ddd9131f20670e791d3a1");
+  const [call] = agentCalls(log);
+  const view = await agentCall(log, call!, { env: hostEnv(dir) });
+  expect(view.digestMismatch).toBe(false);
+  expect(view.request!.tools.map((each) => [each.name, each.strict])).toEqual([
+    ["tag", null],
+    ["count", null],
+    ["sort", null],
+  ]);
 });
 
 test("a library's def granted as a tool is a flow call shown as `<alias>_<def>`, its scope under that name", async () => {

@@ -782,6 +782,32 @@ describe("tools, tool choice, parallel tool calls", () => {
     expect(tools[0]!["strict"]).toBe(true);
   });
 
+  test("a tool with strict unset and an open schema is sent with strict: false, on every Responses route", () => {
+    const closed = { additionalProperties: false, properties: { title: { type: "string" } }, required: ["title"], type: "object" };
+    const field = (schema: JsonObject): JsonObject => ({ ...closed, properties: { field: schema }, required: ["field"] });
+    const open: [string, JsonObject][] = [
+      ["object", field({ additionalProperties: true, type: "object" })],
+      ["dict", field({ additionalProperties: { type: "integer" }, type: "object" })],
+      ["any", field({})],
+      ["defs", { ...field({ $ref: "#/$defs/x" }), $defs: { x: { additionalProperties: true, type: "object" } } }],
+    ];
+    const spec = (name: string, parameters: JsonObject, strict: boolean | null = null) =>
+      new ToolSpec({ name, description: "", parameters, strict });
+    const tools = [
+      ...open.map(([name, parameters]) => spec(name, parameters)),
+      spec("closed", closed),
+      spec("kept", open[0]![1], true),
+    ];
+    for (const route of [{ provider: "openai" }, { provider: "azure" }, { provider: "openai", subscription: true }]) {
+      const sent = bodyOf([user("Hi.")], { ...route, tools })["tools"] as JsonObject[];
+      expect(sent.map((each) => each["strict"] ?? "unset")).toEqual([false, false, false, false, "unset", true]);
+      expect(sent[0]).toEqual({ type: "function", name: "object", description: "", parameters: open[0]![1], strict: false });
+      expect(sent[4]).toEqual({ type: "function", name: "closed", description: "", parameters: closed });
+    }
+    // The request keeps the spec as given: only the body says `strict: false`.
+    expect(tools[0]!.strict).toBeNull();
+  });
+
   test("tool parameters are copied", () => {
     const tools = bodyOf([user("Hi.")], { tools: [DOUBLE] })["tools"] as JsonObject[];
     ((tools[0]!["parameters"] as JsonObject)["required"] as JsonValue[]).push("x");

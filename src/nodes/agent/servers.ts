@@ -140,6 +140,7 @@ export async function bindToolGroups(
           ),
         );
       }
+      checkShownNames(group, specs, options.nodeId);
       offerGroup(group, specs);
     }
     return bound;

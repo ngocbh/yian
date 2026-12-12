@@ -56,6 +56,7 @@ const tool = (name: string, extra: JsonObject = {}): JsonObject => ({
   background: null,
   ...extra,
 });
+const BACKGROUND: JsonObject = { wait_s: 1, max_wait_s: 60, time_limit_s: 3600, label: "job", on_yield: false };
 const ECHO = [tool("echo")];
 const ADD = [tool("echo"), tool("add")];
 const digestOf = (tools: JsonObject[]) => listingDigest(tools as never);
@@ -120,25 +121,24 @@ test("two host listings of one group with different digests are both kept", () =
   expect(run.state.listings.reuse).toEqual({});
 });
 
-test("an mcp and a host listing of one group with equal digests are both kept, and an offer names each by its source", () => {
+test("an mcp and a host listing of one group with equal digests are both kept, and an offer names the server's", () => {
   const run = running();
   record(run, "a", listing("notes", ECHO));
-  record(run, "a", offer([offered("notes")]));
   record(run, "b", listing("notes", ECHO, { source: "host" }));
-  record(run, "b", offer([offered("notes", ECHO, "host")]));
   expect(Object.keys(run.state.listings.tools)).toHaveLength(2);
+  record(run, "a", offer([offered("notes")]));
 });
 
-test("an offer with sets, a host group, a group named directly at its set's place and each reason is kept", () => {
+test("an offer with sets, a group named directly at another place and each reason is kept", () => {
   const run = running();
   record(run, "a", listing("github", ECHO));
-  record(run, "a", listing("notes", ADD, { source: "host" }));
+  record(run, "a", listing("notes", ADD));
   record(run, "a", listing("lone", ECHO));
   const reasons = ["didnt_start", "not_passed", "name_clash", "reserved_name", "bad_name", "refused_label"];
   const left = reasons.map((reason, index) =>
     leftOut(`g${index}`, reason, reason === "didnt_start" ? "MCP server 'g0' didn't start: x" : null, reason === "not_passed" ? null : "mcp"),
   );
-  const groups = [offered("github", ECHO, "mcp", "mcp"), offered("notes", ADD, "host", "mcp"), offered("lone", ECHO, "mcp", "other")];
+  const groups = [offered("github", ECHO, "mcp", "mcp"), offered("notes", ADD, "mcp", "mcp"), offered("lone", ECHO, "mcp", "other")];
   record(run, "a", offer(groups, left, { mcp: ["github", "notes"], empty: [] }));
 });
 
@@ -166,6 +166,7 @@ test.each<[string, JsonObject, string]>([
   ["a tool without parameters", listing("github", [{ name: "echo", description: "", resumable: false, background: null }]), TOOLS],
   ["tools that aren't a list", listing("github", ECHO, { tools: "echo", digest: "0".repeat(64) }), TOOLS],
   ["a resumable MCP tool", listing("github", [tool("echo", { resumable: true })]), "a tools_listed step's MCP tool 'echo' must be neither resumable nor background"],
+  ["a background MCP tool", listing("github", [tool("echo", { background: BACKGROUND })]), "a tools_listed step's MCP tool 'echo' must be neither resumable nor background"],
   ["a host listing with a version", listing("notes", ECHO, { source: "host", version: "r7" }), HOST],
   ["a host listing with a filter", listing("notes", ECHO, { source: "host", deny: ["x"] }), HOST],
   ["a host listing without its tools", listing("notes", null, { source: "host" }), "a tools_listed step of a host group records its tools"],
@@ -201,8 +202,11 @@ test.each<[string, JsonObject, string]>([
   ["a group entry with an empty place", offer([offered("github", ECHO, "mcp", "")]), GROUPS],
   ["a group entry of another source", offer([offered("github", ECHO, "flow")]), GROUPS],
   ["an unknown listing", offer([offered("github", ADD)]), `a tools_offered step offers group 'github' (mcp ${digestOf(ADD)}), a listing the run doesn't hold`],
-  ["a listing of the other source", offer([offered("github", ECHO, "host")]), `a tools_offered step offers group 'github' (host ${digestOf(ECHO)}), a listing the run doesn't hold`],
+  ["a host group", offer([offered("notes", ECHO, "host")]), "a tools_offered step names group 'notes' of the host's; an agent binds only MCP servers when it starts"],
+  ["a host group left out", offer([], [leftOut("notes", "not_passed", null, "host")]), "a tools_offered step names group 'notes' of the host's; an agent binds only MCP servers when it starts"],
   ["a group twice", offer([offered("github"), offered("github", ECHO, "mcp", "mcp")]), "a tools_offered step offers group 'github' twice"],
+  ["a group both offered and left out", offer([offered("github")], [leftOut("github", "not_passed")]), "a tools_offered step both offers and leaves out group 'github'"],
+  ["a group left out twice", offer([], [leftOut("x", "not_passed"), leftOut("x", "name_clash")]), "a tools_offered step leaves out group 'x' twice"],
   ["a left-out entry without its error", offer([], [{ group: "x", place: null, source: null, reason: "not_passed" }]), LEFT_OUT],
   ["a left-out entry with an empty group", offer([], [leftOut("", "not_passed")]), LEFT_OUT],
   ["an unknown reason", offer([], [leftOut("x", "flaky")]), "a tools_offered step leaves out group 'x' for an unknown reason 'flaky'"],
@@ -214,7 +218,16 @@ test.each<[string, JsonObject, string]>([
 ])("a tools_offered step with %s is refused", (_label, step, message) => {
   const run = running();
   record(run, "a", listing("github", ECHO));
+  record(run, "a", listing("notes", ECHO, { source: "host" }));
   expect(refusal(run.state, () => prepareNodeStep(run.state, "a", step))).toBe(message);
+});
+
+test("an offer after a model call is refused", () => {
+  const run = running();
+  record(run, "a", { kind: "model_call" });
+  expect(refusal(run.state, () => prepareNodeStep(run.state, "a", offer([])))).toBe(
+    "a tools_offered step on node 'a', whose invocation has called its model already",
+  );
 });
 
 test("a second offer in one invocation is refused", () => {

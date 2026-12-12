@@ -618,6 +618,22 @@ describe("RouteModel reply", () => {
     expect(protocol.frames).toEqual([{ text: "a" }, { text: "b" }]);
   });
 
+  for (const [framing, reply, protocol] of [
+    ["SSE", "data: [DONE]\n\n", sse()],
+    ["NDJSON", '{"text": "a"}\n', ndjson()],
+  ] as const) {
+    test(`the protocol parses a reply in ${framing} with the body it answers`, async () => {
+      const bodies: unknown[] = [];
+      const parse: typeof protocol.parse = (frames: AsyncIterable<any>, body: JsonObject) => {
+        bodies.push(body);
+        return protocol.parse(frames, body);
+      };
+      const { send } = fake({ body: [reply] });
+      await drain(model(send, { ...protocol, parse } as WireProtocol).stream(REQUEST));
+      expect(bodies).toEqual([BODY]);
+    });
+  }
+
   test("invalid NDJSON is a protocol error with the route's provider", async () => {
     const { send } = fake({ body: ['{"text": "a"\n'] });
     const error = (await rejection(drain(model(send, ndjson()).stream(REQUEST)))) as ProviderError;

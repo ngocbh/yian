@@ -1195,15 +1195,15 @@ async function imageChat(images: number): Promise<string> {
   const skill = new Skill({ name: "composing-agents", description: "Compose.", instructions: "." });
   const replies = Array.from({ length: images + 1 },(_, i) => textReply(`re: ${i + 1}`));
   replies.splice(1, 0, textReply("A drawing"));
+  const llmConfig = { provider: "xai", model: "grok-4.3" };
   const options = {
     env,
     tools,
     skills: new Map([[skill.name, skill]]),
-    llmConfig: { provider: "xai", model: "grok-4.3" },
     models: serving(new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" })),
   };
   const log = runLogPath(join(home, ".yian", "runs"), "earlier");
-  await runFlow(await loadChatFlow(env, root), { flow: null, focus: null }, { ...options, log, runId: "earlier" });
+  await runFlow(await loadChatFlow(env, root), { flow: null, focus: null }, { ...options, llmConfig, log, runId: "earlier" });
   const file = writeRunMedia(log, IMAGE, "image/png");
   expect(file.uri).toBe(IMAGE_FILE);
   const image = [{ type: "text", text: "look" }, { type: "media", mime: "image/png", file }];

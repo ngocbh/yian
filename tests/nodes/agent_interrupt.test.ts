@@ -1508,8 +1508,8 @@ test("an interrupt between a take's wake and its commit stops the reply before i
   const log = `${process.env["TMPDIR"] ?? "/tmp"}/yian-agent-stop-wake-${process.pid}-${Date.now()}.jsonl`;
   const flow = await loadFlow(TAKE_REPLY_FLOW);
   const model = new ScriptedModel([reply("full answer")], CONFIG);
-  const options = { llmConfig: CONFIG, models: serving(model), env: NO_ENV, log, runId: "r" };
-  expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+  const options = { models: serving(model), env: NO_ENV, log, runId: "r" };
+  expect((await runFlow(flow, {}, { ...options, llmConfig: CONFIG })).status).toBe("waiting");
   await send(log, "notes", "hi", { env: NO_ENV });
   const onEvent = (event: unknown) => void (event instanceof NodeWoken && event.nodeId === "heard" && interrupt(log, "notes"));
   const result = await advance({ ...options, onEvent });
@@ -1551,7 +1551,6 @@ test("a reader that honored the Stop before a crash gets no second record when i
   const options = (log: string, model: ScriptedModel, onEvent?: (event: unknown) => void) => ({
     tools: { ping },
     onEvent,
-    llmConfig: CONFIG,
     models: serving(model),
     env: NO_ENV,
     log,
@@ -1561,12 +1560,12 @@ test("a reader that honored the Stop before a crash gets no second record when i
   const stopAtCall = (log: string) => (event: unknown) => void (event instanceof ModelCallStarted && interrupt(log, "notes"));
   const script = () => new ScriptedModel([reply("partial", ["ping", {}, "p-1"])], CONFIG);
   const whole = `${tmp}/yian-agent-honor-whole-${process.pid}-${Date.now()}.jsonl`;
-  const done = await runFlow(flow, {}, options(whole, script(), stopAtCall(whole)));
+  const done = await runFlow(flow, {}, { ...options(whole, script(), stopAtCall(whole)), llmConfig: CONFIG });
   expect(done.output).toBeNull();
   const honored = recordKinds(whole).indexOf("interrupted", recordKinds(whole).indexOf("model_call"));
   expect(honored).toBeGreaterThan(0);
   const log = `${tmp}/yian-agent-honor-crash-${process.pid}-${Date.now()}.jsonl`;
-  await crashAfter(honored + 1, () => runFlow(flow, {}, options(log, script(), stopAtCall(log))));
+  await crashAfter(honored + 1, () => runFlow(flow, {}, { ...options(log, script(), stopAtCall(log)), llmConfig: CONFIG }));
   expect(recordKinds(log).at(-1)).toBe("interrupted");
   const model = new ScriptedModel([], CONFIG);
   const resumed = await advance(options(log, model));

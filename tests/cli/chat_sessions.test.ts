@@ -89,16 +89,16 @@ async function chatRun(
   // The first reply has the chat named after it, unless it starts with a name.
   if (replies.length > 0 && inputs["title"] == null) replies.splice(1, 0, textReply(name));
   const model = new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" });
+  const llmConfig = { provider: "xai", model: "grok-4.3" };
   const options = {
     env: NO_ENV,
     tools: stubs(),
     skills: new Map([[SKILL.name, SKILL]]),
-    llmConfig: { provider: "xai", model: "grok-4.3" },
     models: serving(model),
   };
   const log = runLogPath(runsDir, runId);
   const flow = await loadChatFlow(NO_ENV, folder);
-  await runFlow(flow, { flow: null, focus: null, ...inputs }, { ...options, log, runId });
+  await runFlow(flow, { flow: null, focus: null, ...inputs }, { ...options, llmConfig, log, runId });
   for (const each of sent) {
     await send(log, "owner_messages", typeof each === "string" ? line(each) : each);
     await advance({ ...options, log });

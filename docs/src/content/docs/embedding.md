@@ -193,7 +193,7 @@ layer's.
 | `numWorkers` | `8` | How many nodes run at once; `0` runs them one at a time |
 | `tools` | the registered tools | Tools by id. Passing it replaces the registered set, so list every tool the flow uses |
 | `skills` | none | A `Map` of skills by name, from `loadSkills` |
-| `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys and logins [through `env`](/models/#keys-from-a-host) |
+| `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys and logins [through `env`](/models/#keys-from-a-host). `advance` refuses it: a run keeps the settings its log recorded |
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |

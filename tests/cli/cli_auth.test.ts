@@ -59,7 +59,14 @@ import { type ListModelsOptions, listModels, ModelListError } from "../../src/ll
 import { type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Send, virtualScheduler } from "../../src/platform.ts";
-import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
+import {
+  chatText,
+  type LoginFields,
+  recorder,
+  type Replier,
+  responsesText,
+  seedLogin,
+} from "../helpers/run_state_fixtures.ts";
 
 let tmp: string;
 
@@ -808,10 +815,10 @@ describe("models --auth-file", () => {
     return { openAIAuth, built, calls };
   }
 
-  /** The path of an auth file holding a subscription login with `credentials`. */
-  async function savedLogin(credentials: OAuthCredentials | ApiKeyCredentials = oauth("old-access")) {
+  /** The path of an auth file holding an `openai` login with `credentials`, by default a subscription's. */
+  async function savedLogin(credentials: Pick<LoginFields, "key" | "tokens"> = { tokens: oauth("old-access") }) {
     const path = join(tmp, "auth.json");
-    await new AuthStore(path).save("openai", credentials, "gpt-a");
+    await seedLogin(path, { provider: "openai", ...credentials, model: "gpt-a" });
     return path;
   }
 
@@ -835,7 +842,7 @@ describe("models --auth-file", () => {
     ["no auth file", false],
     ["an API-key openai login", true],
   ])("%s has no subscription login", async (_, saved) => {
-    const path = saved ? await savedLogin(new ApiKeyCredentials("k")) : join(tmp, "missing", "auth.json");
+    const path = saved ? await savedLogin({ key: "k" }) : join(tmp, "missing", "auth.json");
     const fake = fakeServices(async () => ["gpt-a"]);
     const { code, document } = await listJson(path, fake);
     expect(code).toBe(1);
@@ -893,7 +900,7 @@ describe("models --auth-file", () => {
   });
 
   test("an expiring token is refreshed and saved first", async () => {
-    const path = await savedLogin(oauth("old-access", Date.now() / 1000 + 10));
+    const path = await savedLogin({ tokens: oauth("old-access", Date.now() / 1000 + 10) });
     const fake = fakeServices(async () => ["gpt-a"]);
     const { code } = await listJson(path, fake);
     expect(code).toBe(0);
@@ -1144,17 +1151,22 @@ describe("auth option checks", () => {
 });
 
 /** Save an openai subscription, an anthropic key, an ollama login and an azure key with its endpoint. */
-async function saveEachKind(store: AuthStore) {
-  const oauth = new OAuthCredentials({
+async function saveEachKind(path: string) {
+  const tokens = {
     accessToken: "private-access",
     refreshToken: "private-refresh",
     expiresAt: 9999999999,
     accountId: "test-account",
+  };
+  await seedLogin(path, { provider: "openai", tokens, model: "gpt-test" });
+  await seedLogin(path, { provider: "anthropic", key: "private-key", model: "claude-test" });
+  await seedLogin(path, { provider: "ollama", model: "llama-test" });
+  await seedLogin(path, {
+    provider: "azure",
+    key: "private-azure",
+    model: "gpt-azure",
+    endpoint: "https://r.openai.azure.com/",
   });
-  await store.save("openai", oauth, "gpt-test");
-  await store.save("anthropic", new ApiKeyCredentials("private-key"), "claude-test");
-  await store.save("ollama", null, "llama-test");
-  await store.save("azure", new ApiKeyCredentials("private-azure"), "gpt-azure", { endpoint: "https://r.openai.azure.com/" });
 }
 
 /** The indented login lines of a listing, by provider. */
@@ -1187,7 +1199,7 @@ describe("auth list, default and remove", () => {
     expect(result.code).toBe(0);
     expect(result.out).toBe("No login is saved; run 'yian auth <provider>' to add one\n");
 
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     await setup.store.setDefault("anthropic");
     result = await runAuth(setup, undefined, {}, noDefaults);
     expect(result.code).toBe(0);
@@ -1209,7 +1221,7 @@ describe("auth list, default and remove", () => {
 
   test("--default switches without sign-in", async () => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     for (const provider of ["openai", "ollama", "azure", "anthropic"]) {
       const result = await runAuth(setup, provider, { default: true });
       expect(result).toMatchObject({ code: 0, out: `Default provider: ${provider}\n` });
@@ -1227,7 +1239,7 @@ describe("auth list, default and remove", () => {
 
   test("--remove deletes one login", async () => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     await setup.store.setDefault("openai");
 
     let result = await runAuth(setup, "anthropic", { remove: true }, noDefaults);
@@ -1276,7 +1288,7 @@ describe("auth list, default and remove", () => {
 
   test("--remove finds a lowercase saved name", async () => {
     const setup = setupAuth();
-    await setup.store.save("vllm", null, "m1");
+    await seedLogin(setup.path, { provider: "vllm", model: "m1" });
     const result = await runAuth(setup, "VLLM", { remove: true });
     expect(result.code).toBe(0);
     expect(result.out).toStartWith("Removed the saved vllm login\n");
@@ -1287,7 +1299,7 @@ describe("auth list, default and remove", () => {
     const setup = setupAuth();
     let result = await runAuth(setup);
     expect(result.out).toBe("No login is saved; run 'yian auth <provider>' to add one\n");
-    await setup.store.save("anthropic", new ApiKeyCredentials("private-key"), "claude-test");
+    await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
     result = await runAuth(setup);
     expect(result.out).toEndWith(
       "YIAN_DEFAULT_PROVIDER and YIAN_DEFAULT_MODEL are set in the environment and override the saved choice\n",
@@ -1298,15 +1310,20 @@ describe("auth list, default and remove", () => {
 
   test("the list shows connection settings by name only", async () => {
     const setup = setupAuth();
-    await setup.store.save("openai", new ApiKeyCredentials("private-key", { "X-G": "private-gw" }), "gpt-test", {
+    await seedLogin(setup.path, {
+      provider: "openai",
+      key: "private-key",
+      headers: { "X-G": "private-gw" },
+      model: "gpt-test",
       organization: "org-1",
       project: "proj-1",
     });
-    await setup.store.save(
-      "anthropic",
-      new ApiKeyCredentials("private-key", { "X-B": "private-b", "X-A": "private-a" }),
-      "claude-test",
-    );
+    await seedLogin(setup.path, {
+      provider: "anthropic",
+      key: "private-key",
+      headers: { "X-B": "private-b", "X-A": "private-a" },
+      model: "claude-test",
+    });
     const result = await runAuth(setup);
     expect(result.code).toBe(0);
     const lines = loginLines(result.out);
@@ -1325,7 +1342,7 @@ describe("auth list, default and remove", () => {
     ["browser sign-in", "openai", { method: "subscription", login: "browser" }],
   ])("--json on %s is a usage error", async (_, provider, options) => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     const before = readFileSync(setup.path);
     const result = await runAuth(setup, provider, { ...options, json: true });
     expect(result).toMatchObject({ code: 2, out: "", err: `Error: ${jsonUsage}\n` });
@@ -1346,7 +1363,7 @@ describe("auth list, default and remove", () => {
 
   test("a damaged store names the file and the command that deletes its logins", async () => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     writeFileSync(setup.path, '{"version": 1, "provi', { mode: 0o600 });
     const message =
       `Credential storage at ${setup.path} is malformed; restore it, or delete every saved login in it and log in ` +
@@ -1363,8 +1380,7 @@ describe("auth list, default and remove", () => {
     const setup = setupAuth();
     const path = join(tmp, "auth", "other.json");
     for (const json of [false, true]) {
-      const store = new AuthStore(path);
-      await saveEachKind(store);
+      await saveEachKind(path);
       const result = await runAuth(setup, undefined, { remove: true, "auth-file": path, json });
       expect(result.code).toBe(0);
       if (json) expect(JSON.parse(result.out)).toEqual({ format: "yian.cli.v1", ok: true });
@@ -1377,9 +1393,8 @@ describe("auth list, default and remove", () => {
   test("--remove --auth-file F says it also took F's default embedding model", async () => {
     const setup = setupAuth();
     const path = join(tmp, "auth", "other.json");
-    const store = new AuthStore(path);
-    await saveEachKind(store);
-    await store.setDefaultEmbedding("openai/text-embedding-3-small");
+    await saveEachKind(path);
+    await new AuthStore(path).setDefaultEmbedding("openai/text-embedding-3-small");
     const result = await runAuth(setup, undefined, { remove: true, "auth-file": path });
     expect(result).toMatchObject({
       code: 0,
@@ -1394,7 +1409,7 @@ describe("auth list, default and remove", () => {
     ["--header", { header: ["X-G=GW_TOKEN"] }],
   ])("whole-file removal refuses %s", async (_, options) => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     const args = { remove: true, "auth-file": setup.path, ...options };
     const text = await runAuth(setup, undefined, args);
     expect(text).toMatchObject({ code: 1, out: "", err: `${wholeFile}\n` });
@@ -1406,7 +1421,7 @@ describe("auth list, default and remove", () => {
 
   test("--remove without a provider or --auth-file names a provider", async () => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     const message = "Name a provider: yian auth <provider> [options]";
     const text = await runAuth(setup, undefined, { remove: true });
     expect(text).toMatchObject({ code: 1, out: "", err: `${message}\n` });
@@ -1418,7 +1433,7 @@ describe("auth list, default and remove", () => {
 
   test("a JSON removal prints ok, or an auth.failed document", async () => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     const removed = await runAuth(setup, "anthropic", { remove: true, json: true });
     expect(removed.code).toBe(0);
     expect(removed.out).toBe('{"format":"yian.cli.v1","ok":true}\n');
@@ -1432,7 +1447,7 @@ describe("auth list, default and remove", () => {
 
   test.each([false, true])("SIGINT during a removal waiting for the lock stops it (--json %p)", async (json) => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     const signals = new EventEmitter();
     const holder = lockFile(`${setup.path}.lock`);
     // The store's first try at the lock fails busy and goes on to sleep, all in the same turn of the
@@ -1604,7 +1619,7 @@ describe("auth device sign-in as JSON lines", () => {
 
   test("the login becomes the default only when the store has none", async () => {
     const setup = deviceJson();
-    await setup.store.save("anthropic", new ApiKeyCredentials("private-key"), "claude-test");
+    await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
     const result = await runDevice(setup, { model: "gpt-other" });
     expect(result.code).toBe(0);
     expect(result.lines.at(-1)).toEqual({
@@ -1735,7 +1750,8 @@ describe("auth OpenAI setup", () => {
   // Failed or cancelled setup preserves previous connection.
   test.each(["login", "model", "cancel", "missing_model"])("a %s failure keeps the previous login", async (failure) => {
     const setup = setupAuth();
-    const previous = await setup.store.save("openai", new ApiKeyCredentials("old-key"), "old-model");
+    await seedLogin(setup.path, { provider: "openai", key: "old-key", model: "old-model" });
+    const previous = setup.store.selection();
     const before = readFileSync(setup.path);
     const fail = async (): Promise<never> => {
       throw new AuthError("Simulated setup failure");
@@ -1808,7 +1824,7 @@ describe("auth OpenAI setup", () => {
     expect(result.output).toContain("Default provider: openai");
     expect(result.output).not.toContain("switch with");
 
-    await setup.store.save("anthropic", new ApiKeyCredentials("private-other"), "claude-test");
+    await seedLogin(setup.path, { provider: "anthropic", key: "private-other", model: "claude-test" });
     result = await runSetup(setup, options);
     expect(result.code).toBe(0);
     expect(setup.store.read().defaultProvider).toBe("anthropic");
@@ -2389,7 +2405,7 @@ describe("auth provider setup", () => {
   // Api key setup keeps another default.
   test("API-key setup keeps another default", async () => {
     const c = checks();
-    await c.store.save("openai", new ApiKeyCredentials("private-other"), "gpt-test");
+    await seedLogin(c.path, { provider: "openai", key: "private-other", model: "gpt-test" });
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     const result = await runAuth(c, "anthropic", { model: "m2" });
     expect(result.code).toBe(0);
@@ -2452,7 +2468,8 @@ describe("auth provider setup", () => {
   // Listing failure falls back to one reply.
   test("a listing failure falls back to one reply", async () => {
     const c = checks();
-    const previous = await c.store.save("anthropic", new ApiKeyCredentials("old-key"), "claude-old");
+    await seedLogin(c.path, { provider: "anthropic", key: "old-key", model: "claude-old" });
+    const previous = c.store.selection();
     const before = readFileSync(c.path);
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.fake.models = new ModelListError("HTTP 401");
@@ -2968,7 +2985,7 @@ describe("openBrowser", () => {
 describe("loginModels", () => {
   test("a login offers its saved model, then its listing; a failed one its own only", async () => {
     const setup = setupAuth();
-    await saveEachKind(setup.store);
+    await saveEachKind(setup.path);
     const listed: [unknown, ListModelsOptions][] = [];
     const listing = async (provider: unknown, options: ListModelsOptions = {}) => {
       listed.push([provider, options]);
@@ -2997,7 +3014,7 @@ describe("loginModels", () => {
   test("an OpenAI key is listed only at the endpoint its login was made for", async () => {
     const setup = setupAuth();
     const gateway = "https://gateway.example.com/v1";
-    await setup.store.save("openai", new ApiKeyCredentials("private-gw-key"), "gw-model", { endpoint: gateway });
+    await seedLogin(setup.path, { provider: "openai", key: "private-gw-key", model: "gw-model", endpoint: gateway });
     const listed: (string | null | undefined)[] = [];
     const listing = async (_provider: unknown, options: ListModelsOptions = {}) => {
       listed.push(options.baseUrl);

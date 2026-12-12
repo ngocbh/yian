@@ -36,8 +36,8 @@ import {
 import { type Env, forget } from "../../src/defaults.ts";
 import { reprText } from "../../src/diagnostics.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
-import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { caseText } from "../helpers/declarations.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 // Each test's environment: a private home and auth store, so no real login is read.
 let home: string;
@@ -115,7 +115,7 @@ describe("ensureEnvKey", () => {
   });
 
   test("a saved login is not consulted", async () => {
-    await new AuthStore(null, { env: base }).save("anthropic", new ApiKeyCredentials("saved-k"), "m");
+    await seedLogin(base, { provider: "anthropic", key: "saved-k", model: "m" });
     const error = await rejection(ensureEnvKey("anthropic", { env: new CommandEnv(base), terminal: null }));
     expect(error.message).toMatch(/ANTHROPIC_API_KEY.*run 'yian auth anthropic'/);
   });
@@ -218,7 +218,7 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
     expect(await connectionSources({})).toEqual([["anthropic", "environment"]]);
     vars.delete("YIAN_DEFAULT_PROVIDER");
     vars.delete("YIAN_DEFAULT_MODEL");
-    await new AuthStore(null, { env: base }).save("xai", new ApiKeyCredentials("key"), "saved-model");
+    await seedLogin(base, { provider: "xai", key: "key", model: "saved-model" });
     expect(await connectionSources({})).toEqual([["xai", "store"]]);
   });
 
@@ -245,7 +245,7 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
   });
 
   test("a saved login is resolved without a key prompt", async () => {
-    await new AuthStore(null, { env: base }).save("anthropic", new ApiKeyCredentials("saved-k"), "m");
+    await seedLogin(base, { provider: "anthropic", key: "saved-k", model: "m" });
     const terminal = fakeTerminal("typed");
     await ensureProviderKeys(await helloAgent(), {}, {}, { env: new CommandEnv(base), terminal });
     expect(terminal.prompts).toEqual([]);

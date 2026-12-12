@@ -12,8 +12,9 @@ import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { type RunEvent, NodeStarted } from "../../src/events.ts";
-import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
+import { AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { runFlow } from "../../src/run.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -288,7 +289,7 @@ test("resume accepts Google's later key variable, as the Google client does", as
 
 test("resume on a saved api key login needs no environment key", async () => {
   const flow = flowFile();
-  await new AuthStore(null, { env }).save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
 
   // Not a TTY: a prompt can't be answered.
@@ -316,11 +317,10 @@ test("agents sharing one connection get one prompt", async () => {
 
 test("resume relays a reconnected store credential", async () => {
   const flow = flowFile();
-  const store = new AuthStore(null, { env });
-  await store.save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
   // A reconnect with another key mints a new credential id, so the pinned one is gone.
-  await store.save("openai", new ApiKeyCredentials("saved-key-2"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "saved-key-2", model: "gpt-5.5" });
   const before = readFileSync(log);
 
   const result = await withFetch(noModel, () => resume(log));
@@ -333,7 +333,7 @@ test("resume relays a reconnected store credential", async () => {
 
 test("resume on a damaged store says only restoring the file continues the run", async () => {
   const flow = flowFile();
-  await new AuthStore(null, { env }).save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
   const auth = vars["YIAN_AUTH_FILE"]!;
   const saved = readFileSync(auth);
@@ -359,7 +359,7 @@ test("resume on a damaged store says only restoring the file continues the run",
 
 test("resume on a store folder others can read says to resume once it is fixed", async () => {
   const flow = flowFile();
-  await new AuthStore(null, { env }).save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
   const folder = join(tmp, "auth");
   chmodSync(folder, 0o755);
@@ -403,12 +403,10 @@ test("resume key prompt ctrl c leaves the log unchanged", async () => {
 
 test("resume of a login saved again with other settings fails", async () => {
   const flow = flowFile();
-  const store = new AuthStore(null, { env });
-  const first = new ApiKeyCredentials("saved-key", { "X-Gateway": "gw-1" });
-  await store.save("openai", first, "gpt-5.5", { organization: "org-a" });
+  const login = { provider: "openai", key: "saved-key", model: "gpt-5.5" };
+  await seedLogin(env, { ...login, headers: { "X-Gateway": "gw-1" }, organization: "org-a" });
   const log = await unfinishedLog(flow, { envVar: null });
-  const second = new ApiKeyCredentials("saved-key", { "X-Other": "gw-2" });
-  await store.save("openai", second, "gpt-5.5", { organization: "org-b" });
+  await seedLogin(env, { ...login, headers: { "X-Other": "gw-2" }, organization: "org-b" });
   const before = readFileSync(log);
 
   const result = await withFetch(noModel, () => resume(log));
@@ -437,8 +435,7 @@ test("terminal resume of an agent run skips the key check", async () => {
 });
 
 test("resume checks saved login of non openai provider", async () => {
-  const store = new AuthStore(null, { env });
-  await store.save("xai", new ApiKeyCredentials("saved-xai"), "m", { makeDefault: false });
+  await seedLogin(env, { provider: "xai", key: "saved-xai", model: "m", makeDefault: false });
   const firstDir = join(tmp, "first");
   mkdirSync(firstDir);
   let flow = flowFile(firstDir, "xai");
@@ -454,7 +451,7 @@ test("resume checks saved login of non openai provider", async () => {
   flow = flowFile(secondDir, "xai");
   log = await unfinishedLog(flow, { envVar: null });
   // A reconnect with another key mints a new credential id, so the pinned one is gone.
-  await store.save("xai", new ApiKeyCredentials("saved-xai-2"), "m", { makeDefault: false });
+  await seedLogin(env, { provider: "xai", key: "saved-xai-2", model: "m", makeDefault: false });
   let before = readFileSync(log);
 
   result = await withFetch(noModel, () => resume(log));
@@ -463,7 +460,7 @@ test("resume checks saved login of non openai provider", async () => {
   expect(result.output).toContain("yian auth xai");
   expect(readFileSync(log)).toEqual(before);
 
-  await store.remove("xai");
+  await new AuthStore(null, { env }).remove("xai");
   const thirdDir = join(tmp, "third");
   mkdirSync(thirdDir);
   flow = flowFile(thirdDir, "xai");

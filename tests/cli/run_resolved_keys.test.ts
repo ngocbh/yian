@@ -11,8 +11,8 @@ import { PassThrough } from "node:stream";
 
 import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
-import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { outputTag } from "../helpers/output_tags.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 const KEY = "sk-cli-401-echo-wvbn";
 const FRAGMENTS = [KEY, KEY.slice(0, 8), `*${KEY.slice(-4)}`];
@@ -108,7 +108,7 @@ describe("a rejected key is neither printed nor logged", () => {
     for (const [id, options] of [["plain", []], ["engine-trace", ["--engine-trace"]]] as const) {
       test(`${source}, ${id}`, async () => {
         if (source === "environment") vars["VLLM_API_KEY"] = KEY;
-        else await new AuthStore(null, { env }).save("vllm", new ApiKeyCredentials(KEY), "served-model");
+        else await seedLogin(env, { provider: "vllm", key: KEY, model: "served-model" });
         const { flow, log } = flowFile(FLOW);
         const result = await invoke([flow, "--log", log, ...options], rejecting);
         const output = compact(result.output);
@@ -176,7 +176,10 @@ test("the key check covers a call time agent with a known provider", async () =>
 });
 
 test("the key check sends a known azure agent to its literal base url", async () => {
-  await new AuthStore(null, { env }).save("azure", new ApiKeyCredentials("az"), "dep", {
+  await seedLogin(env, {
+    provider: "azure",
+    key: "az",
+    model: "dep",
     endpoint: "https://r.openai.azure.com/",
     makeDefault: false,
   });
@@ -212,7 +215,7 @@ describe("a provider a value may still set is not checked up front", () => {
     test(id, async () => {
       vars["XAI_API_KEY"] = "test-xai-key";
       // An agent that changes provider drops the flow's model and takes the provider's saved one.
-      await new AuthStore(null, { env }).save("xai", new ApiKeyCredentials("test-xai-key"), "m1", { makeDefault: false });
+      await seedLogin(env, { provider: "xai", key: "test-xai-key", model: "m1", makeDefault: false });
       const flowLlm = "llm_config: {provider: anthropic, model: claude-x}";
       const { flow, log } = flowFile(text.replace("llm_config: {provider: anthropic}", flowLlm));
       const result = await invoke([flow, "--log", log]);

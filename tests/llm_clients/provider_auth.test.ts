@@ -1919,6 +1919,11 @@ function mode(path: string): number {
   return fs.statSync(path).mode & 0o777;
 }
 
+/** The start of the names of the temporaries a store whose file is named `name` writes. */
+function temporaryPrefix(name: string): string {
+  return `.auth-${createHash("sha256").update(name).digest("hex").slice(0, 16)}-`;
+}
+
 /** Subscription credentials for `accountId`, the refresh token named after the access token. */
 function oauthFor(accessToken: string, accountId = "acct"): OAuthCredentials {
   return new OAuthCredentials({ accessToken, refreshToken: `${accessToken}-refresh`, expiresAt: 9000, accountId });
@@ -2164,6 +2169,12 @@ describe("ConnectionStore", () => {
       ...top,
     });
   const oauthEntry = { access_token: "do-not-echo", account_id: "acct", expires_at: 9000, refresh_token: "r" };
+  /** A subscription at `endpoint`, its credentials `credentials`. */
+  const signedIn = (endpoint: string, credentials: Record<string, unknown> = oauthEntry) => ({
+    method: "subscription",
+    endpoint,
+    credentials,
+  });
   const malformed: [string, string][] = [
     ["not JSON", "{"],
     ["an unknown key", v2({ secret: "do-not-echo" })],
@@ -2181,7 +2192,8 @@ describe("ConnectionStore", () => {
     ["a bad name", v2({ connections: { Work: WORK }, default: null, provider_defaults: {} })],
     ["no default", v2({ default: undefined })],
     ["a null organization", v2({}, { organization: null })],
-    ["a null residency", v2({}, { method: "subscription", credentials: { ...oauthEntry, residency: null } })],
+    ["a null residency", v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, residency: null }))],
+    ["a subscription elsewhere", v2({}, signedIn("https://evil.example/codex"))],
     ["userinfo in the endpoint", v2({}, { endpoint: "https://user:do-not-echo@api.example/v1" })],
     ["a query in the endpoint", v2({}, { endpoint: "https://api.example/v1?key=do-not-echo" })],
     ["plain http to another host for a key", v2({}, { endpoint: "http://api.example/v1" })],
@@ -2383,6 +2395,9 @@ describe("ConnectionStore", () => {
     const state = store.read();
     const frozen = [state, state.connections, state.providerDefaults, ...state.connections];
     expect(frozen.every((value) => Object.isFrozen(value))).toBe(true);
+    // Without a prototype, a provider's name never reads an inherited property.
+    expect(Object.getPrototypeOf(state.providerDefaults)).toBeNull();
+    expect([state.providerDefaults["constructor"], state.providerDefaults["toString"]]).toEqual([undefined, undefined]);
     for (const text of [JSON.stringify(state), inspect(state, { depth: null }), inspect(store), inspect(connection)]) {
       for (const secret of ["sk-work", "team-secret", "at-secret"]) expect(text).not.toContain(secret);
     }
@@ -2397,22 +2412,44 @@ describe("ConnectionStore", () => {
     expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
     const store = new ConnectionStore(file);
     const { connection } = await store.add("work", openaiKey());
+    const folder = join(tmp, "auth");
+    const ours = temporaryPrefix("auth.json");
     // A connection's own lock, as a refresh takes it.
     fs.writeFileSync(`${file}.${connection.id}.lock`, "", { mode: 0o600 });
-    fs.writeFileSync(join(tmp, "auth", `.auth-auth.json-${"0".repeat(32)}`), "sk-stale", { mode: 0o600 });
+    // An older yian's temporaries don't name their store, so only one an hour old surely is a crashed write's.
+    const [stale, fresh] = [`.auth-${"a".repeat(32)}`, `.auth-${"b".repeat(32)}`];
+    for (const name of [`${ours}${"0".repeat(32)}`, stale, fresh]) {
+      fs.writeFileSync(join(folder, name), "sk-stale", { mode: 0o600 });
+    }
+    const hourAgo = (Date.now() - 61 * 60_000) / 1000;
+    fs.utimesSync(join(folder, stale), hourAgo, hourAgo);
+    // A folder with a temporary's name stays, and doesn't stop the delete.
+    fs.mkdirSync(join(folder, `${ours}${"1".repeat(32)}`));
     await store.delete();
-    expect(fs.readdirSync(join(tmp, "auth")).sort()).toEqual([`auth.json.${connection.id}.lock`, "auth.json.lock"]);
+    const left = [fresh, `${ours}${"1".repeat(32)}`, `auth.json.${connection.id}.lock`, "auth.json.lock"];
+    expect(fs.readdirSync(folder).sort()).toEqual(left.sort());
     expect(store.read().connections).toEqual([]);
   });
 
-  test("an edit removes the temporaries a crashed write of this store left, never another store's", async () => {
+  test("an edit removes the temporaries a crashed write of this store left, and nothing else", async () => {
     const folder = join(tmp, "auth");
     fs.mkdirSync(folder, { mode: 0o700 });
     const hex = "0123456789abcdef".repeat(2);
-    const names = [`.auth-auth.json-${hex}`, `.auth-other.json-${hex}`, `.auth-${hex}`, `.auth-auth.json-${hex}0`];
-    for (const name of names) fs.writeFileSync(join(folder, name), "sk-stale", { mode: 0o600 });
+    const ours = temporaryPrefix("auth.json");
+    // Another store's, an older yian's even when old, a longer name, and a folder all stay.
+    const kept = [`${temporaryPrefix("other.json")}${hex}`, `.auth-${hex}`, `${ours}${hex}0`];
+    for (const name of [`${ours}${hex}`, ...kept]) fs.writeFileSync(join(folder, name), "sk-stale", { mode: 0o600 });
+    const hourAgo = (Date.now() - 61 * 60_000) / 1000;
+    fs.utimesSync(join(folder, `.auth-${hex}`), hourAgo, hourAgo);
+    fs.mkdirSync(join(folder, `${ours}${"2".repeat(32)}`));
+    // A link goes, never what it points at.
+    const outside = join(tmp, "outside");
+    fs.writeFileSync(outside, "keep", { mode: 0o600 });
+    fs.symlinkSync(outside, join(folder, `${ours}${"1".repeat(32)}`));
     await new ConnectionStore(file).add("work", openaiKey());
-    expect(fs.readdirSync(folder).sort()).toEqual([...names.slice(1), "auth.json", "auth.json.lock"].sort());
+    const left = [...kept, `${ours}${"2".repeat(32)}`, "auth.json", "auth.json.lock"];
+    expect(fs.readdirSync(folder).sort()).toEqual(left.sort());
+    expect(fs.readFileSync(outside, "utf8")).toBe("keep");
   });
 
   test(
@@ -2604,6 +2641,14 @@ for (const [kind, open] of STORE_CLASSES) {
         expect(error.message).toBe(`Credential storage folder ${folder} changed while in use; try again`);
       } finally {
         spy.mockRestore();
+      }
+    });
+
+    test("a long file name saves, as the temporary's name doesn't grow with it", async () => {
+      for (const length of [217, 250]) {
+        const path = join(folder, "a".repeat(length));
+        await open(path).edit();
+        expect(mode(path)).toBe(0o600);
       }
     });
 

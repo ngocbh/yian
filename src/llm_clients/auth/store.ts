@@ -402,7 +402,8 @@ class PrivateFile {
   readonly refreshMarginMs: number;
   readonly #lockTimeoutMs: number;
   readonly #fix: string;
-  // Named after the file, so a sweep never takes the temporary of another store in the folder.
+  // Named after a digest of the file's name, so a sweep never takes another store's temporary in
+  // the folder, and a long name leaves room for it.
   readonly #temporary: string;
 
   constructor(path: string | null | undefined, options: AuthStoreOptions, fix: (quoted: string) => string) {
@@ -425,7 +426,7 @@ class PrivateFile {
     this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
     this.#fix = fix(shellQuote(this.path));
-    this.#temporary = `.auth-${basename(this.path)}-`;
+    this.#temporary = `.auth-${createHash("sha256").update(basename(this.path)).digest("hex").slice(0, 16)}-`;
     if (
       typeof lockTimeoutMs !== "number" ||
       !(lockTimeoutMs > 0 && lockTimeoutMs <= Number.MAX_VALUE) ||
@@ -609,25 +610,31 @@ class PrivateFile {
   }
 
   /**
-   * Remove the temporary files that writes which crashed left in `directory`. Hold the lock: every
-   * write makes and removes its temporary under it.
+   * Remove the temporaries that crashed writes of this file left in `directory`; with `legacy`,
+   * also an older yian's `.auth-<hex>` ones, which don't name their file, once an hour old. Hold
+   * the lock: every write makes and removes its temporary under it. Only files and links go, and
+   * one that can't go stays, as it would without the sweep.
    */
-  sweep(directory: Directory): void {
+  sweep(directory: Directory, legacy = false): void {
     this.checkSameDirectory(directory);
     const folder = dirname(this.path);
     for (const name of access(() => fs.readdirSync(folder))) {
-      if (!name.startsWith(this.#temporary) || !/^[0-9a-f]{32}$/.test(name.slice(this.#temporary.length))) continue;
+      const own = name.startsWith(this.#temporary) && /^[0-9a-f]{32}$/.test(name.slice(this.#temporary.length));
+      if (!own && !(legacy && /^\.auth-[0-9a-f]{32}$/.test(name))) continue;
       try {
-        fs.unlinkSync(join(folder, name));
-      } catch (error) {
-        if (!isMissing(error)) throw accessError();
+        const info = fs.lstatSync(join(folder, name));
+        // A write keeps its temporary for moments, so an hour-old one is a crashed write's.
+        const stale = own || this.scheduler.now() - info.mtimeMs >= 3_600_000;
+        if ((info.isFile() || info.isSymbolicLink()) && stale) fs.unlinkSync(join(folder, name));
+      } catch {
+        // A leftover that can't go doesn't stop the edit.
       }
     }
   }
 
   /**
    * Delete the file under its lock, keeping the lock file; with `sweep`, also the temporaries
-   * that crashed writes left.
+   * that crashed writes left, an older yian's included.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
    * is removed, never followed.
@@ -654,7 +661,7 @@ class PrivateFile {
       // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
       // the store goes.
       await this.locked(() => {
-        if (sweep) this.sweep(directory);
+        if (sweep) this.sweep(directory, true);
         // The unlink goes by path, not through the checked directory's descriptor, so check the
         // path still names that directory, as `write` does.
         this.checkSameDirectory(directory);
@@ -1251,7 +1258,8 @@ export class ConnectionStore {
     return Object.freeze({
       connections: Object.freeze(Array.from(saved.entries.values(), ([connection]) => connection)),
       default: saved.default,
-      providerDefaults: Object.freeze(Object.fromEntries(saved.providerDefaults)),
+      // Without a prototype, so a provider's name never reads an inherited property.
+      providerDefaults: Object.freeze(Object.assign(Object.create(null), Object.fromEntries(saved.providerDefaults))),
       defaultEmbedding: saved.defaultEmbedding,
     });
   }

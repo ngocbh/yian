@@ -398,8 +398,8 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
     const closed = protocol.buildBody(planStructured(anthropic("claude-opus-5-5", block), REC).apply(loop));
     expect(closed["messages"]).toEqual([
       { role: "user", content: "Rate the issue." },
-      { role: "assistant", content: 'Called the tool github_search with {"q":"x"}.' },
-      { role: "user", content: "The tool github_search returned: issue 7" },
+      { role: "assistant", content: 'Called the tool github_search (call id call_1) with {"q":"x"}.' },
+      { role: "user", content: 'The tool github_search (call id call_1) returned: "issue 7"' },
     ]);
     expect(Object.hasOwn(closed, "tools")).toBe(false);
     expect(Object.hasOwn(closed, "tool_choice")).toBe(false);

@@ -500,8 +500,9 @@ describe("tool messages", () => {
 });
 
 describe("tools, tool choice, parallel tool calls", () => {
-  // No provider is known to refuse this. The structured call after a tool loop already sends such
-  // a history, offering only its output tool or none (`planStructured`).
+  // Pins today's body. No refusal from OpenAI or Azure is known, but gateways in front of Anthropic
+  // (LiteLLM) or Bedrock refuse a tool history with no `tools`, as OpenCode notes: #1964.
+  // The structured call after a tool loop already sends such a history (`planStructured`).
   test("a history call to a tool this request doesn't offer is sent with its result", () => {
     const notesRead = new ToolSpec({
       name: "notes_read",

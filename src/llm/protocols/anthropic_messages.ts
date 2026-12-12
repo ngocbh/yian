@@ -9,9 +9,10 @@
  * signature to the provider and account that wrote it, from any Claude model. A user message's
  * inline JPEG, PNG, GIF or WebP image is sent as a base64 `image` block. Tool ids the API
  * refuses are hashed to ones it accepts, the same on the call and its result. Tools are sent with
- * their schema as `input_schema`, and a tool choice only with tools. The API refuses `tool_use` and
- * `tool_result` blocks in a request that defines no tools, so such a request sends the history's
- * calls and results as text. Every call streams.
+ * their schema as `input_schema`, and a tool choice only with tools. A request that defines no
+ * tools sends the history's calls and results as text: the API is reported to refuse `tool_use`
+ * and `tool_result` blocks there, though Anthropic's docs don't say so (a gateway's error list
+ * does). Every call streams.
  *
  * Replies stream text, thinking and tool calls as deltas; each content block becomes a part,
  * with dense part indexes in the order the blocks open. Thinking parts carry replay records
@@ -193,9 +194,11 @@ export class AnthropicMessages implements SseProtocol {
    * message is skipped unless it is the final one.
    *
    * A request with no tools sends each call as a text block in its place,
-   * `Called the tool NAME with ARGUMENTS.` (the arguments as compact JSON, `{}` for an invalid
-   * call), and each tool result as a user text block, `The tool NAME returned: CONTENT` or, for an
-   * error, `The tool NAME failed: CONTENT`, the name escaped like the content.
+   * `Called the tool NAME (call id ID) with ARGUMENTS.` (the arguments as compact JSON, `{}` for an
+   * invalid call), and each tool result as a user text block, `The tool NAME (call id ID) returned:
+   * CONTENT` or, for an error, `... failed: CONTENT`, with the content quoted as a JSON string. ID
+   * is the call's id as `tool_use` sends it, so parallel calls pair with their results. Both texts
+   * are escaped for the author tag after they are built.
    *
    * @throws {TypeError} If a message holds a media part this route can't send (outside a user
    *   message, not inline, or not a JPEG, PNG, GIF or WebP image) or a part its role cannot carry, a
@@ -557,18 +560,24 @@ function toolResult(part: Part): JsonObject {
 
 /**
  * Render a tool message's part as the text block that stands for its `tool_result` in a request
- * with no tools. The content was escaped with the message; the name is the model's, so it is
- * escaped here.
+ * with no tools. The content is quoted as a JSON string, so a line in it can't read as another
+ * result, a call or the user; the text is escaped after quoting, which can write a `\u` escape
+ * that reads as the author tag.
  */
 function resultText(part: Part): JsonObject {
   if (!(part instanceof ToolResultPart)) throw new YianTypeError(wrongPart(PROTOCOL, part, "tool"));
   const outcome = part.isError ? "failed" : "returned";
-  return textBlock(`The tool ${escapeAuthorTags(part.name)} ${outcome}: ${part.content}`);
+  const content = encodeBody(part.content, "a tool result");
+  return textBlock(escapeAuthorTags(`The tool ${part.name} (call id ${toolId(part.callId)}) ${outcome}: ${content}`));
 }
 
-/** Return the text that stands for a call's `tool_use` block in a request with no tools. */
+/**
+ * Return the text that stands for a call's `tool_use` block in a request with no tools, its
+ * arguments as compact JSON, escaped as a result's text is.
+ */
 function callText(part: ToolCallPart): string {
-  return `Called the tool ${part.name} with ${encodeBody(part.arguments ?? {}, "a tool call's arguments")}.`;
+  const args = encodeBody(part.arguments ?? {}, "a tool call's arguments");
+  return escapeAuthorTags(`Called the tool ${part.name} (call id ${toolId(part.id)}) with ${args}.`);
 }
 
 /** Return a `text` block. */

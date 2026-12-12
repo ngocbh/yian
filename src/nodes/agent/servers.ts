@@ -66,9 +66,9 @@ export function withServerNotes(prompt: string, unavailable: ReadonlyMap<string,
  * List the run's servers that `grants` name and return their tools: a server this invocation
  * recorded as unavailable stays so; else the tools the run recorded of it are taken without
  * opening it; else it opens now, together with the others, and its tools are recorded
- * (`mcp_tools`), or, when it doesn't start, why (`mcp_unavailable`), in grant order. A host
- * interrupt ends the wait: the servers not listed yet are left unlisted, and nothing is recorded
- * of them.
+ * (`mcp_tools`), or, when it doesn't start, why (`mcp_unavailable`, naming the server by its key),
+ * in grant order. A host interrupt ends the wait: the servers not listed yet are left unlisted,
+ * and nothing is recorded of them.
  *
  * @param tools The run's tool set, bound to the run; its servers are those it holds.
  * @param steps This invocation's steps; absent, nothing is read back or recorded.

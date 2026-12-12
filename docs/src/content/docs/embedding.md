@@ -1339,18 +1339,20 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server 'github'
     doesn't offer the tool 'x' now` and is never sent.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
-    a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why, with
-    the server's secrets scrubbed. A call to it fails with `McpConnectError`, a call to one that
-    dies with `McpServerClosed`, and one an HTTP server doesn't answer with `McpTransportError`.
-    An interrupt or a stop ends a wait on the start. A missing MCP SDK (`McpSdkMissingError`)
-    rejects the run.
+    a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why. A call
+    to it fails with `McpConnectError`, a call to one that dies with `McpServerClosed`, and one an
+    HTTP server doesn't answer with `McpTransportError`. An interrupt or a stop ends a wait on the
+    start. A missing MCP SDK (`McpSdkMissingError`) rejects the run.
+  - Every text about a server you passed unopened, what the model reads and the log alike, names
+    it by its `tools` key, never its `label`, command or URL: `MCP server 'github' didn't start`.
   - What a server replies to a call goes to the model: its result, an `isError` result's content
-    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`), the server's own secrets
-    scrubbed. What its process writes goes to the host only: stderr, exit status, spawn and
-    transport errors. For those the model reads only `MCP server 'github' didn't start
-    (McpConnectError)`, `... stopped (McpServerClosed)` or `... failed to answer
-    (McpTransportError)`; the full message stays on the call's `tool_result` step as `detail`,
-    and on a failed node's failure, whose `model_text` a flow tool's caller reads.
+    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`). What its process writes
+    goes to the host only: stderr, exit status, spawn and transport errors. For those the model
+    reads only `MCP server 'github' didn't start (McpConnectError)`, `... stopped (McpServerClosed)`
+    or `... failed to answer (McpTransportError)`. The full message, which may name the command's
+    path or folder, stays in fields only the host reads: `mcp_unavailable`'s `error`, a call's
+    `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a failed node's
+    message and traceback; a flow tool's caller reads the failure's `model_text`.
   - yian scrubs a server's secrets from every error it builds for it, stderr included: each value
     of `env` and `headers` (and the token after a scheme word, as in `Bearer …`), each of `args`
     (and the value after a flag's `=`, as in `--token=…`), and the URL's username, password and

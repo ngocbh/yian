@@ -5,7 +5,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -32,6 +32,7 @@ import { tool } from "../../src/tools/function_tools.ts";
 import { McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import type { ToolEntry } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
+import { startHttpServer } from "../fixtures/mcp/fake_server.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { gated } from "../helpers/gate.ts";
 import {
@@ -775,6 +776,7 @@ function failures(log: string): JsonObject[] {
 
 const LEAK = "LEAKED-STDERR-LINE token=ENVSECRET-abcdef123456";
 
+// The server is labelled unlike its key: every text names the key.
 for (const [what, call, retries, read] of [
   ["doesn't start", "{bad: echo}", 0, "MCP server 'bad' didn't start (McpConnectError)"],
   [
@@ -793,7 +795,7 @@ for (const [what, call, retries, read] of [
       const server = mcpServer({
         ...stdioOptions("--marker", file, "--stderr-file", line(LEAK)),
         env: { TOKEN: "ENVSECRET-abcdef123456" },
-        label: "bad",
+        label: "LABEL_MARKER",
       });
       const model = new ScriptedModel([calling("probe_flow", { text: "hi" }), answer()]);
       const result = await run(await flowToolFlow(call, '{text: "${input.text}"}', retries), { bad: server }, { log, models: serving(model) });
@@ -801,7 +803,9 @@ for (const [what, call, retries, read] of [
       expect(toolResults(model, 1)).toEqual([[`Flow probe_flow failed at node inner (node.execute): ${read}`, true]]);
       const [failure] = failures(log) as [JsonObject];
       expect(failure["model_text"]).toBe(read);
+      expect(failure["message"]).toStartWith(retries === 0 ? "MCP server 'bad' didn't start: " : "tool 'bad_echo' failed after 2 attempts: ");
       expect(failure["message"]).toContain("LEAKED-STDERR-LINE token=[REDACTED]");
+      expect(readFileSync(log, "utf8")).not.toContain("LABEL_MARKER");
       await expectClosed(server, file);
     },
     SLOW,
@@ -809,10 +813,10 @@ for (const [what, call, retries, read] of [
 }
 
 test(
-  "a flow tool whose TOOL node's server dies reads only that it stopped",
+  "a flow tool whose TOOL node's server dies reads only that it stopped, naming the key",
   async () => {
     const file = marker("fake");
-    const server = fake("fake", file);
+    const server = fake("LABEL_MARKER", file);
     const model = new ScriptedModel([calling("probe_flow", { text: "hi" }), answer()]);
     const result = await run(await flowToolFlow("{fake: exit_loudly}", "{}"), { fake: server }, { models: serving(model) });
     expect(result.failure).toBeNull();
@@ -883,3 +887,150 @@ test(
   },
   SLOW,
 );
+
+/**
+ * Each JSON record of the log at `log` without the host-only fields that may name a server's
+ * command path or cwd: `mcp_unavailable`'s `error`, a `tool_result`'s `detail`, a TOOL node's
+ * failed attempt's `error.message`, and a node failure's `message` with its `traceback`, whose
+ * first line is that message.
+ */
+function withoutHostOnlyFields(log: string): unknown[] {
+  const strip = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(strip);
+    if (value === null || typeof value !== "object") return value;
+    const record = { ...(value as Record<string, unknown>) };
+    if (record["kind"] === "mcp_unavailable") delete record["error"];
+    if (record["kind"] === "tool_result") delete record["detail"];
+    if (record["kind"] === "tool_attempt" && record["event"] === "failed") {
+      record["error"] = { ...(record["error"] as Record<string, unknown>), message: null };
+    }
+    if ("node_id" in record && "traceback" in record) {
+      delete record["message"];
+      delete record["traceback"];
+    }
+    return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, strip(item)]));
+  };
+  return readFileSync(log, "utf8")
+    .split("\n")
+    .filter((text) => text !== "")
+    .map((text) => strip(JSON.parse(text)));
+}
+
+/** Every key of every object in `value`, at any depth. */
+function keysOf(value: unknown, into = new Set<string>()): Set<string> {
+  if (Array.isArray(value)) for (const item of value) keysOf(item, into);
+  else if (value !== null && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      into.add(key);
+      keysOf(item, into);
+    }
+  }
+  return into;
+}
+
+test(
+  "no record holds a server's spec, and no model reads one",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const http = await startHttpServer();
+    // Each part of a spec holds a marker of its kind. No server has a label, so a stdio server's
+    // is its command's basename, which holds a command-path marker.
+    const secrets = {
+      env: "ENVMARK-0123456789",
+      header: "HEADERMARK-0123456789",
+      user: "USERMARK-0123456789",
+      password: "PASSMARK-0123456789",
+      query: "QUERYMARK-0123456789",
+      arg: "ARGMARK-0123456789",
+      value: "VALUEMARK-0123456789",
+    };
+    const spec = ["PATHMARK", "namemark", "CWDMARK"];
+    /** A stdio server whose command `<dir>/PATHMARK-<key>/namemark-<key>` runs `body` (none: no such file) in `<dir>/CWDMARK-<key>`. */
+    const stdio = (key: string, body: string | null, args: readonly string[]) => {
+      const folder = join(dir, `PATHMARK-${key}`);
+      const cwd = join(dir, `CWDMARK-${key}`);
+      mkdirSync(folder);
+      mkdirSync(cwd);
+      const command = join(folder, `namemark-${key}`);
+      if (body !== null) writeFileSync(command, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      return mcpServer({ command, args, cwd, env: { TOKEN: secrets.env } });
+    };
+    // A server that reads the first request, writes its folder's name, env and args to stderr,
+    // then exits.
+    const loud = 'read -r _; echo "cwd ${PWD##*/} env $TOKEN args $*" >&2; exit 1';
+    const scriptArgs = [secrets.arg, `--token=${secrets.value}`];
+    const fakeServer = stdioOptions("--marker", marker("ok"), "--name", secrets.arg, `--name=${secrets.value}`);
+    const headers = { "x-secret": `Bearer ${secrets.header}` };
+    const tools = {
+      ok: stdio("ok", `exec "${fakeServer.command}" "$@"`, fakeServer.args),
+      web: mcpServer({ url: `${http.url}?token=${secrets.query}`, headers }),
+      gone: stdio("gone", null, scriptArgs),
+      locked: mcpServer({ url: `${http.url.replace("://", `://${secrets.user}:${secrets.password}@`)}?token=${secrets.query}`, headers }),
+      inner: stdio("inner", loud, scriptArgs),
+    };
+    const flow = await loadFlow(`
+id: mcp_lazy_specs
+name: mcp_lazy_specs
+llm_config: {provider: openai, model: test-model}
+defs:
+  probe_flow:
+    description: Call the server.
+    input:
+      text: !str
+    nodes:
+      step:
+        kind: call
+        call: {inner: echo}
+        retries: 1
+        input: {text: "\${input.text}"}
+    output: \${step.output}
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [ok, web, gone, locked, probe_flow]
+output: \${worker.output}
+`);
+    const calls = ["web_echo", "probe_flow", "ok_echo"].map((name, index) => new ToolCallPart({ id: `c${index}`, name, arguments: { text: "hi" } }));
+    const first = new ScriptedModel([new Response({ message: new Message({ role: "assistant", parts: calls }), finishReason: "tool_calls" })]);
+    const hold = (call: { tool: string }) => (call.tool === "ok_echo" ? pending() : undefined);
+    try {
+      // An offer (ok, web), two servers that don't start at the agent's start (gone, locked), and
+      // one that doesn't start at a TOOL node inside a flow tool (inner); the gate holds ok_echo.
+      expect((await run(flow, tools, gated({ log, models: serving(first) }, hold))).status).toBe("waiting");
+      await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
+      // The restart's stand-in for ok_echo opens a server that doesn't start.
+      const model = new ScriptedModel([answer()]);
+      const resumed = await advance(gated({ log, env: hostEnv(dir), tools: { ...tools, ok: stdio("dead", loud, scriptArgs) }, models: serving(model) }, hold));
+      expect(resumed.output).toBe("done");
+      expect(sent(first, 0).system).toContain("The tools of MCP server 'gone' aren't offered: it didn't start.");
+      expect(sent(first, 0).system).toContain("The tools of MCP server 'locked' aren't offered: it didn't start.");
+      const didntStart = (key: string) => `McpConnectError: MCP server '${key}' didn't start (McpConnectError)`;
+      expect(toolResults(model, 0)).toEqual([
+        ["hi", false],
+        [`Flow probe_flow failed at node step (node.execute): tool 'inner_echo' failed after 2 attempts: attempt 1: ${didntStart("inner")}; attempt 2: ${didntStart("inner")}`, true],
+        ["MCP server 'ok' didn't start (McpConnectError)", true],
+      ]);
+      // No model request holds any marker.
+      const requests = JSON.stringify([...first.requests, ...model.requests]);
+      expect(requests).toContain("MCP server 'ok' didn't start (McpConnectError)");
+      for (const leaked of [...spec, ...Object.values(secrets)]) expect(requests).not.toContain(leaked);
+      // The log holds no secret; a command path or cwd only in the four host-only fields, which do
+      // hold them; and no record has a spec field.
+      const text = readFileSync(log, "utf8");
+      for (const leaked of Object.values(secrets)) expect(text).not.toContain(leaked);
+      expect(text).toContain(join("PATHMARK-gone", "namemark-gone"));
+      expect(text).toContain("cwd CWDMARK-inner env [REDACTED] args [REDACTED] [REDACTED]");
+      expect(text).toContain("cwd CWDMARK-dead env [REDACTED] args [REDACTED] [REDACTED]");
+      const records = withoutHostOnlyFields(log);
+      for (const leaked of spec) expect(JSON.stringify(records)).not.toContain(leaked);
+      const keys = keysOf(records);
+      for (const field of ["command", "args", "cwd", "env", "url", "headers"]) expect(keys.has(field)).toBe(false);
+    } finally {
+      await http.stop();
+    }
+    for (const server of Object.values(tools)) await expectClosed(server);
+  },
+  SLOW,
+);
+

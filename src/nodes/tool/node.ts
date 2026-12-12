@@ -812,7 +812,7 @@ export class ToolNode extends Node {
    * Call the host tool, retrying failed attempts, and return its result; a `pending()` result
    * records the call and waits. The tool of `server`, an MCP server the run opens on first use,
    * opens it in each attempt until it starts, so `retries:` covers its start; its arguments are
-   * checked once it has.
+   * checked once it has. Its errors name the server by its key, never its label.
    */
   private async callTool(
     inputs: Record<string, unknown>,
@@ -861,9 +861,12 @@ export class ToolNode extends Node {
         }
         result = await ready.set.invoke(ready.call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
         break;
-      } catch (error) {
+      } catch (thrown) {
         // A stop or a host fault is neither retried nor recorded.
-        if (signal?.aborted || error instanceof CapabilityFault) throw error;
+        if (signal?.aborted || thrown instanceof CapabilityFault) throw thrown;
+        // The server's errors name it by its label; the steps, the failure and the text a flow
+        // tool's caller reads name it by its key.
+        const error = server === null ? thrown : tools.servers!.keyed(server, thrown);
         // A failed check of the call is never retried, as one yian runs on its arguments.
         const retryable = !checking && !isPermanentToolError(error) && !isToolCheckError(error);
         if (retryable) failures += 1;

@@ -41,7 +41,7 @@ import {
   writeAsText,
 } from "../typesys/values.ts";
 import type { ToolContext } from "./context.ts";
-import { MODEL_TEXT, TOOL_ERROR, ToolCheckError, type ToolErrorKind } from "./errors.ts";
+import { MODEL_TEXT, ownModelText, TOOL_ERROR, ToolCheckError, type ToolErrorKind } from "./errors.ts";
 import { FunctionTool } from "./function_tools.ts";
 import { inputTypeFromJsonSchema } from "./types.ts";
 
@@ -59,7 +59,10 @@ const REPORTED_PERMANENT: readonly ToolErrorKind[] = Object.freeze(["reported", 
 const REPORTED_TRANSIENT: readonly ToolErrorKind[] = Object.freeze(["reported", "transient"]);
 const PERMANENT: readonly ToolErrorKind[] = Object.freeze(["permanent"]);
 
-/** Base class of the errors yian throws for an MCP server. */
+/**
+ * Base class of the errors yian throws for an MCP server. Its texts name the server by its label;
+ * a run that opens the server on first use names it by its `tools` key instead.
+ */
 export class McpError extends Error {
   override name = "McpError";
 }
@@ -271,7 +274,10 @@ export interface McpServerOptions {
    * `YIAN_MCP_CONNECT_TIMEOUT_SECONDS` (30) is read when the server opens.
    */
   connectTimeout?: number;
-  /** The name used in errors; the command's basename, or the URL's host, when absent. */
+  /**
+   * The name used in errors; the command's basename, or the URL's host, when absent. A run that
+   * opens the server on first use names it by its `tools` key instead.
+   */
   label?: string;
   /** Whether the server's tools may run beside other calls: all of them, or those named. */
   concurrencySafe?: boolean | readonly string[];
@@ -1546,13 +1552,40 @@ export interface ServerToolSpec {
 }
 
 /**
+ * Return a copy of `error`, an MCP error that names its server `label`, naming it by the `tools`
+ * key `key` instead: where its message, or the text a model reads, begins `MCP server '<label>'`,
+ * it begins `MCP server '<key>'`, and so does its stack's first line. The class, the rest of the
+ * text and the cause are kept. Any other error, or one that doesn't begin so, is returned as is.
+ * `error` itself never changes, since one server under two keys shares one open and its error.
+ */
+function keyedError(error: unknown, label: string, key: string): unknown {
+  if (!isMcpError(error)) return error;
+  const before = `MCP server '${label}'`;
+  const after = `MCP server ${reprText(key)}`;
+  const renamed = (text: string | null) => (text?.startsWith(before) ? after + text.slice(before.length) : text);
+  const message = renamed(error.message)!;
+  const model = renamed(ownModelText(error));
+  if (message === error.message && model === ownModelText(error)) return error;
+  const copy = Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error)) as McpError;
+  // Set as data: Node's `stack` is an accessor that reads the error it was made for.
+  const stack = error.stack;
+  Object.defineProperties(copy, {
+    message: { value: message, writable: true, configurable: true },
+    stack: { value: typeof stack === "string" ? stack.replace(before, () => after) : stack, writable: true, configurable: true },
+  });
+  if (model !== null) (copy as unknown as Record<symbol, unknown>)[MODEL_TEXT] = model;
+  return copy;
+}
+
+/**
  * @internal The MCP servers a host passed one segment of a run unopened, by `tools` key, which
  * the segment opens on first use under the run's token and closes when it ends (`close`); and
  * the tools the run recorded of each when it first listed it.
  *
  * A server opens once for every use that waits on it; a failed open isn't kept, so the next use
- * tries again. One server under two keys opens once. The run claims its servers (`claim`) until
- * the segment ends, so no other run is given them meanwhile.
+ * tries again. One server under two keys opens once, and each use's error names its own key. The
+ * run claims its servers (`claim`) until the segment ends, so no other run is given them
+ * meanwhile.
  */
 export class RunServers {
   readonly #servers: ReadonlyMap<string, McpServer>;
@@ -1638,7 +1671,7 @@ export class RunServers {
 
   /**
    * Open the server under `key` for the run, unless this segment has, and return it. Uses that
-   * come while it opens wait on the same open.
+   * come while it opens wait on the same open. An error names the server by `key`.
    *
    * @param signal The run's stop, which stops the open.
    * @throws {McpConnectError} The server doesn't start or doesn't list its tools, or someone else
@@ -1659,7 +1692,19 @@ export class RunServers {
         () => this.#opening.delete(server),
       );
     }
-    return opening;
+    return opening.catch((error: unknown) => {
+      throw this.keyed(key, error);
+    });
+  }
+
+  /**
+   * Return `error`, which a use of the server under `key` met, naming that server by `key`: an MCP
+   * error that names it by its label gives a copy, never changing the error, which a server under
+   * two keys shares. Anything else is returned as is.
+   */
+  keyed(key: string, error: unknown): unknown {
+    const server = this.#servers.get(key);
+    return server === undefined ? error : keyedError(error, server.label, key);
   }
 
   /** Open `server` under the run's token, as `open` describes. */
@@ -1682,9 +1727,10 @@ export class RunServers {
    * Return stand-ins for the tools `specs` of the server under `key`, as a model is shown them.
    * Each call opens the server (`open`, with `signal`) and sends through its listed tool of that
    * name; when the server doesn't list it now, or its filter drops it, the call sends nothing and
-   * throws `McpToolError` naming `key`. A stop or an interrupt of the call ends its wait on the
-   * open, which goes on for the run's other uses. A failed open throws `hostFault(error)`, which
-   * may make a host's setup error (`McpSdkMissingError`) one the run rejects with.
+   * throws `McpToolError` naming `key`. Every error names the server by `key`. A stop or an
+   * interrupt of the call ends its wait on the open, which goes on for the run's other uses. A
+   * failed open throws `hostFault(error)`, which may make a host's setup error
+   * (`McpSdkMissingError`) one the run rejects with.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
    */
@@ -1715,7 +1761,11 @@ export class RunServers {
           if (listed === undefined) {
             throw new McpToolError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`);
           }
-          return await listed.execute(args, ctx);
+          try {
+            return await listed.execute(args, ctx);
+          } catch (error) {
+            throw this.keyed(key, error);
+          }
         },
       });
     });

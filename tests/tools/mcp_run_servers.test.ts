@@ -1,7 +1,7 @@
 /**
  * `RunServers`, the MCP servers one segment of a run opens on first use: an interrupt or a stop
- * ends a call's wait on its server's open, and the open goes on for the run's other uses. Over the
- * fake server in `tests/fixtures/mcp/`.
+ * ends a call's wait on its server's open, and the open goes on for the run's other uses; and every
+ * error names the server's key, never its label. Over the fake server in `tests/fixtures/mcp/`.
  */
 
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
@@ -9,9 +9,20 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { McpCallCancelled, McpCallInterrupted, mcpServer, McpToolError, RunServers, type ServerToolSpec } from "../../src/tools/mcp.ts";
+import { modelText } from "../../src/tools/errors.ts";
+import {
+  McpCallCancelled,
+  McpCallInterrupted,
+  McpConnectError,
+  McpInvalidRequestError,
+  McpServerClosed,
+  mcpServer,
+  McpToolError,
+  RunServers,
+  type ServerToolSpec,
+} from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
-import { expectClosed, killMarkers, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
+import { expectClosed, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 
 const SLOW = 30_000;
 const markers: string[] = [];
@@ -109,3 +120,87 @@ for (const [what, flags, filter] of [
     SLOW,
   );
 }
+
+/** A spec for the fake server's tool `name`, which takes no arguments. */
+function bare(name: string): ServerToolSpec {
+  return { name, description: name, parameters: { type: "object", properties: {} } };
+}
+
+/** A fresh marker file the fake server appends its pid to; `afterEach` kills what it lists. */
+function marker(): string {
+  const file = join(dir, `marker-${markers.length}`);
+  markers.push(file);
+  return file;
+}
+
+test(
+  "a server that doesn't start names its key, never its label: its open, its listing and a stand-in's call",
+  async () => {
+    const server = mcpServer({ command: join(dir, "no-such-command"), label: "LABEL_MARKER" });
+    const servers = new RunServers([["fake", server]], "run-test");
+    try {
+      const errors = [
+        await rejection(servers.open("fake")),
+        await rejection(servers.list("fake")),
+        await rejection(new ToolSet({ fake: servers.tools("fake", [ECHO]) }).invoke("echo", { text: "x" })),
+      ];
+      for (const error of errors) {
+        expect(error).toBeInstanceOf(McpConnectError);
+        expect(error.message).toStartWith("MCP server 'fake' didn't start: ");
+        expect(modelText(error)).toBe("MCP server 'fake' didn't start (McpConnectError)");
+        expect(`${error.message} ${error.stack}`).not.toContain("LABEL_MARKER");
+      }
+    } finally {
+      await servers.close();
+    }
+  },
+  SLOW,
+);
+
+test(
+  "a stand-in's call that fails once its server started names the key, never the label",
+  async () => {
+    const file = marker();
+    const server = mcpServer({ ...stdioOptions("--marker", file), label: "LABEL_MARKER" });
+    const servers = new RunServers([["fake", server]], "run-test");
+    try {
+      const tools = new ToolSet({ fake: servers.tools("fake", [bare("bad_request"), bare("exit_loudly")]) });
+      const refused = await rejection(tools.invoke("bad_request", {}));
+      expect(refused).toBeInstanceOf(McpInvalidRequestError);
+      expect(refused.message).toBe("MCP server 'fake' tool 'bad_request': bad params (code -32602)");
+      const died = await rejection(tools.invoke("exit_loudly", {}));
+      expect(died).toBeInstanceOf(McpServerClosed);
+      expect(died.message).toStartWith("MCP server 'fake' exited (code 3) during tool 'exit_loudly'\nserver stderr:\n");
+      expect(modelText(died)).toBe("MCP server 'fake' stopped (McpServerClosed)");
+      expect(`${died.message} ${died.stack}`).not.toContain("LABEL_MARKER");
+    } finally {
+      await servers.close();
+    }
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
+  "one server under two keys starts once, and each key's use of its failure names that key",
+  async () => {
+    const file = marker();
+    const server = mcpServer({ ...stdioOptions("--marker", file, "--stderr", "boom"), label: "LABEL_MARKER" });
+    const servers = new RunServers([["one", server], ["two", server]], "run-test");
+    try {
+      const [one, two] = await Promise.all([rejection(servers.list("one")), rejection(servers.list("two"))]);
+      expect(pids(file)).toHaveLength(1);
+      expect([modelText(one), modelText(two)]).toEqual([
+        "MCP server 'one' didn't start (McpConnectError)",
+        "MCP server 'two' didn't start (McpConnectError)",
+      ]);
+      expect(one.message).toStartWith("MCP server 'one' didn't start: ");
+      expect(two.message).toBe(`MCP server 'two'${one.message.slice("MCP server 'one'".length)}`);
+      expect(one.cause).toBe(two.cause);
+    } finally {
+      await servers.close();
+    }
+    await expectClosed(server, file);
+  },
+  SLOW,
+);

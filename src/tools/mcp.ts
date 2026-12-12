@@ -1401,9 +1401,11 @@ function secondsText(seconds: number): string {
 /**
  * The texts scrubbed from a server's errors, each of 8 or more characters: the `headers` values
  * and the token after a value's scheme word (`Bearer abcdefgh` gives `abcdefgh` too, since a
- * server may echo the bare token), the `env` values, and the URL's query-parameter values.
- * Shorter ones, like `DEBUG=1` or `x-test: v`, would garble messages and are rarely secrets; the
- * default environment's values (`HOME`, `PATH`) never count.
+ * server may echo the bare token), the `env` values, the `args` and the value after `=` of a flag
+ * (`--token=abcdefgh` gives `abcdefgh` too), and the URL's username, password and query-parameter
+ * values, the first two as written and percent-decoded. Shorter ones, like `DEBUG=1`, `-y` or
+ * `x-test: v`, would garble messages and are rarely secrets; the default environment's values
+ * (`HOME`, `PATH`) never count.
  */
 function secretsOf(spec: McpServerSpec): string[] {
   const secrets: string[] = [];
@@ -1413,8 +1415,22 @@ function secretsOf(spec: McpServerSpec): string[] {
     if (token !== undefined) secrets.push(token);
   }
   secrets.push(...Object.values(spec.env ?? {}));
+  for (const arg of spec.args) {
+    secrets.push(arg);
+    const value = /^-[^=]*=(.+)$/s.exec(arg)?.[1];
+    if (value !== undefined) secrets.push(value);
+  }
   if (spec.url !== undefined && URL.canParse(spec.url)) {
-    secrets.push(...new URL(spec.url).searchParams.values());
+    const url = new URL(spec.url);
+    for (const written of [url.username, url.password]) {
+      secrets.push(written);
+      try {
+        secrets.push(decodeURIComponent(written));
+      } catch {
+        // A malformed escape: the text as written is all a server could echo.
+      }
+    }
+    secrets.push(...url.searchParams.values());
   }
   return secrets.filter((value) => value.length >= 8);
 }

@@ -1,6 +1,6 @@
 /** MCP call failures map to yian's error kinds, and stops and `close()` end waiting calls. */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -549,7 +549,9 @@ describe("scrubbing the server's secrets", () => {
   test(
     "an env value is scrubbed from an open error",
     async () => {
-      const server = fake(["--stderr", `leaked ${secret}`], { env: { SECRET_TOKEN: secret }, label: "leaky" });
+      const line = join(dir, "stderr-line");
+      writeFileSync(line, `leaked ${secret}`);
+      const server = fake(["--stderr-file", line], { env: { SECRET_TOKEN: secret }, label: "leaky" });
       const error = await rejection(server.open());
       expect(error).toBeInstanceOf(McpConnectError);
       expect(error.message).toStartWith("MCP server 'leaky' didn't start: ");
@@ -559,6 +561,42 @@ describe("scrubbing the server's secrets", () => {
     },
     SLOW,
   );
+
+  test(
+    "an arg of 8 or more characters, and the value after `=` of one, are scrubbed from an open error; a short arg stays",
+    async () => {
+      // A server that reads the first request, writes its args and its second's value to stderr,
+      // then exits. Exiting before the request is written would fail the open with EPIPE on Node.
+      const script = 'read -r _; echo "args: $* value: ${2#*=}" >&2; exit 1';
+      const args = ["-c", script, "sh", "ARG-SECRET-1234", "--token=TOKEN-VALUE-5678", "-y"];
+      const server = tracker.track(mcpServer({ command: "/bin/sh", args, label: "loud" }));
+      const error = await rejection(server.open());
+      expect(error).toBeInstanceOf(McpConnectError);
+      expect(error.message).toStartWith("MCP server 'loud' didn't start: ");
+      expect(error.message).toContain("args: [REDACTED] [REDACTED] -y value: [REDACTED]");
+      for (const leaked of ["ARG-SECRET-1234", "TOKEN-VALUE-5678"]) {
+        expect(error.message).not.toContain(leaked);
+        expect(error.stack ?? "").not.toContain(leaked);
+      }
+    },
+    SLOW,
+  );
+
+  test("the URL's userinfo, as written and percent-decoded, is scrubbed from the server's errors", async () => {
+    const http = await serveHttp();
+    // `%2d` is an escape `encodeURIComponent` never writes, so only the text as written matches it.
+    const url = http.url.replace("://", "://user-name-1234:pass%2dword-5678@");
+    const server = httpServer({ url, label: "locked" });
+    // yian sends no request to a URL that holds userinfo, so the open fails without echoing it.
+    const error = await rejection(server.open());
+    expect(error).toBeInstanceOf(McpConnectError);
+    expect(error.message).toBe("MCP server 'locked' didn't start: TypeError");
+    // Every error the server throws passes through the scrub a server echoing them would hit.
+    const scrubbed = (server as unknown as { scrubbed(error: Error): Error }).scrubbed(
+      new McpToolError("echoed user-name-1234, pass%2dword-5678 and pass-word-5678"),
+    );
+    expect(scrubbed.message).toBe("echoed [REDACTED], [REDACTED] and [REDACTED]");
+  });
 
   test(
     "a header's value and its bare token are scrubbed from a call's error",

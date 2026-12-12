@@ -1351,6 +1351,10 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     (McpConnectError)`, `... stopped (McpServerClosed)` or `... failed to answer
     (McpTransportError)`; the full message stays on the call's `tool_result` step as `detail`,
     and on a failed node's failure, whose `model_text` a flow tool's caller reads.
+  - yian scrubs a server's secrets from every error it builds for it, stderr included: each value
+    of `env` and `headers` (and the token after a scheme word, as in `Bearer …`), each of `args`
+    (and the value after a flag's `=`, as in `--token=…`), and the URL's username, password and
+    query values, each of 8 or more characters. The log records none of a server's options.
   - A server you opened yourself with `await server.open()` stays open, and you close it. Its
     tools are listed already, so a bare name reaches them. One that died is reconnected by its
     next call.

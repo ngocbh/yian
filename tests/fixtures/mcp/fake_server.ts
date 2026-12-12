@@ -615,6 +615,7 @@ async function main(): Promise<void> {
       marker: { type: "string" },
       hang: { type: "boolean" },
       stderr: { type: "string" },
+      "stderr-file": { type: "string" },
       "exit-before-init": { type: "boolean" },
       "ignore-cancel": { type: "boolean" },
       pages: { type: "string" },
@@ -644,8 +645,10 @@ async function main(): Promise<void> {
     keepAlive();
     return;
   }
-  if (values.stderr !== undefined) {
-    process.stderr.write(values.stderr + "\n");
+  // A line from a file, for a test whose line mustn't be one of the server's args, which yian scrubs.
+  const stderr = values["stderr-file"] === undefined ? values.stderr : readFileSync(values["stderr-file"], "utf8");
+  if (stderr !== undefined) {
+    process.stderr.write(stderr + "\n");
     // Not `process.exit(1)`, which could drop the write: stderr is asynchronous on a macOS pipe.
     process.exitCode = 1;
     return;

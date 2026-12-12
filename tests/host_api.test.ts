@@ -676,6 +676,20 @@ describe("a host can't pass a key or connection settings", () => {
     });
   }
 
+  test("advance refuses llmConfig however it is given, appending nothing", async () => {
+    const { log, flow } = await waitingChat();
+    const before = readFileSync(log);
+    for (const [way, options] of holding("llmConfig", { env, flow })) {
+      const error = await rejected(advance(Object.assign(options, { log })));
+      expect(error, way).toBeInstanceOf(RangeError);
+      expect((error as Error).message, way).toBe(
+        "advance takes no llmConfig: a run keeps the model settings its log recorded, and its provider's key comes " +
+          "from the saved login or from env",
+      );
+    }
+    expect(readFileSync(log).equals(before)).toBe(true);
+  });
+
   test("a replay refuses them however they are given", async () => {
     const { log, flow } = await waitingChat();
     const records = MemoryRunLog.fromRecords(readRunLog(log));

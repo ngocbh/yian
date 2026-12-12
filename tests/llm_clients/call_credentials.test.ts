@@ -68,18 +68,15 @@ test("a config that sets a credential field is refused by name, never listed wit
   // No call takes the key, so a caller that scrubbed with this list would let it show.
   const key = "sk-host-sentinel-zqxw";
   for (const [field, value] of Object.entries({ api_key: key, headers: { "X-Gateway": key }, organization: key, project: key })) {
-    const config = { provider: "vllm", model: "m", [field]: value };
-    for (const list of [() => listed(config), () => scrubCallCredentials(new Error(key), config, { env })]) {
-      let message = "";
-      try {
-        list();
-      } catch (error) {
-        expect(error).toBeInstanceOf(RangeError);
-        message = (error as Error).message;
-      }
-      expect(message).toContain(`llm_config.${field} is not accepted`);
-      expect(message).not.toContain(key);
+    let message = "";
+    try {
+      listed({ provider: "vllm", model: "m", [field]: value });
+    } catch (error) {
+      expect(error).toBeInstanceOf(RangeError);
+      message = (error as Error).message;
     }
+    expect(message).toContain(`llm_config.${field} is not accepted`);
+    expect(message).not.toContain(key);
   }
 });
 
@@ -206,6 +203,13 @@ test("a store connection without a usable store path gives no store secrets", as
   expect(listed({ provider: "anthropic", model: "c", _connection: { ...pinned, store_path: null } })).toEqual([
     "sk-saved-anthropic",
   ]);
+});
+
+test("a provider in another case, which no call takes, lists its key variable and its saved login", async () => {
+  vars.set("VLLM_API_KEY", "sk-env-vllm");
+  await authStore().save("vllm", new ApiKeyCredentials("sk-saved-vllm"), "m");
+  expect(listed({ provider: "vllm", model: "m" })).toEqual(["sk-saved-vllm"]);
+  expect(listed({ provider: "VLLM", model: "m" })).toEqual(["sk-env-vllm", "sk-saved-vllm"]);
 });
 
 test("an invalid provider lists nothing", () => {
@@ -340,6 +344,78 @@ test("a saved subscription's account id is removed", async () => {
   const error = new ProviderError("auth", "account acct-sentinel-zqxw has no access-secret");
   scrubCallCredentials(error, resolved("openai", "gpt-x"), { env });
   expect(error.message).toBe("account [REDACTED] has no [REDACTED]");
+});
+
+describe("scrubbing with a config no call takes keeps the error and removes what it can", () => {
+  const host = "host-value-sentinel-zqxw";
+  const azure = { provider: "azure", model: "m", base_url: AZURE_URL };
+  const refused: [string, unknown][] = [
+    ...["api_key", "base_url", "organization", "project"].map((field): [string, unknown] => [
+      field,
+      { provider: "vllm", model: "m", [field]: host },
+    ]),
+    ["headers", { provider: "vllm", model: "m", headers: { "X-Gateway": host, "X-Env": "prod" } }],
+    ["an inherited field", Object.assign(Object.create({ api_key: host }), { provider: "vllm", model: "m" })],
+    ["a field set to null", { provider: "vllm", model: "m", api_key: null, project: host }],
+    ["a provider in another case", { provider: "VLLM", model: "m", api_key: host }],
+    ["a key beside an Azure endpoint", { ...azure, api_key: host }],
+    ["an Azure endpoint, the provider in another case", { ...azure, provider: "Azure", api_key: host }],
+  ];
+  test.each(refused)("%s", async (_, config) => {
+    const provider = (config as { provider: string }).provider.toLowerCase();
+    vars.set("VLLM_API_KEY", "sk-env-vllm-zqxw");
+    vars.set("AZURE_OPENAI_API_KEY", "sk-env-azure-zqxw");
+    await authStore().save(provider, new ApiKeyCredentials("sk-saved-zqxw", { "X-Saved": "saved-header-zqxw" }), "m", {
+      endpoint: provider === "azure" ? AZURE_URL : null,
+    });
+    const said = `${host} sk-env-${provider}-zqxw sk-saved-zqxw saved-header-zqxw route-token-sentinel`;
+    const error = new Error(`rejected ${said}`, { cause: new ProviderError("auth", said) });
+    expect(scrubCallCredentials(error, config, { env, sent: ["route-token-sentinel"] })).toBe(error);
+    const hidden = Array(5).fill("[REDACTED]").join(" ");
+    expect([error.message, (error.cause as Error).message]).toEqual([`rejected ${hidden}`, hidden]);
+    expect(error.stack).not.toContain("zqxw");
+  });
+
+  test("no provider: the value goes, and the default provider's login", async () => {
+    await authStore().save("anthropic", new ApiKeyCredentials("sk-saved-zqxw"), "claude-x");
+    const error = new Error(`rejected ${host} and sk-saved-zqxw`);
+    expect(scrubCallCredentials(error, { api_key: host }, { env })).toBe(error);
+    expect(error.message).toBe("rejected [REDACTED] and [REDACTED]");
+  });
+
+  test("a login that can't be read keeps the key variables hidden, both of Google's", async () => {
+    await authStore().save("google", new ApiKeyCredentials("sk-saved-zqxw"), "m");
+    const bound = resolved("google", "m");
+    writeFileSync(join(home, "auth", "auth.json"), "not json");
+    vars.set("GOOGLE_API_KEY", "sk-env-google-zqxw");
+    vars.set("GEMINI_API_KEY", "sk-env-gemini-zqxw");
+    const error = new Error("rejected sk-env-google-zqxw and sk-env-gemini-zqxw");
+    expect(scrubCallCredentials(error, { ...bound, api_key: host }, { env })).toBe(error);
+    expect(error.message).toBe("rejected [REDACTED] and [REDACTED]");
+  });
+
+  test("an unknown provider: the value goes", () => {
+    const error = new Error(`rejected ${host}`);
+    expect(scrubCallCredentials(error, { provider: "nope", model: "m", api_key: host }, { env })).toBe(error);
+    expect(error.message).toBe("rejected [REDACTED]");
+  });
+
+  test("a field that throws when read keeps the others' values hidden", () => {
+    const config = Object.defineProperty({ provider: "vllm", project: host }, "api_key", {
+      enumerable: true,
+      get() {
+        throw new Error("unreadable");
+      },
+    });
+    const error = new Error(`rejected ${host}`);
+    expect(scrubCallCredentials(error, config, { env })).toBe(error);
+    expect(error.message).toBe("rejected [REDACTED]");
+  });
+
+  test("an accepted Azure endpoint stays readable", () => {
+    const error = new Error(`no answer from ${AZURE_URL}`);
+    expect(scrubCallCredentials(error, azure, { env }).message).toBe(`no answer from ${AZURE_URL}`);
+  });
 });
 
 describe("scrubbing with a garbage config never throws", () => {

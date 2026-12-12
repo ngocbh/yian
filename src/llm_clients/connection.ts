@@ -55,6 +55,7 @@ import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
   credentialFieldError,
+  credentialFieldValues,
   isProvider,
   LLMConfig,
   responsesBlockError,
@@ -440,7 +441,7 @@ export function keyIdentity(key: string): string {
  * @throws {RangeError} `OPENAI_BASE_URL` isn't an allowed endpoint (`validateEndpoint`); the
  *   message names the variable, never its value.
  */
-export function openaiEndpoint(env: Env = processEnv): string {
+function openaiEndpoint(env: Env = processEnv): string {
   const value = env("OPENAI_BASE_URL");
   if (!value) return OPENAI_API_ENDPOINT;
   try {
@@ -1036,53 +1037,73 @@ export async function connectionCredentials(
  * header values, or its subscription tokens and account id, expired ones too. Otherwise (an
  * `environment` or `legacy_environment` connection, or none) the client reads the first set
  * variable of `apiKeyEnvNames` (for Google, `GOOGLE_API_KEY` then `GEMINI_API_KEY`).
- * `AZURE_OPENAI_AD_TOKEN` is listed for `azure`
- * whenever set. For `ollama`, a non-empty `OLLAMA_BASE_URL` whose userinfo has a non-empty user
- * lists the Basic auth password and token the route sends (`splitOllamaBaseUrl`); a malformed
- * value lists nothing. A config without connection metadata is resolved first, as the factory
- * does. Each step is guarded, so a failing one still leaves the others' credentials. Every header
- * value is listed however short, so a value such as `prod` is scrubbed wherever it appears.
+ * `AZURE_OPENAI_AD_TOKEN` is listed for `azure` whenever set. For `ollama`, a non-empty
+ * `OLLAMA_BASE_URL` whose userinfo has a non-empty user lists the Basic auth password and token the
+ * route sends (`splitOllamaBaseUrl`); a malformed value lists nothing. A config without connection
+ * metadata is resolved first, as the factory does. For one that doesn't resolve, such as a provider
+ * in another case, each of the provider's key variables and its saved login are listed. Each step is
+ * guarded, so a failing one still leaves the others' credentials. Every header value is listed
+ * however short, so a value such as `prod` is scrubbed wherever it appears.
  *
  * Throws `RangeError` only for a config that sets a credential field, such as `api_key`
  * (`credentialFieldError`): no call takes it, so leaving its value off the list would let it show.
  */
 export function callCredentials(config: unknown, options: { env?: Env } = {}): readonly string[] {
-  const { env = processEnv } = options;
+  const refused = credentialFieldError(config);
+  if (refused !== null) throw new YianRangeError(refused[1]);
+  return listedCredentials(config, options.env ?? processEnv);
+}
+
+/**
+ * Return what `callCredentials` lists for `config`, whatever it holds. Never throws.
+ *
+ * A config no call takes, for a credential field or its provider's spelling, is read by its
+ * provider alone, whatever its case. What was sent for it isn't known, so each of that provider's
+ * key variables is listed beside its saved login.
+ */
+function listedCredentials(config: unknown, env: Env): readonly string[] {
   const found: string[] = [];
   const value = config ?? {};
-  const refused = credentialFieldError(value);
-  if (refused !== null) throw new YianRangeError(refused[1]);
   let provider: unknown = null;
   let connection: unknown = null;
+  let unresolved = false;
+  const resolve = (from: LLMConfig | AgentConfig) => {
+    const resolved = resolveModelConfig(from, { env });
+    [provider, connection] = [resolved["provider"] ?? null, resolved["_connection"] ?? null];
+  };
   try {
     if (value instanceof LLMConfig) provider = value.provider;
-    else if (isRecord(value)) [provider, connection] = [value["provider"] ?? null, value["_connection"] ?? null];
+    else if (typeof value === "object") {
+      const held = value as AgentConfig;
+      [provider, connection] = [held["provider"] ?? null, held["_connection"] ?? null];
+    }
+    unresolved = credentialFieldError(value) !== null;
   } catch {}
-  if (connection === null) {
+  if (connection === null && typeof value === "object") {
     try {
-      if (value instanceof LLMConfig || isRecord(value)) {
-        const resolved = resolveModelConfig(value, { env });
-        [provider, connection] = [resolved["provider"] ?? null, resolved["_connection"] ?? null];
-      }
-    } catch {}
+      resolve(value as LLMConfig | AgentConfig);
+    } catch {
+      unresolved = true;
+      try {
+        if (provider === null) resolve({});
+        else if (typeof provider === "string") resolve({ provider: provider.toLowerCase() });
+      } catch {}
+    }
   }
   if (typeof provider !== "string") return [...new Set(found)];
   const name = provider.toLowerCase();
   try {
     const source = isRecord(connection) ? connection["source"] : connection === null ? null : undefined;
+    if (unresolved || source === null || source === "environment" || source === "legacy_environment") {
+      const keys = apiKeyEnvNames(name).flatMap((variable) => env(variable) || []);
+      found.push(...(unresolved ? keys : keys.slice(0, 1)));
+    }
+    // Last, since a store that can't be read throws.
     if (source === "store" && isRecord(connection)) {
       // A store connection without `store_path` adds nothing, and `AuthStore` takes only a
       // string or null path.
       const path = Object.hasOwn(connection, "store_path") ? connection["store_path"] : undefined;
       if (typeof path === "string" || path === null) found.push(...new AuthStore(path, { env }).savedSecrets(name));
-    } else if (source === null || source === "environment" || source === "legacy_environment") {
-      for (const variable of apiKeyEnvNames(name)) {
-        const key = env(variable);
-        if (key) {
-          found.push(key);
-          break;
-        }
-      }
     }
   } catch {}
   try {
@@ -1103,8 +1124,9 @@ export function callCredentials(config: unknown, options: { env?: Env } = {}): r
 
 /**
  * Redact every credential `callCredentials` lists for `config`, and each of `sent`, from
- * `error` as `scrubError` does, and return `error` (a string error comes back redacted). Throws
- * only as `callCredentials` does.
+ * `error` as `scrubError` does, and return `error` (a string error comes back redacted). Never
+ * throws: it runs where a caller handles `error`, which a refusal would replace. So a config with a
+ * credential field has that field's value redacted too.
  *
  * `sent` is what the route's auth reported sending; `env` is read only through `callCredentials`.
  */
@@ -1113,8 +1135,8 @@ export function scrubCallCredentials<T>(
   config: unknown,
   options: { env?: Env; sent?: Iterable<string> } = {},
 ): T {
-  const keys = [...callCredentials(config, options)];
   try {
+    const keys = [...listedCredentials(config, options.env ?? processEnv), ...credentialFieldValues(config)];
     // A throwing `sent` must not drop the config's credentials from the scrub.
     try {
       keys.push(...(options.sent ?? []));

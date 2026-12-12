@@ -46,7 +46,7 @@ import {
   type Credentials,
   OAuthCredentials,
 } from "./auth/common.ts";
-import { azureResourceEndpoint, LLMConfig, splitOllamaBaseUrl } from "./config.ts";
+import { azureResourceEndpoint, credentialFieldError, LLMConfig, splitOllamaBaseUrl } from "./config.ts";
 import {
   checkEmbeddingProvider,
   checkModelConfig,
@@ -370,10 +370,10 @@ function azureModel(resolved: Resolved, wiring: Wiring): RouteModel {
  * Build the Anthropic route: `v1/messages` with the key as `x-api-key` and the API version as a
  * route header.
  *
- * The key is the resolved one, else a non-empty `ANTHROPIC_API_KEY`; the base URL the resolved
- * one, else a non-empty `ANTHROPIC_BASE_URL` as written, else `https://api.anthropic.com`. The
- * replay account is the key's (thinking replays only to the same account). Throws
- * `RangeError` naming `ANTHROPIC_API_KEY` if no key is found.
+ * The key is the resolved one, else a non-empty `ANTHROPIC_API_KEY`; the base URL a non-empty
+ * `ANTHROPIC_BASE_URL` as written, else `https://api.anthropic.com`. The replay account is the
+ * key's (thinking replays only to the same account). Throws `RangeError` naming
+ * `ANTHROPIC_API_KEY` if no key is found.
  */
 function anthropicModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const { env } = wiring;
@@ -415,7 +415,7 @@ function geminiPath(model: string): [path: string, id: string] {
  * the key as `x-goog-api-key`, never in the query.
  *
  * The key is the resolved one, else the first non-empty variable of `apiKeyEnvNames("google")`
- * (`GOOGLE_API_KEY`, then `GEMINI_API_KEY`); the base URL (the API root) the resolved one, else
+ * (`GOOGLE_API_KEY`, then `GEMINI_API_KEY`); the base URL (the API root) is always
  * `https://generativelanguage.googleapis.com`. Throws `RangeError` naming both variables if no
  * key is found.
  */
@@ -713,9 +713,10 @@ function routeProtocol(provider: string, model: string, api: ChatApi | null, sub
  * and a keyless vLLM sends no auth header. `send` and `scheduler` go to the client, `signal` to
  * every credential read the build makes.
  *
- * Throws `RangeError` for a provider outside `OPENAI_COMPATIBLE` or an empty model, before
- * anything is read; `AuthError` for an OpenAI ChatGPT subscription login, which can't embed; and
- * what `resolveProviderAccess` and `vendorAccess` throw.
+ * Throws `RangeError` for a config with a credential field (`credentialFieldError`), a provider
+ * outside `OPENAI_COMPATIBLE` or an empty model, before anything is read; `AuthError` for an
+ * OpenAI ChatGPT subscription login, which can't embed; and what `resolveProviderAccess` and
+ * `vendorAccess` throw.
  */
 export async function embedderFromConfig(
   config: EmbeddingModel,
@@ -727,6 +728,8 @@ export async function embedderFromConfig(
     signal?: AbortSignal;
   } = {},
 ): Promise<Embedder> {
+  const refused = credentialFieldError(config);
+  if (refused !== null) throw new YianRangeError(refused[1]);
   const { provider, model } = config;
   checkEmbeddingProvider(provider);
   if (typeof model !== "string" || model === "") throw new YianRangeError("an embedding model needs a model name");
@@ -764,8 +767,10 @@ export async function embedderFromConfig(
  * `scheduler` go to each client.
  */
 export function defaultEmbed(env: Env = processEnv, options: { send?: Send; scheduler?: Scheduler } = {}): Embed {
-  return async (texts, { provider, model, signal }) => {
-    const embedder = await embedderFromConfig({ provider, model }, { ...options, env, signal });
+  return async (texts, config) => {
+    const { signal } = config;
+    // The whole config, so that a credential field beside the model is refused, not dropped.
+    const embedder = await embedderFromConfig(config, { ...options, env, signal });
     return embedder(texts, { signal });
   };
 }

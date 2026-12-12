@@ -1056,6 +1056,44 @@ nodes:
 output: \${writer.output}
 `;
 
+test("a call-time Azure agent's request isn't rebuilt when the run used its host's key", async () => {
+  const model = new ScriptedModel([textReply("Hi.")], { provider: "azure", model: "dep" });
+  const { log } = await run(
+    `
+id: picked
+name: picked
+nodes:
+  pick: {kind: code, output: !str, code: return "dep"}
+  chat: {kind: agent, prompt: Say hi., llm_config: {model: "\${pick.output}"}}
+output: \${chat.output}
+`,
+    model,
+    {},
+    { llmConfig: { provider: "azure", model: "dep", base_url: "https://res.openai.azure.com/" } },
+  );
+  const [entry] = agentCalls(log);
+  const options = { env: NO_ENV, models: serving(model) };
+  expect((await agentCall(log, entry!, options)).request).not.toBeNull();
+
+  // As recorded when the host passed its key: the endpoint went with the key, in the selection alone.
+  let text = readFileSync(log, "utf8");
+  for (const [now, then] of [
+    [/"chat":\{"base_url":"https:\/\/res.openai.azure.com\/",/, '"chat":{'],
+    [/"host":null/, '"host":{"base_url":"https://res.openai.azure.com/","provider":"azure"}'],
+    [/"effective_llm_config":\{"_connection":\{[^}]*\}/, '"effective_llm_config":{"_host_key":true'],
+  ] as const) {
+    expect(text).toMatch(now);
+    text = text.replace(now, then);
+  }
+  writeFileSync(log, text);
+  const error = await agentCall(log, entry!, options).catch((e) => e);
+  expect(error).toBeInstanceOf(RangeError);
+  expect(error.message).toBe(
+    `run log ${log}: this run used a provider key its host passed, so node 'chat''s request can't be rebuilt`,
+  );
+  expect(error.cause).toBeInstanceOf(BindingError);
+});
+
 test("agentCall refuses a node that failed at binding, and one whose binding no longer finishes", async () => {
   const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
   const { log: failedLog, result: failed } = await run(bound("int"), model, { data: "owls" });

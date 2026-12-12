@@ -2193,12 +2193,12 @@ export interface AdvanceOptions {
  *   tool_modules.<key>.<name> ...`), a `tools` server was opened by, or given to, another run in
  *   progress, or a started call-time agent resolves to another config than the one it recorded
  *   (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`), before its
- *   model call. Also when a removed option (`apiKey`, `headers`, `learnable`) is given; when
- *   `memory` names an input that isn't a memory input, or gives an instance to one recorded null
- *   (checked for any run, finished or not); or, for an unfinished run, a memory it recorded isn't
- *   bound or isn't at its location, or differs from the recorded one. Also, before anything opens
- *   or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked) advanced
- *   without a hook: `run log <log> is gated: a host checked its tool calls with beforeToolCall;
+ *   model call. Also when a removed option (`apiKey`, `headers`, `learnable`) or `llmConfig` is
+ *   given; when `memory` names an input that isn't a memory input, or gives an instance to one
+ *   recorded null (checked for any run, finished or not); or, for an unfinished run, a memory it
+ *   recorded isn't bound or isn't at its location, or differs from the recorded one. Also, before
+ *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked)
+ *   advanced without a hook: `run log <log> is gated: a host checked its tool calls with beforeToolCall;
  *   resume it with one (advance({ log, beforeToolCall }))`.
  * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
@@ -2225,6 +2225,12 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       throw new YianTypeError("advance's flow must be a ComposedFlow or null");
     }
     const split = checkDriveOptions(options, true);
+    if ("llmConfig" in options) {
+      throw new YianRangeError(
+        "advance takes no llmConfig: a run keeps the model settings its log recorded, and its provider's key comes " +
+          "from the saved login or from env",
+      );
+    }
     // The absolute path is taken once, so a later directory change can't move the log.
     const locator = resolve(log);
     // The registry's key: the file itself, however the path names it (throws ENOENT when missing).
@@ -2719,8 +2725,10 @@ async function deliverTo(
  * it next takes from the inbox.
  *
  * Through this process's engine when it is moving the run (the options are ignored then, though a
- * `codeRoot` other than the recorded one is still refused); else under the log's lock, taken without blocking, reusing the state of a waiting run this process left while the log is
- * unchanged, or compiling the recorded flow and replaying the log as `advance` does. A send doesn't move the run: `advance` does (or the live engine).
+ * `codeRoot` other than the recorded one is still refused); else under the log's lock, taken without
+ * blocking, reusing the state of a waiting run this process left while the log is unchanged, or
+ * compiling the recorded flow and replaying the log as `advance` does. A send doesn't move the run:
+ * `advance` does (or the live engine).
  *
  * @param log The run's JSONL log.
  * @param inbox The name of one of the flow's `Inbox(T)` inputs.
@@ -4054,7 +4062,8 @@ function listedToolCalls(
  *   line throws `RunLogLineTooLongError`.
  * @returns The call's view.
  * @throws RangeError when the log has no model call `n` of `nodeId`, or the node's binding, which
- *   finished in the run, no longer does (the `BindingError` is its cause); `foldRunLog`'s errors.
+ *   finished in the run, no longer does (the `BindingError` is its cause), as for a call-time Azure
+ *   agent whose key and endpoint its host passed, when hosts did; `foldRunLog`'s errors.
  * @throws RangeError when `apiKey`, `headers`, `learnable` or `memory`, a removed option, is given.
  *
  * @example
@@ -4104,10 +4113,13 @@ export async function agentCall(
           // A node that failed at binding in the run has no steps, so it never gets here: the
           // binding finished then and fails now (an edited log, or a yian that binds differently).
           if (!(error instanceof BindingError)) throw error;
-          throw new YianRangeError(
-            `run log ${log}: node ${reprText(nodeId)}'s binding no longer finishes, so no request is rebuilt`,
-            { cause: error },
-          );
+          // Such a run recorded a call-time agent's Azure endpoint only beside its host's key.
+          const callTime = start.callTimeLlm as CallTimeLlm | null;
+          const hosted = callTime?.selection.host != null && Object.hasOwn(callTime.agents, staticPathOf(nodeId));
+          const why = hosted
+            ? `this run used a provider key its host passed, so node ${reprText(nodeId)}'s request can't be rebuilt`
+            : `node ${reprText(nodeId)}'s binding no longer finishes, so no request is rebuilt`;
+          throw new YianRangeError(`run log ${log}: ${why}`, { cause: error });
         }
       },
     }),

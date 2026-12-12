@@ -557,11 +557,32 @@ const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
  */
 export function credentialFieldError(config: unknown): readonly [field: string, message: string] | null {
   if (typeof config !== "object" || config === null) return null;
-  for (const [field, message] of CREDENTIAL_FIELDS) {
-    if (!(field in config)) continue;
-    if (field !== "base_url" || own(config as Data, "provider") !== "azure") return [field, message];
-  }
-  return null;
+  const [field] = credentialFields(config);
+  return field === undefined ? null : [field, CREDENTIAL_FIELDS.get(field)!];
+}
+
+/**
+ * Return every string `config` holds in the fields `credentialFieldError` refuses, the values of a
+ * mapping such as `headers` included. Never throws: a field that can't be read is left out.
+ */
+export function credentialFieldValues(config: unknown): string[] {
+  const found: unknown[] = [];
+  try {
+    if (typeof config !== "object" || config === null) return [];
+    for (const field of credentialFields(config)) {
+      try {
+        const held = (config as Data)[field];
+        found.push(...(typeof held === "object" && held !== null ? Object.values(held) : [held]));
+      } catch {}
+    }
+  } catch {}
+  return found.filter((value) => typeof value === "string");
+}
+
+/** Return the names of `config`'s fields that `credentialFieldError` refuses, in the order it does. */
+function credentialFields(config: object): string[] {
+  const azure = own(config as Data, "provider") === "azure";
+  return [...CREDENTIAL_FIELDS.keys()].filter((field) => field in config && !(azure && field === "base_url"));
 }
 
 /** Return a provider block record without its unset fields; any other value unchanged. */

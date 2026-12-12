@@ -491,9 +491,12 @@ export function inputsSignedBy(flow: ComposedFlow, inputs: unknown, label: strin
   const read = (name: string) => !isMemoryType(types.get(name));
   const entries = Object.entries(inputs);
   const readable = Object.fromEntries(entries.filter(([name]) => read(name)));
-  const signed = signedMessageAt(readable, levels);
-  if (signed !== null) throw new SigningRefused("signed_message", SIGNED_MESSAGE, signed);
-  // Each input on its own: the record of inputs is no message, whatever its names.
+  // Each input on its own: the record of inputs is no message, whatever its names. Every one is
+  // checked for a signed message before any is for a forged one.
+  for (const [name, value] of Object.entries(readable)) {
+    const signed = signedRefusal(value, levels - 1, [name]);
+    if (signed !== null) throw signed;
+  }
   for (const [name, value] of Object.entries(readable)) {
     const forged = forgedRefusal(value, levels - 1, [name]);
     if (forged !== null) throw forged;
@@ -505,10 +508,15 @@ export function inputsSignedBy(flow: ComposedFlow, inputs: unknown, label: strin
 
 /**
  * `value`'s first message that carries an author or an action part (`signedMessageAt`), refused as
- * `signed_message`; `null` when none does.
+ * `signed_message` at its path below `path`; `null` when none does. Only `levels` levels below
+ * `value` are read.
  */
-export function signedRefusal(value: unknown, levels: number): SigningRefused | null {
-  const at = signedMessageAt(value, levels);
+export function signedRefusal(
+  value: unknown,
+  levels: number,
+  path: readonly (string | number)[] = [],
+): SigningRefused | null {
+  const at = signedMessageAt(value, levels, path);
   return at === null ? null : new SigningRefused("signed_message", SIGNED_MESSAGE, at);
 }
 

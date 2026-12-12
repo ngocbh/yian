@@ -535,6 +535,13 @@ describe("check model config checks the openai block against the subscription en
     expect(error).toBeInstanceOf(RangeError);
     expect(error.message).toContain(`\`openai.${Object.keys(block)[0]}\``);
     expect(error.message).toContain("ChatGPT subscription endpoint");
+  });
+});
+
+describe("check model config accepts the openai block beside a host key on the subscription", () => {
+  test.each([[{ temperature: 0.2 }], [{ max_output_tokens: 100n }]])("%#", async (block) => {
+    await subscription();
+    const config = resolveModelConfig({ openai: block }, { env });
     // A host key sends the same agent to the Responses API, which accepts the block.
     checkModelConfig({ ...config, api_key: "host-key" });
   });

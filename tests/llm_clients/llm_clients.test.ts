@@ -142,7 +142,8 @@ test("ollama and openrouter accept any model name", () => {
 test("claude mythos 5.1 is a known anthropic model", async () => {
   expect(isKnownModel("anthropic", "claude-mythos-5-1")).toBe(true);
   const warnings: string[] = [];
-  const model = await build({ provider: "anthropic", model: "claude-mythos-5-1", api_key: "k" }, { warnings });
+  vars.set("ANTHROPIC_API_KEY", "k");
+  const model = await build({ provider: "anthropic", model: "claude-mythos-5-1" }, { warnings });
   expect(model.protocol).toBeInstanceOf(AnthropicMessages);
   expect(warnings).toEqual([]);
 });
@@ -302,9 +303,10 @@ test("factory resolves vllm as openai compatible", async () => {
 });
 
 test("structured_output reaches the built model and its credential-free target, native when unset", async () => {
+  vars.set("ANTHROPIC_API_KEY", "k");
   for (const [config, expected] of [
     [{ provider: "vllm", model: "m", structured_output: "prompt" }, "prompt"],
-    [{ provider: "anthropic", model: "claude-opus-4-8", api_key: "k", structured_output: "native" }, "native"],
+    [{ provider: "anthropic", model: "claude-opus-4-8", structured_output: "native" }, "native"],
     [{ provider: "vllm", model: "m" }, "native"],
   ] as const) {
     expect((await build(config)).structuredOutput).toBe(expected);
@@ -376,17 +378,18 @@ test("openai responses send the key as a bearer token", async () => {
       headers: { "content-type": "application/json" },
     });
   };
-  const model = await build({ provider: "openai", model: "gpt-5.5", api_key: "synthetic-api-key" }, { send });
+  vars.set("OPENAI_API_KEY", "synthetic-api-key");
+  const model = await build({ provider: "openai", model: "gpt-5.5" }, { send });
   await collect(model.stream(HI)).catch(() => {});
   expect(requests.map((headers) => headers.get("authorization"))).toEqual(["Bearer synthetic-api-key"]);
 });
 
 test.each([null, "https://gateway.example/v1"])(
-  "native openai uses responses api with or without a base_url (%p)",
+  "native openai uses responses api with or without OPENAI_BASE_URL (%p)",
   async (baseUrl) => {
-    const config: Record<string, unknown> = { provider: "openai", model: "gpt-5.5", api_key: "x" };
-    if (baseUrl !== null) config["base_url"] = baseUrl;
-    const model = await build(config);
+    vars.set("OPENAI_API_KEY", "x");
+    if (baseUrl !== null) vars.set("OPENAI_BASE_URL", baseUrl);
+    const model = await build({ provider: "openai", model: "gpt-5.5" });
     expect(model.protocol).toBeInstanceOf(OpenAIResponses);
     expect(model.route.url()).toBe(`${baseUrl ?? "https://api.openai.com/v1"}/responses`);
   },
@@ -537,7 +540,7 @@ try {
 } catch (error) {
   listing = { modelListError: error instanceof entry.ModelListError, status: error.status };
 }
-const config = entry.LLMConfig.fromHost({ provider: "anthropic", api_key: "sk-entry-test", anthropic: { max_tokens: 1024 } });
+const config = entry.LLMConfig.fromHost({ provider: "anthropic", anthropic: { max_tokens: 1024 } });
 let invalid = "accepted";
 try {
   new entry.LLMConfig({ provider: "provider-entry-test" });

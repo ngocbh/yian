@@ -29,6 +29,7 @@ import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import type { RouteModel } from "../../src/llm/executor.ts";
 import { structuredTarget } from "../../src/llm/structured.ts";
 import { type Cassette, CASSETTE_REDACTED, CassetteReplay, IGNORED_HEADERS, loadCassette } from "../../src/llm/testing.ts";
+import { getApiKeyEnv } from "../../src/llm_clients/api_key_env.ts";
 import { ApiKeyCredentials, AuthError, isAuthFailure, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
@@ -351,12 +352,13 @@ const CASES: Case[] = [
     expect: openaiKey(HOST_KEY),
   },
   {
-    name: "openai host key with a header value holding a tab",
-    config: { ...OPENAI, api_key: HOST_KEY, ...SETTINGS, headers: { "X-Gateway": "gateway\t1" } },
+    name: "openai saved login with a header value holding a tab",
+    config: {},
+    saved: { ...SAVED_SETTINGS, credentials: new ApiKeyCredentials(SAVED_KEY, { "X-Gateway": "gateway\t1" }) },
     env: {},
     golden: "openai_responses/connection_settings",
     edit: { headers: { "x-gateway": "gateway\t1" } },
-    expect: openaiKey(HOST_KEY),
+    expect: openaiKey(SAVED_KEY),
   },
   {
     name: "openai saved login with saved settings",
@@ -367,17 +369,17 @@ const CASES: Case[] = [
     expect: openaiKey(SAVED_KEY),
   },
   {
-    name: "openai host key with a block",
-    config: { ...OPENAI, api_key: HOST_KEY, openai: { reasoning: { effort: "high" }, max_output_tokens: 4096n } },
-    env: {},
+    name: "openai with a block",
+    config: { ...OPENAI, openai: { reasoning: { effort: "high" }, max_output_tokens: 4096n } },
+    env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
     edit: { json: { reasoning: { effort: "high" }, max_output_tokens: 4096n } },
-    expect: openaiKey(HOST_KEY),
+    expect: openaiKey(ENV_KEY),
   },
   {
-    name: "openai host key with store false",
-    config: { ...OPENAI, api_key: HOST_KEY, openai: { store: false } },
-    env: {},
+    name: "openai with store false",
+    config: { ...OPENAI, openai: { store: false } },
+    env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
     edit: {
       json: {
@@ -387,15 +389,15 @@ const CASES: Case[] = [
         instructions: "You are terse.",
       },
     },
-    expect: openaiKey(HOST_KEY),
+    expect: openaiKey(ENV_KEY),
   },
   {
-    name: "openai host key with store true",
-    config: { ...OPENAI, api_key: HOST_KEY, openai: { store: true } },
-    env: {},
+    name: "openai with store true",
+    config: { ...OPENAI, openai: { store: true } },
+    env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
     edit: { json: { store: true } },
-    expect: openaiKey(HOST_KEY),
+    expect: openaiKey(ENV_KEY),
   },
   {
     name: "subscription with residency",
@@ -609,15 +611,14 @@ const CASES: Case[] = [
     expect: sends("xai", "grok-4", bearer(ENV_KEY), { warns: true }),
   },
   {
-    name: "xai host key with a block",
+    name: "xai with a block",
     config: {
       ...XAI,
-      api_key: HOST_KEY,
       xai: { reasoning_effort: "high", max_completion_tokens: 100n, stop: ["END"], temperature: 0.2 },
     },
-    env: {},
+    env: { XAI_API_KEY: ENV_KEY },
     golden: "openai_chat/xai_block_merge",
-    expect: sends("xai", "grok-4", bearer(HOST_KEY), { warns: true }),
+    expect: sends("xai", "grok-4", bearer(ENV_KEY), { warns: true }),
   },
   {
     name: "xai host key with headers",
@@ -829,17 +830,22 @@ const CASES: Case[] = [
     expect: sends("azure", "my-deploy", apiKey(ENV_KEY)),
   },
   {
-    name: "azure host key with headers",
-    config: { ...AZURE, api_key: HOST_KEY, headers: { "x-gateway": "gateway-1" } },
+    name: "azure saved login with headers",
+    config: {},
+    saved: {
+      provider: "azure",
+      credentials: new ApiKeyCredentials(SAVED_KEY, { "x-gateway": "gateway-1" }),
+      model: "my-deploy",
+      endpoint: `${AZURE_ENDPOINT}/`,
+    },
     env: AZURE_ENV,
     golden: "openai_chat/azure_connection_settings",
-    expect: sends("azure", "my-deploy", apiKey(HOST_KEY)),
+    expect: sends("azure", "my-deploy", apiKey(SAVED_KEY)),
   },
   {
-    name: "azure host key with a block",
+    name: "azure with a block",
     config: {
       ...AZURE,
-      api_key: HOST_KEY,
       azure: {
         max_tokens: 100n,
         reasoning_effort: "low",
@@ -847,9 +853,9 @@ const CASES: Case[] = [
         user_security_context: { application_name: "a" },
       },
     },
-    env: AZURE_ENV,
+    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_chat/azure_block_merge",
-    expect: sends("azure", "my-deploy", apiKey(HOST_KEY)),
+    expect: sends("azure", "my-deploy", apiKey(ENV_KEY)),
   },
   {
     name: "openrouter name-routed openai/gpt-5-codex",
@@ -866,11 +872,11 @@ const CASES: Case[] = [
     expect: sends("vllm", "my-codex-finetune", bearer("EMPTY")),
   },
   {
-    name: "azure name-routed gpt-5-codex, host key",
-    config: { ...AZURE, model: "gpt-5-codex", api_key: HOST_KEY },
-    env: AZURE_ENV,
+    name: "azure name-routed gpt-5-codex, AZURE_OPENAI_API_KEY",
+    config: { ...AZURE, model: "gpt-5-codex" },
+    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/azure_codex",
-    expect: sends("azure", "gpt-5-codex", apiKey(HOST_KEY), { account: accountHash(HOST_KEY) }),
+    expect: sends("azure", "gpt-5-codex", apiKey(ENV_KEY), { account: accountHash(ENV_KEY) }),
   },
   {
     name: "azure name-routed gpt-5-codex, AD token",
@@ -938,15 +944,15 @@ const CASES: Case[] = [
   },
   {
     name: "azure OPENAI_API_VERSION empty",
-    config: { ...AZURE, api_key: HOST_KEY },
-    env: { OPENAI_API_VERSION: "" },
+    config: AZURE,
+    env: { AZURE_OPENAI_API_KEY: ENV_KEY, OPENAI_API_VERSION: "" },
     golden: "openai_chat/azure_plain",
     expect: AZURE_NO_VERSION,
   },
   {
     name: "azure name-routed deployment with a block",
-    config: { ...AZURE, model: "gpt-5-codex", api_key: HOST_KEY, azure: { max_tokens: 100n } },
-    env: AZURE_ENV,
+    config: { ...AZURE, model: "gpt-5-codex", azure: { max_tokens: 100n } },
+    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/azure_codex",
     expect: blockOnResponses("azure", "gpt-5-codex"),
   },
@@ -968,8 +974,8 @@ const CASES: Case[] = [
   {
     // The block is checked with the config, before the API version is read.
     name: "azure name-routed deployment with a block and no OPENAI_API_VERSION",
-    config: { ...AZURE, model: "gpt-5-codex", api_key: HOST_KEY, azure: { max_tokens: 100n } },
-    env: {},
+    config: { ...AZURE, model: "gpt-5-codex", azure: { max_tokens: 100n } },
+    env: { AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/azure_codex",
     expect: blockOnResponses("azure", "gpt-5-codex"),
   },
@@ -1025,18 +1031,23 @@ const CASES: Case[] = [
     expect: anthropicKey(HOST_KEY),
   },
   {
-    name: "anthropic host key with headers",
-    config: { ...ANTHROPIC, api_key: HOST_KEY, headers: { "X-Gateway": "team-a", "x-request-source": "yian" } },
+    name: "anthropic saved login with headers",
+    config: {},
+    saved: {
+      provider: "anthropic",
+      credentials: new ApiKeyCredentials(SAVED_KEY, { "X-Gateway": "team-a", "x-request-source": "yian" }),
+      model: "claude-sonnet-4-5",
+    },
     env: {},
     golden: "anthropic_messages/connection_settings",
-    expect: anthropicKey(HOST_KEY),
+    expect: anthropicKey(SAVED_KEY),
   },
   {
-    name: "anthropic host key with a block",
-    config: { ...ANTHROPIC, api_key: HOST_KEY, anthropic: { temperature: 0.5, top_k: 40n } },
-    env: {},
+    name: "anthropic with a block",
+    config: { ...ANTHROPIC, anthropic: { temperature: 0.5, top_k: 40n } },
+    env: { ANTHROPIC_API_KEY: ENV_KEY },
     golden: "anthropic_messages/block_sampling",
-    expect: anthropicKey(HOST_KEY),
+    expect: anthropicKey(ENV_KEY),
   },
   {
     name: "anthropic key missing",
@@ -1133,10 +1144,9 @@ const CASES: Case[] = [
     expect: sends("google", "gemini-2.5-flash", googKey(HOST_KEY)),
   },
   {
-    name: "google host key with a block",
+    name: "google with a block",
     config: {
       ...GOOGLE,
-      api_key: HOST_KEY,
       google: {
         generationConfig: {
           thinkingConfig: { thinkingBudget: 1024n, includeThoughts: true },
@@ -1150,11 +1160,11 @@ const CASES: Case[] = [
         serviceTier: "flex",
       },
     },
-    env: {},
+    env: { GOOGLE_API_KEY: ENV_KEY },
     golden: "gemini/block_merge",
     // The golden's `seed` is a field `checkModelConfig` refuses in a google block.
     edit: { omit: ["seed"] },
-    expect: sends("google", "gemini-2.5-flash", googKey(HOST_KEY)),
+    expect: sends("google", "gemini-2.5-flash", googKey(ENV_KEY)),
   },
   {
     name: "google key missing names both key variables",
@@ -1384,10 +1394,13 @@ describe("reserved block keys", () => {
   ];
   for (const [provider, path] of ROWS) {
     test(`${provider}.${path} is refused at build`, async () => {
-      const { env } = await caseSetup({ OPENAI_API_VERSION: API_VERSION });
+      // Ollama takes no key.
+      const variable = getApiKeyEnv(provider);
+      const vars = { OPENAI_API_VERSION: API_VERSION, ...(variable ? { [variable]: ENV_KEY } : {}) };
+      const { env } = await caseSetup(vars);
       // A dotted path nests: `text.format` gives `{text: {format: true}}`.
       const block = path.split(".").reduceRight<JsonValue>((value, key) => ({ [key]: value }), true);
-      const config = { provider, model: "m", api_key: HOST_KEY, [provider]: block, ...(provider === "azure" ? { base_url: AZURE.base_url } : {}) };
+      const config = { provider, model: "m", [provider]: block, ...(provider === "azure" ? { base_url: AZURE.base_url } : {}) };
       let sends = 0;
       const error = await chatModelFromConfig(config, {
         env,
@@ -1434,10 +1447,10 @@ describe("never beta", () => {
   ];
   for (const [name, block] of blocks) {
     test(`${name} goes to /v1/messages with no beta`, async () => {
-      const { env } = await caseSetup({});
+      const { env } = await caseSetup({ ANTHROPIC_API_KEY: ENV_KEY });
       const replay = urlOnlyReplay("anthropic_messages/plain");
       const model = await chatModelFromConfig(
-        { ...ANTHROPIC, api_key: HOST_KEY, anthropic: block },
+        { ...ANTHROPIC, anthropic: block },
         { env, send: replay.send, scheduler: virtualScheduler() },
       );
       await collect(model.stream(PLAIN));
@@ -1501,7 +1514,7 @@ describe("environment values never reach the wire", () => {
   }
 
   test("openai_responses_send_only_the_explicit_key", async () => {
-    const headers = await sent({ ...OPENAI, api_key: "sk-explicit" }, "openai_responses/plain");
+    const headers = await sent(OPENAI, "openai_responses/plain", { vars: { OPENAI_API_KEY: "sk-explicit" } });
     expect(headers.get("authorization")).toBe("Bearer sk-explicit");
     expectClean(headers);
   });
@@ -1515,8 +1528,11 @@ describe("environment values never reach the wire", () => {
   });
 
   test("openai_compatible_provider_sends_only_the_explicit_key", async () => {
-    const config = { provider: "deepseek", model: "deepseek-chat", api_key: "ds-explicit" };
-    const headers = await sent(config, "openai_chat/deepseek_reasoner", { vars: { DEEPSEEK_API_KEY: "env-deepseek-key" } });
+    // The saved key wins over DEEPSEEK_API_KEY.
+    const saved = { provider: "deepseek", credentials: new ApiKeyCredentials("ds-explicit"), model: "deepseek-chat" };
+    const config = { provider: "deepseek", model: "deepseek-chat" };
+    const vars = { DEEPSEEK_API_KEY: "env-deepseek-key" };
+    const headers = await sent(config, "openai_chat/deepseek_reasoner", { vars, saved });
     expect(headers.get("authorization")).toBe("Bearer ds-explicit");
     expectClean(headers);
   });
@@ -1529,7 +1545,10 @@ describe("environment values never reach the wire", () => {
   });
 
   test("azure_sends_only_the_explicit_key", async () => {
-    const headers = await sent({ ...AZURE, api_key: "az-explicit" }, "openai_chat/azure_plain");
+    // The saved key wins over the poisoned AZURE_OPENAI_AD_TOKEN.
+    const credentials = new ApiKeyCredentials("az-explicit");
+    const saved = { provider: "azure", credentials, model: "my-deploy", endpoint: AZURE.base_url };
+    const headers = await sent({}, "openai_chat/azure_plain", { saved });
     expect(headers.get("api-key")).toBe("az-explicit");
     expect(headers.has("authorization")).toBe(false);
     expectClean(headers);
@@ -1553,17 +1572,21 @@ describe("environment values never reach the wire", () => {
   }
 
   test("anthropic_sends_only_the_explicit_key", async () => {
-    expectAnthropicKeyOnly(await sent({ ...ANTHROPIC, api_key: "sk-ant-explicit" }, "anthropic_messages/plain"));
+    const vars = { ANTHROPIC_API_KEY: "sk-ant-explicit" };
+    expectAnthropicKeyOnly(await sent(ANTHROPIC, "anthropic_messages/plain", { vars }));
   });
 
   test("anthropic_with_a_base_url_sends_only_the_explicit_key", async () => {
-    const config = { ...ANTHROPIC, api_key: "sk-ant-explicit", base_url: "https://gateway.test" };
-    expectAnthropicKeyOnly(await sent(config, "anthropic_messages/plain", { url: "https://gateway.test/v1/messages" }));
+    const vars = { ANTHROPIC_API_KEY: "sk-ant-explicit", ANTHROPIC_BASE_URL: "https://gateway.test" };
+    const url = "https://gateway.test/v1/messages";
+    expectAnthropicKeyOnly(await sent(ANTHROPIC, "anthropic_messages/plain", { vars, url }));
   });
 
   test("google_sends_only_the_explicit_key", async () => {
+    // The saved key wins over both key variables.
+    const saved = { provider: "google", credentials: new ApiKeyCredentials("g-explicit"), model: "gemini-2.5-flash" };
     const vars = { GOOGLE_API_KEY: "ENV-LEAK-1", GEMINI_API_KEY: "env-gemini-key" };
-    const headers = await sent({ ...GOOGLE, api_key: "g-explicit" }, "gemini/plain", { vars });
+    const headers = await sent(GOOGLE, "gemini/plain", { vars, saved });
     expect(headers.get("x-goog-api-key")).toBe("g-explicit");
     expectClean(headers);
   });
@@ -1593,16 +1616,21 @@ describe("environment values never reach the wire", () => {
 });
 
 describe("anthropic connection headers", () => {
-  const config = { ...ANTHROPIC, api_key: HOST_KEY, headers: { "X-Gateway": "gateway-secret-1" } };
+  const config = ANTHROPIC;
+  const saved: Login = {
+    provider: "anthropic",
+    credentials: new ApiKeyCredentials(SAVED_KEY, { "X-Gateway": "gateway-secret-1" }),
+    model: "claude-sonnet-4-5",
+  };
 
   test("ride on the auth, leaving only the API version in the route headers", async () => {
-    const { env } = await caseSetup({});
+    const { env } = await caseSetup({}, saved);
     const model = await chatModelFromConfig(config, { env });
     expect({ ...model.route.headers }).toEqual({ "anthropic-version": "2023-06-01" });
   });
 
   test("are scrubbed from an error body", async () => {
-    const { env } = await caseSetup({});
+    const { env } = await caseSetup({}, saved);
     const cassette = editedGolden("anthropic_messages/error_401", { headers: { "x-gateway": "gateway-secret-1" } });
     const body = cassette.interactions[0]!.response.json as { error: { message: string } };
     body.error.message = "unknown gateway gateway-secret-1";
@@ -1619,10 +1647,10 @@ describe("anthropic connection headers", () => {
 
 describe("google auth failure", () => {
   test("a 400 naming API_KEY_INVALID only in its details is an auth failure", async () => {
-    const { env } = await caseSetup({});
+    const { env } = await caseSetup({ GOOGLE_API_KEY: ENV_KEY });
     const replay = new CassetteReplay(editedGolden("gemini/error_400_api_key_invalid"));
     const model = await chatModelFromConfig(
-      { ...GOOGLE, api_key: HOST_KEY },
+      GOOGLE,
       { env, send: replay.send, scheduler: virtualScheduler() },
     );
     const error = await collect(model.stream(PLAIN)).then(

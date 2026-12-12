@@ -374,7 +374,7 @@ test("bindReserved resolves a call-time agent's config", () => {
   expect(JSON.stringify(config)).not.toContain("sk-env-secret");
 });
 
-test("bindReserved names a field by llmConfigLabel and passes the host credentials", () => {
+test("bindReserved names a field by llmConfigLabel", () => {
   const node = new AgentNode("chat");
   node.callTime = callTime();
   node.llmConfigLabel = "node 'ask' adaptive_questions.llm_config";
@@ -382,8 +382,10 @@ test("bindReserved names a field by llmConfigLabel and passes the host credentia
   const error = thrown(() => node.bindReserved(llmWiring(new ValueTemplate({ model: typed })), pickPool(null)));
   expect(error).toBeInstanceOf(BindingError);
   expect((error as Error).message).toStartWith("node 'ask' adaptive_questions.llm_config.model: ");
+});
 
-  node.llmConfigLabel = null;
+test("bindReserved passes the host credentials", () => {
+  const node = new AgentNode("chat");
   node.callTime = callTime({}, "anthropic");
   node.hostCredentials = new HostConnection({ apiKey: "sk-host" });
   const wiring = llmWiring(new ValueTemplate({ provider: "${pick.output}", model: "claude-x" }));
@@ -628,9 +630,10 @@ describe("forward", () => {
     const flow = await loadFlow("id: keyed\nname: keyed\nnodes:\n  agent: {kind: agent, prompt: hi}\noutput: ${agent.output}\n");
     const refused = new ProviderError("auth", `Incorrect API key: ${key}`, { status: 401 });
     const model = new ScriptedModel([refused], { provider: "vllm", model: "m" });
-    const llmConfig = { provider: "vllm", model: "m", api_key: key };
-    const authEnv: Env = (name) => (name === "YIAN_AUTH_FILE" ? join(HOME, "auth.json") : undefined);
-    const result = await runWith(flow, {}, model, { llmConfig, env: authEnv });
+    const llmConfig = { provider: "vllm", model: "m" };
+    const vars: Record<string, string> = { YIAN_AUTH_FILE: join(HOME, "auth.json"), VLLM_API_KEY: key };
+    const authEnv: Env = (name) => vars[name];
+    const result = await runWith(flow, {}, model, { llmConfig, env: authEnv, models: serving(model, authEnv) });
     expect(result.status).toBe("failed");
     expect(result.failure?.code).toBe("provider.auth");
     expect(result.failure?.message).toBe("Incorrect API key: [REDACTED]");
@@ -1016,29 +1019,33 @@ describe("forward", () => {
     expect(model.requests).toHaveLength(1);
   });
 
-  /** A call-time agent `chat` whose bound config is marked for the host key `sk-host`. */
+  /** A call-time agent `chat`. */
   function callTimeAgent(): AgentNode {
     const node = new AgentNode("chat", { prompt: "hi" });
-    node.callTime = callTime({}, "openai");
-    node.hostCredentials = new HostConnection({ apiKey: "sk-host" });
+    node.callTime = callTime();
     return node;
   }
 
-  const BOUND = { provider: "openai", model: "gpt-5.5", [HOST_KEY_MARKER]: true };
+  const BOUND = { provider: "openai", model: "gpt-5.5" };
 
   test("a call-time agent records a copy of its bound config and calls with the host key", async () => {
     const recorded: unknown[] = [];
     const steps = new NodeSteps(1, [], (step) => recorded.push(step));
     const models = access(new ScriptedModel([reply("ok")], NATIVE));
-    const bound = structuredClone(BOUND);
-    const result = await callTimeAgent().run({ [LLM_CONFIG_KEY]: bound }, { steps, models });
+    // A call-time agent whose bound config is marked for the host key `sk-host`.
+    const agent = new AgentNode("chat", { prompt: "hi" });
+    agent.callTime = callTime({}, "openai");
+    agent.hostCredentials = new HostConnection({ apiKey: "sk-host" });
+    const marked = { ...BOUND, [HOST_KEY_MARKER]: true };
+    const bound = structuredClone(marked);
+    const result = await agent.run({ [LLM_CONFIG_KEY]: bound }, { steps, models });
     expect((result as Output).value).toBe("ok");
     // The config step, then the model call's.
-    expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: BOUND });
+    expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: marked });
     expect((recorded[1] as Record<string, unknown>)["kind"]).toBe("model_call");
     expect(recorded).toHaveLength(2);
     expect((recorded[0] as Record<string, unknown>)["effective_llm_config"]).not.toBe(bound);
-    expect(models.configs).toEqual([{ ...BOUND, api_key: "sk-host" }]);
+    expect(models.configs).toEqual([{ ...marked, api_key: "sk-host" }]);
   });
 
   test("a call-time agent's config differing from the recorded one is a host fault before any model is built", async () => {
@@ -1057,7 +1064,7 @@ describe("forward", () => {
     expect(recorded).toEqual([]);
     expect(models.configs).toEqual([]);
     // An equal config, even one with its keys in another order, records again.
-    const same = { model: "gpt-older", [HOST_KEY_MARKER]: true, provider: "openai" };
+    const same = { model: "gpt-older", provider: "openai" };
     await callTimeAgent().run({ [LLM_CONFIG_KEY]: same }, { steps, models });
     expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: same });
     expect((recorded[1] as Record<string, unknown>)["kind"]).toBe("model_call");
@@ -1130,8 +1137,7 @@ describe("model_call steps through the engine", () => {
     install({ ...BUILTIN, modelRetries: 1 });
     const failure = () => new ProviderError("server", "boom", { status: 500 });
     const agent = new AgentNode("chat", { prompt: "hi" });
-    agent.callTime = callTime({}, "openai");
-    agent.hostCredentials = new HostConnection({ apiKey: "sk-host" });
+    agent.callTime = callTime();
     agent.wiresLlmConfig = true;
     const models = serving(new ScriptedModel([failure(), textReply("lost"), textReply("done")], NATIVE));
     // The first start's retried attempt streams, and the host's stream sink crashes the run.
@@ -1143,7 +1149,7 @@ describe("model_call steps through the engine", () => {
     expect(await rejected(first.run())).toBe(CRASH);
     expect(chatRecords(first)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2"]);
     const [config, failed] = chatSteps(first) as [Record<string, Record<string, unknown>>, Record<string, unknown>];
-    expect([config["effective_llm_config"]!["model"], config["effective_llm_config"]![HOST_KEY_MARKER]]).toEqual(["gpt-5.5", true]);
+    expect(config["effective_llm_config"]).toMatchObject({ model: "gpt-5.5", _connection: { source: "environment" } });
     expect(failed).toMatchObject(FAILED);
 
     const state = replayRecords(new RunState(copyGraph(first.state.flow)), first.log.records(), { growBuilder: noGrowth });

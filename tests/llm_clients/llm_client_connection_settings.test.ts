@@ -100,15 +100,31 @@ function picked(headers: Headers, names: string[]): Record<string, string | null
 
 const OPENAI_SETTINGS = ["authorization", "openai-organization", "openai-project", "x-gateway"];
 
+/** A login `saved` saves: its model, key and save options. */
+interface Login {
+  model: string;
+  key: string;
+  options?: { organization?: string; project?: string; endpoint?: string };
+}
+
+/** The login saved for each provider. */
+const LOGINS: Record<string, Login> = {
+  openai: { model: "gpt-5.5", key: "sk-explicit", options: { organization: "org-config", project: "proj-config" } },
+  deepseek: { model: "deepseek-chat", key: "ds-explicit" },
+  azure: { model: "dep", key: "az-explicit", options: { endpoint: `${AZURE_URL}/` } },
+  anthropic: { model: "claude-sonnet-4-5", key: "sk-ant-explicit" },
+  google: { model: "gemini-2.5-flash", key: "g-explicit" },
+};
+
+/** Save `provider`'s login (`LOGINS`) with `headers`, and return the config that selects it. */
+async function saved(provider: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
+  const { model, key, options } = LOGINS[provider]!;
+  await new AuthStore(null, { env }).save(provider, new ApiKeyCredentials(key, headers), model, options);
+  return { provider, model };
+}
+
 test("openai sends organization project and headers", async () => {
-  const config = {
-    provider: "openai",
-    model: "gpt-5.5",
-    api_key: "sk-explicit",
-    organization: "org-config",
-    project: "proj-config",
-    headers: { "X-Gateway": GATEWAY },
-  };
+  const config = await saved("openai", { "X-Gateway": GATEWAY });
   const headers = await ask(config);
   expect(picked(headers, OPENAI_SETTINGS)).toEqual({
     authorization: "Bearer sk-explicit",
@@ -125,12 +141,7 @@ test("openai sends organization project and headers", async () => {
 });
 
 test("openai compatible provider sends openai project as a header", async () => {
-  const config = {
-    provider: "deepseek",
-    model: "deepseek-chat",
-    api_key: "ds-explicit",
-    headers: { "OpenAI-Project": "proj-gateway", "X-Gateway": GATEWAY },
-  };
+  const config = await saved("deepseek", { "OpenAI-Project": "proj-gateway", "X-Gateway": GATEWAY });
   const headers = await ask(config);
   expect(picked(headers, ["authorization", "openai-project", "x-gateway"])).toEqual({
     authorization: "Bearer ds-explicit",
@@ -145,13 +156,7 @@ test("openai compatible provider sends openai project as a header", async () => 
 });
 
 test("azure sends headers", async () => {
-  const headers = await ask({
-    provider: "azure",
-    model: "dep",
-    base_url: AZURE_URL,
-    api_key: "az-explicit",
-    headers: { "X-Gateway": GATEWAY },
-  });
+  const headers = await ask(await saved("azure", { "X-Gateway": GATEWAY }));
   expect(picked(headers, ["api-key", "authorization", "x-gateway"])).toEqual({
     "api-key": "az-explicit",
     authorization: null,
@@ -160,17 +165,9 @@ test("azure sends headers", async () => {
   assertNoEnvValues(headers);
 });
 
-const HEADER_CONFIGS: Record<string, Record<string, unknown>> = {
-  openai: { provider: "openai", model: "gpt-5.5", api_key: "sk-explicit", organization: "org-config", project: "proj-config" },
-  deepseek: { provider: "deepseek", model: "deepseek-chat", api_key: "ds-explicit" },
-  azure: { provider: "azure", model: "dep", base_url: AZURE_URL, api_key: "az-explicit" },
-  anthropic: { provider: "anthropic", model: "claude-sonnet-4-5", api_key: "sk-ant-explicit" },
-  google: { provider: "google", model: "gemini-2.5-flash", api_key: "g-explicit" },
-};
-
 /** Assert the header value is not on the route's plain fields and is known to the scrub. */
 async function assertHeaderValueStaysOut(provider: string): Promise<void> {
-  const model = await build({ ...HEADER_CONFIGS[provider], headers: { "X-Gateway": GATEWAY } });
+  const model = await build(await saved(provider, { "X-Gateway": GATEWAY }));
   expect(JSON.stringify(model.route.headers)).not.toContain(GATEWAY);
   // A full inspect: the default depth would stop before the auth object's fields.
   expect(show(model)).not.toContain(GATEWAY);
@@ -205,10 +202,11 @@ test.each(["LLMConfig", "dict"])("model from config sends the settings (%s)", as
 });
 
 test("model from config without settings passes no connection headers", async () => {
-  const model = await build({ provider: "openai", model: "gpt-5.5", api_key: "sk-host" });
+  vars.set("OPENAI_API_KEY", "sk-env");
+  const model = await build({ provider: "openai", model: "gpt-5.5" });
   expect(model.route.headers).toEqual({});
   expect(model.route.auth).not.toBeInstanceOf(ExtraHeadersAuth);
-  expect(await model.route.auth.headers()).toEqual({ Authorization: "Bearer sk-host" });
+  expect(await model.route.auth.headers()).toEqual({ Authorization: "Bearer sk-env" });
 });
 
 test("model from config sends anthropic headers", async () => {
@@ -229,7 +227,7 @@ test("model from config sends anthropic headers", async () => {
 });
 
 test("anthropic sends headers", async () => {
-  const headers = await ask({ ...HEADER_CONFIGS["anthropic"], headers: { "X-Gateway": GATEWAY } });
+  const headers = await ask(await saved("anthropic", { "X-Gateway": GATEWAY }));
   expect(picked(headers, ["x-api-key", "authorization", "x-gateway"])).toEqual({
     "x-api-key": "sk-ant-explicit",
     authorization: null,
@@ -240,7 +238,7 @@ test("anthropic sends headers", async () => {
 });
 
 test("google sends headers", async () => {
-  const headers = await ask({ ...HEADER_CONFIGS["google"], headers: { "X-Gateway": GATEWAY } });
+  const headers = await ask(await saved("google", { "X-Gateway": GATEWAY }));
   expect(picked(headers, ["x-goog-api-key", "content-type", "x-gateway"])).toEqual({
     "x-goog-api-key": "g-explicit",
     "content-type": "application/json",

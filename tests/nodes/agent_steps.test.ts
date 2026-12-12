@@ -142,6 +142,12 @@ function retriesEnv(modelRetries: number): (name: string) => string | undefined 
   return (name) => (name === "YIAN_MODEL_RETRIES" ? String(modelRetries) : NO_ENV(name));
 }
 
+/** `retriesEnv(modelRetries)` with `VLLM_API_KEY` set to `key`. */
+function vllmKeyEnv(key: string, modelRetries = 0): (name: string) => string | undefined {
+  const base = retriesEnv(modelRetries);
+  return (name) => (name === "VLLM_API_KEY" ? key : base(name));
+}
+
 /**
  * Run `flow` over `model` with a log, `modelRetries` model retries (default 0) and a virtual clock
  * at `START`; the other options go to `runFlow`.
@@ -372,10 +378,18 @@ test("a retried call writes a failed model_call with its wait, then the successf
 
 test("a key in a failed call's error is scrubbed from both failed model_calls", async () => {
   const key = "sk-sentinel-steps-zqxw";
-  const llmConfig = { provider: "vllm", model: "m", api_key: key };
+  const llmConfig = { provider: "vllm", model: "m" };
   const failure = () => new ProviderError("server", `upstream saw ${key}`, { status: 500 });
   const model = new ScriptedModel([failure(), failure()], llmConfig);
-  const { log, result } = await run(model, { llmConfig, random: () => 1, modelRetries: 1, flow: flowText([]) });
+  const env = vllmKeyEnv(key, 1);
+  const { log, result } = await run(model, {
+    llmConfig,
+    env,
+    models: serving(model, env),
+    random: () => 1,
+    modelRetries: 1,
+    flow: flowText([]),
+  });
   expect(result.status).toBe("failed");
   const failed = steps(log);
   expect(failed.map((step) => [step["n"], step["error"], step["retry_in"]])).toEqual([
@@ -387,10 +401,12 @@ test("a key in a failed call's error is scrubbed from both failed model_calls", 
 
 test("a key echoed in another letter case or base64-encoded leaves no form in the run log", async () => {
   const key = "sk-sectest-05d503c7154695efa18b90e0zq";
-  const llmConfig = { provider: "vllm", model: "m", api_key: key };
+  const llmConfig = { provider: "vllm", model: "m" };
   const basic = Buffer.from(`user:${key}`).toString("base64");
   const failure = new ProviderError("bad_request", `key ${key} (lower ${key.toUpperCase()}) basic ${basic}`, { status: 400 });
-  const { log, result } = await run(new ScriptedModel([failure], llmConfig), { llmConfig, flow: flowText([]) });
+  const model = new ScriptedModel([failure], llmConfig);
+  const env = vllmKeyEnv(key);
+  const { log, result } = await run(model, { llmConfig, env, models: serving(model, env), flow: flowText([]) });
   expect(result.status).toBe("failed");
   expect(steps(log)[0]!["error"]).toEqual({ kind: "bad_request", message: "key [REDACTED] (lower [REDACTED]) basic dXNlcj[REDACTED]" });
   const text = readFileSync(log, "utf8");

@@ -194,15 +194,28 @@ in an error is replaced with `[REDACTED]`. Each save replaces these settings, so
 ### Keys from a host
 
 A [host](/embedding/) with a key of its own gives it to one run in the function it passes as
-`env`, as the provider's key variable:
+`env`, as the provider's key variable. It also names an auth file of its own there, since a saved
+login on the machine wins over the variable. The file needn't exist:
 
 ```ts check=fragment
-const env = (name: string) => (name === "OPENAI_API_KEY" ? key : process.env[name]);
+const own: Record<string, string> = { OPENAI_API_KEY: key, YIAN_AUTH_FILE: "/srv/app/yian/auth.json" };
+const env = (name: string) => own[name] ?? process.env[name];
 await runFlow(flow, inputs, { log, env, llmConfig: { provider: "openai", model: "gpt-5.5" } });
 ```
 
-A saved login wins over the variable, so such a host also points `YIAN_AUTH_FILE` at its own auth
-file. Pass the same `env` to `advance`. The key itself is never recorded.
+A variable that still comes from `process.env` can change which key is sent, or where.
+`AZURE_OPENAI_AD_TOKEN` wins over `AZURE_OPENAI_API_KEY` and `GOOGLE_API_KEY` over
+`GEMINI_API_KEY`, and `OPENAI_BASE_URL` and the other endpoint variables say where the key goes. To
+hide one, set it to `""` in `own`.
+
+Pass the same `env` to `advance`, since the key is never recorded. Without the key, an agent that
+needs it fails, and so does one whose OpenAI key changed. The run is then recorded as `failed`, and
+the right key can't resume it. For other providers a changed key isn't noticed: it is sent.
+
+**Flows you don't trust.** A flow that sets an Azure `base_url` gets the Azure key in `env` sent
+there. To run such flows, save the Azure login in an auth file of your own, which sends it only to
+the endpoint it was saved with, and hide `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_AD_TOKEN` in
+`env`.
 
 ### Azure and local models
 

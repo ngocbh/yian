@@ -346,7 +346,8 @@ such as which run started which, are your host's to keep.
 `advance` runs the flow the log recorded, not the file on disk, with the log's inputs, run id and
 model settings. Pass again what the log doesn't hold: `tools`, `skills`, `context`,
 `completesCalls`, `beforeToolCall`, the memories (`memory: { lessons: instance }`, for any
-unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` its provider keys come from.
+unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` its provider keys come from:
+without the key, the run can fail for good (see [Keys from a host](/models/#keys-from-a-host)).
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one

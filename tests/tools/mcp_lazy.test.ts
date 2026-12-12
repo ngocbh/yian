@@ -861,6 +861,65 @@ for (const [what, call, retries, read] of [
 }
 
 test(
+  "after the host closes a server mid-run, an agent's call and a flow tool's TOOL node read that it stopped, naming the key",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const file = marker("fake");
+    const server = fake("LABEL_MARKER", file);
+    const closer = tool({
+      name: "close_fake",
+      description: "Close the server, as its host may.",
+      parameters: { type: "object", properties: {} },
+      execute: async () => {
+        await server.close();
+        return "closed";
+      },
+    });
+    const flow = await loadFlow(`
+id: mcp_lazy_host_closed
+name: mcp_lazy_host_closed
+llm_config: {provider: openai, model: test-model}
+defs:
+  probe_flow:
+    description: Call the server.
+    input:
+      text: !str
+    nodes:
+      inner:
+        kind: call
+        call: {fake: echo}
+        input: {text: "\${input.text}"}
+    output: \${inner.output}
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [fake, close_fake, probe_flow]
+output: \${worker.output}
+`);
+    const both = ["fake_echo", "probe_flow"].map((name, index) => new ToolCallPart({ id: `c${index + 2}`, name, arguments: { text: "hi" } }));
+    const model = new ScriptedModel([
+      calling("fake_echo", { text: "hi" }),
+      calling("close_fake", {}, "c1"),
+      new Response({ message: new Message({ role: "assistant", parts: both }), finishReason: "tool_calls" }),
+      answer(),
+    ]);
+    const result = await run(flow, { fake: server, close_fake: closer }, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    const stopped = "MCP server 'fake' stopped (McpServerClosed)";
+    expect(toolResults(model, 3)).toEqual([
+      ["hi", false],
+      ["closed", false],
+      [stopped, true],
+      [`Flow probe_flow failed at node inner (node.execute): ${stopped}`, true],
+    ]);
+    expect(readFileSync(log, "utf8")).not.toContain("LABEL_MARKER");
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
   "a flow tool whose TOOL node's server dies reads only that it stopped, naming the key",
   async () => {
     const file = marker("fake");
@@ -1003,9 +1062,9 @@ test(
       if (body !== null) writeFileSync(command, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
       return mcpServer({ command, args, cwd, env: { TOKEN: secrets.env } });
     };
-    // A server that reads the first request, writes its folder's name, env and args to stderr,
-    // then exits.
-    const loud = 'read -r _; echo "cwd ${PWD##*/} env $TOKEN args $*" >&2; exit 1';
+    // A server that reads the first request, writes its folder's name, env, args and the value
+    // after its second arg's `=` to stderr, then exits.
+    const loud = 'read -r _; echo "cwd ${PWD##*/} env $TOKEN args $* value ${2#*=}" >&2; exit 1';
     const scriptArgs = [secrets.arg, `--token=${secrets.value}`];
     const fakeServer = stdioOptions("--marker", marker("ok"), "--name", secrets.arg, `--name=${secrets.value}`);
     const headers = { "x-secret": `Bearer ${secrets.header}` };
@@ -1039,12 +1098,15 @@ nodes:
     tools: [ok, web, gone, locked, probe_flow]
 output: \${worker.output}
 `);
-    const calls = ["web_echo", "probe_flow", "ok_echo"].map((name, index) => new ToolCallPart({ id: `c${index}`, name, arguments: { text: "hi" } }));
+    const calls = ["web_echo", "probe_flow", "ok_bad_request", "ok_echo"].map(
+      (name, index) => new ToolCallPart({ id: `c${index}`, name, arguments: name === "ok_bad_request" ? {} : { text: "hi" } }),
+    );
     const first = new ScriptedModel([new Response({ message: new Message({ role: "assistant", parts: calls }), finishReason: "tool_calls" })]);
     const hold = (call: { tool: string }) => (call.tool === "ok_echo" ? pending() : undefined);
     try {
-      // An offer (ok, web), two servers that don't start at the agent's start (gone, locked), and
-      // one that doesn't start at a TOOL node inside a flow tool (inner); the gate holds ok_echo.
+      // An offer (ok, web), a call that fails once its server started (ok_bad_request), two servers
+      // that don't start at the agent's start (gone, locked), and one that doesn't start at a TOOL
+      // node inside a flow tool (inner); the gate holds ok_echo.
       expect((await run(flow, tools, gated({ log, models: serving(first) }, hold))).status).toBe("waiting");
       await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
       // The restart's stand-in for ok_echo opens a server that doesn't start.
@@ -1057,6 +1119,7 @@ output: \${worker.output}
       expect(toolResults(model, 0)).toEqual([
         ["hi", false],
         [`Flow probe_flow failed at node step (node.execute): tool 'inner_echo' failed after 2 attempts: attempt 1: ${didntStart("inner")}; attempt 2: ${didntStart("inner")}`, true],
+        ["MCP server 'ok' tool 'bad_request': bad params (code -32602)", true],
         ["MCP server 'ok' didn't start (McpConnectError)", true],
       ]);
       // No model request holds any marker.
@@ -1068,8 +1131,8 @@ output: \${worker.output}
       const text = readFileSync(log, "utf8");
       for (const leaked of Object.values(secrets)) expect(text).not.toContain(leaked);
       expect(text).toContain(join("PATHMARK-gone", "namemark-gone"));
-      expect(text).toContain("cwd CWDMARK-inner env [REDACTED] args [REDACTED] [REDACTED]");
-      expect(text).toContain("cwd CWDMARK-dead env [REDACTED] args [REDACTED] [REDACTED]");
+      expect(text).toContain("cwd CWDMARK-inner env [REDACTED] args [REDACTED] [REDACTED] value [REDACTED]");
+      expect(text).toContain("cwd CWDMARK-dead env [REDACTED] args [REDACTED] [REDACTED] value [REDACTED]");
       const records = withoutHostOnlyFields(log);
       for (const leaked of spec) expect(JSON.stringify(records)).not.toContain(leaked);
       const keys = keysOf(records);

@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { modelText } from "../../src/tools/errors.ts";
+import { isReportedToolError, modelText } from "../../src/tools/errors.ts";
 import {
   McpCallCancelled,
   McpCallInterrupted,
@@ -182,6 +182,70 @@ test(
   },
   SLOW,
 );
+
+test(
+  "a server whose label holds one of its secrets is named by its key, though the scrub changed the label in its errors",
+  async () => {
+    const file = marker();
+    const server = mcpServer({ ...stdioOptions("--marker", file), label: "postgres-mcp", env: { PGUSER: "postgres" } });
+    const down = mcpServer({ command: join(dir, "no-such-command"), label: "postgres-mcp", env: { PGUSER: "postgres" } });
+    const servers = new RunServers(
+      [
+        ["db", server],
+        ["down", down],
+      ],
+      "run-test",
+    );
+    try {
+      const refused = await rejection(new ToolSet({ db: servers.tools("db", [bare("bad_request")]) }).invoke("bad_request", {}));
+      expect(refused.message).toBe("MCP server 'db' tool 'bad_request': bad params (code -32602)");
+      const failed = await rejection(servers.list("down"));
+      expect(failed.message).toStartWith("MCP server 'down' didn't start: ");
+      expect(modelText(failed)).toBe("MCP server 'down' didn't start (McpConnectError)");
+      for (const error of [refused, failed]) expect(`${modelText(error)} ${error.stack}`).not.toContain("-mcp'");
+    } finally {
+      await servers.close();
+    }
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
+  "a server the host closed during the segment fails a stand-in's call and a TOOL node's open as stopped, naming the key",
+  async () => {
+    const file = marker();
+    const server = mcpServer({ ...stdioOptions("--marker", file), label: "LABEL_MARKER" });
+    const servers = new RunServers([["fake", server]], "run-test");
+    try {
+      const tools = new ToolSet({ fake: servers.tools("fake", [ECHO]) });
+      expect(await tools.invoke("echo", { text: "hi" })).toBe("hi");
+      await server.close();
+      const call = await rejection(tools.invoke("echo", { text: "hi" }));
+      // A TOOL node reads the tools of the server `open` gives, and names the key itself.
+      const open = servers.keyed("fake", await rejection(servers.open("fake").then((opened) => opened.tools))) as Error;
+      for (const error of [call, open]) {
+        expect(error).toBeInstanceOf(McpServerClosed);
+        expect(isReportedToolError(error)).toBe(true);
+        expect(error.message).toBe("MCP server 'fake' is not open");
+        expect(modelText(error)).toBe("MCP server 'fake' stopped (McpServerClosed)");
+        expect(error.stack ?? "").not.toContain("LABEL_MARKER");
+      }
+    } finally {
+      await servers.close();
+    }
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test("a renamed error is a real error of its class", () => {
+  const servers = new RunServers([["fake", mcpServer({ command: "/x/LABEL" })]], "run-test");
+  const renamed = servers.keyed("fake", new McpConnectError("MCP server 'LABEL' didn't start: x")) as Error;
+  expect(renamed).toBeInstanceOf(McpConnectError);
+  expect(renamed.message).toBe("MCP server 'fake' didn't start: x");
+  expect(Object.prototype.toString.call(renamed)).toBe("[object Error]");
+});
 
 test(
   "one server under two keys starts once, and each key's use of its failure names that key",

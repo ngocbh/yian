@@ -437,9 +437,10 @@ The file uses the `mcpServers` format other MCP clients use:
   a JSON-RPC error's message. What its process writes goes to the run log only: its stderr, its
   exit status, and why it didn't start or couldn't be reached. The model reads only that the
   server didn't start, stopped or failed to answer.
-- yian scrubs the server's `env` and `headers` values, its `args` (and the value after a flag's
-  `=`) and the `url`'s username, password and query values, each of 8 or more characters, from
-  everything it writes about the server.
+- yian scrubs the server's secrets of 8 or more characters from everything it writes about it:
+  its `env` and `headers` values, the `url`'s username, password and query values, and each of
+  its `args` with a value inside one (after `=`, after a flag, or in a URL). So an arg such as a
+  path or `production` reads `[REDACTED]` in an error, the model's included.
 - MCP needs the optional package `@modelcontextprotocol/client` 2.3.1 installed beside yian.
 
 ### Host tools

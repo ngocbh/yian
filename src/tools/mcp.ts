@@ -24,7 +24,7 @@ import type * as Sdk from "@modelcontextprotocol/client";
 
 import { current } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
-import { scrub } from "../llm/auth.ts";
+import { base64Forms, replaceForms, type SecretForm, secretForms } from "../llm/auth.ts";
 import { encodeBody } from "../llm/body.ts";
 import { parseReceivedJson, receivedBound, scrubError } from "../llm/errors.ts";
 import { LOOPBACK_HOSTS, processWarn, RedirectError, safeFetch, VERSION } from "../platform.ts";
@@ -174,7 +174,8 @@ export class McpTransportError extends McpError {
 /**
  * The MCP server is gone: yian closed it, its process, connection or session ended, or it sent a
  * message over `YIAN_MAX_MCP_MESSAGE_BYTES` or, on stdio, past the received-JSON bounds, which the
- * message then names.
+ * message then names. Also a use of a server that isn't open: it never opened, or its host closed
+ * it, even mid-run (`MCP server '<label>' is not open`).
  *
  * For a stdio server that ended on its own, the message says how: its exit code or signal. A call
  * in flight then also names its tool and ends with the last lines the server wrote to stderr,
@@ -720,8 +721,8 @@ export class McpServer {
    * fails as closed, not as never opened.
    */
   private closeRequested = false;
-  /** The texts scrubbed from every error `open()` and a call throw. */
-  private readonly secrets: readonly string[];
+  /** The forms of its secrets scrubbed from every error `open()` and a call throw. */
+  private readonly secrets: readonly SecretForm[];
   /** How an HTTP server negotiates the protocol era; tests set `"legacy"`. Stdio is always legacy. */
   private mode: "auto" | "legacy" = "auto";
   /** The token of the run in progress that was given the server unopened (`claimForRun`). */
@@ -730,7 +731,7 @@ export class McpServer {
   /** Keep a spec `mcpServer` checked; build a server with `mcpServer`, not this constructor. */
   constructor(spec: McpServerSpec) {
     this.spec = spec;
-    this.secrets = secretsOf(spec);
+    this.secrets = secretFormsOf(spec);
     if (spec.label !== undefined) this.label = spec.label;
     // The text after the last `/`; a command ending in `/` keeps the whole command.
     else if (spec.command !== undefined) this.label = spec.command.split("/").pop() || spec.command;
@@ -789,13 +790,11 @@ export class McpServer {
   /**
    * The server's tools, in the order it listed them, but those its `tools` option drops.
    *
-   * @throws {Error} The server is not open.
+   * @throws {McpServerClosed} The server is not open.
    */
   get tools(): readonly FunctionTool[] {
     const generation = this.generation;
-    if (generation?.owner === undefined || generation.tools === undefined) {
-      throw new Error(`MCP server '${this.label}' is not open`);
-    }
+    if (generation?.owner === undefined || generation.tools === undefined) throw this.notOpenError();
     return generation.tools;
   }
 
@@ -880,7 +879,12 @@ export class McpServer {
   /** Scrub this server's secrets from `error`'s message, stack and causes, in place. */
   private scrubbed<T>(error: T): T {
     if (this.secrets.length === 0) return error;
-    return scrubError(error, (text) => scrub(text, this.secrets));
+    return scrubError(error, (text) => this.scrubbedText(text));
+  }
+
+  /** @internal `text` with this server's secrets scrubbed, as in its errors. */
+  scrubbedText(text: string): string {
+    return replaceForms(text, this.secrets);
   }
 
   /**
@@ -1109,9 +1113,7 @@ export class McpServer {
         generation = await this.reconnect(generation, name, ctx.signal);
         reconnected = true;
       }
-      if (generation?.owner === undefined || generation.client === undefined) {
-        throw new Error(`MCP server '${this.label}' is not open`);
-      }
+      if (generation?.owner === undefined || generation.client === undefined) throw this.notOpenError();
       if (ctx.signal.aborted) throw cancelledError(name);
       // Not sent: only an earlier attempt, which a resume sends again, may have run.
       if (ctx.interrupted.aborted) throw interruptedError(name, ctx.attempt > 1);
@@ -1286,6 +1288,16 @@ export class McpServer {
     return error;
   }
 
+  /**
+   * The error of a use of the server while it isn't open: it never opened, or its host closed it,
+   * perhaps in the middle of a run. A model reads that it stopped.
+   */
+  private notOpenError(): McpServerClosed {
+    const error = new McpServerClosed(`MCP server '${this.label}' is not open`);
+    error[MODEL_TEXT] = `MCP server '${this.label}' stopped (McpServerClosed)`;
+    return error;
+  }
+
   /** The body of `closedError`, which gives the error the text a model reads. */
   private closedDetail(generation?: Generation, tool?: string, detail = false): McpServerClosed {
     if (generation !== undefined) generation.gone = true;
@@ -1405,40 +1417,66 @@ function secondsText(seconds: number): string {
 }
 
 /**
- * The texts scrubbed from a server's errors, each of 8 or more characters: the `headers` values
- * and the token after a value's scheme word (`Bearer abcdefgh` gives `abcdefgh` too, since a
- * server may echo the bare token), the `env` values, the `args` and the value after `=` of a flag
- * (`--token=abcdefgh` gives `abcdefgh` too), and the URL's username, password and query-parameter
- * values, the first two as written and percent-decoded. Shorter ones, like `DEBUG=1`, `-y` or
- * `x-test: v`, would garble messages and are rarely secrets; the default environment's values
- * (`HOME`, `PATH`) never count.
+ * The forms `replaceForms` scrubs from a server's errors, of its secrets of 8 or more characters:
+ * the `env` values, the `headers` values (`tokenSecrets`), and the URL's (`urlSecrets`), in any
+ * letter case; and each of the `args` with the secrets inside it (`argSecrets`), in their own
+ * letter case only, so an arg like `production` leaves `Production` alone. Shorter ones, like
+ * `DEBUG=1`, `-y` or `x-test: v`, would garble messages and are rarely secrets; the default
+ * environment's values (`HOME`, `PATH`) never count.
  */
-function secretsOf(spec: McpServerSpec): string[] {
+function secretFormsOf(spec: McpServerSpec): SecretForm[] {
+  const anyCase = [...Object.values(spec.env ?? {}), ...Object.values(spec.headers ?? {}).flatMap(tokenSecrets)];
+  if (spec.url !== undefined && URL.canParse(spec.url)) anyCase.push(...urlSecrets(new URL(spec.url)));
+  const formsOf = (secrets: readonly string[]) =>
+    [...new Set(secrets)].filter((secret) => secret.length >= 8).flatMap((secret) => [...secretForms(secret), ...base64Forms(secret)]);
+  const exact = formsOf(spec.args.flatMap(argSecrets)).map((form) => ({ ...form, ignoreCase: false }));
+  return [...formsOf(anyCase), ...exact];
+}
+
+/**
+ * `value` and, when it has more than one word, the words after its first: the token after a scheme
+ * word (`Bearer abcdefgh` gives `abcdefgh` too, since a server may echo the bare token), or a
+ * flag's value given in the same arg (`--token abcdefgh`).
+ */
+function tokenSecrets(value: string): string[] {
+  const token = /^\S+\s+(\S.*)$/s.exec(value)?.[1];
+  return token === undefined ? [value] : [value, token];
+}
+
+/** A URL's username and password, as written and percent-decoded, and its query values. */
+function urlSecrets(url: URL): string[] {
   const secrets: string[] = [];
-  for (const value of Object.values(spec.headers ?? {})) {
-    secrets.push(value);
-    const token = /^\S+\s+(\S.*)$/.exec(value)?.[1];
-    if (token !== undefined) secrets.push(token);
-  }
-  secrets.push(...Object.values(spec.env ?? {}));
-  for (const arg of spec.args) {
-    secrets.push(arg);
-    const value = /^-[^=]*=(.+)$/s.exec(arg)?.[1];
-    if (value !== undefined) secrets.push(value);
-  }
-  if (spec.url !== undefined && URL.canParse(spec.url)) {
-    const url = new URL(spec.url);
-    for (const written of [url.username, url.password]) {
-      secrets.push(written);
-      try {
-        secrets.push(decodeURIComponent(written));
-      } catch {
-        // A malformed escape: the text as written is all a server could echo.
-      }
+  for (const written of [url.username, url.password]) {
+    secrets.push(written);
+    try {
+      secrets.push(decodeURIComponent(written));
+    } catch {
+      // A malformed escape: the text as written is all a server could echo.
     }
-    secrets.push(...url.searchParams.values());
   }
-  return secrets.filter((value) => value.length >= 8);
+  return [...secrets, ...url.searchParams.values()];
+}
+
+/**
+ * `arg` and the secrets a server may echo from inside it: the value after its first `=`
+ * (`--token=…`, `API_KEY=…`), without one pair of quotes around it; the value glued to a short
+ * flag (`-t…`); and, of each of these, the words after the first (`tokenSecrets`), also of a
+ * header line's value (`Authorization: Bearer …`), and a URL's (`urlSecrets`).
+ */
+function argSecrets(arg: string): string[] {
+  const texts = [arg];
+  const value = /^[^=]*=(.+)$/s.exec(arg)?.[1];
+  if (value !== undefined) texts.push(/^(["'])(.*)\1$/s.exec(value)?.[2] ?? value);
+  const glued = /^-[A-Za-z](.+)$/s.exec(arg)?.[1];
+  if (glued !== undefined) texts.push(glued);
+  return texts.flatMap((text) => {
+    const header = /^[\w-]+:\s+(\S.*)$/s.exec(text)?.[1];
+    return [
+      ...tokenSecrets(text),
+      ...(header === undefined ? [] : tokenSecrets(header)),
+      ...(URL.canParse(text) ? urlSecrets(new URL(text)) : []),
+    ];
+  });
 }
 
 /** An error's class name. */
@@ -1552,26 +1590,37 @@ export interface ServerToolSpec {
 }
 
 /**
- * Return a copy of `error`, an MCP error that names its server `label`, naming it by the `tools`
- * key `key` instead: where its message, or the text a model reads, begins `MCP server '<label>'`,
- * it begins `MCP server '<key>'`, and so does its stack's first line. The class, the rest of the
- * text and the cause are kept. Any other error, or one that doesn't begin so, is returned as is.
- * `error` itself never changes, since one server under two keys shares one open and its error.
+ * Return a copy of `error`, an MCP error that names its server by one of `names`, each a text
+ * `MCP server '<label>'`, naming it by the `tools` key `key` instead: where its message, or the
+ * text a model reads, begins with one of `names`, it begins `MCP server '<key>'`, and so does its
+ * stack's first line. The class, the rest of the text and the cause are kept. Any other error, or
+ * one that doesn't begin so, is returned as is. `error` itself never changes, since one server
+ * under two keys shares one open and its error.
  */
-function keyedError(error: unknown, label: string, key: string): unknown {
+function keyedError(error: unknown, names: readonly string[], key: string): unknown {
   if (!isMcpError(error)) return error;
-  const before = `MCP server '${label}'`;
   const after = `MCP server ${reprText(key)}`;
-  const renamed = (text: string | null) => (text?.startsWith(before) ? after + text.slice(before.length) : text);
+  const named = (text: string | null) => names.find((name) => text?.startsWith(name));
+  const renamed = (text: string | null) => {
+    const before = named(text);
+    return before === undefined ? text : after + text!.slice(before.length);
+  };
   const message = renamed(error.message)!;
   const model = renamed(ownModelText(error));
   if (message === error.message && model === ownModelText(error)) return error;
-  const copy = Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error)) as McpError;
+  // An error object, as `Error.isError` and `util.inspect` see one, of the error's class.
+  const copy = Object.setPrototypeOf(new Error(), Object.getPrototypeOf(error)) as McpError;
+  Object.defineProperties(copy, Object.getOwnPropertyDescriptors(error));
   // Set as data: Node's `stack` is an accessor that reads the error it was made for.
   const stack = error.stack;
+  const before = named(error.message);
   Object.defineProperties(copy, {
     message: { value: message, writable: true, configurable: true },
-    stack: { value: typeof stack === "string" ? stack.replace(before, () => after) : stack, writable: true, configurable: true },
+    stack: {
+      value: typeof stack === "string" && before !== undefined ? stack.replace(before, () => after) : stack,
+      writable: true,
+      configurable: true,
+    },
   });
   if (model !== null) (copy as unknown as Record<symbol, unknown>)[MODEL_TEXT] = model;
   return copy;
@@ -1712,12 +1761,15 @@ export class RunServers {
 
   /**
    * Return `error`, which a use of the server under `key` met, naming that server by `key`: an MCP
-   * error that names it by its label gives a copy, never changing the error, which a server under
-   * two keys shares. Anything else is returned as is.
+   * error that names it by its label, as written or as the scrub of its secrets left it, gives a
+   * copy, never changing the error, which a server under two keys shares. Anything else is
+   * returned as is.
    */
   keyed(key: string, error: unknown): unknown {
     const server = this.#servers.get(key);
-    return server === undefined ? error : keyedError(error, server.label, key);
+    if (server === undefined) return error;
+    const name = `MCP server '${server.label}'`;
+    return keyedError(error, [name, server.scrubbedText(name)], key);
   }
 
   /** Open `server` under the run's token, as `open` describes, until `stop` aborts. */
@@ -1768,12 +1820,13 @@ export class RunServers {
           } catch (error) {
             throw hostFault(error);
           }
-          // The live server's tools, which its filter narrowed: a tool it drops is never sent.
-          const listed = server.tools.find((tool) => tool.name === name);
-          if (listed === undefined) {
-            throw new McpToolError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`);
-          }
           try {
+            // The live server's tools, which its filter narrowed: a tool it drops is never sent. A
+            // server its host closed has none.
+            const listed = server.tools.find((tool) => tool.name === name);
+            if (listed === undefined) {
+              throw new McpToolError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`);
+            }
             return await listed.execute(args, ctx);
           } catch (error) {
             throw this.keyed(key, error);
@@ -2086,6 +2139,18 @@ function oneDecimal(bytes: number, unit: number): string {
 }
 
 /**
+ * Return a spawn's failure as an `Error` of its message and `code` only: Node and Bun also give it
+ * the command's args (`spawnargs`), which may hold secrets, and `util.inspect` shows them.
+ */
+function spawnFailure(error: unknown): unknown {
+  if (!(error instanceof Error)) return error;
+  const failure = new Error(error.message);
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code !== undefined) (failure as NodeJS.ErrnoException).code = code;
+  return failure;
+}
+
+/**
  * How much of a stdio server's stderr yian keeps, and how many of its last lines a start error, or
  * the error of a call in flight when the server ends, shows.
  */
@@ -2173,6 +2238,8 @@ export class StdioTransport {
   private pending: Buffer[] = [];
   private pendingBytes = 0;
   private stderrText = "";
+  /** Whether keeping only the last of stderr cut its first line, which the tail then leaves out. */
+  private stderrCut = false;
   private stdoutEnded = false;
   private stderrEnded = false;
   private exited = false;
@@ -2218,11 +2285,15 @@ export class StdioTransport {
     return "closed its stdout";
   }
 
-  /** The last lines the server wrote to stderr, as an error message suffix, or `""`. */
+  /**
+   * The last lines the server wrote to stderr, as an error message suffix, or `""`. A line the keep
+   * cut is left out, so the end of a secret the scrub can no longer match never shows.
+   */
   stderrTail(): string {
-    if (this.stderrText === "") return "";
     const lines = this.stderrText.split(/\r\n|\r|\n/);
+    if (this.stderrCut) lines.shift();
     if (lines[lines.length - 1] === "") lines.pop();
+    if (lines.length === 0) return "";
     return "\nserver stderr:\n" + lines.slice(-STDERR_LINES).join("\n");
   }
 
@@ -2245,7 +2316,7 @@ export class StdioTransport {
       } catch (error) {
         // Bun may throw here where Node emits `error`.
         this.closed = true;
-        reject(error);
+        reject(spawnFailure(error));
         return;
       }
       this.child = child;
@@ -2259,7 +2330,7 @@ export class StdioTransport {
         if (spawned) this.report(error);
         else {
           this.closed = true;
-          reject(error);
+          reject(spawnFailure(error));
         }
       });
       child.once("exit", (code, signal) => {
@@ -2283,7 +2354,14 @@ export class StdioTransport {
       child.stderr!.on("error", () => {});
       child.stderr!.setEncoding("utf8");
       child.stderr!.on("data", (text: string) => {
-        this.stderrText = (this.stderrText + text).slice(-STDERR_KEEP_CHARS);
+        const all = this.stderrText + text;
+        if (all.length <= STDERR_KEEP_CHARS) {
+          this.stderrText = all;
+          return;
+        }
+        const cut = all.length - STDERR_KEEP_CHARS;
+        this.stderrText = all.slice(cut);
+        this.stderrCut = !/[\r\n]/.test(all[cut - 1]!);
       });
       child.stderr!.once("close", () => {
         this.stderrEnded = true;

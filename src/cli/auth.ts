@@ -750,9 +750,9 @@ export async function modelAnswers(
  * Read a provider's key, endpoint, and model, check the model, and save the login.
  *
  * A model in the listing of the endpoint saved with the login (`signInEndpoint`) is accepted as is.
- * Any other model, and every Azure deployment, must answer one short prompt. vLLM's key is optional unless `apiKeyEnv` names its variable or headers are given, since
- * headers are sent only beside a key. The listing and the reply check send the headers, which are
- * saved with the key.
+ * Any other model, and every Azure deployment, must answer one short prompt. vLLM's key is optional
+ * unless `apiKeyEnv` names its variable or headers are given, since headers are sent only beside a
+ * key. The listing and the reply check send the headers, which are saved with the key.
  *
  * @throws {AuthError} A value is missing or invalid, or the model did not answer.
  */
@@ -1305,10 +1305,11 @@ export interface LoginModel {
 }
 
 /**
- * The models the saved logins of `io.env`'s store offer, for `yian chat`'s `/model`: for each
- * login a run uses (each provider's default), in the store's order, its saved model, then the
- * others its listing gives (an openai subscription's, or its own endpoint's). A login whose listing fails, or that has none (azure), offers its saved
- * model only, and `failed` names its provider. Each listing gets `timeout` seconds.
+ * The models the saved logins of `io.env`'s store offer, for `yian chat`'s `/model`: for each login a
+ * run uses (each provider's default), in the store's order, its saved model, then the others its
+ * listing gives (an openai subscription's, or its own endpoint's). A login whose listing fails, or
+ * that has none (azure), offers its saved model only, and `failed` names its provider. Each listing
+ * gets `timeout` seconds.
  */
 export async function loginModels(
   io: CliIo,

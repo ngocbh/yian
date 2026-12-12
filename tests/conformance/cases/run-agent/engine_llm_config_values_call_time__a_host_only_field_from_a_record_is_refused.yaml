@@ -19,7 +19,7 @@ expect:
       frames:
       - label: flow.yaml
         range: [8, 17, 8, 33]
-      message: 'node ''chat'' llm_config.base_url: credentials and where they are sent stay with the host or yian auth'
+      message: 'node ''chat'' llm_config.base_url: credentials and where they are sent come from `yian auth` or the run''s environment'
       node: chat
   trace:
   - - run_started
@@ -65,7 +65,7 @@ expect:
         frames:
         - label: flow.yaml
           range: [8, 17, 8, 33]
-        message: 'node ''chat'' llm_config.base_url: credentials and where they are sent stay with the host or yian auth'
+        message: 'node ''chat'' llm_config.base_url: credentials and where they are sent come from `yian auth` or the run''s environment'
         node: chat
   events:
   - [RunStarted]
@@ -92,7 +92,7 @@ expect:
         frames:
         - label: flow.yaml
           range: [8, 17, 8, 33]
-        message: 'node ''chat'' llm_config.base_url: credentials and where they are sent stay with the host or yian auth'
+        message: 'node ''chat'' llm_config.base_url: credentials and where they are sent come from `yian auth` or the run''s environment'
         node: chat
   - - RunFailed
     - failure:
@@ -100,5 +100,5 @@ expect:
         frames:
         - label: flow.yaml
           range: [8, 17, 8, 33]
-        message: 'node ''chat'' llm_config.base_url: credentials and where they are sent stay with the host or yian auth'
+        message: 'node ''chat'' llm_config.base_url: credentials and where they are sent come from `yian auth` or the run''s environment'
         node: chat

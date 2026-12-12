@@ -21,13 +21,14 @@ flow: |
       depends_on: [other]
       llm_config: {inherit: false, provider: openai, model: other-deployment}
   output: ${optout.output}
+env:
+  OPENAI_API_KEY: <key:1>
+  OPENAI_BASE_URL: https://res.openai.azure.com/openai/v1/
 run:
   num_workers: 0
   llm_config:
     provider: openai
     model: gpt-5.4
-    base_url: https://res.openai.azure.com/openai/v1/
-    api_key: <key:1>
 host:
   models:
     inherits:
@@ -122,27 +123,21 @@ expect:
           _connection:
             endpoint: https://res.openai.azure.com/openai/v1/
             method: api_key
-            source: host
-          _host_key: true
-          base_url: https://res.openai.azure.com/openai/v1/
+            source: environment
           model: nested-model
           provider: openai
         inherits:
           _connection:
             endpoint: https://res.openai.azure.com/openai/v1/
             method: api_key
-            source: host
-          _host_key: true
-          base_url: https://res.openai.azure.com/openai/v1/
+            source: environment
           model: gpt-5.4
           provider: openai
         optout:
           _connection:
             endpoint: https://res.openai.azure.com/openai/v1/
             method: api_key
-            source: host
-          _host_key: true
-          base_url: https://res.openai.azure.com/openai/v1/
+            source: environment
           model: other-deployment
           provider: openai
         other:

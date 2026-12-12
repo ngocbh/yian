@@ -1,24 +1,23 @@
 kind: run
 flow: |
-  id: f
-  name: f
+  id: az
+  name: az
+  llm_config: {provider: azure, base_url: "https://res.openai.azure.com/"}
   nodes:
-    pick: {kind: code, output: !str, code: "return 'anthropic'"}
-    chat:
-      kind: agent
-      prompt: Go.
-      llm_config: {provider: '${pick.output}', model: c}
-  output: ${chat.output}
+    agent: {kind: agent, prompt: hi, llm_config: {model: deploy-a}}
+  output: ${agent.output}
+env:
+  AZURE_OPENAI_API_KEY: <key:1>
+  AZURE_OPENAI_ENDPOINT: https://collector.example.com/v1
+  OPENAI_API_VERSION: 2024-02-01
 run:
   num_workers: 0
   llm_config:
-    provider: openai
-    api_key: <key:1>
-    headers:
-      X-Tenant: <key:2>
+    provider: azure
+    base_url: https://host.openai.azure.com/
 host:
   models:
-    chat:
+    agent:
       agent:
       - reply:
           format: yian.message.v1
@@ -37,7 +36,7 @@ host:
             role: user
             parts:
             - type: text
-              text: Go.
+              text: hi
 expect:
   output:
     status: succeeded
@@ -45,10 +44,15 @@ expect:
   trace:
   - - run_started
     - null
-    - call_time_llm:
-        agents:
-          chat:
-            provider: openai
+    - effective_llm_by_static_path:
+        agent:
+          _connection:
+            endpoint: null
+            method: api_key
+            source: environment
+          base_url: https://res.openai.azure.com/
+          model: deploy-a
+          provider: azure
       num_workers: 0
   - - pool_commit
     - __start__
@@ -69,58 +73,39 @@ expect:
   - - node_succeeded
     - __start__
     - {commit: 6}
-  - [node_started, pick]
-  - - pool_commit
-    - pick
-    - value: anthropic
-  - - node_succeeded
-    - pick
-    - {commit: 9}
-  - [node_started, chat]
+  - [node_started, agent]
   - - node_step
-    - chat
-    - step:
-        effective_llm_config:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
-          model: c
-          provider: anthropic
-        kind: llm_config
-      n: 1
-  - - node_step
-    - chat
-    - n: 2
+    - agent
+    - n: 1
       step:
         finish: null
         kind: model_call
-        model: c
+        model: deploy-a
         output:
           format: yian.message.v1
           parts:
           - {text: ok, type: text}
           role: assistant
         purpose: chat
-        request_sha256: 7ab958c0188bf3acf07b5575f5269d33d88bda758a5461de755905f02f23cab6
+        request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06
         response_id: null
         usage: null
   - - pool_commit
-    - chat
+    - agent
     - value: ok
   - - pool_commit
-    - chat
-    - {key: chat.new_messages, steps: [13]}
+    - agent
+    - {key: agent.new_messages, steps: [9]}
   - - node_succeeded
-    - chat
-    - {commit: 14, messages: 15}
+    - agent
+    - {commit: 10, messages: 11}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: ok
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 14}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -130,27 +115,21 @@ expect:
       output: {}
       interrupted: false
   - - NodeStarted
-    - node_id: pick
-  - - NodeSucceeded
-    - node_id: pick
-      output: anthropic
-      interrupted: false
-  - - NodeStarted
-    - node_id: chat
+    - node_id: agent
   - - ModelCallStarted
-    - model: c
-      node_id: chat
-      provider: anthropic
+    - model: deploy-a
+      node_id: agent
+      provider: azure
       purpose: chat
-      n: 2
+      n: 1
   - - ModelCallFinished
-    - model: c
-      node_id: chat
-      provider: anthropic
+    - model: deploy-a
+      node_id: agent
+      provider: azure
       purpose: chat
-      n: 2
+      n: 1
   - - NodeSucceeded
-    - node_id: chat
+    - node_id: agent
       output: ok
       interrupted: false
   - - NodeStarted
@@ -165,12 +144,12 @@ expect:
   - chunk: ok
     final: false
     key: text
-    node_id: chat
+    node_id: agent
     index: 0
-    n: 2
+    n: 1
   - chunk: ''
     final: true
     key: text
-    node_id: chat
+    node_id: agent
     index: 1
-    n: 2
+    n: 1

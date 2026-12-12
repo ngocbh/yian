@@ -244,7 +244,7 @@ const ALL_EXPECT_KEYS: ReadonlySet<string> = new Set(
 const RUN_KEYS: ReadonlySet<string> = new Set([
   "run_id", "num_workers", "llm_config", "context",
 ]);
-const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "api_key", "headers", "context", "memory", "gate"]);
+const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate"]);
 // Host keys the format reserves and this runner doesn't support yet.
 const RESERVED_HOST_KEYS: readonly string[] = ["skills"];
 const HOST_KEYS: ReadonlySet<string> = new Set([
@@ -268,7 +268,7 @@ const TEXT_KEYS: ReadonlySet<string> = new Set([
   "flow", "other", "files", "stdin", "read", "http",
 ]);
 const SECRET_KEYS: ReadonlySet<string> = new Set([
-  "run", "resume", "env", "host", "stdin", "http",
+  "run", "env", "host", "stdin", "http",
 ]);
 const SECRET = /<key:([0-9]+)>/g;
 const ENV_SUFFIXES: readonly string[] = ["_API_KEY", "_BASE_URL", "_ENDPOINT", "_API_VERSION"];
@@ -1719,8 +1719,6 @@ const RUN_OPTIONS: Readonly<Record<string, keyof RunFlowOptions>> = {
 /** The `advance` option each `resume` key sets. */
 const RESUME_OPTIONS: Readonly<Record<string, keyof AdvanceOptions>> = {
   num_workers: "numWorkers",
-  api_key: "apiKey",
-  headers: "headers",
   context: "context",
 };
 
@@ -2883,15 +2881,10 @@ function cut(connection: Case): Case {
 
 /**
  * Return an agent's LLM config projected to the trace: its `llm_config` fields (keys not
- * starting with `_`), `_header_names` and `_host_key` stay, and its `_connection` is cut; any
- * other `_` key is dropped.
+ * starting with `_`) stay, and its `_connection` is cut; any other `_` key is dropped.
  */
 function llm(config: Case): Case {
-  const kept = Object.fromEntries(
-    Object.entries(config).filter(
-      ([key]) => !key.startsWith("_") || key === "_header_names" || key === "_host_key",
-    ),
-  );
+  const kept = Object.fromEntries(Object.entries(config).filter(([key]) => !key.startsWith("_")));
   const connection = get(config, "_connection") ?? null;
   if (connection !== null) kept["_connection"] = cut(connection as Case);
   return kept;
@@ -4396,13 +4389,9 @@ export async function crashSweep(
     let resumed: RunResult;
     let undelivered: Case[];
     try {
-      // The cut run's `context`, host key and header values, which the log doesn't hold, as a
-      // `resume` case passes them again.
+      // The cut run's `context`, which the log doesn't hold, as a `resume` case passes it again.
       const context = args.context === undefined ? {} : { context: args.context };
-      const { api_key: apiKey, headers } = (args.llmConfig ?? {}) as Pick<AdvanceOptions, "headers"> & {
-        api_key?: string;
-      };
-      const step = () => advance({ ...advanceArgs, ...hooks, ...context, apiKey, headers, ...memory() });
+      const step = () => advance({ ...advanceArgs, ...hooks, ...context, ...memory() });
       // The items the cut log lacks, by the uncut run's record counts; an item naming a call the
       // resume closed is skipped. The rest of a wait the cut log holds is delivered before it moves.
       const rest = items.slice(sizes.filter((size) => size <= k + 1).length);

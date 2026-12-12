@@ -81,7 +81,7 @@ Every case runs in a new temporary directory, the *case directory*:
   `value`, `values` and `item`. yian takes `inputs`, a tool result and an answer through host
   intake, as it takes any host's, so a whole float reaches it as an int: `2.0` is the int `2`
   (`2.5` stays a float).
-- **Secrets** are written as `<key:N>` (N a number) in `run`, `resume`, `env`, `host`, `stdin` and
+- **Secrets** are written as `<key:N>` (N a number) in `run`, `env`, `host`, `stdin` and
   `http`. The runner replaces each with the text `sk-conformance-N` and fails the case
   if one appears in the trace, events, stream, tool calls, output, the raised error's message,
   stdout, stderr or a run log file.
@@ -121,7 +121,7 @@ runner always gives the run a log file in the case directory, and projects it to
 |---|---|---|
 | `run_id` | the run id | yian makes one (a placeholder in expectations) |
 | `num_workers` | the worker bound; `0` is serial | yian's default, 8 |
-| `llm_config` | the run's `llm_config` layer (its `headers` included) | none |
+| `llm_config` | the run's `llm_config` layer | none |
 | `context` | `present`: tools get a host context object | none |
 
 `expect.output` is `{status: succeeded, output: <value>}`, the output in data form (a file as
@@ -144,10 +144,9 @@ abandoned, and the runner checks that the cut happened. The cut still runs the r
 first run run to its end (a first run that raises fails the case), so the resume is a finished
 run's, read-only. With `host.stop`, the first run must reject with the stop, and the resume
 continues the stopped run. Then the flow is resumed from the log with the `resume` arguments
-`num_workers` (absent: the recorded value), `api_key`, `headers`, `context` (`context` as in
-`run`), `memory` (below) and `gate`: `gate: null` resumes without the hook `host.gate` gave the
-first run, and scripts as `host.gate`'s (labelled `resume.gate.<tool>`) give the resume a hook of
-its own. The expectations are for the resumed run: its output, the trace of
+`num_workers` (absent: the recorded value), `context` (as in `run`), `memory` (below) and `gate`:
+`gate: null` resumes without the hook `host.gate` gave the first run, and scripts as `host.gate`'s
+(labelled `resume.gate.<tool>`) give the resume a hook of its own. The expectations are for the resumed run: its output, the trace of
 the whole log, the events and stream of the resume call, `tool_calls` and `gate_calls` over both
 runs, the memory folders after the resume, and `memory_drift`, the inputs, in order, whose memory
 the resume call reports moved while the run was down (`RunResult.memoryDrift`).
@@ -657,9 +656,8 @@ For example:
   rewritten, except by placeholders.
 - An agent's LLM config (each value of `run_started.effective_llm_by_static_path` and of
   `run_started.call_time_llm.agents`, and the config of an `effective_llm_config` step) keeps its
-  `llm_config` fields (keys not starting with `_`), `_header_names`, `_host_key`, and `_connection`
-  cut to `method`, `source` and `endpoint` (key hashes and store paths are dropped); any other `_`
-  key is dropped.
+  `llm_config` fields (keys not starting with `_`), and `_connection` cut to `method`, `source` and
+  `endpoint` (key hashes and store paths are dropped); any other `_` key is dropped.
 - `call_time_llm` keeps only `agents`: its `selection` is dropped, because its fields are
   internal and its effect is recorded in each call-time agent's `effective_llm_config` step.
 - A step shows its `n` and every field as written, its `kind` included: a TOOL's
@@ -734,10 +732,9 @@ withdraws of them after a `run_stopped` until a `run_resumed`,
 `inspectRun` agreeing with a replay, a finished log resumed read-only).
 `--crash-sweep` also cuts each serial `run` case that expects `output`, isn't `pending`, and has no
 `host.stop`, no `host.sends` item sent at a point or while down (`after`, `down`), and no `held`
-memory after every record but the last, resumes it (passing the
-run's `context`, `llm_config.api_key` and `llm_config.headers` again), and checks the invariants,
-plus the output and node outcomes when the case has no `host.human` or `host.jitter` and its tool
-scripts only return. What a run took from the host scripts after the cut (tool results, model
+memory after every record but the last, resumes it (passing the run's `context` again), and checks
+the invariants, plus the output and node outcomes when the case has no `host.human` or
+`host.jitter` and its tool scripts only return. What a run took from the host scripts after the cut (tool results, model
 replies, backoff draws) goes back; what it took before stays taken, since the resume replays the
 steps that hold it (an AGENT replays its recorded model calls and tool results rather than making
 them again). A resume adds records, so in those outcomes a success's `commit` is compared by the

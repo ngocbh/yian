@@ -1,5 +1,5 @@
 kind: cli
-stdin: '{"provider": "openai", "api_key": "<key:1>", "base_url": "http://example.com/v1"}'
+stdin: '{"provider": "azure", "base_url": "http://example.com/"}'
 args: [config, check, --json]
 expect:
   exit: 1

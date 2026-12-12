@@ -9,7 +9,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: 'node ''agent'': llm_config.organization goes wherever the host''s api_key is sent; pass it with that key in the run''s llm_config, or save it with the login by `yian auth`, not in a flow file'
+      message: 'node ''agent'': llm_config.organization is not accepted: save it with the provider''s login by `yian auth`'
       frames:
       - label: flow.yaml
         range: [4, 81, 4, 88]

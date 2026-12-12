@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
+import { PROVIDER_API_KEY_ENV } from "../../src/llm_clients/api_key_env.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
@@ -60,7 +61,8 @@ const OTHER_CASES: Record<string, Case> = {
   ollama: { model: "qwen3", block: { options: { num_ctx: 8192, temperature: 0.2 }, keep_alive: "5m" } },
 };
 
-// Each test's environment: a private, empty store and the Azure API version.
+// Each test's environment: a private, empty store, the Azure API version and a test key in every
+// provider's key variable.
 let home: string;
 let vars: Map<string, string>;
 const env: Env = (name) => vars.get(name);
@@ -71,6 +73,7 @@ beforeEach(() => {
     ["YIAN_AUTH_FILE", join(home, "auth.json")],
     ["OPENAI_API_VERSION", "2025-03-01-preview"],
   ]);
+  for (const variable of Object.values(PROVIDER_API_KEY_ENV)) if (variable !== null) vars.set(variable, "sk-test");
 });
 
 afterEach(() => {
@@ -98,9 +101,9 @@ function recorder(): { requests: Sent[]; send: Send } {
 
 const HI = new Request({ messages: [new Message({ role: "user", parts: [new TextPart("hi")] })] });
 
-/** Return the config for `provider` with a test key and, when given, its block. */
+/** Return the config for `provider` with, when given, its block. */
 function config(provider: string, model: string, block?: Record<string, unknown>, fields: Record<string, unknown> = {}) {
-  const built: Record<string, unknown> = { provider, model, api_key: "sk-test", ...fields };
+  const built: Record<string, unknown> = { provider, model, ...fields };
   if (block !== undefined) built[provider] = block;
   return built;
 }

@@ -138,8 +138,6 @@ test("always sent variables", () => {
   vars.set("AZURE_OPENAI_AD_TOKEN", "ad-token-secret");
   const azure = resolved("azure", "dep", { base_url: AZURE_URL });
   expect(new Set(listed(azure))).toEqual(new Set(["sk-env-azure", "ad-token-secret"]));
-  const hosted = { provider: "azure", model: "dep", base_url: AZURE_URL, api_key: "sk-host" };
-  expect(new Set(listed(hosted))).toEqual(new Set(["sk-host", "ad-token-secret"]));
 
   // yian's Anthropic client never sends ANTHROPIC_AUTH_TOKEN.
   vars.set("ANTHROPIC_API_KEY", "sk-env-anthropic");
@@ -147,12 +145,22 @@ test("always sent variables", () => {
   expect(listed(resolved("anthropic", "claude-x"))).toEqual(["sk-env-anthropic"]);
 });
 
+test("a host azure key is listed beside the AD token", () => {
+  vars.set("AZURE_OPENAI_API_KEY", "sk-env-azure");
+  vars.set("AZURE_OPENAI_AD_TOKEN", "ad-token-secret");
+  const hosted = { provider: "azure", model: "dep", base_url: AZURE_URL, api_key: "sk-host" };
+  expect(new Set(listed(hosted))).toEqual(new Set(["sk-host", "ad-token-secret"]));
+});
+
 test("environment header values are not listed", () => {
   // The clients drop SDK header variables, so their values are never sent.
   vars.set("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer custom-secret");
   vars.set("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer custom-secret");
+  const keys: Record<string, string> = { openai: "sk-env-openai", anthropic: "sk-env-anthropic" };
+  vars.set("OPENAI_API_KEY", keys["openai"]!);
+  vars.set("ANTHROPIC_API_KEY", keys["anthropic"]!);
   for (const provider of ["openai", "anthropic"]) {
-    expect(listed({ provider, model: "m", api_key: "sk-host" })).toEqual(["sk-host"]);
+    expect(listed({ provider, model: "m" })).toEqual([keys[provider]!]);
   }
 });
 
@@ -298,33 +306,30 @@ test("a host key never lists the saved header values", async () => {
   expect(listed({ provider: "anthropic", model: "c", api_key: "sk-host" })).toEqual(["sk-host"]);
 });
 
-test("a short header value is removed through redactKeys", () => {
-  const config = {
-    provider: "deepseek",
-    model: "m",
-    api_key: "sk-host-sentinel-zqxw",
-    headers: { "X-Env": "prod" },
-  };
+/** Save a deepseek login whose `X-Env` header is the short value `prod`, and return its config. */
+async function shortHeaderLogin(): Promise<AgentConfig> {
+  await authStore().save("deepseek", new ApiKeyCredentials("sk-saved-sentinel-zqxw", { "X-Env": "prod" }), "m");
+  return { provider: "deepseek", model: "m" };
+}
+
+test("a short header value is removed through redactKeys", async () => {
+  const config = await shortHeaderLogin();
   expect(redactKeys("gateway rejected X-Env=prod for tenant prod-eu", listed(config))).toBe(
     "gateway rejected X-Env=[REDACTED] for tenant [REDACTED]-eu",
   );
 });
 
-test("a short header value is removed from a ProviderError", () => {
-  const config = {
-    provider: "deepseek",
-    model: "m",
-    api_key: "sk-host-sentinel-zqxw",
-    headers: { "X-Env": "prod" },
-  };
+test("a short header value is removed from a ProviderError", async () => {
+  const config = await shortHeaderLogin();
   const error = new ProviderError("auth", "gateway rejected X-Env=prod for tenant prod-eu");
   scrubCallCredentials(error, config, { env });
   expect(error.message).toBe("gateway rejected X-Env=[REDACTED] for tenant [REDACTED]-eu");
 });
 
 test("a sent credential is removed with the listed ones", () => {
-  const config = { provider: "deepseek", model: "m", api_key: "sk-host-sentinel-zqxw" };
-  const error = new Error("rejected sk-host-sentinel-zqxw and route-token-sentinel");
+  vars.set("DEEPSEEK_API_KEY", "sk-env-sentinel-zqxw");
+  const config = { provider: "deepseek", model: "m" };
+  const error = new Error("rejected sk-env-sentinel-zqxw and route-token-sentinel");
   scrubCallCredentials(error, config, { env, sent: ["route-token-sentinel"] });
   expect(error.message).toBe("rejected [REDACTED] and [REDACTED]");
 });
@@ -357,9 +362,10 @@ describe("scrubbing with a garbage config never throws", () => {
     };
     expect(scrubCallCredentials(error, config, { env, sent: broken })).toBe(error);
     // A throwing sent still leaves the config's own credentials scrubbed.
-    const host = { provider: "vllm", model: "m", api_key: "sk-host-sentinel-zqxw" };
-    const fresh = new Error("rejected sk-host-sentinel-zqxw");
-    expect(scrubCallCredentials(fresh, host, { env, sent: broken })).toBe(fresh);
+    vars.set("VLLM_API_KEY", "sk-env-sentinel-zqxw");
+    const keyed = { provider: "vllm", model: "m" };
+    const fresh = new Error("rejected sk-env-sentinel-zqxw");
+    expect(scrubCallCredentials(fresh, keyed, { env, sent: broken })).toBe(fresh);
     expect(fresh.message).toBe("rejected [REDACTED]");
   });
 });

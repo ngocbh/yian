@@ -504,8 +504,8 @@ interface RouteCase {
 const ROUTE_CASES: RouteCase[] = [
   {
     name: "openai key",
-    config: { provider: "openai", model: "gpt-5.5", api_key: "test-openai-key" },
-    env: {},
+    config: { provider: "openai", model: "gpt-5.5" },
+    env: { OPENAI_API_KEY: "test-openai-key" },
     url: "https://api.openai.com/v1/responses",
     credential: { authorization: "Bearer test-openai-key" },
     reply: RESPONSES_OK,
@@ -535,8 +535,8 @@ const ROUTE_CASES: RouteCase[] = [
   },
   {
     name: "azure",
-    config: { provider: "azure", model: "my-deploy", base_url: "https://res.openai.azure.com/", api_key: "test-azure-key" },
-    env: { OPENAI_API_VERSION: "2025-03-01-preview" },
+    config: { provider: "azure", model: "my-deploy", base_url: "https://res.openai.azure.com/" },
+    env: { AZURE_OPENAI_API_KEY: "test-azure-key", OPENAI_API_VERSION: "2025-03-01-preview" },
     url: "https://res.openai.azure.com/openai/deployments/my-deploy/chat/completions?api-version=2025-03-01-preview",
     credential: { "api-key": "test-azure-key" },
     reply: CHAT_OK,

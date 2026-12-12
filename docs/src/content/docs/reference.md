@@ -159,7 +159,7 @@ yian reads these variables:
 |---|---|
 | `YIAN_<NAME>` | Changes one default or limit; there is one per row of the [table above](#all-defaults-and-limits) |
 | `YIAN_DEFAULT_PROVIDER` | The provider for agents that set none, ahead of the saved default login |
-| `YIAN_DEFAULT_CONNECTION` | The name of the saved login for agents that set no provider, ahead of the saved default. It must be its provider's default. `YIAN_DEFAULT_PROVIDER` wins over it |
+| `YIAN_DEFAULT_CONNECTION` | The login for agents that set no provider, ahead of the saved default: a saved login's name, or `env:<VAR>` for a key variable, `OLLAMA_BASE_URL` or `VLLM_BASE_URL`, such as `env:ANTHROPIC_API_KEY`. It must be the one its provider's agents use: the provider's default login, or the variable when no login is saved. `YIAN_DEFAULT_PROVIDER` wins over it |
 | `YIAN_DEFAULT_MODEL` | The model for agents that set none, ahead of the saved login's model. Ignored unless a default provider is set |
 | `YIAN_DEFAULT_EMBEDDING` | The embedding model, as `provider/model`, a new VectorDB memory is made with when `yian run` gets no `--embedding`, ahead of the one `yian config embedding` saved |
 | `YIAN_AUTH_FILE` | The saved-logins file to use (see [Files and folders](#files-and-folders)) |

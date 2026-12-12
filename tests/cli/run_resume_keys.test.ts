@@ -369,7 +369,7 @@ test.each([
   expect(result.output).toContain(`Credential storage at ${auth} ${problem}`);
   // A login saved in a new file gets another id, which the resume refuses.
   expect(result.output).toContain(
-    "After signing in again, start a new run: this one needs the login it started with",
+    "This run resumes only on the login it started with, from a restored file; after signing in again, start a new run",
   );
   expect(result.output).not.toContain("Resume again");
   expect(readFileSync(log)).toEqual(before);

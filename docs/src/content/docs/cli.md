@@ -855,5 +855,5 @@ Any other exit prints no document; treat it as an internal error.
 | A model setting is refused | Check the layer with `yian config check` before you pass it to a run |
 | A skill isn't found | `yian skills check DIR` shows why it doesn't load |
 | A resume names a `YIAN_*` variable | Set or unset it as the message says, then resume again |
-| `Credential storage at F is malformed` | Restore F from a backup, or delete its logins with `yian auth --remove --auth-file F` and log in again. A run that used F resumes only after a restore |
+| `Credential storage at F is malformed` | Restore F from a backup, or delete its logins with `yian auth --remove --auth-file F` and log in again. An unfinished run that used F resumes only once F is restored; after logging in again, start a new one |
 | `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian auth --remove --auth-file F` and log in again. An unfinished run that used F can't be resumed: start a new one |

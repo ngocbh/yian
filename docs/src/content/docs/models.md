@@ -65,7 +65,8 @@ first value set in this order:
 1. the agent's own `llm_config:`;
 2. the enclosing flow's top-level `llm_config:`, then each parent flow's, outward;
 3. `yian run --provider/--model`, or the `llm_config` a host passes to the run;
-4. the provider: `YIAN_DEFAULT_PROVIDER`, else the saved default;
+4. the provider: `YIAN_DEFAULT_PROVIDER`, else that of the login `YIAN_DEFAULT_CONNECTION` names, else
+   the saved default;
 5. the model: `YIAN_DEFAULT_MODEL` for the default provider only, else the provider's saved model.
 
 <!-- yian-test {"replies": ["Ship it.", "Approved."]} -->
@@ -264,5 +265,9 @@ A run records which login each agent used, never the key. Saving that login agai
 new header values or another model keeps it, and so does signing in again to the same ChatGPT
 account: an unfinished run resumes with what is saved now. If you remove the login, or save it with
 another endpoint, organization, project, ChatGPT account or other header names, the resume fails and
-names `yian auth PROVIDER`, rather than switching accounts silently. Until then, a run keeps using
-an API key it has read; on a subscription it fails at its next model call.
+names `yian auth PROVIDER`. Until then, a run keeps using an API key it has read; on a subscription it
+fails at its next model call.
+
+yian can't tell a new API key from another account's, so `yian auth PROVIDER` says when the key or a
+header value changed. For another account, remove the login before you save it, so no unfinished run
+switches to it.

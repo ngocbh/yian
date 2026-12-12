@@ -604,11 +604,6 @@ describe("a provider's saved connection this yian can't use is refused, never re
     const { requests, send } = recorder();
     const error = await rejected(ask({ provider, model: "m", ...(provider === "azure" && { base_url: azure }) }, send));
     expect([error.message, requests]).toEqual([message, []]);
-    // As the store's default, too.
-    vars.delete("YIAN_DEFAULT_PROVIDER");
-    expect(rangeError(() => connectionSnapshot({ env })).message).toStartWith(
-      `The default connection '${provider}' is missing, or this yian can't use it`,
-    );
   });
 
   test("one saved under another provider's default is refused", async () => {
@@ -648,7 +643,7 @@ test("the snapshot records keyless connections and skips unsupported providers",
   for (const value of [undefined, ""]) {
     if (value === undefined) vars.delete("YIAN_DEFAULT_PROVIDER");
     else vars.set("YIAN_DEFAULT_PROVIDER", value);
-    expect(rangeError(() => connectionSnapshot({ env })).message).toBe(
+    expect(connectionSnapshot({ env }).defaultError).toBe(
       "The default connection 'claude' is missing, or this yian can't use it; choose another with " +
         "'yian auth <name> --default'",
     );
@@ -700,23 +695,57 @@ describe("the default connection", () => {
     expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "google", model: "m-lab" });
     vars.set("YIAN_DEFAULT_PROVIDER", "Anthropic");
     expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "m-work" });
-    vars.delete("YIAN_DEFAULT_PROVIDER");
-    vars.set("YIAN_DEFAULT_CONNECTION", "gone");
-    expect(rangeError(() => connectionSnapshot({ env })).message).toStartWith("The default connection 'gone' is missing");
-    vars.set("YIAN_DEFAULT_CONNECTION", "sk-DO-NOT-ECHO");
-    expect(rangeError(() => connectionSnapshot({ env })).message).not.toContain("DO-NOT-ECHO");
   });
+
+  /** What `resolveModelConfig` says when nothing sets a provider. */
+  const refusal = () => rangeError(() => resolveModelConfig({ model: "m" }, { env })).message;
 
   test("one that isn't its provider's default is refused, as a run records one connection per provider", async () => {
     await add("work", "anthropic");
     await add("other", "anthropic");
     await authStore().setDefault("other", { providerOnly: true });
-    expect(rangeError(() => connectionSnapshot({ env })).message).toBe(
+    expect(refusal()).toBe(
       "The default connection 'work' isn't the default of its provider anthropic, 'other'; make one connection " +
         "both with 'yian auth <name> --default'",
     );
+    // Whatever sets a provider needs no default.
+    expect(resolveModelConfig({ provider: "anthropic" }, { env })["model"]).toBe("m-other");
     vars.set("YIAN_DEFAULT_CONNECTION", "other");
     expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "m-other" });
+  });
+
+  const MISSING = "is missing, or this yian can't use it; set it to a login 'yian auth' lists, or unset it";
+  const NOT_DEFAULT = "isn't the default of its provider anthropic, 'other'";
+  test.each<[string, string]>([
+    ["gone", `YIAN_DEFAULT_CONNECTION='gone' ${MISSING}`],
+    ["env:XAI_API_KEY", `YIAN_DEFAULT_CONNECTION='env:XAI_API_KEY' ${MISSING}`],
+    ["work", `YIAN_DEFAULT_CONNECTION='work' ${NOT_DEFAULT}; set it to a provider's default, or unset it`],
+    [
+      "env:ANTHROPIC_API_KEY",
+      `YIAN_DEFAULT_CONNECTION='env:ANTHROPIC_API_KEY' ${NOT_DEFAULT}; set it to a provider's default, or unset it`,
+    ],
+    [
+      "env:GOOGLE_API_KEY",
+      "Invalid YIAN_DEFAULT_CONNECTION: The environment connection env:GOOGLE_API_KEY can't be used: " +
+        "GOOGLE_GEMINI_BASE_URL must use https; http is allowed only for localhost, 127.0.0.1, and ::1",
+    ],
+    ["env:HOME", "Invalid YIAN_DEFAULT_CONNECTION: "],
+    ["sk-DO-NOT-ECHO", "Invalid YIAN_DEFAULT_CONNECTION: "],
+  ])("YIAN_DEFAULT_CONNECTION=%s fails what needs a default, naming the variable, and nothing else", async (name, problem) => {
+    await add("work", "anthropic");
+    await add("other", "anthropic");
+    await authStore().setDefault("other", { providerOnly: true });
+    vars.set("ANTHROPIC_API_KEY", "sk-env").set("GOOGLE_API_KEY", "g-env");
+    vars.set("GOOGLE_GEMINI_BASE_URL", "http://gw.example").set("YIAN_DEFAULT_MODEL", "m");
+    vars.set("YIAN_DEFAULT_CONNECTION", name);
+    const message = refusal();
+    if (problem.endsWith(": ")) expect(message).toStartWith(problem);
+    else expect(message).toBe(problem);
+    expect(message).not.toMatch(/DO-NOT-ECHO|HOME/);
+    expect(resolveModelConfig({ provider: "anthropic" }, { env })["model"]).toBe("m-other");
+    // YIAN_DEFAULT_PROVIDER outranks it, so then nothing reads it.
+    vars.set("YIAN_DEFAULT_PROVIDER", "anthropic");
+    expect(connectionSnapshot({ env })).toMatchObject({ defaults: { provider: "anthropic" }, defaultError: null });
   });
 });
 

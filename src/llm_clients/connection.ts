@@ -141,15 +141,16 @@ export type Defaults = { provider?: string; model?: string };
  * Say which agent has no model and the three ways to set one.
  *
  * `path` is the agent's static path, or `null` outside a flow; `provider` the selected provider,
- * if one is set. `strayModel` says `YIAN_DEFAULT_MODEL` is set without a default provider, and
- * `label`, the authored site of a synthesized agent's `llm_config`, is named instead of the path.
+ * if one is set. `strayModel` says `YIAN_DEFAULT_MODEL` is set without a default provider,
+ * `defaultError` why the default connection can't give the provider, and `label`, the authored site
+ * of a synthesized agent's `llm_config`, is named instead of the path.
  */
 export function missingModelMessage(
   path: string | null,
   provider: unknown,
-  options: { strayModel?: boolean; label?: string | null } = {},
+  options: { strayModel?: boolean; defaultError?: string | null; label?: string | null } = {},
 ): string {
-  const { strayModel = false, label = null } = options;
+  const { strayModel = false, defaultError = null, label = null } = options;
   let agent: string | null;
   if (label !== null) {
     // Uppercase the first code point; `slice(0, 1)` would split a surrogate pair.
@@ -164,6 +165,8 @@ export function missingModelMessage(
   let login: string;
   if (provider === null || provider === undefined) {
     subject = agent ? `${agent} has no provider or model` : "No model is set";
+    // A default was chosen, so its fix is the one to show.
+    if (defaultError !== null) return agent ? `${subject}; ${defaultError}` : defaultError;
     login = "<provider>";
   } else {
     const quoted = typeof provider === "string" ? reprText(provider) : valueRepr(provider);
@@ -186,7 +189,8 @@ export function missingModelMessage(
  * `connections` holds one connection per provider: its default saved one, else its key environment
  * variable (for OpenAI, the environment key or a missing one), else none (Ollama). A saved Azure
  * connection carries its resource endpoint. `strayModel` records a `YIAN_DEFAULT_MODEL` that names
- * no provider, so an agent that needs a default can say why it was ignored.
+ * no provider, and `defaultError` why the default connection can't be used, so an agent that needs a
+ * default can say why there is none. A run's log doesn't hold `defaultError`.
  */
 export class ConnectionSnapshot {
   readonly defaults: Readonly<Defaults>;
@@ -194,6 +198,7 @@ export class ConnectionSnapshot {
   readonly connections: Readonly<Record<string, Readonly<Connection>>>;
   readonly apiEndpoint: string;
   readonly strayModel: boolean;
+  readonly defaultError: string | null;
 
   constructor(fields: {
     defaults: Readonly<Defaults>;
@@ -201,6 +206,7 @@ export class ConnectionSnapshot {
     connections: Readonly<Record<string, Connection>>;
     apiEndpoint?: string;
     strayModel?: boolean;
+    defaultError?: string | null;
   }) {
     this.defaults = Object.freeze(structuredClone(fields.defaults));
     this.providerModels = Object.freeze(structuredClone(fields.providerModels));
@@ -209,6 +215,7 @@ export class ConnectionSnapshot {
     this.connections = Object.freeze(connections);
     this.apiEndpoint = fields.apiEndpoint ?? OPENAI_API_ENDPOINT;
     this.strayModel = fields.strayModel ?? false;
+    this.defaultError = fields.defaultError ?? null;
     Object.freeze(this);
   }
 
@@ -460,13 +467,13 @@ function openaiEndpoint(env: Env = processEnv): string {
  *
  * Each provider uses its default saved connection, which also supplies its model, else its key
  * environment variable. The default provider is `YIAN_DEFAULT_PROVIDER`, else that of the overall
- * default connection (`resolveRequested`), else none; `YIAN_DEFAULT_MODEL` overrides its model.
- * `store` defaults to the store `env` names.
+ * default connection (`defaultProvider`), else none; `YIAN_DEFAULT_MODEL` overrides its model. An
+ * overall default that can't be used is the snapshot's `defaultError`: only an agent that sets no
+ * provider needs it. `store` defaults to the store `env` names.
  *
- * Throws `RangeError` if `YIAN_DEFAULT_PROVIDER` names an unsupported provider; if a provider's
- * default connection, or the overall one, is missing, another provider's or one this yian can't use,
- * since a run must not fall back to another account; or if the overall default isn't its provider's,
- * since a run records one connection per provider. Throws `AuthError` if the store cannot be read.
+ * Throws `RangeError` if `YIAN_DEFAULT_PROVIDER` names an unsupported provider, or a provider's
+ * default connection is missing, another provider's or one this yian can't use, since a run must not
+ * fall back to another account. Throws `AuthError` if the store cannot be read.
  */
 export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore } = {}): ConnectionSnapshot {
   const { env = processEnv } = options;
@@ -481,21 +488,13 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
         `set it to one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`,
     );
   }
-  const overall = envProvider === null ? resolveRequested(view, {}) : null;
-  if (overall !== null) {
-    if (overall.connection === null) {
-      throw new YianRangeError(
-        `The default connection '${overall.name}' is missing, or this yian can't use it; choose another with ` +
-          "'yian auth <name> --default'",
-      );
-    }
-    provider = overall.connection.provider;
-    const own = view.providerDefault(provider);
-    if (own !== overall.name) {
-      throw new YianRangeError(
-        `The default connection '${overall.name}' isn't the default of its provider ${provider}` +
-          `${own === null ? "" : `, '${own}'`}; make one connection both with 'yian auth <name> --default'`,
-      );
+  let defaultError: string | null = null;
+  if (envProvider === null) {
+    try {
+      provider = defaultProvider(view, env);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      defaultError = error.message;
     }
   }
   const models: Record<string, string> = {};
@@ -538,7 +537,52 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
   const validated = Object.fromEntries(
     Object.entries(connections).map(([name, value]) => [name, validateConnection(value, name)]),
   );
-  return new ConnectionSnapshot({ defaults, providerModels: models, connections: validated, apiEndpoint, strayModel });
+  return new ConnectionSnapshot({
+    defaults,
+    providerModels: models,
+    connections: validated,
+    apiEndpoint,
+    strayModel,
+    defaultError,
+  });
+}
+
+/**
+ * Return the provider of `view`'s overall default connection, read from `env` or the store; `null`
+ * when there is none. Throws `RangeError`, saying what to change, if it is missing, this yian can't
+ * use it, or it isn't its provider's default, since a run records one connection per provider.
+ */
+function defaultProvider(view: ConnectionView, env: Env): string | null {
+  const name = view.overallDefault();
+  if (name === null) return null;
+  // `yian auth NAME --default` changes the store's, which the variable outranks.
+  const variable = Boolean(env("YIAN_DEFAULT_CONNECTION"));
+  const named = variable ? `YIAN_DEFAULT_CONNECTION='${name}'` : `The default connection '${name}'`;
+  let connection: NamedConnection | null;
+  try {
+    connection = view.byName(name);
+  } catch (error) {
+    // Only the variable can name an environment connection.
+    if (error instanceof RangeError) throw new YianRangeError(`Invalid YIAN_DEFAULT_CONNECTION: ${error.message}`);
+    throw error;
+  }
+  if (connection === null) {
+    const fix = variable
+      ? "set it to a login 'yian auth' lists, or unset it"
+      : "choose another with 'yian auth <name> --default'";
+    throw new YianRangeError(`${named} is missing, or this yian can't use it; ${fix}`);
+  }
+  const { provider } = connection;
+  const own = view.providerDefault(provider);
+  if (own !== name) {
+    const fix = variable
+      ? "set it to a provider's default, or unset it"
+      : "make one connection both with 'yian auth <name> --default'";
+    throw new YianRangeError(
+      `${named} isn't the default of its provider ${provider}${own === null ? "" : `, '${own}'`}; ${fix}`,
+    );
+  }
+  return provider;
 }
 
 /**
@@ -855,7 +899,8 @@ export function resolveModelConfig(
   const saved = provider !== null && Object.hasOwn(snapshot.providerModels, provider) ? snapshot.providerModels[provider] : null;
   const model = validated.model || saved || null;
   if (provider === null || model === null) {
-    throw new YianRangeError(missingModelMessage(null, provider, { strayModel: snapshot.strayModel }));
+    const { strayModel, defaultError } = snapshot;
+    throw new YianRangeError(missingModelMessage(null, provider, { strayModel, defaultError }));
   }
   raw["provider"] = provider;
   raw["model"] = model;

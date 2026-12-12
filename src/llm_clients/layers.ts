@@ -41,8 +41,9 @@ const REQUIRED_SELECTION_FIELDS: readonly string[] = ["provider", "model"];
  * from `providerModels` (saved models by provider) for the resolved provider, or from `defaults`
  * when that provider is the default one; a list or record provider has no model. The
  * result is then checked as a concrete selection. `strayModel` says `YIAN_DEFAULT_MODEL` was set
- * without a default provider. Every message names `path`, the agent's static path, unless `label`,
- * the authored site of a synthesized agent's `llm_config`, is given.
+ * without a default provider, and `defaultError` why the default connection can't be used. Every
+ * message names `path`, the agent's static path, unless `label`, the authored site of a synthesized
+ * agent's `llm_config`, is given.
  *
  * Returns a new configuration that shares no value with the inputs. Throws `RangeError` if the
  * agent has no provider or no model, or the result is not a concrete, valid selection.
@@ -53,17 +54,18 @@ export function resolveAgentConfig(
     defaults: Readonly<AgentConfig>;
     providerModels: Readonly<Record<string, string>>;
     strayModel: boolean;
+    defaultError?: string | null;
     path: string;
     label: string | null;
   },
 ): AgentConfig {
-  const { defaults, providerModels, strayModel, path, label } = options;
+  const { defaults, providerModels, strayModel, defaultError = null, path, label } = options;
   const written = structuredClone(authored) as AgentConfig;
   const fill = Object.fromEntries(Object.entries(structuredClone(defaults)).filter(([key]) => key !== "model"));
   const config = mergeLlmConfig(written, fill);
   const provider = own(config, "provider");
   if (!truthy(provider)) {
-    throw new YianRangeError(missingModelMessage(path, null, { strayModel, label }));
+    throw new YianRangeError(missingModelMessage(path, null, { strayModel, defaultError, label }));
   }
   if (!truthy(own(written, "model"))) {
     // Keyed by value: a primitive default provider matches its clone, a list or record one never

@@ -333,19 +333,19 @@ test(
   TIMEOUT,
 );
 
-test(
-  "a default provider yian doesn't know fails the chat with its message",
-  async () => {
+test.each([
+  ["provider yian doesn't know", "YIAN_DEFAULT_PROVIDER", "is not a supported provider"],
+  ["connection that isn't saved", "YIAN_DEFAULT_CONNECTION", "is missing, or this yian can't use it"],
+])(
+  "a default %s fails the chat with its message",
+  async (_, variable, problem) => {
     const { io, stdin, stderr } = chatIo({
-      environment: (name) =>
-        ({ HOME: home, YIAN_DEFAULT_PROVIDER: "nope", YIAN_DEFAULT_MODEL: "x" })[name],
+      environment: (name) => ({ HOME: home, [variable]: "nope", YIAN_DEFAULT_MODEL: "x" })[name],
     });
     stdin.end();
     const { code } = await runChat(io, new AnsweringModel(() => textReply("hello")));
     expect(code).toBe(1);
-    expect(stderr()).toContain(
-      "chat failed: YIAN_DEFAULT_PROVIDER='nope' is not a supported provider",
-    );
+    expect(stderr()).toContain(`chat failed: ${variable}='nope' ${problem}`);
   },
   TIMEOUT,
 );

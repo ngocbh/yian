@@ -1709,6 +1709,7 @@ export function runStartLlm(
     defaults: snapshot.defaults,
     providerModels: snapshot.providerModels,
     strayModel: snapshot.strayModel,
+    defaultError: snapshot.defaultError,
     runInputs: runStartInputs(compiled.nodes.get(compiled.startId)!.params ?? [], coerced),
   });
 }

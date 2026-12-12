@@ -59,14 +59,8 @@ import { type ListModelsOptions, listModels, ModelListError } from "../../src/ll
 import { type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Send, virtualScheduler } from "../../src/platform.ts";
-import {
-  chatText,
-  type LoginFields,
-  recorder,
-  type Replier,
-  responsesText,
-  seedLogin,
-} from "../helpers/run_state_fixtures.ts";
+import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
+import { type LoginFields, seedLogin } from "../helpers/seed_login.ts";
 
 let tmp: string;
 

@@ -19,7 +19,8 @@ import { VERSION } from "../src/platform.ts";
 import { runFlow, type RunFlowOptions, runStartInputs } from "../src/run.ts";
 import { SCHEMA_VERSION } from "../src/runtime/log.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
-import { rejected, seedLogin, serving, textReply } from "./helpers/run_state_fixtures.ts";
+import { rejected, serving, textReply } from "./helpers/run_state_fixtures.ts";
+import { seedLogin } from "./helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-values-run-start-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

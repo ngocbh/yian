@@ -23,7 +23,7 @@ import {
   scrubCallCredentials,
 } from "../../src/llm_clients/connection.ts";
 import { redactKeys } from "../../src/llm_clients/redact.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const AZURE_URL = "https://r.openai.azure.com/";
 

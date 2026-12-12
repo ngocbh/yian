@@ -17,7 +17,8 @@ import type { Env } from "../../src/defaults.ts";
 import { connectionSnapshot, resolveModelConfig } from "../../src/llm_clients/connection.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { type RunFlowOptions, runFlow } from "../../src/run.ts";
-import { NO_ENV, rejected, seedLogin, textReply } from "../helpers/run_state_fixtures.ts";
+import { NO_ENV, rejected, textReply } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const FIXES = ["llm_config.provider/model", "--provider/--model", "yian auth <provider>"];
 

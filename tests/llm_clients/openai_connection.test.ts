@@ -34,7 +34,8 @@ import {
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
-import { recorder, responsesText, seedLogin, toolReply } from "../helpers/run_state_fixtures.ts";
+import { recorder, responsesText, toolReply } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 // Each test's environment: a private store in a fresh directory and no default provider, model,
 // OpenAI key or endpoint.

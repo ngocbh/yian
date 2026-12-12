@@ -14,7 +14,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { type RunEvent, NodeStarted } from "../../src/events.ts";
 import { AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { runFlow } from "../../src/run.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;

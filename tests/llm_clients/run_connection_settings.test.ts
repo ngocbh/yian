@@ -15,15 +15,8 @@ import type { Env } from "../../src/defaults.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import { runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
-import {
-  anthropicText,
-  expectHidden,
-  recording,
-  rejected,
-  responsesText,
-  seedLogin,
-  type Sent,
-} from "../helpers/run_state_fixtures.ts";
+import { anthropicText, expectHidden, recording, rejected, responsesText, type Sent } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-run-connection-settings-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

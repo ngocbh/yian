@@ -15,7 +15,7 @@ import { ProviderError } from "../../src/llm/errors.ts";
 import { AuthError } from "../../src/llm_clients/auth/common.ts";
 import { defaultEmbed, embedderFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 /** One request the recording `send` received. */
 interface Sent {

@@ -17,7 +17,7 @@ import { AuthError, isAuthFailure } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 // Each test's environment: a private store in a fresh directory, holding one subscription login.
 let home: string;

@@ -45,7 +45,7 @@ import { accountHash, chatModelFromConfig, chatModelTarget, warnOnce } from "../
 import { AnthropicMessagesBlock } from "../../src/llm_clients/provider_blocks.ts";
 import { virtualScheduler } from "../../src/platform.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const CASSETTES = fileURLToPath(new URL("../llm/cassettes/", import.meta.url));
 // Far enough ahead that the build-time read never refreshes: the default refresh would use

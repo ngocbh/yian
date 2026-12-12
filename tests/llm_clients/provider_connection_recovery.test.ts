@@ -21,9 +21,9 @@ import {
   recording,
   rejected,
   responsesText,
-  seedLogin,
   type Sent,
 } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-provider-connection-recovery-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

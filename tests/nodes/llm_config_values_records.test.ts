@@ -24,7 +24,8 @@ import {
 } from "../../src/run.ts";
 import { FakeInput, FakeOutput } from "../cli/terminal_both_runtimes.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
-import { crashAfter, rejected, seedLogin, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { crashAfter, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-values-records-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));

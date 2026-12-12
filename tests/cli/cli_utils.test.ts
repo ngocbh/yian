@@ -37,7 +37,7 @@ import { type Env, forget } from "../../src/defaults.ts";
 import { reprText } from "../../src/diagnostics.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { caseText } from "../helpers/declarations.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 // Each test's environment: a private home and auth store, so no real login is read.
 let home: string;

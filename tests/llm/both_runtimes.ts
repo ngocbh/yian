@@ -22,9 +22,9 @@ import { Route } from "../../src/llm/route.ts";
 import { type Cassette, CASSETTE_REDACTED, CassetteRecorder, CassetteReplay, ScriptedModel } from "../../src/llm/testing.ts";
 import { openExchange, shortRequest } from "../../src/llm/transport.ts";
 import { OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { redactKeys } from "../../src/llm_clients/redact.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 // The "/" gives the key a JSON-escaped form (`\/`) that differs from the plain one.
 const KEY = "sk-test/key-0123456789abcdef";
@@ -578,7 +578,7 @@ async function resolverRoutes(): Promise<void> {
     for (const each of ROUTE_CASES) {
       const vars = new Map(Object.entries({ ...each.env, YIAN_AUTH_FILE: join(home, `${each.name}.json`) }));
       const env = (name: string) => vars.get(name);
-      if (each.login) await new AuthStore(null, { env }).save("openai", each.login, "gpt-5.5");
+      if (each.login) await seedLogin(env, { provider: "openai", tokens: each.login, model: "gpt-5.5" });
       const cassette: Cassette = {
         format: "yian.cassette.v1",
         source: "synthetic",

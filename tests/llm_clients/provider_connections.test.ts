@@ -57,7 +57,7 @@ import {
 import { chatModelFromConfig, defaultModelAccess, type SavedKeys } from "../../src/llm_clients/factory.ts";
 import { requireConcreteSelection, validateLayer } from "../../src/llm_clients/layers.ts";
 import type { Send } from "../../src/platform.ts";
-import { type LoginFields, seedLogin } from "../helpers/run_state_fixtures.ts";
+import { type LoginFields, seedLogin } from "../helpers/seed_login.ts";
 
 const STORE: Connection = {
   method: "api_key",

@@ -39,7 +39,7 @@ import {
 import { BindingError } from "../../src/nodes/binding.ts";
 import { Binding, ContractOrigins, type ValuePath, ValueContract, ValueTemplate } from "../../src/nodes/contracts.ts";
 import { Type, typeFor, ValueKind, VariablePool } from "../../src/typesys/index.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const STR = Type.scalar(ValueKind.STRING);
 const OPT_STR = new Type({ kind: ValueKind.STRING, nullable: true });

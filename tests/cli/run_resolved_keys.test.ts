@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream";
 import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
 import { outputTag } from "../helpers/output_tags.ts";
-import { seedLogin } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const KEY = "sk-cli-401-echo-wvbn";
 const FRAGMENTS = [KEY, KEY.slice(0, 8), `*${KEY.slice(-4)}`];

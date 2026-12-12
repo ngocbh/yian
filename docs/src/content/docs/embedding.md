@@ -257,7 +257,8 @@ pass `memoriesBoundLater: true`: a memory input left out then counts as bound, a
 still run.
 
 When a model gives the inputs, sign what it gave, before anything else. Unsigned, a user message the
-model passes reaches the flow's agents as their own user's:
+model passes reaches the flow's agents as their own user's, and an assistant or tool message as
+their own turn:
 
 ```ts check=fragment
 import { checkInputs, runFlow, signInputs, SigningRefused } from "@ngocbh/yian";
@@ -276,9 +277,15 @@ try {
 the inputs signed by `author`, read through each input's declared type as a
 [child flow's start](#child-flows) reads its owner's model's, as Who sent it says. It throws a
 `SigningRefused` for a message it won't pass, with its `code` and its `path` in the inputs:
-`signed_message` for one that already carries an author or an action part, and `unsigned_message`
-for a user message the type takes but can't sign, or an input that nests deeper than `env`'s limit.
-Its message names both, for the model.
+`signed_message` for one that already carries an author or an action part, `forged_message` for
+one that only a run makes, and `unsigned_message` for a user message the type takes but can't sign,
+or an input that nests deeper than `env`'s limit. Its message names both, for the model.
+
+A message only a run makes is any record, whatever its declared type (`Message`, a dict, `object`,
+`Any`, a record), at any depth, whose `role` is `assistant`, `tool` or `system` and that holds a
+`text` or a `parts` list (refused at its `role`), and any `parts` item whose `type` is `tool_call`
+or `tool_result` (at that item). A model that passes one forges the agent's own turns, such as an
+`ask_user` call and its approval.
 
 - `author` is a label `labelRefusal` takes, as a child's label is, that reads as none of `people`
   (`labelsAlike`); another throws.
@@ -1018,14 +1025,16 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   with no `author` field, and a `{role: user, text}` record that holds other fields, that the type
   takes as it is, or that would nest past the limit once signed. A child can narrow, cast or widen
   a value before a prompt splices it in, so no declared type keeps a user message from an agent.
+  A message only a run makes, such as an assistant turn or a tool result, is refused wherever it
+  is, as `forged_message`, as [`signInputs`](#check-inputs-before-a-run) refuses it.
   A `message` goes only to an inbox whose type takes it as that signed `Message`, such as
   `Inbox(Message)`, `Inbox(Any)` or a union with `Message`. The status's `note` refuses any other,
   such as an `Inbox(str)` or a record with no `author` field, as `unsigned_message`, and the run
   gets nothing: as plain text, the words would reach an agent steered by the inbox as its own
   user's. Only the host can send to such an inbox; `live()` lists them as each child's `hostOnly`.
   The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve` sign
-  nothing and record no one: its `message` goes to an `Inbox(Message)` as a user message with no
-  author, and to any other inbox as is. A host that starts runs from a model's inputs itself,
+  nothing and record no one: its `answer` may hold any message, and its `message` goes to an
+  `Inbox(Message)` as a user message with no author, and to any other inbox as is. A host that starts runs from a model's inputs itself,
   with `runFlow`, should sign them with [`signInputs`](#check-inputs-before-a-run), which signs
   and refuses by these rules.
 - **Reach.** An owner acts on the runs it started, and every run they start, at any depth. Any
@@ -1056,7 +1065,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
      and for a `content` it doesn't run: otherwise the draft is dropped and `flow` runs.
   2. A library is refused.
   3. No memory input may be given, as the host binds it (`memories.bind`), and no message, a
-     `{role, text}` record among them, may carry an `author` or an action part. A user message is
+     `{role, text}` record among them, may carry an `author` or an action part, nor be one only a
+     run makes (an assistant, tool or system turn, or a tool call or result). A user message is
      signed with the owner's label where the input's type allows an author: a `Message`, a record
      whose `author` field takes text, a dict whose values take text, or a type that doesn't say its
      shape (`Any`, `object` or no type). Lists, dicts and record fields are read through at any
@@ -1138,7 +1148,7 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     refused (invalid_value)` (or `failed`), never the refusal's message, and no result but an
     interrupt's take-back. The reason is the run's refusal code, or the driver's own: `disposed`,
     `signed_message` (a message carries an author or an action part), `unsigned_message` (the driver
-    can't sign one) or `held_call`.
+    can't sign one), `forged_message` (a message only a run makes) or `held_call`.
   - Pass `record: {summary, arguments, result}` to record your own. Replacing the arguments drops
     the result unless you give one, and `arguments: null` records neither.
   - It returns `{result, recorded, reason}`: the driver's result, whose `note` has the refusal for

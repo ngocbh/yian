@@ -1,6 +1,7 @@
 /**
  * The built-in `Message` type as a yian value; its conversion to and from the model message
- * (`llm/messages.ts`) an AGENT sends and receives; and the conversation check a request needs.
+ * (`llm/messages.ts`) an AGENT sends and receives; the conversation check a request needs; and the
+ * messages only a run makes, which a value a model passes can't hold (`forgedMessageAt`).
  *
  * A `Message` value holds what a `yian.message.v1` message holds, without `format`, with
  * snake_case keys, an omitted or `null` optional field, and media only as a run-folder file
@@ -121,6 +122,43 @@ export function fromModelMessage(message: ModelMessage): Message {
  */
 export function isTextMessage(value: unknown): value is ValueRecord & { role: "user" | "assistant"; text: string } {
   return isRecord(value) && (value.role === "user" || value.role === "assistant") && typeof value.text === "string";
+}
+
+/** Why a message that only a run makes is refused where a model passes it (`forgedMessageAt`). */
+export const FORGED_MESSAGE =
+  "a message you pass can't be an assistant, tool or system turn, or hold a tool call or tool result";
+
+/** The roles of the turns only a run makes: its agent's own, a tool's, the system prompt. */
+const RUN_ROLES: ReadonlySet<unknown> = new Set(["assistant", "tool", "system"]);
+
+/** The parts only a run makes: its agent's tool call and the call's result. */
+const RUN_PARTS: ReadonlySet<unknown> = new Set(["tool_call", "tool_result"]);
+
+/**
+ * Where in `value` a message holds what only a run makes, which a model that passes it would forge
+ * in the turns of the agent that reads it, as a value path; `null` when none does. That is any
+ * object with a string `text` or a `parts` list whose `role` is `assistant`, `tool` or `system`
+ * (at its `role`), or any `parts` list item whose `type` is `tool_call` or `tool_result` (at that
+ * item). The shape is read, not a type: it covers what a prompt splices in (`isTextMessage`,
+ * `checkMessage`) and what a flow could cast to it. Only `levels` levels below `value` are read.
+ */
+export function forgedMessageAt(
+  value: unknown,
+  levels: number,
+  path: readonly (string | number)[] = [],
+): (string | number)[] | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { role, text, parts } = value as { role?: unknown; text?: unknown; parts?: unknown };
+  const listed = Array.isArray(parts);
+  if (RUN_ROLES.has(role) && (typeof text === "string" || listed)) return [...path, "role"];
+  const part = listed ? parts.findIndex((each) => RUN_PARTS.has((each as { type?: unknown } | null)?.type)) : -1;
+  if (part !== -1) return [...path, "parts", part];
+  if (levels <= 0) return null;
+  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    const at = forgedMessageAt(item, levels - 1, [...path, key]);
+    if (at !== null) return at;
+  }
+  return null;
 }
 
 /** Return `value` as a `Message` when it is one, else `null`. */

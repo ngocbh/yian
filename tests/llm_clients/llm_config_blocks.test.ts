@@ -94,8 +94,13 @@ test.each([
 });
 
 test("keyword construction still works", () => {
-  const config = new LLMConfig({ provider: "openai", model: "gpt-5.4", api_key: "sk-x" });
+  const config = new LLMConfig({ provider: "openai", model: "gpt-5.4" });
   expect(config.provider).toBe("openai");
+  expect(config.model).toBe("gpt-5.4");
+});
+
+test("keyword construction takes an api_key", () => {
+  const config = new LLMConfig({ provider: "openai", model: "gpt-5.4", api_key: "sk-x" });
   expect(config.apiKey).toBe("sk-x");
 });
 

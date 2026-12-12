@@ -555,6 +555,9 @@ describe("edge cases", () => {
 
   test("checkModelConfig checks the block against the API the connection reaches", () => {
     expect(rangeError(() => checkModelConfig(subscription)).message).toContain("`openai.temperature`");
+  });
+
+  test("checkModelConfig accepts the block beside a host key on a subscription connection", () => {
     // A host key sends the same agent to the Responses API, which accepts the block.
     checkModelConfig({ ...subscription, api_key: "host-key" });
   });
@@ -802,26 +805,35 @@ test("resolve model config attaches without rereading on replay", async () => {
     provider: "ollama",
     model: "l",
   });
-  const hosted = resolveModelConfig({ provider: "anthropic", model: "m", api_key: "k" }, { env: unread });
-  expect(Object.hasOwn(hosted, "_connection")).toBe(false);
   const pinned = { provider: "anthropic", model: "m", _connection: STORE };
   expect(resolveModelConfig(pinned, { env: unread })).toEqual(pinned);
-  const host = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: {} }).hostConnection();
-  const recorded = { provider: "openai", model: "m", api_key: "k", _connection: host };
-  expect(resolveModelConfig(recorded, { env: unread })["_connection"]).toEqual(host);
 
   expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })["_connection"]).toEqual(ENVIRONMENT);
   const saved = await authStore().save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
   expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })["_connection"]).toEqual(
     storeConnection(saved),
   );
-  expect(resolveModelConfig({ provider: "openai", model: "m", api_key: "k" }, { env })["_connection"]).toEqual(host);
   const azure = await authStore().save("azure", new ApiKeyCredentials("saved-secret"), "dep", {
     endpoint: "https://r.openai.azure.com/",
   });
   const resolved = resolveModelConfig({ provider: "azure", model: "dep" }, { env });
   expect(resolved["base_url"]).toBe("https://r.openai.azure.com/");
   expect(resolved["_connection"]).toEqual(storeConnection(azure, "https://r.openai.azure.com/"));
+});
+
+test("resolve model config leaves a host key unpinned, and keeps or pins openai's host connection", async () => {
+  // Any read of the environment, the snapshot's first step, fails the test.
+  const unread: Env = (name) => {
+    throw new Error(`read ${name}`);
+  };
+  const hosted = resolveModelConfig({ provider: "anthropic", model: "m", api_key: "k" }, { env: unread });
+  expect(Object.hasOwn(hosted, "_connection")).toBe(false);
+  const host = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: {} }).hostConnection();
+  const recorded = { provider: "openai", model: "m", api_key: "k", _connection: host };
+  expect(resolveModelConfig(recorded, { env: unread })["_connection"]).toEqual(host);
+
+  await authStore().save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
+  expect(resolveModelConfig({ provider: "openai", model: "m", api_key: "k" }, { env })["_connection"]).toEqual(host);
 });
 
 test("connection credentials per provider", async () => {
@@ -930,11 +942,14 @@ test("non-OpenAI connection adds no OpenAI route", async () => {
   vars.set("ANTHROPIC_API_KEY", "env-key");
   const { requests, send } = recorder();
   await ask({ provider: "anthropic", model: "m", _connection: ENVIRONMENT }, send);
+  expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([[ANTHROPIC_URL, "env-key"]]);
+});
+
+test("a host key on a non-OpenAI connection adds no OpenAI route", async () => {
+  vars.set("ANTHROPIC_API_KEY", "env-key");
+  const { requests, send } = recorder();
   await ask({ provider: "anthropic", model: "m", api_key: "host-key", _connection: ENVIRONMENT }, send);
-  expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([
-    [ANTHROPIC_URL, "env-key"],
-    [ANTHROPIC_URL, "host-key"],
-  ]);
+  expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([[ANTHROPIC_URL, "host-key"]]);
 });
 
 test("saved key reaches the client", async () => {
@@ -1099,7 +1114,8 @@ test("saved Anthropic headers reach the client", async () => {
   });
 });
 
-test("environment and host keys never get saved settings", async () => {
+/** Save the OpenAI and Azure logins with settings, neither the default, and set the environment keys. */
+async function savedSettingsBesideEnvironmentKeys(): Promise<void> {
   noProviderKeys();
   await saveOpenAIWithSettings({ makeDefault: false });
   await authStore().save("azure", new ApiKeyCredentials("az-saved", { "X-Gateway": SAVED_HEADER }), "dep", {
@@ -1109,13 +1125,10 @@ test("environment and host keys never get saved settings", async () => {
   vars.set("GOOGLE_API_KEY", "env-key");
   vars.set("AZURE_OPENAI_API_KEY", "az-env-key");
   vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
-  const { requests, send } = recorder();
-  await ask({ provider: "google", model: "g" }, send);
-  // An Azure base_url on another resource reads the environment key.
-  await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
-  await ask({ provider: "openai", model: "gpt-x", api_key: "sk-host" }, send);
-  await ask({ provider: "azure", model: "dep", api_key: "az-host", base_url: "https://r.openai.azure.com/" }, send);
-  expect(requests).toHaveLength(4);
+}
+
+/** Check that none of `requests` sent a saved setting. */
+function expectNoSettings(requests: { headers: Headers }[]): void {
   for (const { headers } of requests) {
     expect(picked(headers, SETTING_HEADERS)).toEqual({
       "openai-organization": null,
@@ -1123,6 +1136,25 @@ test("environment and host keys never get saved settings", async () => {
       "x-gateway": null,
     });
   }
+}
+
+test("environment keys never get saved settings", async () => {
+  await savedSettingsBesideEnvironmentKeys();
+  const { requests, send } = recorder();
+  await ask({ provider: "google", model: "g" }, send);
+  // An Azure base_url on another resource reads the environment key.
+  await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
+  expect(requests).toHaveLength(2);
+  expectNoSettings(requests);
+});
+
+test("host keys never get saved settings", async () => {
+  await savedSettingsBesideEnvironmentKeys();
+  const { requests, send } = recorder();
+  await ask({ provider: "openai", model: "gpt-x", api_key: "sk-host" }, send);
+  await ask({ provider: "azure", model: "dep", api_key: "az-host", base_url: "https://r.openai.azure.com/" }, send);
+  expect(requests).toHaveLength(2);
+  expectNoSettings(requests);
 });
 
 test("resaving the login with another key fails the build; resaving it unchanged doesn't", async () => {

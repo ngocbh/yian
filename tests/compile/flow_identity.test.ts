@@ -819,8 +819,15 @@ test("AGENT run-resolved and derived fields are not identity", () => {
     wiresLlmConfig: true,
     llmValueTypes: [[["model"], null]],
     callTime: { model: "other" },
-    hostCredentials: { apiKey: "secret" },
   });
+
+  expect(flowManifest(singleNodeFlow(node))).toEqual(flowManifest(original));
+});
+
+test("AGENT host credentials are not identity", () => {
+  const original = singleNodeFlow(new AgentNode("node", { prompt: "p", llmConfig: { model: "m" } }));
+  const node = new AgentNode("node", { prompt: "p", llmConfig: { model: "m" } });
+  Object.assign(node, { hostCredentials: { apiKey: "secret" } });
 
   expect(flowManifest(singleNodeFlow(node))).toEqual(flowManifest(original));
 });

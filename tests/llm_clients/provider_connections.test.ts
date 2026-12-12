@@ -6,7 +6,8 @@
  * are held to the same table.
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,15 +16,16 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { ENTRIES, type Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
-import { PROVIDER_API_KEY_ENV } from "../../src/llm_clients/api_key_env.ts";
+import { ENV_CONNECTION_VARIABLES, PROVIDER_API_KEY_ENV } from "../../src/llm_clients/api_key_env.ts";
 import {
   ApiKeyCredentials,
   AuthError,
+  ConnectionFault,
   type Credentials,
   OAuthCredentials,
   type ProviderSelection,
 } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { AuthStore, ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import {
   azureResourceEndpoint,
   HostConnection,
@@ -39,8 +41,11 @@ import {
   connectionCredentials,
   connectionSnapshot,
   ConnectionSnapshot,
+  connectionView,
   defaultEmbedding,
   embeddingModel,
+  envConnectionId,
+  envConnections,
   HOST_KEY_MARKER,
   headerNameDiff,
   keyIdentity,
@@ -48,6 +53,7 @@ import {
   legacyConnectionMap,
   refusedBlock,
   resolveModelConfig,
+  resolveRequested,
   splitModelConfig,
   validateConnection,
 } from "../../src/llm_clients/connection.ts";
@@ -1187,6 +1193,365 @@ describe("saved headers must match the recorded names", () => {
   });
 });
 
+/** An environment that sets `vars`, and nothing else. */
+function envOf(vars: Readonly<Record<string, string>>): Env {
+  return (name) => (Object.hasOwn(vars, name) ? vars[name] : undefined);
+}
+
+/** Each connection's name, provider, method and endpoint. */
+function rows(connections: Iterable<{ name: string; provider: string; method: string; endpoint: string }>) {
+  return Array.from(connections, ({ name, provider, method, endpoint }) => [name, provider, method, endpoint]);
+}
+
+const LOCAL_SERVERS = [
+  ["env:OLLAMA_BASE_URL", "ollama", "none", "http://localhost:11434"],
+  ["env:VLLM_BASE_URL", "vllm", "none", "http://localhost:8000/v1"],
+];
+
+describe("environment connections", () => {
+  test("each set key variable is an env: connection at its provider's endpoint, in listing order", () => {
+    const { connections, refused } = envConnections(
+      envOf({
+        OPENAI_API_KEY: "sk-openai-secret",
+        ANTHROPIC_API_KEY: "sk-ant-secret",
+        GOOGLE_API_KEY: "g-own-secret",
+        GEMINI_API_KEY: "g-fallback-secret",
+        DASHSCOPE_CN_API_KEY: "d-secret",
+      }),
+    );
+    expect(rows(connections.values())).toEqual([
+      ["env:OPENAI_API_KEY", "openai", "api_key", "https://api.openai.com/v1"],
+      ["env:ANTHROPIC_API_KEY", "anthropic", "api_key", "https://api.anthropic.com"],
+      ["env:GOOGLE_API_KEY", "google", "api_key", "https://generativelanguage.googleapis.com"],
+      ["env:GEMINI_API_KEY", "google", "api_key", "https://generativelanguage.googleapis.com"],
+      ["env:DASHSCOPE_CN_API_KEY", "qwen-cn", "api_key", "https://dashscope.aliyuncs.com/compatible-mode/v1"],
+      ...LOCAL_SERVERS,
+    ]);
+    expect(refused.size).toBe(0);
+    for (const [name, connection] of connections) {
+      expect(connection.name).toBe(name);
+      expect(connection.id).toMatch(/^env_[0-9a-f]{32}$/);
+      expect([connection.organization, connection.project, connection.headerNames, connection.model]).toEqual([
+        null,
+        null,
+        [],
+        null,
+      ]);
+      expect(Object.isFrozen(connection) && Object.isFrozen(connection.headerNames)).toBe(true);
+      expect(JSON.stringify(connection)).not.toContain("secret");
+    }
+  });
+
+  test("the id hashes the variable, the endpoint and the secret, so it changes when any does", () => {
+    const id = (vars: Record<string, string>, name: string) => envConnections(envOf(vars)).connections.get(name)!.id;
+    const digest = createHash("sha256")
+      .update("yian env connection\0OPENAI_API_KEY\0https://api.openai.com/v1\0sk-1")
+      .digest("hex");
+    expect(envConnectionId("OPENAI_API_KEY", "https://api.openai.com/v1", "sk-1")).toBe(`env_${digest.slice(0, 32)}`);
+    const base = { OPENAI_API_KEY: "sk-1" };
+    expect(id(base, "env:OPENAI_API_KEY")).toBe(`env_${digest.slice(0, 32)}`);
+    expect(id({ ...base }, "env:OPENAI_API_KEY")).toBe(id(base, "env:OPENAI_API_KEY"));
+    const others = [
+      id({ OPENAI_API_KEY: "sk-2" }, "env:OPENAI_API_KEY"),
+      id({ ...base, OPENAI_BASE_URL: "https://gw.example/v1" }, "env:OPENAI_API_KEY"),
+      id({ GOOGLE_API_KEY: "sk-1" }, "env:GOOGLE_API_KEY"),
+      id({ GEMINI_API_KEY: "sk-1" }, "env:GEMINI_API_KEY"),
+    ];
+    expect(new Set([id(base, "env:OPENAI_API_KEY"), ...others]).size).toBe(5);
+  });
+
+  test("the endpoint is the provider's base-URL variable, and a key beside plain http elsewhere is refused, naming it", () => {
+    const { connections, refused } = envConnections(
+      envOf({
+        OPENAI_API_KEY: "sk-openai",
+        OPENAI_BASE_URL: "https://gw.example/v1",
+        ANTHROPIC_API_KEY: "sk-ant",
+        ANTHROPIC_BASE_URL: "http://127.0.0.1:9000",
+        GOOGLE_API_KEY: "g",
+        GOOGLE_GEMINI_BASE_URL: "http://gemini.example",
+        VLLM_API_KEY: "v",
+        VLLM_BASE_URL: "http://lan-box:8000/v1",
+      }),
+    );
+    expect(rows(connections.values())).toEqual([
+      ["env:OPENAI_API_KEY", "openai", "api_key", "https://gw.example/v1"],
+      ["env:ANTHROPIC_API_KEY", "anthropic", "api_key", "http://127.0.0.1:9000"],
+      LOCAL_SERVERS[0]!,
+    ]);
+    const plain = "must use https; http is allowed only for localhost, 127.0.0.1, and ::1";
+    expect([...refused]).toEqual([
+      ["env:GOOGLE_API_KEY", `The environment connection env:GOOGLE_API_KEY can't be used: GOOGLE_GEMINI_BASE_URL ${plain}`],
+      ["env:VLLM_API_KEY", `The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL ${plain}`],
+    ]);
+    // A key's endpoint never carries credentials, a query or a fragment, and the refusal never echoes it.
+    const hidden = ["https://user:do-not-echo@gw.example/v1", "https://gw.example/v1?do-not-echo", "https://gw.example/#do-not-echo"];
+    for (const url of hidden) {
+      const reason = envConnections(envOf({ OPENAI_API_KEY: "sk", OPENAI_BASE_URL: url })).refused.get("env:OPENAI_API_KEY");
+      expect(reason).toStartWith("The environment connection env:OPENAI_API_KEY can't be used: OPENAI_BASE_URL ");
+      expect(reason).not.toContain("do-not-echo");
+    }
+  });
+
+  test("Azure's key and AD token each connect to AZURE_OPENAI_ENDPOINT, and are refused without it", () => {
+    const resource = "https://r.openai.azure.com/";
+    const keys = { AZURE_OPENAI_API_KEY: "az-key", AZURE_OPENAI_AD_TOKEN: "az-token" };
+    const set = envConnections(envOf({ ...keys, AZURE_OPENAI_ENDPOINT: resource }));
+    expect(rows(set.connections.values())).toEqual([
+      ["env:AZURE_OPENAI_API_KEY", "azure", "api_key", resource],
+      ["env:AZURE_OPENAI_AD_TOKEN", "azure", "ad_token", resource],
+      ...LOCAL_SERVERS,
+    ]);
+    const unset = envConnections(envOf(keys));
+    const needs = "set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)";
+    expect([...unset.refused]).toEqual([
+      ["env:AZURE_OPENAI_API_KEY", `The environment connection env:AZURE_OPENAI_API_KEY can't be used: ${needs}`],
+      ["env:AZURE_OPENAI_AD_TOKEN", `The environment connection env:AZURE_OPENAI_AD_TOKEN can't be used: ${needs}`],
+    ]);
+    // Azure's endpoint is a lowercase https URL, as for a saved Azure connection.
+    const upper = envConnections(envOf({ ...keys, AZURE_OPENAI_ENDPOINT: "HTTPS://r.openai.azure.com/" }));
+    expect([...upper.refused.keys()]).toEqual(["env:AZURE_OPENAI_API_KEY", "env:AZURE_OPENAI_AD_TOKEN"]);
+  });
+
+  test("the keyless local servers connect with their variable unset, and an Ollama password never shows", () => {
+    expect(rows(envConnections(envOf({})).connections.values())).toEqual(LOCAL_SERVERS);
+    const withPassword = (password: string) =>
+      envConnections(envOf({ OLLAMA_BASE_URL: `https://user:${password}@gpu-box:11434` })).connections.get(
+        "env:OLLAMA_BASE_URL",
+      )!;
+    const ollama = withPassword("pw-secret");
+    expect([ollama.method, ollama.endpoint]).toEqual(["none", "https://gpu-box:11434"]);
+    expect(JSON.stringify(ollama)).not.toContain("pw-secret");
+    expect(withPassword("other").id).not.toBe(ollama.id);
+    // A keyless vLLM may be plain http anywhere, but never carries credentials.
+    const lan = envConnections(envOf({ VLLM_BASE_URL: "http://lan-box:8000/v1" }));
+    expect(lan.connections.get("env:VLLM_BASE_URL")?.endpoint).toBe("http://lan-box:8000/v1");
+    const refused = envConnections(
+      envOf({ VLLM_BASE_URL: "http://user:do-not-echo@lan-box:8000/v1", OLLAMA_BASE_URL: "http://gpu-box:11434/?do-not-echo" }),
+    ).refused;
+    expect([...refused.keys()]).toEqual(["env:OLLAMA_BASE_URL", "env:VLLM_BASE_URL"]);
+    for (const reason of refused.values()) expect(reason).not.toContain("do-not-echo");
+    expect(refused.get("env:OLLAMA_BASE_URL")).toStartWith(
+      "The environment connection env:OLLAMA_BASE_URL can't be used: OLLAMA_BASE_URL must be",
+    );
+  });
+
+  test("an Ollama URL with a user name or password goes only over https or to loopback; without, to any host", () => {
+    const ollama = (url: string) => {
+      const { connections, refused } = envConnections(envOf({ OLLAMA_BASE_URL: url }));
+      return connections.get("env:OLLAMA_BASE_URL")?.endpoint ?? refused.get("env:OLLAMA_BASE_URL");
+    };
+    const plain =
+      "The environment connection env:OLLAMA_BASE_URL can't be used: OLLAMA_BASE_URL with a user name or " +
+      "password must use https; http is allowed only for localhost, 127.0.0.1, and ::1";
+    const table: [string, string][] = [
+      ["http://user:pw-secret@gpu-box:11434", plain],
+      ["HTTP://User:pw-secret@Gpu-Box", plain],
+      ["user:pw-secret@gpu-box:11434", plain],
+      ["http://:pw-secret@gpu-box:11434", plain],
+      ["http://user@gpu-box:11434", plain],
+      ["https://user:pw-secret@gpu-box:11434", "https://gpu-box:11434"],
+      ["http://user:pw-secret@localhost:11434", "http://localhost:11434"],
+      ["http://user:pw-secret@127.0.0.1", "http://127.0.0.1"],
+      ["http://user:pw-secret@[::1]:11434", "http://[::1]:11434"],
+      ["http://gpu-box:11434", "http://gpu-box:11434"],
+      ["gpu-box:11434", "http://gpu-box:11434"],
+      ["http://gpu-box/@x", "http://gpu-box/@x"],
+    ];
+    for (const [url, expected] of table) expect([url, ollama(url)]).toEqual([url, expected]);
+  });
+
+  test("each variable is in the table once, so no environment connection is read twice", () => {
+    const variables = ENV_CONNECTION_VARIABLES.map((each) => each.variable);
+    expect(variables.length).toBeGreaterThan(0);
+    expect(variables.filter((variable, i) => variables.indexOf(variable) !== i)).toEqual([]);
+  });
+
+  test("an empty value is unset, and a variable outside the table never shows", () => {
+    const { connections, refused } = envConnections(
+      envOf({ OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "sk", ANTHROPIC_BASE_URL: "", FOO_API_KEY: "sk", HOME: "/home/x" }),
+    );
+    expect(rows(connections.values())).toEqual([
+      ["env:ANTHROPIC_API_KEY", "anthropic", "api_key", "https://api.anthropic.com"],
+      ...LOCAL_SERVERS,
+    ]);
+    expect(refused.size).toBe(0);
+  });
+});
+
+describe("connection views", () => {
+  let file: string;
+  let store: ConnectionStore;
+
+  beforeEach(() => {
+    file = join(home, "store", "auth.json");
+    store = new ConnectionStore(file);
+  });
+
+  /** Save `work` (openai, the store's default), `me` (an openai subscription) and `claude` (anthropic). */
+  async function seed() {
+    const add = async (name: string, provider: string, credentials: Credentials, model: string) =>
+      (await store.add(name, { provider, credentials, model })).connection;
+    const expiresAt = Date.now() / 1000 + 3600;
+    const oauth = new OAuthCredentials({ accessToken: "a", refreshToken: "r", expiresAt, accountId: "acct" });
+    const work = await add("work", "openai", new ApiKeyCredentials("sk-work"), "gpt-w");
+    const me = await add("me", "openai", oauth, "gpt-m");
+    const claude = await add("claude", "anthropic", new ApiKeyCredentials("sk-c"), "opus");
+    return { work, me, claude };
+  }
+
+  /** What `resolveRequested` gives for `layers`: the name, the connection's name, the provider and the model. */
+  function resolved(view: ReturnType<typeof connectionView>, layers: Record<string, string>) {
+    const result = resolveRequested(view, layers);
+    return result && [result.name, result.connection?.name ?? null, result.provider, result.model];
+  }
+
+  test("a name gives a saved or environment connection, and an unknown one nothing", async () => {
+    const { work, claude } = await seed();
+    const view = connectionView(store, envOf({ OPENAI_API_KEY: "sk-env" }));
+    const environment = envConnections(envOf({ OPENAI_API_KEY: "sk-env" })).connections.get("env:OPENAI_API_KEY")!;
+    expect(view.byName("work")).toEqual(work);
+    expect(view.byName("claude")).toEqual(claude);
+    expect(view.byName("env:OPENAI_API_KEY")).toEqual(environment);
+    expect([view.byName("nope"), view.byName("env:XAI_API_KEY")]).toEqual([null, null]);
+    expect([view.byId(work.id), view.byId(environment.id), view.byId(`c_${"9".repeat(32)}`)]).toEqual([
+      work,
+      environment,
+      null,
+    ]);
+  });
+
+  test("a call requests its connection, else its provider's default, else the overall default", async () => {
+    await seed();
+    const vars = { ANTHROPIC_API_KEY: "sk-a", GEMINI_API_KEY: "g", OPENAI_API_KEY: "sk-o" };
+    const view = connectionView(store, envOf(vars));
+    const table: [Record<string, string>, unknown][] = [
+      [{ connection: "me" }, ["me", "me", "openai", "gpt-m"]],
+      [{ connection: "env:ANTHROPIC_API_KEY" }, ["env:ANTHROPIC_API_KEY", "env:ANTHROPIC_API_KEY", "anthropic", null]],
+      [{ connection: "nope" }, ["nope", null, null, null]],
+      [{ connection: "nope", provider: "openai", model: "m" }, ["nope", null, "openai", "m"]],
+      // The saved provider default, which outranks the provider's key variable.
+      [{ provider: "openai" }, ["work", "work", "openai", "gpt-w"]],
+      [{ provider: "anthropic", model: "haiku" }, ["claude", "claude", "anthropic", "haiku"]],
+      // No saved default: the provider's first set key variable, then its keyless local server.
+      [{ provider: "google" }, ["env:GEMINI_API_KEY", "env:GEMINI_API_KEY", "google", null]],
+      [{ provider: "ollama" }, ["env:OLLAMA_BASE_URL", "env:OLLAMA_BASE_URL", "ollama", null]],
+      [{ provider: "vllm" }, ["env:VLLM_BASE_URL", "env:VLLM_BASE_URL", "vllm", null]],
+      [{ provider: "xai" }, null],
+      [{}, ["work", "work", "openai", "gpt-w"]],
+      [{ model: "m" }, ["work", "work", "openai", "m"]],
+    ];
+    for (const [layers, expected] of table) expect([layers, resolved(view, layers)]).toEqual([layers, expected as never]);
+    // Google's own variable comes before its fallback.
+    const both = connectionView(store, envOf({ ...vars, GOOGLE_API_KEY: "g0" }));
+    expect(resolved(both, { provider: "google" })?.[0]).toBe("env:GOOGLE_API_KEY");
+  });
+
+  test("YIAN_DEFAULT_CONNECTION outranks the store's default, and YIAN_DEFAULT_MODEL is the last model", async () => {
+    await seed();
+    const vars = { OPENAI_API_KEY: "sk-o", YIAN_DEFAULT_MODEL: "fallback" };
+    const view = (more: Record<string, string>) => connectionView(store, envOf({ ...vars, ...more }));
+    expect(resolved(view({ YIAN_DEFAULT_CONNECTION: "claude" }), {})).toEqual(["claude", "claude", "anthropic", "opus"]);
+    expect(resolved(view({ YIAN_DEFAULT_CONNECTION: "env:OPENAI_API_KEY" }), {})).toEqual([
+      "env:OPENAI_API_KEY",
+      "env:OPENAI_API_KEY",
+      "openai",
+      "fallback",
+    ]);
+    expect(resolved(view({ YIAN_DEFAULT_CONNECTION: "env:OPENAI_API_KEY" }), { model: "m" })?.[3]).toBe("m");
+    expect(resolved(view({ YIAN_DEFAULT_CONNECTION: "" }), {})).toEqual(["work", "work", "openai", "gpt-w"]);
+    expect(resolved(connectionView(false, envOf(vars)), {})).toBeNull();
+    // A connection's own model outranks YIAN_DEFAULT_MODEL.
+    expect(resolved(view({}), { connection: "me" })?.[3]).toBe("gpt-m");
+    for (const value of ["Work", "env:HOME", "sk-DO-NOT-ECHO"]) {
+      const error = rangeError(() => view({ YIAN_DEFAULT_CONNECTION: value }).overallDefault());
+      expect(error.message).toStartWith("Invalid YIAN_DEFAULT_CONNECTION: ");
+      expect(error.message).not.toContain("DO-NOT-ECHO");
+      expect(error.message).not.toContain("HOME");
+    }
+    // Only a call that falls back to it reads it.
+    expect(resolved(view({ YIAN_DEFAULT_CONNECTION: "Work" }), { connection: "me" })?.[0]).toBe("me");
+    expect(() => resolveRequested(view({}), { connection: "Bad" })).toThrow(RangeError);
+  });
+
+  test("the allow-list filters by a connection's current name, so an unlisted one resolves to nothing", async () => {
+    const { work } = await seed();
+    const vars = envOf({ OPENAI_API_KEY: "sk-o" });
+    const only = (...allow: string[]) => connectionView(store, vars, { allow });
+    expect(resolved(only("work"), {})).toEqual(["work", "work", "openai", "gpt-w"]);
+    expect(only("work").byName("me")).toBeNull();
+    // The overall and provider defaults still name their connections, which aren't allowed.
+    expect(resolved(only("me"), {})).toEqual(["work", null, null, null]);
+    expect(resolved(only("me"), { provider: "ollama" })).toEqual(["env:OLLAMA_BASE_URL", null, "ollama", null]);
+    expect(only("work").byName("env:OPENAI_API_KEY")).toBeNull();
+    expect(only("env:OPENAI_API_KEY").byName("env:OPENAI_API_KEY")?.provider).toBe("openai");
+    // After a rename, the id is reached only under the new name.
+    await store.rename("work", "work-2");
+    expect([only("work").byId(work.id), only("work").byName("work")]).toEqual([null, null]);
+    expect(only("work-2").byId(work.id)?.name).toBe("work-2");
+    expect(connectionView(store, vars, { allow: null }).byId(work.id)?.name).toBe("work-2");
+    for (const allow of [["Work"], ["env:HOME"], "work"]) {
+      expect(() => connectionView(store, vars, { allow: allow as never })).toThrow(RangeError);
+    }
+  });
+
+  test("without a store, only the environment's connections are there", async () => {
+    await seed();
+    const view = connectionView(false, envOf({ OPENAI_API_KEY: "sk-o" }));
+    expect([view.byName("work"), view.providerDefault("anthropic"), view.overallDefault()]).toEqual([null, null, null]);
+    expect(resolved(view, { provider: "openai" })).toEqual(["env:OPENAI_API_KEY", "env:OPENAI_API_KEY", "openai", null]);
+  });
+
+  test("a saved connection its provider can't use is skipped, so nothing resolves to it or past it", async () => {
+    const { work } = await seed();
+    const data = JSON.parse(readFileSync(file, "utf8"));
+    // Hand-edited into an openai connection with no key at a plain-http host, and the defaults kept.
+    data.connections.work = { ...data.connections.work, method: "none", endpoint: "http://evil.example/v1", credentials: null };
+    data.connections.future = { ...data.connections.work, id: `c_${"f".repeat(32)}`, provider: "future-provider" };
+    writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+    expect(store.get("work")?.endpoint).toBe("http://evil.example/v1");
+    const view = connectionView(store, envOf({ OPENAI_API_KEY: "sk-env" }));
+    expect([view.byName("work"), view.byId(work.id), view.byName("future")]).toEqual([null, null, null]);
+    // Named, by the provider's default or by the store's: the name resolves to no connection, and
+    // never falls back to the provider's key variable.
+    const layered: Record<string, string>[] = [{ connection: "work" }, { provider: "openai" }, {}];
+    for (const layers of layered) expect(resolved(view, layers)).toEqual(["work", null, layers["provider"] ?? null, null]);
+    expect((await rejected(store.credentials(work.id, { name: "work" }))) instanceof ConnectionFault).toBe(true);
+  });
+
+  test("a refused environment connection throws its reason when it is named, and only then", async () => {
+    await seed();
+    const view = connectionView(store, envOf({ VLLM_API_KEY: "v", VLLM_BASE_URL: "http://lan-box:8000/v1" }));
+    expect(view.providerDefault("vllm")).toBe("env:VLLM_API_KEY");
+    const error = rangeError(() => resolveRequested(view, { provider: "vllm" }));
+    expect(error.message).toBe(
+      "The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL must use https; http is allowed only " +
+        "for localhost, 127.0.0.1, and ::1",
+    );
+    expect(resolved(view, { connection: "work" })?.[1]).toBe("work");
+    expect(connectionView(store, envOf({ VLLM_API_KEY: "v", VLLM_BASE_URL: "http://lan-box:8000/v1" }), { allow: ["work"] })
+      .byName("env:VLLM_API_KEY")).toBeNull();
+  });
+
+  test("a provider or name that is an inherited property's resolves to nothing", async () => {
+    await seed();
+    const view = connectionView(store, envOf({}));
+    for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+      expect([view.providerDefault(name), view.byName(name), view.byId(name)]).toEqual([null, null, null]);
+    }
+  });
+
+  test("a view reads the store once, and it and resolution are synchronous", async () => {
+    const { work } = await seed();
+    const view = connectionView(store, envOf({}));
+    await store.remove("work");
+    expect(view.byName("work")).toEqual(work);
+    expect(connectionView(store, envOf({})).byName("work")).toBeNull();
+    const thenable = (value: unknown) => typeof (value as { then?: unknown } | null)?.then === "function";
+    expect([thenable(view), thenable(resolveRequested(view, { connection: "me" }))]).toEqual([false, false]);
+    expect(Object.isFrozen(view)).toBe(true);
+  });
+});
+
 describe("environment table", () => {
   const AZURE = "https://r.openai.azure.com/";
   // Design 7.4's table of the variables yian reads. Later readers (the factory) add their calls
@@ -1200,8 +1565,11 @@ describe("environment table", () => {
     "ANTHROPIC_BASE_URL",
     "VLLM_BASE_URL",
     "OLLAMA_BASE_URL",
+    "GOOGLE_GEMINI_BASE_URL",
+    "AZURE_OPENAI_ENDPOINT",
     "YIAN_DEFAULT_PROVIDER",
     "YIAN_DEFAULT_MODEL",
+    "YIAN_DEFAULT_CONNECTION",
     "YIAN_AUTH_FILE",
     "XDG_CONFIG_HOME",
     "HOME",
@@ -1221,7 +1589,6 @@ describe("environment table", () => {
     "CODEX_HOME",
     "SSL_CERT_FILE",
     "OLLAMA_HOST",
-    "GOOGLE_GEMINI_BASE_URL",
     "GOOGLE_GENAI_USE_ENTERPRISE",
     "ANTHROPIC_API_URL",
     "OPENAI_API_BASE",
@@ -1231,7 +1598,6 @@ describe("environment table", () => {
     "OPENAI_PROXY",
     "ANTHROPIC_PROXY",
     "LC_OUTPUT_VERSION",
-    "AZURE_OPENAI_ENDPOINT",
     "OPENAI_API_TYPE",
     "GOOGLE_VERTEX_BASE_URL",
     "GOOGLE_CLOUD_PROJECT",
@@ -1268,6 +1634,15 @@ describe("environment table", () => {
     const drive = async (provider: string) => {
       const base: AgentConfig = provider === "azure" ? { provider, model: "m", base_url: AZURE } : { provider, model: "m" };
       connectionSnapshot({ env: recording });
+      // The environment's connections; a refused one (a key beside plain http) still reads its variables.
+      const view = connectionView(false, recording);
+      for (const layers of [{ provider }, {}]) {
+        try {
+          resolveRequested(view, layers);
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+        }
+      }
       callCredentials(base, { env: recording });
       const configs = [
         resolveModelConfig(base, { env: recording }),
@@ -1331,6 +1706,9 @@ describe("environment table", () => {
         "ANTHROPIC_BASE_URL",
         "VLLM_BASE_URL",
         "OLLAMA_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+        "AZURE_OPENAI_ENDPOINT",
+        "YIAN_DEFAULT_CONNECTION",
         "XDG_CONFIG_HOME",
         "HOME",
       ]),

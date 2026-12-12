@@ -33,6 +33,7 @@ import {
   TextPart,
   ToolCallPart,
   ToolResultPart,
+  ToolSpec,
   Usage,
 } from "../../src/llm/messages.ts";
 import { AnthropicMessages, PROTOCOL } from "../../src/llm/protocols/anthropic_messages.ts";
@@ -1161,9 +1162,11 @@ describe("round trips", () => {
     return new AnthropicMessages({ model, provider: "anthropic", account, block, onReplayDegraded });
   }
 
-  /** Return the messages `protocol` sends for `messages`. */
+  const DOUBLE = new ToolSpec({ name: "double", description: "Double an integer.", parameters: { type: "object" } });
+
+  /** Return the messages `protocol` sends for `messages`, offering `double` as the loop does. */
   function sentBy(protocol: AnthropicMessages, messages: Message[]): JsonValue {
-    return protocol.buildBody(new Request({ messages }))["messages"]!;
+    return protocol.buildBody(new Request({ messages, tools: [DOUBLE] }))["messages"]!;
   }
 
   const FIRST_BLOCKS: JsonObject[] = [

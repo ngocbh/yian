@@ -34,6 +34,7 @@ import {
   Response,
   TextPart,
   ToolCallPart,
+  ToolResultPart,
 } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { Gemini } from "../../src/llm/protocols/gemini.ts";
@@ -376,6 +377,37 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
 
   test("a thinking value that is not an object is not thinking", () => {
     expect(planStructured(anthropic("claude-opus-4-8", { thinking: true }), OPEN).strategy).toBe("forced_tool");
+  });
+
+  test("after a tool loop, row 3 sends the loop's calls and results as text; row 2 sends them as tool blocks", () => {
+    const block: JsonObject = { thinking: { type: "adaptive" } };
+    const protocol = new AnthropicMessages({ model: "claude-opus-5-5", provider: "anthropic", block });
+    const loop = new Request({
+      messages: [
+        new Message({ role: "user", parts: [new TextPart("Rate the issue.")] }),
+        new Message({
+          role: "assistant",
+          parts: [new ToolCallPart({ id: "call_1", name: "github_search", arguments: { q: "x" } })],
+        }),
+        new Message({
+          role: "tool",
+          parts: [new ToolResultPart({ callId: "call_1", name: "github_search", content: "issue 7", isError: false })],
+        }),
+      ],
+    });
+    const closed = protocol.buildBody(planStructured(anthropic("claude-opus-5-5", block), REC).apply(loop));
+    expect(closed["messages"]).toEqual([
+      { role: "user", content: "Rate the issue." },
+      { role: "assistant", content: 'Called the tool github_search (call id call_1) with {"q":"x"}.' },
+      { role: "user", content: 'The tool github_search (call id call_1) returned: "issue 7"' },
+    ]);
+    expect(Object.hasOwn(closed, "tools")).toBe(false);
+    expect(Object.hasOwn(closed, "tool_choice")).toBe(false);
+    const open = protocol.buildBody(planStructured(anthropic("claude-opus-5-5", block), OPEN).apply(loop));
+    expect((open["messages"] as JsonObject[]).slice(1)).toEqual([
+      { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "github_search", input: { q: "x" } }] },
+      { role: "user", content: [{ type: "tool_result", content: "issue 7", tool_use_id: "call_1", is_error: false }] },
+    ]);
   });
 });
 

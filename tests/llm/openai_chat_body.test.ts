@@ -500,6 +500,46 @@ describe("tool messages", () => {
 });
 
 describe("tools, tool choice, parallel tool calls", () => {
+  // Pins today's body. No refusal from OpenAI or Azure is known, but gateways in front of Anthropic
+  // (LiteLLM) or Bedrock refuse a tool history with no `tools`, as OpenCode notes: #1964.
+  // The structured call after a tool loop already sends such a history (`planStructured`).
+  test("a history call to a tool this request doesn't offer is sent with its result", () => {
+    const notesRead = new ToolSpec({
+      name: "notes_read",
+      description: "Read the notes.",
+      parameters: { properties: {}, type: "object" },
+    });
+    const messages = [
+      new Message({ role: "user", parts: [new TextPart("Find the issue.")] }),
+      new Message({
+        role: "assistant",
+        parts: [new ToolCallPart({ id: "call_1", name: "github_search", arguments: { q: "x" } })],
+      }),
+      new Message({
+        role: "tool",
+        parts: [new ToolResultPart({ callId: "call_1", name: "github_search", content: "issue 7", isError: false })],
+      }),
+      new Message({ role: "user", parts: [new TextPart("Now read the notes.")] }),
+    ];
+    const sent: JsonObject[] = [
+      { role: "user", content: "Find the issue." },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ type: "function", id: "call_1", function: { name: "github_search", arguments: '{"q":"x"}' } }],
+      },
+      { role: "tool", tool_call_id: "call_1", content: "issue 7" },
+      { role: "user", content: "Now read the notes." },
+    ];
+    const head = { model: "grok-4", messages: sent, stream: true, stream_options: { include_usage: true } };
+    const notes = {
+      type: "function",
+      function: { name: "notes_read", description: "Read the notes.", parameters: { properties: {}, type: "object" } },
+    };
+    expect(bodyOf(messages, { tools: [notesRead] })).toEqual({ ...head, tools: [notes] });
+    expect(bodyOf(messages, { tools: [] })).toEqual(head);
+  });
+
   test("tools are function tools, strict only when set", () => {
     const strict = new ToolSpec({ name: "s", description: "Strict.", parameters: { type: "object" }, strict: false });
     expect(bodyOf([user("Hi.")], { tools: [DOUBLE, strict] })["tools"]).toEqual([

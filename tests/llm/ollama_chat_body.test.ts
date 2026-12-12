@@ -451,6 +451,42 @@ describe("author", () => {
 });
 
 describe("tools", () => {
+  // No provider is known to refuse this. The structured call after a tool loop already sends such
+  // a history, offering only its output tool or none (`planStructured`).
+  test("a history call to a tool this request doesn't offer is sent with its result", () => {
+    const notesRead = new ToolSpec({
+      name: "notes_read",
+      description: "Read the notes.",
+      parameters: { properties: {}, type: "object" },
+    });
+    const messages = [
+      new Message({ role: "user", parts: [new TextPart("Find the issue.")] }),
+      new Message({
+        role: "assistant",
+        parts: [new ToolCallPart({ id: "call_1", name: "github_search", arguments: { q: "x" } })],
+      }),
+      new Message({
+        role: "tool",
+        parts: [new ToolResultPart({ callId: "call_1", name: "github_search", content: "issue 7", isError: false })],
+      }),
+      new Message({ role: "user", parts: [new TextPart("Now read the notes.")] }),
+    ];
+    const sent: JsonObject[] = [
+      { role: "user", content: "Find the issue." },
+      { role: "assistant", tool_calls: [{ id: "call_1", function: { name: "github_search", arguments: { q: "x" } } }] },
+      { role: "tool", content: "issue 7", tool_name: "github_search", tool_call_id: "call_1" },
+      { role: "user", content: "Now read the notes." },
+    ];
+    const head = { model: QWEN, stream: true, options: {}, messages: sent };
+    const notes = {
+      type: "function",
+      function: { name: "notes_read", description: "Read the notes.", parameters: { properties: {}, type: "object" } },
+    };
+    expect(bodyOf(messages, { tools: [notesRead] })).toEqual({ ...head, tools: [notes] });
+    // Ollama always sends `tools`, empty when none is offered.
+    expect(bodyOf(messages, { tools: [] })).toEqual({ ...head, tools: [] });
+  });
+
   test("each tool is a function entry with its description and parameters", () => {
     const blank = new ToolSpec({ name: "blank", description: "", parameters: { type: "object" } });
     expect(bodyOf([user("Hi.")], { tools: [DOUBLE, blank] })["tools"]).toEqual([

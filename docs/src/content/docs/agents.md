@@ -222,6 +222,11 @@ instead, and the run goes on. Once their inline bytes pass `YIAN_MODEL_MAX_IMAGE
 (see [Reference](/reference/#all-defaults-and-limits)). The last item must be a user message. An
 agent's `${answer.new_messages}` holds the messages its call added (replies, tool calls and their
 results), so a chat loop can append them to its history, and a `case` can route on them.
+A history's tool calls go to the model as calls, whether or not the agent offers those tools.
+Anthropic's API is reported to refuse tool calls in a request that offers no tools (its docs don't
+say so), so there each call and its result go as text, the result quoted:
+`Called the tool github_search (call id toolu_01) with {"q":"x"}.` and
+`The tool github_search (call id toolu_01) returned: "issue 7"`.
 
 ## Structured output
 

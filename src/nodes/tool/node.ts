@@ -562,6 +562,8 @@ export class ToolNode extends Node {
    * @throws McpConnectError when the server doesn't start; the run's stop reason once it stops.
    * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed: the
    *   host's setup, which rejects the run.
+   * @throws ToolCheckError, never retried, for a call that names only the server when the server
+   *   doesn't offer a tool of its name.
    */
   private async serverToolSet(tools: ToolSet, key: string): Promise<ToolSet> {
     let listed: readonly FunctionTool[];
@@ -572,7 +574,10 @@ export class ToolNode extends Node {
       throw error;
     }
     if (this.toolRef.group !== null) return tools.withNodeScope({ groups: new Map([[key, listed]]), tools: [] });
-    return tools.withNodeScope({ groups: new Map(), tools: listed.filter((tool) => tool.name === key) });
+    const own = listed.filter((tool) => tool.name === key);
+    // Otherwise the bare name would reach another group's tool of that name.
+    if (own.length === 0) throw new ToolCheckError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(key)} now`);
+    return tools.withNodeScope({ groups: new Map(), tools: own });
   }
 
   /**

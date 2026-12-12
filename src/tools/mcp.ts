@@ -291,6 +291,21 @@ export interface McpToolFilter {
   readonly deny: readonly string[] | null;
 }
 
+/** The keys `mcpServer` takes, in the order its docs give them. */
+const OPTION_KEYS: readonly string[] = Object.freeze([
+  "command",
+  "args",
+  "env",
+  "cwd",
+  "url",
+  "headers",
+  "timeout",
+  "connectTimeout",
+  "label",
+  "concurrencySafe",
+  "tools",
+]);
+
 /** The checked options of an MCP server, as `mcpServer` builds them. */
 export interface McpServerSpec {
   readonly command: string | undefined;
@@ -320,13 +335,19 @@ export interface McpServerSpec {
  * @throws {RangeError} Neither or both of `command` and `url` are given, `url` is not an `http` or
  *   `https` URL with a host or is an `http` URL of a host other than `localhost`, `127.0.0.1` and
  *   `[::1]`, an option is given for the other kind of server, a timeout is not positive and
- *   finite, `command` or `label` is empty, or `tools` has a key other than `allow` and `deny`, an
- *   empty name, or a name in both lists.
+ *   finite, `command` or `label` is empty, `tools` has a key other than `allow` and `deny`, an
+ *   empty name, or a name in both lists, or `options` has a key that is no option, so a misspelled
+ *   `tools` can't leave every tool offered.
  *
  * @example
  * const files = mcpServer({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."] });
  */
 export function mcpServer(options: McpServerOptions): McpServer {
+  for (const key of Object.keys(options)) {
+    if (!OPTION_KEYS.includes(key)) {
+      throw new YianRangeError(`mcpServer has no option ${reprText(key)}; it takes ${OPTION_KEYS.join(", ")}`);
+    }
+  }
   // A `null` option is absent.
   const absent = <T>(value: T | null): T | undefined => (value === null ? undefined : value);
   const command = absent(options.command);
@@ -480,7 +501,8 @@ function checkToolFilter(value: unknown): McpToolFilter {
   }
   const allow = checkToolNames("allow", value["allow"]);
   const deny = checkToolNames("deny", value["deny"]);
-  const both = allow?.filter((name) => deny?.includes(name)) ?? [];
+  const denied = new Set(deny);
+  const both = allow?.filter((name) => denied.has(name)) ?? [];
   if (both.length > 0) throw new YianRangeError(`mcpServer tools names ${writeAsText(both)} in both allow and deny`);
   return Object.freeze({ allow, deny });
 }
@@ -1849,7 +1871,9 @@ export async function listAll(
       // Every listed name counts for `concurrencySafe`, so a host may drop a tool it marks.
       const twice = seen.has(name as string);
       seen.add(name as string);
-      // Dropped before any check, so a host can drop a tool yian can't use.
+      // Dropped before yian's checks, so a host can drop a repeat or a tool whose schema yian
+      // refuses. The SDK has checked the whole listing's shape already, so a denied tool without
+      // an object schema still fails the open.
       if (!filterKeeps(toolFilter, name)) continue;
       if (twice) throw new McpConnectError(`MCP server '${label}' lists the tool ${shown} twice`);
       if (!isRecord(inputSchema) || inputSchema.type !== "object") {

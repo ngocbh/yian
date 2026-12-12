@@ -274,6 +274,14 @@ describe("tool filter", () => {
     [{ allow: ["a"], only: ["b"] }, RangeError, "mcpServer tools takes allow and deny, not 'only'"],
   ];
 
+  test("a misspelled option is refused, so a filter can't be dropped by a typo", () => {
+    const known = "command, args, env, cwd, url, headers, timeout, connectTimeout, label, concurrencySafe, tools";
+    for (const key of ["toolz", "Tools", "deny", "allow"]) {
+      expect(() => build({ command: "x", [key]: ["a"] })).toThrow(`mcpServer has no option '${key}'; it takes ${known}`);
+    }
+    expect(() => build({ command: "x", toolz: undefined })).toThrow(RangeError);
+  });
+
   for (const [tools, error, message] of rows) {
     test(`tools ${JSON.stringify(tools)} raises ${error.name}`, () => {
       let thrown: unknown;
@@ -323,19 +331,23 @@ describe("tool filter", () => {
     expect(await kept(["Echo", "echo", "echo_all"], { allow: ["e*"] })).toEqual([]);
   });
 
-  test("a tool the filter drops is dropped before yian checks it, so a tool yian can't use doesn't fail the listing", async () => {
-    const loose = { schemas: { loose: { properties: {} } } };
-    expect(await kept(["echo", "loose"], { deny: ["loose"] }, loose)).toEqual(["echo"]);
-    expect(await kept(["echo", "loose"], { allow: ["echo"] }, loose)).toEqual(["echo"]);
+  test("a tool the filter drops skips yian's checks, so a repeat or a schema yian refuses doesn't fail the listing", async () => {
+    // The SDK passes a schema this deep, and FunctionTool refuses it; the SDK checks the
+    // listing's shape (an object schema for every tool) before yian sees it.
+    let deep: Record<string, unknown> = { type: "string" };
+    for (let i = 0; i < 120; i++) deep = { type: "object", properties: { a: deep } };
+    const schemas = { schemas: { deep } };
+    expect(await kept(["echo", "deep"], { deny: ["deep"] }, schemas)).toEqual(["echo"]);
+    expect(await kept(["echo", "deep"], { allow: ["echo"] }, schemas)).toEqual(["echo"]);
     expect(await kept(["twin", "echo", "twin"], { deny: ["twin"] })).toEqual(["echo"]);
     let error: unknown;
     try {
-      await kept(["echo", "loose"], { deny: ["echo"] }, loose);
+      await kept(["echo", "deep"], { deny: ["echo"] }, schemas);
     } catch (caught) {
       error = caught;
     }
     expect(error).toBeInstanceOf(McpConnectError);
-    expect((error as Error).message).toBe("MCP server 'listing' tool 'loose' has an input schema whose type is not 'object'");
+    expect((error as Error).message).toStartWith("MCP server 'listing' tool 'deep' is unusable: ");
   });
 
   test("concurrencySafe is checked against the full listing, so it may name a tool the filter drops", async () => {

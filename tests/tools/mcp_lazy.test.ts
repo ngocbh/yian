@@ -346,6 +346,41 @@ test(
   SLOW,
 );
 
+for (const [what, names, filter] of [
+  ["lists it", ["fetch", "x"], {}],
+  ["denies it", ["fetch", "x"], { deny: ["fetch"] }],
+  ["doesn't list it", ["x"], {}],
+] as const) {
+  test(
+    `a TOOL node's bare call of a server's own-name tool, when the server ${what}, never reaches another group's tool of that name`,
+    async () => {
+      let ran = 0;
+      const other = tool({
+        name: "fetch",
+        description: "Another group's fetch.",
+        parameters: { type: "object", properties: {} },
+        execute: () => {
+          ran += 1;
+          return "the other fetch ran";
+        },
+      });
+      const server = mcpServer({ ...namedOptions(...names), label: "fetch", tools: filter });
+      const result = await run(await toolFlow("fetch", "{}", 2), { fetch: server, web: [other] });
+      expect(ran).toBe(0);
+      if (names.length === 2 && !("deny" in filter)) {
+        expect(result.output).toBe("fetch ran");
+      } else {
+        // Refused as a check of the call, so `retries:` doesn't try it again.
+        expect(result.status).toBe("failed");
+        expect(result.failure!.message).toContain("MCP server 'fetch' doesn't offer the tool 'fetch' now");
+        expect(result.failure!.message).not.toContain("attempt");
+      }
+      await expectClosed(server);
+    },
+    SLOW,
+  );
+}
+
 test(
   "a TOOL node opens its server in each attempt, so retries: starts one that didn't start again",
   async () => {

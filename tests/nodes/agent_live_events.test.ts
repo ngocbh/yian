@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
-import { BUILTIN, forget, install } from "../../src/defaults.ts";
+import { BUILTIN, type Env, forget, install } from "../../src/defaults.ts";
 import type { FailureCode } from "../../src/diagnostics.ts";
 import {
   ModelCallFinished,
@@ -624,9 +624,9 @@ function recordingScheduler(): { scheduler: Scheduler; sleeps: number[] } {
 }
 
 /**
- * Evaluate AGENT `writer` over `chat` with one model retry, a recording scheduler and a draw of 1;
- * its steps (unless `steps: false`) go through `record`, else into `log` (a fresh one unless
- * given), which also gets every event, in order.
+ * Evaluate AGENT `writer` over `chat` with one model retry, a recording scheduler, a draw of 1 and
+ * a model access over `env` (default `NO_ENV`); its steps (unless `steps: false`) go through
+ * `record`, else into `log` (a fresh one unless given), which also gets every event, in order.
  */
 async function withSteps(
   chat: ScriptedModel,
@@ -637,6 +637,7 @@ async function withSteps(
     tools?: ToolSet;
     llmConfig?: Record<string, unknown>;
     output?: Type;
+    env?: Env;
   } = {},
 ) {
   install({ ...BUILTIN, modelRetries: 1 });
@@ -650,7 +651,7 @@ async function withSteps(
   const steps = options.steps === false ? null : new NodeSteps(1, [], record);
   const { scheduler, sleeps } = recordingScheduler();
   const outcome = await drive(node, {
-    models: { env: NO_ENV, createModel: () => chat },
+    models: { env: options.env ?? NO_ENV, createModel: () => chat },
     tools,
     steps,
     scheduler,
@@ -730,9 +731,10 @@ test("the final structured pass after a chat reply writes its calls after the ch
 
 test("a key echoed in a retried error is scrubbed in its failed model_call step", async () => {
   const key = "sk-sentinel-500-zqxw";
-  const llmConfig = { provider: "vllm", model: "m", api_key: key };
+  const llmConfig = { provider: "vllm", model: "m" };
   const chat = new ScriptedModel([new ProviderError("server", `upstream saw ${key}`, { status: 500 }), reply("ok")], llmConfig);
-  const { log } = await withSteps(chat, { llmConfig });
+  const env: Env = (name) => (name === "VLLM_API_KEY" ? key : NO_ENV(name));
+  const { log } = await withSteps(chat, { llmConfig, env });
   expect(stepsOf(log)[0]!["error"]).toEqual({ kind: "server", message: "upstream saw [REDACTED]" });
 });
 

@@ -549,6 +549,54 @@ describe("refusals", () => {
 });
 
 describe("tools", () => {
+  // No provider is known to refuse this. The structured call after a tool loop already sends such
+  // a history, offering only its output tool or none (`planStructured`).
+  test("a history call to a tool this request doesn't offer is sent with its result", () => {
+    const notesRead = new ToolSpec({
+      name: "notes_read",
+      description: "Read the notes.",
+      parameters: { properties: {}, type: "object" },
+    });
+    const messages = [
+      new Message({ role: "user", parts: [new TextPart("Find the issue.")] }),
+      new Message({
+        role: "assistant",
+        parts: [new ToolCallPart({ id: "call_1", name: "github_search", arguments: { q: "x" } })],
+      }),
+      new Message({
+        role: "tool",
+        parts: [new ToolResultPart({ callId: "call_1", name: "github_search", content: "issue 7", isError: false })],
+      }),
+      new Message({ role: "user", parts: [new TextPart("Now read the notes.")] }),
+    ];
+    const sent = [
+      { role: "user", parts: [{ text: "Find the issue." }] },
+      {
+        role: "model",
+        parts: [
+          { functionCall: { id: "call_1", name: "github_search", args: { q: "x" } }, thoughtSignature: PLACEHOLDER },
+        ],
+      },
+      {
+        role: "user",
+        parts: [{ functionResponse: { id: "call_1", name: "github_search", response: { output: "issue 7" } } }],
+      },
+      { role: "user", parts: [{ text: "Now read the notes." }] },
+    ];
+    const tail = { safetySettings: [], generationConfig: { candidateCount: 1n } };
+    const notes = {
+      name: "notes_read",
+      description: "Read the notes.",
+      parametersJsonSchema: { properties: {}, type: "object" },
+    };
+    expect(bodyOf(messages, { tools: [notesRead] })).toEqual({
+      contents: sent,
+      tools: [{ functionDeclarations: [notes] }],
+      ...tail,
+    });
+    expect(bodyOf(messages, { tools: [] })).toEqual({ contents: sent, ...tail });
+  });
+
   test("every tool goes in one functionDeclarations entry, in order, description always", () => {
     const blank = new ToolSpec({ name: "blank", description: "", parameters: { type: "object" } });
     expect(bodyOf([user("Hi.")], { tools: [DOUBLE, blank] })["tools"]).toEqual([

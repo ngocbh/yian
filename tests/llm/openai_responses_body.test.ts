@@ -761,6 +761,42 @@ describe("author", () => {
 });
 
 describe("tools, tool choice, parallel tool calls", () => {
+  // No provider is known to refuse this. The structured call after a tool loop already sends such
+  // a history, offering only its output tool or none (`planStructured`).
+  test("a history call to a tool this request doesn't offer is sent with its result", () => {
+    const notesRead = new ToolSpec({
+      name: "notes_read",
+      description: "Read the notes.",
+      parameters: { properties: {}, type: "object" },
+    });
+    const messages = [
+      new Message({ role: "user", parts: [new TextPart("Find the issue.")] }),
+      new Message({
+        role: "assistant",
+        parts: [new ToolCallPart({ id: "call_1", name: "github_search", arguments: { q: "x" } })],
+      }),
+      new Message({
+        role: "tool",
+        parts: [new ToolResultPart({ callId: "call_1", name: "github_search", content: "issue 7", isError: false })],
+      }),
+      new Message({ role: "user", parts: [new TextPart("Now read the notes.")] }),
+    ];
+    const input: JsonObject[] = [
+      { type: "message", role: "user", content: "Find the issue." },
+      { type: "function_call", name: "github_search", arguments: '{"q":"x"}', call_id: "call_1" },
+      { type: "function_call_output", call_id: "call_1", output: "issue 7" },
+      { type: "message", role: "user", content: "Now read the notes." },
+    ];
+    const notes = {
+      type: "function",
+      name: "notes_read",
+      description: "Read the notes.",
+      parameters: { properties: {}, type: "object" },
+    };
+    expect(bodyOf(messages, { tools: [notesRead] })).toEqual({ model: "gpt-5.5", input, stream: true, tools: [notes] });
+    expect(bodyOf(messages, { tools: [] })).toEqual({ model: "gpt-5.5", input, stream: true });
+  });
+
   test("strict is sent only when set", () => {
     const open = new ToolSpec({
       name: "open",

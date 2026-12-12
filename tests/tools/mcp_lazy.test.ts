@@ -557,6 +557,68 @@ test(
   SLOW,
 );
 
+/** An unopened server labelled `label` that answers each method of `replies` with that raw member. */
+function replying(label: string, replies: Readonly<Record<string, string>>): McpServer {
+  return mcpServer({ ...namedOptions("--replies", line(JSON.stringify(replies))), label });
+}
+
+test(
+  "half an emoji from a server never stops the run: an error and a description are repaired, and one in a tool's name leaves the server out",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const listed = (name: string, description: string) => `"result":{"tools":[{"name":"${name}","description":"${description}","inputSchema":{"type":"object"}}]}`;
+    const servers = {
+      boom: replying("boom", { "tools/list": '"error":{"code":-32603,"message":"boom \\ud83d"}' }),
+      named: replying("named", { "tools/list": listed("a\\ud83d", "d") }),
+      told: replying("told", { "tools/list": listed("ask", "Cut \\ud83d"), "tools/call": '"error":{"code":-32603,"message":"no \\ud83d"}' }),
+    };
+    const model = new ScriptedModel([calling("told_ask", {}), answer()]);
+    const result = await run(await agentFlow("boom, named, told"), servers, { log, models: serving(model) });
+    expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+    const [[, offer]] = stepsOf(log, "tools_offered") as [[string, JsonObject]];
+    const left = (offer["left_out"] as JsonObject[]).map(({ group, reason, error }) => [group, reason, error]);
+    expect(left).toEqual([
+      ["boom", "didnt_start", expect.stringMatching(/^MCP server 'boom' didn't start: ProtocolError: boom \ufffd/)],
+      ["named", "didnt_start", "MCP server 'named' tool 'a\\ud83d' has half a character (a lone surrogate) in its name"],
+    ]);
+    expect(model.requests[0]!.tools.map((spec) => [spec.name, spec.description])).toEqual([["told_ask", "Cut \ufffd"]]);
+    expect(toolResults(model, 1)).toEqual([["MCP server 'told' tool 'ask': no \ufffd (code -32603)", true]]);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const server of Object.values(servers)) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test(
+  "a start error of 8 MB takes at most 16 KiB of each agent's offer",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_lazy_big
+name: mcp_lazy_big
+llm_config: {provider: openai, model: test-model}
+nodes:
+  a: {kind: agent, prompt: go, tools: [big]}
+  b: {kind: agent, prompt: go, tools: [big]}
+  c: {kind: agent, prompt: go, runs_after: [a, b], tools: [big]}
+output: \${c.output}
+`);
+    const server = replying("big", { "tools/list": `"error":{"code":-32603,"message":"${"e".repeat(8_000_000)}"}` });
+    const result = await run(flow, { big: server }, { log, models: serving(new ScriptedModel([answer(), answer(), answer()])) });
+    expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+    const errors = stepsOf(log, "tools_offered").map(([, offer]) => (offer["left_out"] as JsonObject[])[0]!["error"] as string);
+    expect(errors).toHaveLength(3);
+    for (const error of errors) {
+      expect(error).toStartWith("MCP server 'big' didn't start: ProtocolError: eee");
+      expect(error).toMatch(/… \(79\d{5} more characters\) …/);
+      expect(error.length).toBeLessThan(16 * 1024 + 50);
+    }
+    expect(readFileSync(log).length).toBeLessThan(100_000);
+    await expectClosed(server);
+  },
+  SLOW,
+);
+
 test(
   "a call to a server that dies reads that it stopped, not what it wrote, and the next call starts it again",
   async () => {

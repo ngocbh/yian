@@ -1163,6 +1163,23 @@ describe("McpServer open and close", () => {
     expect(lister.calls).toEqual([undefined]);
   });
 
+  test("half an emoji in a description or title is repaired, and one in a tool's name fails the listing, unless the filter drops the tool", async () => {
+    const schema = { type: "object", properties: {} };
+    const told = [
+      { name: "a", description: "Cut \ud83d", inputSchema: schema },
+      { name: "b", title: "\udc00 title", inputSchema: schema },
+    ];
+    expect((await listAll(standIn(told), listing("listing"))).tools.map((tool) => tool.description)).toEqual(["Cut \ufffd", "\ufffd title"]);
+    const named = [{ name: "ok", inputSchema: schema }, { name: "a\ud83d", inputSchema: schema }];
+    const error = await rejection(listAll(standIn(named), listing("listing")));
+    expect(error).toBeInstanceOf(McpConnectError);
+    expect(error.message).toBe("MCP server 'listing' tool 'a\\ud83d' has half a character (a lone surrogate) in its name");
+    const { tools } = await listAll(standIn(named), { ...listing("listing"), toolFilter: { allow: ["ok"], deny: null } });
+    expect(tools.map((tool) => tool.name)).toEqual(["ok"]);
+    const titled = [{ name: "a", inputSchema: { ...schema, title: "x\ud83d" } }];
+    expect((await rejection(listAll(standIn(titled), listing("listing")))).message).toStartWith("MCP server 'listing' tool 'a' is unusable: ");
+  });
+
   test("a server without the tools capability lists nothing and sends no tools/list", async () => {
     const lister = standIn([{ name: "a", inputSchema: { type: "object" } }], {});
     expect((await listAll(lister, listing("listing"))).tools).toEqual([]);

@@ -910,10 +910,19 @@ export class McpServer {
     return this;
   }
 
-  /** Scrub this server's secrets from `error`'s message, stack and causes, in place. */
+  /**
+   * Return `error` as this server's users get it, its message, stack and causes changed in place:
+   * this server's secrets scrubbed; then, when a model reads another text for it (`MODEL_TEXT`),
+   * so only a host reads these, each cut to `ERROR_KEEP_CHARS` (`cutMiddle`); and a lone surrogate,
+   * which the run log can't hold, as U+FFFD. The scrub reads the whole text, so a cut never leaves
+   * part of a secret.
+   */
   private scrubbed<T>(error: T): T {
-    if (this.secrets.length === 0) return error;
-    return scrubError(error, (text) => this.scrubbedText(text));
+    const hostOnly = ownModelText(error) !== null;
+    return scrubError(error, (text) => {
+      const scrubbed = this.scrubbedText(text);
+      return (hostOnly ? cutMiddle(scrubbed) : scrubbed).toWellFormed();
+    });
   }
 
   /** @internal `text` with this server's secrets scrubbed, as in its errors. */
@@ -2090,8 +2099,8 @@ export interface ListOptions {
  * @returns The tools kept, frozen and in listing order, and the type of each one's listed
  *   `outputSchema` read open (`null` when too deep or unsupported), by tool name.
  * @throws {McpConnectError} The server lists more than 100 pages; or a tool kept is listed twice,
- *   has an input schema whose type is not `"object"`, or is one `FunctionTool` refuses; or
- *   `concurrencySafe` names a tool the server doesn't list, kept or not.
+ *   has a lone surrogate in its name or an input schema whose type is not `"object"`, or is one
+ *   `FunctionTool` refuses; or `concurrencySafe` names a tool the server doesn't list, kept or not.
  */
 export async function listAll(
   lister: ToolLister,
@@ -2122,6 +2131,10 @@ export async function listAll(
       // refuses. The SDK has checked the whole listing's shape already, so a denied tool without
       // an object schema still fails the open.
       if (!filterKeeps(toolFilter, name)) continue;
+      // A call must name the tool as the server does, so its name can't be repaired.
+      if (!(name as string).isWellFormed()) {
+        throw new McpConnectError(`MCP server '${label}' tool ${shown} has half a character (a lone surrogate) in its name`);
+      }
       if (twice) throw new McpConnectError(`MCP server '${label}' lists the tool ${shown} twice`);
       if (!isRecord(inputSchema) || inputSchema.type !== "object") {
         throw new McpConnectError(
@@ -2134,7 +2147,8 @@ export async function listAll(
         tools.push(
           new FunctionTool({
             name: name as string,
-            description: (description || title || name) as string,
+            // Only a model reads it, so half an emoji, which the run log can't hold, is repaired.
+            description: ((description || title || name) as string).toWellFormed(),
             parametersJsonSchema: inputSchema as JsonObject,
             isConcurrencySafe: marked ? () => true : null,
             execute: (args, ctx) => call(listed, args, ctx),
@@ -2272,6 +2286,20 @@ function spawnFailure(error: unknown): unknown {
  */
 const STDERR_KEEP_CHARS = 16 * 1024;
 const STDERR_LINES = 20;
+
+/** How much of a server's error that only a host reads yian keeps: a server's own text may be megabytes. */
+const ERROR_KEEP_CHARS = STDERR_KEEP_CHARS;
+
+/**
+ * Return `text`, or when it is longer than `ERROR_KEEP_CHARS` its two halves of that, with how much
+ * is cut between them: an error begins with the server and why, and ends with its last stderr lines.
+ */
+function cutMiddle(text: string): string {
+  const cut = text.length - ERROR_KEEP_CHARS;
+  if (cut <= 0) return text;
+  const half = ERROR_KEEP_CHARS / 2;
+  return `${text.slice(0, half)}… (${cut} more characters) …${text.slice(-half)}`;
+}
 
 /**
  * The script of a stdio server's watcher, run by `sh` with only `PATH` set, in its own process

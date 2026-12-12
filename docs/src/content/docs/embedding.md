@@ -1364,6 +1364,9 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     path or folder, stays in fields only the host reads: a `tools_offered` `left_out` entry's
     `error`, a call's `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a
     failed node's message and traceback; a flow tool's caller reads the failure's `model_text`.
+    Past 16,384 characters, its middle is cut and it says how much.
+  - Half an emoji, which the log can't hold, reads `�` in a tool's description or an error; a
+    server with one in a tool's name doesn't start.
   - yian scrubs a server's secrets of 8 or more characters from every error it builds for it,
     stderr included. In any letter case: each value of `env` and `headers` (and the token after a
     scheme word, as in `Bearer …`), and the URL's username, password and query values. As written:
@@ -1372,7 +1375,9 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     arg's username, password and query values. So an arg of 8 or more characters, such as a path
     or `production`, reads `[REDACTED]` in an error, the model's included; to keep a word readable,
     give it to the server some other way, such as in a file it reads. A stderr line yian kept only
-    the end of is left out. The log records none of a server's options.
+    the end of is left out. The log records none of a server's options. Only errors are scrubbed:
+    a secret the server writes into a tool's name, description or schema, like one in a call's
+    result, reaches the model and the log.
   - A server you opened yourself with `await server.open()` stays open, and you close it. Its
     tools are listed already, so a bare name reaches them. One that died is reconnected by its
     next call.

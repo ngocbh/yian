@@ -12,7 +12,6 @@ import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import process from "node:process";
 
-import { accountHome } from "../src/cli/memory_bind.ts";
 import { homeDir, runtime } from "../src/platform.ts";
 
 const FIXTURE = `import { afterAll, test } from "bun:test";
@@ -87,7 +86,6 @@ test("an environment without HOME finds the test's home, not the account's", () 
   const home = process.env.HOME!;
   expect(home.split(sep).at(-3)).toStartWith("yian-test-");
   for (const value of [undefined, ""]) expect(homeDir(() => value)).toBe(home);
-  expect(accountHome()).toBe(home);
 });
 
 test("a test that opens a file in the account's own yian folders fails, though it caught the error", () => {

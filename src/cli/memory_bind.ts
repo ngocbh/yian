@@ -10,8 +10,9 @@
  * platform's path helpers and the file system.
  */
 
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, type Stats } from "node:fs";
+import { lstatSync, readFileSync, type Stats } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import { START_ID } from "../compile/model.ts";
@@ -24,7 +25,7 @@ import { VectorDBMemory, type VectorDBMemoryOptions } from "../memory/vectordb.t
 import type { Embed, EmbeddingModel } from "../llm/embeddings.ts";
 import { embeddingModel } from "../llm_clients/connection.ts";
 import type { Parameter } from "../nodes/contracts.ts";
-import { homeDir, isSystemError, leavesRoot } from "../platform.ts";
+import { homeDir, isSystemError, leavesRoot, runtime } from "../platform.ts";
 import type { MemoryDrift } from "../run.ts";
 import { iterRunRecords, type PoolCommitRecord } from "../runtime/log.ts";
 import { YianRangeError } from "../typesys/errors.ts";
@@ -38,6 +39,9 @@ const PROJECT_KEY_HEX = 8;
 
 /** The most characters of the folder-name part of a project key. */
 const PROJECT_NAME_CHARS = 32;
+
+/** How long the system may take to look up the account's entry, which may be in a network directory. */
+const ENTRY_TIMEOUT_MS = 10_000;
 
 /** Return the folder the CLI's default memories live in, `~/.yian/memory`, under `home`. */
 export function memoryRoot(home: string): string {
@@ -147,15 +151,28 @@ function lstatOrNull(path: string): Stats | null {
 
 /**
  * Return the account's home folder as the system records it, whatever `HOME` says, or `null` when
- * the system has no entry for the account.
+ * the system has no entry for the account or it can't be read.
  */
 export function accountHome(): string | null {
   try {
-    return homeDir(() => undefined) || null;
+    // Bun's `userInfo` gives the `HOME` the process started with, when it had one.
+    return (runtime === "bun" ? recordedHome() : homeDir(() => undefined)) || null;
   } catch {
     // A uid with no passwd entry, as in some containers: `HOME` alone is checked.
     return null;
   }
+}
+
+/** Return the home in the account's passwd entry, `name:password:uid:...:home:shell`. */
+function recordedHome(): string | undefined {
+  const uid = String(process.geteuid!());
+  // macOS keeps its users out of /etc/passwd; `id -P` prints an entry from its directory service.
+  const [command, args] =
+    process.platform === "darwin" ? ["/usr/bin/id", ["-P", uid]] : ["/usr/bin/getent", ["passwd", uid]];
+  const { status, stdout } = spawnSync(command, args, { encoding: "utf8", env: {}, timeout: ENTRY_TIMEOUT_MS });
+  // A small container may have no `getent`.
+  const entries = status === 0 ? stdout : readFileSync("/etc/passwd", "utf8");
+  return entries.split("\n").map((line) => line.split(":")).find((fields) => fields[2] === uid)?.at(-2);
 }
 
 /**

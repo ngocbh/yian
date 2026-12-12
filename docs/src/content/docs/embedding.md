@@ -1312,13 +1312,19 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   lets those tools' calls in one reply run together, as `isConcurrencySafe` does for a host tool.
   It needs the optional peer package `@modelcontextprotocol/client`. An interrupt cancels a
   waiting call on the server, and the model reads `McpCallInterrupted` as its result.
+  - `tools: { allow, deny }` narrows what the server lists, by exact tool name, before anything
+    sees it: `allow` keeps only those tools, `deny` drops its own. A name the server doesn't list
+    is ignored; one in both lists is a `RangeError`. A tool left out is offered to no agent, and
+    no call reaches it. `server.toolFilter` gives both lists, sorted and without repeats.
   - A server you pass unopened opens on first use: when an agent that grants it starts, or when a
     TOOL node calls it. yian closes it when the `runFlow` or `advance` call ends; the next call
     opens it again when it needs it. A bare tool name never reaches its tools: grant
     `{github: [search]}` or `github`, and call `{github: search}`. The call claims it for the
     run, so another run given it meanwhile is refused at its start, as for one the run opened.
   - The first agent to list a server records its tools in the log, and the run keeps them: a later
-    agent, a resume and `agentCall` read them there, and the server opens only for a call.
+    agent, a resume and `agentCall` read them there, and the server opens only for a call. A call
+    to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server 'github'
+    doesn't offer the tool 'x' now` and is never sent.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
     a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why, with
     the server's secrets scrubbed. A call to it fails with `McpConnectError`, a call to one that

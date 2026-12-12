@@ -23,7 +23,7 @@ import type { Writable } from "node:stream";
 import type * as Sdk from "@modelcontextprotocol/client";
 
 import { current } from "../defaults.ts";
-import { reprText } from "../diagnostics.ts";
+import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import { scrub } from "../llm/auth.ts";
 import { encodeBody } from "../llm/body.ts";
 import { parseReceivedJson, receivedBound, scrubError } from "../llm/errors.ts";
@@ -275,6 +275,20 @@ export interface McpServerOptions {
   label?: string;
   /** Whether the server's tools may run beside other calls: all of them, or those named. */
   concurrencySafe?: boolean | readonly string[];
+  /**
+   * Narrow the tools the server lists, by exact name, before anything sees them: with `allow`,
+   * only those are kept, in the server's order; with `deny`, those are dropped. A name the server
+   * doesn't list is ignored. A call to a tool left out never reaches the server.
+   */
+  tools?: { readonly allow?: readonly string[]; readonly deny?: readonly string[] };
+}
+
+/** A server's `tools` option, checked: each list sorted by code unit and without duplicates. */
+export interface McpToolFilter {
+  /** The only tools kept; `null` keeps every tool. */
+  readonly allow: readonly string[] | null;
+  /** The tools dropped; `null` drops none. */
+  readonly deny: readonly string[] | null;
 }
 
 /** The checked options of an MCP server, as `mcpServer` builds them. */
@@ -289,6 +303,7 @@ export interface McpServerSpec {
   readonly connectTimeout: number | undefined;
   readonly label: string | undefined;
   readonly concurrencySafe: boolean | readonly string[];
+  readonly tools: McpToolFilter;
 }
 
 /**
@@ -300,11 +315,13 @@ export interface McpServerSpec {
  * @returns The server, not yet open.
  * @throws {TypeError} An option has the wrong type: `args` a string or holding a non-string, `env`
  *   or `headers` not a record of strings to strings, a timeout not a number, `concurrencySafe`
- *   neither a boolean nor an array of strings.
+ *   neither a boolean nor an array of strings, `tools` not a plain object or a list of it not an
+ *   array of strings.
  * @throws {RangeError} Neither or both of `command` and `url` are given, `url` is not an `http` or
  *   `https` URL with a host or is an `http` URL of a host other than `localhost`, `127.0.0.1` and
  *   `[::1]`, an option is given for the other kind of server, a timeout is not positive and
- *   finite, or `command` or `label` is empty.
+ *   finite, `command` or `label` is empty, or `tools` has a key other than `allow` and `deny`, an
+ *   empty name, or a name in both lists.
  *
  * @example
  * const files = mcpServer({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."] });
@@ -322,6 +339,7 @@ export function mcpServer(options: McpServerOptions): McpServer {
   const connectTimeout = absent(options.connectTimeout);
   const label = absent(options.label);
   const concurrencySafe = absent(options.concurrencySafe);
+  const tools = absent(options.tools);
   if ((command === undefined) === (url === undefined)) {
     throw new YianRangeError("mcpServer needs exactly one of command or url");
   }
@@ -374,6 +392,7 @@ export function mcpServer(options: McpServerOptions): McpServer {
     connectTimeout,
     label,
     concurrencySafe: checkConcurrencySafe(concurrencySafe),
+    tools: checkToolFilter(tools),
   });
 }
 
@@ -443,6 +462,49 @@ function checkConcurrencySafe(value: unknown): boolean | readonly string[] {
     names.push(name);
   }
   return Object.freeze(names);
+}
+
+/**
+ * Return `value` as a frozen filter whose lists are sorted by code unit and without duplicates,
+ * so two spellings of one filter are equal; or throw.
+ */
+function checkToolFilter(value: unknown): McpToolFilter {
+  if (value === undefined) return Object.freeze({ allow: null, deny: null });
+  if (!isRecord(value)) {
+    throw new YianTypeError(`mcpServer tools must be an object holding allow or deny, got ${jsTypeName(value)}`);
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "allow" && key !== "deny") {
+      throw new YianRangeError(`mcpServer tools takes allow and deny, not ${reprText(key)}`);
+    }
+  }
+  const allow = checkToolNames("allow", value["allow"]);
+  const deny = checkToolNames("deny", value["deny"]);
+  const both = allow?.filter((name) => deny?.includes(name)) ?? [];
+  if (both.length > 0) throw new YianRangeError(`mcpServer tools names ${writeAsText(both)} in both allow and deny`);
+  return Object.freeze({ allow, deny });
+}
+
+/** Return the tool names `value` holds, sorted and once each; `null` when absent; or throw. */
+function checkToolNames(list: "allow" | "deny", value: unknown): readonly string[] | null {
+  if (value === undefined || value === null) return null;
+  const message = `mcpServer tools.${list} must be an array of tool names`;
+  if (!Array.isArray(value)) throw new YianTypeError(message);
+  const names = new Set<string>();
+  // Index every slot, so a hole reads as `undefined` and fails.
+  for (let i = 0; i < value.length; i++) {
+    const name: unknown = value[i];
+    if (typeof name !== "string") throw new YianTypeError(message);
+    if (name === "") throw new YianRangeError(`mcpServer tools.${list} must not hold an empty name`);
+    names.add(name);
+  }
+  return Object.freeze([...names].sort(compareCodeUnits));
+}
+
+/** Whether `filter` keeps the listed tool `name`, matched exactly. */
+function filterKeeps(filter: McpToolFilter, name: unknown): boolean {
+  const holds = (list: readonly string[]) => list.includes(name as string);
+  return (filter.allow === null || holds(filter.allow)) && !(filter.deny !== null && holds(filter.deny));
 }
 
 /** A server that keeps returning cursors would otherwise keep `open()` listing forever. */
@@ -606,8 +668,8 @@ function newGeneration(): Generation {
  * An MCP server whose tools a flow calls as host tools.
  *
  * Build one with `mcpServer`. While open, `tools` holds the tools the server listed when it
- * opened; a later change to the server's tool list is ignored. A server opened with `open()`
- * belongs to the host, which closes it; `await using` does both.
+ * opened, narrowed by its `tools` option; a later change to the server's tool list is ignored. A
+ * server opened with `open()` belongs to the host, which closes it; `await using` does both.
  *
  * When an open server ends on its own (its process exits, or an HTTP server forgets the session),
  * the next call reconnects it once, with the same tools: it starts the command again or opens a
@@ -666,6 +728,11 @@ export class McpServer {
     return this.spec.concurrencySafe;
   }
 
+  /** The `tools` option, checked: the names its listing keeps and drops. Known without opening. */
+  get toolFilter(): McpToolFilter {
+    return this.spec.tools;
+  }
+
   /**
    * @internal Claim the unopened server for the run `token` until it releases it
    * (`releaseClaim`), so no other run, nor the host, opens it meanwhile.
@@ -692,7 +759,7 @@ export class McpServer {
   }
 
   /**
-   * The server's tools, in the order it listed them.
+   * The server's tools, in the order it listed them, but those its `tools` option drops.
    *
    * @throws {Error} The server is not open.
    */
@@ -714,8 +781,8 @@ export class McpServer {
    * @throws {AlreadyOpenError} The server is already open, or still opening.
    * @throws {McpSdkMissingError} The MCP SDK (`@modelcontextprotocol/client`) is not installed.
    * @throws {McpConnectError} The server doesn't start, doesn't list its tools within the connect
-   *   timeout, lists a tool twice or a tool yian can't use, or `concurrencySafe` names a tool it
-   *   doesn't list; or `close()` ran while it started.
+   *   timeout, lists a tool its filter keeps twice or one yian can't use, or `concurrencySafe` names
+   *   a tool it doesn't list; or `close()` ran while it started.
    */
   open(options: { signal?: AbortSignal } = {}): Promise<this> {
     return this.start(HOST, options.signal);
@@ -870,6 +937,7 @@ export class McpServer {
           {
             label,
             concurrencySafe: this.spec.concurrencySafe,
+            toolFilter: this.spec.tools,
             call: (tool, args, ctx) => this.callTool(tool, args, ctx),
             ...request(),
           },
@@ -1575,9 +1643,10 @@ export class RunServers {
   /**
    * Return stand-ins for the tools `specs` of the server under `key`, as a model is shown them.
    * Each call opens the server (`open`, with `signal`) and sends through its listed tool of that
-   * name. A stop or an interrupt of the call ends its wait on the open, which goes on for the
-   * run's other uses. A failed open throws `hostFault(error)`, which may make a host's setup error
-   * (`McpSdkMissingError`) one the run rejects with.
+   * name; when the server doesn't list it now, or its filter drops it, the call sends nothing and
+   * throws `McpToolError` naming `key`. A stop or an interrupt of the call ends its wait on the
+   * open, which goes on for the run's other uses. A failed open throws `hostFault(error)`, which
+   * may make a host's setup error (`McpSdkMissingError`) one the run rejects with.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
    */
@@ -1603,9 +1672,10 @@ export class RunServers {
           } catch (error) {
             throw hostFault(error);
           }
+          // The live server's tools, which its filter narrowed: a tool it drops is never sent.
           const listed = server.tools.find((tool) => tool.name === name);
           if (listed === undefined) {
-            throw new McpToolError(`MCP server '${server.label}' no longer lists the tool ${reprText(name)}`);
+            throw new McpToolError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`);
           }
           return await listed.execute(args, ctx);
         },
@@ -1733,6 +1803,8 @@ export interface ListOptions {
   label: string;
   /** The server's `concurrencySafe` option. */
   concurrencySafe: boolean | readonly string[];
+  /** The server's checked `tools` option: the tools it drops before any check. */
+  toolFilter: McpToolFilter;
   /** Runs one call of the listed `tool`; each tool's `execute` delegates to it. */
   call: (tool: ListedTool, args: Record<string, unknown>, ctx: ToolContext<unknown>) => Promise<unknown>;
   /** Aborts the listing. */
@@ -1742,20 +1814,21 @@ export interface ListOptions {
 }
 
 /**
- * List the server's tools and wrap each in a `FunctionTool`. A server that declares no `tools`
- * capability lists none, and gets no `tools/list` request.
+ * List the server's tools and wrap each in a `FunctionTool`, but those `toolFilter` drops, which
+ * are dropped before any check. A server that declares no `tools` capability lists none, and
+ * gets no `tools/list` request.
  *
- * @returns The tools, frozen and in listing order, and the type of each listed `outputSchema`
- *   read open (`null` when too deep or unsupported), by tool name.
- * @throws {McpConnectError} The server lists more than 100 pages, a tool twice, a tool whose input
- *   schema's type is not `"object"` or a tool `FunctionTool` refuses; or `concurrencySafe` names
- *   a tool it doesn't list.
+ * @returns The tools kept, frozen and in listing order, and the type of each one's listed
+ *   `outputSchema` read open (`null` when too deep or unsupported), by tool name.
+ * @throws {McpConnectError} The server lists more than 100 pages; or a tool kept is listed twice,
+ *   has an input schema whose type is not `"object"`, or is one `FunctionTool` refuses; or
+ *   `concurrencySafe` names a tool the server doesn't list, kept or not.
  */
 export async function listAll(
   lister: ToolLister,
   options: ListOptions,
 ): Promise<{ tools: readonly FunctionTool[]; outputTypes: Map<string, Type | null> }> {
-  const { label, concurrencySafe, call, signal, timeout } = options;
+  const { label, concurrencySafe, toolFilter, call, signal, timeout } = options;
   const tools: FunctionTool[] = [];
   const outputTypes = new Map<string, Type | null>();
   const seen = new Set<string>();
@@ -1773,7 +1846,12 @@ export async function listAll(
     for (const tool of listed) {
       const { name, title, description, inputSchema, outputSchema } = tool as Record<string, unknown>;
       const shown = reprText(String(name));
-      if (seen.has(name as string)) throw new McpConnectError(`MCP server '${label}' lists the tool ${shown} twice`);
+      // Every listed name counts for `concurrencySafe`, so a host may drop a tool it marks.
+      const twice = seen.has(name as string);
+      seen.add(name as string);
+      // Dropped before any check, so a host can drop a tool yian can't use.
+      if (!filterKeeps(toolFilter, name)) continue;
+      if (twice) throw new McpConnectError(`MCP server '${label}' lists the tool ${shown} twice`);
       if (!isRecord(inputSchema) || inputSchema.type !== "object") {
         throw new McpConnectError(
           `MCP server '${label}' tool ${shown} has an input schema whose type is not 'object'`,
@@ -1797,7 +1875,6 @@ export async function listAll(
           cause: error,
         });
       }
-      seen.add(name as string);
     }
   }
   if (typeof concurrencySafe !== "boolean") {

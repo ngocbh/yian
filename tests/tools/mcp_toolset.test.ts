@@ -52,6 +52,7 @@ class FakeServer extends McpServer {
       connectTimeout: undefined,
       label,
       concurrencySafe: false,
+      tools: { allow: null, deny: null },
     };
     super(spec);
     this.listed = listed;
@@ -158,6 +159,24 @@ describe("an MCP server in a ToolSet", () => {
     const quitter = new FakeServer("quitter", [serverTool("exit_now")], { dead: true });
     expect(new ToolSet({ fake: quitter }).scope().group("fake")).toEqual(["exit_now"]);
   });
+
+  test(
+    "an open server's group holds only the tools its filter keeps, and a grant of it only those",
+    async () => {
+      const narrowed = await mcpServer({ ...stdioOptions("--marker", marker, "--only", "echo,add"), tools: { deny: ["add"] } }).open();
+      try {
+        const tools = new ToolSet({ fake: narrowed });
+        expect(tools.scope().group("fake")).toEqual(["echo"]);
+        expect(expandGrants([asToolGrant("fake")], tools.scopes()).map((each) => each.visible)).toEqual(["fake_echo"]);
+        expect(() => tools.resolve([{ group: "fake", name: "add" }])).toThrow("`fake` has no tool `add`");
+        expect(await tools.invoke({ group: "fake", name: "echo" }, { text: "hi" })).toBe("hi");
+      } finally {
+        await narrowed.close();
+      }
+    },
+    // Opening spawns a process; the default 5 s is too tight on a loaded machine.
+    15_000,
+  );
 
   test(
     "a dead server's next call through a new ToolSet reconnects it",

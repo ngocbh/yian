@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
-import { OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { connectionSnapshot } from "../../src/llm_clients/connection.ts";
@@ -40,6 +39,7 @@ import {
 import { BindingError } from "../../src/nodes/binding.ts";
 import { Binding, ContractOrigins, type ValuePath, ValueContract, ValueTemplate } from "../../src/nodes/contracts.ts";
 import { Type, typeFor, ValueKind, VariablePool } from "../../src/typesys/index.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 const STR = Type.scalar(ValueKind.STRING);
 const OPT_STR = new Type({ kind: ValueKind.STRING, nullable: true });
@@ -680,13 +680,13 @@ describe("callTimeConfig", () => {
   });
 
   test("a block the resolved connection refuses fails at its field", async () => {
-    const credentials = new OAuthCredentials({
+    const tokens = {
       accessToken: "access-secret",
       refreshToken: "refresh-secret",
       expiresAt: Date.now() / 1000 + 3600,
       accountId: "account",
-    });
-    await store().save("openai", credentials, "gpt-selected");
+    };
+    await seedLogin(join(home, "auth.json"), { provider: "openai", tokens, model: "gpt-selected" });
     const origin = new OriginRef("node/openai");
     const node = new ValueTemplate({ provider: "${pick.output}", openai: { max_output_tokens: 100n } }, [
       [["openai"], origin],

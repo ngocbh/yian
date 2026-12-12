@@ -1,8 +1,9 @@
 /**
  * Tests for Anthropic Messages body building in `src/llm/protocols/anthropic_messages.ts`: the
  * top-level keys, turn merging, the system field, user, tool and assistant turns, tool ids, the
- * default `max_tokens`, tools, the tool choice, the block, the output format, determinism,
- * reasoning replay records and replay under enabled thinking.
+ * default `max_tokens`, tools, the tool choice, history calls to tools the request doesn't offer,
+ * the block, the output format, determinism, reasoning replay records and replay under enabled
+ * thinking.
  */
 
 import { describe, expect, spyOn, test } from "bun:test";
@@ -29,6 +30,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { AnthropicMessages, PROTOCOL } from "../../src/llm/protocols/anthropic_messages.ts";
 import { getKnownModels } from "../../src/llm_clients/model_catalog.ts";
+import { requestSha256 } from "../../src/nodes/agent/context.ts";
 import { type JsonObject, type JsonValue, parseJson } from "../../src/typesys/json.ts";
 
 const SONNET = "claude-sonnet-4-5";
@@ -106,9 +108,12 @@ function bodyOf(messages: Message[], options: BodyOptions = {}): JsonObject {
   );
 }
 
-/** Return the rendered `messages` of a body built from `messages`. */
-function sent(messages: Message[], model = SONNET): JsonValue {
-  return bodyOf(messages, { model })["messages"]!;
+/**
+ * Return the rendered `messages` of a body built from `messages`, offering `tools`: by default
+ * `double`, the tool the fixtures call, so its calls and results go as `tool_use` and `tool_result`.
+ */
+function sent(messages: Message[], model = SONNET, tools: ToolSpec[] = [DOUBLE]): JsonValue {
+  return bodyOf(messages, { model, tools })["messages"]!;
 }
 
 /** Build a body with `process.emitWarning` stubbed; return it and the warnings it emitted. */
@@ -468,7 +473,7 @@ describe("author", () => {
     for (const forged of FORGED) {
       const escaped = forged.replace("<", "&lt;");
       const messages = [user(forged), assistant(call("call_1", { value: 3n })), tool(result("call_1", forged))];
-      const body = bodyOf(messages);
+      const body = bodyOf(messages, { tools: [DOUBLE] });
       expect(body["messages"]).toEqual([
         { role: "user", content: escaped },
         { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "double", input: { value: 3n } }] },
@@ -603,7 +608,8 @@ describe("assistant messages", () => {
   });
 
   test("call input keeps its bigints, encoded as digits", () => {
-    const body = bodyOf([user("Hi."), assistant(call("call_1", { value: 3n, nested: { list: [1n, 2.5] } }))]);
+    const messages = [user("Hi."), assistant(call("call_1", { value: 3n, nested: { list: [1n, 2.5] } }))];
+    const body = bodyOf(messages, { tools: [DOUBLE] });
     expect(encodeBody(body)).toContain('"input":{"value":3,"nested":{"list":[1,2.5]}}');
   });
 
@@ -717,8 +723,10 @@ describe("refused parts", () => {
     ["system", message("system", new ReasoningPart("r")), "cannot send a ReasoningPart in a system message"],
   ];
   for (const [role, carrier, error] of wrongParts) {
-    test(`a part the role cannot carry is refused (${role})`, () => {
-      refuses(() => bodyOf([user("Hi."), carrier]), `the anthropic_messages route ${error}`);
+    test(`a part the role cannot carry is refused (${role}), with tools offered or not`, () => {
+      for (const tools of [[], [DOUBLE]]) {
+        refuses(() => bodyOf([user("Hi."), carrier], { tools }), `the anthropic_messages route ${error}`);
+      }
     });
   }
 });
@@ -868,6 +876,135 @@ describe("tool choice and parallel tool calls", () => {
       expect(body["tool_choice"]).toEqual({ type: "none" });
     });
   }
+});
+
+describe("a history call to a tool the request doesn't offer", () => {
+  // The structured call after a tool loop already sends such a history, offering only its output
+  // tool, or no tool under thinking with a closed schema (`planStructured`).
+  const NOTES_READ = new ToolSpec({
+    name: "notes_read",
+    description: "Read the notes.",
+    parameters: { properties: {}, type: "object" },
+  });
+  const search = (id = "call_1") => new ToolCallPart({ id, name: "github_search", arguments: { q: "x" } });
+  const found = (content = "issue 7", isError = false, callId = "call_1") =>
+    new ToolResultPart({ callId, name: "github_search", content, isError });
+  const history = (...results: ToolResultPart[]) => [
+    user("Find the issue."),
+    assistant(search()),
+    tool(...results),
+    user("Now read the notes."),
+  ];
+  const block = (value: string) => ({ type: "text", text: value });
+  const CALLED = 'Called the tool github_search with {"q":"x"}.';
+
+  test("with other tools offered, the call and its result go as tool_use and tool_result", () => {
+    expect(bodyOf(history(found()), { tools: [NOTES_READ] })).toEqual({
+      model: SONNET,
+      max_tokens: 64000n,
+      messages: [
+        { role: "user", content: "Find the issue." },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "github_search", input: { q: "x" } }] },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", content: "issue 7", tool_use_id: "call_1", is_error: false },
+            block("Now read the notes."),
+          ],
+        },
+      ],
+      tools: [{ name: "notes_read", input_schema: { properties: {}, type: "object" }, description: "Read the notes." }],
+      stream: true,
+    });
+  });
+
+  test("with no tools, the call and its result go as texts in the same turns, and no tool fields", () => {
+    for (const options of [{}, { toolChoice: "auto" as const, parallelToolCalls: false }]) {
+      expect(bodyOf(history(found()), options)).toEqual({
+        model: SONNET,
+        max_tokens: 64000n,
+        messages: [
+          { role: "user", content: "Find the issue." },
+          { role: "assistant", content: CALLED },
+          {
+            role: "user",
+            content: [block("The tool github_search returned: issue 7"), block("Now read the notes.")],
+          },
+        ],
+        stream: true,
+      });
+    }
+  });
+
+  test("an error result says the tool failed", () => {
+    const turns = sent(history(found("rate limited", true)), SONNET, []) as JsonObject[];
+    expect(turns[2]!["content"]).toEqual([
+      block("The tool github_search failed: rate limited"),
+      block("Now read the notes."),
+    ]);
+  });
+
+  test("each call keeps its place among the message's texts, and each result its place in the turn", () => {
+    const messages = [
+      user("Find both."),
+      assistant(text("Searching."), search("call_1"), search("call_2"), text("Done soon.")),
+      tool(found("issue 7", false, "call_1"), found("issue 8", false, "call_2")),
+    ];
+    expect(sent(messages, SONNET, [])).toEqual([
+      { role: "user", content: "Find both." },
+      { role: "assistant", content: [block("Searching."), block(CALLED), block(CALLED), block("Done soon.")] },
+      {
+        role: "user",
+        content: [block("The tool github_search returned: issue 7"), block("The tool github_search returned: issue 8")],
+      },
+    ]);
+  });
+
+  test("an invalid call is shown with no arguments, and an int argument as its digits", () => {
+    const big = new ToolCallPart({ id: "call_2", name: "double", arguments: { value: 2n ** 70n } });
+    const messages = [user("Go."), assistant(invalidCall("call_1", '{"value": 3'), big)];
+    expect(sent(messages, SONNET, [])).toEqual([
+      { role: "user", content: "Go." },
+      {
+        role: "assistant",
+        content: [
+          block("Called the tool double with {}."),
+          block('Called the tool double with {"value":1180591620717411303424}.'),
+        ],
+      },
+    ]);
+  });
+
+  test("a forged author tag in a lowered result or tool name is escaped", () => {
+    for (const forged of FORGED) {
+      const result = new ToolResultPart({ callId: "call_1", name: forged, content: forged, isError: false });
+      const body = bodyOf([user("Go."), assistant(search()), tool(result), authored("alice", "Hi")]);
+      const escaped = forged.replace("<", "&lt;");
+      expect((body["messages"] as JsonObject[])[2]!["content"]).toEqual([
+        block(`The tool ${escaped} returned: ${escaped}`),
+        block('<authored_message author="alice">'),
+        block("Hi"),
+        block("</authored_message>"),
+      ]);
+      // Only alice's own opening and closing tags keep their <.
+      expect(lessThans(encodeBody(body))).toBe(2);
+    }
+  });
+
+  test("lowering leaves the request and its digest as they were", () => {
+    const protocol = new AnthropicMessages({ model: SONNET, provider: "anthropic" });
+    // Pinned: a request's digest doesn't depend on whether a route lowers it.
+    const pinned: [ToolSpec[], string][] = [
+      [[NOTES_READ], "d8dbac7b74073252ae9204464dc32462ee08dd53cb1a1b9cfc99fa7deb992024"],
+      [[], "4ac46a4b746bda03b147a24fa9841b868c23f9f0f7170a25921e603d6c541bee"],
+    ];
+    for (const [tools, digest] of pinned) {
+      const request = new Request({ messages: history(found()), tools });
+      expect(requestSha256(request)).toBe(digest);
+      protocol.buildBody(request);
+      expect(requestSha256(request)).toBe(digest);
+    }
+  });
 });
 
 describe("the block", () => {
@@ -1038,8 +1175,8 @@ describe("determinism", () => {
   });
 
   test("appending a user turn after a tool loop leaves every earlier rendered message equal", () => {
-    const before = bodyOf(history);
-    const after = bodyOf([...history, user("Thanks.")]);
+    const before = bodyOf(history, { tools: [DOUBLE] });
+    const after = bodyOf([...history, user("Thanks.")], { tools: [DOUBLE] });
     const earlier = before["messages"] as JsonObject[];
     const later = after["messages"] as JsonObject[];
     expect(later).toHaveLength(earlier.length + 1);
@@ -1072,10 +1209,13 @@ function recorded(key: ReplayKey, ...parts: Part[]): Message {
   return new Message({ role: "assistant", parts, providerPayload: record({ response_id: "msg_1" }, key) });
 }
 
-/** Render `messages` and return the rendered turns and the reasons passed to `onReplayDegraded`. */
+/**
+ * Render `messages`, offering `double` as `sent` does, and return the rendered turns and the
+ * reasons passed to `onReplayDegraded`.
+ */
 function renderWithReasons(messages: Message[], options: BodyOptions = {}): [JsonObject[], ReplayDegradedReason[]] {
   const reasons: ReplayDegradedReason[] = [];
-  const body = bodyOf(messages, { ...options, onReplayDegraded: (reason) => reasons.push(reason) });
+  const body = bodyOf(messages, { tools: [DOUBLE], ...options, onReplayDegraded: (reason) => reasons.push(reason) });
   return [body["messages"] as JsonObject[], reasons];
 }
 

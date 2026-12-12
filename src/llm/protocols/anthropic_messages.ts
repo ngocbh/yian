@@ -9,7 +9,9 @@
  * signature to the provider and account that wrote it, from any Claude model. A user message's
  * inline JPEG, PNG, GIF or WebP image is sent as a base64 `image` block. Tool ids the API
  * refuses are hashed to ones it accepts, the same on the call and its result. Tools are sent with
- * their schema as `input_schema`, and a tool choice only with tools. Every call streams.
+ * their schema as `input_schema`, and a tool choice only with tools. The API refuses `tool_use` and
+ * `tool_result` blocks in a request that defines no tools, so such a request sends the history's
+ * calls and results as text. Every call streams.
  *
  * Replies stream text, thinking and tool calls as deltas; each content block becomes a part,
  * with dense part indexes in the order the blocks open. Thinking parts carry replay records
@@ -24,7 +26,7 @@ import { createHash } from "node:crypto";
 
 import { YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject, JsonValue } from "../../typesys/json.ts";
-import { encodeBody, mergeRequestBody, withAuthorWrapper } from "../body.ts";
+import { encodeBody, escapeAuthorTags, mergeRequestBody, withAuthorWrapper } from "../body.ts";
 import { modelProfile } from "../capabilities.ts";
 import { type ErrorKind, kindForStatus, ProviderError } from "../errors.ts";
 import {
@@ -190,13 +192,19 @@ export class AnthropicMessages implements SseProtocol {
    * propagates). The final assistant message is stripped at the end, and an empty assistant
    * message is skipped unless it is the final one.
    *
+   * A request with no tools sends each call as a text block in its place,
+   * `Called the tool NAME with ARGUMENTS.` (the arguments as compact JSON, `{}` for an invalid
+   * call), and each tool result as a user text block, `The tool NAME returned: CONTENT` or, for an
+   * error, `The tool NAME failed: CONTENT`, the name escaped like the content.
+   *
    * @throws {TypeError} If a message holds a media part this route can't send (outside a user
    *   message, not inline, or not a JPEG, PNG, GIF or WebP image) or a part its role cannot carry, a
    *   system message must be hoisted when `system` is already set, or a tool's parameters have
    *   a top-level `oneOf` or `anyOf`.
    */
   buildBody(request: Request): JsonObject {
-    const [system, messages] = this.#messages(request.messages.map((message) => withAuthorWrapper(message)));
+    const authored = request.messages.map((message) => withAuthorWrapper(message));
+    const [system, messages] = this.#messages(authored, request.tools.length === 0);
     const body: JsonObject = {
       model: this.model,
       max_tokens: modelProfile(PROTOCOL, this.model).maxTokens,
@@ -390,10 +398,13 @@ export class AnthropicMessages implements SseProtocol {
     return new ProviderError(kind, `${this.provider} stream failed (${kind}): ${message || "no message"}`);
   }
 
-  /** Return the `system` field (or `null`) and the rendered turns, as LangChain formats them. */
-  #messages(messages: readonly Message[]): [JsonValue | null, JsonObject[]] {
+  /**
+   * Return the `system` field (or `null`) and the rendered turns, as LangChain formats them; with
+   * `lower`, calls and tool results as text.
+   */
+  #messages(messages: readonly Message[], lower: boolean): [JsonValue | null, JsonObject[]] {
     checkMedia(PROTOCOL, messages);
-    const turns = merge(messages);
+    const turns = merge(messages, lower);
     // A user turn with nothing to send is left out, so an assistant turn before it is final.
     const lastNonSystem = turns.findLastIndex(
       (turn) => turn.role === "assistant" || (turn.role === "user" && turn.blocks.some(isSendable)),
@@ -413,7 +424,7 @@ export class AnthropicMessages implements SseProtocol {
       }
       let content: JsonValue;
       if (turn.role === "assistant") {
-        content = assistantContent(turn.message, i === lastNonSystem, this.#reasoning(turn.message));
+        content = assistantContent(turn.message, i === lastNonSystem, this.#reasoning(turn.message), lower);
         // The API refuses empty content on every message but the final assistant one.
         if (content === "" && i !== lastNonSystem) continue;
         for (const each of pending) rendered.push({ role: "system", content: each });
@@ -495,9 +506,10 @@ export class AnthropicMessages implements SseProtocol {
 /**
  * Merge the conversation into turns: consecutive system messages into one, runs of user and
  * tool messages into one user turn (a block per user text or image part, a `tool_result` per
- * tool result, in order). A system, user or tool message without parts adds nothing.
+ * tool result, or with `lower` a text, in order). A system, user or tool message without parts
+ * adds nothing.
  */
-function merge(messages: readonly Message[]): Turn[] {
+function merge(messages: readonly Message[], lower: boolean): Turn[] {
   const turns: Turn[] = [];
   for (const message of messages) {
     if (message.role === "assistant") {
@@ -512,7 +524,8 @@ function merge(messages: readonly Message[]): Turn[] {
       else turns.push({ role: "system", texts });
       continue;
     }
-    const blocks = message.role === "user" ? message.parts.map(userBlock) : message.parts.map(toolResult);
+    const render = message.role === "user" ? userBlock : lower ? resultText : toolResult;
+    const blocks = message.parts.map(render);
     if (last?.role === "user") last.blocks.push(...blocks);
     else turns.push({ role: "user", blocks });
   }
@@ -542,6 +555,22 @@ function toolResult(part: Part): JsonObject {
   return { type: "tool_result", content: part.content, tool_use_id: toolId(part.callId), is_error: part.isError };
 }
 
+/**
+ * Render a tool message's part as the text block that stands for its `tool_result` in a request
+ * with no tools. The content was escaped with the message; the name is the model's, so it is
+ * escaped here.
+ */
+function resultText(part: Part): JsonObject {
+  if (!(part instanceof ToolResultPart)) throw new YianTypeError(wrongPart(PROTOCOL, part, "tool"));
+  const outcome = part.isError ? "failed" : "returned";
+  return textBlock(`The tool ${escapeAuthorTags(part.name)} ${outcome}: ${part.content}`);
+}
+
+/** Return the text that stands for a call's `tool_use` block in a request with no tools. */
+function callText(part: ToolCallPart): string {
+  return `Called the tool ${part.name} with ${encodeBody(part.arguments ?? {}, "a tool call's arguments")}.`;
+}
+
 /** Return a `text` block. */
 function textBlock(text: string): JsonObject {
   return { type: "text", text };
@@ -566,18 +595,26 @@ function userContent(blocks: JsonObject[]): string | JsonObject[] {
  * one text block left as a string; `""` when it has no text or call.
  *
  * Each text part is its own block and an empty one gives none; a call is a `tool_use` block, an
- * invalid one with empty `input`; a reasoning part is its block in `reasoning`, if any.
- * Refusals are not sent.
+ * invalid one with empty `input`, or with `lower` a text block; a reasoning part is its block in
+ * `reasoning`, if any. Refusals are not sent.
  *
  * @param final Whether this is the last non-system message, whose content is stripped at the end.
  * @param reasoning Each part's reasoning block, or `null`.
+ * @param lower Whether calls go as text, the request offering no tools.
  */
-function assistantContent(message: Message, final: boolean, reasoning: readonly (JsonObject | null)[]): JsonValue {
+function assistantContent(
+  message: Message,
+  final: boolean,
+  reasoning: readonly (JsonObject | null)[],
+  lower: boolean,
+): JsonValue {
   const blocks: JsonObject[] = [];
   for (const [index, part] of message.parts.entries()) {
     const thinking = reasoning[index] ?? null;
     if (part instanceof TextPart) {
       if (part.text !== "") blocks.push(textBlock(part.text));
+    } else if (part instanceof ToolCallPart && lower) {
+      blocks.push(textBlock(callText(part)));
     } else if (part instanceof ToolCallPart) {
       // Copied so changing a body cannot change the message it came from.
       const input = part.arguments === null ? {} : copyJson(part.arguments);

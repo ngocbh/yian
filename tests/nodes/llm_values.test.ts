@@ -1,7 +1,7 @@
 /**
  * Yian values in `llm_config`: value leaves, shielding by literals, `keepValues`,
- * `resolveLayer`, `checkResolvedLayer`, `agentLabel`/`fieldWhere`, `invocationConfig` and
- * `callTimeConfig`, with the call-time messages.
+ * `resolveLayer`, `checkResolvedLayer`, `agentLabel`/`fieldWhere` and `callTimeConfig`,
+ * with the call-time messages.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -13,10 +13,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
-import { AuthError, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
+import { OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
-import { HostConnection, SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
-import { ConnectionSelection, connectionSnapshot, HOST_KEY_MARKER } from "../../src/llm_clients/connection.ts";
+import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
+import { connectionSnapshot } from "../../src/llm_clients/connection.ts";
 import {
   agentLabel,
   CallTimeLLM,
@@ -25,7 +25,6 @@ import {
   contractNullable,
   contributing,
   fieldWhere,
-  invocationConfig,
   keepValues,
   LayerFieldError,
   layerRefs,
@@ -440,7 +439,7 @@ test("typesNullable answers from the stored types", () => {
 
 // ---------- refusedResolvedField ----------
 
-const HOST_ONLY = "credentials and where they are sent stay with the host or yian auth";
+const CREDENTIAL = "credentials and where they are sent come from `yian auth` or the run's environment";
 const SUBJECT = "node 'c/a' llm_config";
 
 /** Return why `resolved`, written as `written`, sets a refused field under `SUBJECT`. */
@@ -448,28 +447,28 @@ function refused(written: unknown, resolved: Record<string, unknown>): string | 
   return refusedResolvedField(written, resolved, SUBJECT);
 }
 
-test("a call-time whole record may not set a host-only field", () => {
+test("a call-time whole record may not set a credential field", () => {
   const carried = splitLayers(new Binding("${pick.output}"), {}, true, contractNullable)!;
   const record = { provider: "azure", model: "dep", base_url: "https://elsewhere.example" };
   const [nodeLayer] = resolveLayers(carried, pool({}, { pick: record }), WHERE);
 
-  expect(refused(carriedTree(carried).node, nodeLayer)).toBe(`${SUBJECT}.base_url: ${HOST_ONLY}`);
+  expect(refused(carriedTree(carried).node, nodeLayer)).toBe(`${SUBJECT}.base_url: ${CREDENTIAL}`);
 });
 
-test("a call-time flow whole record may not set a host-only field", () => {
+test("a call-time flow whole record may not set a credential field", () => {
   const carried = splitLayers({ model: "m" }, new Binding("${pick.output}"), true, contractNullable)!;
   const [, flowLayer] = resolveLayers(carried, pool({}, { pick: { api_key: "sk-x" } }), WHERE);
 
   const message = refusedResolvedField(carriedTree(carried).flow, flowLayer, "flow llm_config");
 
-  expect(message).toBe(`flow llm_config.api_key: ${HOST_ONLY}`);
+  expect(message).toBe(`flow llm_config.api_key: ${CREDENTIAL}`);
 });
 
-test("a host-only field value is refused even beside a literal azure provider", () => {
+test("a credential field value is refused even beside a literal azure provider", () => {
   const layer = new ValueTemplate({ provider: "azure", base_url: "${input.url}" });
   const resolved = { provider: "azure", base_url: "https://elsewhere.example" };
 
-  expect(refused(layer, resolved)).toBe(`${SUBJECT}.base_url: ${HOST_ONLY}`);
+  expect(refused(layer, resolved)).toBe(`${SUBJECT}.base_url: ${CREDENTIAL}`);
 });
 
 test("a literal base_url passes only beside a literal azure provider", () => {
@@ -567,12 +566,12 @@ test("resolveLayer names a field with where", () => {
 
 const WHOLE = new Binding("${input.cfg}");
 
-test("checkResolvedLayer refuses a host-only field at that field", () => {
+test("checkResolvedLayer refuses a credential field at that field", () => {
   const error = layerFieldError(() =>
     checkResolvedLayer({ provider: "openai", api_key: "sk-x" }, SUBJECT, { written: WHOLE }),
   );
 
-  expect(error.message).toBe(`${SUBJECT}.api_key: ${HOST_ONLY}`);
+  expect(error.message).toBe(`${SUBJECT}.api_key: ${CREDENTIAL}`);
   expect(error.field).toEqual(["api_key"]);
   expect(error).toBeInstanceOf(RangeError);
 });
@@ -628,23 +627,6 @@ test("fieldWhere names a field under its subject", () => {
   expect(fieldWhere("node 'a' llm_config", [])).toBe("node 'a' llm_config");
 });
 
-// ---------- invocationConfig ----------
-
-test("invocationConfig joins the host's secrets only with the marker", () => {
-  const credentials = new HostConnection({ apiKey: "sk-host", headers: { "X-Gate": "gw-secret" } });
-  const marked = { provider: "anthropic", model: "m", [HOST_KEY_MARKER]: true, anthropic: { max_tokens: 10n } };
-  const plain = { provider: "anthropic", model: "m" };
-
-  const config = invocationConfig(marked, credentials);
-
-  expect(config).toEqual({ ...marked, api_key: "sk-host", headers: { "X-Gate": "gw-secret" } });
-  expect(marked).not.toHaveProperty("api_key");
-  expect(config["anthropic"]).not.toBe(marked.anthropic);
-  expect(invocationConfig(plain, credentials)).toEqual(plain);
-  expect(invocationConfig(marked, null)).toEqual(marked);
-  expect(invocationConfig(marked, new HostConnection())).toEqual(marked);
-});
-
 // ---------- callTimeConfig ----------
 
 describe("callTimeConfig", () => {
@@ -670,11 +652,9 @@ describe("callTimeConfig", () => {
     return new AuthStore(join(home, "auth.json"), { env });
   }
 
-  /** Return what run start fixes for the agent `chat`, with the host key for `hostKeyProvider`. */
-  function callTime(base: Record<string, unknown> = {}, hostKeyProvider: string | null = null): CallTimeLLM {
-    const snapshot = connectionSnapshot({ env, store: store() });
-    const selection = new ConnectionSelection({ snapshot, hostKeyProvider, hostBaseUrl: null, hostSettings: {} });
-    return new CallTimeLLM({ path: "chat", base, selection });
+  /** Return what run start fixes for the agent `chat`. */
+  function callTime(base: Record<string, unknown> = {}): CallTimeLLM {
+    return new CallTimeLLM({ path: "chat", base, selection: connectionSnapshot({ env, store: store() }) });
   }
 
   /** Resolve `chat`'s config from its node and flow layers against `pick`'s output. */
@@ -682,19 +662,14 @@ describe("callTimeConfig", () => {
     node: unknown,
     flow: unknown,
     pick: unknown,
-    options: { at?: CallTimeLLM; credentials?: HostConnection | null } = {},
+    at: CallTimeLLM = callTime(),
   ): Record<string, unknown> {
     const template = splitLayers(node, flow, true, contractNullable)!;
-    return callTimeConfig(template, pool({}, { pick }), options.at ?? callTime(), {
-      label: null,
-      credentials: options.credentials ?? null,
-    });
+    return callTimeConfig(template, pool({}, { pick }), at, { label: null });
   }
 
   test("a resolved config is canonical, with the run's connection", () => {
-    const canonical = config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x", {
-      at: callTime({ provider: "openai" }),
-    });
+    const canonical = config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x", callTime({ provider: "openai" }));
 
     expect(canonical["provider"]).toBe("openai");
     expect(canonical["model"]).toBe("gpt-x");
@@ -819,7 +794,7 @@ describe("callTimeConfig", () => {
     expect(error.origin).toEqual(origin);
   });
 
-  test("a host-only field from a whole record value is refused", () => {
+  test("a credential field from a whole record value is refused", () => {
     const origin = new OriginRef("node/cfg");
     const record = { provider: "azure", model: "dep", base_url: "https://res.openai.azure.com" };
 
@@ -827,17 +802,8 @@ describe("callTimeConfig", () => {
 
     expect(error.failureCode).toBe("contract.input");
     expect(error.message.startsWith("node 'chat' llm_config.base_url: ")).toBe(true);
-    expect(error.message).toContain("stay with the host or yian auth");
+    expect(error.message).toContain(CREDENTIAL);
     expect(error.message).not.toContain("res.openai.azure.com");
     expect(error.origin).toEqual(origin);
-  });
-
-  test("a config marked for the host key needs the key, and returns without it", () => {
-    const node = new ValueTemplate({ provider: "${pick.output}", model: "claude-x" });
-    const at = callTime({}, "anthropic");
-
-    expect(thrown(() => config(node, {}, "anthropic", { at }))).toBeInstanceOf(AuthError);
-    const canonical = config(node, {}, "anthropic", { at, credentials: new HostConnection({ apiKey: "sk-host" }) });
-    expect(canonical).toEqual({ provider: "anthropic", model: "claude-x", [HOST_KEY_MARKER]: true });
   });
 });

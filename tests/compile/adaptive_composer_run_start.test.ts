@@ -62,7 +62,7 @@ async function replayWithBaseUrl(text: string, path: string): Promise<string> {
 
 test("a replayed map error names the gate", async () => {
   const gate = await replayWithBaseUrl(GATE_FLOW, "ask__compose");
-  expect(gate).toStartWith(`effective LLM config for ${LLM_SITE} has a base_url without a host key`);
+  expect(gate).toStartWith(`effective LLM config for ${LLM_SITE} has a base_url; only provider azure takes one`);
   const agent = await replayWithBaseUrl(AGENT_FLOW, "w");
   expect(agent).toStartWith("effective LLM config for 'w' has a base_url");
 });

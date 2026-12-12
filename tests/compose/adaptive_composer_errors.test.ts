@@ -53,7 +53,7 @@ test.each([
   [
     "api-key",
     "{api_key: x}",
-    `${LLM_SITE}.api_key is a host credential; pass it in the run's llm_config, not in a flow file`,
+    `${LLM_SITE}.api_key is not accepted: save the key with \`yian auth\`, or set the provider's key variable (such as OPENAI_API_KEY) in the run's environment`,
   ],
 ])("bad llm config is named and located at the llm config: %s", (_id, config, message) => {
   const error = loadError(() => assembleText(flow(`      llm_config: ${config}\n`)));

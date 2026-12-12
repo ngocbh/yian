@@ -102,7 +102,7 @@ test("a tag on a typedef still fails beside a flow value", async () => {
 test("a flow excluded field from a value fails at the field", async () => {
   const text = flowLayer("llm_config:\n  provider: openai\n  api_key: ${input.u}\n");
   const error = await loadFailsAsync(text);
-  expect(error.diagnostic.message).toStartWith("flow: llm_config.api_key is a host credential");
+  expect(error.diagnostic.message).toStartWith("flow: llm_config.api_key is not accepted");
   expect(lineOf(error)).toBe(lineHolding(text, "api_key:"));
 });
 
@@ -176,7 +176,7 @@ test("a def whole record value loads as a binding", async () => {
 test("a def excluded field from a value fails at the field", async () => {
   const text = defLayer("    llm_config:\n      provider: openai\n      project: ${input.m}\n");
   const error = await loadFailsAsync(text);
-  expect(error.message).toContain("defs entry 'sub': llm_config.project goes wherever");
+  expect(error.message).toContain("defs entry 'sub': llm_config.project is not accepted");
   expect(lineOf(error)).toBe(lineHolding(text, "project:"));
 });
 
@@ -218,10 +218,10 @@ test("inherit in a literal flow layer points at the field", async () => {
   expect(lineOf(error)).toBe(lineHolding(text, "inherit:"));
 });
 
-test("a host-only field in a literal def layer points at the field", async () => {
+test("a credential field in a literal def layer points at the field", async () => {
   const text = defLayer("    llm_config:\n      provider: openai\n      project: p\n");
   const error = await loadFailsAsync(text);
-  expect(error.message).toContain("defs entry 'sub': llm_config.project goes wherever");
+  expect(error.message).toContain("defs entry 'sub': llm_config.project is not accepted");
   expect(lineOf(error)).toBe(lineHolding(text, "project:"));
 });
 
@@ -351,15 +351,14 @@ test("inherit from a value fails", () => {
 test.each(["api_key", "organization", "project"])("a connection field from a value fails at the field: %p", (field) => {
   const text = flow(`    llm_config:\n      provider: openai\n      ${field}: \${input.u}\n`);
   const error = loadFails(text);
-  expect(error.message).toContain(`node 'a': llm_config.${field} `);
-  expect(error.message).toContain("not in a flow file");
+  expect(error.message).toContain(`node 'a': llm_config.${field} is not accepted`);
   expect(lineOf(error)).toBe(lineHolding(text, `${field}:`));
 });
 
 test("headers from a value fail at the field", () => {
   const text = flow("    llm_config:\n      provider: openai\n      headers: {X-Team: '${input.u}'}\n");
   const error = loadFails(text);
-  expect(error.message).toContain("node 'a': llm_config.headers goes wherever the host's api_key");
+  expect(error.message).toContain("node 'a': llm_config.headers is not accepted");
   expect(lineOf(error)).toBe(lineHolding(text, "headers:"));
 });
 
@@ -368,7 +367,7 @@ test("a whole record type declaring api_key fails", () => {
   const text = flow("    llm_config: !Cfg ${input.cfg}\n", { typedefs });
   const error = loadFails(text);
   expect(error.message).toContain("node 'a': llm_config: its type declares `api_key`");
-  expect(error.message).toContain("llm_config.api_key is a host credential");
+  expect(error.message).toContain("llm_config.api_key is not accepted");
   expect(lineOf(error)).toBe(lineHolding(text, "llm_config:"));
 });
 
@@ -377,15 +376,14 @@ test("a whole record type declaring base_url beside provider azure names the val
   const error = loadFails(flow("    llm_config: !Cfg ${input.cfg}\n", { typedefs }));
   expect(error.diagnostic.message).toBe(
     "node 'a': llm_config: its type declares `base_url`; llm_config.base_url can't come from a value: it " +
-      "decides where the key is sent, which stays with the host or `yian auth`; write the Azure resource " +
-      "endpoint as literal text",
+      "decides where the key is sent; write the Azure resource endpoint as literal text",
   );
 });
 
 test("base url from a value fails", () => {
   const text = flow("    llm_config:\n      provider: openai\n      base_url: ${input.u}\n");
   const error = loadFails(text);
-  expect(error.message).toContain("node 'a': llm_config.base_url decides where");
+  expect(error.message).toContain("node 'a': llm_config.base_url is accepted only beside provider: azure");
   expect(lineOf(error)).toBe(lineHolding(text, "base_url:"));
 });
 
@@ -400,7 +398,7 @@ test("base url from a value fails beside azure", () => {
 test("a literal base url beside a provider value fails", () => {
   const text = flow("    llm_config:\n      provider: ${input.p}\n      base_url: https://x.openai.azure.com\n");
   const error = loadFails(text);
-  expect(error.message).toContain("node 'a': llm_config.base_url decides where");
+  expect(error.message).toContain("node 'a': llm_config.base_url is accepted only beside provider: azure");
   expect(lineOf(error)).toBe(lineHolding(text, "base_url:"));
 });
 
@@ -588,7 +586,7 @@ test("a composer tag is read and consumed", () => {
 test("a composer excluded field from a value names the gate", () => {
   const text = ask("        provider: openai\n        api_key: ${input.m}\n");
   const error = loadFails(text);
-  expect(error.message).toStartWith(`${ASK_SITE}.api_key is a host credential`);
+  expect(error.message).toStartWith(`${ASK_SITE}.api_key is not accepted`);
   expect(error.message).not.toContain("ask__compose");
   expect(lineOf(error)).toBe(lineHolding(text, "api_key:"));
 });

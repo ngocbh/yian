@@ -824,14 +824,6 @@ test("AGENT run-resolved and derived fields are not identity", () => {
   expect(flowManifest(singleNodeFlow(node))).toEqual(flowManifest(original));
 });
 
-test("AGENT host credentials are not identity", () => {
-  const original = singleNodeFlow(new AgentNode("node", { prompt: "p", llmConfig: { model: "m" } }));
-  const node = new AgentNode("node", { prompt: "p", llmConfig: { model: "m" } });
-  Object.assign(node, { hostCredentials: { apiKey: "secret" } });
-
-  expect(flowManifest(singleNodeFlow(node))).toEqual(flowManifest(original));
-});
-
 test.each([
   [
     "an unknown field",
@@ -2497,7 +2489,7 @@ output: \${leaf.output}
 });
 
 test.each([
-  ["api_key: sk-flow-secret", "llm_config.api_key is a host credential"],
+  ["api_key: sk-flow-secret", "llm_config.api_key is not accepted"],
   ["openai: {api_key: sk-flow-secret}", "`openai.api_key` is not a supported field"],
   ["anthropic: {api_key: sk-flow-secret}", "`anthropic.api_key` is not a supported field"],
 ])("test_a_flow_file_cannot_put_api_key_in_a_manifest: %s", async (layer, message) => {

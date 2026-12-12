@@ -40,7 +40,7 @@ import { pending } from "../src/tools/context.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
 import { chatLoop, freshLog as freshChatLog, slowTool } from "./helpers/background_flows.ts";
 import { completeByHand, gateTool, handClock } from "./helpers/inbox_fixtures.ts";
-import { crashAfter, graph, NO_ENV, rejected, serving, textReply, userText } from "./helpers/run_state_fixtures.ts";
+import { crashAfter, graph, NO_ENV, rejected, serving, userText } from "./helpers/run_state_fixtures.ts";
 import { YianTypeError } from "../src/typesys/errors.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "advance-"));

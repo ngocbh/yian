@@ -21,6 +21,7 @@ import {
   configErrors,
   type ConfigProblem,
   EXTRA_FIELD,
+  keyModels,
   loginModels,
   modelAnswers,
   models,
@@ -57,7 +58,7 @@ import {
 } from "../../src/llm_clients/connection_settings.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { type ListModelsOptions, listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
-import { type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
+import { collect, type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Send, virtualScheduler } from "../../src/platform.ts";
 import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
@@ -913,6 +914,43 @@ describe("models --auth-file", () => {
     expect(fake.calls).toEqual(["refresh old-access", "list new-access"]);
     const saved = (await savedSecret(new ConnectionStore(path), "openai")) as OAuthCredentials;
     expect(saved.accessToken).toBe("new-access");
+  });
+
+  test.each<[string, (store: ConnectionStore) => Promise<unknown>, (path: string) => string]>([
+    ["removed", (store) => store.remove("openai"), (path) => `There is no saved openai subscription login in ${path}`],
+    [
+      "replaced by another account's",
+      (store) =>
+        store.add("openai", {
+          provider: "openai",
+          credentials: new OAuthCredentials({
+            accessToken: "other-access",
+            refreshToken: "other-refresh",
+            expiresAt: FAR,
+            accountId: "account-2",
+          }),
+          model: "gpt-a",
+        }),
+      (path) => `The saved openai subscription login in ${path} changed meanwhile; run the command again`,
+    ],
+  ])("a login %s during its refresh fails the listing, naming no run", async (_, change, problem) => {
+    const path = await savedLogin({ tokens: oauth("old-access", Date.now() / 1000 + 10) });
+    const fake = fakeServices(async () => ["gpt-a"]);
+    const openAIAuth: AuthDeps["openAIAuth"] = (options) => ({
+      ...fake.openAIAuth!(options),
+      refresh: async () => {
+        await change(new ConnectionStore(path));
+        return oauth("new-access");
+      },
+    });
+    const { code, document } = await listJson(path, { openAIAuth });
+    expect(code).toBe(1);
+    expect(document.error).toEqual({
+      code: "models.failed",
+      message: `Couldn't list the openai subscription models: ${problem(path)}`,
+      status: null,
+    });
+    expect(fake.calls).toEqual([]);
   });
 
   test.each([1e9, 1e306])("--timeout %p neither aborts nor throws", async (timeout) => {
@@ -3189,6 +3227,28 @@ describe("loginModels", () => {
     expect(listed).toContainEqual(["anthropic", "private-gw2", anthropic]);
   });
 
+  test("an openai key's listing sends its organization, project and headers", async () => {
+    const setup = setupAuth();
+    await seedLogin(setup.path, {
+      provider: "openai",
+      key: "private-key",
+      model: "gpt-test",
+      organization: "org-1",
+      project: "proj-1",
+      headers: { "X-G": "private-gw" },
+    });
+    const listed: ListModelsOptions[] = [];
+    const listing = async (_: unknown, options: ListModelsOptions = {}) => {
+      listed.push(options);
+      return [];
+    };
+    const { io } = fakeIo({ env: setup.env });
+    await loginModels(io, { ...setup.deps, listModels: listing });
+    expect(listed).toMatchObject([
+      { apiKey: "private-key", organization: "org-1", project: "proj-1", headers: { "X-G": "private-gw" } },
+    ]);
+  });
+
   test("only the logins a run uses are listed: each provider's default, if this yian can run it", async () => {
     const setup = setupAuth();
     await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
@@ -3208,5 +3268,29 @@ describe("loginModels", () => {
     const result = await loginModels(io, { ...setup.deps, listModels: listing });
     expect(result).toEqual({ models: [{ provider: "anthropic", model: "claude-test" }], failed: [] });
     expect(listed).toEqual([["anthropic", "private-key"]]);
+  });
+});
+
+describe("keyModels", () => {
+  const GATEWAY = "https://gateway.example.com";
+  // Where a run on the variable's key goes: Google's host alone isn't read from its variable.
+  test.each<[string, string, string, string | null]>([
+    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", GATEWAY],
+    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL", GATEWAY],
+    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL", GATEWAY],
+    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", defaultEndpoint("google", "api_key")],
+  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, url, endpoint) => {
+    const c = checks();
+    Object.assign(c.env, { [variable]: "private-key", [url]: GATEWAY });
+    c.fake.models = ["gpt-m"];
+    const { io } = fakeIo({ env: c.env });
+    expect(await keyModels(provider, variable, io, c.deps)).toEqual(["gpt-m"]);
+    expect(c.fake.listings).toEqual([[provider, "private-key", endpoint]]);
+
+    const { requests, send } = recorder(refusal(400, "stop"));
+    const chat = await realChatModel(send)({ provider, model: "gpt-m" }, { env: io.env });
+    const prompt = new Message({ role: "user", parts: [new TextPart("hi")] });
+    await expect(collect(chat.stream(new Request({ messages: [prompt] })))).rejects.toThrow();
+    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${endpoint}/`)]);
   });
 });

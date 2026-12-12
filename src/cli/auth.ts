@@ -24,6 +24,7 @@ import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import {
   ApiKeyCredentials,
   AuthError,
+  ConnectionFault,
   ConnectionStore,
   type OAuthCredentials,
   OpenAIAuth,
@@ -53,7 +54,7 @@ import {
   keyedEndpoint,
   keylessEndpoint,
 } from "../llm_clients/connection.ts";
-import { prefersResponses } from "../llm_clients/endpoints.ts";
+import { defaultEndpoint, prefersResponses } from "../llm_clients/endpoints.ts";
 import { chatModelFromConfig, savedKeyId, type SavedKeys, warnOnce } from "../llm_clients/factory.ts";
 import { listModels, ModelListError, timeoutMilliseconds } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
@@ -907,8 +908,8 @@ export function keyVariable(provider: string, io: Pick<CliIo, "env">): string | 
 
 /**
  * The models the key in `variable` is offered for `provider`, as `loginModels` lists a saved key's,
- * asked where a login with it would go (`keyedEndpoint`); null when there is no listing (azure) or
- * it failed. The listing gets `timeout` seconds.
+ * asked where a run that reads the key there goes; null when there is no listing (azure) or it
+ * failed. The listing gets `timeout` seconds.
  */
 export async function keyModels(
   provider: string,
@@ -920,7 +921,9 @@ export async function keyModels(
   if (provider === "azure") return null;
   try {
     const apiKey = io.env(variable) ?? null;
-    const baseUrl = signInEndpoint(provider, true, io.env);
+    // Runs on Google's variable go to its built-in endpoint; only a saved login has another.
+    const baseUrl =
+      provider === "google" ? defaultEndpoint(provider, "api_key") : signInEndpoint(provider, true, io.env);
     const listed = await (deps.listModels ?? listModels)(provider, { apiKey, baseUrl, timeout });
     if (listed === null) return null;
     return provider === "openai" ? textModels(listed) : listed;
@@ -1301,7 +1304,14 @@ async function subscriptionModels(
     } catch (error) {
       // Whatever a call cut short by the deadline rejects with, the deadline is the cause.
       if (signal.aborted) throw timedOut;
-      throw error;
+      if (!(error instanceof ConnectionFault)) throw error;
+      // Its message is a run's.
+      throw new AuthError(
+        error.code === "provider.connection_missing"
+          ? `There is no saved openai subscription login in ${authFile}`
+          : `The saved openai subscription login in ${authFile} changed meanwhile; run the command again`,
+        { cause: error },
+      );
     }
   });
 }

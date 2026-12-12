@@ -1901,7 +1901,6 @@ describe("approve", () => {
   const options = (owner: ChildFlowOwner, model: ScriptedModel, hook: BeforeToolCall | null, log: string) => ({
     log,
     env,
-    llmConfig: XAI,
     models: serving(model, env),
     tools: { flows: childFlows(owner) },
     beforeToolCall: hook,
@@ -1909,7 +1908,7 @@ describe("approve", () => {
 
   /** Start the chat's run of `text` at `log`, as `options` says. */
   async function own(owner: ChildFlowOwner, model: ScriptedModel, hook: BeforeToolCall | null, log: string, text = OWNER) {
-    return runFlow(await flow(text, "boss.yaml"), {}, { ...options(owner, model, hook, log), runId: CHAT });
+    return runFlow(await flow(text, "boss.yaml"), {}, { ...options(owner, model, hook, log), llmConfig: XAI, runId: CHAT });
   }
 
   /** The texts of the tool results the model read in its request `index`. */
@@ -2199,7 +2198,7 @@ output: \${work.output}
       const { asked, hook } = asking();
       const model = new ScriptedModel([deciding(held), textReply("done")], XAI);
       const small = (name: string) => (name === "YIAN_MAX_EVENT_BYTES" ? "2000" : env(name));
-      const given = { ...options(owner, model, hook, join(root, "boss.jsonl")), env: small, runId: CHAT };
+      const given = { ...options(owner, model, hook, join(root, "boss.jsonl")), llmConfig: XAI, env: small, runId: CHAT };
       const warnings: string[] = [];
       const result = await withWarnings(
         (text) => void warnings.push(text),

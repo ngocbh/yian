@@ -2057,7 +2057,8 @@ function checkedLogin({ config, options }: ReturnType<typeof fakeChatModel>["bui
   if (connection === undefined) return null;
   const credentials = [...options!.savedKeys!.values()];
   expect(credentials).toHaveLength(1);
-  return [credentials[0]!.apiKey, connection.endpoint, Object.fromEntries(credentials[0]!.headers)] as const;
+  const { apiKey, headers } = credentials[0]!.credentials as ApiKeyCredentials;
+  return [apiKey, connection.endpoint, Object.fromEntries(headers)] as const;
 }
 
 describe("modelAnswers", () => {

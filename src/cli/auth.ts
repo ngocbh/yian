@@ -42,7 +42,7 @@ import {
   ConnectionSnapshot,
   embeddingModel,
 } from "../llm_clients/connection.ts";
-import { OPENAI_API_ENDPOINT, prefersResponses } from "../llm_clients/endpoints.ts";
+import { defaultEndpoint, OPENAI_API_ENDPOINT, prefersResponses } from "../llm_clients/endpoints.ts";
 import { chatModelFromConfig, savedKeyId, type SavedKeys, warnOnce } from "../llm_clients/factory.ts";
 import { listModels, ModelListError, timeoutMilliseconds } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
@@ -668,7 +668,7 @@ export async function modelAnswers(
       ...(names.length > 0 ? { header_names: names } : {}),
     };
     connections[provider] = login;
-    savedKeys.set(savedKeyId(login, provider), credentials);
+    savedKeys.set(savedKeyId(login), { credentials, endpoint: endpoint ?? defaultEndpoint(provider, "api_key")! });
   }
   const seconds = current().modelCheckTimeoutSeconds;
   const timedOut = new TimeoutError(`The model didn't reply within ${seconds} seconds`);

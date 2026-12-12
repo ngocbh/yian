@@ -43,6 +43,7 @@ import {
   ConnectionStore,
   type ConnectionStoreOptions,
   StorageError,
+  type StoredConnection,
 } from "../../src/llm_clients/auth/store.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
@@ -83,6 +84,8 @@ test("auth/index.ts exports the auth package names", async () => {
     "ApiKeyCredentials",
     "AuthError",
     "AuthStore",
+    "ConnectionFault",
+    "ConnectionStore",
     "HttpResponse",
     "OAuthCredentials",
     "OpenAIAuth",
@@ -2172,7 +2175,7 @@ describe("ConnectionStore", () => {
   /** The error a malformed store reports. */
   const damagedMessage = () =>
     `Credential storage at ${file} is malformed; restore it, or remove it with ` +
-    `\`yian connection remove --all --auth-file ${file}\` and add the connections again`;
+    `\`yian auth --remove --auth-file ${file}\` and sign in again with \`yian auth <provider>\``;
 
   const EXAMPLE =
     '{"connections": {"me": {"credentials": {"access_token": "at-secret", "account_id": "acct", "expires_at": ' +
@@ -2287,7 +2290,7 @@ describe("ConnectionStore", () => {
     );
     const message =
       `Credential storage at ${file} holds version 1 logins, which this yian can't read; remove it with ` +
-      `\`yian connection remove --all --auth-file ${file}\` and sign in again with \`yian connection add\``;
+      `\`yian auth --remove --auth-file ${file}\` and sign in again with \`yian auth <provider>\``;
     const store = new ConnectionStore(file);
     const error = thrown(() => store.read());
     expect(error).toBeInstanceOf(StorageError);
@@ -2422,7 +2425,7 @@ describe("ConnectionStore", () => {
     for (const edit of missing) {
       const error = await rejected(edit());
       expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe("There is no connection 'gone'; run `yian connection list` to list them");
+      expect(error.message).toBe("There is no connection 'gone'; run `yian auth` to list them");
     }
     expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
   });
@@ -2632,10 +2635,13 @@ describe("ConnectionStore credentials", () => {
     const { connection: box } = await store.add("box", { provider: "ollama", credentials: null, model: "m" });
     const held = lockFile(`${file}.lock`, { private: true });
     try {
-      const key = (await store.credentials(work.id, { name: "work" })) as ApiKeyCredentials;
+      // The connection comes with its secret, from the same read.
+      const read = await store.credentials(work.id, { name: "work" });
+      expect(read.connection).toEqual(work);
+      const key = read.credentials as ApiKeyCredentials;
       expect([key.apiKey, key.headers]).toEqual(["sk-work", [["X-Team", "team-secret"]]]);
-      expect(((await store.credentials(me.id, { name: "me" })) as OAuthCredentials).accessToken).toBe("at-fresh");
-      expect(await store.credentials(box.id, { name: "box" })).toBeNull();
+      expect(((await store.credentials(me.id, { name: "me" })).credentials as OAuthCredentials).accessToken).toBe("at-fresh");
+      expect(await store.credentials(box.id, { name: "box" })).toEqual({ connection: box, credentials: null });
     } finally {
       held.release();
     }
@@ -2663,7 +2669,7 @@ describe("ConnectionStore credentials", () => {
     expect(changed.provider).toBeNull();
     // A rename keeps the id, so the connection is found under its new name.
     await store.rename("work", "work-2");
-    expect(((await store.credentials(second.id, { name: "work" })) as ApiKeyCredentials).apiKey).toBe("sk-work");
+    expect(((await store.credentials(second.id, { name: "work" })).credentials as ApiKeyCredentials).apiKey).toBe("sk-work");
   });
 
   test("an entry hand-edited into one its provider can't use is changed, and nothing is returned", async () => {
@@ -2689,13 +2695,13 @@ describe("ConnectionStore credentials", () => {
       seen.push(current.refreshToken);
       return oauth("new", "new-refresh", 5000);
     };
-    const result = (await store.credentials(connection.id, { name: "me", refresh })) as OAuthCredentials;
+    const result = (await store.credentials(connection.id, { name: "me", refresh })).credentials as OAuthCredentials;
     expect([result.accessToken, result.refreshToken, result.accountId]).toEqual(["new", "new-refresh", "acct"]);
     expect(seen).toEqual(["old-refresh"]);
     expect(stored("me")).toEqual({ access_token: "new", account_id: "acct", expires_at: 5000, refresh_token: "new-refresh" });
     expect(store.list()).toEqual([connection]);
     // Fresh now, so the next call reads it without a refresh.
-    expect(((await store.credentials(connection.id, { name: "me" })) as OAuthCredentials).accessToken).toBe("new");
+    expect(((await store.credentials(connection.id, { name: "me" })).credentials as OAuthCredentials).accessToken).toBe("new");
     // Without a refresh, an expired token can't be used.
     const { connection: other } = await store.add("other", subscribed(oauth("old", "old-refresh", 900, "acct-2")));
     expect((await rejected(store.credentials(other.id, { name: "other" }))).message).toBe(
@@ -2729,7 +2735,8 @@ describe("ConnectionStore credentials", () => {
     const results = await Promise.all(
       Array.from({ length: 12 }, () => store.credentials(connection.id, { name: "me", refresh })),
     );
-    expect(results.map((result) => (result as OAuthCredentials).accessToken)).toEqual(Array(12).fill("new"));
+    expect(results.map((result) => (result.credentials as OAuthCredentials).accessToken)).toEqual(Array(12).fill("new"));
+    expect(results.map((result) => result.connection.id)).toEqual(Array(12).fill(connection.id));
     expect(calls).toBe(1);
 
     // A copied store holds the same id at another path: each path refreshes, in parallel.
@@ -2755,7 +2762,7 @@ describe("ConnectionStore credentials", () => {
       refreshIn(store, startFirst, "first"),
       refreshIn(new ConnectionStore(other, { scheduler: fixedClock(CLOCK) }), startSecond, "second"),
     ]);
-    expect(parallel.map((result) => (result as OAuthCredentials).accessToken)).toEqual(["first", "second"]);
+    expect(parallel.map((result) => (result.credentials as OAuthCredentials).accessToken)).toEqual(["first", "second"]);
   });
 
   test("a refresh held on a gate doesn't hold up another connection's", async () => {
@@ -2773,13 +2780,13 @@ describe("ConnectionStore credentials", () => {
       },
     });
     await entered;
-    const second = (await store.credentials(b.id, {
+    const second = await store.credentials(b.id, {
       name: "b",
       refresh: async () => oauth("new-b", "rb-2", 5000, "acct-b"),
-    })) as OAuthCredentials;
-    expect(second.accessToken).toBe("new-b");
+    });
+    expect((second.credentials as OAuthCredentials).accessToken).toBe("new-b");
     release();
-    expect(((await first) as OAuthCredentials).accessToken).toBe("new-a");
+    expect(((await first).credentials as OAuthCredentials).accessToken).toBe("new-a");
     expect([stored("a")["access_token"], stored("b")["access_token"]]).toEqual(["new-a", "new-b"]);
   });
 
@@ -2813,7 +2820,7 @@ describe("ConnectionStore credentials", () => {
       () => store.add("me", subscribed(oauth("signed-in", "signed-in-refresh", 5000))),
       [oauth("lost", "lost-refresh", 5000)],
     );
-    expect(((await call) as OAuthCredentials).accessToken).toBe("signed-in");
+    expect(((await call).credentials as OAuthCredentials).accessToken).toBe("signed-in");
     expect([seen, stored("me")["access_token"]]).toEqual([["old-refresh"], "signed-in"]);
 
     // Signed in again with tokens that expire too: one refresh more, from the stored ones.
@@ -2822,7 +2829,7 @@ describe("ConnectionStore credentials", () => {
       () => store.add("me", subscribed(oauth("again", "again-refresh", 900))),
       [oauth("lost", "lost-refresh", 5000), oauth("second", "second-refresh", 5000)],
     );
-    expect(((await call) as OAuthCredentials).accessToken).toBe("second");
+    expect(((await call).credentials as OAuthCredentials).accessToken).toBe("second");
     expect([seen, stored("me")["access_token"]]).toEqual([["old-refresh", "again-refresh"], "second"]);
     expect(store.get("me")?.id).toBe(connection.id);
   });
@@ -2878,7 +2885,7 @@ describe("ConnectionStore credentials", () => {
     expect(stored("other")["access_token"]).toBe("x");
 
     [call, connection] = await during("old-name", () => store.rename("old-name", "new-name"));
-    expect(((await call) as OAuthCredentials).accessToken).toBe("new");
+    expect(((await call).credentials as OAuthCredentials).accessToken).toBe("new");
     expect(stored("new-name")["access_token"]).toBe("new");
     expect(store.get("new-name")?.id).toBe(connection.id);
   });
@@ -3059,7 +3066,7 @@ describe("ConnectionStore credentials", () => {
     const held = lockFile(`${file}.${connection.id}.lock`, { private: true });
     const leading = new AbortController();
     const reason = new Error("leader stopped");
-    let joiner: Promise<Credentials | null>;
+    let joiner: Promise<StoredConnection>;
     try {
       const signal = leading.signal;
       const leader = store.credentials(connection.id, { name: "me", refresh: refreshAs("leader"), signal });
@@ -3070,7 +3077,7 @@ describe("ConnectionStore credentials", () => {
     } finally {
       held.release();
     }
-    expect(((await joiner) as OAuthCredentials).accessToken).toBe("new-joiner");
+    expect(((await joiner).credentials as OAuthCredentials).accessToken).toBe("new-joiner");
     expect(sent).toEqual(["joiner"]);
   });
 
@@ -3100,8 +3107,8 @@ describe("ConnectionStore credentials", () => {
       },
     });
     release();
-    const results = (await Promise.all([leader, joiner])) as OAuthCredentials[];
-    expect(results.map((credentials) => credentials.accessToken)).toEqual(["new", "new"]);
+    const results = await Promise.all([leader, joiner]);
+    expect(results.map((result) => (result.credentials as OAuthCredentials).accessToken)).toEqual(["new", "new"]);
     expect(joinerCalls).toBe(0);
     expect([stored("me")["access_token"], stored("me")["refresh_token"]]).toEqual(["new", "new-refresh"]);
   });

@@ -10,7 +10,9 @@ import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { NodeStarted, type RunEvent } from "../../src/events.ts";
-import { AuthStore } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
+import type { Send } from "../../src/platform.ts";
 import { advance, runFlow, type RunFlowOptions } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
@@ -87,24 +89,83 @@ function recorded(path: string): Record<string, any> {
   return JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload["effective_llm_by_static_path"]["agent"];
 }
 
-test("store connection is pinned across resume", async () => {
-  const { env, path } = fresh();
-  const credentialId = await seedLogin(env, { provider: "anthropic", key: "old-key", model: "claude-x" });
+test("a run records its connection's id, and resumes on it after its key was rotated", async () => {
+  const { env, auth, path } = fresh();
+  const login = { provider: "anthropic", model: "claude-x", endpoint: "https://gw.example" };
+  const id = await seedLogin(env, { ...login, key: "old-key" });
   const flow = await flowOf(env, "anthropic", "claude-x");
   await interrupt(flow, path, { env });
-  const connection = recorded(path)["_connection"];
-  expect(connection["source"]).toBe("store");
-  expect(connection["credential_id"]).toBe(credentialId);
-  expect(readFileSync(path, "utf8")).not.toContain("old-key");
+  expect(recorded(path)["_connection"]).toEqual({
+    method: "api_key",
+    source: "store",
+    credential_id: id,
+    endpoint: null,
+    store_path: auth,
+  });
 
-  await seedLogin(env, { provider: "anthropic", key: "new-key", model: "claude-x" });
+  expect(await seedLogin(env, { ...login, key: "new-key" })).toBe(id);
   const models = recording(env, answers("ok"));
   const result = await advance({ log: path, models, env });
 
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(models.requests.map((sent) => [sent.url, keyOf(sent)])).toEqual([["https://gw.example/v1/messages", "new-key"]]);
+  for (const key of ["old-key", "new-key"]) expect(readFileSync(path, "utf8")).not.toContain(key);
+});
+
+test.each([
+  ["anthropic", "claude-x"],
+  ["openai", "gpt-x"],
+])("a failed %s call never shows the key it sent, though the saved one was rotated meanwhile", async (provider, model) => {
+  const { env, path } = fresh();
+  const login = { provider, model };
+  const id = await seedLogin(env, { ...login, key: "sk-sent-0a1b2c3d", headers: { "X-Gateway": "gw-sent-4e5f6a7b" } });
+  const models = recording(env, answers("unused"));
+  const send: Send = async (_url, init) => {
+    const sent = new Headers(init.headers);
+    const rotated = { key: "sk-rotated-8c9d0e1f", headers: { "X-Gateway": "gw-rotated-2a3b4c5d" } };
+    expect(await seedLogin(env, { ...login, ...rotated })).toBe(id);
+    const echoed = `refused ${[...sent].map(([name, value]) => `${name}: ${value}`).join("; ")}`;
+    return new Response(JSON.stringify({ error: { message: echoed } }), { status: 401 });
+  };
+  const createModel: ModelAccess["createModel"] = (config, options) =>
+    chatModelFromConfig(config, { env, send, recorded: true, ...options });
+  const result = await runFlow(await flowOf(env, provider, model), {}, { log: path, models: { ...models, createModel }, env });
   expect(result.status).toBe("failed");
-  expect(result.failure!.message).toContain("yian auth anthropic");
-  expect(models.requests.every((sent) => keyOf(sent) !== "new-key")).toBe(true);
-  expect(readFileSync(path, "utf8")).not.toContain("new-key");
+  expect(result.failure!.message).toContain("x-gateway: [REDACTED]");
+  expect(result.failure!.message + readFileSync(path, "utf8")).not.toMatch(/sk-sent|gw-sent|rotated/);
+});
+
+test("a run never resumes on another connection: one saved since for another endpoint, or an older yian's login", async () => {
+  const login = { provider: "anthropic", key: "new-key", model: "claude-x" };
+  const changed = "The saved anthropic connection this run uses changed; run 'yian auth anthropic' and start a new run";
+  /** Start a run, change what it finds on resume, and return how the resume failed. */
+  const resumed = async (change: (at: { env: Env; auth: string; path: string }) => unknown) => {
+    const at = fresh();
+    await seedLogin(at.env, { ...login, key: "old-key" });
+    await interrupt(await flowOf(at.env, "anthropic", "claude-x"), at.path, { env: at.env });
+    await change(at);
+    const models = recording(at.env, answers("ok"));
+    const result = await advance({ log: at.path, models, env: at.env });
+    expect([result.status, models.requests]).toEqual(["failed", []]);
+    expect(readFileSync(at.path, "utf8")).not.toContain("-key");
+    return result.failure!.message;
+  };
+  expect(await resumed(({ env }) => seedLogin(env, { ...login, endpoint: "https://gw.example" }))).toContain(changed);
+
+  // An older yian recorded its login's id, which no connection has.
+  const older = ({ path }: { path: string }) => {
+    const text = readFileSync(path, "utf8");
+    expect(text).toMatch(/c_[0-9a-f]{32}/);
+    writeFileSync(path, text.replaceAll(/c_[0-9a-f]{32}/g, "a".repeat(32)));
+  };
+  expect(await resumed(older)).toContain(changed);
+  // Its store, if still there, is refused as version 1.
+  const versionOne = { version: 1, default_provider: null, providers: {} };
+  const message = await resumed((at) => {
+    older(at);
+    writeFileSync(at.auth, JSON.stringify(versionOne));
+  });
+  expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian auth --remove");
 });
 
 test("environment connection never switches to a later login", async () => {
@@ -128,7 +189,7 @@ test("removed login fails cleanly", async () => {
   const flow = await flowOf(env, "anthropic", "claude-x");
   await interrupt(flow, path, { env });
 
-  await new AuthStore(null, { env }).remove("anthropic");
+  await new ConnectionStore(null, { env }).remove("anthropic");
   const models = recording(env, answers("ok"));
   const result = await advance({ log: path, models, env });
 

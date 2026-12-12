@@ -188,10 +188,17 @@ test("a malformed store gives no store secrets", () => {
   expect(listed({ provider: "anthropic", model: "c" })).toEqual(["sk-env-anthropic"]);
 });
 
-test("a store connection without a usable store path gives no store secrets", async () => {
-  await seedLogin(env, { provider: "anthropic", key: "sk-saved-anthropic", model: "c" });
-  const pinned = { method: "api_key", source: "store", credential_id: "abc", endpoint: null };
-  for (const connection of [pinned, { ...pinned, store_path: 5 }]) {
+test("a store connection without a usable store path or id gives no store secrets", async () => {
+  const id = await seedLogin(env, { provider: "anthropic", key: "sk-saved-anthropic", model: "c" });
+  const pinned = { method: "api_key", source: "store", credential_id: id, endpoint: null };
+  const path = vars.get("YIAN_AUTH_FILE")!;
+  const unusable = [
+    pinned,
+    { ...pinned, store_path: 5 },
+    { ...pinned, store_path: path, credential_id: null },
+    { ...pinned, store_path: path, credential_id: `c_${"0".repeat(32)}` },
+  ];
+  for (const connection of unusable) {
     expect(listed({ provider: "anthropic", model: "c", _connection: connection })).toEqual([]);
   }
   expect(listed({ provider: "anthropic", model: "c", _connection: { ...pinned, store_path: null } })).toEqual([
@@ -366,7 +373,7 @@ describe("scrubbing with a config no call takes keeps the error and removes what
       key: "sk-saved-zqxw",
       headers: { "X-Saved": "saved-header-zqxw" },
       model: "m",
-      endpoint: provider === "azure" ? AZURE_URL : null,
+      ...(provider === "azure" && { endpoint: AZURE_URL }),
     });
     const said = `${host} sk-env-${provider}-zqxw sk-saved-zqxw saved-header-zqxw route-token-sentinel`;
     const error = new Error(`rejected ${said}`, { cause: new ProviderError("auth", said) });

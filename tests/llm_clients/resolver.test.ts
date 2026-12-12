@@ -462,8 +462,7 @@ const CASES: Case[] = [
     expect: {
       error: AuthError,
       message:
-        "The saved openai login's connection headers differ from the ones this run recorded; " +
-        "run 'yian auth openai' and start a new run",
+        "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run",
       at: "build",
     },
   },
@@ -480,7 +479,7 @@ const CASES: Case[] = [
     expect: openaiKey(SAVED_KEY),
   },
   {
-    name: "openai saved login saved again after resolving",
+    name: "openai saved key rotated after resolving",
     config: async ({ env }) => {
       const config = resolveModelConfig({}, { env });
       await seedLogin(env, { provider: "openai", key: "test-new-key", model: "gpt-5.5" });
@@ -489,9 +488,21 @@ const CASES: Case[] = [
     saved: SAVED,
     env: {},
     golden: "openai_responses/plain",
+    expect: openaiKey("test-new-key"),
+  },
+  {
+    name: "openai saved login replaced by another organization's after resolving",
+    config: async ({ env }) => {
+      const config = resolveModelConfig({}, { env });
+      await seedLogin(env, { provider: "openai", key: "test-new-key", model: "gpt-5.5", organization: "org-b" });
+      return config;
+    },
+    saved: SAVED,
+    env: {},
+    golden: "openai_responses/plain",
     expect: {
       error: AuthError,
-      message: "The saved connection changed. Run 'yian auth openai' and start a new run",
+      message: "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run",
       at: "build",
     },
   },

@@ -16,7 +16,7 @@ import { OriginRef } from "../../src/diagnostics.ts";
 import { ModelCallStarted, RunSucceeded, TokenUsage, ToolCallFinished, ToolCallStarted } from "../../src/events.ts";
 import { ExpressionError } from "../../src/expr/expressions.ts";
 import { AuthError } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
   connectionSnapshot,
@@ -276,7 +276,7 @@ const STR = Type.scalar(ValueKind.STRING);
 
 /** Return what run start fixes for the agent `chat`. */
 function callTime(base: Record<string, unknown> = {}): CallTimeLLM {
-  const selection = connectionSnapshot({ env, store: new AuthStore(join(HOME, "auth.json"), { env }) });
+  const selection = connectionSnapshot({ env, store: new ConnectionStore(join(HOME, "auth.json"), { env }) });
   return new CallTimeLLM({ path: "chat", base, selection });
 }
 

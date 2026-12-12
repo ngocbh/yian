@@ -166,7 +166,7 @@ async function connectionChild(job: ConnectionJob): Promise<void> {
     return;
   }
   const auth = new OpenAIAuth({ request: toServer(job.origin!), scheduler: realScheduler });
-  const credentials = await store.credentials(job.id!, {
+  const { credentials } = await store.credentials(job.id!, {
     name: job.name!,
     refresh: async (current) => {
       const fresh = await auth.refresh(current);
@@ -253,7 +253,7 @@ async function connectionRefreshIsSharedAcrossProcesses(): Promise<void> {
       await finish(children, limit);
       for (const child of children) assert.deepEqual(child.stdout().trim().split("\n"), ["ready", accessFor("r")]);
       assert.deepEqual(server.received.map(grant), ["r"]);
-      const stored = (await new ConnectionStore(path).credentials(id, { name: "me" })) as OAuthCredentials;
+      const stored = (await new ConnectionStore(path).credentials(id, { name: "me" })).credentials as OAuthCredentials;
       assert.equal(stored.refreshToken, "r-next");
     });
   } finally {
@@ -353,7 +353,7 @@ async function addsAndRefreshesAcrossProcessesLoseNothing(): Promise<void> {
         ["a", "b", ...added.flat()].sort(),
       );
       for (const [name, id] of ids) {
-        const stored = (await store.credentials(id, { name })) as OAuthCredentials;
+        const stored = (await store.credentials(id, { name })).credentials as OAuthCredentials;
         assert.deepEqual([stored.accessToken, stored.refreshToken], [accessFor(`${name}-r`), `${name}-r-next`]);
       }
     });

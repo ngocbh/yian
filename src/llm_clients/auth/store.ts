@@ -1089,7 +1089,7 @@ function emptyStore(): SavedConnections {
 function versionOne(path: string): StorageError {
   return new StorageError(
     `${named("file", path)} holds version 1 logins, which this yian can't read; remove it with ` +
-      `\`yian connection remove --all --auth-file ${shellQuote(path)}\` and sign in again with \`yian connection add\``,
+      `\`yian auth --remove --auth-file ${shellQuote(path)}\` and sign in again with \`yian auth <provider>\``,
     { damaged: true },
   );
 }
@@ -1245,7 +1245,7 @@ function savedName(name: unknown): string {
 function found(saved: SavedConnections, name: string): Entry {
   const entry = saved.entries.get(name);
   if (entry === undefined) {
-    throw new AuthError(`There is no connection '${name}'; run \`yian connection list\` to list them`);
+    throw new AuthError(`There is no connection '${name}'; run \`yian auth\` to list them`);
   }
   return entry;
 }
@@ -1265,6 +1265,13 @@ export interface ConnectionFields {
   /** The OpenAI ids an `openai` API key sends. */
   organization?: string | null;
   project?: string | null;
+}
+
+/** A saved connection and its secret, of one read. */
+export interface StoredConnection {
+  readonly connection: SavedConnection;
+  /** `null` for a connection without a credential. */
+  readonly credentials: Credentials | null;
 }
 
 /** How `ConnectionStore.credentials` reads a connection's secret. */
@@ -1312,7 +1319,7 @@ export class ConnectionStore {
     this.#file = new PrivateFile(
       path,
       options,
-      (quoted) => `remove it with \`yian connection remove --all --auth-file ${quoted}\` and add the connections again`,
+      (quoted) => `remove it with \`yian auth --remove --auth-file ${quoted}\` and sign in again with \`yian auth <provider>\``,
     );
     this.path = this.#file.path;
   }
@@ -1505,8 +1512,9 @@ export class ConnectionStore {
   }
 
   /**
-   * Return the secret of the connection with `id`: its API key and headers, its subscription
-   * tokens, or `null` for one without a credential.
+   * Return the connection with `id` and its secret: its API key and headers, its subscription
+   * tokens, or `null` for one without a credential. Both come from one read, so one connection's
+   * secret is never paired with another's endpoint.
    *
    * A key, no credential, or a token valid beyond the refresh margin comes back as stored, read
    * without a lock. An expiring token is refreshed: holding the connection's own lock
@@ -1531,7 +1539,7 @@ export class ConnectionStore {
    *   fails (`StorageError`).
    * @throws {RangeError} `options.name` isn't a name a run can request.
    */
-  async credentials(id: string, options: CredentialsOptions): Promise<Credentials | null> {
+  async credentials(id: string, options: CredentialsOptions): Promise<StoredConnection> {
     const { name, refresh } = options;
     checkRequestedName(name);
     const signal = options.signal ?? this.#file.signal;
@@ -1541,7 +1549,7 @@ export class ConnectionStore {
       !(credentials instanceof OAuthCredentials) ||
       credentials.expiresAt * 1000 > scheduler.now() + this.#file.refreshMarginMs;
     const [connection, saved] = pinned(this.#file.snapshot(this.#parse) ?? emptyStore(), id, name);
-    if (fresh(saved)) return saved;
+    if (fresh(saved)) return { connection, credentials: saved };
     // Set just before a refresh request goes out: from then on a stop is a failure, not a restart.
     let sent = false;
     const sending = () => {
@@ -1549,13 +1557,14 @@ export class ConnectionStore {
     };
     const locked = () => this.#refreshed(connection, name, { refresh, signal, scheduler, fresh, sending });
     // Without a refresh the locked section only returns a fresh token or fails: nothing to share.
-    if (refresh === undefined) return await locked();
+    if (refresh === undefined) return { connection, credentials: await locked() };
     const key = [this.path, id, name].join("\0");
     const stopped = (error: unknown) => !sent && signal?.aborted === true && error === signal.reason;
     for (;;) {
       const existing = flights.get(key);
       const outcome = await (existing === undefined ? lead(key, locked, stopped) : joined(existing, signal));
-      if ("credentials" in outcome) return outcome.credentials;
+      // The flight fails unless its tokens' connection still sends as the one its leader read does.
+      if ("credentials" in outcome) return { connection, credentials: outcome.credentials };
       // Never refresh again after a failure: a refresh that timed out may have rotated the token,
       // and reusing the old one can revoke the sign-in.
       if ("error" in outcome) throw outcome.error;

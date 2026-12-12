@@ -562,7 +562,7 @@ export function recording(
     env,
     createModel: (config, { signal, onReplayDegraded }) => {
       configs.push(config);
-      return chatModelFromConfig(config, { env, send, signal, onReplayDegraded, onWarning: () => {} });
+      return chatModelFromConfig(config, { env, send, signal, recorded: true, onReplayDegraded, onWarning: () => {} });
     },
   };
 }

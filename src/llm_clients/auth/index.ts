@@ -18,14 +18,25 @@
  * injected HTTP, clock, and host callbacks.
  */
 
-export type { AuthState, Credentials } from "./common.ts";
+export type { AuthState, Credentials, SavedConnection } from "./common.ts";
 export {
   ApiKeyCredentials,
   AuthError,
+  ConnectionFault,
   HttpResponse,
   isAuthFailure,
   OAuthCredentials,
   ProviderSelection,
 } from "./common.ts";
 export { type AuthRequest, type AuthRequestOptions, OpenAIAuth } from "./openai.ts";
-export { AuthStore, type AuthStoreOptions, isStorageError } from "./store.ts";
+export {
+  AuthStore,
+  type AuthStoreOptions,
+  type ConnectionFields,
+  ConnectionStore,
+  type ConnectionStoreOptions,
+  type CredentialsOptions,
+  isStorageError,
+  type StoredConnection,
+  type StoreState,
+} from "./store.ts";

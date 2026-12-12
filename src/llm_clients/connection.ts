@@ -28,6 +28,7 @@
 
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { type Env, processEnv } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
@@ -42,16 +43,16 @@ import {
   ApiKeyCredentials,
   AuthError,
   checkRequestedName,
+  ConnectionFault,
   type Credentials,
   isUsableConnection,
-  isUsableLogin,
   KEYLESS_LOGINS,
   type OAuthCredentials,
   type ProviderSelection,
-  type SavedConnection,
+  SavedConnection,
 } from "./auth/common.ts";
 import { OpenAIAuth } from "./auth/openai.ts";
-import { AuthStore, type ConnectionStore, StorageError } from "./auth/store.ts";
+import { ConnectionStore, StorageError, type StoredConnection } from "./auth/store.ts";
 import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
@@ -183,8 +184,8 @@ export function missingModelMessage(
  * hold copies of the values they are given.
  *
  * `defaults` holds the selected default provider and its model, either of which may be absent.
- * `connections` holds one connection per keyed provider: the saved login, else the provider's key
- * environment variable (for OpenAI, the environment key or a missing one). A saved Azure login's
+ * `connections` holds one connection per provider: its default saved one, else its key environment
+ * variable (for OpenAI, the environment key or a missing one), else none (Ollama). A saved Azure
  * connection carries its resource endpoint. `strayModel` records a `YIAN_DEFAULT_MODEL` that names
  * no provider, so an agent that needs a default can say why it was ignored.
  */
@@ -217,8 +218,8 @@ export class ConnectionSnapshot {
    * changes.
    *
    * `effective` maps agent paths to configs of yian values with their `provider` set (converting
-   * host values is the host entry points' job). Every keyed agent records its provider's
-   * connection from the snapshot; an `ollama` agent records none. An `azure` agent with a saved
+   * host values is the host entry points' job). Every agent records its provider's connection from
+   * the snapshot; an `ollama` agent without a saved one records none. An `azure` agent with a saved
    * login and no `base_url` gets the login's endpoint as its `base_url`; one whose `base_url` names
    * another resource records the environment connection instead, since the saved key belongs to
    * the saved resource.
@@ -415,10 +416,10 @@ export function embeddingModel(text: string): EmbeddingModel {
  * @throws {RangeError} The one in effect isn't `provider/model` on a provider with embeddings.
  * @throws AuthError The store can't be read.
  */
-export function defaultEmbedding(options: { env?: Env; store?: AuthStore } = {}): EmbeddingModel | null {
+export function defaultEmbedding(options: { env?: Env; store?: ConnectionStore } = {}): EmbeddingModel | null {
   const { env = processEnv } = options;
   const set = env("YIAN_DEFAULT_EMBEDDING") || null;
-  const text = set ?? (options.store ?? new AuthStore(null, { env })).read().defaultEmbedding;
+  const text = set ?? (options.store ?? new ConnectionStore(null, { env })).read().defaultEmbedding;
   if (text === null) return null;
   try {
     return embeddingModel(text);
@@ -455,91 +456,80 @@ function openaiEndpoint(env: Env = processEnv): string {
 }
 
 /**
- * Read saved choices and the environment once, without resolving credentials, and return the
- * snapshot.
+ * Read the saved connections and the environment once, without resolving credentials, and return
+ * the snapshot.
  *
- * The default provider is `YIAN_DEFAULT_PROVIDER`, else the saved default, else none. Each saved
- * selection supplies its provider's model; `YIAN_DEFAULT_MODEL` overrides the default provider's.
- * Each keyed provider gets a connection: its saved API-key login (or, for OpenAI, subscription),
- * else its key environment variable. A saved login for a provider this version does not support
- * is skipped unless it is the default. `store` defaults to the store `env` names.
+ * Each provider uses its default saved connection, which also supplies its model, else its key
+ * environment variable. The default provider is `YIAN_DEFAULT_PROVIDER`, else that of the overall
+ * default connection (`resolveRequested`), else none; `YIAN_DEFAULT_MODEL` overrides its model.
+ * `store` defaults to the store `env` names.
  *
- * Throws `RangeError` if `YIAN_DEFAULT_PROVIDER` or the saved default names an unsupported
- * provider, or a supported provider's saved login is of a kind it cannot use (such as a
- * subscription outside OpenAI, or an Azure login without a valid endpoint). Throws `AuthError` if
- * the store cannot be read.
+ * Throws `RangeError` if `YIAN_DEFAULT_PROVIDER` names an unsupported provider; if a provider's
+ * default connection, or the overall one, is missing, another provider's or one this yian can't use,
+ * since a run must not fall back to another account; or if the overall default isn't its provider's,
+ * since a run records one connection per provider. Throws `AuthError` if the store cannot be read.
  */
-export function connectionSnapshot(options: { env?: Env; store?: AuthStore } = {}): ConnectionSnapshot {
+export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore } = {}): ConnectionSnapshot {
   const { env = processEnv } = options;
-  const store = options.store ?? new AuthStore(null, { env });
-  const state = store.read();
+  const store = options.store ?? new ConnectionStore(null, { env });
+  const view = connectionView(store, env);
   const envProvider = env("YIAN_DEFAULT_PROVIDER") || null;
   const apiEndpoint = openaiEndpoint(env);
-  const provider = (envProvider || state.defaultProvider || "").toLowerCase() || null;
+  let provider = envProvider?.toLowerCase() ?? null;
   if (envProvider !== null && !isProvider(provider)) {
     throw new YianRangeError(
       `YIAN_DEFAULT_PROVIDER=${reprText(envProvider)} is not a supported provider; ` +
         `set it to one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`,
     );
   }
+  const overall = envProvider === null ? resolveRequested(view, {}) : null;
+  if (overall !== null) {
+    if (overall.connection === null) {
+      throw new YianRangeError(
+        `The default connection '${overall.name}' is missing, or this yian can't use it; choose another with ` +
+          "'yian auth --default <name>'",
+      );
+    }
+    provider = overall.connection.provider;
+    const own = view.providerDefault(provider);
+    if (own !== overall.name) {
+      throw new YianRangeError(
+        `The default connection '${overall.name}' isn't the default of its provider ${provider}` +
+          `${own === null ? "" : `, '${own}'`}; make one connection both with 'yian auth --default <name>'`,
+      );
+    }
+  }
   const models: Record<string, string> = {};
   const connections: Record<string, Connection> = {};
-  for (const selection of state.selections) {
-    if (!isProvider(selection.provider)) {
-      if (envProvider === null && selection.provider === state.defaultProvider) {
+  for (const each of SUPPORTED_LLM_PROVIDERS) {
+    const name = view.providerDefault(each);
+    if (name !== null && !name.startsWith("env:")) {
+      const { connection } = resolveRequested(view, { provider: each })!;
+      if (!(connection instanceof SavedConnection) || connection.provider !== each) {
         throw new YianRangeError(
-          `The saved default provider ${reprText(selection.provider)} is not supported; ` +
-            `run 'yian auth ${selection.provider} --remove'`,
+          `The saved ${each} connection '${name}' can't be used; run 'yian auth ${each}' again`,
         );
       }
-      // A login for a provider this version no longer runs selects nothing.
-      continue;
-    }
-    if (!isUsableLogin(selection)) {
-      const name = selection.provider;
-      throw new YianRangeError(`The saved ${name} login is invalid; run 'yian auth ${name}' again`);
-    }
-    models[selection.provider] = selection.model;
-    if (selection.provider === "openai") {
-      connections[selection.provider] = {
-        // `isUsableLogin` refuses an OpenAI login without a credential.
-        method: selection.method as Connection["method"],
-        source: "store",
-        credential_id: selection.credentialId,
-        endpoint: selection.method === "subscription" ? SUBSCRIPTION_ENDPOINT : apiEndpoint,
-        store_path: store.path,
-      };
-    } else if (selection.method === "api_key") {
-      connections[selection.provider] = {
+      models[each] = connection.model;
+      connections[each] = connectionRecord(connection, store.path);
+    } else if (each === "openai") {
+      const key = env("OPENAI_API_KEY");
+      connections[each] = {
         method: "api_key",
-        source: "store",
-        credential_id: selection.credentialId,
-        endpoint: selection.endpoint,
-        store_path: store.path,
+        source: key ? "environment" : "missing",
+        credential_id: key ? keyIdentity(key) : null,
+        endpoint: apiEndpoint,
+        store_path: null,
       };
-    }
-    if (selection.method === "api_key") Object.assign(connections[selection.provider]!, selectionSettings(selection));
-  }
-  for (const keyed of KEYED) {
-    if (keyed !== "openai" && !Object.hasOwn(connections, keyed)) {
-      connections[keyed] = structuredClone(ENVIRONMENT_CONNECTION);
+    } else if (KEYED.has(each)) {
+      connections[each] = structuredClone(ENVIRONMENT_CONNECTION);
     }
   }
   let strayModel = false;
-  const envModel = env("YIAN_DEFAULT_MODEL");
-  if (envModel) {
+  const { defaultModel } = view;
+  if (defaultModel !== null) {
     if (provider === null) strayModel = true;
-    else models[provider] = envModel;
-  }
-  if (!Object.hasOwn(connections, "openai")) {
-    const key = env("OPENAI_API_KEY");
-    connections["openai"] = {
-      method: "api_key",
-      source: key ? "environment" : "missing",
-      credential_id: key ? keyIdentity(key) : null,
-      endpoint: apiEndpoint,
-      store_path: null,
-    };
+    else models[provider] = defaultModel;
   }
   const defaults: Defaults = {};
   if (provider !== null) {
@@ -553,16 +543,23 @@ export function connectionSnapshot(options: { env?: Env; store?: AuthStore } = {
 }
 
 /**
- * Return the connection fields that record a saved API-key login's settings: `organization` and
- * `project` when set, and the sorted `header_names` when the login has headers; never a header
- * value.
+ * Return what a run records of `connection`, saved in the store at `storePath`: its method, id and
+ * settings, and an OpenAI or Azure one's endpoint. Another provider's endpoint is read with the
+ * credential at the call. Never a secret or a header value.
  */
-function selectionSettings(selection: ProviderSelection): Partial<Connection> {
-  const settings: Partial<Connection> = {};
-  if (selection.organization !== null) settings.organization = selection.organization;
-  if (selection.project !== null) settings.project = selection.project;
-  if (selection.headerNames.length > 0) settings.header_names = [...selection.headerNames].sort(compareCodeUnits);
-  return settings;
+export function connectionRecord(connection: SavedConnection, storePath: string): Connection {
+  const { id, provider, method, endpoint, organization, project, headerNames } = connection;
+  const record: Connection = {
+    method,
+    source: "store",
+    credential_id: id,
+    endpoint: provider === "openai" || provider === "azure" ? endpoint : null,
+    store_path: storePath,
+  };
+  if (organization !== null) record.organization = organization;
+  if (project !== null) record.project = project;
+  if (headerNames.length > 0) record.header_names = [...headerNames];
+  return record;
 }
 
 /**
@@ -833,17 +830,19 @@ function blockErrorText(provider: string, issue: Issue): string {
  *
  * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
  * entry points. An unset provider or model comes from the snapshot's defaults and saved models. A
- * config with a model and a pinned connection, or with a provider that takes no key and a model,
- * returns without reading the snapshot. Any other keyed config gets its provider's connection as
- * `ConnectionSnapshot.bind` attaches it, including an Azure login's endpoint as `base_url`. The
- * snapshot is `snapshot`, else one read from `env` then.
+ * config with a model and a pinned connection returns without reading the snapshot. Any other gets
+ * its provider's connection as `ConnectionSnapshot.bind` attaches it, including an Azure login's
+ * endpoint as `base_url`. The snapshot is `snapshot`, else one read from `env` then.
+ *
+ * With `recorded`, `config` is one a run bound: an Ollama one without a connection was bound to
+ * `OLLAMA_BASE_URL`, so it stays so, whatever was saved since, and nothing is read.
  *
  * Throws `RangeError` if no layer sets the provider or its model, or a saved login is invalid
  * (and as `splitModelConfig` does). Throws `AuthError` if the credential store cannot be read.
  */
 export function resolveModelConfig(
   config: Readonly<AgentConfig> | LLMConfig,
-  options: { snapshot?: ConnectionSnapshot; env?: Env } = {},
+  options: { snapshot?: ConnectionSnapshot; env?: Env; recorded?: boolean } = {},
 ): AgentConfig {
   const [validated, metadata] = splitModelConfig(config);
   const raw = setFields(validated);
@@ -851,7 +850,7 @@ export function resolveModelConfig(
     raw["_connection"] = metadata;
     return raw;
   }
-  if (validated.provider && validated.model && !KEYED.has(validated.provider)) return raw;
+  if (options.recorded && validated.provider && validated.model && !KEYED.has(validated.provider)) return raw;
   const snapshot = options.snapshot ?? connectionSnapshot({ env: options.env });
   const provider = validated.provider || snapshot.defaults.provider || null;
   const saved = provider !== null && Object.hasOwn(snapshot.providerModels, provider) ? snapshot.providerModels[provider] : null;
@@ -953,22 +952,29 @@ export function checkLoginEndpoint(selection: ProviderSelection, endpoint: strin
   }
 }
 
+/** What a call on a recorded connection sends, and where. */
+export interface ConnectionAccess {
+  /** `null` for a saved connection without a credential. */
+  readonly credentials: Credentials | null;
+  readonly endpoint: string;
+}
+
 /**
- * Resolve fresh credentials while enforcing the recorded connection identity.
+ * Resolve what a call on the recorded `connection` sends, and where, while enforcing the recorded
+ * identity.
  *
- * A `store` connection resolves the saved login it was pinned to, so a later login or removal
- * fails instead of switching accounts; an API key comes with the header values saved beside it,
- * and an OpenAI one only for the endpoint its login was made for (`checkLoginEndpoint`).
- * `refresh` renews an expiring OpenAI subscription and defaults to `OpenAIAuth`'s; other providers
- * get none. OpenAI also resolves its environment key, checking that it is the recorded one. Another
- * provider's `environment` connection resolves nothing here: its client reads the key variable
- * itself. `provider` is the provider of the config that carries `connection`; `signal` and
- * `scheduler` go to the store and the default refresh.
+ * A `store` connection resolves the saved connection with its id, whose secret, header values and
+ * endpoint come from one read. What it records must still be what the store says, so one removed or
+ * replaced since fails instead of switching accounts, while a rotated key is used. `refresh` renews
+ * an expiring OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. OpenAI
+ * also resolves its environment key, checking that it is the recorded one. Another provider's
+ * `environment` connection resolves nothing here: its client reads the key variable itself.
+ * `provider` is the provider of the config that carries `connection`; `signal` and `scheduler` go
+ * to the store and the default refresh.
  *
- * Rejects with `AuthError` if the pinned login changed, was removed, or cannot be read, a saved
- * OpenAI key's login was made for another endpoint, or an OpenAI key is missing or changed; with
- * `RangeError` if the metadata is invalid for `provider`, or it is a non-OpenAI `environment`
- * connection.
+ * Rejects with `AuthError` if the saved connection changed, was removed, or cannot be read, or an
+ * OpenAI key is missing or changed; with `RangeError` if the metadata is invalid for `provider`, or
+ * it is a non-OpenAI `environment` connection.
  */
 export async function connectionCredentials(
   connection: unknown,
@@ -979,27 +985,32 @@ export async function connectionCredentials(
     signal?: AbortSignal;
     scheduler?: Scheduler;
   } = {},
-): Promise<Credentials> {
+): Promise<ConnectionAccess> {
   const { env = processEnv, refresh, signal, scheduler } = options;
   const checked = validateConnection(connection, provider);
   if (checked.source === "store") {
-    let credentials: Credentials;
-    let login: ProviderSelection | null = null;
+    const changed = (missing: boolean, cause?: unknown) =>
+      new AuthError(
+        `The saved ${provider} connection this run uses ${missing ? "is gone" : "changed"}; ` +
+          `run 'yian auth ${provider}' and start a new run`,
+        { cause },
+      );
+    let stored: StoredConnection;
     try {
-      // `validateConnection` requires a saved login's credential id and absolute store path.
-      const store = new AuthStore(checked.store_path, { env, signal, scheduler });
-      credentials = await store.credentials(provider, checked.credential_id!, {
-        refresh:
-          provider === "openai"
-            ? (refresh ?? ((current) => new OpenAIAuth({ signal, scheduler }).refresh(current)))
-            : undefined,
-      });
-      if (provider === "openai" && checked.method === "api_key") {
-        // The pinned login's endpoint never changes; a login saved since is another one.
-        login = store.selection(provider);
-        if (login?.credentialId !== checked.credential_id) throw new AuthError("The saved connection changed");
-      }
+      // `validateConnection` requires a saved connection's id and absolute store path.
+      stored = await new ConnectionStore(checked.store_path, { env, signal, scheduler }).credentials(
+        checked.credential_id!,
+        {
+          // `yian auth` saves a provider's connection under its name.
+          name: provider,
+          refresh:
+            provider === "openai"
+              ? (refresh ?? ((current) => new OpenAIAuth({ signal, scheduler }).refresh(current)))
+              : undefined,
+        },
+      );
     } catch (error) {
+      if (error instanceof ConnectionFault) throw changed(error.code === "provider.connection_missing", error);
       // A storage error names the file and its fix; logging in again would read the same file.
       if (error instanceof AuthError && !(error instanceof StorageError)) {
         throw new AuthError(`${error.message}. Run 'yian auth ${provider}' and start a new run`, {
@@ -1009,12 +1020,15 @@ export async function connectionCredentials(
       }
       throw error;
     }
-    if (credentials.method !== checked.method) {
-      throw new AuthError(`The saved connection method changed; run 'yian auth ${provider}' and start a new run`);
+    const { connection: current, credentials } = stored;
+    // An id keeps one identity, so only a record or a file changed by hand differs.
+    if (
+      current.provider !== provider ||
+      !isDeepStrictEqual(connectionRecord(current, checked.store_path!), checked)
+    ) {
+      throw changed(false);
     }
-    // `validateConnection` requires an OpenAI connection's endpoint.
-    if (login !== null) checkLoginEndpoint(login, checked.endpoint!);
-    return credentials;
+    return { credentials, endpoint: current.endpoint };
   }
   if (provider !== "openai") throw new YianRangeError(`An environment connection for ${provider} is read by its client`);
   if (checked.source === "missing") {
@@ -1029,7 +1043,8 @@ export async function connectionCredentials(
   if (checked.source === "environment" && keyIdentity(key) !== checked.credential_id) {
     throw new AuthError("The OpenAI environment API key changed since this run started; start a new run");
   }
-  return new ApiKeyCredentials(key);
+  // `validateConnection` requires an OpenAI connection's endpoint.
+  return { credentials: new ApiKeyCredentials(key), endpoint: checked.endpoint! };
 }
 
 /**
@@ -1037,7 +1052,7 @@ export async function connectionCredentials(
  * credentials in first-seen order, possibly none.
  *
  * `config` is an `LLMConfig` or a record of yian values; `null` and `undefined` resolve like `{}`.
- * A `store` connection sends its provider's saved login, read without refresh: its key and saved
+ * A `store` connection sends its saved secret, read as stored now, without refresh: its key and
  * header values, or its subscription tokens and account id, expired ones too. Otherwise (an
  * `environment` or `legacy_environment` connection, or none) the client reads the first set
  * variable of `apiKeyEnvNames` (for Google, `GOOGLE_API_KEY` then `GEMINI_API_KEY`).
@@ -1104,10 +1119,13 @@ function listedCredentials(config: unknown, env: Env): readonly string[] {
     }
     // Last, since a store that can't be read throws.
     if (source === "store" && isRecord(connection)) {
-      // A store connection without `store_path` adds nothing, and `AuthStore` takes only a
+      // A store connection without `store_path` adds nothing, and `ConnectionStore` takes only a
       // string or null path.
       const path = Object.hasOwn(connection, "store_path") ? connection["store_path"] : undefined;
-      if (typeof path === "string" || path === null) found.push(...new AuthStore(path, { env }).savedSecrets(name));
+      const id = connection["credential_id"];
+      if ((typeof path === "string" || path === null) && typeof id === "string") {
+        found.push(...new ConnectionStore(path, { env }).secrets(id));
+      }
     }
   } catch {}
   try {
@@ -1132,7 +1150,8 @@ function listedCredentials(config: unknown, env: Env): readonly string[] {
  * throws: it runs where a caller handles `error`, which a refusal would replace. So a config with a
  * credential field has that field's value redacted too.
  *
- * `sent` is what the route's auth reported sending; `env` is read only through `callCredentials`.
+ * `sent` is what the route's auth reported sending, which may no longer be what is stored: a key
+ * rotated during the call is another one there. `env` is read only through `callCredentials`.
  */
 export function scrubCallCredentials<T>(
   error: T,

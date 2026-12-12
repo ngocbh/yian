@@ -840,6 +840,14 @@ export class ToolSet {
     return Object.freeze(source);
   }
 
+  /**
+   * @internal The text the model reads for a call of `ref`, a tool an agent was offered that this
+   * call of the run can't reach (`NodeScope.unavailable`); `null` for any other.
+   */
+  unavailable({ group, name }: ToolRef): string | null {
+    return this.ownTools?.unavailable?.get(nodeScopeKey(group, name)) ?? null;
+  }
+
   /** The group tools named `name`, one per distinct tool, each under the first group holding it. */
   private holders(name: string): { group: string; tool: FunctionTool }[] {
     const found: { group: string; tool: FunctionTool }[] = [];
@@ -896,8 +904,8 @@ export class ToolSet {
 
   /**
    * @internal Return a copy that also holds one node's own tools (`NodeScope`), such as its
-   * memories' groups, the flows it grants and its tool modules' stand-ins, with their identities
-   * and sources, in place of any this set held. A ref `{group, name}` to a group of them, and a
+   * memories' groups, the flows it grants and its tool modules' stand-ins, with their identities,
+   * sources and the ones unavailable, in place of any this set held. A ref `{group, name}` to a group of them, and a
    * bare name of a top-level one, resolve to it before any tool of this set; a bare name never
    * reaches a group's tool. `scopes()` tries them first. The copy keeps this set's run, signal,
    * context, tools and modules.
@@ -930,7 +938,8 @@ export class ToolSet {
       names.add(name);
     }
     const copy = ToolSet.#copy(this);
-    const own = { groups, tools: [...scope.tools], identities: scope.identities, sources: scope.sources };
+    const { identities, unavailable } = scope;
+    const own = { groups, tools: [...scope.tools], identities, sources, unavailable };
     copy.ownTools = groups.size === 0 && names.size === 0 ? null : own;
     return copy;
   }

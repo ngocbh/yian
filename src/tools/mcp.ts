@@ -1824,6 +1824,11 @@ export class RunServers {
     return { group: key, version: server.version ?? null, allow, deny };
   }
 
+  /** Whether the filter of the server under `key` keeps the tool `name`. */
+  keeps(key: string, name: string): boolean {
+    return filterKeeps(this.reuseKey(key), name);
+  }
+
   /** The tools of the listing `(group, source, digest)` the run recorded, or `null`. */
   listed(group: string, source: ListingSource, digest: string): readonly RecordedTool[] | null {
     const id = listingId(group, source, digest);
@@ -1931,7 +1936,8 @@ export class RunServers {
    * call sends nothing and throws `McpToolError` naming `key`. Every error names the server by
    * `key`. A stop or an interrupt of the call ends its wait on the open, which goes on for the
    * run's other uses. A failed open throws `hostFault(error)`, which may make a host's setup error
-   * (`McpSdkMissingError`) one the run rejects with.
+   * (`McpSdkMissingError`) one the run rejects with. Without a server under `key`, a call fails: the
+   * agent's loop refuses one before it gets here.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
    */
@@ -1942,7 +1948,7 @@ export class RunServers {
     hostFault: (error: unknown) => unknown = (error) => error,
   ): FunctionTool[] {
     // `??`: a server from an older copy of yian has no `concurrencySafe`.
-    const safe = this.#servers.get(key)!.concurrencySafe ?? false;
+    const safe = this.#servers.get(key)?.concurrencySafe ?? false;
     return specs.map(({ name, description, parameters }) => {
       const marked = safe === true || (safe !== false && safe.includes(name));
       return new FunctionTool({
@@ -1962,7 +1968,7 @@ export class RunServers {
             // server its host closed has none.
             const listed = server.tools.find((tool) => tool.name === name);
             if (listed === undefined) {
-              throw new McpToolError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`);
+              throw new McpToolError(notOfferedText(key, name));
             }
             return await listed.execute(args, ctx);
           } catch (error) {
@@ -1981,6 +1987,11 @@ export class RunServers {
     this.#opened.clear();
     this.#release();
   }
+}
+
+/** The text the model reads for a call of the tool `name` the server under `key` doesn't offer now. */
+export function notOfferedText(key: string, name: string): string {
+  return `MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`;
 }
 
 /**

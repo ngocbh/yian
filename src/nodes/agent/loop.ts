@@ -1342,6 +1342,12 @@ async function planCall(
   if (grant === undefined) return refused(call, index, new ReportedToolError(unavailableText(call.name)), true);
   // The call names the tool as the model saw it; the grant names it in its group.
   const ref = { group: grant.group, name: grant.tool };
+  const gone = toolset.unavailable(ref);
+  if (gone !== null) {
+    // The call may have started before its tool was gone, beside others: a check made again must not
+    // answer it as one that never ran, nor take the calls after it for ones that never started.
+    return refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
+  }
   const resolved = toolset.resolve([ref])[0]!;
   // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
   const refusal = resolved.refuseUngated ?? null;
@@ -1482,17 +1488,17 @@ function asksUser(source: ToolSource): boolean {
 }
 
 /**
- * Plan a call refused before it reaches its tool: an unsafe call, so it runs alone, that rejects
- * with `error`, a reported error the model reads as the call's error result. `resumable` says
+ * Plan a call refused before it reaches its tool: one that rejects with `error`, a reported error
+ * the model reads as the call's error result, and runs alone unless `safe`. `resumable` says
  * whether a replay that finds no result for it answers it again: `true` when the refusal follows
  * from the recorded reply alone (unparsed arguments, an ungranted name, the schema check), else
  * as its tool is.
  */
-function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean): CallCheck {
+function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean, safe = false): CallCheck {
   const invoke = () => Promise.reject(error);
   const planned = { call, index, callId: undefined, deadline: null, resumable, refused: true, window: null };
   const gate = { source: null, target: null, attempt: 1, interrupted: new AbortController(), steered: new AbortController() };
-  return { planned: { ...planned, ...gate, invoke }, safe: false };
+  return { planned: { ...planned, ...gate, invoke }, safe };
 }
 
 /**

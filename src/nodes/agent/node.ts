@@ -1018,6 +1018,7 @@ export class AgentNode extends Node {
         tools: [...flows.tools, ...modules.tools],
         identities: modules.identities,
         sources: new Map([...sources, ...flows.sources, ...modules.sources, ...bound.sources]),
+        unavailable: bound.unavailable,
       });
     }
     return { tools: offeredGrants(tools, bound), toolset };

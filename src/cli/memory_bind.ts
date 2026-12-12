@@ -12,7 +12,6 @@
 
 import { createHash } from "node:crypto";
 import { lstatSync, type Stats } from "node:fs";
-import { userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 import { START_ID } from "../compile/model.ts";
@@ -25,7 +24,7 @@ import { VectorDBMemory, type VectorDBMemoryOptions } from "../memory/vectordb.t
 import type { Embed, EmbeddingModel } from "../llm/embeddings.ts";
 import { embeddingModel } from "../llm_clients/connection.ts";
 import type { Parameter } from "../nodes/contracts.ts";
-import { isSystemError, leavesRoot } from "../platform.ts";
+import { homeDir, isSystemError, leavesRoot } from "../platform.ts";
 import type { MemoryDrift } from "../run.ts";
 import { iterRunRecords, type PoolCommitRecord } from "../runtime/log.ts";
 import { YianRangeError } from "../typesys/errors.ts";
@@ -152,7 +151,7 @@ function lstatOrNull(path: string): Stats | null {
  */
 export function accountHome(): string | null {
   try {
-    return userInfo().homedir || null;
+    return homeDir(() => undefined) || null;
   } catch {
     // A uid with no passwd entry, as in some containers: `HOME` alone is checked.
     return null;

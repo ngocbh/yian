@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import process from "node:process";
 
+import { accountHome } from "../src/cli/memory_bind.ts";
 import { homeDir, runtime } from "../src/platform.ts";
 
 const FIXTURE = `import { afterAll, test } from "bun:test";
@@ -31,9 +32,16 @@ test("second", () => {
 
 /**
  * Run the test file `fixture` in `work` under the preload, in a child of this runtime with
- * `TMPDIR` at `tmp` and `extra` added to this process's environment; return what it printed.
+ * `TMPDIR` at `tmp` and `extra` added to this process's environment; expect it to exit with
+ * `status` and return what it printed.
  */
-function runFixture(work: string, tmp: string, fixture: string, extra: Record<string, string> = {}): string {
+function runFixture(
+  work: string,
+  tmp: string,
+  fixture: string,
+  extra: Record<string, string> = {},
+  status = 0,
+): string {
   fs.writeFileSync(join(work, "fixture.test.ts"), fixture);
   const conftest = join(import.meta.dirname, "conftest.ts");
   // Run outside the package root, so Bun's `bunfig.toml` doesn't load the preload a second time.
@@ -48,7 +56,7 @@ function runFixture(work: string, tmp: string, fixture: string, extra: Record<st
   // Its own timeout, since Node's test timeout can't interrupt a sync spawn.
   const result = spawnSync(process.execPath, args, { cwd: work, env, encoding: "utf8", timeout: 50_000 });
   const output = `${result.stdout}\n${result.stderr}`;
-  expect(result.status, `status ${result.status}, signal ${result.signal}, error ${result.error}\n${output}`).toBe(0);
+  expect(result.status, `status ${result.status}, signal ${result.signal}, error ${result.error}\n${output}`).toBe(status);
   return output;
 }
 
@@ -79,7 +87,34 @@ test("an environment without HOME finds the test's home, not the account's", () 
   const home = process.env.HOME!;
   expect(home.split(sep).at(-3)).toStartWith("yian-test-");
   for (const value of [undefined, ""]) expect(homeDir(() => value)).toBe(home);
+  expect(accountHome()).toBe(home);
 });
+
+test("a test that opens a file in the account's own yian folders fails, though it caught the error", () => {
+  const work = fs.mkdtempSync(join(tmpdir(), "yian-conftest-"));
+  try {
+    const tmp = join(work, "tmp");
+    fs.mkdirSync(tmp);
+    // The named import is the account's own home. No such file exists there, should the guard fail.
+    const fixture = `import { expect, test } from "bun:test";
+import fs from "node:fs";
+import { userInfo } from "node:os";
+import { join } from "node:path";
+for (const folder of [".yian", ".config/yian"]) {
+  test(folder, () => {
+    expect(() => fs.openSync(join(userInfo().homedir, folder, "yian-conftest-none"), "r")).toThrow();
+  });
+}
+test("after", () => {});
+`;
+    const output = runFixture(work, tmp, fixture, {}, 1);
+    const opened = [...output.matchAll(/rror: .*the test opened \S+(\/\.\S+\/)yian-conftest-none/g)].map((match) => match[1]);
+    expect(new Set(opened)).toEqual(new Set(["/.yian/", "/.config/yian/"]));
+    expect(output).toMatch(/^(?:#| *) (?:pass 1|1 pass)$/m);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}, 60_000);
 
 // The variables the conformance runner strips too, and Azure's AD token.
 const CREDENTIALS = {

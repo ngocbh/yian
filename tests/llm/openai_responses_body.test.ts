@@ -782,30 +782,51 @@ describe("tools, tool choice, parallel tool calls", () => {
     expect(tools[0]!["strict"]).toBe(true);
   });
 
+  const CLOSED = { additionalProperties: false, properties: { title: { type: "string" } }, required: ["title"], type: "object" };
+  /** `CLOSED` with its one property's schema replaced by `schema`. */
+  const field = (schema: JsonObject): JsonObject => ({ ...CLOSED, properties: { field: schema }, required: ["field"] });
+  // The open shapes yian writes: an object, a dict, `Any`'s `{}` and an open definition.
+  const OPEN: [string, JsonObject][] = [
+    ["object", field({ additionalProperties: true, type: "object" })],
+    ["dict", field({ additionalProperties: { type: "integer" }, type: "object" })],
+    ["any", field({})],
+    ["defs", { ...field({ $ref: "#/$defs/x" }), $defs: { x: { additionalProperties: true, type: "object" } } }],
+  ];
+  const spec = (name: string, parameters: JsonObject, strict: boolean | null = null) =>
+    new ToolSpec({ name, description: "", parameters, strict });
+
   test("a tool with strict unset and an open schema is sent with strict: false, on every Responses route", () => {
-    const closed = { additionalProperties: false, properties: { title: { type: "string" } }, required: ["title"], type: "object" };
-    const field = (schema: JsonObject): JsonObject => ({ ...closed, properties: { field: schema }, required: ["field"] });
-    const open: [string, JsonObject][] = [
-      ["object", field({ additionalProperties: true, type: "object" })],
-      ["dict", field({ additionalProperties: { type: "integer" }, type: "object" })],
-      ["any", field({})],
-      ["defs", { ...field({ $ref: "#/$defs/x" }), $defs: { x: { additionalProperties: true, type: "object" } } }],
-    ];
-    const spec = (name: string, parameters: JsonObject, strict: boolean | null = null) =>
-      new ToolSpec({ name, description: "", parameters, strict });
     const tools = [
-      ...open.map(([name, parameters]) => spec(name, parameters)),
-      spec("closed", closed),
-      spec("kept", open[0]![1], true),
+      ...OPEN.map(([name, parameters]) => spec(name, parameters)),
+      spec("closed", CLOSED),
+      spec("kept", OPEN[0]![1], true),
+      // Free-form, but not a shape yian writes: `hasOpenSchema` reads it as closed, so it goes as before.
+      spec("free", field({ type: "object" })),
     ];
     for (const route of [{ provider: "openai" }, { provider: "azure" }, { provider: "openai", subscription: true }]) {
       const sent = bodyOf([user("Hi.")], { ...route, tools })["tools"] as JsonObject[];
-      expect(sent.map((each) => each["strict"] ?? "unset")).toEqual([false, false, false, false, "unset", true]);
-      expect(sent[0]).toEqual({ type: "function", name: "object", description: "", parameters: open[0]![1], strict: false });
-      expect(sent[4]).toEqual({ type: "function", name: "closed", description: "", parameters: closed });
+      expect(sent.map((each) => each["strict"] ?? "unset")).toEqual([false, false, false, false, "unset", true, "unset"]);
+      expect(sent[0]).toEqual({ type: "function", name: "object", description: "", parameters: OPEN[0]![1], strict: false });
+      expect(sent[4]).toEqual({ type: "function", name: "closed", description: "", parameters: CLOSED });
     }
     // The request keeps the spec as given: only the body says `strict: false`.
     expect(tools[0]!.strict).toBeNull();
+  });
+
+  test("an explicit strict: false on a closed schema is sent as given", () => {
+    const sent = bodyOf([user("Hi.")], { tools: [spec("closed", CLOSED, false)] })["tools"] as JsonObject[];
+    expect(sent).toEqual([{ type: "function", name: "closed", description: "", parameters: CLOSED, strict: false }]);
+  });
+
+  test("a vendor sent to Responses (vLLM, OpenRouter) gets strict: false for an open schema, and none for a closed one", () => {
+    const tools = [spec("dict", OPEN[1]![1]), spec("closed", CLOSED)];
+    for (const provider of ["vllm", "openrouter"]) {
+      const sent = bodyOf([user("Hi.")], { provider, model: "gpt-5-codex", tools })["tools"] as JsonObject[];
+      expect(sent).toEqual([
+        { type: "function", name: "dict", description: "", parameters: OPEN[1]![1], strict: false },
+        { type: "function", name: "closed", description: "", parameters: CLOSED },
+      ]);
+    }
   });
 
   test("tool parameters are copied", () => {

@@ -883,7 +883,7 @@ export class ToolSpec {
   readonly parameters: JsonObject;
   /**
    * Ask the provider to enforce the schema; `null` leaves it to the provider, except that the
-   * Responses API is sent `false` for an open schema.
+   * Responses API is sent `false` for an open schema (`hasOpenSchema`).
    */
   readonly strict: boolean | null;
 

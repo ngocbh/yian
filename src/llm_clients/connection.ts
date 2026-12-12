@@ -487,7 +487,7 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
     if (overall.connection === null) {
       throw new YianRangeError(
         `The default connection '${overall.name}' is missing, or this yian can't use it; choose another with ` +
-          "'yian auth --default <name>'",
+          "'yian auth <name> --default'",
       );
     }
     provider = overall.connection.provider;
@@ -495,7 +495,7 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
     if (own !== overall.name) {
       throw new YianRangeError(
         `The default connection '${overall.name}' isn't the default of its provider ${provider}` +
-          `${own === null ? "" : `, '${own}'`}; make one connection both with 'yian auth --default <name>'`,
+          `${own === null ? "" : `, '${own}'`}; make one connection both with 'yian auth <name> --default'`,
       );
     }
   }
@@ -1222,7 +1222,7 @@ export function envConnectionId(variable: string, endpoint: string, secret: stri
  * never its value, if the URL can't carry a secret (`validateEndpoint`; Azure's also
  * `validateBaseUrl`), or Azure's is unset.
  */
-function keyedEndpoint(provider: string, env: Env): string {
+export function keyedEndpoint(provider: string, env: Env): string {
   const variable = PROVIDER_BASE_URL_ENV[provider];
   const value = variable === undefined ? null : env(variable) || null;
   if (value === null) {
@@ -1255,13 +1255,14 @@ function secureOrLoopback(url: string): boolean {
 }
 
 /**
- * Return the keyless environment connection of `provider` read from `variable`'s URL, set or not,
+ * Return the keyless environment connection of `provider`, read from its URL variable, set or not,
  * as `[endpoint, url]`: `url` as written, credentials included, else the built-in one. Ollama's
  * URL is read as `splitOllamaBaseUrl` reads it, and its credentials leave the endpoint; with a
  * user name or password, it must use https or go to loopback. Throws `RangeError` naming the
  * variable, never its value, if the URL is invalid.
  */
-function keylessEndpoint(provider: string, variable: string, env: Env): [endpoint: string, url: string] {
+export function keylessEndpoint(provider: string, env: Env): [endpoint: string, url: string] {
+  const variable = PROVIDER_BASE_URL_ENV[provider]!;
   const value = env(variable) || null;
   if (provider === "ollama") {
     if (value === null) return [OLLAMA_ENDPOINT, OLLAMA_ENDPOINT];
@@ -1309,7 +1310,7 @@ export function envConnections(env: Env = processEnv): EnvConnections {
     if (method === "api_key") keyed.add(provider);
     try {
       const [endpoint, hashed] =
-        secret === null ? keylessEndpoint(provider, variable, env) : [keyedEndpoint(provider, env), secret];
+        secret === null ? keylessEndpoint(provider, env) : [keyedEndpoint(provider, env), secret];
       const id = envConnectionId(variable, endpoint, hashed);
       const fields = { organization: null, project: null, headerNames: Object.freeze([]), model: null };
       connections.set(name, Object.freeze({ name, id, provider, method, endpoint, ...fields }));

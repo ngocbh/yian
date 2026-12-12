@@ -36,7 +36,7 @@ import { childCommand, main } from "../../src/cli/index.ts";
 import { LICENSES } from "../../src/cli/licenses.ts";
 import { userMcpConfig } from "../../src/cli/mcp_config.ts";
 import { defaultSkillRoots } from "../../src/compose/skills.ts";
-import { AuthStore } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import {
   abortOnSignal,
   type CliIo,
@@ -387,7 +387,7 @@ describe("the home fallback", () => {
     () => defaultRunsDir(env),
     () => userMcpConfig(env),
     () => defaultSkillRoots({ cwd: tmp, env })[0],
-    () => new AuthStore(null, { env }).path,
+    () => new ConnectionStore(null, { env }).path,
   ];
 
   test("every ~ path falls back to the account's home when HOME is unset", () => {

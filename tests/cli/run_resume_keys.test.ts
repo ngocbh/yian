@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,7 +12,7 @@ import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { type RunEvent, NodeStarted } from "../../src/events.ts";
-import { AuthStore } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { runFlow } from "../../src/run.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
@@ -155,7 +155,12 @@ async function unfinishedLog(
 }
 
 /** Run `yian run --resume <log> --quiet`, stdin a fake TTY given `keys` when set. */
-async function resume(log: string, keys?: (input: FakeInput) => void) {
+function resume(log: string, keys?: (input: FakeInput) => void) {
+  return command(["run", "--resume", log, "--quiet"], keys);
+}
+
+/** Run the CLI with `args`, stdin a fake TTY given `keys` when set. */
+async function command(args: string[], keys?: (input: FakeInput) => void) {
   const chunks: string[] = [];
   const stdout: string[] = [];
   const output = new FakeOutput();
@@ -169,7 +174,7 @@ async function resume(log: string, keys?: (input: FakeInput) => void) {
     stderrStream: output,
     env,
   };
-  const code = await main(["run", "--resume", log, "--quiet"], io);
+  const code = await main(args, io);
   // Each prompt takes the terminal once, setting raw mode on and then off.
   const prompts = input.rawCalls.filter((mode) => mode).length;
   return { code, output: plain(chunks.join("")), stdout: stdout.join(""), prompts };
@@ -315,12 +320,23 @@ test("agents sharing one connection get one prompt", async () => {
   expect(result.prompts).toBe(1);
 });
 
-test("resume relays a reconnected store credential", async () => {
+test("resume goes on with the saved login's new key", async () => {
+  const login = { provider: "openai", model: "gpt-5.5" };
+  await seedLogin(env, { ...login, key: "saved-key" });
+  const log = await unfinishedLog(flowFile(), { envVar: null });
+  await seedLogin(env, { ...login, key: "saved-key-2" });
+
+  const result = await withFetch(fakeModel, () => resume(log));
+
+  expect(result.code, result.output).toBe(0);
+  expect(authorizations).toEqual(["Bearer saved-key-2"]);
+});
+
+test("resume refuses a login saved since for another account", async () => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
-  // A reconnect with another key mints a new credential id, so the pinned one is gone.
-  await seedLogin(env, { provider: "openai", key: "saved-key-2", model: "gpt-5.5" });
+  await seedLogin(env, { provider: "openai", key: "saved-key-2", model: "gpt-5.5", organization: "org-2" });
   const before = readFileSync(log);
 
   const result = await withFetch(noModel, () => resume(log));
@@ -331,22 +347,29 @@ test("resume relays a reconnected store credential", async () => {
   expect(readFileSync(log)).toEqual(before);
 });
 
-test("resume on a damaged store says only restoring the file continues the run", async () => {
+test.each([
+  ["a damaged", '{"version": 2, "conne', "is malformed; restore it, or remove it with"],
+  [
+    "a version 1",
+    '{"version": 1, "default_provider": null, "providers": {}}',
+    "holds version 1 logins, which this yian can't read; remove it with",
+  ],
+])("resume on %s store says how to sign in again, and that it then takes a new run", async (_, text, problem) => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
   const auth = vars["YIAN_AUTH_FILE"]!;
   const saved = readFileSync(auth);
-  writeFileSync(auth, '{"version": 1, "provi');
+  writeFileSync(auth, text);
   const before = readFileSync(log);
 
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain(`Credential storage at ${auth} is malformed`);
-  // Deleting the logins and logging in again mints a new credential id, which the resume refuses.
+  expect(result.output).toContain(`Credential storage at ${auth} ${problem}`);
+  // A login saved in a new file gets another id, which the resume refuses.
   expect(result.output).toContain(
-    "Only restoring the file lets this run resume; after deleting its logins, log in again and start a new run",
+    "After signing in again, start a new run: this one needs the login it started with",
   );
   expect(result.output).not.toContain("Resume again");
   expect(readFileSync(log)).toEqual(before);
@@ -355,6 +378,24 @@ test("resume on a damaged store says only restoring the file continues the run",
   const restored = await withFetch(fakeModel, () => resume(log));
   expect(restored.code, restored.output).toBe(0);
   expect(restored.stdout).toContain("written offline");
+});
+
+test("a run on a version 1 store prints how to sign in again, and uses no key of the environment", async () => {
+  const auth = vars["YIAN_AUTH_FILE"]!;
+  const text = '{"version": 1, "default_provider": null, "providers": {}}';
+  mkdirSync(join(tmp, "auth"), { mode: 0o700 });
+  writeFileSync(auth, text, { mode: 0o600 });
+  vars["OPENAI_API_KEY"] = "sk-fake";
+  const log = join(tmp, "refused.jsonl");
+
+  const result = await withFetch(noModel, () => command(["run", flowFile(), "-i", "topic=x", "--log", log, "--quiet"]));
+
+  expect(result.code, result.output).toBe(1);
+  expect(result.output).toContain(
+    `Credential storage at ${auth} holds version 1 logins, which this yian can't read; remove it with ` +
+      `\`yian auth --remove --auth-file ${auth}\` and sign in again with \`yian auth <provider>\``,
+  );
+  expect([reached, existsSync(log), readFileSync(auth, "utf8")]).toEqual([[], false, text]);
 });
 
 test("resume on a store folder others can read says to resume once it is fixed", async () => {
@@ -450,8 +491,8 @@ test("resume checks saved login of non openai provider", async () => {
   mkdirSync(secondDir);
   flow = flowFile(secondDir, "xai");
   log = await unfinishedLog(flow, { envVar: null });
-  // A reconnect with another key mints a new credential id, so the pinned one is gone.
-  await seedLogin(env, { provider: "xai", key: "saved-xai-2", model: "m", makeDefault: false });
+  // A login for another endpoint gets another id, so the pinned one is gone.
+  await seedLogin(env, { provider: "xai", key: "saved-xai-2", model: "m", endpoint: "https://gw.example/v1" });
   let before = readFileSync(log);
 
   result = await withFetch(noModel, () => resume(log));
@@ -460,7 +501,7 @@ test("resume checks saved login of non openai provider", async () => {
   expect(result.output).toContain("yian auth xai");
   expect(readFileSync(log)).toEqual(before);
 
-  await new AuthStore(null, { env }).remove("xai");
+  await new ConnectionStore(null, { env }).remove("xai");
   const thirdDir = join(tmp, "third");
   mkdirSync(thirdDir);
   flow = flowFile(thirdDir, "xai");

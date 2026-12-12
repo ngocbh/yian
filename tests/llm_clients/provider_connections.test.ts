@@ -650,7 +650,7 @@ test("the snapshot records keyless connections and skips unsupported providers",
     else vars.set("YIAN_DEFAULT_PROVIDER", value);
     expect(rangeError(() => connectionSnapshot({ env })).message).toBe(
       "The default connection 'claude' is missing, or this yian can't use it; choose another with " +
-        "'yian auth --default <name>'",
+        "'yian auth <name> --default'",
     );
   }
 });
@@ -713,7 +713,7 @@ describe("the default connection", () => {
     await authStore().setDefault("other", { providerOnly: true });
     expect(rangeError(() => connectionSnapshot({ env })).message).toBe(
       "The default connection 'work' isn't the default of its provider anthropic, 'other'; make one connection " +
-        "both with 'yian auth --default <name>'",
+        "both with 'yian auth <name> --default'",
     );
     vars.set("YIAN_DEFAULT_CONNECTION", "other");
     expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "m-other" });

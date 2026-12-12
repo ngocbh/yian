@@ -1,8 +1,9 @@
 /** MCP call failures map to yian's error kinds, and stops and `close()` end waiting calls. */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 
@@ -25,6 +26,7 @@ import {
   McpTimeoutError,
   McpToolError,
   McpTransportError,
+  RunServers,
 } from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import {
@@ -549,7 +551,9 @@ describe("scrubbing the server's secrets", () => {
   test(
     "an env value is scrubbed from an open error",
     async () => {
-      const server = fake(["--stderr", `leaked ${secret}`], { env: { SECRET_TOKEN: secret }, label: "leaky" });
+      const line = join(dir, "stderr-line");
+      writeFileSync(line, `leaked ${secret}`);
+      const server = fake(["--stderr-file", line], { env: { SECRET_TOKEN: secret }, label: "leaky" });
       const error = await rejection(server.open());
       expect(error).toBeInstanceOf(McpConnectError);
       expect(error.message).toStartWith("MCP server 'leaky' didn't start: ");
@@ -559,6 +563,42 @@ describe("scrubbing the server's secrets", () => {
     },
     SLOW,
   );
+
+  test(
+    "an arg of 8 or more characters, and the value after `=` of one, are scrubbed from an open error; a short arg stays",
+    async () => {
+      // A server that reads the first request, writes its args and its second's value to stderr,
+      // then exits. Exiting before the request is written would fail the open with EPIPE on Node.
+      const script = 'read -r _; echo "args: $* value: ${2#*=}" >&2; exit 1';
+      const args = ["-c", script, "sh", "ARG-SECRET-1234", "--token=TOKEN-VALUE-5678", "-y"];
+      const server = tracker.track(mcpServer({ command: "/bin/sh", args, label: "loud" }));
+      const error = await rejection(server.open());
+      expect(error).toBeInstanceOf(McpConnectError);
+      expect(error.message).toStartWith("MCP server 'loud' didn't start: ");
+      expect(error.message).toContain("args: [REDACTED] [REDACTED] -y value: [REDACTED]");
+      for (const leaked of ["ARG-SECRET-1234", "TOKEN-VALUE-5678"]) {
+        expect(error.message).not.toContain(leaked);
+        expect(error.stack ?? "").not.toContain(leaked);
+      }
+    },
+    SLOW,
+  );
+
+  test("the URL's userinfo, as written and percent-decoded, is scrubbed from the server's errors", async () => {
+    const http = await serveHttp();
+    // `%2d` is an escape `encodeURIComponent` never writes, so only the text as written matches it.
+    const url = http.url.replace("://", "://user-name-1234:pass%2dword-5678@");
+    const server = httpServer({ url, label: "locked" });
+    // yian sends no request to a URL that holds userinfo, so the open fails without echoing it.
+    const error = await rejection(server.open());
+    expect(error).toBeInstanceOf(McpConnectError);
+    expect(error.message).toBe("MCP server 'locked' didn't start: TypeError");
+    // Every error the server throws passes through the scrub a server echoing them would hit.
+    const scrubbed = (server as unknown as { scrubbed(error: Error): Error }).scrubbed(
+      new McpToolError("echoed user-name-1234, pass%2dword-5678 and pass-word-5678"),
+    );
+    expect(scrubbed.message).toBe("echoed [REDACTED], [REDACTED] and [REDACTED]");
+  });
 
   test(
     "a header's value and its bare token are scrubbed from a call's error",
@@ -586,6 +626,73 @@ describe("scrubbing the server's secrets", () => {
       expect((await rejection(set.invoke("echo_secret", {}))).message).toBe(
         "secret: \nx-secret: [REDACTED]\ntoken: [REDACTED]",
       );
+    },
+    SLOW,
+  );
+
+  // Args that hold a secret inside them, and the secrets a server may echo alone.
+  const argCases: [string, string[], string[]][] = [
+    ["the value of NAME=value", ["API_KEY=SECRETVALUE123"], ["SECRETVALUE123"]],
+    ["the token of a header given as the next arg", ["--header", "Authorization: Bearer SECRETTOKEN123"], ["SECRETTOKEN123"]],
+    ["the token of a header given after =", ["--header=Authorization: Bearer SECRETTOKEN123"], ["SECRETTOKEN123"]],
+    ["a URL arg's query value", ["https://h.example/sse?token=URLQUERYSECRET1"], ["URLQUERYSECRET1"]],
+    ["a URL arg's userinfo", ["https://user-name-1234:ARGPASS%2dWORD123@h.example/"], ["user-name-1234", "ARGPASS%2dWORD123", "ARGPASS-WORD123"]],
+    ["a quoted value after =", ['--token="QUOTEDSECRET1"'], ["QUOTEDSECRET1"]],
+    ["a value glued to a short flag", ["-tGLUEDSECRET1"], ["GLUEDSECRET1"]],
+    ["the value of a flag and its value given as one arg", ["--token SPACEDSECRET1"], ["SPACEDSECRET1"]],
+  ];
+
+  for (const [what, args, secrets] of argCases) {
+    test(`${what} is scrubbed from the server's errors, and from an open error`, async () => {
+      const echoed = `auth failed for ${secrets.join(" ")}`;
+      const redacted = `auth failed for ${secrets.map(() => "[REDACTED]").join(" ")}`;
+      const scrubbing = mcpServer({ command: "x", args }) as unknown as { scrubbed(error: Error): Error };
+      expect(scrubbing.scrubbed(new McpToolError(echoed)).message).toBe(redacted);
+      // A server that reads the first request, writes the line in its first arg's file, then exits.
+      const file = join(dir, "echoed");
+      writeFileSync(file, echoed);
+      const script = 'read -r _; cat "$0" >&2; exit 1';
+      const servers = new RunServers([["k", mcpServer({ command: "/bin/sh", args: ["-c", script, file, ...args] })]], "run-scrub");
+      try {
+        const error = await rejection(servers.list("k"));
+        expect(error.message).toStartWith("MCP server 'k' didn't start: ");
+        expect(error.message).toEndWith(`\nserver stderr:\n${redacted}`);
+      } finally {
+        await servers.close();
+      }
+    }, SLOW);
+  }
+
+  test("an arg is scrubbed in its own letter case only, and an env value in any", () => {
+    const server = mcpServer({ command: "x", args: ["production-db"], env: { T: "envsecret-value" } });
+    const text = "production-db Production-DB ENVSECRET-VALUE";
+    const scrubbed = (server as unknown as { scrubbed(error: Error): Error }).scrubbed(new McpToolError(text));
+    expect(scrubbed.message).toBe("[REDACTED] Production-DB [REDACTED]");
+  });
+
+  test(
+    "a stderr line the kept tail cut is left out, so no end of a secret on it shows",
+    async () => {
+      const secret = "ARGSECRET-abcdefghijklmnopqrstuvwxyz";
+      // The secret, then filler on its line that leaves 20 of its characters in the 16 KiB kept,
+      // then a last line.
+      const script = `read -r _; printf '%s' "$1" >&2; head -c ${16 * 1024 - 20} /dev/zero | tr '\\0' x >&2; printf '\\nthe last line\\n' >&2; exit 1`;
+      const server = tracker.track(mcpServer({ command: "/bin/sh", args: ["-c", script, "sh", secret], label: "loud" }));
+      const error = await rejection(server.open());
+      expect(error.message).toEndWith("\nserver stderr:\nthe last line");
+      expect(error.message).not.toContain("xyz");
+    },
+    SLOW,
+  );
+
+  test(
+    "a server whose command doesn't exist fails without its args anywhere on the error",
+    async () => {
+      const server = tracker.track(mcpServer({ command: join(dir, "missing"), args: ["ARG-SECRET-1234"], label: "missing" }));
+      const error = await rejection(server.open());
+      expect(error).toBeInstanceOf(McpConnectError);
+      expect((error.cause as NodeJS.ErrnoException).code).toBe("ENOENT");
+      expect(inspect(error, { depth: null, showHidden: true })).not.toContain("ARG-SECRET-1234");
     },
     SLOW,
   );

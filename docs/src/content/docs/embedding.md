@@ -1339,18 +1339,34 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server 'github'
     doesn't offer the tool 'x' now` and is never sent.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
-    a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why, with
-    the server's secrets scrubbed. A call to it fails with `McpConnectError`, a call to one that
-    dies with `McpServerClosed`, and one an HTTP server doesn't answer with `McpTransportError`.
-    An interrupt or a stop ends a wait on the start. A missing MCP SDK (`McpSdkMissingError`)
-    rejects the run.
+    a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why. A call
+    to it fails with `McpConnectError`, a call to one that dies, or that you closed mid-run, with
+    `McpServerClosed`, and one an HTTP server doesn't answer with `McpTransportError`. An
+    interrupt or a stop ends a wait on the start. A missing MCP SDK (`McpSdkMissingError`) rejects
+    the run.
+  - A failed start is tried once per `runFlow` or `advance` call: a later agent start, or a call to
+    one of the server's tools, reads the same failure without starting it again, and the next call
+    tries again. So a server that hangs costs up to `YIAN_MCP_CONNECT_TIMEOUT_SECONDS` (30 s) once
+    per call that needs it. A TOOL node starts it again in each of its `retries:`.
+  - Every text about a server you passed unopened, what the model reads and the log alike, names
+    it by its `tools` key, never its `label`: `MCP server 'github' didn't start`.
   - What a server replies to a call goes to the model: its result, an `isError` result's content
-    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`), the server's own secrets
-    scrubbed. What its process writes goes to the host only: stderr, exit status, spawn and
-    transport errors. For those the model reads only `MCP server 'github' didn't start
-    (McpConnectError)`, `... stopped (McpServerClosed)` or `... failed to answer
-    (McpTransportError)`; the full message stays on the call's `tool_result` step as `detail`,
-    and on a failed node's failure, whose `model_text` a flow tool's caller reads.
+    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`). What its process writes
+    goes to the host only: stderr, exit status, spawn and transport errors. For those the model
+    reads only `MCP server 'github' didn't start (McpConnectError)`, `... stopped (McpServerClosed)`
+    or `... failed to answer (McpTransportError)`. The full message, which may name the command's
+    path or folder, stays in fields only the host reads: `mcp_unavailable`'s `error`, a call's
+    `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a failed node's
+    message and traceback; a flow tool's caller reads the failure's `model_text`.
+  - yian scrubs a server's secrets of 8 or more characters from every error it builds for it,
+    stderr included. In any letter case: each value of `env` and `headers` (and the token after a
+    scheme word, as in `Bearer …`), and the URL's username, password and query values. As written:
+    each of `args`, and what one holds: the value after `=` (`--token=…`, `API_KEY=…`), after a
+    short flag (`-t…`) or after the first word (`--token …`, `Authorization: Bearer …`), and a URL
+    arg's username, password and query values. So an arg of 8 or more characters, such as a path
+    or `production`, reads `[REDACTED]` in an error, the model's included; to keep a word readable,
+    give it to the server some other way, such as in a file it reads. A stderr line yian kept only
+    the end of is left out. The log records none of a server's options.
   - A server you opened yourself with `await server.open()` stays open, and you close it. Its
     tools are listed already, so a bare name reaches them. One that died is reconnected by its
     next call.

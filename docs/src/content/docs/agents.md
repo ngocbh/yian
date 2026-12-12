@@ -428,14 +428,19 @@ The file uses the `mcpServers` format other MCP clients use:
   yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
   tools, and its system prompt says the server didn't start. A call to it is a failed call, which
-  the model reads. A TOOL node starts it again on each of its `retries:`, a failed start counting
-  as an attempt, then fails.
+  the model reads. A later agent, or call, in the same run reads that failure without starting the
+  server again; a resumed run tries again. A TOOL node starts it again on each of its `retries:`,
+  a failed start counting as an attempt, then fails.
 - If a server dies mid-run, the next call starts it again (over HTTP, opens a new session), once.
   A call it was running fails and isn't sent again.
 - What a server replies to a call goes to the model: its result, an error result's content, and
   a JSON-RPC error's message. What its process writes goes to the run log only: its stderr, its
   exit status, and why it didn't start or couldn't be reached. The model reads only that the
   server didn't start, stopped or failed to answer.
+- yian scrubs the server's secrets of 8 or more characters from everything it writes about it:
+  its `env` and `headers` values, the `url`'s username, password and query values, and each of
+  its `args` with a value inside one (after `=`, after a flag, or in a URL). So an arg such as a
+  path or `production` reads `[REDACTED]` in an error, the model's included.
 - MCP needs the optional package `@modelcontextprotocol/client` 2.3.1 installed beside yian.
 
 ### Host tools

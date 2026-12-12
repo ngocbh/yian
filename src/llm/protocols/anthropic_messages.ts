@@ -784,14 +784,15 @@ function blockPrefix(prefix: string, before: readonly JsonObject[]): string {
 
 /**
  * Return the text and `tool_use` blocks a reply's `parts` go back as, or `null` when one doesn't go
- * back as written: a whitespace-only text, or a call whose arguments can't be read.
+ * back as written: a whitespace-only text, or a call whose arguments can't be read or whose id the
+ * API refuses.
  */
 function asSentBack(parts: readonly Part[]): JsonObject[] | null {
   const blocks: JsonObject[] = [];
   for (const part of parts) {
     if (part instanceof TextPart) blocks.push(textBlock(part.text));
     else if (part instanceof ToolCallPart) {
-      if (part.arguments === null) return null;
+      if (part.arguments === null || toolId(part.id) !== part.id) return null;
       blocks.push(toolUse(part));
     }
   }

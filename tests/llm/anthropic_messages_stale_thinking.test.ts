@@ -298,6 +298,7 @@ describe("a reply whose own blocks don't all go back as written", () => {
     ["a server tool's blocks", search],
     ["a text with a citation", [cited]],
     ["a call whose arguments don't parse", [cut]],
+    ["a call with an id the API refuses", [call("toolu 0")]],
   ];
   for (const [name, blocks] of replies) {
     test(`${name}: the thinking after it never goes back, and the thinking before it does`, async () => {

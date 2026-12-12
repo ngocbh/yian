@@ -193,7 +193,7 @@ layer's.
 | `numWorkers` | `8` | How many nodes run at once; `0` runs them one at a time |
 | `tools` | the registered tools | Tools by id. Passing it replaces the registered set, so list every tool the flow uses |
 | `skills` | none | A `Map` of skills by name, from `loadSkills` |
-| `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). Its `api_key` and header values are never recorded; its `base_url`, `organization`, `project` and header names are, on the agents that use the key |
+| `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys and logins [through `env`](/models/#keys-from-a-host) |
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
@@ -346,9 +346,7 @@ such as which run started which, are your host's to keep.
 `advance` runs the flow the log recorded, not the file on disk, with the log's inputs, run id and
 model settings. Pass again what the log doesn't hold: `tools`, `skills`, `context`,
 `completesCalls`, `beforeToolCall`, the memories (`memory: { lessons: instance }`, for any
-unfinished run; see [Memory](/memory/#bind-a-memory)), and the API key (`apiKey`, `headers`) of a
-run started with `llmConfig.api_key`. Without that key, `advance` of an unfinished run whose agents
-use it rejects before writing anything.
+unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` its provider keys come from.
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one
@@ -437,10 +435,7 @@ Apart from `cancel`, which ends the run, none of them moves the run on: call `ad
 your process is running the run right now, the call goes straight to it instead. Each call but
 `pendingCalls` takes `by`, who makes it, and the log keeps it on the call's record (see
 [Run log records](/reference/#run-log-records)): `{ kind: "user", name: "Ada" }` for a person, or
-kind `agent`, `tool`, `host` or `run`. No model reads it. For a run started
-with `llmConfig.api_key`, pass these calls the `apiKey` and `headers` you pass `advance`. They are
-never recorded; passing them lets the next `advance` reuse the state the call left instead of
-replaying the log again. This flow waits for notes:
+kind `agent`, `tool`, `host` or `run`. No model reads it. This flow waits for notes:
 
 ```yaml title="notes.yaml"
 id: notes
@@ -1449,7 +1444,7 @@ agent's flow call has its own `__start__` and `__end__`. It gives:
   driver (`count~2`), writes its output.
 
 Values are yian's, an int as a `bigint`. `env` and `codeRoot` are the run's, as for `foldRunLog`,
-and a run whose flow was built in code needs it as `flow`. The view never needs the host's key.
+and a run whose flow was built in code needs it as `flow`. The view needs no provider key.
 When the recorded flow doesn't load (a CODE file is gone, or `env` lacks a `YIAN_*` value the run
 recorded), or compiles to another fingerprint than the run's (as after a yian upgrade), `missing`
 says why: `kind` and `inputs` are `null`, each `type` is `null`, and an output the log holds only

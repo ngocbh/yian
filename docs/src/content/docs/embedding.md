@@ -1343,6 +1343,10 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     to it fails with `McpConnectError`, a call to one that dies with `McpServerClosed`, and one an
     HTTP server doesn't answer with `McpTransportError`. An interrupt or a stop ends a wait on the
     start. A missing MCP SDK (`McpSdkMissingError`) rejects the run.
+  - A failed start is tried once per `runFlow` or `advance` call: a later agent start, or a call to
+    one of the server's tools, reads the same failure without starting it again, and the next call
+    tries again. So a server that hangs costs up to `YIAN_MCP_CONNECT_TIMEOUT_SECONDS` (30 s) once
+    per call that needs it. A TOOL node starts it again in each of its `retries:`.
   - Every text about a server you passed unopened, what the model reads and the log alike, names
     it by its `tools` key, never its `label`, command or URL: `MCP server 'github' didn't start`.
   - What a server replies to a call goes to the model: its result, an `isError` result's content

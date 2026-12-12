@@ -428,8 +428,9 @@ The file uses the `mcpServers` format other MCP clients use:
   yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
   tools, and its system prompt says the server didn't start. A call to it is a failed call, which
-  the model reads. A TOOL node starts it again on each of its `retries:`, a failed start counting
-  as an attempt, then fails.
+  the model reads. A later agent, or call, in the same run reads that failure without starting the
+  server again; a resumed run tries again. A TOOL node starts it again on each of its `retries:`,
+  a failed start counting as an attempt, then fails.
 - If a server dies mid-run, the next call starts it again (over HTTP, opens a new session), once.
   A call it was running fails and isn't sent again.
 - What a server replies to a call goes to the model: its result, an error result's content, and

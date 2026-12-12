@@ -406,6 +406,54 @@ test(
 );
 
 test(
+  "agents in one call start a server that doesn't start once, and each reads that it didn't",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const file = marker("bad");
+    const flow = await loadFlow(`
+id: mcp_lazy_failed_once
+name: mcp_lazy_failed_once
+llm_config: {provider: openai, model: test-model}
+nodes:
+  a: {kind: agent, prompt: go, tools: [bad]}
+  b: {kind: agent, runs_after: [a], prompt: go, tools: [bad]}
+output: \${b.output}
+`);
+    const model = new ScriptedModel([answer("one"), answer("two")]);
+    const result = await run(flow, { bad: fake("bad", file, "--stderr", "boom") }, { log, models: serving(model) });
+    expect(result.output).toBe("two");
+    expect(pids(file)).toHaveLength(1);
+    const steps = stepsOf(log, "mcp_unavailable");
+    expect(steps.map(([node]) => node)).toEqual(["a", "b"]);
+    expect(steps[1]![1]["error"]).toBe(steps[0]![1]["error"] as string);
+    for (const index of [0, 1]) expect(sent(model, index).system.endsWith(`\n\n${NOTE}`)).toBe(true);
+  },
+  SLOW,
+);
+
+test(
+  "a TOOL node's retry starts a server whose first start failed, after an agent start in the same segment remembered that failure",
+  async () => {
+    const file = marker("bad");
+    const flow = await loadFlow(`
+id: mcp_lazy_retry_after_agent
+name: mcp_lazy_retry_after_agent
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [bad]}
+  call: {kind: call, runs_after: [worker], call: {bad: echo}, retries: 1, input: {text: "hi"}}
+output: \${call.output}
+`);
+    const result = await run(flow, { bad: fake("bad", file, "--stderr", "boom") }, { models: serving(new ScriptedModel([answer()])) });
+    expect(result.status).toBe("failed");
+    expect(result.failure!.message).toStartWith("tool 'bad_echo' failed after 2 attempts: attempt 1: McpConnectError: MCP server 'bad' didn't start");
+    // The agent's start, then each of the TOOL node's attempts.
+    expect(pids(file)).toHaveLength(3);
+  },
+  SLOW,
+);
+
+test(
   "a bare tool name never reaches a server the run opens on first use",
   async () => {
     const file = marker("fake");

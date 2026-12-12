@@ -811,8 +811,9 @@ export class ToolNode extends Node {
   /**
    * Call the host tool, retrying failed attempts, and return its result; a `pending()` result
    * records the call and waits. The tool of `server`, an MCP server the run opens on first use,
-   * opens it in each attempt until it starts, so `retries:` covers its start; its arguments are
-   * checked once it has. Its errors name the server by its key, never its label.
+   * opens it in each attempt until it starts, so `retries:` covers its start, even when an agent's
+   * start in the segment found it failed; its arguments are checked once it has. Its errors name
+   * the server by its key, never its label.
    */
   private async callTool(
     inputs: Record<string, unknown>,

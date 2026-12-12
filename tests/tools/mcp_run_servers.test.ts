@@ -1,7 +1,9 @@
 /**
  * `RunServers`, the MCP servers one segment of a run opens on first use: an interrupt or a stop
- * ends a call's wait on its server's open, and the open goes on for the run's other uses; and every
- * error names the server's key, never its label. Over the fake server in `tests/fixtures/mcp/`.
+ * ends a call's wait on its server's open, and the open goes on for the run's other uses; every
+ * error names the server's key, never its label; and an agent start or a stand-in's call that
+ * finds a failed open reads that failure again for the rest of the segment. Over the fake server
+ * in `tests/fixtures/mcp/`.
  */
 
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
@@ -197,6 +199,66 @@ test(
       expect(one.message).toStartWith("MCP server 'one' didn't start: ");
       expect(two.message).toBe(`MCP server 'two'${one.message.slice("MCP server 'one'".length)}`);
       expect(one.cause).toBe(two.cause);
+    } finally {
+      await servers.close();
+    }
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
+  "agent starts and stand-ins remember a failed open for the segment; a TOOL node's open and the next segment start the server again",
+  async () => {
+    const file = marker();
+    const server = mcpServer({ ...stdioOptions("--marker", file, "--stderr", "boom"), label: "bad" });
+    const servers = new RunServers([["bad", server]], "run-test");
+    try {
+      const first = await rejection(servers.list("bad"));
+      const second = await rejection(servers.list("bad"));
+      const call = await rejection(new ToolSet({ bad: servers.tools("bad", [ECHO]) }).invoke("echo", { text: "x" }));
+      expect(pids(file)).toHaveLength(1);
+      expect(first).toBeInstanceOf(McpConnectError);
+      expect([second.message, call.message]).toEqual([first.message, first.message]);
+      // A TOOL node's open neither reads nor writes the memory.
+      expect(await rejection(servers.open("bad"))).toBeInstanceOf(McpConnectError);
+      expect(pids(file)).toHaveLength(2);
+      expect((await rejection(servers.list("bad"))).message).toBe(first.message);
+      expect(pids(file)).toHaveLength(2);
+    } finally {
+      await servers.close();
+    }
+    const next = new RunServers([["bad", server]], "run-test");
+    try {
+      expect(await rejection(next.list("bad"))).toBeInstanceOf(McpConnectError);
+      expect(pids(file)).toHaveLength(3);
+    } finally {
+      await next.close();
+    }
+    await expectClosed(server, file);
+  },
+  SLOW,
+);
+
+test(
+  "an open its signal aborted isn't remembered: the next open starts the server, and its failure is",
+  async () => {
+    const file = marker();
+    const server = mcpServer({ ...stdioOptions("--marker", file, "--hang"), label: "hang", connectTimeout: 2 });
+    const servers = new RunServers([["hang", server]], "run-test");
+    try {
+      const cut = new AbortController();
+      const first = rejection(servers.open("hang", cut.signal, { remember: true }));
+      expect(await waitFor(() => existsSync(file), 20_000)).toBe(true);
+      const reason = new Error("stopped");
+      cut.abort(reason);
+      expect(await first).toBe(reason);
+      const late = await rejection(servers.open("hang", undefined, { remember: true }));
+      expect(late).toBeInstanceOf(McpConnectError);
+      expect(late.message).toStartWith("MCP server 'hang' didn't start within 2 s");
+      expect(pids(file)).toHaveLength(2);
+      expect((await rejection(servers.list("hang"))).message).toBe(late.message);
+      expect(pids(file)).toHaveLength(2);
     } finally {
       await servers.close();
     }

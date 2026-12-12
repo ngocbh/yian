@@ -1582,17 +1582,20 @@ function keyedError(error: unknown, label: string, key: string): unknown {
  * the segment opens on first use under the run's token and closes when it ends (`close`); and
  * the tools the run recorded of each when it first listed it.
  *
- * A server opens once for every use that waits on it; a failed open isn't kept, so the next use
- * tries again. One server under two keys opens once, and each use's error names its own key. The
- * run claims its servers (`claim`) until the segment ends, so no other run is given them
- * meanwhile.
+ * A server opens once for every use that waits on it. One server under two keys opens once, and
+ * each use's error names its own key. A failed open is remembered for the segment only by the
+ * uses that ask (`open`'s `remember`: an agent's start and a stand-in's call); any other use, as a
+ * TOOL node's attempt, starts the server again. The run claims its servers (`claim`) until the
+ * segment ends, so no other run is given them meanwhile.
  */
 export class RunServers {
   readonly #servers: ReadonlyMap<string, McpServer>;
   readonly #token: string;
   readonly #listed: Map<string, readonly ServerToolSpec[]>;
-  /** The opens in flight, which every use of the server waits on. */
-  readonly #opening = new Map<McpServer, Promise<McpServer>>();
+  /** The opens in flight, which every use of the server waits on, each with the stop it opens under. */
+  readonly #opening = new Map<McpServer, { readonly open: Promise<McpServer>; readonly stop: AbortSignal }>();
+  /** The error of each server whose open failed in this segment, for the uses that remember it. */
+  readonly #failed = new Map<McpServer, unknown>();
   /** The servers this segment opened, which `close` closes. */
   readonly #opened = new Set<McpServer>();
   /** Aborted by `close`, to stop the opens still in flight. */
@@ -1656,12 +1659,13 @@ export class RunServers {
   }
 
   /**
-   * Open the server under `key`, unless this segment has, and return its tools as it listed them.
+   * Open the server under `key`, unless this segment has, and return its tools as it listed them:
+   * for an agent's start, which remembers a failed open (`open`'s `remember`).
    *
    * @throws As `open`.
    */
   async list(key: string, signal?: AbortSignal): Promise<ServerToolSpec[]> {
-    const server = await this.open(key, signal);
+    const server = await this.open(key, signal, { remember: true });
     return server.tools.map(({ name, description, parametersJsonSchema }) => ({
       name,
       description,
@@ -1674,25 +1678,34 @@ export class RunServers {
    * come while it opens wait on the same open. An error names the server by `key`.
    *
    * @param signal The run's stop, which stops the open.
+   * @param options.remember Reject at once with the error of an open of this server that failed in
+   *   this segment, and remember a new failure; an open the run's stop or the segment's close cut
+   *   is never remembered. Without it, the open neither reads nor writes that memory, so a server
+   *   that failed is started again.
    * @throws {McpConnectError} The server doesn't start or doesn't list its tools, or someone else
    *   opened it.
    * @throws {McpSdkMissingError} The MCP SDK is not installed: the host's setup.
    * @throws The signal's reason once it aborts.
    */
-  open(key: string, signal?: AbortSignal): Promise<McpServer> {
+  open(key: string, signal?: AbortSignal, options: { remember?: boolean } = {}): Promise<McpServer> {
     const server = this.#servers.get(key);
     if (server === undefined) return Promise.reject(new YianRangeError(`no MCP server ${reprText(key)} opens on first use`));
     if (this.#opened.has(server)) return Promise.resolve(server);
+    const remember = options.remember === true;
+    if (remember && this.#failed.has(server)) return Promise.reject(this.keyed(key, this.#failed.get(server)));
     let opening = this.#opening.get(server);
     if (opening === undefined) {
-      opening = this.#start(server, signal);
+      const stop = signal === undefined ? this.#closing.signal : AbortSignal.any([signal, this.#closing.signal]);
+      opening = { open: this.#start(server, stop), stop };
       this.#opening.set(server, opening);
-      void opening.then(
+      void opening.open.then(
         () => this.#opening.delete(server),
         () => this.#opening.delete(server),
       );
     }
-    return opening.catch((error: unknown) => {
+    const { open, stop } = opening;
+    return open.catch((error: unknown) => {
+      if (remember && !(stop.aborted && error === stop.reason)) this.#failed.set(server, error);
       throw this.keyed(key, error);
     });
   }
@@ -1707,10 +1720,9 @@ export class RunServers {
     return server === undefined ? error : keyedError(error, server.label, key);
   }
 
-  /** Open `server` under the run's token, as `open` describes. */
-  async #start(server: McpServer, signal: AbortSignal | undefined): Promise<McpServer> {
-    signal?.throwIfAborted();
-    const stop = signal === undefined ? this.#closing.signal : AbortSignal.any([signal, this.#closing.signal]);
+  /** Open `server` under the run's token, as `open` describes, until `stop` aborts. */
+  async #start(server: McpServer, stop: AbortSignal): Promise<McpServer> {
+    stop.throwIfAborted();
     try {
       await server.openForRun(this.#token, { signal: stop });
     } catch (error) {
@@ -1725,11 +1737,11 @@ export class RunServers {
 
   /**
    * Return stand-ins for the tools `specs` of the server under `key`, as a model is shown them.
-   * Each call opens the server (`open`, with `signal`) and sends through its listed tool of that
-   * name; when the server doesn't list it now, or its filter drops it, the call sends nothing and
-   * throws `McpToolError` naming `key`. Every error names the server by `key`. A stop or an
-   * interrupt of the call ends its wait on the open, which goes on for the run's other uses. A
-   * failed open throws `hostFault(error)`, which may make a host's setup error
+   * Each call opens the server (`open`, with `signal`, remembering a failed open) and sends through
+   * its listed tool of that name; when the server doesn't list it now, or its filter drops it, the
+   * call sends nothing and throws `McpToolError` naming `key`. Every error names the server by
+   * `key`. A stop or an interrupt of the call ends its wait on the open, which goes on for the
+   * run's other uses. A failed open throws `hostFault(error)`, which may make a host's setup error
    * (`McpSdkMissingError`) one the run rejects with.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
@@ -1752,7 +1764,7 @@ export class RunServers {
         execute: async (args, ctx) => {
           let server: McpServer;
           try {
-            server = await untilCut(this.open(key, signal), ctx, name);
+            server = await untilCut(this.open(key, signal, { remember: true }), ctx, name);
           } catch (error) {
             throw hostFault(error);
           }
@@ -1774,7 +1786,7 @@ export class RunServers {
   /** Stop the opens in flight, close the servers this segment opened, and release the run's claims. Never rejects. */
   async close(): Promise<void> {
     this.#closing.abort(new Error("the run's MCP servers closed"));
-    await Promise.all([...this.#opening.values()].map((opening) => opening.catch(() => null)));
+    await Promise.all([...this.#opening.values()].map(({ open }) => open.catch(() => null)));
     await Promise.all([...this.#opened].map((server) => server.close()));
     this.#opened.clear();
     this.#release();

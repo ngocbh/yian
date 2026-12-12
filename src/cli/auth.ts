@@ -1097,9 +1097,10 @@ export interface ConfigProblem {
  * A credential field (`credentialFieldError`) is reported by name. No key the host chose is, since
  * a pasted key could be the name: an unknown top-level key is reported without its name, a provider
  * block reports its own unknown keys at the object holding them, and a mapping field
- * (`openai.metadata`) reports a bad entry at the field, without the entry's key. When the layer sets both the provider and the
- * model, its block is then checked against the model's API as if no flow or agent layer overrides
- * either, so a layer a run with such overrides accepts can still be refused here.
+ * (`openai.metadata`) reports a bad entry at the field, without the entry's key. When the layer
+ * sets both the provider and the model, its block is then checked against the model's API as if no
+ * flow or agent layer overrides either, so a layer a run with such overrides accepts can still be
+ * refused here.
  *
  * @returns Each distinct error, where `field` is the error's location joined with `.` (up to the
  *   mapping, for a mapping field's entry), or `null` for an unknown top-level key, a plain

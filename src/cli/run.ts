@@ -1033,8 +1033,8 @@ async function resumeEnvKey(
  * are skipped.
  *
  * @param effective The recorded effective model map, keyed by static agent path, with the config
- *   each started call-time agent recorded. Only each config's `provider` and
- *   `_connection` are read.
+ *   each started call-time agent recorded. Only each config's `provider` and `_connection` are
+ *   read.
  * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
  *   prompt, or a recorded saved or OpenAI connection can no longer resolve its credentials.
  * @throws {RangeError} As `connectionCredentials` does, for invalid connection metadata.

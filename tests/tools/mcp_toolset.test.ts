@@ -53,6 +53,7 @@ class FakeServer extends McpServer {
       label,
       concurrencySafe: false,
       tools: { allow: null, deny: null },
+      version: null,
     };
     super(spec);
     this.listed = listed;

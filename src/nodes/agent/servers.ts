@@ -1,39 +1,50 @@
 /**
- * An AGENT's tools of the MCP servers its run opens on first use (`RunServers`). When the agent
- * starts, it lists each one its grants name, unless the run recorded that server's tools already;
- * a server that doesn't start is left out, and a line of the system prompt says so.
+ * The tool groups an AGENT binds when it starts: the MCP servers its run opens on first use
+ * (`RunServers`) that its grants name. A fresh invocation takes each one's listing the run
+ * recorded under the server's version and filter, or lists it now; a server that doesn't start is
+ * left out, and a line of the system prompt says so. An invocation in progress keeps its offer.
  *
- * Two steps record this (`MCP_TOOLS_STEP`, `MCP_UNAVAILABLE_STEP`). `mcp_tools` holds a server's
- * tools, the first time the run lists it; the reducer keeps them for the rest of the run.
- * `mcp_unavailable` holds why a server didn't start for this invocation, for the host: the model
- * reads only that it didn't. A later start of the invocation, and a rebuilt request, read both back.
+ * Two steps record this (`TOOLS_LISTED_STEP`, `TOOLS_OFFERED_STEP`). `tools_listed` holds one
+ * listing, the first time the run takes it; the reducer keeps every listing for the rest of the
+ * run. `tools_offered` holds what one invocation was offered: each group by its listing, and each
+ * one left out with why, for the host: the model reads only yian's note. A later start of the
+ * invocation, and a rebuilt request, read the offer back.
  *
- * Knows about: diagnostics, nodes/base, nodes/contracts, tools (the run's servers, grants, sources
- * and reserved names) and typesys.
+ * Knows about: diagnostics, nodes/base, nodes/contracts, tools (the run's servers, their listings,
+ * grants, sources and reserved names) and typesys.
  */
 
 import { reprText } from "../../diagnostics.ts";
-import type { FunctionTool } from "../../tools/function_tools.ts";
+import type { FunctionTool, RecordedTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import { nodeScopeKey, type ToolGrant } from "../../tools/grants.ts";
-import { McpSdkMissingError, type ServerToolSpec } from "../../tools/mcp.ts";
+import { canonicalListing, McpSdkMissingError, type ToolListing } from "../../tools/mcp.ts";
 import { reservedShownError, type ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
+import type { ValueRecord } from "../../typesys/values.ts";
 import { CapabilityFault } from "../base.ts";
-import { MCP_TOOLS_STEP, MCP_UNAVAILABLE_STEP, type NodeSteps } from "../contracts.ts";
+import {
+  type LeftOutGroup,
+  type LeftOutReason,
+  type NodeSteps,
+  type OfferedGroup,
+  type ToolOffer,
+  TOOLS_LISTED_STEP,
+  TOOLS_OFFERED_STEP,
+} from "../contracts.ts";
 
-/** An invocation's tools of the run's servers: each server's tools by key, their sources, and the servers left out. */
-export interface ServerTools {
+/** The groups an invocation bound: each one's tools by key, their sources, and the groups left out. */
+export interface BoundGroups {
   readonly groups: ReadonlyMap<string, readonly FunctionTool[]>;
   readonly sources: ReadonlyMap<string, ToolSource>;
-  /** Why each server that didn't start was left out, by key, in step order. */
-  readonly unavailable: ReadonlyMap<string, string>;
+  /** The groups left out, in the offer's order. */
+  readonly leftOut: readonly LeftOutGroup[];
   /** The servers an interrupt left unlisted, which the agent honors before any model call. */
   readonly unlisted: ReadonlySet<string>;
 }
 
 /** The names `grants` give that `isServer` takes, once each, in grant order: a group grant's group, or a name. */
-export function grantedServers(grants: readonly ToolGrant[], isServer: (name: string) => boolean): string[] {
+function grantedServers(grants: readonly ToolGrant[], isServer: (name: string) => boolean): string[] {
   const named: string[] = [];
   for (const grant of grants) {
     const name = grant.kind === "group" ? grant.group : grant.name;
@@ -42,70 +53,126 @@ export function grantedServers(grants: readonly ToolGrant[], isServer: (name: st
   return named;
 }
 
-/** The servers an invocation's steps record as unavailable, each with why, in step order. */
-export function unavailableServers(steps: readonly Readonly<Record<string, unknown>>[]): Map<string, string> {
-  const found = steps.filter((step) => step["kind"] === MCP_UNAVAILABLE_STEP);
-  return new Map(found.map((step) => [step["server"] as string, step["error"] as string]));
+/** The offer an invocation's steps record, or `null` for a fresh invocation. */
+export function recordedOffer(steps: readonly Readonly<Record<string, unknown>>[]): ToolOffer | null {
+  const step = steps.find((each) => each["kind"] === TOOLS_OFFERED_STEP);
+  return step === undefined ? null : (step as unknown as ToolOffer);
 }
 
-/** `grants` without those naming a server in `servers`. */
-export function withoutServers(grants: readonly ToolGrant[], servers: { has(key: string): boolean }): ToolGrant[] {
-  return grants.filter((grant) => !servers.has(grant.kind === "group" ? grant.group : grant.name));
+/** `grants` without those naming a group left out or left unlisted. */
+export function offeredGrants(
+  grants: readonly ToolGrant[],
+  bound: Pick<BoundGroups, "leftOut" | "unlisted">,
+): ToolGrant[] {
+  const dropped = new Set([...bound.leftOut.map((entry) => entry.group), ...bound.unlisted]);
+  return grants.filter((grant) => !dropped.has(grant.kind === "group" ? grant.group : grant.name));
 }
 
 /**
- * `prompt` followed by a paragraph for each server in `unavailable`, in yian's words only: its
- * tools aren't offered as it didn't start. Why stays in the step, for the host.
+ * `prompt` followed by a paragraph for each group `leftOut` holds, in yian's words only: its tools
+ * aren't offered, and why in short. The rest of why stays in the step, for the host.
  */
-export function withServerNotes(prompt: string, unavailable: ReadonlyMap<string, string>): string {
-  const notes = [...unavailable.keys()].map((server) => `The tools of MCP server ${reprText(server)} aren't offered: it didn't start.`);
+export function offerNotes(prompt: string, leftOut: readonly LeftOutGroup[]): string {
+  const notes = leftOut.map(({ group, source, reason }) => {
+    const what = source === "mcp" ? `MCP server ${reprText(group)}` : `tool group ${reprText(group)}`;
+    return `The tools of ${what} aren't offered: ${NOTES[reason]}.`;
+  });
   return [prompt, ...notes].join("\n\n");
 }
 
+/** Why a group's tools aren't offered, as a model reads it. */
+const NOTES: Readonly<Record<LeftOutReason, string>> = {
+  didnt_start: "it didn't start",
+  not_passed: "it isn't available now",
+  name_clash: "their names can't be used here",
+  reserved_name: "their names can't be used here",
+  bad_name: "their names can't be used here",
+  refused_label: "their names can't be used here",
+};
+
 /**
- * List the run's servers that `grants` name and return their tools: a server this invocation
- * recorded as unavailable stays so; else the tools the run recorded of it are taken without
- * opening it; else it opens now, together with the others, and its tools are recorded
- * (`mcp_tools`), or, when it doesn't start, why (`mcp_unavailable`, naming the server by its key),
- * in grant order. A server whose open failed earlier in the segment isn't started again: the
- * start reads that failure. A host interrupt ends the wait: the servers not listed yet are left
- * unlisted, and nothing is recorded of them.
+ * Bind the groups `grants` name of the run's servers and return their tools. An invocation in
+ * progress keeps its recorded offer, and nothing opens. A fresh one takes, for each server in grant
+ * order, the listing the run recorded under the server's version and filter, or else opens the
+ * server now, together with the others, and records its listing (`tools_listed`), or, when it
+ * doesn't start, leaves it out (naming it by its key); then records its offer (`tools_offered`),
+ * unless it names no server. A server whose open failed earlier in the segment isn't started
+ * again: the start reads that failure. A host interrupt ends the wait: the servers not listed yet
+ * are left unlisted, and nothing more is recorded.
  *
  * @param tools The run's tool set, bound to the run; its servers are those it holds.
  * @param steps This invocation's steps; absent, nothing is read back or recorded.
  * @param options.nodeId The agent, which a refusal names.
  * @param options.interrupt The agent's steer inbox's interrupt, when it reads one.
  * @throws RangeError naming the agent when a server's tool would show under a name yian reserves.
- * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed.
+ * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed, or
+ *   carrying a RangeError when the call doesn't pass a server the invocation was offered, or when
+ *   it was offered an array of the host's tools, which only a later version binds.
  * @throws The run's stop reason once it stops; what `steps.record` throws.
  */
-export async function listServers(
+export async function bindToolGroups(
   grants: readonly ToolGrant[],
   tools: ToolSet | null,
   steps: NodeSteps | undefined,
   options: { nodeId: string; interrupt?: AbortSignal | undefined },
-): Promise<ServerTools> {
-  const unavailable = unavailableServers(steps?.prior ?? []);
+): Promise<BoundGroups> {
   const groups = new Map<string, readonly FunctionTool[]>();
   const sources = new Map<string, ToolSource>();
   const unlisted = new Set<string>();
   const servers = tools?.servers ?? null;
-  if (servers === null) return { groups, sources, unavailable, unlisted };
+  const offer = recordedOffer(steps?.prior ?? []);
+  const leftOut: LeftOutGroup[] = [...(offer?.left_out ?? [])];
+  const bound = { groups, sources, leftOut, unlisted };
+  // A missing SDK found by a call's open is the host's setup, which rejects the run.
+  const hostFault = (error: unknown) => (error instanceof McpSdkMissingError ? new CapabilityFault(error) : error);
+  const offerGroup = (key: string, specs: readonly RecordedTool[]) => {
+    const own = servers!.tools(key, specs, tools!.signal, hostFault);
+    groups.set(key, own);
+    for (const { name } of own) sources.set(nodeScopeKey(key, name), { kind: "mcp", server: key, tool: name });
+  };
+  if (offer !== null) {
+    for (const { group, source, digest } of offer.groups) {
+      if (source !== "mcp") {
+        throw new CapabilityFault(
+          new YianRangeError(
+            `agent node ${reprText(options.nodeId)} was offered tool group ${reprText(group)}, an array of the host's ` +
+              "tools, which this version of yian can't offer again; resume the run with the version that started it",
+          ),
+        );
+      }
+      const specs = servers?.has(group) === true ? servers.listed(group, source, digest) : null;
+      if (specs === null) {
+        throw new CapabilityFault(
+          new YianRangeError(
+            `agent node ${reprText(options.nodeId)} was offered MCP server ${reprText(group)}, which this call ` +
+              "doesn't pass; resume the run with the host that started it",
+          ),
+        );
+      }
+      checkShownNames(group, specs, options.nodeId);
+      offerGroup(group, specs);
+    }
+    return bound;
+  }
+  if (servers === null) return bound;
   const signal = tools!.signal;
-  const keys = grantedServers(grants, (name) => servers.has(name) && !unavailable.has(name));
-  // The servers the run hasn't listed yet open together, unless an interrupt is pending already.
+  const keys = grantedServers(grants, (name) => servers.has(name));
+  if (keys.length === 0) return bound;
+  // The servers the run hasn't listed under their version and filter open together, unless an
+  // interrupt is pending already.
   const opened =
     options.interrupt?.aborted === true
       ? null
       : await untilInterrupted(
-          Promise.allSettled(keys.map((key) => (servers.listed(key) === null ? servers.list(key, signal) : null))),
+          Promise.allSettled(keys.map((key) => (servers.listing(key) === null ? servers.list(key, signal) : null))),
           options.interrupt,
         );
   signal?.throwIfAborted();
+  const offered: OfferedGroup[] = [];
   for (const [index, key] of keys.entries()) {
-    // Another agent of the run may have recorded the tools while this one waited.
-    let specs = servers.listed(key);
-    if (specs === null) {
+    // Another agent of the run may have recorded the listing while this one waited.
+    let listing = servers.listing(key);
+    if (listing === null) {
       const outcome = opened?.[index];
       if (outcome === undefined) {
         unlisted.add(key);
@@ -113,25 +180,33 @@ export async function listServers(
       }
       if (outcome.status === "rejected") {
         if (outcome.reason instanceof McpSdkMissingError) throw new CapabilityFault(outcome.reason);
-        const why = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
-        steps?.record({ kind: MCP_UNAVAILABLE_STEP, server: key, error: why });
-        unavailable.set(key, why);
+        const error = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+        leftOut.push({ group: key, place: null, source: "mcp", reason: "didnt_start", error });
         continue;
       }
-      specs = outcome.value!;
-      checkShownNames(key, specs, options.nodeId);
-      const recorded = specs.map(({ name, description, parameters }) => ({ name, description, parameters }));
-      steps?.record({ kind: MCP_TOOLS_STEP, server: key, tools: recorded });
-      servers.noteListed(key, specs);
+      listing = canonicalListing(outcome.value!);
+      checkShownNames(key, listing.tools, options.nodeId);
+      const step: ToolListing = {
+        ...servers.reuseKey(key),
+        source: "mcp",
+        digest: listing.digest,
+        // A new version or filter that lists the same tools records them once.
+        tools: servers.listed(key, "mcp", listing.digest) === null ? listing.tools : null,
+      };
+      steps?.record({ kind: TOOLS_LISTED_STEP, ...step } as unknown as ValueRecord);
+      servers.noteListing(step);
     } else {
-      checkShownNames(key, specs, options.nodeId);
+      checkShownNames(key, listing.tools, options.nodeId);
     }
-    // A missing SDK found by a call's open is the host's setup, which rejects the run.
-    const own = servers.tools(key, specs, signal, (error) => (error instanceof McpSdkMissingError ? new CapabilityFault(error) : error));
-    groups.set(key, own);
-    for (const { name } of own) sources.set(nodeScopeKey(key, name), { kind: "mcp", server: key, tool: name });
+    offered.push({ group: key, place: null, source: "mcp", digest: listing.digest });
+    offerGroup(key, listing.tools);
   }
-  return { groups, sources, unavailable, unlisted };
+  // An interrupt the agent honors before any model call leaves the invocation fresh.
+  if (unlisted.size === 0) {
+    const offer: ToolOffer = { sets: {}, groups: offered, left_out: leftOut };
+    steps?.record({ kind: TOOLS_OFFERED_STEP, ...offer } as unknown as ValueRecord);
+  }
+  return bound;
 }
 
 /**
@@ -158,7 +233,7 @@ function untilInterrupted<T>(listing: Promise<T>, interrupt: AbortSignal | undef
  *
  * @throws RangeError naming the agent, the server and the tool.
  */
-function checkShownNames(key: string, specs: readonly ServerToolSpec[], nodeId: string): void {
+function checkShownNames(key: string, specs: readonly RecordedTool[], nodeId: string): void {
   for (const { name } of specs) {
     const reserved = reservedShownError("tool", key, name);
     if (reserved !== null) throw new YianRangeError(`agent node ${reprText(nodeId)}: ${reserved}`);

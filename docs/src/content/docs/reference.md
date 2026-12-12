@@ -254,12 +254,12 @@ A run log is a JSON Lines file: one record per line, appended and never rewritte
 compact JSON with its keys sorted:
 
 ```json
-{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":44,"seq":8}
+{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":45,"seq":8}
 ```
 
 | Key | What it holds |
 |---|---|
-| `schema` | The record format, `44`. yian reads only this one. A log of schema 10 to 43 reads as `run log schema N predates schema 44 and is not supported`, any other as `unsupported run-record schema: N` |
+| `schema` | The record format, `45`. yian reads only this one. A log of schema 10 to 44 reads as `run log schema N predates schema 45 and is not supported`, any other as `unsupported run-record schema: N` |
 | `run_id` | The run's id |
 | `seq` | The record's place in the log, from 0 |
 | `at` | When the record was appended, in UTC with milliseconds. Use `seq`, not `at`, for order |
@@ -268,14 +268,14 @@ compact JSON with its keys sorted:
 
 | Kind | What it records |
 |---|---|
-| `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs |
+| `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs. `per_start` names the MCP servers the run opens on first use that agents grant or TOOL nodes call (`groups`), when there are any |
 | `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is |
 | `run_stopped` | The host stopped the run while nodes were running. The run can be resumed |
 | `run_waiting` | Every unfinished node waits, and the run holds no worker |
 | `run_cancelled` | The host cancelled the run. It is over |
 | `run_failed` | The run failed: nodes still wait, but nothing can reach its output |
 | `node_started` | A node starts |
-| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back. An agent's `mcp_tools` step records the tools of an MCP server the run lists for the first time, and its `mcp_unavailable` step why one didn't start. A `tool_result`'s `detail` keeps the full message of an error whose model read a shorter text |
+| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back. An agent's `tools_listed` step records a listing of an MCP server it binds at its start: the server's key, `version` and `tools` filter, and the digest of its tools, with the tools the first time the run lists them. Its `tools_offered` step records what the invocation was offered: each server by its listing's digest, and each one left out with a `reason` (`didnt_start`, for one) and an `error` only the host reads. A `tool_result`'s `detail` keeps the full message of an error whose model read a shorter text |
 | `node_waiting` | A node waits on calls: host calls, a take or a sleep |
 | `node_woken` | A waiting node runs again, naming the calls that timed out |
 | `pool_commit` | A value written to the run: an input, a node's output, or a message an inbox received |

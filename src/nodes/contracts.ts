@@ -1096,11 +1096,63 @@ const NODE_STEPS_READERS = [
   "flowCalls",
 ] as const satisfies readonly (keyof NodeStepsReaders)[];
 
-/** The AGENT step that records an MCP server's tools, the first time a run lists the server. */
-export const MCP_TOOLS_STEP = "mcp_tools";
+/**
+ * The AGENT step that records one listing of a tool group it binds when it starts: its tools, the
+ * first time the run lists them, under the group, the listing's source and its digest.
+ */
+export const TOOLS_LISTED_STEP = "tools_listed";
 
-/** The AGENT step that records why an MCP server didn't start for one invocation. */
-export const MCP_UNAVAILABLE_STEP = "mcp_unavailable";
+/**
+ * The AGENT step that records what one invocation was offered of the groups it binds when it
+ * starts: each group offered, by its listing, and each one left out, with why.
+ */
+export const TOOLS_OFFERED_STEP = "tools_offered";
+
+/**
+ * Why a `tools_offered` step leaves a group out: its server didn't start; the call doesn't pass
+ * it; one of its names clashes, is reserved or isn't one a model can call; or the host refuses a
+ * background tool's label.
+ */
+export const LEFT_OUT_REASONS = Object.freeze([
+  "didnt_start",
+  "not_passed",
+  "name_clash",
+  "reserved_name",
+  "bad_name",
+  "refused_label",
+] as const);
+
+/** One of `LEFT_OUT_REASONS`. */
+export type LeftOutReason = (typeof LEFT_OUT_REASONS)[number];
+
+/** A group an invocation was offered, as its `tools_offered` step records it. */
+export interface OfferedGroup {
+  readonly group: string;
+  /** Where the group sits in the call's `tools`: `null` for the top level, else its set's key. */
+  readonly place: string | null;
+  readonly source: "mcp" | "host";
+  /** The digest of the listing it was offered. */
+  readonly digest: string;
+}
+
+/** A group an invocation was not offered, as its `tools_offered` step records it. */
+export interface LeftOutGroup {
+  readonly group: string;
+  readonly place: string | null;
+  /** `null` for a group the run never listed. */
+  readonly source: "mcp" | "host" | null;
+  readonly reason: LeftOutReason;
+  /** Why, for the host; a model never reads it. */
+  readonly error: string | null;
+}
+
+/** What one invocation was offered, as its `tools_offered` step records it. */
+export interface ToolOffer {
+  /** Each set the agent grants, and the members offered from it. */
+  readonly sets: Readonly<Record<string, readonly string[]>>;
+  readonly groups: readonly OfferedGroup[];
+  readonly left_out: readonly LeftOutGroup[];
+}
 
 /**
  * The durable steps one start of a node reads and records, from the engine. Frozen.

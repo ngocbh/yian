@@ -56,8 +56,7 @@ import {
   fileFieldsType,
   isExactly,
   iterSourceStrings,
-  MCP_TOOLS_STEP,
-  MCP_UNAVAILABLE_STEP,
+  LEFT_OUT_REASONS,
   type OutputContract,
   outputContractFieldError,
   outputContractFileType,
@@ -66,6 +65,9 @@ import {
   Parameter,
   PartialRecordContract,
   sameItems,
+  type ToolOffer,
+  TOOLS_LISTED_STEP,
+  TOOLS_OFFERED_STEP,
   validateOutputContract,
 } from "../nodes/contracts.ts";
 import type { Author } from "../memory/base.ts";
@@ -127,8 +129,9 @@ import {
   PoolCommitRecord,
   RecordEnvelope,
   type FlowSource,
+  RECORDED_TOOL_FIELDS,
+  type PerStart,
   type RecordedSkill,
-  type RecordedTool,
   type RunLog,
   RunCancelledRecord,
   RunFailedRecord,
@@ -144,6 +147,7 @@ import {
   type TakeInbox,
   takeInboxes,
   validatedBy,
+  validatedTool,
   type WaitEntry,
 } from "./log.ts";
 import { decodeTyped, SYSTEM_PREFIX } from "./sources.ts";
@@ -151,7 +155,18 @@ import { LOAD_SKILL } from "../skills/tool.ts";
 import { ASK, ASK_USER, SLEEP, TAKE, toolCallId } from "../tools/context.ts";
 import { checkGateText, isToolSource } from "../tools/gate.ts";
 import { visibleToolName } from "../tools/grants.ts";
-import type { ServerToolSpec } from "../tools/mcp.ts";
+import type { RecordedTool } from "../tools/function_tools.ts";
+import {
+  listingDigest,
+  listingId,
+  type ListingSource,
+  NO_LISTINGS,
+  reuseId,
+  type RunListings,
+  SERVER_VERSION,
+  type ToolListing,
+  withListing,
+} from "../tools/mcp.ts";
 import {
   applyWaitsRecord,
   availableIn,
@@ -491,11 +506,11 @@ export class RunState {
   /** The tools of the tool modules `RunStarted` recorded, by module key, which the request rebuild sends. */
   recordedToolModules: Readonly<Record<string, readonly RecordedTool[]>> = {};
   /**
-   * The tools of each MCP server the run opens on first use, by `tools` key, as an agent's
-   * `mcp_tools` step recorded them the first time the run listed it; a resume and the request
-   * rebuild read them.
+   * The listings of the tool groups agents bind when they start, as their `tools_listed` steps
+   * recorded them: each listing's tools, and the listing each MCP server gave under its version
+   * and filter; a resume and the request rebuild read them.
    */
-  listedServers: Readonly<Record<string, readonly ServerToolSpec[]>> = {};
+  listings: RunListings = NO_LISTINGS;
   /**
    * The `yian.defaults` values `RunStarted` recorded, the built-in values overlaid with the
    * recorded ones; the reducer reads its limits here, never from the process.
@@ -801,6 +816,8 @@ export interface RunStartData {
   yianVersion?: string;
   /** Whether the host checks each agent tool call before it runs; defaults to `false`. */
   gated?: boolean;
+  /** What the flow resolved per agent start when the run began; defaults to none. */
+  perStart?: PerStart;
 }
 
 /**
@@ -1249,6 +1266,7 @@ export function prepareRunStarted(state: RunState, data: RunStartData): Prepared
     toolModules: data.toolModules ?? {},
     yianVersion: data.yianVersion,
     gated: data.gated ?? false,
+    ...(data.perStart === undefined ? {} : { perStart: data.perStart }),
   });
   const { envelopeJson, envelope, canonical } = canonicalEnvelope(state, candidate, [RunStartedRecord], "run-start", data.runId);
   const plan: RunStartedPlan = Object.freeze({ kind: "runStarted", ...planAnchors(state, envelopeJson) });
@@ -3683,6 +3701,7 @@ export function replayRecords(
     toolModules: start.toolModules,
     yianVersion: start.yianVersion,
     gated: start.gated,
+    perStart: start.perStart,
   });
   commitPrepared(cursor, state, prepared);
 
@@ -3892,10 +3911,8 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       // In place: copying the list per step cost O(steps^2) for a wide reply, live and on fold.
       appendTo(state.nodeSteps, delta.nodeId, delta.step);
       appendTo(state.nodeStepSeqs, delta.nodeId, prepared.expectedSequence);
-      if (delta.step["kind"] === MCP_TOOLS_STEP) {
-        const server = delta.step["server"] as string;
-        // A computed key, so a `__proto__` server stays a key.
-        state.listedServers = { ...state.listedServers, [server]: delta.step["tools"] as unknown as ServerToolSpec[] };
+      if (delta.step["kind"] === TOOLS_LISTED_STEP) {
+        state.listings = withListing(state.listings, delta.step as unknown as ToolListing);
       }
       break;
     case "stopped":
@@ -4844,8 +4861,10 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
     validatePendingStep(state, nodeId, step);
   } else if (step["kind"] === "steer") {
     validateSteerStep(state, nodeId, step);
-  } else if (step["kind"] === MCP_TOOLS_STEP || step["kind"] === MCP_UNAVAILABLE_STEP) {
-    validateServerStep(state, nodeId, step);
+  } else if (step["kind"] === TOOLS_LISTED_STEP) {
+    validateListingStep(state, nodeId, step);
+  } else if (step["kind"] === TOOLS_OFFERED_STEP) {
+    validateOfferStep(state, nodeId, step);
   }
   if (record.by !== null && !hostWritten(state, nodeId, step)) {
     throw new YianRangeError(
@@ -4901,44 +4920,190 @@ function bornClosedCalls(state: RunState, record: NodeStepRecord): string[] {
   return [step["call_id"]];
 }
 
-/**
- * Require an agent's step about an MCP server the run opens on first use to come from an AGENT
- * and hold exactly its fields: an `mcp_tools` step `kind`, `server` (a server the run hasn't
- * listed yet) and `tools`, each `{name, description, parameters}` with a name of its own; an
- * `mcp_unavailable` step `kind`, `server` and `error`, a text.
- */
-function validateServerStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
-  const kind = step["kind"] as string;
+/** The keys a `tools_listed` step holds. */
+const LISTED_KEYS = ["kind", "group", "source", "version", "allow", "deny", "digest", "tools"] as const;
+
+/** The keys a `tools_offered` step holds, and those of each group its `groups` and `left_out` name. */
+const OFFERED_KEYS = ["kind", "sets", "groups", "left_out"] as const;
+const OFFERED_GROUP_KEYS = ["group", "place", "source", "digest"] as const;
+const LEFT_OUT_KEYS = ["group", "place", "source", "reason", "error"] as const;
+
+/** Whether `value` is a JSON object holding exactly `keys`. */
+function holdsExactly(value: unknown, keys: readonly string[]): value is JsonObject {
+  return isRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+/** Whether `value` is a non-empty text. */
+const isName = (value: unknown): value is string => typeof value === "string" && value !== "";
+
+/** Whether `value` is `null` or a non-empty text: a group's place. */
+const isPlace = (value: unknown): value is string | null => value === null || isName(value);
+
+/** Whether `value` is a listing's source. */
+const isSource = (value: unknown): value is ListingSource => value === "mcp" || value === "host";
+
+/** Refuse a step of `kind` from a node that isn't an AGENT. */
+function requireAgentStep(state: RunState, nodeId: string, kind: string): void {
   if (state.flow.nodes.get(nodeId)!.kind !== NodeKind.AGENT) {
-    throw new YianRangeError(`an ${kind} step on node ${reprText(nodeId)}, which isn't an agent`);
+    throw new YianRangeError(`a ${kind} step on node ${reprText(nodeId)}, which isn't an agent`);
   }
-  const fields = kind === MCP_TOOLS_STEP ? ["kind", "server", "tools"] : ["kind", "server", "error"];
-  if (Object.keys(step).length !== fields.length || !fields.every((field) => Object.hasOwn(step, field))) {
-    throw new YianRangeError(`an ${kind} step holds only ${fields.slice(0, -1).join(", ")} and ${fields.at(-1)!}`);
+}
+
+/**
+ * Require an agent's `tools_listed` step to hold exactly its keys, and a listing the run can keep:
+ * a group; its source, `mcp` or `host`; an MCP server's version (`null` or a server's version) and
+ * filter (`null` or sorted distinct names), all `null` for a host group; the digest of its tools;
+ * its tools, recorded tools each named once, an MCP tool neither resumable nor background. They are
+ * `null` only for an MCP listing whose `(group, source, digest)` the run holds, and never given
+ * again for one it holds. An MCP server's version and filter are listed once.
+ */
+function validateListingStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  requireAgentStep(state, nodeId, TOOLS_LISTED_STEP);
+  const what = "a tools_listed step";
+  if (!holdsExactly(step, LISTED_KEYS)) {
+    throw new YianRangeError(`${what} holds only kind, group, source, version, allow, deny, digest and tools`);
   }
-  const server = step["server"];
-  if (typeof server !== "string" || server === "") throw new YianRangeError(`an ${kind} step's server must be a non-empty text`);
-  if (kind === MCP_UNAVAILABLE_STEP) {
-    if (typeof step["error"] !== "string") throw new YianRangeError("an mcp_unavailable step's error must be a text");
-    return;
+  const { group, source, version, allow, deny, digest, tools } = step;
+  if (!isName(group)) throw new YianRangeError(`${what}'s group must be a non-empty text`);
+  if (!isSource(source)) throw new YianRangeError(`${what}'s source must be mcp or host`);
+  if (version !== null && !(typeof version === "string" && SERVER_VERSION.test(version))) {
+    throw new YianRangeError(`${what}'s version must be null or a server's version`);
   }
-  if (Object.hasOwn(state.listedServers, server)) {
-    throw new YianRangeError(`an mcp_tools step for MCP server ${reprText(server)}, whose tools the run already recorded`);
+  for (const [name, list] of [["allow", allow], ["deny", deny]] as const) {
+    const sorted =
+      isList(list) &&
+      list.every(isName) &&
+      list.every((item, index) => index === 0 || compareCodeUnits(list[index - 1] as string, item as string) < 0);
+    if (list !== null && !sorted) {
+      throw new YianRangeError(`${what}'s ${name} must be null or a sorted list of distinct tool names`);
+    }
   }
-  const tools = step["tools"];
-  const shape = "an mcp_tools step's tools must be a list of {name, description, parameters}, each named once";
+  if (typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)) {
+    throw new YianRangeError(`${what}'s digest must be 64 lowercase hex digits`);
+  }
+  if (tools !== null) checkListedTools(tools, source);
+  if (source === "host") {
+    if (version !== null || allow !== null || deny !== null) {
+      throw new YianRangeError(`${what} of a host group has no version, allow or deny`);
+    }
+    if (tools === null) throw new YianRangeError(`${what} of a host group records its tools`);
+  }
+  const held = Object.hasOwn(state.listings.tools, listingId(group, source, digest));
+  if (tools !== null && listingDigest(tools as unknown as RecordedTool[]) !== digest) {
+    throw new YianRangeError(`${what}'s digest differs from its tools' for group ${reprText(group)}`);
+  }
+  if (tools !== null && held) {
+    throw new YianRangeError(`${what} gives the tools of group ${reprText(group)} again, whose listing the run holds`);
+  }
+  if (tools === null && !held) {
+    throw new YianRangeError(`${what} without tools for group ${reprText(group)}, whose listing the run doesn't hold`);
+  }
+  const filter = { allow: allow as string[] | null, deny: deny as string[] | null };
+  if (source === "mcp" && Object.hasOwn(state.listings.reuse, reuseId(group, version, filter))) {
+    throw new YianRangeError(`${what} for MCP server ${reprText(group)} lists a version and filter the run listed already`);
+  }
+}
+
+/**
+ * Require a `tools_listed` step's tools to be a list of recorded tools, each named once, and an MCP
+ * server's to be neither resumable nor background: a resume never sends one of their cut calls
+ * again.
+ */
+function checkListedTools(tools: unknown, source: ListingSource): void {
+  const shape = "a tools_listed step's tools must be null or a list of recorded tools, each named once";
   if (!isList(tools)) throw new YianRangeError(shape);
-  const names = new Set<unknown>();
-  for (const tool of tools) {
-    const valid =
-      isRecord(tool) &&
-      Object.keys(tool).length === 3 &&
-      typeof tool["name"] === "string" &&
-      tool["name"] !== "" &&
-      typeof tool["description"] === "string" &&
-      isRecord(tool["parameters"]);
-    if (!valid || names.has(tool["name"])) throw new YianRangeError(shape);
-    names.add(tool["name"]);
+  const names = new Set<string>();
+  for (const [index, tool] of tools.entries()) {
+    let checked: RecordedTool;
+    try {
+      if (!holdsExactly(tool, RECORDED_TOOL_FIELDS)) throw new YianRangeError(shape);
+      checked = validatedTool(tool, `tools[${index}]`);
+    } catch (error) {
+      throw new YianRangeError(shape, { cause: error });
+    }
+    if (names.has(checked.name)) throw new YianRangeError(shape);
+    names.add(checked.name);
+    if (source === "mcp" && (checked.resumable || checked.background !== null)) {
+      const name = reprText(checked.name);
+      throw new YianRangeError(`a tools_listed step's MCP tool ${name} must be neither resumable nor background`);
+    }
+  }
+}
+
+/**
+ * Require an agent's `tools_offered` step to hold exactly its keys, and to be its invocation's
+ * only one, before its first model call: `groups`, each `{group, place, source, digest}` naming a
+ * listing the run holds; `left_out`, each `{group, place, source, reason, error}` with a known
+ * reason, a server that didn't start with its error; and `sets`, each set's distinct members, each
+ * one offered at that set's place. A group is offered once, and left out once at a place, never
+ * where it is offered: a key two sets hold may be offered from one and left out of the other.
+ */
+function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  requireAgentStep(state, nodeId, TOOLS_OFFERED_STEP);
+  const what = "a tools_offered step";
+  if (!holdsExactly(step, OFFERED_KEYS)) throw new YianRangeError(`${what} holds only kind, sets, groups and left_out`);
+  const priors = state.nodeSteps.get(nodeId) ?? [];
+  if (priors.some((prior) => prior["kind"] === TOOLS_OFFERED_STEP)) {
+    throw new YianRangeError(`${what} on node ${reprText(nodeId)}, whose invocation recorded its offer already`);
+  }
+  if (priors.some((prior) => prior["kind"] === "model_call")) {
+    throw new YianRangeError(`${what} on node ${reprText(nodeId)}, whose invocation has called its model already`);
+  }
+  const { sets, groups, left_out: leftOut } = step;
+  const isGroup = (entry: unknown) =>
+    holdsExactly(entry, OFFERED_GROUP_KEYS) &&
+    isName(entry["group"]) &&
+    isPlace(entry["place"]) &&
+    isSource(entry["source"]) &&
+    typeof entry["digest"] === "string";
+  if (!isList(groups) || !groups.every(isGroup)) {
+    throw new YianRangeError(`${what}'s groups must be a list of {group, place, source, digest}`);
+  }
+  const places = new Map<string, string | null>();
+  // Checked above: each entry is a group, its place, its source and a digest.
+  for (const { group, place, source, digest } of groups as unknown as ToolOffer["groups"]) {
+    if (places.has(group)) throw new YianRangeError(`${what} offers group ${reprText(group)} twice`);
+    if (!Object.hasOwn(state.listings.tools, listingId(group, source, digest))) {
+      throw new YianRangeError(`${what} offers group ${reprText(group)} (${source} ${digest}), a listing the run doesn't hold`);
+    }
+    places.set(group, place);
+  }
+  const isLeftOut = (entry: unknown) =>
+    holdsExactly(entry, LEFT_OUT_KEYS) &&
+    isName(entry["group"]) &&
+    isPlace(entry["place"]) &&
+    (entry["source"] === null || isSource(entry["source"])) &&
+    typeof entry["reason"] === "string" &&
+    (entry["error"] === null || typeof entry["error"] === "string");
+  if (!isList(leftOut) || !leftOut.every(isLeftOut)) {
+    throw new YianRangeError(`${what}'s left_out must be a list of {group, place, source, reason, error}`);
+  }
+  const left = new Set<string>();
+  for (const { group, place, reason, error } of leftOut as unknown as ToolOffer["left_out"]) {
+    if (places.get(group) === place) {
+      throw new YianRangeError(`${what} both offers and leaves out group ${reprText(group)} at one place`);
+    }
+    const key = JSON.stringify([group, place]);
+    if (left.has(key)) throw new YianRangeError(`${what} leaves out group ${reprText(group)} twice at one place`);
+    left.add(key);
+    if (!LEFT_OUT_REASONS.includes(reason)) {
+      throw new YianRangeError(`${what} leaves out group ${reprText(group)} for an unknown reason ${reprText(reason)}`);
+    }
+    if (reason === "didnt_start" && error === null) {
+      throw new YianRangeError(`${what} leaves out group ${reprText(group)} as didnt_start without its error`);
+    }
+  }
+  const isMembers = (members: unknown) => isList(members) && members.every(isName) && new Set(members).size === members.length;
+  if (!isRecord(sets) || !Object.values(sets).every(isMembers)) {
+    throw new YianRangeError(`${what}'s sets must map each set to the distinct members it offers`);
+  }
+  for (const [set, members] of Object.entries(sets)) {
+    for (const member of members as string[]) {
+      if (places.get(member) !== set) {
+        const named = `${what}'s set ${reprText(set)} names ${reprText(member)}`;
+        throw new YianRangeError(`${named}, which it doesn't offer at place ${reprText(set)}`);
+      }
+    }
   }
 }
 

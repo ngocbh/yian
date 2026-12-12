@@ -12,7 +12,7 @@ import { BUILTIN, install } from "../../src/defaults.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { runFlow } from "../../src/run.ts";
-import { isPermanentToolError, isReportedToolError, isTransientToolError, modelText } from "../../src/tools/errors.ts";
+import { isPermanentToolError, isReportedToolError, isTransientToolError, MODEL_TEXT, modelText } from "../../src/tools/errors.ts";
 import {
   McpCallCancelled,
   McpCallInterrupted,
@@ -39,6 +39,7 @@ import {
   childAlive,
   hostEnv,
   killMarkers,
+  namedOptions,
   pids,
   stdioOptions,
   strayProcesses,
@@ -669,6 +670,65 @@ describe("scrubbing the server's secrets", () => {
     const scrubbed = (server as unknown as { scrubbed(error: Error): Error }).scrubbed(new McpToolError(text));
     expect(scrubbed.message).toBe("[REDACTED] Production-DB [REDACTED]");
   });
+
+  // A program gets U+FFFD for half an emoji in its env, and an error's text shows either as U+FFFD.
+  test.each([
+    ["holding U+FFFD", "key-\ufffdvalue-9876543210"],
+    ["holding half an emoji", "key-\ud83dvalue-9876543210"],
+  ])("a secret %s is scrubbed however a server's error writes that character", (_what, secret) => {
+    const server = mcpServer({ command: "x", env: { T: secret } }) as unknown as { scrubbed(error: Error): Error };
+    const said = "no key-\ufffdvalue-9876543210, key-\ud83dvalue-9876543210 or \ud83d";
+    expect(server.scrubbed(new McpConnectError(said)).message).toBe("no [REDACTED], [REDACTED] or \ufffd");
+    expect(server.scrubbed(new McpRequestError(said, -32603)).message).toBe("no [REDACTED], [REDACTED] or \ufffd");
+  });
+
+  const KEPT = 16 * 1024;
+
+  test("a start error past 16 KiB keeps both its ends and says how much is cut, after the scrub, so no part of a secret shows", async () => {
+    const secret = "SPLITSECRET-abcdefghijklmnopqrstuvwxyz";
+    const start = "MCP server 'big' didn't start: ProtocolError: ";
+    // The secret across the edge of each end kept, where a cut before the scrub would split it.
+    for (const [lead, rest] of [[KEPT / 2 - start.length - 12, KEPT], [KEPT, KEPT / 2 - 19]] as const) {
+      const said = "x".repeat(lead) + secret + "y".repeat(rest) + "the end";
+      const file = join(dir, `replies-${lead}`);
+      writeFileSync(file, JSON.stringify({ "tools/list": `"error":${JSON.stringify({ code: -32603, message: said })}` }));
+      const server = tracker.track(mcpServer({ ...namedOptions("--replies", file), env: { TOKEN: secret }, label: "big" }));
+      const error = await rejection(server.open());
+      expect(error).toBeInstanceOf(McpConnectError);
+      expect(error.message).toStartWith(`${start}xxx`);
+      expect(error.message).toEndWith("yyythe end");
+      expect(error.message).toMatch(/… \(\d+ more characters\) …/);
+      expect(error.message.length).toBeLessThan(KEPT + 50);
+      for (const text of [error.message, error.stack!, inspect(error, { depth: null, showHidden: true, maxStringLength: null })]) {
+        expect(text).not.toContain("SPLIT");
+        expect(text).not.toContain("uvwxyz");
+      }
+      expect(error.stack!.length).toBeLessThan(KEPT + 50);
+    }
+  }, SLOW);
+
+  test("a call's error is repaired of half an emoji; only one no model reads is cut", () => {
+    const server = mcpServer({ command: "x" }) as unknown as { scrubbed(error: Error): Error };
+    const said = `${"x".repeat(2 * KEPT)} \ud83d`;
+    const read = server.scrubbed(new McpRequestError(said, -32603));
+    expect(read.message).toBe(`${"x".repeat(2 * KEPT)} \ufffd`);
+    const closed = new McpServerClosed(said);
+    (closed as unknown as Record<symbol, unknown>)[MODEL_TEXT] = "MCP server 'x' stopped (McpServerClosed)";
+    expect(server.scrubbed(closed)).toBe(closed);
+    expect(closed.message).toEndWith("x \ufffd");
+    expect(closed.message.length).toBeLessThan(KEPT + 50);
+
+    // Each end kept is an even number of characters, so the cut splits an emoji at both its edges.
+    const split = server.scrubbed(new McpConnectError(`x${"\u{1f600}".repeat(KEPT)}x`));
+    expect(split.message).toMatch(/^x\u{1f600}+\ufffd… \(\d+ more characters\) …\ufffd\u{1f600}+x$/u);
+  });
+
+  test("a stop's own reason is left whole by an open it ends", async () => {
+    const reason = new Error("r".repeat(2 * KEPT));
+    const server = tracker.track(mcpServer({ ...stdioOptions("--hang"), label: "hang" }));
+    expect(await rejection(server.open({ signal: AbortSignal.abort(reason) }))).toBe(reason);
+    expect(reason.message).toHaveLength(2 * KEPT);
+  }, SLOW);
 
   test(
     "a stderr line the kept tail cut is left out, so no end of a secret on it shows",

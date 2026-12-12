@@ -34,6 +34,7 @@ import {
   RunStoppedRecord,
   SCHEMA_VERSION,
 } from "../../src/runtime/log.ts";
+import { canonicalListing, listingDigest } from "../../src/tools/mcp.ts";
 import * as json from "../../src/typesys/json.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
 import { testNode } from "../helpers/test_node.ts";
@@ -159,8 +160,8 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("the schema version is 44", () => {
-  expect(SCHEMA_VERSION).toBe(44);
+test("the schema version is 45", () => {
+  expect(SCHEMA_VERSION).toBe(45);
 });
 
 test.each([7, 8, 9])("retired schema %d record is rejected by name", (schema) => {
@@ -194,11 +195,24 @@ test.each<[number, string]>([
   [41, "an interrupt's Stop outlasted the agent it cut"],
   [42, "an agent recorded the tools of an MCP server it opened on first use"],
   [43, "a cancel owed the calls it cancelled a note"],
+  [44, "an agent recorded its listings by digest and its offer"],
 ])("a schema %d record, from before %s, is retired", (schema) => {
   const line = `{"kind":"node_started","payload":{"node_id":"work"},"run_id":"run","schema":${schema},"seq":0}`;
   const error = expectError(() => decodeRecord(line), RunLogSchemaError, retired(schema)) as RunLogSchemaError;
   expect(error.schema).toBe(schema);
   expectError(() => new RecordEnvelope(schema, "run", 0, new NodeStartedRecord("work")), RunLogSchemaError, retired(schema));
+});
+
+test("a listing's digest survives the log round trip: integer-valued floats, big ints and -0", () => {
+  const properties = { n: { type: "number", minimum: 1, maximum: 2n ** 70n, default: -0, multipleOf: 0.5 } };
+  const tools = [{ name: "t", description: "d", parameters: { type: "object", properties }, resumable: false, background: null }];
+  const { digest, tools: canonical } = canonicalListing(tools);
+  expect(listingDigest(tools)).toBe(digest);
+  const step = { kind: "tools_listed", group: "g", source: "mcp", version: null, allow: null, deny: null, digest, tools: canonical };
+  const line = encodeRecord(new RecordEnvelope(SCHEMA_VERSION, "run", 0, new NodeStepRecord("a", 1, step as never), AT));
+  expect(line).toContain('"default":0.0,"maximum":1180591620717411303424,"minimum":1.0');
+  const read = decodeRecord(line).record as NodeStepRecord;
+  expect(listingDigest(read.step["tools"] as never)).toBe(digest);
 });
 
 test("a schema-39 log, whose run start names the run that started it, is refused by name and left as it was", () => {

@@ -21,6 +21,7 @@ import { AUTHOR_KINDS, type Author, isAuthorKind } from "../memory/base.ts";
 import { retainFailure } from "../nodes/base.ts";
 import { type FileLock, FileLockError, isLocked, lockFile, syncFolder, VERSION } from "../platform.ts";
 import { checkSeconds, type RecordedBackground } from "../tools/background.ts";
+import type { RecordedTool } from "../tools/function_tools.ts";
 import { isExactly } from "../nodes/contracts.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import {
@@ -43,12 +44,12 @@ import { formatRecordTime as recordTimeText, RECORD_TIME } from "../typesys/temp
 import { isList, isRecord, jsonPart, requireFields, valueRepr, writeAsText } from "../typesys/values.ts";
 
 /** The only run-record schema that this version writes and reads. */
-export const SCHEMA_VERSION = 44;
+export const SCHEMA_VERSION = 45;
 
 /** Older TS schemas, which this version names instead of reporting as unknown. */
 const RETIRED_SCHEMAS: ReadonlySet<number> = new Set([
   10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-  35, 36, 37, 38, 39, 40, 41, 42, 43,
+  35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
 ]);
 
 /** A typed value's wire object `{kind, value}`. */
@@ -163,25 +164,6 @@ export interface FlowSource {
   readonly files: Readonly<Record<string, FlowSourceFile>>;
 }
 
-/**
- * A tool an AGENT of the run grants, or a tool of a group or tool module one grants, as the model
- * is told about it. The run keys a host tool by its record name: a top-level tool's name, or
- * `<group>_<tool>` under the first group holding it; and lists a module's tools under the module's
- * key, each by its export name. A type, not an interface, so it is a `JsonObject` as recorded.
- */
-export type RecordedTool = {
-  /** The tool's own name. */
-  readonly name: string;
-  /** The tool's description. */
-  readonly description: string;
-  /** The tool's parameters, a JSON Schema object. */
-  readonly parameters: Readonly<JsonObject>;
-  /** Whether a resume sends a call to the tool that a crash or a stop cut off again. */
-  readonly resumable: boolean;
-  /** How the tool's calls may run in the background, resolved; `null` for a tool that declares none. */
-  readonly background: RecordedBackground | null;
-};
-
 /** A skill an AGENT of the run grants. A type, not an interface, so it is a `JsonObject` as recorded. */
 export type RecordedSkill = {
   /** When to use the skill. */
@@ -231,7 +213,22 @@ export interface RunStartedFields {
   yianVersion?: string;
   /** Whether a host checks each agent tool call before it runs (`beforeToolCall`); defaults to `false`. */
   gated?: boolean;
+  /** What the flow resolved per agent start when the run began; defaults to none. */
+  perStart?: PerStart;
 }
+
+/**
+ * What a flow resolves per agent start, as `run_started` records it when the run begins: the set
+ * keys its static agents grant, and the names they grant directly or its TOOL nodes call that
+ * were groups bound per start (an MCP server the run opens on first use).
+ */
+export interface PerStart {
+  readonly sets: readonly string[];
+  readonly groups: readonly string[];
+}
+
+/** A run that resolves nothing per agent start. */
+const NO_PER_START: PerStart = Object.freeze({ sets: Object.freeze([]), groups: Object.freeze([]) });
 
 /**
  * Initialize a run from its resolved configuration. Frozen. The run's inputs and system values
@@ -267,6 +264,8 @@ export class RunStartedRecord {
   readonly yianVersion: string;
   /** Whether a host checks each agent tool call before it runs; a resume of a gated run needs one too. */
   readonly gated: boolean;
+  /** The frozen names the flow resolved per agent start when the run began. */
+  readonly perStart: PerStart;
 
   /**
    * JSON fields keep `±Infinity` and read `-0` back as `0`.
@@ -275,13 +274,13 @@ export class RunStartedRecord {
    *   configuration or one agent's configuration isn't a JSON object, `numWorkers` isn't a safe
    *   integer, `defaults` isn't a plain object of `bigint`s, `callTimeLlm` or one of its parts
    *   isn't a plain object, a part of `flow`, `skills`, `tools`, `toolModules` or `yianVersion` has
-   *   the wrong type, or `gated` isn't a boolean.
+   *   the wrong type, `gated` isn't a boolean, or `perStart` or one of its lists has the wrong type.
    * @throws RangeError when the fingerprint isn't 64 lowercase hex digits, `numWorkers` is
    *   negative, a defaults name is empty, `callTimeLlm` has
    *   missing or extra fields, no agent, an empty agent path or a non-JSON value, `flow.files`
    *   lacks `flow.root` or a file its refs name, a name, the flow's root or folder or the version
    *   is empty, a tool's parameters aren't JSON, a tool group names a tool `tools` lacks, a tool
-   *   module lists a tool twice.
+   *   module lists a tool twice, or `perStart` has another key or names one twice or an empty one.
    * @throws TypeCheckError at the bad part's path when the wiring override or the agent
    *   configuration holds NaN or another non-JSON value (see `jsonPart`).
    */
@@ -296,6 +295,7 @@ export class RunStartedRecord {
       toolModules = {},
       yianVersion = VERSION,
       gated = false,
+      perStart = NO_PER_START,
     } = fields;
     this.flowFingerprint = requireSha256(fields.flowFingerprint, "flow_fingerprint");
     const wiring = canonicalCopy(jsonPart(fields.startWiringOverride, [], "mapping"));
@@ -322,8 +322,39 @@ export class RunStartedRecord {
     this.toolModules = validatedToolModules(toolModules);
     this.yianVersion = requireName(yianVersion, "RunStarted yian_version");
     this.gated = wireBool(gated, "RunStarted gated");
+    this.perStart = validatedPerStart(perStart);
     Object.freeze(this);
   }
+}
+
+/**
+ * Return a frozen copy of `perStart`: exactly `sets` and `groups`, each a list of distinct
+ * non-empty names.
+ *
+ * @throws TypeError when it isn't an object, or a list or a name has the wrong type.
+ * @throws RangeError when it has another key, or a list names one twice or an empty one.
+ */
+function validatedPerStart(perStart: unknown): PerStart {
+  const label = "RunStarted per_start";
+  if (!isRecord(perStart)) throw new YianTypeError(`${label} must be a mapping`);
+  const extra = Object.keys(perStart).filter((key) => key !== "sets" && key !== "groups");
+  if (extra.length > 0) throw new YianRangeError(`${label} holds only sets and groups, not ${reprText(extra[0]!)}`);
+  const names = (key: "sets" | "groups"): readonly string[] => {
+    const list = perStart[key];
+    if (!isList(list)) throw new YianTypeError(`${label} ${key} must be a list`);
+    for (const [index, name] of list.entries()) {
+      if (typeof name !== "string") throw new YianTypeError(`${label} ${key}[${index}] must be a string`);
+      if (name === "") throw new YianRangeError(`${label} ${key}[${index}] must be a non-empty string`);
+      if (list.indexOf(name) !== index) throw new YianRangeError(`${label} ${key} names ${reprText(name)} twice`);
+    }
+    return Object.freeze([...(list as string[])]);
+  };
+  return Object.freeze({ sets: names("sets"), groups: names("groups") });
+}
+
+/** Whether `perStart` names nothing, so a `run_started` leaves it out. */
+function noPerStart(perStart: PerStart): boolean {
+  return perStart.sets.length === 0 && perStart.groups.length === 0;
 }
 
 /**
@@ -403,7 +434,7 @@ function validatedToolGroups(
  * @throws RangeError when the name is empty, the parameters aren't JSON, or the background is
  *   out of range (`validatedBackground`).
  */
-function validatedTool(tool: Readonly<Record<string, unknown>>, label: string): RecordedTool {
+export function validatedTool(tool: Readonly<Record<string, unknown>>, label: string): RecordedTool {
   if (!isRecord(tool["parameters"])) throw new YianTypeError(`${label} parameters must be an object`);
   return {
     name: requireName(tool["name"], `${label} name`),
@@ -3345,7 +3376,13 @@ function toolModulesPayload(modules: Readonly<Record<string, readonly RecordedTo
 }
 
 /** The fields of a recorded tool's wire object. */
-const RECORDED_TOOL_FIELDS = ["name", "description", "parameters", "resumable", "background"];
+export const RECORDED_TOOL_FIELDS: readonly string[] = Object.freeze([
+  "name",
+  "description",
+  "parameters",
+  "resumable",
+  "background",
+]);
 
 /** The fields of a recorded tool's background. */
 const RECORDED_BACKGROUND_FIELDS = ["wait_s", "max_wait_s", "time_limit_s", "label", "on_yield"];
@@ -3405,6 +3442,20 @@ function flagFromPayload(payload: JsonObject, field: string, label: string, abse
   return true;
 }
 
+/**
+ * Decode a `run_started` payload's `per_start`, which only a payload naming a set or a group holds.
+ *
+ * @throws RangeError when it names nothing.
+ */
+function perStartFromPayload(payload: JsonObject, label: string): PerStart {
+  if (!Object.hasOwn(payload, "per_start")) return NO_PER_START;
+  const perStart = validatedPerStart(payload["per_start"]);
+  if (noPerStart(perStart)) {
+    throw new YianRangeError(`${label} per_start must name a set or a group; a run with neither leaves it out`);
+  }
+  return perStart;
+}
+
 /** Decode a `run_started` or `run_resumed` payload's `gated` field, which only a gated run's payload holds. */
 function gatedFromPayload(payload: JsonObject, label: string): boolean {
   return flagFromPayload(payload, "gated", label, "a run that isn't gated");
@@ -3412,7 +3463,8 @@ function gatedFromPayload(payload: JsonObject, label: string): boolean {
 
 /**
  * The fields of a `run_started` payload; every `run_started` payload holds each one, `tool_modules`
- * too when the run's agents grant a tool module, and `gated` when a host checks its tool calls.
+ * too when the run's agents grant a tool module, `gated` when a host checks its tool calls, and
+ * `per_start` when the flow resolves a set or a group per agent start.
  */
 const RUN_STARTED_FIELDS = [
   "flow_fingerprint",
@@ -3491,10 +3543,14 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       yian_version: record.yianVersion,
       // Left out unless a host gates the run, like tool_modules.
       ...(record.gated ? { gated: true } : {}),
+      // Left out when it names nothing, like tool_modules.
+      ...(noPerStart(record.perStart)
+        ? {}
+        : { per_start: { sets: [...record.perStart.sets], groups: [...record.perStart.groups] } }),
     }),
     decode: (payload, label) => {
       const modules = Object.hasOwn(payload, "tool_modules");
-      requireFields(payload, presentFields(payload, RUN_STARTED_FIELDS, ["tool_modules", "gated"]), label);
+      requireFields(payload, presentFields(payload, RUN_STARTED_FIELDS, ["tool_modules", "gated", "per_start"]), label);
       // The record's constructor checks the fields cast here (the pool, the agents' configs, the
       // defaults and the call-time agents), so a bad value is named by its entry.
       return new RunStartedRecord({
@@ -3514,6 +3570,7 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         toolModules: modules ? toolModulesFromPayload(payload["tool_modules"], `${label} tool_modules`) : {},
         yianVersion: requireText(payload["yian_version"], `${label} yian_version`),
         gated: gatedFromPayload(payload, label),
+        perStart: perStartFromPayload(payload, label),
       });
     },
   }),

@@ -191,11 +191,11 @@ import {
   NodeSucceededRecord,
   NodeWaitingRecord,
   NodeWokenRecord,
+  type PerStart,
   PoolCommitRecord,
   readRunLog,
   runRecordAt,
   type RecordedSkill,
-  type RecordedTool,
   type RecordEnvelope,
   type RunLog,
   type RunLogEntry,
@@ -243,10 +243,10 @@ import {
 } from "./runtime/state.ts";
 import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
-import { isMcpServer, type McpServer, RunServers } from "./tools/mcp.ts";
+import { isMcpServer, listingId, type McpServer, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
 import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
-import type { FunctionTool } from "./tools/function_tools.ts";
+import type { FunctionTool, RecordedTool } from "./tools/function_tools.ts";
 import {
   checkVisibleNames,
   expandGrants,
@@ -1953,6 +1953,7 @@ async function startRun(
       toolModules: recordedToolModules(flow.compiled, runTools, runDefaults),
       yianVersion: VERSION,
       gated: gate !== null,
+      perStart: perStartNames(flow.compiled, runTools),
     });
 
     // Taken once, so a later directory change can't move the log.
@@ -2049,6 +2050,25 @@ function hostGrants(node: Node, tools: ToolSet): readonly ToolGrant[] {
   const servers = tools.servers;
   const grants = node.grantedTools();
   return servers === null ? grants : grants.filter((grant) => !servers.has(grant.kind === "group" ? grant.group : grant.name));
+}
+
+/**
+ * Return what `flow` resolves per agent start, as `run_started` records it: the MCP servers the run
+ * opens on first use that its agents grant directly or its TOOL nodes call, child flows' too, by
+ * name.
+ */
+function perStartNames(flow: CompiledFlow, tools: ToolSet): PerStart {
+  const servers = tools.servers;
+  const groups = new Set<string>();
+  for (const [, node] of servers === null ? [] : staticNodes(flow)) {
+    for (const grant of node.grantedTools()) {
+      const name = grant.kind === "group" ? grant.group : grant.name;
+      if (servers!.has(name)) groups.add(name);
+    }
+    const call = node.hostToolCall();
+    if (call !== null && servedCall(call, tools)) groups.add(call.group ?? call.toolId);
+  }
+  return { sets: [], groups: [...groups].sort(compareCodeUnits) };
 }
 
 /** Whether a TOOL node's `call` names an MCP server the run opens on first use, which checks it at the call. */
@@ -2459,7 +2479,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       }
       // Skills need no server, so a changed one is refused before any server starts.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
-      runServers = new RunServers(split.servers, runToken(), state.listedServers);
+      runServers = new RunServers(split.servers, runToken(), state.listings);
       claimServers(runServers);
       runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal, (identity = { key, runId: opened.runId }));
       const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
@@ -4651,7 +4671,7 @@ function typeLabel(type: Type | null): string {
 function recordedGrants(
   state: RunState,
   dir: string | null,
-): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "serverSpecs"> {
+): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "listing"> {
   const skills = new Map(
     Object.entries(state.recordedSkills).map(([name, { description, instructions }]) => [
       name,
@@ -4694,9 +4714,12 @@ function recordedGrants(
       const key = moduleKey(path, dir);
       return Object.hasOwn(modules, key) ? modules[key]! : null;
     });
-  const listed = state.listedServers;
-  const serverSpecs = (key: string) => (Object.hasOwn(listed, key) ? listed[key]! : null);
-  return { skills, toolSpecs, moduleSpecs, serverSpecs };
+  const listings = state.listings.tools;
+  const listing = (group: string, source: "mcp" | "host", digest: string) => {
+    const id = listingId(group, source, digest);
+    return Object.hasOwn(listings, id) ? listings[id]! : null;
+  };
+  return { skills, toolSpecs, moduleSpecs, listing };
 }
 
 /**

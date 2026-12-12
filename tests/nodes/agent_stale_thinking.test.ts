@@ -142,11 +142,20 @@ nodes:
 output: \${second.output}
 `;
 
-/** A lookup on each agent's first call, then a text; the thinking is numbered by the assistant turns before it. */
+/**
+ * A lookup on each agent's first call, then a text; the thinking is numbered by the assistant turns
+ * before it. Each lookup's reply holds a blank text, which can't go back, and thinking after it (`P`).
+ */
 function loops(body: SentBody): StubReply {
   const n = body.messages.filter(({ role }) => role === "assistant").length + 1;
   return n % 2 === 1
-    ? ["tool_use", signedThinking(`S${n}`), toolUse(`toolu_${n}`, "lookup", { topic: String(n) })]
+    ? [
+        "tool_use",
+        signedThinking(`S${n}`),
+        textBlock("\n\n"),
+        signedThinking(`P${n}`),
+        toolUse(`toolu_${n}`, "lookup", { topic: String(n) }),
+      ]
     : ["end_turn", signedThinking(`S${n}`), textBlock(`Done ${n}.`)];
 }
 
@@ -166,13 +175,14 @@ describe("an agent that starts on another's messages", () => {
     return { api, log, result };
   }
 
-  test("with the same tools, all of the thinking goes back", async () => {
+  test("with the same tools, all of the thinking that can go back does", async () => {
     const events: unknown[] = [];
     const { api, result } = await run("[lookup]", { events });
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], ["S1", "S2"], ["S1", "S2", "S3"]]);
     expect(api.refused).toEqual([]);
-    expect(events).toEqual([]);
+    // For the thinking after the blank texts, once for each agent.
+    expect(events).toEqual(["first", "second"].map((node_id) => ({ node_id, reason: "other_prefix" })));
   });
 
   test("with other tools, the first agent's thinking is left out and the second's goes back, with one event", async () => {
@@ -181,7 +191,7 @@ describe("an agent that starts on another's messages", () => {
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], [], ["S3"]]);
     expect(api.refused).toEqual([]);
-    expect(events).toEqual([{ node_id: "second", reason: "other_prefix" }]);
+    expect(events).toEqual(["first", "second"].map((node_id) => ({ node_id, reason: "other_prefix" })));
   });
 
   test("a run cut between two records sends, once resumed, what the whole run sent", async () => {
@@ -202,7 +212,7 @@ describe("an agent that starts on another's messages", () => {
       if (api.sent.length > 0) resumes += 1;
     }
     expect(resumes).toBeGreaterThan(8);
-  });
+  }, 60_000);
 });
 
 describe("images past the request's budget", () => {

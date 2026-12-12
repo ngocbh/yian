@@ -277,7 +277,7 @@ const SCENARIOS: Record<string, Scenario> = {
         // The hash of the request's prefix. Were it computed otherwise, histories already recorded
         // would lose their thinking once.
         records: [
-          { signature: "SIG-2", prefix_sha256: "136053240ef74810b2908cc0b9f95526fbbdd32fdffbdc95d4983d888536c332" },
+          { signature: "SIG-2", prefix_sha256: "8e8b1deb0440958ecc15348a035b85ec1a4e13627ac7c48a4a62fd13bb49903c" },
           null,
         ],
       },

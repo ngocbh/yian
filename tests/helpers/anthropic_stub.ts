@@ -44,10 +44,10 @@ export const toolUse = (id: string, name: string, args: object): StubBlock => [
   [{ type: "input_json_delta", partial_json: JSON.stringify(args) }],
 ];
 
-/** A signed `thinking` block, and its signature's delta. */
-export const signedThinking = (signature: string): StubBlock => [
+/** A signed `thinking` block, its text's delta if it shows `thinking`, and its signature's. */
+export const signedThinking = (signature: string, thinking = ""): StubBlock => [
   { type: "thinking", thinking: "", signature: "" },
-  [{ type: "signature_delta", signature }],
+  [...(thinking ? [{ type: "thinking_delta", thinking }] : []), { type: "signature_delta", signature }],
 ];
 
 /** A `redacted_thinking` block holding `data`. */
@@ -82,6 +82,25 @@ export const CHECKED_MODELS = [
 const thinkingId = (block: Block): string | null =>
   block["type"] === "thinking" ? String(block["signature"]) : block["type"] === "redacted_thinking" ? String(block["data"]) : null;
 
+/** The block a reply's stubbed `block` streams, whole, as the API wrote it. */
+function finished([start, deltas]: StubBlock): Block {
+  const block: Block = { ...start };
+  const joined = (key: string) => (deltas as Block[]).map((delta) => delta[key] ?? "").join("");
+  const citations = (deltas as Block[]).filter((delta) => delta["type"] === "citations_delta").map((delta) => delta["citation"]);
+  if (block["type"] === "text") block["text"] = joined("text");
+  if (citations.length > 0) block["citations"] = citations;
+  if (block["type"] === "thinking") block["signature"] = joined("signature");
+  if (block["type"] === "tool_use" && deltas.length > 0) {
+    const json = joined("partial_json");
+    try {
+      block["input"] = JSON.parse(json);
+    } catch {
+      block["input"] = json;
+    }
+  }
+  return block;
+}
+
 /** `content` as its blocks: a string is short for one text block. */
 const blocksOf = (content: unknown): Block[] =>
   typeof content === "string" ? [{ type: "text", text: content }] : ((content ?? []) as Block[]);
@@ -91,15 +110,17 @@ function unmarked(value: unknown): unknown {
   return JSON.parse(JSON.stringify(value), (key, each) => (key === "cache_control" ? undefined : each));
 }
 
-/** What the API reads before message `end` of `body`, less the thinking, which isn't compared as content. */
-function before(body: SentBody, end: number): unknown {
+/**
+ * What the API reads of `body` before message `end`, then `own`, the blocks before a thinking block
+ * in its own message, less the thinking in both, which isn't compared as content.
+ */
+function before(body: SentBody, end: number, own: Block[]): unknown {
+  const compared = (content: unknown) => blocksOf(content).filter((block) => thinkingId(block) === null);
   return unmarked({
     system: blocksOf(body.system),
     tools: body.tools ?? [],
-    messages: body.messages.slice(0, end).map(({ role, content }) => ({
-      role,
-      content: blocksOf(content).filter((block) => thinkingId(block) === null),
-    })),
+    messages: body.messages.slice(0, end).map(({ role, content }) => ({ role, content: compared(content) })),
+    own: compared(own),
   });
 }
 
@@ -114,7 +135,7 @@ export function thinkingIn(body: SentBody): string[] {
  * A stubbed Messages API that gives `replies` in turn, or the reply `replies` returns for each
  * body, and refuses, with the API's 400, a request
  * whose thinking a model with preserved thinking wrote after other `system`, `tools` or messages,
- * or after another thinking block. It also refuses a message with no content, and a tool call
+ * after other blocks of its own message, or after another thinking block. It also refuses a message with no content, and a tool call
  * without its result next.
  */
 export class PreservedThinkingApi {
@@ -156,12 +177,12 @@ export class PreservedThinkingApi {
 
   /** Keep what came before each thinking block of `reply`. */
   #sign(body: SentBody, reply: StubReply): void {
-    const prefix = before(body, body.messages.length);
+    const blocks = (reply.slice(1) as StubBlock[]).map(finished);
     let previous = body.messages.flatMap(({ content }) => blocksOf(content).map(thinkingId)).findLast((id) => id !== null) ?? null;
-    for (const [start, deltas] of reply.slice(1) as StubBlock[]) {
-      const id = thinkingId({ ...start, ...deltas.at(-1), type: (start as Block)["type"] });
+    for (const [j, block] of blocks.entries()) {
+      const id = thinkingId(block);
       if (id === null) continue;
-      this.#written.set(id, { prefix, previous });
+      this.#written.set(id, { prefix: before(body, body.messages.length, blocks.slice(0, j)), previous });
       previous = id;
     }
   }
@@ -184,7 +205,7 @@ export class PreservedThinkingApi {
         const written = this.#written.get(id);
         const moved = written !== undefined && previous !== null && written.previous !== previous;
         previous = id;
-        if (written === undefined || (!moved && isDeepStrictEqual(written.prefix, before(body, i)))) continue;
+        if (written === undefined || (!moved && isDeepStrictEqual(written.prefix, before(body, i, blocks.slice(0, j))))) continue;
         return `messages.${i}.content.${j}: Invalid \`signature\` in \`thinking\` block. The block is bound to a different conversation.`;
       }
     }

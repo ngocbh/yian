@@ -724,7 +724,7 @@ for (const [output, answer, value, format] of [
     // Pinned, so a change to what a request or a thinking record holds shows here.
     expect(chatDigests(log)).toEqual([
       "14dc7ed04f44b32ba17604a240c921ec8a2c8e54d78a79e7498fff512d6f5f6c",
-      "63e077fa9894e5219eeb3d6e1e3833131ec17c0cb43183a44cf33d9ac779ff77",
+      "ae075c7a9d7f33f27f6520c26cd9cc7c90e652d3641eac3b81c50efffaf615c8",
     ]);
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(result.output).toEqual(value);

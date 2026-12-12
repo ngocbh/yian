@@ -1,6 +1,7 @@
 /**
  * Tests for the history thinking `src/llm/protocols/anthropic_messages.ts` leaves out because
- * `system`, `tools` or an earlier message changed since a model with preserved thinking wrote it.
+ * `system`, `tools`, an earlier message or an earlier block of its own message isn't what it was
+ * when a model with preserved thinking wrote it.
  * Each conversation runs through a `RouteModel` on `PreservedThinkingApi`, which makes the
  * documented check itself and refuses a request that fails it.
  */
@@ -28,6 +29,7 @@ import {
   PreservedThinkingApi,
   redactedThinking,
   signedThinking,
+  type StubBlock,
   type StubReply,
   textBlock,
   thinkingIn,
@@ -44,8 +46,12 @@ const SAVE = spec("save");
 const user = (text: string) => new Message({ role: "user", parts: [new TextPart(text)] });
 const system = (text: string) => new Message({ role: "system", parts: [new TextPart(text)] });
 
-/** A reply of signed thinking then text. */
-const said = (signature: string, text = "Fine."): StubReply => ["end_turn", signedThinking(signature), textBlock(text)];
+/** A reply of signed thinking, its text shown, then text. */
+const said = (signature: string, text = "Fine."): StubReply => [
+  "end_turn",
+  signedThinking(signature, "Let me see."),
+  textBlock(text),
+];
 /** A reply of signed thinking then a call to `lookup`. */
 const called = (signature: string, id: string): StubReply => [
   "tool_use",
@@ -154,6 +160,12 @@ describe("an unchanged prefix", () => {
     expect(await chat.ask("Go on.", { tools: [turned] })).toEqual(["S1"]);
   });
 
+  test("the system text as a string or as one block is the same", async () => {
+    const chat = new Conversation(said("S1"), said("S2"));
+    await chat.ask("Hi.");
+    expect(await chat.ask("Go on.", { block: { system: [{ type: "text", text: "Be brief." }] } })).toEqual(["S1"]);
+  });
+
   test("a cache marker that moves keeps the thinking, wherever it sits", async () => {
     // Each block replaces `system` and `tools` whole, so only where the markers sit differs.
     const marked = (inSystem: boolean): JsonObject => {
@@ -220,6 +232,15 @@ describe("changed instructions or tools", () => {
     expect(chat.api.refused).toEqual([]);
   });
 
+  test("thinking that is only redacted is left out too", async () => {
+    const redacted = (data: string): StubReply => ["end_turn", redactedThinking(data), textBlock("Fine.")];
+    const chat = new Conversation(redacted("R1"), redacted("R2"), redacted("R3"));
+    await chat.ask("One.");
+    expect(await chat.ask("Two.")).toEqual(["R1"]);
+    expect(await chat.ask("Three.", { system: "Be thorough." })).toEqual([]);
+    expect(chat.api.refused).toEqual([]);
+  });
+
   test("in an open tool loop the thinking is left out, and the call still goes with its result", async () => {
     const chat = new Conversation(called("S1", "toolu_1"), called("S2", "toolu_2"), said("S3"));
     await chat.ask("Go.");
@@ -260,6 +281,71 @@ describe("a changed earlier message", () => {
   });
 });
 
+describe("a reply whose own blocks don't all go back as written", () => {
+  const call = (id: string) => toolUse(id, "lookup", { x: "a" });
+  const search: StubBlock[] = [
+    [{ type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "q" } }, []],
+    [{ type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [] }, []],
+  ];
+  const cited: StubBlock = [
+    { type: "text", text: "" },
+    [{ type: "text_delta", text: "Found." }, { type: "citations_delta", citation: { type: "page_location" } }],
+  ];
+  const cut: StubBlock = [{ type: "tool_use", id: "toolu_0", name: "lookup", input: {} }, [{ type: "input_json_delta", partial_json: '{"x": ' }]];
+  const replies: [string, StubBlock[]][] = [
+    ["a whitespace text", [textBlock("\n\n")]],
+    ["an empty text", [[{ type: "text", text: "" }, []]]],
+    ["a server tool's blocks", search],
+    ["a text with a citation", [cited]],
+    ["a call whose arguments don't parse", [cut]],
+  ];
+  for (const [name, blocks] of replies) {
+    test(`${name}: the thinking after it never goes back, and the thinking before it does`, async () => {
+      const chat = new Conversation(
+        called("S1", "toolu_1"),
+        ["tool_use", signedThinking("S2"), ...blocks, signedThinking("P2"), redactedThinking("Q2"), call("toolu_2")],
+        said("S3"),
+        said("S4"),
+      );
+      await chat.ask("Go.");
+      await chat.answer();
+      expect(await chat.answer()).toEqual(["S1", "S2"]);
+      expect(chat.reasons).toEqual(["other_prefix"]);
+      expect(await chat.ask("And?")).toEqual(["S1", "S2", "S3"]);
+      expect(chat.api.refused).toEqual([]);
+    });
+  }
+
+  test("text and calls that do go back keep all of the thinking between them", async () => {
+    const chat = new Conversation(
+      ["tool_use", signedThinking("S1"), textBlock("Looking."), signedThinking("P1"), call("toolu_1"), signedThinking("Q1"), call("toolu_2")],
+      said("S2"),
+      said("S3"),
+    );
+    await chat.ask("Go.");
+    expect(await chat.answer()).toEqual(["S1+P1+Q1"]);
+    expect(await chat.ask("And?")).toEqual(["S1+P1+Q1", "S2"]);
+    expect(chat.reasons).toEqual([]);
+    expect(chat.api.refused).toEqual([]);
+  });
+
+  test("a text a flow edits before a thinking block of its own message makes it stale", async () => {
+    const chat = new Conversation(["tool_use", textBlock("Looking."), signedThinking("S1"), call("toolu_1")], said("S2"));
+    await chat.ask("Go.");
+    const { parts, protocol, providerPayload } = chat.history[1]!;
+    chat.history[1] = new Message({ role: "assistant", parts: [new TextPart("Edited."), ...parts.slice(1)], protocol, providerPayload });
+    expect(await chat.answer()).toEqual([]);
+    expect(chat.api.refused).toEqual([]);
+  });
+
+  test("a model without the check gets that thinking too, as before", async () => {
+    const chat = new Conversation(["tool_use", signedThinking("S1"), textBlock("\n\n"), signedThinking("P1"), call("toolu_1")], said("S2"));
+    await chat.ask("Go.");
+    expect(await chat.answer({ model: "claude-opus-5" })).toEqual(["S1+P1"]);
+    expect(chat.reasons).toEqual([]);
+  });
+});
+
 describe("a record without the key", () => {
   /** The same message with each thinking record as it was written before records held the key. */
   function unkeyed(message: Message): Message {
@@ -279,7 +365,7 @@ describe("a record without the key", () => {
     const body = new AnthropicMessages({ model: OPUS, provider: "anthropic" }).buildBody(request);
     expect(body["messages"]).toEqual([
       { role: "user", content: "One." },
-      { role: "assistant", content: [{ type: "thinking", thinking: "", signature: "S1" }, { type: "text", text: "Fine." }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "Let me see.", signature: "S1" }, { type: "text", text: "Fine." }] },
       { role: "user", content: "Two." },
     ]);
   });
@@ -352,11 +438,22 @@ describe("the key a thinking record holds", () => {
   const BODY: JsonObject = {
     model: OPUS,
     system: [{ type: "text", text: "Be brief." }],
-    tools: [{ name: "lookup", description: "Look up.", input_schema: { type: "object", properties: {} } }],
+    tools: [
+      { name: "lookup", description: "Look up.", input_schema: { type: "object", properties: {} } },
+      { name: "save", description: "Save.", input_schema: { type: "object", properties: {} } },
+    ],
     messages: [
       { role: "user", content: "Go." },
       { role: "assistant", content: [{ type: "text", text: "Looking." }, { type: "tool_use", id: "t", name: "lookup", input: {} }] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: [{ type: "text", text: "found" }] }] },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "t", content: [{ type: "text", text: "found" }], is_error: false },
+          { type: "text", text: "First." },
+          { type: "text", text: "Second." },
+        ],
+      },
+      { role: "system", content: "Be kind." },
     ],
   };
   const REPLY: StubReply = ["end_turn", signedThinking("S1"), redactedThinking("R1"), textBlock("Fine.")];
@@ -399,6 +496,8 @@ describe("the key a thinking record holds", () => {
   const MARKER = { type: "ephemeral", ttl: "1h" };
 
   const same: [string, (body: Record<string, any>) => void][] = [
+    ["the system text as a string", (body) => (body["system"] = "Be brief.")],
+    ["a message's text as one block", (body) => (body["messages"][0].content = [{ type: "text", text: "Go." }])],
     ["a marker on the body", (body) => (body["cache_control"] = MARKER)],
     ["a marker on a system block", (body) => (body["system"][0].cache_control = MARKER)],
     ["a marker on a tool", (body) => (body["tools"][0].cache_control = MARKER)],
@@ -406,6 +505,7 @@ describe("the key a thinking record holds", () => {
     ["a marker inside a tool result", (body) => (body["messages"][2].content[0].content[0].cache_control = MARKER)],
     ["the keys in another order", (body) => (body["tools"][0] = Object.fromEntries(Object.entries(body["tools"][0]).reverse()))],
     ["history thinking", (body) => body["messages"][1].content.unshift({ type: "thinking", thinking: "", signature: "S0" })],
+    ["history thinking with its text", (body) => body["messages"][1].content.unshift({ type: "thinking", thinking: "Hm.", signature: "S0" })],
     ["redacted history thinking", (body) => body["messages"][1].content.unshift({ type: "redacted_thinking", data: "R0" })],
     ["another setting", (body) => (body["tool_choice"] = { type: "none" })],
     ["another model", (body) => (body["model"] = "claude-sonnet-5-5")],
@@ -416,19 +516,51 @@ describe("the key a thinking record holds", () => {
 
   const different: [string, (body: Record<string, any>) => void][] = [
     ["another system text", (body) => (body["system"][0].text = "Be thorough.")],
+    ["a space at the end of the system text", (body) => (body["system"][0].text += " ")],
+    ["a system string that starts with a line break", (body) => (body["system"] = "\nBe brief.")],
     ["no system text", (body) => delete body["system"]],
     ["no tools", (body) => delete body["tools"]],
+    ["the tools in another order", (body) => body["tools"].reverse()],
+    ["a strict tool", (body) => (body["tools"][0].strict = true)],
     ["a tool's parameter named cache_control", (body) => (body["tools"][0].input_schema.properties.cache_control = MARKER)],
     ["a call's argument named cache_control", (body) => (body["messages"][1].content[1].input.cache_control = MARKER)],
     ["another earlier message", (body) => (body["messages"][0].content = "Stop.")],
     ["another role", (body) => (body["messages"][0].role = "system")],
+    ["another assistant text", (body) => (body["messages"][1].content[0].text = "Searching.")],
+    ["a message's blocks in another order", (body) => body["messages"][1].content.reverse()],
+    ["another call id", (body) => (body["messages"][1].content[1].id = "u")],
+    ["another tool result", (body) => (body["messages"][2].content[0].content[0].text = "[cleared]")],
+    ["another result id", (body) => (body["messages"][2].content[0].tool_use_id = "u")],
+    ["a result turned into an error", (body) => (body["messages"][2].content[0].is_error = true)],
+    ["two texts joined into one", (body) => body["messages"][2].content.splice(1, 2, { type: "text", text: "First.\nSecond." })],
+    ["a message split in two", (body) => body["messages"].splice(3, 0, { role: "user", content: body["messages"][2].content.splice(1) })],
+    ["another system message", (body) => (body["messages"][3].content = "Be harsh.")],
     ["one message fewer", (body) => body["messages"].pop()],
   ];
   test.each(different)("it differs with %s", async (_, change) => {
     expect(await key(changed(change))).not.toBe((await key(BODY))!);
   });
 
-  test("a key that isn't a string makes the record malformed, like any field that can't be read", () => {
+  test("thinking later in a reply holds the hash of the blocks before it too", async () => {
+    const [first, , second, third] = await records(BODY, [
+      "end_turn",
+      signedThinking("S1"),
+      textBlock("Fine."),
+      signedThinking("S2"),
+      redactedThinking("R2"),
+      textBlock("Done."),
+    ]);
+    expect(second!["prefix_sha256"]).not.toBe(first!["prefix_sha256"]!);
+    expect(third!["prefix_sha256"]).toBe(second!["prefix_sha256"]!);
+  });
+
+  test("thinking after a block that doesn't go back as written holds its signature and a null hash", async () => {
+    const [first, , second] = await records(BODY, ["end_turn", signedThinking("S1"), textBlock(" "), signedThinking("S2"), textBlock("Done.")]);
+    expect(first!["prefix_sha256"]).toEqual(expect.any(String));
+    expect(second).toMatchObject({ signature: "S2", prefix_sha256: null });
+  });
+
+  test("a key that is neither a string nor null makes the record malformed, like any field that can't be read", () => {
     const envelope = { kind: "anthropic_messages", v: 1n, provider: "anthropic", model: OPUS };
     const sent = (record: JsonObject): [JsonValue, ReplayDegradedReason[]] => {
       const reasons: ReplayDegradedReason[] = [];

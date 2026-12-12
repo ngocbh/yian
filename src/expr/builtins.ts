@@ -781,7 +781,10 @@ function abs(x: Value): bigint | number {
 }
 registerTemplateFn("abs", { params: [{ name: "x" }], call: abs });
 
-/** Return the length of text (code points) or of a list (items). */
+/**
+ * Return the length of text (code points) or of a list (items). A dict-typed operand reaches it as
+ * the list of its keys (`takesDictKeys`); a record here fails.
+ */
 function len(value: Value): bigint {
   rejectNull("len", value, "[]");
   if (typeof value === "string") return BigInt([...value].length);
@@ -1086,6 +1089,8 @@ interface Takes {
   readonly items?: ReadonlySet<string>;
   /** Whether a null leaves the parameter out. */
   readonly omittable?: boolean;
+  /** Whether it takes a dict-typed operand too (`isDictOperand`), as the list of its keys. */
+  readonly dicts?: boolean;
   /** The kinds as a message names them. */
   readonly label: string;
 }
@@ -1106,7 +1111,7 @@ const TAKES: Readonly<Record<string, readonly Takes[]>> = {
   join: [LIST, TEXT],
   upper: [TEXT],
   lower: [TEXT],
-  len: [{ kinds: new Set(["str", "list"]), label: "str or list" }],
+  len: [{ kinds: new Set(["str", "list"]), dicts: true, label: "str or list" }],
   startswith: [TEXT, TEXT],
   endswith: [TEXT, TEXT],
   split: [TEXT, OPTIONAL_TEXT],
@@ -1142,12 +1147,15 @@ const TAKES: Readonly<Record<string, readonly Takes[]>> = {
  * never be taken, else `null`: its value is only ever null where the parameter needs one, or
  * never of a kind the parameter takes (a list's items included, for `min`, `max` and `sum`). A
  * type that may hold a value the parameter takes is left to the call.
+ *
+ * @param dictOperand Whether the argument is a dict-typed operand (`isDictOperand`), which `len`
+ *   takes; a dict that is no such operand is a record to every builtin.
  */
-export function builtinArgumentError(name: string, index: number, typ: Type): string | null {
+export function builtinArgumentError(name: string, index: number, typ: Type, dictOperand = false): string | null {
   const shipped = SHIPPED.get(TEMPLATE_FNS.get(name));
   const takes = shipped === undefined ? undefined : TAKES[shipped.name]?.[index];
   const kinds = valueKinds(typ);
-  if (takes === undefined || kinds === null) return null;
+  if (takes === undefined || kinds === null || (dictOperand && takes.dicts === true)) return null;
   const param = index === 0 ? "" : ` for ${TEMPLATE_FNS.get(name)!.params[index]!.name}`;
   const refused = `${name}() takes ${takes.label}${param}, got `;
   if (kinds.size === 0) return takes.omittable ? null : `${refused}null`;
@@ -1160,6 +1168,16 @@ export function builtinArgumentError(name: string, index: number, typ: Type): st
     return refused + canonicalTypeLabel(typ);
   }
   return null;
+}
+
+/**
+ * Return whether parameter `index` of builtin `fn` takes a dict-typed operand (`isDictOperand`) as
+ * the list of its keys, as the shipped `len` does, so `len(d)` counts them; a host's function never
+ * does.
+ */
+export function takesDictKeys(fn: TemplateFn, index: number): boolean {
+  const shipped = SHIPPED.get(fn);
+  return shipped !== undefined && TAKES[shipped.name]?.[index]?.dicts === true;
 }
 
 /**

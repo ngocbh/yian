@@ -15,8 +15,9 @@
  * `builtinFieldErrors` rejects a field read on a builtin whose result type is known
  * (`upper(x).f` reads a field of text), the same way, and `builtinArgumentErrors` an argument of a
  * kind the builtin never takes (`upper(n)` with `n` an int), and `subscriptErrors` a subscript of a
- * value that is no list or text (`r[0]` of a record), and `fieldReadErrors` a field read after a
- * subscript or parentheses that the base's type rules out (`xs[0].k` of a list of texts).
+ * value that is no list or text (`r[0]` of a record) or a dict's key that is never text (`d[0]`,
+ * `0 in d`), and `fieldReadErrors` a field read after a subscript or parentheses that the base's
+ * type rules out (`xs[0].k` of a list of texts).
  *
  * Given the types of the references an expression reads, a positional argument or a keyword field
  * whose inferred type is disjoint from the declared one is an error too. A narrower or unproven
@@ -33,13 +34,16 @@ import {
   bindArguments,
   builtinArgumentError,
   builtinResultType,
+  takesDictKeys,
   TEMPLATE_FNS,
   valueKinds,
 } from "../../expr/builtins.ts";
 import {
   argumentTypes,
   constructorShapeError,
+  elementType,
   inferExprType,
+  isNamedOperand,
   ISINSTANCE,
   splitReference,
   stepsText,
@@ -49,9 +53,18 @@ import {
 import { callSuffixOf, type ExprNode, iterSubtreesTopdown, Token, Tree } from "../../expr/grammar.ts";
 import { outputContractFieldError, ValueContract } from "../../nodes/contracts.ts";
 import type { RefExpr, TypeRegistry } from "../../typesys/types.ts";
-import { canonicalTypeLabel, isInboxType, isMemoryType, type Type, ValueKind } from "../../typesys/values.ts";
+import { poolRootLength } from "../../typesys/pool.ts";
+import {
+  canonicalTypeLabel,
+  isDictType,
+  isInboxType,
+  isMemoryType,
+  type Type,
+  ValueKind,
+} from "../../typesys/values.ts";
 import { constructorTypeFn } from "../helpers/isinstance_types.ts";
-import { literalType, type TypeFn } from "../../compile/output_contracts.ts";
+import { directReferenceParts, literalType, type TypeFn } from "../../compile/output_contracts.ts";
+import { typeItAdvice } from "./field_reads.ts";
 
 /** Resolves a reference path to its proven type, or `null` when it is unknown. */
 export type RefType = (path: string) => Type | null;
@@ -143,27 +156,31 @@ export function builtinFieldErrors(
 /**
  * Return why each call to a shipped builtin in one expression can never succeed: an argument
  * whose type the parameter never takes (`builtinArgumentError`), such as `upper(n)` with `n` an
- * int, or a literal `null` where a value is needed. An argument of unknown type is left to the
+ * int, or a literal `null` where a value is needed. `len` takes a dict-typed operand, but not a
+ * value only narrowed to a dict (`narrowedDictError`). An argument of unknown type is left to the
  * call.
  *
  * @param tree A parsed `${...}` interior or condition.
- * @param refType Resolves a reference path to its proven type; `null` (the default) types only
- *   literals and what they build.
+ * @param refType Resolves a reference path to its proven type, as narrowed at the site; `null` (the
+ *   default) types only literals and what they build.
  * @param typeFn Resolves a constructor name to its type; `null` (the default) leaves them unknown.
+ * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
+ *   what is a dict (default `refType`).
  * @returns One message per argument, in source order.
  */
 export function builtinArgumentErrors(
   tree: ExprNode,
   refType: RefType | null = null,
   typeFn: TypeFn | null = null,
+  declared: RefType | null = refType,
 ): string[] {
-  if (!(tree instanceof Tree)) return [];
   const errors: string[] = [];
-  for (const node of iterSubtreesTopdown(tree)) {
+  const typing = siteTyping(refType, declared, typeFn);
+  visitScoped(tree, typing, (node, scope) => {
     const callSuffix = node.data === "refcall" ? callSuffixOf(node) : undefined;
     const name = String(node.children[0]);
     const fn = TEMPLATE_FNS.get(name);
-    if (callSuffix === undefined || fn === undefined) continue;
+    if (callSuffix === undefined || fn === undefined) return;
     const args = callSuffix.children as Tree[];
     const positional = args.filter((arg) => arg.children.length === 1).map((arg) => arg.children[0]!);
     const keywords = new Map(
@@ -171,57 +188,188 @@ export function builtinArgumentErrors(
     );
     // A call that doesn't bind is reported by `checkCalls`.
     const bound = bindArguments(fn, positional, keywords);
-    if (typeof bound === "string") continue;
+    if (typeof bound === "string") return;
     bound.forEach((arg, index) => {
       if (!(arg instanceof Tree || arg instanceof Token)) return;
-      const typ = argumentType(arg, refType, typeFn ?? (() => null));
-      const error = typ === null ? null : builtinArgumentError(name, index, typ);
+      const typ = typing.typeOf(arg, scope);
+      if (typ === null) return;
+      const dict = typing.dictOf(arg, scope) !== null;
+      const narrowedOnly = !dict && takesDictKeys(fn, index) ? narrowedDictError(arg, typ, scope) : null;
+      const error = narrowedOnly ?? builtinArgumentError(name, index, typ, dict);
       if (error !== null) errors.push(error);
     });
-  }
+  });
   return errors;
 }
 
 /**
  * Return why each subscript in one expression can never succeed: a base whose type is never a
  * list or a text (a record keeps its fields, read with a dot), or an index or slice bound whose
- * type is never an int. A part of unknown type is left to the evaluation.
+ * type is never an int. A dict-typed operand (`isDictOperand`, by its declared type) takes a key
+ * instead, in `d[key]` and `key in d`, so a key whose type is never text is refused, and so is a
+ * slice. A value only narrowed to a dict (`narrowedDictError`), or a dict not read by name, takes
+ * no key. A part of unknown type is left to the evaluation.
  *
  * @param tree A parsed `${...}` interior or condition.
- * @param refType Resolves a reference path to its proven type; `null` (the default) types only
- *   literals and what they build.
+ * @param refType Resolves a reference path to its proven type, as narrowed at the site; `null` (the
+ *   default) types only literals and what they build.
  * @param typeFn Resolves a constructor name to its type; `null` (the default) leaves them unknown.
+ * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
+ *   what is a dict (default `refType`).
  * @returns One message per problem, in source order.
  */
 export function subscriptErrors(
   tree: ExprNode,
   refType: RefType | null = null,
   typeFn: TypeFn | null = null,
+  declared: RefType | null = refType,
 ): string[] {
-  if (!(tree instanceof Tree)) return [];
   const errors: string[] = [];
-  const kindsOf = (node: ExprNode) => {
-    if (node instanceof Tree && node.data === "omitted") return null;
-    const typ = argumentType(node, refType, typeFn ?? (() => null));
-    return typ === null ? null : { kinds: valueKinds(typ), label: canonicalTypeLabel(typ) };
-  };
-  for (const node of iterSubtreesTopdown(tree)) {
-    if (node.data !== "subscript") continue;
-    const [base, part] = node.children as [ExprNode, Tree];
-    const doing = part.data === "index" ? "indexing" : "slicing";
-    const baseKinds = kindsOf(base);
-    if (baseKinds?.kinds && baseKinds.kinds.size > 0 && !baseKinds.kinds.has("list") && !baseKinds.kinds.has("str")) {
-      const hint = baseKinds.kinds.has("record") ? "; read a record's field with a dot, as in `r.name`" : "";
-      errors.push(`${doing} takes a list or text, got ${baseKinds.label}${hint}`);
+  const typing = siteTyping(refType, declared, typeFn);
+  visitScoped(tree, typing, (node, scope) => {
+    const kindsOf = (part: ExprNode) => {
+      if (part instanceof Tree && part.data === "omitted") return null;
+      const typ = typing.typeOf(part, scope);
+      return typ === null ? null : { kinds: valueKinds(typ), label: canonicalTypeLabel(typ) };
+    };
+    const keyError = (key: ExprNode) => {
+      const found = kindsOf(key);
+      if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("str")) {
+        errors.push(`a dict's keys are text; got ${found.label}`);
+      }
+    };
+    if ((node.data === "compare_in" || node.data === "compare_notin") && typing.dictOf(node.children[2]!, scope)) {
+      keyError(node.children[0]!);
     }
+    if (node.data !== "subscript") return;
+    const [base, part] = node.children as [ExprNode, Tree];
+    const index = part.data === "index";
+    const dict = typing.dictOf(base, scope);
+    if (dict !== null) {
+      if (index) keyError(part.children[0]!);
+      else errors.push(`slicing takes a list or text, got ${canonicalTypeLabel(dict)}`);
+      return;
+    }
+    const baseType = typing.typeOf(base, scope);
+    const narrowedOnly = index ? narrowedDictError(base, baseType, scope) : null;
+    if (narrowedOnly !== null) {
+      errors.push(narrowedOnly);
+      return;
+    }
+    const baseKinds = baseType === null ? null : valueKinds(baseType);
+    if (baseKinds && baseKinds.size > 0 && !baseKinds.has("list") && !baseKinds.has("str")) {
+      // A dict here isn't read by name, so it takes no key; a record keeps its fields.
+      let hint = baseKinds.has("record") ? "; read a record's field with a dot, as in `r.name`" : "";
+      if (isDictType(baseType)) hint = index ? '; read it by name, as in `d.x["a"]`' : "";
+      const label = canonicalTypeLabel(baseType!);
+      errors.push(`${index ? "indexing" : "slicing"} takes a list or text, got ${label}${hint}`);
+      if (isDictType(baseType)) return;
+    }
+    // Until a condition is typed here, a reference in one may be a dict, keyed by text.
+    const mayBeDict = index && refType === null && isNamedOperand(base);
     for (const bound of part.children) {
       const found = kindsOf(bound);
+      if (mayBeDict && found?.kinds?.has("str")) continue;
       if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("int") && !found.kinds.has("bool")) {
-        errors.push(`${part.data === "index" ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
+        errors.push(`${index ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
       }
     }
-  }
+  });
   return errors;
+}
+
+/** The comprehension variables in scope at a node, by name: each one's type, and the list it iterates. */
+interface Scope {
+  /** The element type of each one's list, as narrowed at the site. */
+  readonly vars: ReadonlyMap<string, Type | null>;
+  /** The same, from the declared types, as run time types it. */
+  readonly declared: ReadonlyMap<string, Type | null>;
+  readonly iterables: ReadonlyMap<string, ExprNode>;
+}
+
+const NO_VARS: Scope = { vars: new Map(), declared: new Map(), iterables: new Map() };
+
+/** How a site types an expression's parts in a scope: as narrowed there, and as declared. */
+interface Typing {
+  typeOf(node: ExprNode, scope: Scope): Type | null;
+  declaredOf(node: ExprNode, scope: Scope): Type | null;
+  /**
+   * The declared dict type of a dict-typed operand (`isDictOperand`), else `null`. Run time knows
+   * only the declared types, so narrowing never makes a value a dict, nor a dict a record.
+   */
+  dictOf(node: ExprNode, scope: Scope): Type | null;
+}
+
+/** The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared. */
+function siteTyping(refType: RefType | null, declared: RefType | null, typeFn: TypeFn | null): Typing {
+  const fn = typeFn ?? (() => null);
+  const declaredOf = (node: ExprNode, scope: Scope) =>
+    declared === null ? null : inferExprType(node, declared, fn, scope.declared);
+  return {
+    typeOf: (node, scope) => argumentType(node, refType, fn, scope.vars),
+    declaredOf,
+    dictOf: (node, scope) => {
+      const typ = isNamedOperand(node) ? declaredOf(node, scope) : null;
+      return isDictType(typ) ? typ : null;
+    },
+  };
+}
+
+/**
+ * Call `visit` on each subtree of `tree` top down, with the comprehension variables in scope there,
+ * as `inferExprType` scopes them: a `for` binds its variable to the element type of its list, read
+ * in the scope before it.
+ */
+function visitScoped(
+  tree: ExprNode,
+  typing: Typing,
+  visit: (node: Tree, scope: Scope) => void,
+  scope: Scope = NO_VARS,
+): void {
+  if (!(tree instanceof Tree)) return;
+  visit(tree, scope);
+  if (tree.data !== "list_comp") {
+    for (const child of tree.children) visitScoped(child, typing, visit, scope);
+    return;
+  }
+  for (const clause of tree.children.slice(1) as Tree[]) {
+    if (clause.data === "comp_if") {
+      visitScoped(clause.children[0]!, typing, visit, scope);
+      continue;
+    }
+    const [target, iterable] = clause.children as [Token, ExprNode];
+    visitScoped(iterable, typing, visit, scope);
+    const name = String(target);
+    scope = {
+      vars: new Map(scope.vars).set(name, elementType(typing.typeOf(iterable, scope))),
+      declared: new Map(scope.declared).set(name, elementType(typing.declaredOf(iterable, scope))),
+      iterables: new Map(scope.iterables).set(name, iterable),
+    };
+  }
+  visitScoped(tree.children[0]!, typing, visit, scope);
+}
+
+/**
+ * Return why `node`, a reference or comprehension variable `narrowed` to a dict but not declared
+ * one, takes no key or `len`: run time reads it as a record. `null` for any other operand.
+ */
+function narrowedDictError(node: ExprNode, narrowed: Type | null, scope: Scope): string | null {
+  if (!isNamedOperand(node) || !isDictType(narrowed)) return null;
+  const label = canonicalTypeLabel(narrowed.replace({ nullable: false }));
+  const text = subscriptText(node);
+  const { head, steps } = splitReference(node as Tree);
+  let advice: string;
+  if ((node as Tree).data === "comp_var" || text === "item") {
+    // A comprehension variable, or a MAP's `item`, is typed by the list it iterates.
+    const list = scope.iterables.get(head);
+    const parts = list === undefined ? null : directReferenceParts(list);
+    const iterable = parts && { path: parts.join("."), atRoot: poolRootLength(parts) === parts.length };
+    advice = typeItAdvice(text, label, false, { variable: steps.length === 0, iterable });
+  } else {
+    const names = [head, ...steps.map((step) => step.name)];
+    advice = typeItAdvice(text, label, poolRootLength(names) === names.length, { variable: false, iterable: null });
+  }
+  return `${text} is only narrowed to ${label}, and only a value declared a dict takes a key or len as one; ${advice}`;
 }
 
 /**
@@ -335,8 +483,16 @@ function recordErrors(
   return errors;
 }
 
-/** Infer one argument's type; a literal has its exact type, so a wrong one is disjoint. */
-function argumentType(arg: ExprNode, refType: RefType | null, typeFn: TypeFn): Type | null {
+/**
+ * Infer one argument's type, with the comprehension variables `vars` in scope; a literal has its
+ * exact type, so a wrong one is disjoint.
+ */
+function argumentType(
+  arg: ExprNode,
+  refType: RefType | null,
+  typeFn: TypeFn,
+  vars: ReadonlyMap<string, Type | null> = new Map(),
+): Type | null {
   // `INF` and `NULL` tokens are inferred like any other expression.
   if (arg instanceof Token && (arg.type === "STRING" || arg.type === "NUMBER" || arg.type === "BOOL")) {
     const text = arg.value;
@@ -347,7 +503,7 @@ function argumentType(arg: ExprNode, refType: RefType | null, typeFn: TypeFn): T
     else value = text.toLowerCase() === "true";
     return literalType(value);
   }
-  return inferExprType(arg, refType ?? (() => null), typeFn);
+  return inferExprType(arg, refType ?? (() => null), typeFn, vars);
 }
 
 /** Return the member names a union typedef lists, or `[]` when they aren't all names. */

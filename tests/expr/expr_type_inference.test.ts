@@ -208,6 +208,25 @@ test.each<[string, Type]>([
 });
 
 test.each<[string, Type | null]>([
+  ['m["k"]', Type.scalar(ValueKind.INTEGER).replace({ nullable: true })],
+  ['om["k"]', Type.scalar(ValueKind.INTEGER).replace({ nullable: true })],
+  ['[d["k"] for d in ds]', listOf(Type.scalar(ValueKind.INTEGER).replace({ nullable: true }))],
+  // Only a reference or a comprehension variable is read as a dict; a slice of one is untyped.
+  ['(m if c else m)["k"]', null],
+  ["m[0:1]", null],
+])("a dict's key subscript %s", (source, want) => {
+  const INT = Type.scalar(ValueKind.INTEGER);
+  const types: Record<string, Type> = {
+    m: dictType(INT),
+    om: dictType(INT).replace({ nullable: true }),
+    ds: listOf(dictType(INT)),
+  };
+  const got = inferExprType(parseExpr(source), (path) => types[path] ?? null);
+  if (want === null) expect(got).toBeNull();
+  else expect(typeEquals(got!, want)).toBe(true);
+});
+
+test.each<[string, Type | null]>([
   ["1 if c else 2", Type.scalar(ValueKind.INTEGER)],
   ["s if c else 'x'", Type.scalar(ValueKind.STRING)],
   ["s if c else null", Type.scalar(ValueKind.STRING).replace({ nullable: true })],

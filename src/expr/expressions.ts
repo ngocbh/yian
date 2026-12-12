@@ -54,6 +54,7 @@ import {
   overTextChars,
   kindName,
   roundQuotient,
+  takesDictKeys,
   TEMPLATE_FNS,
   type TemplateFn,
   textOverCap,
@@ -197,6 +198,23 @@ export function declaredAt(typ: Type | null, names: readonly string[]): Type | n
     return new Type({ kind: ValueKind.OBJECT, members: members });
   }
   return joinedType(members);
+}
+
+/**
+ * Whether `node` is a dict-typed operand, which `d[key]`, `key in d` and `len(d)` read as a dict: a
+ * reference or a comprehension variable whose type (`typeOf`) is a dict, or `Optional` of one. Load
+ * and run time both decide by this rule from the declared types, the only ones run time has, so
+ * narrowing never makes a value a dict, nor a dict a record. Any other operand, such as a call's
+ * result or a conditional, keeps a record's rules, so a record evaluates as it always has.
+ */
+export function isDictOperand(node: ExprNode, typeOf: (node: ExprNode) => Type | null): boolean {
+  return isNamedOperand(node) && isDictType(typeOf(node));
+}
+
+/** Whether `node` is a reference or a comprehension variable, the operands that may be dict-typed. */
+export function isNamedOperand(node: ExprNode): boolean {
+  if (!(node instanceof Tree)) return false;
+  return node.data === "comp_var" || (node.data === "refcall" && callSuffixOf(node) === undefined);
 }
 
 /** The `DeclaredTypes` of a record scope: a local's type from `types`, then its fields (`declaredAt`). */
@@ -1048,8 +1066,11 @@ class EvalExpr {
    * so `${xs[1:] :- []}` falls back, and its bounds aren't read; a null base's miss is named
    * `base[...]`, with a non-literal, non-variable base as `(...)`.
    *
+   * `d[key]` on a dict-typed operand (`isDictOperand`) reads the dict's own key `key` (`fieldOf`), or
+   * null when the dict doesn't hold it, as `d.k` does, so `d["constructor"]` is null.
+   *
    * @throws {ExpressionError} If an index or a bound is null or not an int (a bool counts as 0
-   *   or 1), or the base is not a list or a text.
+   *   or 1), a dict's key is not text, or the base is not a list or a text.
    */
   subscript(node: Tree): Walked {
     const [baseNode, part] = node.children as [ExprNode, Tree];
@@ -1057,6 +1078,11 @@ class EvalExpr {
     // A miss before the bounds are read, so `xs[n:] :- []` falls back whatever the bounds are.
     if (base === MISSING) return MISSING;
     if (base === null) return this.missAt(`${sliceBaseText(baseNode)}[...]`);
+    if (isRecord(base) && part.data === "index" && this.isDictOperand(baseNode)) {
+      const key = this.orNull(this.walk(part.children[0]!));
+      if (typeof key !== "string") throw new ExpressionError(`a dict's keys are text; got ${kindName(key)}`);
+      return fieldOf(base, key)[1];
+    }
     if (!Array.isArray(base) && typeof base !== "string") {
       throw subscriptKindError(part.data === "index" ? "indexing" : "slicing", base);
     }
@@ -1176,6 +1202,11 @@ class EvalExpr {
     const typeFn = (name: string): Type | null => this.#types?.get(name) ?? null;
     const vars = new Map([...this.#vars].map(([name, binding]): [string, Type | null] => [name, binding.type]));
     return inferExprType(node, refType, typeFn, vars);
+  }
+
+  /** Whether `node` is a dict-typed operand (`isDictOperand`) by its declared type. */
+  isDictOperand(node: ExprNode): boolean {
+    return isDictOperand(node, (operand) => this.declaredType(operand));
   }
 
   /**
@@ -1312,7 +1343,8 @@ class EvalExpr {
    * The arguments are evaluated in source order (a keyword argument carries a leading `NAME`),
    * bound to the builtin's parameters with `bindArguments`, and passed in parameter order. A
    * shipped builtin's result is taken as it is (`isShipped`); a host function's is read as a host
-   * value: a top-level `undefined` is `null`, anything else goes through `fromHost`.
+   * value: a top-level `undefined` is `null`, anything else goes through `fromHost`. A builtin that
+   * takes a dict (`takesDictKeys`), as `len` does, gets a dict-typed operand as the list of its keys.
    *
    * @throws {ExpressionError} If `callee` is no builtin, or the call fails: arguments that don't
    *   bind, an error the builtin throws, a result that is no yian value, or an int result over
@@ -1333,6 +1365,14 @@ class EvalExpr {
       new ExpressionError(`expression function ${reprText(callee)} failed: ${message}`, options);
     const bound = bindArguments(fn, positional, keywords);
     if (typeof bound === "string") throw failed(bound);
+    // Only a dict-typed operand is a dict, so a record's `len` still fails. The first argument is
+    // the first positional one, or the keyword for the first parameter.
+    if (takesDictKeys(fn, 0) && isRecord(bound[0])) {
+      const first = (callSuffix.children as Tree[]).find(
+        (arg) => arg.children.length === 1 || String(arg.children[0]) === fn.params[0]!.name,
+      )!;
+      if (this.isDictOperand(first.children.at(-1)!)) bound[0] = Object.keys(bound[0]);
+    }
     let result: Value;
     try {
       const returned = fn.call(...bound);
@@ -1495,7 +1535,8 @@ export interface EvalOptions {
  * `item`-scoped), arithmetic and comparisons over values (so text + text and list + list
  * concatenate), boolean combinators, list literals, indexes and slices of lists and texts
  * (`xs[i]`, `xs[a:b]`; a subscript of a miss or `null` is a miss, and so is an index out of range
- * for `|`, `:-` and `:?`, though an error anywhere else), list comprehensions (a `null` item is
+ * for `|`, `:-` and `:?`, though an error anywhere else), a dict's keys (`d["key"]`, null when
+ * absent, on a dict-typed operand: `isDictOperand`), list comprehensions (a `null` item is
  * returned as is), and coalesce / default / required. The operators follow the TS
  * number model: an int is a `bigint` at any size, a bool counts as 0 or 1, `/` always gives a
  * float, and a float result is IEEE's (`Infinity` is a value, NaN an error).
@@ -1540,9 +1581,9 @@ export interface EvalOptions {
  *   ordering over operand kinds the operator doesn't take (`null` included), a zero divisor, a NaN
  *   result, an int an operator or a builtin gives over `YIAN_MAX_INT_DIGITS` digits or too large
  *   for the runtime, more comprehension items than `YIAN_MAX_COMPREHENSION_ITEMS`, a subscript of
- *   anything but a list or a text, or with an index or bound that is null or not an int, an index
- *   out of range outside `|`, `:-` and `:?`, a comprehension over anything but a list (`null` or a
- *   miss included), or a strict-mode miss.
+ *   anything but a list, a text or a dict-typed operand, or with an index or bound that is null or
+ *   not an int, a dict's key that is not text, an index out of range outside `|`, `:-` and `:?`,
+ *   a comprehension over anything but a list (`null` or a miss included), or a strict-mode miss.
  */
 export function evalExpr(
   tree: ExprNode,
@@ -1588,6 +1629,7 @@ const BOOLEAN_NODES: ReadonlySet<string> = new Set([
  * - `xs[i]`: the item type of `xs`'s list type, `Optional` when `xs` may be null; `s[i]` and
  *   `s[a:b]` of a text: `str`, an index `Optional` as for a list;
  * - `xs[a:b]`: `xs`'s list type, non-null;
+ * - `d[k]` of a dict-typed operand (`isDictOperand`): `Optional` of its value type;
  * - `x.k` after a subscript or parentheses: typed through `x`'s type, as a call's result is;
  * - `[e for ...]`: `list` of `e`'s type in its scope;
  * - a list literal: `list` of its items joined.
@@ -1684,6 +1726,8 @@ export function inferExprType(
       const typ = infer(tree.children[0]!);
       if (typ === null) return null;
       const index = (tree.children[1] as Tree).data === "index";
+      // A dict-typed operand's key may be absent, so it reads `Optional(V)`, as `d.k` does.
+      if (index && isDictOperand(tree.children[0]!, () => typ)) return typ.element!.replace({ nullable: true });
       const text = typ.members === undefined && TEXT_KINDS.has(typ.kind);
       let item: Type | null;
       if (text) item = Type.scalar(ValueKind.STRING);

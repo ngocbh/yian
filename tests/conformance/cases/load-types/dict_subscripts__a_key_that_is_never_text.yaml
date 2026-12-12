@@ -1,0 +1,29 @@
+# A dict's keys are text: an index or an `in` whose key is never text is refused at load, and so
+# is a slice.
+kind: load
+flow: |
+  id: p
+  name: p
+  input:
+    m: !dict(str;int)
+  nodes:
+    c:
+      kind: code
+      input:
+        x: ${input.m[1]}
+        y: ${1 in input.m}
+        z: '${input.m[1:]}'
+      code: return inputs
+  output: ${c.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: |-
+        flow has expressions that can never succeed:
+          node 'c' input 'x' from: a dict's keys are text; got int(1..1)
+          node 'c' input 'y' from: a dict's keys are text; got int(1..1)
+          node 'c' input 'z' from: slicing takes a list or text, got dict(str,int)
+      frames:
+      - label: flow.yaml
+        range: [9, 10, 9, 23]

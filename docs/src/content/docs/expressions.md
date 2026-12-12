@@ -168,7 +168,7 @@ Use parentheses to group. Comparisons don't chain: write `0 < x and x < 10`, not
 - `<`, `<=`, `>` and `>=` compare two numbers or two texts. A null on either side gives false.
   A date is text such as `2026-10-14`, so two dates compare in calendar order.
 - `in` tests for a substring (`"ell" in "hello"`), a list item (`3 in [1, 2, 3]`), or a record
-  key (`"a" in settings.output`).
+  or [dict](/types/#dicts) key (`"a" in settings.output`).
 
 ### Conditions and truth
 
@@ -207,7 +207,8 @@ past either end stops there. There is no step. Inside the brackets a `:` ends a 
 default there needs parentheses: `xs[(n :- 0):]`, `xs[(i :- 0)]`.
 
 Text works the same way, by character: for `s` = `"héllo"`, `s[1]` is `"é"` and `s[-3:]` is
-`"llo"`. A record has no index; read its fields with a dot. A dot may follow a subscript or
+`"llo"`. A record has no index; read its fields with a dot. A [dict](/types/#dicts) takes a key:
+`d["first-name"]` is null when the dict doesn't hold it. A dot may follow a subscript or
 parentheses: `xs[0].name`, `xs[0]?.name`, `(a if c else b).name`.
 
 A list comprehension builds a list from another:
@@ -250,7 +251,7 @@ The default after `:-` is an expression, so quote text: `${input.when :- "today"
 
 | Builtin | Gives |
 |---|---|
-| `len(obj)` | The number of items in a list, or of characters in a text |
+| `len(obj)` | The number of items in a list, of characters in a text, or of keys in a dict |
 | `upper(s)`, `lower(s)` | The text in upper or lower case |
 | `join(value, sep="\n")` | The items of a list as text, joined by `sep` |
 | `render_as_json(value, indent=2)` | The value as indented JSON text; an infinite float fails, as JSON has no infinity |

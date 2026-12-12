@@ -636,3 +636,34 @@ output: \${c.output}
   expect(result.failure?.message).toBeUndefined();
   expect(result.output).toBe("d");
 });
+
+test("a record's `in` in a derived END replays as it ran, since only a dict-typed operand is a dict", async () => {
+  // The value main gave before dicts took `d[key]`, `in` and `len`: replay rebuilds the derived END
+  // with today's evaluator, so a log without a dict must rebuild the same.
+  const text = `
+id: rec
+name: rec
+typedefs:
+  Rec: {a: int, opt: Optional(int)}
+input: {r: !Rec, o: !object}
+defs:
+  child:
+    input: {r: !Rec, o: !object}
+    nodes:
+      same: {kind: code, input: {r: "\${input.r}"}, output: !Rec, code: "return inputs.r"}
+    output:
+      a: \${"a" in same.output}
+      opt: \${"opt" in same.output}
+      none: \${null in input.r}
+      one: \${1 in input.r}
+      proto: \${"constructor" in input.o}
+      count: \${len(keys(input.r))}
+nodes:
+  c: {kind: call, call: child, input: {r: "\${input.r}", o: "\${input.o}"}}
+output: \${c.output}
+`;
+  const { flow, envelopes, events } = await plainLog(text, { r: { a: 1n }, o: { k: "x" } });
+  const end = events.find((event) => event instanceof NodeSucceeded && event.nodeId === "__end__") as NodeSucceeded;
+  expect(end.output).toEqual({ a: true, opt: false, none: false, one: false, proto: false, count: 1n });
+  expect(rebuildAll(flow, envelopes, events)).toBeGreaterThan(0);
+});

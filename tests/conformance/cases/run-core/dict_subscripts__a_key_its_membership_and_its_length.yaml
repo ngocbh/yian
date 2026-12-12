@@ -1,0 +1,43 @@
+# On a dict read by name, `d["key"]` reads any key, an absent one as null (`constructor` too),
+# `"key" in d` tests its own keys, and `len(d)` counts them: in a binding, a comprehension and a
+# `case`.
+kind: run
+flow: |
+  id: p
+  name: p
+  input:
+    m: !dict(str;int)
+    mm: !dict(str;dict(str;int))
+  nodes:
+    read:
+      kind: code
+      input:
+        named: ${input.m["first-name"]}
+        absent: ${input.m["z"] :- 0}
+        proto: ${input.m["constructor"]}
+        has: ${"a" in input.m}
+        count: ${len(input.m)}
+        each: '${[len(v) for v in values(input.mm)]}'
+      code: return inputs
+    route:
+      kind: case
+      cases:
+        - when: ${"a" in input.m and input.m["a"] > 1}
+          then: big
+      else: small
+    big: {kind: code, output: !str, code: return 'big'}
+    small: {kind: code, output: !str, code: return 'small'}
+  output:
+    read: ${read.output}
+    route: ${big.output | small.output}
+inputs:
+  m: {first-name: 1, a: 2}
+  mm: {x: {a: 1, b: 2}}
+run:
+  num_workers: 0
+expect:
+  output:
+    status: succeeded
+    output:
+      read: {named: 1, absent: 0, proto: null, has: true, count: 2, each: [2]}
+      route: big

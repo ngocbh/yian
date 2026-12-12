@@ -389,7 +389,14 @@ test("a dict's key fills a required input once defaulted or tagged", () => {
   assembleText(dictCall("!int ${input.m.a}"));
 });
 
-test.each(["${input.m.a :- input.m.b}", "${input.m.a | input.m.b}"])(
+test.each([
+  "${input.m.a :- input.m.b}",
+  "${input.m.a | input.m.b}",
+  '${input.m["a"] :- input.m["b"]}',
+  '${input.m["a"] | input.m["b"]}',
+  '${input.m.a :- input.m["b"]}',
+  '${input.m["a"] :- input.m.b}',
+])(
   "a dict's key as the fallback may be null too, and the hint says so: %s",
   (source) => {
     expect(loadError(() => assembleText(dictCall(source))).message).toBe(
@@ -402,6 +409,22 @@ test.each(["${input.m.a :- input.m.b}", "${input.m.a | input.m.b}"])(
 
 test("a dict's Any key is told to take a tag, not to narrow with isinstance, which can't reach it", () => {
   expect(loadError(() => assembleText(dictCall("${input.m.a}", "dict(str;Any)"))).message).toBe(
+    "call node 'c': binding 'v' — child expects 'int', source is 'Optional(Any)'; " +
+      "tag the slot (`v: !int ${...}`) to check it at runtime",
+  );
+});
+
+test("a dict's key read as d[key] fills a required input once defaulted or tagged, as d.k does", () => {
+  expect(loadError(() => assembleText(dictCall('${input.m["first-name"]}'))).message).toBe(
+    `call node 'c': binding 'v' — ${DICT_KEY_HINT}`,
+  );
+  assembleText(dictCall('${input.m["a"] :- 0}'));
+  assembleText(dictCall('${input.m["a"] | input.m.b | 0}'));
+  assembleText(dictCall('!int ${input.m["a"]}'));
+});
+
+test("a dict's Any key read as d[key] is told to take a tag, not to narrow with isinstance", () => {
+  expect(loadError(() => assembleText(dictCall('${input.m["a"]}', "dict(str;Any)"))).message).toBe(
     "call node 'c': binding 'v' — child expects 'int', source is 'Optional(Any)'; " +
       "tag the slot (`v: !int ${...}`) to check it at runtime",
   );

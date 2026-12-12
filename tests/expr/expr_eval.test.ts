@@ -1062,6 +1062,7 @@ describe("membership", () => {
     ["[1] in [[1]]", true],
     ['"k" in r', true],
     ["1 in r", false],
+    ["null in r", false],
     ['"toString" in r', false],
     ['"d" not in "abc"', true],
   ] as [string, boolean][])("%s", (text, expected) => {
@@ -1338,6 +1339,52 @@ test("a dict declares every key, so an absent one reads null, through its values
   expect(() => evm("m.a.k", {})).toThrow("cannot read ${m.a.k}: m.a is null");
   expect(evm("[v.opt for v in values(m)]", { b: { k: "x" } })).toEqual([null]);
   expect(evm("[i.value.opt for i in items(m)]", { b: { k: "x" } })).toEqual([null]);
+});
+
+describe("a reference or comprehension variable declared a dict takes d[key], in and len", () => {
+  const M = dictType(Type.scalar(ValueKind.INTEGER));
+  const types = new Map([["m", M], ["om", M.replace({ nullable: true })], ["mm", dictType(M)], ["r", Rec]]);
+  const declared = (names: readonly string[]) => declaredAt(types.get(names[0]!) ?? null, names.slice(1));
+  // An own `__proto__` key, as a JSON object holds it.
+  const m = Object.fromEntries([["first-name", 1n], ["a", 2n], ["__proto__", 3n]]) as ValueRecord;
+  const values = { m, om: null, mm: { x: { a: 1n } }, r: { k: "a" }, o: { k: "a" } };
+  const evm = (text: string) => evalExpr(parseExpr(text), rec(values), { declared });
+
+  test.each<[string, Value]>([
+    ['m["first-name"]', 1n],
+    ['m["__proto__"]', 3n],
+    ['m["z"]', null],
+    ['m["z"] :- 0', 0n],
+    ['m["constructor"]', null],
+    ['mm.x["a"]', 1n],
+    ['om["a"] :- 5', 5n],
+    ['"a" in m', true],
+    ['"constructor" not in m', true],
+    ["null in m", false],
+    ["len(m)", 3n],
+    ["len(obj=m)", 3n],
+    ['[v["a"] for v in values(mm)]', [1n]],
+    ["[len(v) for v in values(mm)]", [1n]],
+  ])("%s", (text, want) => {
+    expect(evm(text)).toEqual(want);
+  });
+
+  test.each<[string, string]>([
+    ["m[1]", "a dict's keys are text; got int"],
+    ["m[gone]", "a dict's keys are text; got null"],
+    ["m[0:1]", "slicing takes a list or text, got record; read a record's field with a dot, as in `r.name`"],
+    // A record, an untyped object and a dict that is no reference keep a record's rules.
+    ['r["k"]', "indexing takes a list or text, got record; read a record's field with a dot, as in `r.name`"],
+    ['o["k"]', "indexing takes a list or text, got record; read a record's field with a dot, as in `r.name`"],
+    [
+      '(m if true else m)["a"]',
+      "indexing takes a list or text, got record; read a record's field with a dot, as in `r.name`",
+    ],
+    ["len(r)", "expression function 'len' failed: len() takes str or list, got record"],
+    ["len(om)", "expression function 'len' failed: len() got null; give a default, e.g. `len(x :- [])`"],
+  ])("%s fails", (text, message) => {
+    expect(() => evm(text)).toThrow(message);
+  });
 });
 
 test("Any and object are untyped", () => {

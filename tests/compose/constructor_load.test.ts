@@ -524,6 +524,11 @@ describe("a field read after a subscript or parentheses is checked by its base's
     ],
     ["${(input.m).a.k}", "${input.m.a.k} reads field 'k' of input.m.a, which may be null; write input.m.a?.k"],
     ["${(input.m).a?.nope}", "reference ${input.m.a?.nope} reads unknown field 'nope' on record"],
+    [
+      '${input.m["a"].k}',
+      "${input.m[...].k} reads field 'k' of input.m[...], which may be null; write input.m[...]?.k",
+    ],
+    ['${input.m["a"]?.nope}', "reference ${input.m[...]?.nope} reads unknown field 'nope' on record"],
   ])("%s", (binding, message) => {
     const error = loadError(() => loadedNodes(typedConsumer(binding)));
     expect(error.message).toContain(`node 'c' input 'x' from: ${message}`);
@@ -557,10 +562,16 @@ describe("a subscript of a kind it never takes is a load error", () => {
       'indexing takes a list or text, got {"k":int}; read a record\'s field with a dot, as in `r.name`',
     ],
     ["${input.n[1:]}", "slicing takes a list or text, got int"],
+    ["${input.m[0]}", "a dict's keys are text; got int(0..0)"],
+    ["${input.m[input.n]}", "a dict's keys are text; got int"],
+    ["${1 in input.m}", "a dict's keys are text; got int(1..1)"],
+    ["${input.m[1:]}", 'slicing takes a list or text, got dict(str,{"k":int})'],
     [
-      "${input.m[0]}",
-      'indexing takes a list or text, got dict(str,{"k":int}); read a record\'s field with a dot, as in `r.name`',
+      '${(input.m if true else input.m)["a"]}',
+      'indexing takes a list or text, got dict(str,{"k":int}); read it by name, as in `d.x["a"]`',
     ],
+    ["${[d[1] for d in [input.m]]}", "a dict's keys are text; got int(1..1)"],
+    ["${[1 in d for d in [input.m]]}", "a dict's keys are text; got int(1..1)"],
     ['${input.xs["a"]}', "an index takes int, got Literal(a)"],
     ["${input.xs[1.5:]}", "slice bounds take int, got float(1.5..1.5)"],
   ])("%s", (binding, message) => {
@@ -568,12 +579,118 @@ describe("a subscript of a kind it never takes is a load error", () => {
     expect(error.message).toBe(`flow has expressions that can never succeed:\n  node 'c' input 'x' from: ${message}`);
   });
 
-  test.each(["${input.xs[0]}", "${input.s[-1]}", "${input.s[1:]}", "${input.any[0]}", "${input.xs[input.n]}"])(
+  test.each([
+    "${input.xs[0]}",
+    "${input.s[-1]}",
+    "${input.s[1:]}",
+    "${input.any[0]}",
+    "${input.xs[input.n]}",
+    '${input.m["first-name"]?.k}',
+    '${[d["a"]?.k for d in [input.m]]}',
+    "${[len(d) for d in [input.m]]}",
+    "${input.m[input.s]}",
+    '${"a" in input.m}',
+    "${len(input.m)}",
+    "${1 in input.rec}",
+  ])(
     "%s loads",
     (binding) => {
       expect(() => loadedNodes(typedConsumer(binding))).not.toThrow();
     },
   );
+});
+
+describe("a value is a dict only where it is declared one, never by narrowing", () => {
+  /** A flow whose CASE runs node `c` (flow-style YAML) when `isinstance(input.<name>, <typ>)`. */
+  const narrowed = (name: string, typ: string, c: string) => `id: p
+name: p
+typedefs:
+  R: {a: int}
+  M: dict(str, int)
+  LM: list(M)
+input:
+  a: !Any
+  o: !object
+  oa: !Optional(Any)
+  m: !dict(str;int)
+defs:
+  one:
+    input: {v: !int}
+    nodes:
+      p: {kind: code, input: {o: "\${input.v}"}, output: !int, code: return 1}
+    output: \${p.output}
+nodes:
+  route:
+    kind: case
+    cases:
+      - when: \${isinstance(input.${name}, ${typ})}
+        then: c
+    else: e
+  c: ${c}
+  e: {kind: code, code: return 0}
+output: \${c.output | e.output}
+`;
+  const code = (binding: string) => `{kind: code, input: {x: '${binding}'}, code: return inputs}`;
+  const only = (text: string, typeIt = `type ${text} as dict(str,int) where it is bound (\`!dict(str;int)\`)`) =>
+    `${text} is only narrowed to dict(str,int), and only a value declared a dict takes a key or len as one; ${typeIt}`;
+
+  test.each([
+    ["a", "M", code('${input.a["k"]}'), only("input.a")],
+    ["o", "M", code('${input.o["k"]}'), only("input.o")],
+    ["oa", "M", code('${input.oa["k"] :- 0}'), only("input.oa")],
+    ["a", "M", code("${len(input.a)}"), only("input.a")],
+    [
+      "a",
+      "LM",
+      code('${[d["k"] for d in input.a]}'),
+      only("d", "type input.a as list(dict(str,int)) where it is bound (`!list(dict(str;int))`)"),
+    ],
+    [
+      "a",
+      "LM",
+      `{kind: map, over: '\${input.a}', call: one, input: {v: '\${item["k"] :- 0}'}}`,
+      only("item", "type the list item iterates as list(dict(str,int))"),
+    ],
+    ["a", "M", `{kind: call, call: one, input: {v: '\${input.a["k"]}'}}`, only("input.a")],
+  ])("isinstance(input.%s, %s), then %s", (name, typ, c, message) => {
+    expect(loadError(() => loadedNodes(narrowed(name, typ, c))).message).toContain(message);
+  });
+
+  test.each([
+    ["a", "M", code('${"k" in input.a}')],
+    ["m", "R", code('${input.m["a"]}')],
+    ["m", "R", code("${len(input.m)}")],
+    ["m", "R", `{kind: call, call: one, input: {v: '\${input.m["a"] :- 0}'}}`],
+  ])("isinstance(input.%s, %s), then %s loads", (name, typ, c) => {
+    expect(() => loadedNodes(narrowed(name, typ, c))).not.toThrow();
+  });
+
+  test("a dict narrowed to a record keeps a dict's key, which a required input takes with a default", () => {
+    const text = narrowed("m", "R", `{kind: call, call: one, input: {v: '\${input.m["a"]}'}}`);
+    expect(loadError(() => loadedNodes(text)).message).toContain("a dict's key may be absent");
+  });
+
+  test.each([
+    ["an untyped node's output", "  x: {kind: code, code: 'return {}'}\n", '${x.output["a"] :- 0}', "Literal(a)"],
+    ["a union's field that only one member types as a dict", "", '${input.w.m["k"]}', "Literal(k)"],
+  ])("a text index on a reference of unknown type is refused in a binding: %s", (_name, node, binding, label) => {
+    const text = `id: p
+name: p
+typedefs:
+  A: {kind: Literal(a), m: "dict(str, int)"}
+  K: {k: int}
+  C: {kind: Literal(c), m: K}
+  W: Union(A, C)
+input:
+  w: !W
+nodes:
+${node}  c: {kind: code, input: {v: '${binding}'}, code: return inputs}
+output: \${c.output}
+`;
+    expect(loadError(() => loadedNodes(text)).message).toBe(
+      `flow has expressions that can never succeed:\n  node 'c' input 'v' from: an index takes int, got ${label}`,
+    );
+  });
 });
 
 describe("a builtin argument of a kind the builtin never takes is a load error", () => {
@@ -586,7 +703,7 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     ["${split(input.s, sep=input.n)}", "split() takes str for sep, got int"],
     ["${int(input.xs)}", "int() takes str, int, float or bool, got list(str)"],
     ["${len(5)}", "len() takes str or list, got int(5..5)"],
-    ["${len(input.m)}", 'len() takes str or list, got dict(str,{"k":int})'],
+    ["${len(input.m if true else input.m)}", 'len() takes str or list, got dict(str,{"k":int})'],
     ["${keys(5)}", "keys() takes a record, got int(5..5)"],
     ['${round("2.5")}', 'round() takes a number, got Literal("2.5")'],
   ])("%s", (binding, message) => {
@@ -612,6 +729,13 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", 'upper(5) == "5"');
     const error = loadError(() => loadedNodes(text));
     expect(error.message).toBe("case node 'route' cases[0].when: upper() takes str, got int(5..5)");
+  });
+
+  test("in a condition, a text index loads on a reference, which may be a dict, and on nothing else", () => {
+    expect(() => loadedNodes(CASE_FLOW.replace("Buy(d.output).conviction > 0.4", 'd.output["k"] > 0.4'))).not.toThrow();
+    const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", '(d.output if true else 1)["k"] > 0.4');
+    const message = "case node 'route' cases[0].when: an index takes int, got Literal(k)";
+    expect(loadError(() => loadedNodes(text)).message).toBe(message);
   });
 });
 

@@ -15,13 +15,27 @@ import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../..
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { TOOL_OUTCOME_UNKNOWN } from "../../src/nodes/agent/results.ts";
-import { type AdvanceOptions, type RunFlowOptions, advance, agentCall, agentCalls, runFlow } from "../../src/run.ts";
-import type { ToolContext } from "../../src/tools/context.ts";
+import { bindToolGroups } from "../../src/nodes/agent/servers.ts";
+import { CapabilityFault } from "../../src/nodes/base.ts";
+import { NodeSteps } from "../../src/nodes/contracts.ts";
+import {
+  type AdvanceOptions,
+  type RunFlowOptions,
+  advance,
+  agentCall,
+  agentCalls,
+  pendingCalls,
+  release,
+  runFlow,
+} from "../../src/run.ts";
+import { pending, type ToolContext } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
-import { type McpServer, mcpServer } from "../../src/tools/mcp.ts";
+import { listingDigest, type McpServer, mcpServer } from "../../src/tools/mcp.ts";
+import { ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { NodeStepRecord, readRunLog, type RunRecord } from "../../src/runtime/log.ts";
+import { gated } from "../helpers/gate.ts";
 import { expectClosed, hostEnv, killMarkers, pids, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
 import { Crash, rejected } from "../helpers/run_state_fixtures.ts";
 
@@ -260,10 +274,10 @@ function answer(text = "done"): Response {
   return new Response({ message: new Message({ role: "assistant", parts: [new TextPart(text)] }), finishReason: "stop" });
 }
 
-/** A reply that calls the tool `name` with `args`. */
-function calling(name: string, args: JsonObject): Response {
-  const call = new ToolCallPart({ id: "c0", name, arguments: args });
-  return new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" });
+/** A reply that makes `calls`, each a tool's name and its arguments. */
+function calling(...calls: [name: string, args: JsonObject][]): Response {
+  const parts = calls.map(([name, args], index) => new ToolCallPart({ id: `c${index}`, name, arguments: args }));
+  return new Response({ message: new Message({ role: "assistant", parts }), finishReason: "tool_calls" });
 }
 
 /** The steps of `kind` the log at `log` holds. */
@@ -357,31 +371,102 @@ test(
   SLOW,
 );
 
+/**
+ * Run `worker`, granted `one`, through a reply of two calls, cut once the first one's result is
+ * recorded; return the closed server.
+ */
+async function cutBetweenCalls(log: string): Promise<McpServer> {
+  const crash = new Crash("cut between two calls");
+  const [one] = fake();
+  const reply = calling(["one_echo", { text: "hi" }], ["one_add", { a: 1, b: 2 }]);
+  const crashed = withAppendHook(cutAfter(stepOf("tool_result"), crash), async () =>
+    run(await agentFlow("one"), {}, { log, tools: { one }, models: serving(new ScriptedModel([reply])) }),
+  );
+  expect(await rejected(crashed)).toBe(crash);
+  await expectClosed(one);
+  return one;
+}
+
+/** The tool results the model read in its first request, each with whether it is an error. */
+function firstResults(model: ScriptedModel): [string, boolean][] {
+  const parts = model.requests[0]!.messages.flatMap((message) => message.parts.filter((part) => part instanceof ToolResultPart));
+  return parts.map((part) => [part.content, part.isError]);
+}
+
 test(
-  "a cut after a model call to an offered server's tool: the restart closes the call crashed, and the model reads that its outcome is unknown",
+  "a cut after some of a reply's calls: the restart keeps their results, closes the rest crashed and matches each digest",
   async () => {
     const log = join(dir, "run.jsonl");
-    const flow = await agentFlow("one");
-    const crash = new Crash("cut in the call");
-    const [one] = fake();
-    // The model call is recorded; the tool call's result never is.
-    const started = (record: RunRecord) => record instanceof NodeStepRecord && record.step["kind"] === "model_call";
-    const crashed = withAppendHook(cutAfter(started, crash), () =>
-      run(flow, {}, { log, tools: { one }, models: serving(new ScriptedModel([calling("one_echo", { text: "hi" })])) }),
-    );
-    expect(await rejected(crashed)).toBe(crash);
-    const [again, againFile] = fake();
+    await cutBetweenCalls(log);
+    const [one, file] = fake();
     const model = new ScriptedModel([answer()]);
-    const resumed = await resume(flow, { log, tools: { one: again }, models: serving(model) });
+    const resumed = await resume(await agentFlow("one"), { log, tools: { one }, models: serving(model) });
     expect([resumed.failure, resumed.status]).toEqual([null, "succeeded"]);
-    const results = model.requests[0]!.messages.flatMap((message) => message.parts.filter((part) => part instanceof ToolResultPart));
-    expect(results.map((part) => [part.content, part.isError])).toEqual([[TOOL_OUTCOME_UNKNOWN, true]]);
-    expect(pids(againFile)).toHaveLength(0);
-    expect(stepsOf(log, "tools_listed")).toHaveLength(1);
-    expect(stepsOf(log, "tools_offered")).toHaveLength(1);
+    expect(firstResults(model)).toEqual([
+      ["hi", false],
+      [TOOL_OUTCOME_UNKNOWN, true],
+    ]);
+    expect(pids(file)).toEqual([]);
+    expect([stepsOf(log, "tools_listed").length, stepsOf(log, "tools_offered").length]).toEqual([1, 1]);
     for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
     await expectClosed(one);
-    await expectClosed(again);
   },
   SLOW,
 );
+
+/** Run `worker`, granted `one`, until the gate holds its call, then release the call. */
+async function releasedCall(log: string): Promise<void> {
+  const [one] = fake();
+  const models = serving(new ScriptedModel([calling(["one_echo", { text: "hi" }])]));
+  const waiting = await run(await agentFlow("one"), {}, gated({ log, tools: { one }, models }, () => pending()));
+  expect(waiting.status).toBe("waiting");
+  await expectClosed(one);
+  await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
+}
+
+for (const [what, stop, results] of [
+  ["a cut after some of a reply's calls", cutBetweenCalls, [["hi", false], [TOOL_OUTCOME_UNKNOWN, true]]],
+  ["a held call was released", releasedCall, [["hi", false]]],
+] as const) {
+  test(
+    `${what}, then the offered server isn't passed, or passed open: the resume is refused and appends nothing`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      await stop(log);
+      const flow = await agentFlow("one");
+      const before = readFileSync(log, "utf8");
+      const resumeWith = (tools: RunFlowOptions["tools"], model = new ScriptedModel([])) =>
+        resume(flow, gated({ log, tools, models: serving(model) }, stop === releasedCall ? () => undefined : null));
+      const missing = (await rejected(resumeWith({}))) as Error;
+      expect(missing).toBeInstanceOf(RangeError);
+      expect(missing.message).toContain("grants unknown tool or group 'one'");
+      const [opened] = fake();
+      await opened.open();
+      try {
+        const error = (await rejected(resumeWith({ one: opened }))) as Error;
+        expect(error.message).toContain("isn't recorded; the run started without it");
+      } finally {
+        await opened.close();
+      }
+      expect(readFileSync(log, "utf8")).toBe(before);
+
+      const [one] = fake();
+      const model = new ScriptedModel([answer()]);
+      expect((await resumeWith({ one }, model)).status).toBe("succeeded");
+      expect(firstResults(model)).toEqual(results.map(([text, isError]) => [text, isError]));
+      await expectClosed(one);
+    },
+    SLOW,
+  );
+}
+
+test("a start whose recorded offer names a server the call doesn't pass rejects the run, and records nothing", async () => {
+  const digest = listingDigest([]);
+  const offer = { kind: "tools_offered", sets: {}, groups: [{ group: "one", place: null, source: "mcp", digest }], left_out: [] };
+  const recorded: unknown[] = [];
+  const steps = new NodeSteps(2, [offer], (step) => recorded.push(step));
+  const error = await rejected(bindToolGroups([{ kind: "name", name: "one" }], new ToolSet({}), steps, { nodeId: "worker" }));
+  expect(error).toBeInstanceOf(CapabilityFault);
+  expect((error as Error).message).toContain("agent node 'worker' was offered MCP server 'one', which this call doesn't pass");
+  expect(recorded).toEqual([]);
+});

@@ -5,7 +5,7 @@ import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
-import { validateBaseUrl, validateEndpoint } from "../config.ts";
+import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
 import { validateHeaderName, validateHeaders, validateOrganization } from "../connection_settings.ts";
 
 /**
@@ -275,40 +275,142 @@ export class ProviderSelection {
     ) {
       throw new AuthError("Invalid provider selection");
     }
-    const openaiKey = provider === "openai" && method === "api_key";
-    if (!openaiKey && (organization !== null || project !== null)) {
-      throw new AuthError("organization and project are only for an openai API-key login");
-    }
-    if (method !== "api_key" && headerNames.length > 0) {
-      throw new AuthError("Connection headers are only for an API-key login");
-    }
-    if (provider === "ollama" && headerNames.length > 0) {
-      throw new AuthError("Connection headers are not sent to provider ollama");
-    }
-    let checkedOrganization: string | null;
-    let checkedProject: string | null;
-    let names: string[];
-    try {
-      checkedOrganization = organization === null ? null : validateOrganization(organization, "organization");
-      checkedProject = project === null ? null : validateOrganization(project, "project");
-      names = headerNames.map((name: unknown) => validateHeaderName(name, provider));
-      if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) {
-        throw new YianRangeError("a header name is given more than once (names ignore case)");
-      }
-      const limit = current().maxConnectionHeaders;
-      if (names.length > limit) throw new YianRangeError(`headers must have at most ${limit} headers`);
-    } catch (error) {
-      if (error instanceof RangeError) throw new AuthError(`Invalid provider selection: ${error.message}`);
-      throw error;
-    }
+    const settings = checkSettings(provider, method, organization, project, headerNames, "Invalid provider selection");
     this.provider = provider;
     this.method = method;
     this.model = model;
     this.credentialId = credentialId;
     this.endpoint = endpoint;
-    this.organization = checkedOrganization;
-    this.project = checkedProject;
-    this.headerNames = Object.freeze(names.sort(compareCodeUnits));
+    [this.organization, this.project, this.headerNames] = settings;
+    Object.freeze(this);
+  }
+}
+
+/**
+ * Return the checked organization, project and sorted header names of a login or connection of
+ * `provider` and `method`. Throws `AuthError` if it can't send them, a range problem's message
+ * after `invalid`.
+ */
+function checkSettings(
+  provider: string,
+  method: LoginMethod,
+  organization: unknown,
+  project: unknown,
+  headerNames: unknown[],
+  invalid: string,
+): [organization: string | null, project: string | null, headerNames: readonly string[]] {
+  const openaiKey = provider === "openai" && method === "api_key";
+  if (!openaiKey && (organization !== null || project !== null)) {
+    throw new AuthError("organization and project are only for an openai API-key login");
+  }
+  if (method !== "api_key" && headerNames.length > 0) {
+    throw new AuthError("Connection headers are only for an API-key login");
+  }
+  if (provider === "ollama" && headerNames.length > 0) {
+    throw new AuthError("Connection headers are not sent to provider ollama");
+  }
+  try {
+    const checkedOrganization = organization === null ? null : validateOrganization(organization, "organization");
+    const checkedProject = project === null ? null : validateOrganization(project, "project");
+    const names = headerNames.map((name: unknown) => validateHeaderName(name, provider));
+    if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) {
+      throw new YianRangeError("a header name is given more than once (names ignore case)");
+    }
+    const limit = current().maxConnectionHeaders;
+    if (names.length > limit) throw new YianRangeError(`headers must have at most ${limit} headers`);
+    return [checkedOrganization, checkedProject, Object.freeze(names.sort(compareCodeUnits))];
+  } catch (error) {
+    if (error instanceof RangeError) throw new AuthError(`${invalid}: ${error.message}`);
+    throw error;
+  }
+}
+
+// A saved connection's name; `env:` names are the environment's key connections.
+const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+// A saved connection's id: random, minted when it is added.
+const CONNECTION_ID = /^c_[0-9a-f]{32}$/;
+
+/**
+ * Return `name` if it can name a saved connection: 1 to 32 lowercase letters, digits and hyphens,
+ * starting and ending with a letter or digit. Throws `RangeError` otherwise, never echoing the
+ * name; one starting with `env:`, the environment's key connections, gets its own message.
+ */
+export function checkConnectionName(name: unknown): string {
+  if (typeof name === "string" && CONNECTION_NAME.test(name)) return name;
+  if (typeof name === "string" && name.startsWith("env:")) {
+    throw new YianRangeError("Connection names starting with env: are reserved for environment keys");
+  }
+  throw new YianRangeError(
+    "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit",
+  );
+}
+
+/**
+ * The nonsecret part of a saved connection, which a run binds by name and records.
+ *
+ * `id` is `c_` and 32 hex digits, minted when the connection is added. `method` is `"none"` for
+ * a connection without a credential, such as a local server. `endpoint` is the URL its calls go
+ * to: never with userinfo, a query or a fragment, and `https://` (or `http://` to loopback)
+ * unless `method` is `"none"`. `organization` and `project` are the OpenAI ids an `openai` API
+ * key sends; `headerNames` names, sorted, the extra headers its API key sends, whose values stay
+ * with the secret. `model` is the default model. Throws `AuthError` if a field is invalid.
+ */
+export class SavedConnection {
+  readonly name: string;
+  readonly id: string;
+  readonly provider: string;
+  readonly method: LoginMethod;
+  readonly endpoint: string;
+  readonly organization: string | null;
+  readonly project: string | null;
+  readonly headerNames: readonly string[];
+  readonly model: string;
+
+  constructor(fields: {
+    name: unknown;
+    id: unknown;
+    provider: unknown;
+    method: unknown;
+    endpoint: unknown;
+    model: unknown;
+    organization?: unknown;
+    project?: unknown;
+    headerNames?: unknown;
+  }) {
+    const { id, provider, method, endpoint, model } = fields;
+    const headerNames = fields.headerNames ?? [];
+    if (
+      typeof id !== "string" ||
+      !CONNECTION_ID.test(id) ||
+      !isVisibleText(provider) ||
+      !isLoginMethod(method) ||
+      !isVisibleText(model) ||
+      !Array.isArray(headerNames)
+    ) {
+      throw new AuthError("Invalid connection");
+    }
+    try {
+      this.name = checkConnectionName(fields.name);
+      // The endpoint shows in `read()` and the log, so it carries no userinfo, query or fragment.
+      this.endpoint = validateEndpoint(endpoint, { plainHttp: method === "none" });
+    } catch (error) {
+      if (error instanceof RangeError) throw new AuthError(`Invalid connection: ${error.message}`);
+      throw error;
+    }
+    const organization = fields.organization ?? null;
+    const project = fields.project ?? null;
+    this.id = id;
+    this.provider = provider;
+    this.method = method;
+    [this.organization, this.project, this.headerNames] = checkSettings(
+      provider,
+      method,
+      organization,
+      project,
+      headerNames,
+      "Invalid connection",
+    );
+    this.model = model;
     Object.freeze(this);
   }
 }
@@ -343,6 +445,30 @@ export function isUsableLogin(selection: ProviderSelection): boolean {
   if (provider !== "azure" && (!openaiKey || endpoint === null)) return true;
   try {
     (openaiKey ? validateEndpoint : validateBaseUrl)(endpoint);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Whether this yian can run a saved connection: its provider is supported; it has no credential
+ * only for a provider `api_key_env.ts` calls keyless; a subscription is OpenAI's; Ollama's has
+ * no key; and Azure's endpoint also passes `validateBaseUrl`.
+ */
+export function isUsableConnection(connection: SavedConnection): boolean {
+  const { provider, method } = connection;
+  if (
+    !(SUPPORTED_LLM_PROVIDERS as readonly string[]).includes(provider) ||
+    (method === "none" && !KEYLESS_LOGINS.has(provider)) ||
+    (method === "subscription" && provider !== "openai") ||
+    (provider === "ollama" && method !== "none")
+  ) {
+    return false;
+  }
+  try {
+    if (provider === "azure") validateBaseUrl(connection.endpoint);
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
     return false;

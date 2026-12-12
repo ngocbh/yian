@@ -31,6 +31,8 @@ import {
   AuthError,
   type AuthState,
   checkConnectionName,
+  checkRequestedName,
+  ConnectionFault,
   type Credentials,
   isUsableConnection,
   isUsableLogin,
@@ -57,13 +59,31 @@ type Saved = [defaultProvider: string | null, providers: Providers, defaultEmbed
 
 /**
  * How a refresh flight ended: its credentials, the locked section's error, or `stopped` when the
- * leader's own store signal aborted it.
+ * leader's own signal aborted it before its refresh request went out, so joiners can start over.
  */
 type Outcome = { credentials: Credentials } | { error: unknown } | { stopped: true };
 
-// Refreshes in flight in this process, keyed by store path, provider and expected credential id,
-// so parallel callers share one refresh and a joiner only receives the login it pinned.
+// Refreshes in flight in this process, keyed by store path, provider and expected credential id
+// (version 1), or by store path, connection id and requested name (version 2), so parallel
+// callers share one refresh and a joiner only receives the login it pinned.
 const flights = new Map<string, Promise<Outcome>>();
+
+/**
+ * Start the refresh flight `key` running `locked`, registered until it settles. It ends `stopped`
+ * when `stopped` says the error it rejected with is the leader's own stop, else with the error.
+ */
+function lead(key: string, locked: () => Promise<Credentials>, stopped: (error: unknown) => boolean): Promise<Outcome> {
+  const flight = locked()
+    .then(
+      (credentials): Outcome => ({ credentials }),
+      (error: unknown): Outcome => (stopped(error) ? { stopped: true } : { error }),
+    )
+    .finally(() => {
+      if (flights.get(key) === flight) flights.delete(key);
+    });
+  flights.set(key, flight);
+  return flight;
+}
 
 /** Resolve with `outcome`, or reject with `signal.reason` once `signal` aborts first. */
 function joined(outcome: Promise<Outcome>, signal: AbortSignal | undefined): Promise<Outcome> {
@@ -109,7 +129,8 @@ function hasKeys(value: Record<string, unknown>, keys: readonly string[]): boole
 /**
  * An `AuthError` the store's file, folder or lock causes, so logging in again can't fix it but
  * fixing the file can. `damaged` is set when the file's logins can't be read back, so only
- * restoring the file keeps them.
+ * restoring the file keeps them. `retryable` is set only when a wait for a lock timed out, so
+ * trying again later may succeed; anything else needs the file or folder fixed.
  *
  * Its name stays "AuthError", as a run failure's `cause_type` shows it; a failed model call
  * records it as `StorageError` (`isStorageError`), so a replay rebuilds it. Its message may name
@@ -117,10 +138,12 @@ function hasKeys(value: Record<string, unknown>, keys: readonly string[]): boole
  */
 export class StorageError extends AuthError {
   readonly damaged: boolean;
+  readonly retryable: boolean;
 
-  constructor(message: string, damaged = false) {
+  constructor(message: string, options: { damaged?: boolean; retryable?: boolean } = {}) {
     super(message);
-    this.damaged = damaged;
+    this.damaged = options.damaged ?? false;
+    this.retryable = options.retryable ?? false;
   }
 }
 
@@ -173,6 +196,20 @@ function checkCredentialClass(credentials: unknown): void {
   }
 }
 
+/**
+ * Return the secret strings of `credentials`: an API key and its header values; subscription
+ * tokens and the account id; nothing for `null`.
+ */
+function secretStrings(credentials: Credentials | null): readonly string[] {
+  if (credentials instanceof ApiKeyCredentials) {
+    return [credentials.apiKey, ...credentials.headers.map(([, value]) => value)];
+  }
+  if (credentials instanceof OAuthCredentials) {
+    return [credentials.accessToken, credentials.refreshToken, credentials.accountId];
+  }
+  return [];
+}
+
 /** Return the sha256 digest of an API key and its headers, sorted by name. */
 function keyDigest(credentials: ApiKeyCredentials): Buffer {
   const headers = [...credentials.headers].sort(([a], [b]) => compareCodeUnits(a, b));
@@ -211,6 +248,27 @@ function notRegular(part: Part, path: string): StorageError {
     ? "a folder, not a symbolic link or a file"
     : "a regular file with one link, not a symbolic link";
   return new StorageError(`${named(part, path)} must be ${kind}`);
+}
+
+/**
+ * Return the error for the lock at `path` that isn't a regular file with one link, saying what it
+ * is instead when it can tell.
+ */
+function unsafeLock(path: string): StorageError {
+  let stats: fs.Stats | null = null;
+  try {
+    stats = fs.lstatSync(path);
+  } catch {
+    // Gone since the check: say only what it must be.
+  }
+  let what = "";
+  if (stats?.isSymbolicLink()) what = ", not a symbolic link";
+  else if (stats?.isDirectory()) what = ", not a folder";
+  else if (stats?.isFIFO()) what = ", not a named pipe";
+  else if (stats?.isSocket()) what = ", not a socket";
+  else if (stats?.isBlockDevice() || stats?.isCharacterDevice()) what = ", not a device";
+  else if (stats !== null && stats.nlink > 1) what = `, not a file with ${stats.nlink} links`;
+  return new StorageError(`${named("lock", path)} must be a regular file with one link${what}`);
 }
 
 /** Return the error for `part` at `path` being replaced while the store used it. */
@@ -439,7 +497,7 @@ class PrivateFile {
 
   /** Return the error for the file, whose contents can't be read, `problem` saying why. */
   damaged(problem: string): StorageError {
-    return new StorageError(`${named("file", this.path)} ${problem}; restore it, or ${this.#fix}`, true);
+    return new StorageError(`${named("file", this.path)} ${problem}; restore it, or ${this.#fix}`, { damaged: true });
   }
 
   /**
@@ -537,29 +595,32 @@ class PrivateFile {
   }
 
   /**
-   * Run `body` holding the file's lock, waiting for it up to the lock timeout.
+   * Run `body` holding a private lock, waiting for it up to the lock timeout: the file's
+   * `<path>.lock`, or the lock file `options.path` beside it. `options.signal` and
+   * `options.scheduler` override the file's for the wait; a `null` signal waits without one.
    *
    * The lock file is only ever touched through `waitForLock`: closing any other descriptor on it
    * would drop this process's lock.
    */
-  async locked<T>(body: () => T | Promise<T>): Promise<T> {
-    const path = `${this.path}.lock`;
+  async locked<T>(
+    body: () => T | Promise<T>,
+    options: { path?: string; signal?: AbortSignal | null; scheduler?: Scheduler } = {},
+  ): Promise<T> {
+    const { path = `${this.path}.lock`, scheduler = this.scheduler } = options;
+    const signal = options.signal === undefined ? this.signal : (options.signal ?? undefined);
     let lock: FileLock;
     try {
-      lock = await waitForLock(path, {
-        private: true,
-        timeoutMs: this.#lockTimeoutMs,
-        signal: this.signal,
-        scheduler: this.scheduler,
-      });
+      lock = await waitForLock(path, { private: true, timeoutMs: this.#lockTimeoutMs, signal, scheduler });
     } catch (error) {
-      if (this.signal?.aborted && error === this.signal.reason) throw error;
+      if (signal?.aborted && error === signal.reason) throw error;
       if (!(error instanceof FileLockError)) throw accessError();
-      if (error.reason === "busy") throw new StorageError("Timed out waiting for credential storage");
+      if (error.reason === "busy") {
+        throw new StorageError("Timed out waiting for credential storage", { retryable: true });
+      }
       if (error.reason === "not-private") throw notPrivate("lock", path, ownedByUser(path));
       if (error.reason === "changed") throw changed("lock", path);
       // A lock file SQLite can't read is a failure of the lock itself, not of the path's kind.
-      throw sqliteErrorCode(error.cause) === undefined ? notRegular("lock", path) : accessError();
+      throw sqliteErrorCode(error.cause) === undefined ? unsafeLock(path) : accessError();
     }
     try {
       return await body();
@@ -573,9 +634,10 @@ class PrivateFile {
    *
    * Checks that the directory path still names `directory`, writes a private temporary file
    * beside the store, then renames it over the store and checks that the store path and its
-   * directory still name what was written and checked.
+   * directory still name what was written and checked. The file's signal, or `signal` when given
+   * (`null` for none), is checked before the rename.
    */
-  write(directory: Directory, value: Record<string, unknown>): void {
+  write(directory: Directory, value: Record<string, unknown>, signal?: AbortSignal | null): void {
     const raw = new TextEncoder().encode(`${spacedJson(value)}\n`);
     if (raw.length > current().maxAuthStoreBytes) throw new AuthError(OVERSIZED);
     // Checked before the temporary file exists, so a swapped-in directory never receives it.
@@ -594,7 +656,7 @@ class PrivateFile {
       } finally {
         closeFd(fd);
       }
-      this.signal?.throwIfAborted();
+      (signal === undefined ? this.signal : signal)?.throwIfAborted();
       access(() => fs.renameSync(temporary, this.path));
       const target = access(() => fs.lstatSync(this.path, { bigint: true }));
       if (target.dev !== written.dev || target.ino !== written.ino) throw changed("file", this.path);
@@ -776,14 +838,7 @@ export class AuthStore {
    * @throws AuthError The store is malformed or cannot be read.
    */
   savedSecrets(provider: string): readonly string[] {
-    const credentials = this.#snapshot()[1].get(provider)?.[1];
-    if (credentials instanceof ApiKeyCredentials) {
-      return [credentials.apiKey, ...credentials.headers.map(([, value]) => value)];
-    }
-    if (credentials instanceof OAuthCredentials) {
-      return [credentials.accessToken, credentials.refreshToken, credentials.accountId];
-    }
-    return [];
+    return secretStrings(this.#snapshot()[1].get(provider)?.[1] ?? null);
   }
 
   /**
@@ -923,21 +978,6 @@ export class AuthStore {
     return this.#file.delete();
   }
 
-  /** Start the refresh flight `key` running `locked`, registered until it settles. */
-  #lead(key: string, locked: () => Promise<Credentials>): Promise<Outcome> {
-    const flight = locked()
-      .then(
-        (credentials): Outcome => ({ credentials }),
-        (error: unknown): Outcome =>
-          this.#signal?.aborted && error === this.#signal.reason ? { stopped: true } : { error },
-      )
-      .finally(() => {
-        if (flights.get(key) === flight) flights.delete(key);
-      });
-    flights.set(key, flight);
-    return flight;
-  }
-
   /**
    * Resolve a pinned connection, refreshing expiring subscription tokens under the lock.
    *
@@ -1005,7 +1045,9 @@ export class AuthStore {
       const key = [this.path, provider, expectedCredentialId].join("\0");
       for (;;) {
         const existing = flights.get(key);
-        const outcome = await (existing === undefined ? this.#lead(key, locked) : joined(existing, this.#signal));
+        const signal = this.#signal;
+        const stopped = (error: unknown) => signal?.aborted === true && error === signal.reason;
+        const outcome = await (existing === undefined ? lead(key, locked, stopped) : joined(existing, signal));
         if ("credentials" in outcome) return outcome.credentials;
         // Never refresh again after a failure: a refresh that timed out may have rotated the
         // token, and reusing the old one can revoke the login.
@@ -1048,7 +1090,7 @@ function versionOne(path: string): StorageError {
   return new StorageError(
     `${named("file", path)} holds version 1 logins, which this yian can't read; remove it with ` +
       `\`yian connection remove --all --auth-file ${shellQuote(path)}\` and sign in again with \`yian connection add\``,
-    true,
+    { damaged: true },
   );
 }
 
@@ -1145,15 +1187,48 @@ function sameConnection(
   connection: SavedConnection,
   credentials: Credentials | null,
 ): boolean {
-  const fields = ["provider", "method", "endpoint", "organization", "project"] as const;
-  if (
-    fields.some((key) => saved[key] !== connection[key]) ||
-    saved.headerNames.join("\n") !== connection.headerNames.join("\n")
-  ) {
-    return false;
-  }
+  if (!sameIdentity(saved, connection)) return false;
   if (!(savedCredentials instanceof OAuthCredentials && credentials instanceof OAuthCredentials)) return true;
   return savedCredentials.accountId === credentials.accountId;
+}
+
+/**
+ * Whether `a` and `b` send the same way: the same provider, method, endpoint, organization,
+ * project and header names. Their names, ids and models may differ.
+ */
+function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
+  const fields = ["provider", "method", "endpoint", "organization", "project"] as const;
+  return fields.every((key) => a[key] === b[key]) && a.headerNames.join("\n") === b.headerNames.join("\n");
+}
+
+/**
+ * Return the fault of the requested name `name`, whose connection `id` `saved` lacks:
+ * `changed` when `name` now names another connection, else `missing`.
+ */
+function gone(saved: SavedConnections, id: string, name: string): ConnectionFault {
+  const currentId = saved.entries.get(name)?.[0].id ?? null;
+  const code = currentId === null ? "provider.connection_missing" : "provider.connection_changed";
+  return new ConnectionFault({ code, connection: name, recordedId: id, currentId });
+}
+
+/**
+ * Return the entry with `id` in `saved`. Throws the `ConnectionFault` of the requested name `name`
+ * when there is none (`gone`), or when its provider can't use it, which only a hand edit makes
+ * (`changed`).
+ */
+function pinned(saved: SavedConnections, id: string, name: string): Entry {
+  for (const entry of saved.entries.values()) {
+    if (entry[0].id !== id) continue;
+    if (isUsableConnection(entry[0])) return entry;
+    throw new ConnectionFault({ code: "provider.connection_changed", connection: name, recordedId: id, currentId: id });
+  }
+  throw gone(saved, id, name);
+}
+
+/** Whether two subscriptions hold the same refresh token, compared by digest in constant time. */
+function sameRefreshToken(a: OAuthCredentials, b: OAuthCredentials): boolean {
+  const digest = (token: string) => createHash("sha256").update(token).digest();
+  return timingSafeEqual(digest(a.refreshToken), digest(b.refreshToken));
 }
 
 /** Return `name` if it can name a saved connection; throw `checkConnectionName`'s refusal as an `AuthError`. */
@@ -1190,6 +1265,18 @@ export interface ConnectionFields {
   /** The OpenAI ids an `openai` API key sends. */
   organization?: string | null;
   project?: string | null;
+}
+
+/** How `ConnectionStore.credentials` reads a connection's secret. */
+export interface CredentialsOptions {
+  /** The name the caller requested the connection by, which a fault names. */
+  name: string;
+  /** Return fresh subscription tokens for the expiring `current` ones, of the same account. */
+  refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials>;
+  /** This call's signal, over the store's: once aborted, the call rejects with its reason, a lock wait included. */
+  signal?: AbortSignal;
+  /** This call's clock and sleep, over the store's. */
+  scheduler?: Scheduler;
 }
 
 /** A detached, nonsecret snapshot of a store. */
@@ -1415,5 +1502,156 @@ export class ConnectionStore {
    */
   delete(): Promise<void> {
     return this.#file.delete(true);
+  }
+
+  /**
+   * Return the secret of the connection with `id`: its API key and headers, its subscription
+   * tokens, or `null` for one without a credential.
+   *
+   * A key, no credential, or a token valid beyond the refresh margin comes back as stored, read
+   * without a lock. An expiring token is refreshed: holding the connection's own lock
+   * `<path>.<id>.lock`, this reads again and, unless another caller refreshed meanwhile, calls
+   * `refresh(current)`, which must keep the account and return fresh tokens. Only then does it take
+   * the file lock, to write them back by id, so a rename is followed; the file lock is never held
+   * across a refresh, nor taken before the connection's lock. If the stored refresh token changed
+   * meanwhile (a sign-in again to the account), the stored tokens win when fresh; otherwise they
+   * are refreshed once more, and a second change fails. `refresh`'s own errors propagate unchanged.
+   *
+   * Parallel calls in this process for the same store path, id and requested name share one
+   * refresh: the first runs it, the others wait for its result or rethrow its error (a failed
+   * refresh is not retried). A caller's signal ends only its own wait. If the leader's stops it
+   * before its refresh request goes out, the others start over; after that, the server may have
+   * rotated the token, so the stop is the refresh's failure, which they share. A refresh that
+   * returned is written back whatever the signals say, so rotated tokens are never lost.
+   *
+   * @throws ConnectionFault No connection has `id` now, its provider can't use it, or it changes
+   *   (other than its secret, name or model) during the call: `provider.connection_changed` when
+   *   `options.name` now names another connection, else `provider.connection_missing`.
+   * @throws AuthError A token expired without a `refresh`, the refresh is refused, or storage
+   *   fails (`StorageError`).
+   * @throws {RangeError} `options.name` isn't a name a run can request.
+   */
+  async credentials(id: string, options: CredentialsOptions): Promise<Credentials | null> {
+    const { name, refresh } = options;
+    checkRequestedName(name);
+    const signal = options.signal ?? this.#file.signal;
+    const scheduler = options.scheduler ?? this.#file.scheduler;
+    signal?.throwIfAborted();
+    const fresh = (credentials: Credentials | null) =>
+      !(credentials instanceof OAuthCredentials) ||
+      credentials.expiresAt * 1000 > scheduler.now() + this.#file.refreshMarginMs;
+    const [connection, saved] = pinned(this.#file.snapshot(this.#parse) ?? emptyStore(), id, name);
+    if (fresh(saved)) return saved;
+    // Set just before a refresh request goes out: from then on a stop is a failure, not a restart.
+    let sent = false;
+    const sending = () => {
+      sent = true;
+    };
+    const locked = () => this.#refreshed(connection, name, { refresh, signal, scheduler, fresh, sending });
+    // Without a refresh the locked section only returns a fresh token or fails: nothing to share.
+    if (refresh === undefined) return await locked();
+    const key = [this.path, id, name].join("\0");
+    const stopped = (error: unknown) => !sent && signal?.aborted === true && error === signal.reason;
+    for (;;) {
+      const existing = flights.get(key);
+      const outcome = await (existing === undefined ? lead(key, locked, stopped) : joined(existing, signal));
+      if ("credentials" in outcome) return outcome.credentials;
+      // Never refresh again after a failure: a refresh that timed out may have rotated the token,
+      // and reusing the old one can revoke the sign-in.
+      if ("error" in outcome) throw outcome.error;
+      if (existing === undefined) throw signal!.reason;
+      // Only the leader's own stop ended the flight, so the token is still due: start over.
+    }
+  }
+
+  /**
+   * Refresh the expiring subscription `first`, the connection `credentials` read, under its own
+   * lock; see `credentials`.
+   */
+  async #refreshed(
+    first: SavedConnection,
+    name: string,
+    options: Pick<CredentialsOptions, "refresh" | "signal"> & {
+      scheduler: Scheduler;
+      fresh: (credentials: Credentials | null) => boolean;
+      sending: () => void;
+    },
+  ): Promise<Credentials> {
+    const { refresh, signal, scheduler, fresh, sending } = options;
+    const directory = this.#file.openDirectory();
+    // The folder went since the first read, and the connection with it.
+    if (directory === null) throw gone(emptyStore(), first.id, name);
+    const load = () => this.#file.load(directory!, this.#parse) ?? emptyStore();
+    // The entry with the id in `saved`, refusing any change of how the connection sends.
+    const check = (saved: SavedConnections): Entry => {
+      const entry = pinned(saved, first.id, name);
+      if (sameIdentity(entry[0], first)) return entry;
+      throw new ConnectionFault({
+        code: "provider.connection_changed",
+        connection: name,
+        recordedId: first.id,
+        currentId: first.id,
+      });
+    };
+    try {
+      return await this.#file.locked(
+        async () => {
+          let current = check(load())[1];
+          if (fresh(current)) return current!;
+          if (refresh === undefined) throw new AuthError("Subscription credentials expired; sign in again");
+          for (let retried = false; ; retried = true) {
+            const expired = current as OAuthCredentials;
+            signal?.throwIfAborted();
+            sending();
+            const updated: unknown = await refresh(expired);
+            if (
+              typeof updated !== "object" ||
+              updated === null ||
+              Object.getPrototypeOf(updated) !== OAuthCredentials.prototype ||
+              (updated as OAuthCredentials).accountId !== expired.accountId
+            ) {
+              throw new AuthError("Subscription refresh changed account identity");
+            }
+            const checked = updated as OAuthCredentials;
+            if (!fresh(checked)) throw new AuthError("Subscription refresh returned expired credentials");
+            // The write-back alone holds the file lock, after the connection's lock. It runs with no
+            // signal: the server may have rotated the token, so the new one must not be dropped.
+            const kept = await this.#file.locked(
+              () => {
+                const saved = load();
+                const [connection, stored] = check(saved);
+                if (!sameRefreshToken(stored as OAuthCredentials, expired)) return stored as OAuthCredentials;
+                saved.entries.set(connection.name, [connection, checked]);
+                this.#file.write(directory!, dumpStoreV2(saved), null);
+                return null;
+              },
+              { scheduler, signal: null },
+            );
+            if (kept === null) return checked;
+            if (fresh(kept)) return kept;
+            if (retried) throw new AuthError("Subscription credentials changed while refreshing; sign in again");
+            current = kept;
+          }
+        },
+        { path: `${this.path}.${first.id}.lock`, signal, scheduler },
+      );
+    } finally {
+      closeFd(directory!.fd);
+    }
+  }
+
+  /**
+   * Return the secret strings of the connection with `id`, as stored, without a refresh or a lock:
+   * an API key and its header values, subscription tokens (expired or not) and the account id, or
+   * nothing for a connection without a credential or no connection, so a caller can scrub them.
+   *
+   * @throws AuthError Storage fails (`StorageError`).
+   */
+  secrets(id: string): readonly string[] {
+    const saved = this.#file.snapshot(this.#parse) ?? emptyStore();
+    for (const [connection, credentials] of saved.entries.values()) {
+      if (connection.id === id) return secretStrings(credentials);
+    }
+    return [];
   }
 }

@@ -1,6 +1,6 @@
 /**
- * Authentication scenarios written once for both runtimes: the credential store across processes,
- * the browser callback listener, `http.ts`'s `request`, and the device flow over HTTP. They are
+ * Authentication scenarios written once for both runtimes: the credential and connection stores
+ * across processes, the browser callback listener, `http.ts`'s `request`, and the device flow over HTTP. They are
  * plain async functions using `node:assert/strict`, so the same checks run as Bun tests
  * (`provider_auth.test.ts`) and, built, on Node, where this module is the main one and prints one
  * JSON line per scenario. Run with `child` as its first argument, it is one of the processes a
@@ -17,10 +17,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ProviderError } from "../../src/llm/errors.ts";
-import { AuthError, HttpResponse, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
+import {
+  ApiKeyCredentials,
+  AuthError,
+  HttpResponse,
+  OAuthCredentials,
+  type SavedConnection,
+} from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { AuthStore, ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { realScheduler, USER_AGENT } from "../../src/platform.ts";
 
 /** A spawned child, with everything it printed so far and its exit. */
@@ -31,11 +37,9 @@ interface Child {
   exited: Promise<number | null>;
 }
 
-/** Spawn this module as a child resolving `credentialId` from the store at `path`. */
-function spawnChild(path: string, credentialId: string, counterFile: string): Child {
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "child", path, credentialId, counterFile], {
-    stdio: "pipe",
-  });
+/** Spawn this module as a child with `args` after `child`. */
+function spawnChild(...args: string[]): Child {
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "child", ...args], { stdio: "pipe" });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -103,14 +107,19 @@ async function refreshIsSerializedAcrossProcesses(): Promise<void> {
   }
 }
 
-/** The child side: print `ready`, wait for `go`, resolve the login, print its access token. */
-async function child(path: string, credentialId: string, counterFile: string): Promise<void> {
+/** Print `ready`, then wait for `go` on stdin. */
+async function awaitGo(): Promise<void> {
   console.log("ready");
   let input = "";
   for await (const chunk of process.stdin) {
     input += String(chunk);
     if (input.includes("go\n")) break;
   }
+}
+
+/** The child side: print `ready`, wait for `go`, resolve the login, print its access token. */
+async function child(path: string, credentialId: string, counterFile: string): Promise<void> {
+  await awaitGo();
   const store = new AuthStore(path, { scheduler: { now: () => 1_000_000, sleep: realScheduler.sleep } });
   const credentials = await store.credentials("openai", credentialId, {
     refresh: async () => {
@@ -120,6 +129,237 @@ async function child(path: string, credentialId: string, counterFile: string): P
     },
   });
   console.log((credentials as OAuthCredentials).accessToken);
+}
+
+/** What a connection child does: refresh `id` (`hang` holds its refresh until killed), or add `names`. */
+interface ConnectionJob {
+  mode: "refresh" | "hang" | "add";
+  path: string;
+  id?: string;
+  name?: string;
+  origin?: string;
+  names?: string[];
+}
+
+/** Spawn a child doing `job`; its argv holds no secret. */
+function spawnConnectionChild(job: ConnectionJob): Child {
+  return spawnChild("connection", JSON.stringify(job));
+}
+
+/** Return an `AuthRequest` sending every OpenAI URL to `origin` instead. */
+function toServer(origin: string): AuthRequest {
+  return (method, url, options) => {
+    const target = new URL(url);
+    return request(method, origin + target.pathname + target.search, options);
+  };
+}
+
+/** The connection child: print `ready`, wait for `go`, do `job`, print what it got. */
+async function connectionChild(job: ConnectionJob): Promise<void> {
+  await awaitGo();
+  const store = new ConnectionStore(job.path);
+  if (job.mode === "add") {
+    for (const name of job.names!) {
+      await store.add(name, { provider: "anthropic", credentials: new ApiKeyCredentials(`sk-${name}`), model: "m" });
+    }
+    console.log("added");
+    return;
+  }
+  const auth = new OpenAIAuth({ request: toServer(job.origin!), scheduler: realScheduler });
+  const credentials = await store.credentials(job.id!, {
+    name: job.name!,
+    refresh: async (current) => {
+      const fresh = await auth.refresh(current);
+      if (job.mode === "hang") {
+        console.log("refreshed");
+        // Holds the refresh lock, never writing back, until the parent kills this process.
+        await realScheduler.sleep(60_000);
+      }
+      return fresh;
+    },
+  });
+  console.log((credentials as OAuthCredentials).accessToken);
+}
+
+/**
+ * Run `body` with a fresh folder, a list of the children it spawns, and a 20 s limit to race them
+ * against; however it ends, kill and reap every child, then remove the folder.
+ */
+async function withChildren(
+  body: (tmp: string, children: Child[], limit: Promise<never>) => Promise<void>,
+): Promise<void> {
+  const children: Child[] = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tmp = fs.mkdtempSync(join(tmpdir(), "yian-auth-"));
+  try {
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("the children didn't finish within 20 s")), 20_000);
+    });
+    limit.catch(() => {});
+    await body(tmp, children, limit);
+  } finally {
+    clearTimeout(timer);
+    for (const child of children) child.process.kill("SIGKILL");
+    await Promise.allSettled(children.map((child) => child.exited));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+/** Start `children` together and wait, within `limit`, until each exits 0. */
+async function finish(children: Child[], limit: Promise<never>): Promise<void> {
+  await Promise.race([Promise.all(children.map(ready)), limit]);
+  for (const child of children) child.process.stdin!.end("go\n");
+  const codes = await Promise.race([Promise.all(children.map((child) => child.exited)), limit]);
+  for (const [i, child] of children.entries()) assert.equal(codes[i], 0, `a child failed; stderr:\n${child.stderr()}`);
+}
+
+/** Save an expired subscription connection `name` whose refresh token is `refreshToken`. */
+async function expired(path: string, name: string, refreshToken: string): Promise<SavedConnection> {
+  const credentials = new OAuthCredentials({ accessToken: "old", refreshToken, expiresAt: 900, accountId: "acct" });
+  return (await new ConnectionStore(path).add(name, { provider: "openai", credentials, model: "m" })).connection;
+}
+
+/** The refresh token a token request sent. */
+function grant(received: Received): string | null {
+  return new URLSearchParams(received.body).get("refresh_token");
+}
+
+/** The access token the fake token endpoint gives for `refreshToken`. */
+function accessFor(refreshToken: string): string {
+  return `${jwt("acct")}-${refreshToken}`;
+}
+
+/** Answer `res` with `status` and `body` as JSON. */
+function reply(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+/** Answer a refresh with new tokens: `accessFor` its refresh token, and that token rotated to `<token>-next`. */
+function rotate(res: http.ServerResponse, received: Received): void {
+  const token = grant(received)!;
+  reply(res, 200, { access_token: accessFor(token), refresh_token: `${token}-next`, expires_in: 3600 });
+}
+
+/** Three processes refresh one expired connection at once: the token endpoint is called once, and all get its tokens. */
+async function connectionRefreshIsSharedAcrossProcesses(): Promise<void> {
+  const server = await localServer((res, received) => void setTimeout(() => rotate(res, received), 200));
+  try {
+    await withChildren(async (tmp, children, limit) => {
+      const path = join(tmp, "auth", "auth.json");
+      const { id } = await expired(path, "me", "r");
+      const job: ConnectionJob = { mode: "refresh", path, id, name: "me", origin: server.origin };
+      for (let i = 0; i < 3; i++) children.push(spawnConnectionChild(job));
+      await finish(children, limit);
+      for (const child of children) assert.deepEqual(child.stdout().trim().split("\n"), ["ready", accessFor("r")]);
+      assert.deepEqual(server.received.map(grant), ["r"]);
+      const stored = (await new ConnectionStore(path).credentials(id, { name: "me" })) as OAuthCredentials;
+      assert.equal(stored.refreshToken, "r-next");
+    });
+  } finally {
+    await server.close();
+  }
+}
+
+/** Two processes refresh two connections: the token endpoint answers only once both have called it. */
+async function connectionsRefreshInParallelAcrossProcesses(): Promise<void> {
+  const held: (() => void)[] = [];
+  const server = await localServer((res, received) => {
+    held.push(() => rotate(res, received));
+    if (held.length === 2) for (const answer of held) answer();
+  });
+  try {
+    await withChildren(async (tmp, children, limit) => {
+      const path = join(tmp, "auth", "auth.json");
+      for (const name of ["a", "b"]) {
+        const { id } = await expired(path, name, `${name}-r`);
+        children.push(spawnConnectionChild({ mode: "refresh", path, id, name, origin: server.origin }));
+      }
+      await finish(children, limit);
+      assert.deepEqual(children.map((child) => child.stdout().trim().split("\n")), [
+        ["ready", accessFor("a-r")],
+        ["ready", accessFor("b-r")],
+      ]);
+      assert.deepEqual(server.received.map(grant).sort(), ["a-r", "b-r"]);
+    });
+  } finally {
+    await server.close();
+  }
+}
+
+/**
+ * A process killed after its refresh call, before writing the tokens back, frees the refresh lock;
+ * the next call refreshes once with the stored token, which the server already rotated, and says
+ * to sign in again.
+ */
+async function refreshKilledBeforeWriteBackIsBounded(): Promise<void> {
+  const used = new Set<string>();
+  const server = await localServer((res, received) => {
+    const token = grant(received)!;
+    if (used.has(token)) return reply(res, 400, { error: { code: "refresh_token_reused" } });
+    used.add(token);
+    rotate(res, received);
+  });
+  try {
+    await withChildren(async (tmp, children, limit) => {
+      const path = join(tmp, "auth", "auth.json");
+      const { id } = await expired(path, "me", "r");
+      const child = spawnConnectionChild({ mode: "hang", path, id, name: "me", origin: server.origin });
+      children.push(child);
+      await Promise.race([ready(child), limit]);
+      child.process.stdin!.end("go\n");
+      const refreshed = new Promise<void>((resolve) => {
+        const check = () => child.stdout().includes("refreshed\n") && resolve();
+        child.process.stdout!.on("data", check);
+        check();
+      });
+      await Promise.race([refreshed, limit]);
+      child.process.kill("SIGKILL");
+      await child.exited;
+
+      const auth = new OpenAIAuth({ request: toServer(server.origin), scheduler: realScheduler });
+      const next = new ConnectionStore(path).credentials(id, { name: "me", refresh: (current) => auth.refresh(current) });
+      const error = await Promise.race([next.then(() => null, (reason: unknown) => reason), limit]);
+      assert.ok(error instanceof AuthError, String(error));
+      assert.match(error.message, /refresh_token_reused\); sign in again$/);
+      assert.deepEqual(server.received.map(grant), ["r", "r"]);
+      const stored = new ConnectionStore(path).read().connections;
+      assert.deepEqual(stored.map((connection) => connection.id), [id]);
+    });
+  } finally {
+    await server.close();
+  }
+}
+
+/** Processes adding connections while others refresh lose no connection, and each refresh is written once. */
+async function addsAndRefreshesAcrossProcessesLoseNothing(): Promise<void> {
+  const server = await localServer((res, received) => void setTimeout(() => rotate(res, received), 100));
+  try {
+    await withChildren(async (tmp, children, limit) => {
+      const path = join(tmp, "auth", "auth.json");
+      const ids = new Map<string, string>();
+      for (const name of ["a", "b"]) ids.set(name, (await expired(path, name, `${name}-r`)).id);
+      const added = [0, 1, 2].map((i) => [0, 1, 2, 3].map((j) => `added-${i}-${j}`));
+      for (const names of added) children.push(spawnConnectionChild({ mode: "add", path, names }));
+      for (const [name, id] of ids) {
+        const job: ConnectionJob = { mode: "refresh", path, id, name, origin: server.origin };
+        for (let i = 0; i < 2; i++) children.push(spawnConnectionChild(job));
+      }
+      await finish(children, limit);
+      assert.deepEqual(server.received.map(grant).sort(), ["a-r", "b-r"]);
+      const store = new ConnectionStore(path);
+      assert.deepEqual(
+        store.read().connections.map((connection) => connection.name).sort(),
+        ["a", "b", ...added.flat()].sort(),
+      );
+      for (const [name, id] of ids) {
+        const stored = (await store.credentials(id, { name })) as OAuthCredentials;
+        assert.deepEqual([stored.accessToken, stored.refreshToken], [accessFor(`${name}-r`), `${name}-r-next`]);
+      }
+    });
+  } finally {
+    await server.close();
+  }
 }
 
 /** Send `data` to the login callback listener and return everything it answers before closing. */
@@ -372,6 +612,10 @@ async function deviceFlowEndToEndOverHttp(): Promise<void> {
 /** The scenarios by name, in the order `main` runs them. */
 export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   test_refresh_is_serialized_across_processes: refreshIsSerializedAcrossProcesses,
+  "a connection's refresh is shared across processes": connectionRefreshIsSharedAcrossProcesses,
+  "connections refresh in parallel across processes": connectionsRefreshInParallelAcrossProcesses,
+  "a refresh killed before its write-back is bounded": refreshKilledBeforeWriteBackIsBounded,
+  "adds and refreshes across processes lose nothing": addsAndRefreshesAcrossProcessesLoseNothing,
   "browser login through the listener": browserLoginThroughTheListener,
   "listener answers bad requests and times out": listenerAnswersBadRequestsAndTimesOut,
   "request decodes, refuses redirects and caps bodies": requestDecodesRefusesRedirectsAndCapsBodies,
@@ -396,7 +640,9 @@ async function main(): Promise<number> {
 
 // `import.meta.main` doesn't exist on Node 22.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === "child") {
+  if (process.argv[2] === "child" && process.argv[3] === "connection") {
+    await connectionChild(JSON.parse(process.argv[4]!) as ConnectionJob);
+  } else if (process.argv[2] === "child") {
     const [path, credentialId, counterFile] = process.argv.slice(3) as [string, string, string];
     await child(path, credentialId, counterFile);
   } else {

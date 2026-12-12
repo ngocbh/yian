@@ -2,9 +2,10 @@
  * Canonical provider to API-key environment variable mapping.
  *
  * The single source of truth for which environment variables hold the API key for each supported
- * LLM provider, and in which order they are read. It holds names only and reads no environment;
- * the clients and the CLI read the variables. A config `apiKey` takes precedence over these
- * variables when the client is built.
+ * LLM provider, and in which order they are read; which variable sets where a provider's
+ * environment connections call; and so which variables an `env:` connection can name. It holds
+ * names only and reads no environment; the clients and the CLI read the variables. A config
+ * `apiKey` takes precedence over these variables when the client is built.
  *
  * When adding a new provider, register its variable here so the CLI asks for it instead of the
  * first API call failing.
@@ -47,6 +48,32 @@ const API_KEY_ENV_FALLBACKS: Readonly<Record<string, readonly string[]>> = Objec
 );
 
 /**
+ * Provider name to the variable that sets where its environment connections call, when set: the
+ * base URL, or Azure's resource endpoint. `OLLAMA_BASE_URL` may carry Basic-auth credentials.
+ */
+export const PROVIDER_BASE_URL_ENV: Readonly<Record<string, string>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, string>, {
+    openai: "OPENAI_BASE_URL",
+    anthropic: "ANTHROPIC_BASE_URL",
+    google: "GOOGLE_GEMINI_BASE_URL",
+    azure: "AZURE_OPENAI_ENDPOINT",
+    ollama: "OLLAMA_BASE_URL",
+    vllm: "VLLM_BASE_URL",
+  }),
+);
+
+/** The variable an Azure AD token is read from, for its own environment connection. */
+export const AZURE_AD_TOKEN_ENV = "AZURE_OPENAI_AD_TOKEN";
+
+/** A variable an environment connection `env:<variable>` is read from, and what it connects to. */
+export interface EnvConnectionVariable {
+  readonly variable: string;
+  readonly provider: string;
+  /** `none` for a keyless local server's URL variable. */
+  readonly method: "api_key" | "ad_token" | "none";
+}
+
+/**
  * Self-hosted runtimes whose key variable may be unset.
  *
  * vLLM runs keyless unless its server was started with `--api-key`, so its client sends a dummy
@@ -75,3 +102,23 @@ export function apiKeyEnvNames(provider: string): readonly string[] {
   if (own === null) return [];
   return [own, ...(API_KEY_ENV_FALLBACKS[provider.toLowerCase()] ?? [])];
 }
+
+/**
+ * Every variable an environment connection can name, in listing order: by provider, each of its
+ * key variables (`apiKeyEnvNames`), then Azure's AD token, then the URL variable of a keyless
+ * local server (Ollama, and vLLM, whose key is optional).
+ */
+export const ENV_CONNECTION_VARIABLES: readonly EnvConnectionVariable[] = Object.freeze(
+  Object.keys(PROVIDER_API_KEY_ENV).flatMap((provider): EnvConnectionVariable[] => {
+    const variables: EnvConnectionVariable[] = apiKeyEnvNames(provider).map((variable) => ({
+      variable,
+      provider,
+      method: "api_key",
+    }));
+    if (provider === "azure") variables.push({ variable: AZURE_AD_TOKEN_ENV, provider, method: "ad_token" });
+    if (PROVIDER_API_KEY_ENV[provider] === null || OPTIONAL_API_KEY_PROVIDERS.has(provider)) {
+      variables.push({ variable: PROVIDER_BASE_URL_ENV[provider]!, provider, method: "none" });
+    }
+    return variables.map((each) => Object.freeze(each));
+  }),
+);

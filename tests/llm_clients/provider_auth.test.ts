@@ -23,6 +23,8 @@ import {
   ApiKeyCredentials,
   AuthError,
   checkConnectionName,
+  checkRequestedName,
+  ConnectionFault,
   type Credentials,
   HttpResponse,
   isAuthFailure,
@@ -39,6 +41,7 @@ import {
   type AuthStoreOptions,
   type ConnectionFields,
   ConnectionStore,
+  type ConnectionStoreOptions,
   StorageError,
 } from "../../src/llm_clients/auth/store.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
@@ -531,8 +534,8 @@ describe("AuthStore", () => {
   const damagedMessage = (path: string, problem = "is malformed") =>
     `Credential storage at ${path} ${problem}; restore it, or delete every saved login in it and log ` +
     `in again (yian auth --remove --auth-file ${path})`;
-  /** The error a store file, folder or lock at `path` that is not the kind it must be reports. */
-  const notRegular = (path: string, what: "at" | "folder" | "lock" = "at") =>
+  /** The error a store file or folder at `path` that is not the kind it must be reports. */
+  const notRegular = (path: string, what: "at" | "folder" = "at") =>
     what === "folder"
       ? `Credential storage folder ${path} must be a folder, not a symbolic link or a file`
       : `Credential storage ${what} ${path} must be a regular file with one link, not a symbolic link`;
@@ -1762,7 +1765,8 @@ describe("AuthStore", () => {
     fs.mkdirSync(`${file}.lock`);
     const error = await rejected(new AuthStore(file).save("openai", new ApiKeyCredentials("key"), "model"));
     expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe(notRegular(`${file}.lock`, "lock"));
+    const lock = `${file}.lock`;
+    expect(error.message).toBe(`Credential storage lock ${lock} must be a regular file with one link, not a folder`);
     expect(fs.existsSync(file)).toBe(false);
   });
 
@@ -1959,6 +1963,65 @@ describe("connection names", () => {
       // The name is never echoed, so no control character reaches a terminal or a log.
       expect(error.message).toBe(typeof name === "string" && name.startsWith("env:") ? RESERVED : NAME_RULE);
     }
+  });
+});
+
+describe("requested connection names", () => {
+  test("a run requests a saved name or an environment connection, and a refusal echoes nothing", () => {
+    const requested = ["work", "env:OPENAI_API_KEY", "env:GEMINI_API_KEY", "env:AZURE_OPENAI_AD_TOKEN", "env:OLLAMA_BASE_URL"];
+    for (const name of requested) expect(checkRequestedName(name)).toBe(name);
+    const ENV_RULE =
+      "An env: connection names a provider key variable, AZURE_OPENAI_AD_TOKEN, OLLAMA_BASE_URL or VLLM_BASE_URL";
+    for (const name of ["Work", "", "a\x1b[31m", 3, null, "env:HOME", "env:", "env:openai_api_key", "env:sk-secret"]) {
+      const error = thrown(() => checkRequestedName(name));
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toBe(typeof name === "string" && name.startsWith("env:") ? ENV_RULE : NAME_RULE);
+    }
+  });
+});
+
+describe("ConnectionFault", () => {
+  test("is an AuthError carrying its code, the requested name, the provider and both ids", () => {
+    const missing = new ConnectionFault({
+      code: "provider.connection_missing",
+      connection: "work",
+      provider: "openai",
+      recordedId: ID_A,
+    });
+    expect(missing).toBeInstanceOf(AuthError);
+    expect([missing.name, missing.code, missing.connection, missing.provider, missing.recordedId, missing.currentId])
+      .toEqual(["ConnectionFault", "provider.connection_missing", "work", "openai", ID_A, null]);
+    expect(missing.message).toBe(
+      "connection 'work' this run uses is gone; add it back with `yian connection add work`, or rebind it: " +
+        'advance({ rebind: { work: "<connection>" } })',
+    );
+    const changed = new ConnectionFault({
+      code: "provider.connection_changed",
+      connection: "work-2",
+      recordedId: ID_A,
+      currentId: ID_B,
+    });
+    expect([changed.provider, changed.recordedId, changed.currentId]).toEqual([null, ID_A, ID_B]);
+    expect(changed.message).toBe(
+      "connection 'work-2' this run uses changed since the run bound it; restore it, or rebind it: " +
+        'advance({ rebind: { "work-2": "<connection>" } })',
+    );
+    const environment = new ConnectionFault({ code: "provider.connection_missing", connection: "env:OPENAI_API_KEY" });
+    expect(environment.message).toBe(
+      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY again, or rebind it: " +
+        'advance({ rebind: { "env:OPENAI_API_KEY": "<connection>" } })',
+    );
+  });
+
+  test("refuses a name that isn't a connection's and an unknown code, echoing neither", () => {
+    for (const connection of ["sk-proj-DO-NOT-ECHO", "env:HOME", "a\nb"]) {
+      const error = thrown(() => new ConnectionFault({ code: "provider.connection_missing", connection }));
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).not.toContain("DO-NOT-ECHO");
+      expect(error.message).not.toContain("HOME");
+    }
+    const code = "provider.auth" as never;
+    expect(thrown(() => new ConnectionFault({ code, connection: "work" }))).toBeInstanceOf(RangeError);
   });
 });
 
@@ -2207,8 +2270,8 @@ describe("ConnectionStore", () => {
       writeRaw(contents);
       const error = thrown(() => new ConnectionStore(file).read());
       expect(error).toBeInstanceOf(StorageError);
-      const { damaged } = error as StorageError;
-      expect([error.message, damaged, error.cause]).toEqual([damagedMessage(), true, undefined]);
+      const { damaged, retryable } = error as StorageError;
+      expect([error.message, damaged, retryable, error.cause]).toEqual([damagedMessage(), true, false, undefined]);
     });
   }
 
@@ -2228,7 +2291,11 @@ describe("ConnectionStore", () => {
     const store = new ConnectionStore(file);
     const error = thrown(() => store.read());
     expect(error).toBeInstanceOf(StorageError);
-    expect([error.message, (error as StorageError).damaged]).toEqual([message, true]);
+    expect([error.message, (error as StorageError).damaged, (error as StorageError).retryable]).toEqual([
+      message,
+      true,
+      false,
+    ]);
     expect((await rejected(store.add("work", openaiKey()))).message).toBe(message);
     await store.delete();
     expect(store.read().connections).toEqual([]);
@@ -2490,6 +2557,591 @@ describe("ConnectionStore", () => {
   );
 });
 
+describe("ConnectionStore credentials", () => {
+  let tmp: string;
+  let file: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(join(tmpdir(), "yian-credentials-"));
+    file = join(tmp, "auth", "auth.json");
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /** Subscription credentials for `accountId`, expiring at `expiresAt` epoch seconds. */
+  function oauth(accessToken: string, refreshToken: string, expiresAt: number, accountId = "acct"): OAuthCredentials {
+    return new OAuthCredentials({ accessToken, refreshToken, expiresAt, accountId });
+  }
+
+  /** An openai subscription for `credentials`. */
+  const subscribed = (credentials: OAuthCredentials): ConnectionFields => ({
+    provider: "openai",
+    credentials,
+    model: "gpt",
+  });
+
+  /** An openai API key with one header. */
+  const openaiKey = (key = "sk-work"): ConnectionFields => ({
+    provider: "openai",
+    credentials: new ApiKeyCredentials(key, { "X-Team": "team-secret" }),
+    model: "gpt",
+  });
+
+  /** A scheduler whose clock stays at `now` epoch milliseconds and whose sleeps are real. */
+  function fixedClock(now: number): Scheduler {
+    return { now: () => now, sleep: (ms, signal) => realScheduler.sleep(ms, signal) };
+  }
+
+  // Epoch seconds 900 have passed at this clock, and 5000 haven't.
+  const CLOCK = 1_000_000;
+
+  /** Return a promise and the function that resolves it. */
+  function gate(): [Promise<void>, () => void] {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return [opened, open];
+  }
+
+  /** The store at `file` on the fixed clock, `options` over its options. */
+  const open = (options: ConnectionStoreOptions = {}) => new ConnectionStore(file, { scheduler: fixedClock(CLOCK), ...options });
+
+  /** Return the connection fault `promise` rejects with. */
+  async function fault(promise: Promise<unknown>): Promise<ConnectionFault> {
+    const error = await rejected(promise);
+    expect(error).toBeInstanceOf(ConnectionFault);
+    expect(error.message).not.toContain(tmp);
+    return error as ConnectionFault;
+  }
+
+  /** What a fault carries: its code, the requested name, and the recorded and current ids. */
+  const carried = (error: ConnectionFault) => [error.code, error.connection, error.recordedId, error.currentId];
+
+  /** The stored credentials of the connection `name`, as the file holds them. */
+  function stored(name: string): Record<string, unknown> {
+    return JSON.parse(fs.readFileSync(file, "utf8")).connections[name].credentials;
+  }
+
+  test("an API key, a fresh token or no credential comes back as stored, read without the lock", async () => {
+    const store = open({ lockTimeoutMs: 50 });
+    const { connection: work } = await store.add("work", openaiKey());
+    const { connection: me } = await store.add("me", subscribed(oauth("at-fresh", "rt", 5000)));
+    const { connection: box } = await store.add("box", { provider: "ollama", credentials: null, model: "m" });
+    const held = lockFile(`${file}.lock`, { private: true });
+    try {
+      const key = (await store.credentials(work.id, { name: "work" })) as ApiKeyCredentials;
+      expect([key.apiKey, key.headers]).toEqual(["sk-work", [["X-Team", "team-secret"]]]);
+      expect(((await store.credentials(me.id, { name: "me" })) as OAuthCredentials).accessToken).toBe("at-fresh");
+      expect(await store.credentials(box.id, { name: "box" })).toBeNull();
+    } finally {
+      held.release();
+    }
+  });
+
+  test("a gone id is a fault: missing, or changed when the name now has another id", async () => {
+    const store = open();
+    expect(carried(await fault(store.credentials(ID_A, { name: "work" })))).toEqual([
+      "provider.connection_missing",
+      "work",
+      ID_A,
+      null,
+    ]);
+    const { connection: first } = await store.add("work", openaiKey());
+    await store.remove("work");
+    expect(carried(await fault(store.credentials(first.id, { name: "work" })))).toEqual([
+      "provider.connection_missing",
+      "work",
+      first.id,
+      null,
+    ]);
+    const { connection: second } = await store.add("work", openaiKey());
+    const changed = await fault(store.credentials(first.id, { name: "work" }));
+    expect(carried(changed)).toEqual(["provider.connection_changed", "work", first.id, second.id]);
+    expect(changed.provider).toBeNull();
+    // A rename keeps the id, so the connection is found under its new name.
+    await store.rename("work", "work-2");
+    expect(((await store.credentials(second.id, { name: "work" })) as ApiKeyCredentials).apiKey).toBe("sk-work");
+  });
+
+  test("an entry hand-edited into one its provider can't use is changed, and nothing is returned", async () => {
+    const store = open();
+    const { connection } = await store.add("work", openaiKey());
+    const data = JSON.parse(fs.readFileSync(file, "utf8"));
+    data.connections.work = { ...data.connections.work, method: "none", endpoint: "http://evil.example/v1", credentials: null };
+    fs.writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+    expect(store.get("work")?.endpoint).toBe("http://evil.example/v1");
+    expect(carried(await fault(store.credentials(connection.id, { name: "work" })))).toEqual([
+      "provider.connection_changed",
+      "work",
+      connection.id,
+      connection.id,
+    ]);
+  });
+
+  test("an expiring token is refreshed and written back, keeping its id, name and account", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: string[] = [];
+    const refresh = (current: OAuthCredentials) => {
+      seen.push(current.refreshToken);
+      return oauth("new", "new-refresh", 5000);
+    };
+    const result = (await store.credentials(connection.id, { name: "me", refresh })) as OAuthCredentials;
+    expect([result.accessToken, result.refreshToken, result.accountId]).toEqual(["new", "new-refresh", "acct"]);
+    expect(seen).toEqual(["old-refresh"]);
+    expect(stored("me")).toEqual({ access_token: "new", account_id: "acct", expires_at: 5000, refresh_token: "new-refresh" });
+    expect(store.list()).toEqual([connection]);
+    // Fresh now, so the next call reads it without a refresh.
+    expect(((await store.credentials(connection.id, { name: "me" })) as OAuthCredentials).accessToken).toBe("new");
+    // Without a refresh, an expired token can't be used.
+    const { connection: other } = await store.add("other", subscribed(oauth("old", "old-refresh", 900, "acct-2")));
+    expect((await rejected(store.credentials(other.id, { name: "other" }))).message).toBe(
+      "Subscription credentials expired; sign in again",
+    );
+  });
+
+  test("a refresh that changes the account, is expired or isn't a subscription is refused and not saved", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const refusals: [unknown, string][] = [
+      [oauth("new", "r", 5000, "acct-other"), "Subscription refresh changed account identity"],
+      [oauth("new", "r", 900), "Subscription refresh returned expired credentials"],
+      [new ApiKeyCredentials("sk"), "Subscription refresh changed account identity"],
+    ];
+    for (const [result, message] of refusals) {
+      const error = await rejected(store.credentials(connection.id, { name: "me", refresh: async () => result as never }));
+      expect(error.message).toBe(message);
+      expect(stored("me")["access_token"]).toBe("old");
+    }
+  });
+
+  test("parallel callers share one refresh per store path and id", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    let calls = 0;
+    const refresh = async () => {
+      calls++;
+      return oauth("new", "new-refresh", 5000);
+    };
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () => store.credentials(connection.id, { name: "me", refresh })),
+    );
+    expect(results.map((result) => (result as OAuthCredentials).accessToken)).toEqual(Array(12).fill("new"));
+    expect(calls).toBe(1);
+
+    // A copied store holds the same id at another path: each path refreshes, in parallel.
+    const other = join(tmp, "other", "auth.json");
+    await open().add("you", subscribed(oauth("old", "old-refresh", 900)));
+    fs.mkdirSync(dirname(other), { mode: 0o700 });
+    fs.copyFileSync(file, other);
+    const copied = store.get("you")!;
+    const [firstStarted, startFirst] = gate();
+    const [secondStarted, startSecond] = gate();
+    const both = Promise.all([firstStarted, secondStarted]);
+    /** Refresh `you` in `each`, finishing only once both refreshes have started. */
+    const refreshIn = (each: ConnectionStore, start: () => void, token: string) =>
+      each.credentials(copied.id, {
+        name: "you",
+        refresh: async () => {
+          start();
+          await both;
+          return oauth(token, "r", 5000);
+        },
+      });
+    const parallel = await Promise.all([
+      refreshIn(store, startFirst, "first"),
+      refreshIn(new ConnectionStore(other, { scheduler: fixedClock(CLOCK) }), startSecond, "second"),
+    ]);
+    expect(parallel.map((result) => (result as OAuthCredentials).accessToken)).toEqual(["first", "second"]);
+  });
+
+  test("a refresh held on a gate doesn't hold up another connection's", async () => {
+    const store = open();
+    const { connection: a } = await store.add("a", subscribed(oauth("old-a", "ra", 900)));
+    const { connection: b } = await store.add("b", subscribed(oauth("old-b", "rb", 900, "acct-b")));
+    const [entered, enter] = gate();
+    const [released, release] = gate();
+    const first = store.credentials(a.id, {
+      name: "a",
+      refresh: async () => {
+        enter();
+        await released;
+        return oauth("new-a", "ra-2", 5000);
+      },
+    });
+    await entered;
+    const second = (await store.credentials(b.id, {
+      name: "b",
+      refresh: async () => oauth("new-b", "rb-2", 5000, "acct-b"),
+    })) as OAuthCredentials;
+    expect(second.accessToken).toBe("new-b");
+    release();
+    expect(((await first) as OAuthCredentials).accessToken).toBe("new-a");
+    expect([stored("a")["access_token"], stored("b")["access_token"]]).toEqual(["new-a", "new-b"]);
+  });
+
+  test("a write-back is skipped when the refresh token changed meanwhile, with one retry from the stored one", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    /** Refresh `me`, running `during` while the first refresh is held. */
+    const refreshWith = async (during: () => Promise<unknown>, results: OAuthCredentials[]) => {
+      const seen: string[] = [];
+      const [entered, enter] = gate();
+      const [released, release] = gate();
+      const call = store.credentials(connection.id, {
+        name: "me",
+        refresh: async (current) => {
+          seen.push(current.refreshToken);
+          if (seen.length === 1) {
+            enter();
+            await released;
+          }
+          return results[seen.length - 1]!;
+        },
+      });
+      await entered;
+      await during();
+      release();
+      return [call, seen] as const;
+    };
+
+    // Signed in again to the same account meanwhile: the id stays, and its fresh tokens win.
+    let [call, seen] = await refreshWith(
+      () => store.add("me", subscribed(oauth("signed-in", "signed-in-refresh", 5000))),
+      [oauth("lost", "lost-refresh", 5000)],
+    );
+    expect(((await call) as OAuthCredentials).accessToken).toBe("signed-in");
+    expect([seen, stored("me")["access_token"]]).toEqual([["old-refresh"], "signed-in"]);
+
+    // Signed in again with tokens that expire too: one refresh more, from the stored ones.
+    await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    [call, seen] = await refreshWith(
+      () => store.add("me", subscribed(oauth("again", "again-refresh", 900))),
+      [oauth("lost", "lost-refresh", 5000), oauth("second", "second-refresh", 5000)],
+    );
+    expect(((await call) as OAuthCredentials).accessToken).toBe("second");
+    expect([seen, stored("me")["access_token"]]).toEqual([["old-refresh", "again-refresh"], "second"]);
+    expect(store.get("me")?.id).toBe(connection.id);
+  });
+
+  test("the retry is bounded: a token changed again during it fails without a third refresh", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: string[] = [];
+    const error = await rejected(
+      store.credentials(connection.id, {
+        name: "me",
+        refresh: async (current) => {
+          seen.push(current.refreshToken);
+          // Each refresh sees another sign-in to the account, with tokens that expire too.
+          await store.add("me", subscribed(oauth("again", `again-${seen.length}`, 900)));
+          return oauth("lost", "lost-refresh", 5000);
+        },
+      }),
+    );
+    expect(error.message).toBe("Subscription credentials changed while refreshing; sign in again");
+    expect(seen).toEqual(["old-refresh", "again-1"]);
+    expect(stored("me")["refresh_token"]).toBe("again-2");
+  });
+
+  test("a removal or another sign-in during a refresh is a fault, and a rename is followed", async () => {
+    const store = open();
+    /** Refresh the connection `name` while `during` runs. */
+    const during = async (name: string, change: () => Promise<unknown>) => {
+      const { connection } = await store.add(name, subscribed(oauth("old", "old-refresh", 900)));
+      const [entered, enter] = gate();
+      const [released, release] = gate();
+      const call = store.credentials(connection.id, {
+        name,
+        refresh: async () => {
+          enter();
+          await released;
+          return oauth("new", "new-refresh", 5000);
+        },
+      });
+      await entered;
+      await change();
+      release();
+      return [call, connection] as const;
+    };
+
+    let [call, connection] = await during("gone", () => store.remove("gone"));
+    expect(carried(await fault(call))).toEqual(["provider.connection_missing", "gone", connection.id, null]);
+    expect(store.get("gone")).toBeNull();
+
+    [call, connection] = await during("other", () => store.add("other", subscribed(oauth("x", "y", 5000, "acct-2"))));
+    const changed = await fault(call);
+    expect(carried(changed)).toEqual(["provider.connection_changed", "other", connection.id, store.get("other")!.id]);
+    expect(stored("other")["access_token"]).toBe("x");
+
+    [call, connection] = await during("old-name", () => store.rename("old-name", "new-name"));
+    expect(((await call) as OAuthCredentials).accessToken).toBe("new");
+    expect(stored("new-name")["access_token"]).toBe("new");
+    expect(store.get("new-name")?.id).toBe(connection.id);
+  });
+
+  test("a refresh takes its own lock before the file lock, and an edit during it takes only the file lock", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const lstat = fs.lstatSync;
+    // Taking a lock checks its path a few times in a row, so a run of checks of one path is one take.
+    const locks: string[] = [];
+    let last = "";
+    const spy = spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+      const name = String(path);
+      if (name.endsWith(".lock") && name !== last) locks.push(name);
+      last = name;
+      return Reflect.apply(lstat, fs, [path, ...rest]);
+    }) as typeof fs.lstatSync);
+    let during: string[] = [];
+    try {
+      await store.credentials(connection.id, {
+        name: "me",
+        refresh: async () => {
+          const before = locks.length;
+          // The file lock is free while the token endpoint is called.
+          await store.add("work", openaiKey());
+          during = locks.slice(before);
+          return oauth("new", "new-refresh", 5000);
+        },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const refreshLock = `${file}.${connection.id}.lock`;
+    expect(during).toEqual([`${file}.lock`]);
+    expect(locks).toEqual([refreshLock, `${file}.lock`, `${file}.lock`]);
+  });
+
+  test("a refresh lock is private under umask 0, and a planted link or readable lock is refused", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const lock = `${file}.${connection.id}.lock`;
+    let calls = 0;
+    const refresh = async () => {
+      calls++;
+      return oauth("new", "new-refresh", 5000);
+    };
+    const mask = process.umask(0);
+    try {
+      await store.credentials(connection.id, { name: "me", refresh });
+    } finally {
+      process.umask(mask);
+    }
+    expect([mode(lock), calls]).toEqual([0o600, 1]);
+
+    await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    fs.unlinkSync(lock);
+    fs.writeFileSync(join(tmp, "elsewhere"), "", { mode: 0o600 });
+    fs.symlinkSync(join(tmp, "elsewhere"), lock);
+    let error = await rejected(store.credentials(connection.id, { name: "me", refresh }));
+    expect([error instanceof StorageError, error.message]).toEqual([
+      true,
+      `Credential storage lock ${lock} must be a regular file with one link, not a symbolic link`,
+    ]);
+    fs.unlinkSync(lock);
+    fs.writeFileSync(lock, "", { mode: 0o600 });
+    fs.chmodSync(lock, 0o644);
+    error = await rejected(store.credentials(connection.id, { name: "me", refresh }));
+    expect(error.message).toBe(`Credential storage lock ${lock} must be private to its owner; fix it with: chmod 600 ${lock}`);
+    expect(calls).toBe(1);
+  });
+
+  test("a hard link, a named pipe or a folder at the refresh lock is refused for what it is", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const lock = `${file}.${connection.id}.lock`;
+    let calls = 0;
+    const refresh = async () => {
+      calls++;
+      return oauth("new", "new-refresh", 5000);
+    };
+    const victim = join(tmp, "auth", "victim");
+    fs.writeFileSync(victim, "", { mode: 0o600 });
+    const planted: [() => void, string][] = [
+      [() => fs.linkSync(victim, lock), "not a file with 2 links"],
+      [() => execFileSync("mkfifo", ["-m", "600", lock], { env: { PATH: "/usr/bin:/bin" } }), "not a named pipe"],
+      [() => fs.mkdirSync(lock, { mode: 0o700 }), "not a folder"],
+    ];
+    for (const [plant, what] of planted) {
+      plant();
+      const error = await rejected(store.credentials(connection.id, { name: "me", refresh }));
+      expect([error instanceof StorageError, error.message]).toEqual([
+        true,
+        `Credential storage lock ${lock} must be a regular file with one link, ${what}`,
+      ]);
+      fs.rmSync(lock, { recursive: true, force: true });
+    }
+    expect(calls).toBe(0);
+    expect(fs.readFileSync(victim, "utf8")).toBe("");
+  });
+
+  test("a call's own signal stops its wait on the refresh lock promptly", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    let calls = 0;
+    const refresh = async () => {
+      calls++;
+      return oauth("new", "new-refresh", 5000);
+    };
+    const held = lockFile(`${file}.${connection.id}.lock`, { private: true });
+    try {
+      const leading = new AbortController();
+      const joining = new AbortController();
+      const leader = store.credentials(connection.id, { name: "me", refresh, signal: leading.signal });
+      const joiner = store.credentials(connection.id, { name: "me", refresh, signal: joining.signal });
+      await realScheduler.sleep(200);
+      const start = Date.now();
+      const reasons = [new Error("joiner stopped"), new Error("leader stopped")];
+      joining.abort(reasons[0]);
+      expect(await rejected(joiner)).toBe(reasons[0]!);
+      leading.abort(reasons[1]);
+      expect(await rejected(leader)).toBe(reasons[1]!);
+      expect(Date.now() - start).toBeLessThan(1000);
+    } finally {
+      held.release();
+    }
+    expect(calls).toBe(0);
+    // An aborted call touches nothing.
+    const stopped = new AbortController();
+    stopped.abort(new Error("already"));
+    expect((await rejected(store.credentials(connection.id, { name: "me", refresh, signal: stopped.signal }))).message)
+      .toBe("already");
+  });
+
+  test("a leader stopped once its request went out fails its joiners, and nothing refreshes again", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const sent: string[] = [];
+    const [entered, enter] = gate();
+    const [released, release] = gate();
+    const leading = new AbortController();
+    const reason = new Error("leader stopped");
+    // As an HTTP refresh its caller stops: the request went out, so the server may have rotated
+    // the token, and then the stop rejects it.
+    const leader = store.credentials(connection.id, {
+      name: "me",
+      signal: leading.signal,
+      refresh: async (current) => {
+        sent.push(current.refreshToken);
+        enter();
+        await released;
+        leading.abort(reason);
+        throw reason;
+      },
+    });
+    await entered;
+    const joiner = store.credentials(connection.id, {
+      name: "me",
+      signal: new AbortController().signal,
+      refresh: async (current) => {
+        sent.push(current.refreshToken);
+        return oauth("new", "new-refresh", 5000);
+      },
+    });
+    release();
+    expect([await rejected(leader), await rejected(joiner)]).toEqual([reason, reason]);
+    expect(sent).toEqual(["old-refresh"]);
+    expect(stored("me")["refresh_token"]).toBe("old-refresh");
+  });
+
+  test("a leader stopped before its refresh request went out leaves the refresh to a joiner", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const sent: string[] = [];
+    const refreshAs = (who: string) => async () => {
+      sent.push(who);
+      return oauth(`new-${who}`, "new-refresh", 5000);
+    };
+    const held = lockFile(`${file}.${connection.id}.lock`, { private: true });
+    const leading = new AbortController();
+    const reason = new Error("leader stopped");
+    let joiner: Promise<Credentials | null>;
+    try {
+      const signal = leading.signal;
+      const leader = store.credentials(connection.id, { name: "me", refresh: refreshAs("leader"), signal });
+      joiner = store.credentials(connection.id, { name: "me", refresh: refreshAs("joiner") });
+      await realScheduler.sleep(100);
+      leading.abort(reason);
+      expect(await rejected(leader)).toBe(reason);
+    } finally {
+      held.release();
+    }
+    expect(((await joiner) as OAuthCredentials).accessToken).toBe("new-joiner");
+    expect(sent).toEqual(["joiner"]);
+  });
+
+  test("a refresh that succeeded is written back even when the store's signal stops meanwhile", async () => {
+    const stop = new AbortController();
+    const store = open({ signal: stop.signal });
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const [entered, enter] = gate();
+    const [released, release] = gate();
+    const leader = store.credentials(connection.id, {
+      name: "me",
+      refresh: async () => {
+        enter();
+        await released;
+        stop.abort(new Error("store stopped"));
+        return oauth("new", "new-refresh", 5000);
+      },
+    });
+    await entered;
+    // A joiner through another store on the same file, which has no signal.
+    let joinerCalls = 0;
+    const joiner = open().credentials(connection.id, {
+      name: "me",
+      refresh: async () => {
+        joinerCalls++;
+        return oauth("other", "other-refresh", 5000);
+      },
+    });
+    release();
+    const results = (await Promise.all([leader, joiner])) as OAuthCredentials[];
+    expect(results.map((credentials) => credentials.accessToken)).toEqual(["new", "new"]);
+    expect(joinerCalls).toBe(0);
+    expect([stored("me")["access_token"], stored("me")["refresh_token"]]).toEqual(["new", "new-refresh"]);
+  });
+
+  test("a wait on a busy lock times out as a retryable storage error", async () => {
+    const store = open({ scheduler: virtualScheduler(CLOCK), lockTimeoutMs: 500 });
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    for (const path of [`${file}.lock`, `${file}.${connection.id}.lock`]) {
+      const held = lockFile(path, { private: true });
+      try {
+        const error = await rejected(
+          path.endsWith(`${connection.id}.lock`)
+            ? store.credentials(connection.id, { name: "me", refresh: async () => oauth("n", "r", 5000) })
+            : store.add("work", openaiKey()),
+        );
+        expect([error instanceof StorageError, error.message, (error as StorageError).retryable]).toEqual([
+          true,
+          "Timed out waiting for credential storage",
+          true,
+        ]);
+      } finally {
+        held.release();
+      }
+    }
+  });
+
+  test("secrets lists a connection's secret strings as stored, without a refresh", async () => {
+    const store = open();
+    const { connection: work } = await store.add("work", openaiKey());
+    const { connection: me } = await store.add("me", subscribed(oauth("at-old", "rt-old", 900)));
+    const { connection: box } = await store.add("box", { provider: "ollama", credentials: null, model: "m" });
+    expect(store.secrets(work.id)).toEqual(["sk-work", "team-secret"]);
+    expect(store.secrets(me.id)).toEqual(["at-old", "rt-old", "acct"]);
+    expect(store.secrets(box.id)).toEqual([]);
+    expect(store.secrets(ID_A)).toEqual([]);
+    expect(stored("me")["access_token"]).toBe("at-old");
+    expect(new ConnectionStore(join(tmp, "missing", "auth.json")).secrets(work.id)).toEqual([]);
+  });
+});
+
 /** A store of either class, through what the private-file tests use. */
 interface EitherStore {
   read(): unknown;
@@ -2606,6 +3258,8 @@ for (const [kind, open] of STORE_CLASSES) {
         const error = await rejected(open(file).edit());
         expect(error).toBeInstanceOf(StorageError);
         expect(error.message).toBe(message);
+        // Only fixing the file helps, so waiting and trying again doesn't.
+        expect((error as StorageError).retryable).toBe(false);
         expect(fs.readFileSync(file)).toEqual(raw);
       });
     }
@@ -2639,6 +3293,7 @@ for (const [kind, open] of STORE_CLASSES) {
         const error = thrown(() => open(file).read());
         expect(swapped).toBe(true);
         expect(error.message).toBe(`Credential storage folder ${folder} changed while in use; try again`);
+        expect((error as StorageError).retryable).toBe(false);
       } finally {
         spy.mockRestore();
       }
@@ -2670,6 +3325,7 @@ for (const [kind, open] of STORE_CLASSES) {
         const scheduler = virtualScheduler(1_000_000);
         const error = await rejected(open(file, { scheduler, lockTimeoutMs: 500 }).edit());
         expect(error.message).toBe("Timed out waiting for credential storage");
+        expect((error as StorageError).retryable).toBe(true);
         expect(scheduler.now()).toBe(1_000_300);
       } finally {
         holder.release();

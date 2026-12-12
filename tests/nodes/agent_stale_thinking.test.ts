@@ -189,6 +189,8 @@ describe("an agent that starts on another's messages", () => {
     const events: unknown[] = [];
     const { api, result } = await run("[lookup, save]", { events });
     expect(result.status, result.failure?.message).toBe("succeeded");
+    const offered = api.sent.map(({ tools }) => tools!.map(({ name }) => name));
+    expect(offered).toEqual([["lookup"], ["lookup"], ["lookup", "save"], ["lookup", "save"]]);
     expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], [], ["S3"]]);
     expect(api.refused).toEqual([]);
     expect(events).toEqual(["first", "second"].map((node_id) => ({ node_id, reason: "other_prefix" })));

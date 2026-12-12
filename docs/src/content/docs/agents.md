@@ -381,8 +381,12 @@ The file uses the `mcpServers` format other MCP clients use:
 | `type` | Optional: `stdio`, `http` or `streamable-http`; must match `command` or `url` |
 | `disabled` | `true` turns the server off, even one an earlier file defines |
 | `concurrencySafe` | `true`, or a list of tool names: those tools' calls in one reply may run together (default `false`) |
+| `tools` | `{"allow": [...], "deny": [...]}`: keep only the tools in `allow`, drop those in `deny` |
 
 - An entry has exactly one of `command` and `url`. SSE servers aren't supported.
+- `tools` matches exact tool names, before the model sees any: a tool left out is offered to no
+  agent, and no call reaches it. A name the server doesn't list is ignored; one in both lists is
+  an error.
 - A `url` must use `https`. Plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`,
   as for a provider's `base_url`, so headers and tokens never cross the network in cleartext.
 - A key set to `null` counts as absent.

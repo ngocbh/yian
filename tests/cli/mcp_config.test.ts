@@ -428,9 +428,39 @@ test.each<[unknown, string]>([
   );
 });
 
+test("tools narrows a server's tools by exact name, without a warning, and ${VAR} in it stays as written", () => {
+  const path = write("mcp.json", {
+    github: { command: "srv", tools: { deny: ["merge_pull_request", "delete_repository", "${TOOL}"] } },
+    files: { url: "https://x.example.com/mcp", tools: { allow: ["read", "search"] } },
+    unset: { command: "srv" },
+  });
+  const messages: string[] = [];
+
+  const servers = loadMcpConfig([path], envOf({ TOOL: "push" }), { warn: (message) => messages.push(message) });
+
+  expect(messages).toEqual([]);
+  expect(servers["github"]!.toolFilter).toEqual({
+    allow: null,
+    deny: ["${TOOL}", "delete_repository", "merge_pull_request"],
+  });
+  expect(servers["files"]!.toolFilter).toEqual({ allow: ["read", "search"], deny: null });
+  expect(servers["unset"]!.toolFilter).toEqual({ allow: null, deny: null });
+});
+
+test.each<[unknown, string]>([
+  [["x"], "mcpServer tools must be an object holding allow or deny, got Array"],
+  [{ deny: "x" }, "mcpServer tools.deny must be an array of tool names"],
+  [{ allow: [""] }, "mcpServer tools.allow must not hold an empty name"],
+  [{ allow: ["x"], deny: ["x"] }, `mcpServer tools names ["x"] in both allow and deny`],
+  [{ enabled: ["x"] }, "mcpServer tools takes allow and deny, not 'enabled'"],
+])("tools %j names the file and the server", (value, message) => {
+  const path = write("mcp.json", { s: { command: "srv", tools: value } });
+  expect(loadError([path]).message).toBe(`${path}: server 's': ${message}`);
+});
+
 test("null counts as absent for every key", () => {
   const path = write("mcp.json", {
-    local: { command: "srv", args: null, type: null, env: null, cwd: null, url: null, disabled: null, concurrencySafe: null },
+    local: { command: "srv", args: null, type: null, env: null, cwd: null, url: null, disabled: null, concurrencySafe: null, tools: null },
     remote: { url: "https://x.example.com/mcp", headers: null, command: null },
   });
 
@@ -443,6 +473,7 @@ test("null counts as absent for every key", () => {
     cwd: undefined,
     url: undefined,
     concurrencySafe: false,
+    tools: { allow: null, deny: null },
   });
   expect(spec(servers["remote"])).toMatchObject({ url: "https://x.example.com/mcp", headers: undefined });
 });
@@ -474,7 +505,7 @@ const NODE = testNode(BUILT);
 describe.skipIf(!NODE)("the built module on Node", () => {
   test("Node loads a stdio and an HTTP entry with expansion as Bun does", () => {
     const path = write("mcp.json", {
-      local: { command: "${BIN}/srv", args: ["-v", "${MISSING:-d}"], env: { T: "${TOK}" }, cwd: "/srv" },
+      local: { command: "${BIN}/srv", args: ["-v", "${MISSING:-d}"], env: { T: "${TOK}" }, cwd: "/srv", tools: { deny: ["b", "a"] } },
       remote: { type: "http", url: "https://${HOST}/mcp", headers: { "X-Key": "Bearer ${TOK}" } },
     });
     const vars = { BIN: "/opt/bin", TOK: "abc", HOST: "tools.example.com" };

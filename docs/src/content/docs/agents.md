@@ -270,8 +270,7 @@ $ yian run extract.yaml --input text="Ada loved the new release."
 - On Claude Fable and Mythos 5.1 and 5.2, and Claude Opus, Sonnet and Haiku 5.5, an agent with
   tools or skills keeps its tools in the structured request, with `tool_choice: none`, whether or
   not the model called any. These models check the thinking sent back against the tools before it.
-  A request with other tools gets a 400 on Fable 5.2, Mythos 5.2 and Mythos 5.1; on the other four
-  it may get a 400, or the model reads thinking written for other tools.
+  With other tools, the thinking that led to the calls would be [left out](#a-list-prompt).
 - That request asks for the answer with a JSON-schema format. It asks in the prompt instead when
   the output holds a `dict`, `object` or `Any` anywhere, such as `list(Any)` or a record with a
   `dict` field, or when the schema has more than 24 optional fields, or more than 16 union types

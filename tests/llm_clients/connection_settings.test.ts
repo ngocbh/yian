@@ -71,7 +71,9 @@ test.each(["OpenAI-Organization", "openai-project"])("openai id header %s is ref
 });
 
 test("duplicate names by case are refused", () => {
+  // Either may come first: the check must ignore the case of both the name and the names before it.
   refused("header x-gateway is given more than once", { "X-Gateway": GATEWAY, "x-gateway": GATEWAY });
+  refused("header X-Gateway is given more than once", { "x-gateway": GATEWAY, "X-Gateway": GATEWAY });
 });
 
 const NOT_TOKENS = ["", "X Gateway", "X:Gateway", "X-Gätway", "X\nY", "(x)"];

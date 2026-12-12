@@ -261,6 +261,11 @@ $ yian run extract.yaml --input text="Ada loved the new release."
   `llm_config:`: the schema then goes in the prompt as a JSON instruction.
 - When the conversation ends on the model's own reply, such as after tool calls, yian adds a user
   message asking for the final answer in the required format before the structured request.
+- After tool calls on Claude Fable and Mythos 5.1 and 5.2, and Claude Opus, Sonnet and Haiku 5.5,
+  the structured request keeps the agent's tools with `tool_choice: none`. It asks for the answer
+  with a JSON-schema format, or in the prompt for an output holding a `dict`, `object` or `Any`,
+  which the format can't take. These models check the thinking sent back against the tools before
+  it, so a request with other tools would fail.
 - A `date` or `datetime` field tells the model the [form](/types/) yian accepts, such as
   `2026-10-14` or `2026-10-14T10:30:00Z`.
 - A reply that doesn't fit stays in the conversation, followed by a correction naming the
@@ -270,7 +275,8 @@ $ yian run extract.yaml --input text="Ada loved the new release."
 - An `int` takes a whole number the model writes as a float, such as `2.0`.
 - A `dict(str, V)` asks for an object with any keys, and checks each value as a `V`. Strict
   schema modes can't take it, as they can't take `object` or `Any`, so on Azure, OpenAI's
-  Responses API and Anthropic with thinking it goes as a tool that isn't strict.
+  Responses API and Anthropic with thinking it goes as a tool that isn't strict. After tool calls
+  on the Claude models above, it goes in the prompt.
 - A record reply keeps only the fields its type declares, and drops any other field without a
   correction. A [union](/types/#unions) member is stricter: a field it, or a record inside it,
   doesn't declare gets a correction and another try.

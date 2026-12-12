@@ -13,6 +13,7 @@ describe("modelProfile", () => {
     reasoningSplit: false,
     schemaAsTool: false,
     imageInput: false,
+    preservedThinking: false,
   };
 
   test("a model no row names gets the defaults, on every protocol", () => {
@@ -28,6 +29,7 @@ describe("modelProfile", () => {
       inPlaceSystem: true,
       namedToolChoice: false,
       imageInput: true,
+      preservedThinking: true,
     });
     expect(modelProfile("anthropic_messages", "claude-opus-5")).toEqual({
       ...DEFAULT,
@@ -71,6 +73,25 @@ describe("modelProfile", () => {
     for (const model of ["claude-2.1", "claude-instant-1.2", "my-proxy-model"]) {
       expect(modelProfile("anthropic_messages", model).imageInput, model).toBe(false);
     }
+  });
+
+  test("the seven models with preserved thinking run the prefix check, on anthropic_messages only", () => {
+    const preserved = [
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-fable-5-1",
+      "claude-mythos-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-opus-5-5-20260101",
+    ];
+    for (const model of preserved) expect(modelProfile("anthropic_messages", model).preservedThinking, model).toBe(true);
+    const others = ["claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5", "claude-opus-4-8", "claude-sonnet-4-5"];
+    for (const model of others) {
+      expect(modelProfile("anthropic_messages", model).preservedThinking, model).toBe(false);
+    }
+    expect(modelProfile("openai_chat", "claude-opus-5-5").preservedThinking).toBe(false);
   });
 
   const openaiVision = [

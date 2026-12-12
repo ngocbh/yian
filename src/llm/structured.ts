@@ -115,7 +115,7 @@ export class StructuredPlan {
   readonly name: string;
   /** The JSON schema the reply must match, a copy. */
   readonly schema: JsonObject;
-  /** The tools the request carries: the schema's tool, or none. */
+  /** The tools the request carries: the schema's tool, the tools earlier requests sent, or none. */
   readonly tools: readonly ToolSpec[];
   /** The request's tool choice. */
   readonly toolChoice: ToolChoice;
@@ -136,8 +136,8 @@ export class StructuredPlan {
 
   /**
    * Return `request` with this plan's tools, tool choice, parallel calls flag and output format;
-   * its messages are kept. The prompt strategy returns `request` itself: the caller appends
-   * `instruction()` as a user message.
+   * its messages are kept. The prompt strategy without tools returns `request` itself. For the
+   * prompt strategy the caller appends `instruction()` as a user message.
    *
    * @throws {TypeError} When `request` already has tools or an output format, whatever the strategy.
    */
@@ -145,7 +145,7 @@ export class StructuredPlan {
     if (request.tools.length > 0 || request.outputFormat !== null) {
       throw new YianTypeError("a structured request carries only the schema's tool");
     }
-    if (this.strategy === "prompt") return request;
+    if (this.strategy === "prompt" && this.tools.length === 0) return request;
     return new Request({
       messages: request.messages,
       tools: this.tools,
@@ -288,6 +288,8 @@ function parseObject(text: string): JsonObject | null {
  * 1. the target's `structuredOutput` is `prompt` (`structured_output: prompt` in `llm_config`):
  *    `prompt`;
  * 1a. no wire protocol: `json_schema` with the tool's parameters (the provider-neutral form);
+ * 1b. Anthropic, a model with preserved thinking (`preservedThinking`) after requests that sent
+ *    tools: `json_schema` with `anthropicOutputSchema`, or `prompt` for an open schema;
  * 2. Anthropic with `thinking` on and an open schema: the tool, unforced (thinking forbids a
  *    forced tool, and the output format's grammar rejects an open schema);
  * 3. Anthropic with `thinking` on: `json_schema` with `anthropicOutputSchema`;
@@ -305,12 +307,21 @@ function parseObject(text: string): JsonObject | null {
  * Azure's tool rows send `parallelToolCalls: false` on Chat and leave it unsent on Responses;
  * row 11 sends `false`.
  *
+ * Rows 1 and 1b keep `sent` on a model with preserved thinking, with tool choice `none`. That model
+ * checks each thinking block sent back against the tools before it, so the tool loop's thinking
+ * stays valid only while the tools stay the same.
+ *
  * @param target The route and model, from `structuredTarget`.
  * @param schema The JSON schema; it is not changed.
+ * @param sent The tools the conversation's earlier requests sent: a tool loop's.
  * @returns The plan.
  * @throws {TypeError} When the schema has no non-empty string `title`, its name.
  */
-export function planStructured(target: StructuredTarget, schema: JsonObject): StructuredPlan {
+export function planStructured(
+  target: StructuredTarget,
+  schema: JsonObject,
+  sent: readonly ToolSpec[] = [],
+): StructuredPlan {
   const name = schema["title"];
   if (typeof name !== "string" || name === "") {
     throw new YianTypeError("a structured output schema needs a title, its name");
@@ -321,12 +332,20 @@ export function planStructured(target: StructuredTarget, schema: JsonObject): St
     new OutputFormat({ name, schema: formatSchema, strict });
   const tools = (strict: boolean | null) => [functionTool(schema, strict)];
 
-  if (target.structuredOutput === "prompt") return plan("prompt");
+  const keep =
+    sent.length > 0 &&
+    target.protocol === "anthropic_messages" &&
+    modelProfile(target.protocol, target.model).preservedThinking;
+  const kept: PlanFields = keep ? { tools: sent, toolChoice: "none" } : {};
+
+  if (target.structuredOutput === "prompt") return plan("prompt", kept);
   if (target.protocol === null) {
     return plan("json_schema", { outputFormat: format(functionTool(schema, null).parameters) });
   }
   const open = hasOpenSchema(schema);
   const responses = target.protocol === "openai_responses";
+  if (keep && open) return plan("prompt", kept);
+  if (keep) return plan("json_schema", { ...kept, outputFormat: format(anthropicOutputSchema(schema)) });
 
   if (target.protocol === "anthropic_messages") {
     const thinking = target.block?.["thinking"];

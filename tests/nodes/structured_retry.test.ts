@@ -424,7 +424,7 @@ describe("TS-only", () => {
       const record = (step: ValueRecord) => recorded.push(step);
       const steps = new AgentSteps(new NodeSteps(1, [], record), () => 0, null, (error) => error, "agent");
       await generateStructured(model, [], INT, { retries, steps });
-      const { requests, digestOk } = rebuildStructuredRequests(structuredTarget(model), [], INT, recorded);
+      const { requests, digestOk } = rebuildStructuredRequests(structuredTarget(model), [], INT, [], recorded);
       // Each step's rebuilt request is the one the model received.
       expect(requests.map(({ request }) => requestSha256(request!))).toEqual(model.requests.map(requestSha256));
       return digestOk;
@@ -440,7 +440,7 @@ describe("TS-only", () => {
       await generateStructured(model, [], INT, { retries: 0, steps });
       // The cut keeps the reply received so far, which the node never output.
       const cut = recorded.map((step) => ({ ...step, finish: "interrupted" }));
-      const rebuilt = rebuildStructuredRequests(structuredTarget(model), [], INT, cut);
+      const rebuilt = rebuildStructuredRequests(structuredTarget(model), [], INT, [], cut);
       expect(rebuilt.digestOk).toBe(true);
       expect(rebuilt.requests).toHaveLength(1);
     }
@@ -477,7 +477,7 @@ describe("TS-only", () => {
       const recorded: ValueRecord[] = [];
       const steps = new AgentSteps(new NodeSteps(1, [], (step) => recorded.push(step)), () => 0, null, (error) => error, "agent");
       await generateStructured(model, AFTER_TOOLS, INT, { retries: 0, steps });
-      const rebuilt = rebuildStructuredRequests(structuredTarget(model), AFTER_TOOLS, INT, recorded);
+      const rebuilt = rebuildStructuredRequests(structuredTarget(model), AFTER_TOOLS, INT, [], recorded);
       expect(rebuilt.digestOk).toBe(true);
       expect(rebuilt.requests.map(({ request }) => requestSha256(request!))).toEqual(model.requests.map(requestSha256));
     });

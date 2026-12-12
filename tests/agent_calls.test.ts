@@ -648,6 +648,128 @@ test("a chat loop then its final structured call: each request is the one sent",
   }
 });
 
+/** An Anthropic Messages stream of `blocks`, each a started block and its deltas, ending with `stop`. */
+function anthropicStream(stop: string, ...blocks: [start: object, deltas: object[]][]): string {
+  const event = (type: string, data: object = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const usage = { input_tokens: 10, output_tokens: 5 };
+  const message = { id: "msg_1", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], usage };
+  return [
+    event("message_start", { message }),
+    ...blocks.flatMap(([start, deltas], index) => [
+      event("content_block_start", { index, content_block: start }),
+      ...deltas.map((delta) => event("content_block_delta", { index, delta })),
+      event("content_block_stop", { index }),
+    ]),
+    event("message_delta", { delta: { stop_reason: stop }, usage }),
+    event("message_stop"),
+  ].join("");
+}
+
+/** A text block holding `text`, and its one delta. */
+const textBlock = (text: string): [object, object[]] => [{ type: "text", text: "" }, [{ type: "text_delta", text }]];
+
+/** A `tool_use` block calling `name` with `args`, and its one delta. */
+const toolUse = (id: string, name: string, args: object): [object, object[]] => [
+  { type: "tool_use", id, name, input: {} },
+  [{ type: "input_json_delta", partial_json: JSON.stringify(args) }],
+];
+
+/** Claude Opus 5.5 on a stubbed Messages route, answering with `replies` in turn; each body sent goes to `sent`. */
+function opusOnStub(replies: string[], sent: Record<string, unknown>[]): RouteModel {
+  return new RouteModel({
+    route: new Route({ provider: "anthropic", baseUrl: "https://api.example", path: "v1/messages", auth: new NoAuth() }),
+    protocol: new AnthropicMessages({ model: "claude-opus-5-5", provider: "anthropic" }),
+    send: async (_url, init) => {
+      sent.push(JSON.parse(String(init.body)));
+      const reply = replies.shift();
+      // A request past the scripted replies fails at once, unretried.
+      if (reply === undefined) return new globalThis.Response("no reply left", { status: 400 });
+      return new globalThis.Response(reply, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+}
+
+// A closed output goes as the output format; an open one, which the format can't take, in the prompt.
+for (const [output, answer, value, format] of [
+  ["!int", '{"value":3}', 3n, true],
+  ["!dict(str;int)", '{"value":{"a":3}}', { a: 3n }, false],
+] as const) {
+  test(`on a model with preserved thinking, the structured call after a tool loop keeps its tools, turned off (${output})`, async () => {
+    const replies = [
+      anthropicStream(
+        "tool_use",
+        [{ type: "thinking", thinking: "", signature: "" }, [{ type: "signature_delta", signature: "SIG-1" }]],
+        toolUse("toolu_01", "lookup", { topic: "a" }),
+      ),
+      anthropicStream("end_turn", textBlock("Three.")),
+      anthropicStream("end_turn", textBlock(answer)),
+    ];
+    const sent: Record<string, unknown>[] = [];
+    const model = opusOnStub(replies, sent);
+    const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5").replace("!int", output);
+    const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") } });
+    // The chat requests keep the digests they had when the structured call sent only its own tool.
+    const digests = [...iterRunRecords(log, { kinds: ["node_step"] })]
+      .map(({ envelope }) => (envelope!.record as NodeStepRecord).step as Record<string, unknown>)
+      .filter((step) => step["kind"] === "model_call" && step["purpose"] === "chat")
+      .map((step) => step["request_sha256"]);
+    expect(digests).toEqual([
+      "14dc7ed04f44b32ba17604a240c921ec8a2c8e54d78a79e7498fff512d6f5f6c",
+      "27a3cd8b45c97deef592c330d6c12a2fef0a1ba538c22291e4a16525ddb43ef7",
+    ]);
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(result.output).toEqual(value);
+
+    const shape = (body: Record<string, unknown>) => ({
+      tools: (body["tools"] as { name: string }[]).map(({ name }) => name),
+      tool_choice: body["tool_choice"] ?? null,
+      format: (body["output_config"] as Record<string, unknown> | undefined)?.["format"] !== undefined,
+      // The loop's thinking goes back on every later request, signature and all.
+      thinking: (body["messages"] as { content: unknown }[]).some(
+        ({ content }) => Array.isArray(content) && content.some((block) => block["signature"] === "SIG-1"),
+      ),
+    });
+    expect(sent.map(shape)).toEqual([
+      { tools: ["lookup"], tool_choice: null, format: false, thinking: false },
+      { tools: ["lookup"], tool_choice: null, format: false, thinking: true },
+      { tools: ["lookup"], tool_choice: { type: "none" }, format, thinking: true },
+    ]);
+    for (const body of sent) expect(body).not.toHaveProperty("thinking");
+    for (const entry of agentCalls(log)) {
+      const view = await agentCall(log, entry, { env: NO_ENV, models: serving(model) });
+      expect(view.digestMismatch).toBe(false);
+    }
+  });
+}
+
+test("on a model with preserved thinking, a structured call with no tool loop sends only the schema's tool", async () => {
+  // The background built-ins are the agent's chat tools, which it never sends without a tool loop.
+  const flow = `
+id: structured_only
+name: structured_only
+llm_config: {provider: anthropic, model: claude-opus-5-5}
+input:
+  notes: !Inbox(Any)
+nodes:
+  count:
+    kind: agent
+    prompt: How many?
+    steer_inbox: \${input.notes}
+    background_tools: true
+    output: !int
+output: \${count.output}
+`;
+  const sent: Record<string, unknown>[] = [];
+  const model = opusOnStub([anthropicStream("tool_use", toolUse("toolu_01", "ScalarWrapper", { value: 3 }))], sent);
+  const { log, result } = await run(flow, model);
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(result.output).toBe(3n);
+  expect(sent.map((body) => (body["tools"] as { name: string }[]).map(({ name }) => name))).toEqual([["ScalarWrapper"]]);
+  const [entry] = agentCalls(log);
+  const view = await agentCall(log, entry!, { env: NO_ENV, models: serving(model) });
+  expect(view.digestMismatch).toBe(false);
+});
+
 test("a skill grant: the request lists the recorded skills and carries load_skill", async () => {
   const text = `
 id: skilled

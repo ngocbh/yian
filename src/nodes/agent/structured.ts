@@ -42,7 +42,15 @@
 import { current } from "../../defaults.ts";
 import { compareCodeUnits } from "../../diagnostics.ts";
 import type { ChatModel } from "../../llm/events.ts";
-import { Message, Request, type Response, TextPart, ToolCallPart, ToolResultPart } from "../../llm/messages.ts";
+import {
+  Message,
+  Request,
+  type Response,
+  TextPart,
+  ToolCallPart,
+  ToolResultPart,
+  type ToolSpec,
+} from "../../llm/messages.ts";
 import { PROTOCOL as RESPONSES_PROTOCOL } from "../../llm/protocols/openai_responses.ts";
 import { planStructured, StructuredOutputError, type StructuredTarget, structuredTarget } from "../../llm/structured.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
@@ -559,18 +567,19 @@ interface StructuredConversation {
 
 /**
  * Start the structured conversation (`StructuredConversation`) for `typ` with the model `target`
- * describes after `messages`: the schema is sent the way `planStructured` picks for it, and the
- * prompt strategy appends its instruction as a user message. Another strategy appends a user
- * message asking for the final answer when `messages` ends on an assistant reply, which some
- * models refuse as prefill. An invalid reply is kept: the next request has the earlier messages,
- * the reply and the correction.
+ * describes after `messages`, whose requests sent `tools`: the schema is sent the way
+ * `planStructured` picks for it, and the prompt strategy appends its instruction as a user
+ * message. Another strategy appends a user message asking for the final answer when `messages`
+ * ends on an assistant reply, which some models refuse as prefill. An invalid reply is kept: the
+ * next request has the earlier messages, the reply and the correction.
  */
 function structuredConversation(
   target: StructuredTarget,
   messages: readonly Message[],
   typ: Type,
+  tools: readonly ToolSpec[],
 ): StructuredConversation {
-  const plan = planStructured(target, typeToSchema(typ)!);
+  const plan = planStructured(target, typeToSchema(typ)!, tools);
   const prompted = plan.strategy === "prompt";
   const ask = prompted
     ? [userMessage(plan.instruction())]
@@ -607,7 +616,8 @@ function structuredConversation(
  *
  * @param messages The conversation so far; not changed.
  * @param typ The declared output type; `typeToSchema` must give it a schema.
- * @param options `retries` defaults to `YIAN_AGENT_RETRIES`; `live` gets the call events;
+ * @param options `tools` are the tools the requests in `messages` sent (a tool loop's), none by
+ *   default; `retries` defaults to `YIAN_AGENT_RETRIES`; `live` gets the call events;
  *   `signal` stops the run before each call and wins over the reply of a call it stopped during;
  *   `interrupt` is the host's interrupt signal, which cuts a call as `callModel` does and, once
  *   replay is over, ends the calls before the next one starts, as an honor step an earlier start
@@ -625,6 +635,7 @@ export async function generateStructured(
   messages: readonly Message[],
   typ: Type,
   options: {
+    tools?: readonly ToolSpec[];
     retries?: number;
     live?: LiveSinks | null;
     signal?: AbortSignal;
@@ -633,9 +644,9 @@ export async function generateStructured(
     steps?: AgentSteps;
   } = {},
 ): Promise<Value> {
-  const { live = null, signal, interrupt, retry, steps } = options;
+  const { tools = [], live = null, signal, interrupt, retry, steps } = options;
   const retries = options.retries ?? current().agentRetries;
-  const conversation = structuredConversation(structuredTarget(model), messages, typ);
+  const conversation = structuredConversation(structuredTarget(model), messages, typ, tools);
   const digests = new RequestDigest();
   for (let call = 0; ; call++) {
     signal?.throwIfAborted();
@@ -665,11 +676,12 @@ export async function generateStructured(
 }
 
 /**
- * Rebuild each request `generateStructured(model, messages, typ)` sent from its recorded
+ * Rebuild each request `generateStructured(model, messages, typ, { tools })` sent from its recorded
  * `model_call` steps, in order: an invalid reply adds itself and the correction the next request
  * carries.
  *
  * @param target What the model reads structured output with: `structuredTarget(model)`.
+ * @param tools The tools the requests in `messages` sent.
  * @param steps The structured calls' `model_call` steps.
  * @returns Each step's rebuilt request and whether the step recorded its purpose and digest, index
  *   for index; and whether every step did.
@@ -678,9 +690,10 @@ export function rebuildStructuredRequests(
   target: StructuredTarget,
   messages: readonly Message[],
   typ: Type,
+  tools: readonly ToolSpec[],
   steps: readonly ValueRecord[],
 ): { requests: RebuiltRequest[]; digestOk: boolean } {
-  const conversation = structuredConversation(target, messages, typ);
+  const conversation = structuredConversation(target, messages, typ, tools);
   const { purpose } = conversation;
   const requests: RebuiltRequest[] = [];
   const digests = new RequestDigest();

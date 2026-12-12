@@ -137,6 +137,8 @@ const NAMES: Record<string, string[]> = {
     "runFlow",
     "inputSchema",
     "checkInputs",
+    "signInputs",
+    "SigningRefused",
     "memoryUses",
     "advance",
     "send",
@@ -193,6 +195,8 @@ const NAMES: Record<string, string[]> = {
     "runFlow",
     "inputSchema",
     "checkInputs",
+    "signInputs",
+    "SigningRefused",
     "memoryUses",
     "advance",
     "send",
@@ -518,7 +522,7 @@ describe("entry points", () => {
     const values = async (module: string) =>
       Object.keys(await import(pathToFileURL(join(ROOT, "src", `${module}.ts`)).href));
     const toolkit = [
-      ...["checkInputs", "inputSchema", "memoryUses"],
+      ...["checkInputs", "inputSchema", "memoryUses", "signInputs", "SigningRefused"],
       ...["ChildFlows", "childFlows", "labelClashes", "labelRefusal", "labelsAlike"],
     ];
     expect((await values("run_entry")).sort()).toEqual([...(await values("run")), ...toolkit].sort());

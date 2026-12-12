@@ -16,7 +16,7 @@ import { Diagnostic, Failure } from "../../src/diagnostics.ts";
 import * as events from "../../src/events.ts";
 import { registerTemplateFn } from "../../src/expr/builtins.ts";
 import { ExpressionError, evaluateWhen } from "../../src/expr/expressions.ts";
-import { checkInputs, inputSchema, memoryUses } from "../../src/flow_inputs.ts";
+import { checkInputs, inputSchema, memoryUses, signInputs, SigningRefused } from "../../src/flow_inputs.ts";
 import * as yian from "../../src/index.ts";
 import { authoredText, escapeAuthorTags } from "../../src/llm/body.ts";
 import {
@@ -166,6 +166,8 @@ test("the package root exports exactly its documented root list plus ToolAttempt
     runFlow: run.runFlow,
     inputSchema,
     checkInputs,
+    signInputs,
+    SigningRefused,
     memoryUses,
     advance: run.advance,
     send: run.send,

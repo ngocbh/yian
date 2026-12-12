@@ -11,8 +11,8 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 
 | Import | What it's for |
 |---|---|
-| `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs` and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
-| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `memoryUses`, the host calls and their errors, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `nodeView`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
+| `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
+| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `nodeView`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
@@ -255,6 +255,39 @@ refuse two memory instances with one identity, and an `llm_config` value that re
 When your program binds the memories only after the check, say once a person approves the start,
 pass `memoriesBoundLater: true`: a memory input left out then counts as bound, and the asserts
 still run.
+
+When a model gives the inputs, sign what it gave, before anything else. Unsigned, a user message the
+model passes reaches the flow's agents as their own user's:
+
+```ts check=fragment
+import { checkInputs, runFlow, signInputs, SigningRefused } from "@ngocbh/yian";
+
+try {
+  const inputs = signInputs(flow, modelInputs, { author: "Ada's assistant" });
+  const check = await checkInputs(flow, inputs);
+  if (check.ok) await runFlow(flow, inputs, { tools: { quote } });
+} catch (error) {
+  if (!(error instanceof SigningRefused)) throw error;
+  reply(`bad inputs: ${error.message}`); // for the model
+}
+```
+
+`signInputs(flow, inputs, { author, people, env })` returns a new record with each user message in
+the inputs signed by `author`, read through each input's declared type as a
+[child flow's start](#child-flows) reads its owner's model's, as Who sent it says. It throws a
+`SigningRefused` for a message it won't pass, with its `code` and its `path` in the inputs:
+`signed_message` for one that already carries an author or an action part, and `unsigned_message`
+for a user message the type takes but can't sign, or an input that nests deeper than `env`'s limit.
+Its message names both, for the model.
+
+- `author` is a label `labelRefusal` takes, as a child's label is, that reads as none of `people`
+  (`labelsAlike`); another throws.
+- `people` are the run's, as you give `runFlow` in `background.people` (default `["the user"]`).
+- `env` is the one you give `runFlow`: the walk reads as many levels as that run takes.
+- A memory input, an input the flow doesn't declare, and inputs that aren't a record come back as
+  given, for `runFlow` to bind or refuse.
+- Sign the model's inputs, not what `checkInputs` returns: that holds the flow's defaults, which
+  are the flow's own words, and they would be signed as `author`'s too.
 
 `memoryUses(flow)` says, without a run, what the flow can do with each memory input, such as
 `{notes: {tools: ["append", "read"], writes: true}}`: the [memory tools](/memory/#memory-tools) an
@@ -992,7 +1025,9 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   user's. Only the host can send to such an inbox; `live()` lists them as each child's `hostOnly`.
   The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve` sign
   nothing and record no one: its `message` goes to an `Inbox(Message)` as a user message with no
-  author, and to any other inbox as is.
+  author, and to any other inbox as is. A host that starts runs from a model's inputs itself,
+  with `runFlow`, should sign them with [`signInputs`](#check-inputs-before-a-run), which signs
+  and refuses by these rules.
 - **Reach.** An owner acts on the runs it started, and every run they start, at any depth. Any
   other id is `no run '<id>'`.
 - **The group.** The model sees `<group>_status` and `<group>_wait`, which read a run's status, and

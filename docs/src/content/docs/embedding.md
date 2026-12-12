@@ -1034,9 +1034,9 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   user's. Only the host can send to such an inbox; `live()` lists them as each child's `hostOnly`.
   The driver's own `answer`, `message`, `interrupt`, `closeInbox`, `stop` and `approve` sign
   nothing and record no one: its `answer` may hold any message, and its `message` goes to an
-  `Inbox(Message)` as a user message with no author, and to any other inbox as is. A host that starts runs from a model's inputs itself,
-  with `runFlow`, should sign them with [`signInputs`](#check-inputs-before-a-run), which signs
-  and refuses by these rules.
+  `Inbox(Message)` as a user message with no author, and to any other inbox as is. A host that
+  starts runs from a model's inputs itself, with `runFlow`, should sign them with
+  [`signInputs`](#check-inputs-before-a-run), which signs and refuses by these rules.
 - **Reach.** An owner acts on the runs it started, and every run they start, at any depth. Any
   other id is `no run '<id>'`.
 - **The group.** The model sees `<group>_status` and `<group>_wait`, which read a run's status, and

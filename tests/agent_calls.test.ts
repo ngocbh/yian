@@ -25,7 +25,6 @@ import { Route } from "../src/llm/route.ts";
 import { type StructuredTarget, structuredTarget } from "../src/llm/structured.ts";
 import { BindingError } from "../src/nodes/binding.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
-import { AuthError } from "../src/llm_clients/auth/index.ts";
 import { MemoryBase, type MemoryContract, type MemorySession } from "../src/memory/base.ts";
 import { FileMemory } from "../src/memory/file.ts";
 import type { ModelAccess } from "../src/llm_clients/factory.ts";
@@ -440,31 +439,17 @@ test("a request that no longer matches its digest is returned flagged, not throw
   expect(requestOf(view)).toMatchObject(sentView(model.requests[0]!));
 });
 
-/** Fail when `view` holds the host's key or header value, or a credential field. */
-function expectNoSecrets(view: AgentCallView): void {
-  const json = logJson(JSON.parse(JSON.stringify(view)));
-  for (const secret of [KEY, HEADER, "api_key", "headers", "_host_key", "_header_names", "_connection"]) {
-    expect(json).not.toContain(secret);
-  }
-}
-
-test("the view holds the model config without the host's key, headers or connection", async () => {
-  const key = KEY;
-  const header = HEADER;
+test("the view holds the model config without its connection", async () => {
   const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
-  const llmConfig = { provider: "anthropic", model: "claude-test", api_key: key, headers: { "x-trace": header } };
   const { log, result } = await run(TOOLS, model, { topic: "owls" }, {
-    llmConfig,
     tools: { lookup: topicTool("lookup"), save: topicTool("save") },
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(readFileSync(log, "utf8")).toContain("_connection");
   const view = await agentCall(log, { nodeId: "writer", n: 1 }, { env: NO_ENV });
   expect(requestOf(view).model).toBe("claude-test");
   expect(requestOf(view).params).toEqual({ provider: "anthropic", model: "claude-test" });
-  expectNoSecrets(view);
-  const credentials = { apiKey: key, headers: { "x-trace": header } };
-  const keyed = await agentCall(log, { nodeId: "writer", n: 1 }, { env: NO_ENV, ...credentials });
-  expect(keyed).toEqual(view);
+  expect(logJson(JSON.parse(JSON.stringify(view)))).not.toContain("_connection");
 });
 
 test("a waiting run's call shows a pending tool call without a result, then the host's answer", async () => {
@@ -514,29 +499,18 @@ nodes:
 output: \${chat.output}
 `;
 
-const KEY = "sk-sentinel-agent-call-7f3a";
-const HEADER = "hdr-sentinel-agent-call-91c2";
-
-test("a call-time agent's params come from its llm_config step, with or without a host key", async () => {
-  for (const keyed of [false, true]) {
-    const model = new ScriptedModel([textReply("claude-other"), textReply("done")], {
-      provider: "anthropic",
-      model: "claude-test",
-    });
-    const llmConfig = keyed ? { provider: "anthropic", api_key: KEY, headers: { "x-trace": HEADER } } : undefined;
-    const { log, result } = await run(CALL_TIME, model, {}, llmConfig === undefined ? {} : { llmConfig });
-    expect(result.status, result.failure?.message).toBe("succeeded");
-    const credentials = keyed ? { apiKey: KEY, headers: { "x-trace": HEADER } } : {};
-    const view = await agentCall(log, { nodeId: "chat", n: 2 }, { env: NO_ENV, ...credentials });
-    expect(view.digestMismatch).toBe(false);
-    expect(requestOf(view).params).toEqual({ provider: "anthropic", model: "claude-other" });
-    expect(requestOf(view)).toMatchObject(sentView(model.requests[1]!));
-    expectNoSecrets(view);
-    if (keyed) {
-      // Its config can't be bound again without the key the run used.
-      await expect(agentCall(log, { nodeId: "chat", n: 2 }, { env: NO_ENV })).rejects.toThrow(AuthError);
-    }
-  }
+test("a call-time agent's params come from its llm_config step", async () => {
+  const model = new ScriptedModel([textReply("claude-other"), textReply("done")], {
+    provider: "anthropic",
+    model: "claude-test",
+  });
+  const { log, result } = await run(CALL_TIME, model);
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const view = await agentCall(log, { nodeId: "chat", n: 2 }, { env: NO_ENV });
+  expect(view.digestMismatch).toBe(false);
+  expect(requestOf(view).params).toEqual({ provider: "anthropic", model: "claude-other" });
+  expect(requestOf(view)).toMatchObject(sentView(model.requests[1]!));
+  expect(logJson(JSON.parse(JSON.stringify(view)))).not.toContain("_connection");
 });
 
 const STRUCTURED = `
@@ -596,27 +570,27 @@ test("a structured call's request is rebuilt by the default model access without
   expect(requestOf(view)).toMatchObject(sentView(sent));
 });
 
-test("a structured call in a host-key run is rebuilt with the key, and is null without it", async () => {
+test("a structured call's request is null when its model can't be built", async () => {
   const model = new ScriptedModel([textReply('{"value": 3}')], { provider: "anthropic", model: "claude-test" });
-  // As a real model build does, it refuses a config marked for the host key that lacks the key.
-  const keyed: ModelAccess = {
-    env: NO_ENV,
-    createModel: (config) => {
-      if (config["_host_key"] === true && config["api_key"] !== KEY) throw new Error("the host key is missing");
-      return model;
-    },
-  };
-  const llmConfig = { provider: "anthropic", api_key: KEY };
-  const { log, result } = await run(STRUCTURED, model, {}, { llmConfig, models: keyed });
+  const { log, result } = await run(STRUCTURED, model);
   expect(result.status, result.failure?.message).toBe("succeeded");
   const [entry] = agentCalls(log);
-  const view = await agentCall(log, entry!, { env: NO_ENV, models: keyed, apiKey: KEY });
-  expect(view.digestMismatch).toBe(false);
-  expect(requestOf(view)).toMatchObject(sentView(model.requests[0]!));
-  expectNoSecrets(view);
-  const keyless = await agentCall(log, entry!, { env: NO_ENV, models: keyed });
-  expect(keyless.request).toBeNull();
-  expect(keyless.digestMismatch).toBe(false);
+  const models: ModelAccess = {
+    env: NO_ENV,
+    createModel: () => {
+      throw new Error("the key is missing");
+    },
+  };
+  const view = await agentCall(log, entry!, { env: NO_ENV, models });
+  expect([view.request, view.digestMismatch]).toEqual([null, false]);
+  expect(view.reply).not.toBeNull();
+
+  // Nor can the model of a run recorded with its host's key, which yian no longer takes.
+  const recorded = readFileSync(log, "utf8");
+  const marked = recorded.replace(/"_connection":\{[^}]*\}/, '"_host_key":true');
+  expect(marked).not.toBe(recorded);
+  writeFileSync(log, marked);
+  expect(await agentCall(log, entry!, { env: NO_ENV })).toEqual(view);
 });
 
 const CHAT_THEN_STRUCTURED = `
@@ -1098,20 +1072,6 @@ test("agentCall refuses a node that failed at binding, and one whose binding no 
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toBe(`run log ${log}: node 'writer''s binding no longer finishes, so no request is rebuilt`);
   expect(error.cause).toBeInstanceOf(BindingError);
-});
-
-test("agentCall refuses bad credentials with advance's error", async () => {
-  const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
-  const llmConfig = { provider: "anthropic", model: "claude-test", api_key: KEY, headers: { "x-trace": HEADER } };
-  const { log, result } = await run(TOOLS, model, { topic: "owls" }, { llmConfig, tools: toolsOf() });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  const refusedHeaders: Record<string, string>[] = [{ "x-other": HEADER }, { "x-trace": "bad\nvalue" }];
-  for (const headers of refusedHeaders) {
-    const credentials = { apiKey: KEY, headers };
-    const refused = await advance({ log, env: NO_ENV, tools: toolsOf(), ...credentials }).catch((e) => e);
-    expect(refused).toBeInstanceOf(RangeError);
-    await expect(agentCall(log, { nodeId: "writer", n: 1 }, { env: NO_ENV, ...credentials })).rejects.toThrow(refused);
-  }
 });
 
 test("only the last of a node's calls before its honor of an interrupt is interrupted", async () => {

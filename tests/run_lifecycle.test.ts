@@ -760,15 +760,13 @@ test("resume hook sees recorded configs before run resumed", async () => {
   const effective = await agentResumePrefix(path);
   const built: Record<string, unknown>[] = [];
   const seen: Record<string, Record<string, unknown>>[] = [];
-  const hosts: (Record<string, unknown> | null)[] = [];
   const resumedAtHook: boolean[] = [];
 
   const result = await resume(await load(AGENT_FLOW), {
     log: path,
     models: scripted(built),
-    checkLlmConfigs: (configs, { callTimeHost }) => {
+    checkLlmConfigs: (configs) => {
       seen.push(structuredClone(configs));
-      hosts.push(callTimeHost);
       resumedAtHook.push(readRunLog(path).some((envelope) => envelope.record instanceof RunResumedRecord));
       configs["answer"]!["model"] = "hook-edited";
       for (const key of Object.keys(configs)) delete configs[key];
@@ -777,7 +775,6 @@ test("resume hook sees recorded configs before run resumed", async () => {
 
   expect(result.status).toBe("succeeded");
   expect(seen).toEqual([legacyConnectionMap(effective)]);
-  expect(hosts).toEqual([null]);
   expect((seen[0]!["answer"]!["_connection"] as Record<string, unknown>)["source"]).toBe("legacy_environment");
   expect(resumedAtHook).toEqual([false]);
   expect(built.map((config) => config["model"])).toEqual(["recorded-model"]);

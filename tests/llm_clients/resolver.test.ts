@@ -36,6 +36,7 @@ import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
   type AgentConfig,
   callCredentials,
+  type Connection,
   keyIdentity,
   legacyConnectionConfig,
   resolveModelConfig,

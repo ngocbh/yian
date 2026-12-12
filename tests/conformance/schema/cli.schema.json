@@ -339,7 +339,7 @@
       }
     },
     "remove_document": {
-      "description": "`yian auth --remove --auth-file F --json` and `yian auth PROVIDER --remove --json`: the whole auth file, or the provider's saved login, is removed. Removing an auth file that doesn't exist succeeds; removing a provider login that isn't saved is an auth.failed error.",
+      "description": "`yian auth --remove --auth-file F --json` and `yian auth NAME --remove --json`: the whole auth file, or the login saved under that name, is removed. Removing an auth file that doesn't exist succeeds; removing a login that isn't saved is an auth.failed error.",
       "type": "object",
       "required": ["format", "ok"],
       "properties": {

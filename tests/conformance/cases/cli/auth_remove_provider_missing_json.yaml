@@ -1,13 +1,13 @@
 kind: cli
 files:
   auth.json: |
-    {"version": 1, "default_provider": "openai", "providers": {
-      "openai": {"method": "subscription", "model": "gpt-5.5", "credential_id": "id-1",
+    {"version": 2, "default": "openai", "provider_defaults": {"openai": "openai", "vllm": "vllm"}, "connections": {
+      "openai": {"provider": "openai", "method": "subscription", "model": "gpt-5.5",
+                 "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
                  "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
-                                 "expires_at": 4102444800, "account_id": "account-1",
-                                 "residency": null}},
-      "vllm": {"method": "none", "model": "llama", "credential_id": "id-2",
-               "credentials": null}}}
+                                 "expires_at": 4102444800, "account_id": "account-1"}},
+      "vllm": {"provider": "vllm", "method": "none", "model": "llama", "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+               "endpoint": "http://localhost:8000/v1", "credentials": null}}}
 args: [auth, anthropic, --remove, --auth-file, auth.json, --json]
 expect:
   exit: 1

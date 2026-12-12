@@ -128,10 +128,18 @@ const ROWS: readonly Row[] = Object.freeze([
     ],
     { maxTokens: 128000n },
   ),
-  // Models that accept a system message in the middle of the conversation (LangChain's list).
+  // Models that accept a system message in the middle of the conversation (Anthropic's
+  // "Mid-conversation system messages" page).
   ...rows(
     ANTHROPIC,
-    ["claude-fable-5", "claude-mythos-5", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5-5"].map(prefix),
+    [
+      "claude-fable-5",
+      "claude-mythos-5",
+      "claude-opus-4-8",
+      "claude-opus-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+    ].map(prefix),
     { inPlaceSystem: true },
   ),
   // Models the Messages API refuses a forced tool choice for (Anthropic's "Define tools" page).

@@ -13,8 +13,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
-import { ApiKeyCredentials, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
   type AgentConfig,
@@ -25,6 +23,7 @@ import {
   scrubCallCredentials,
 } from "../../src/llm_clients/connection.ts";
 import { redactKeys } from "../../src/llm_clients/redact.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 const AZURE_URL = "https://r.openai.azure.com/";
 
@@ -41,11 +40,6 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
-
-/** Return the test's store. */
-function authStore(): AuthStore {
-  return new AuthStore(null, { env });
-}
 
 /** Return `callCredentials` of `config` in the test's environment. */
 function listed(config: unknown): readonly string[] {
@@ -104,7 +98,7 @@ test("openai key variable", () => {
 });
 
 test("saved api key login wins the variable", async () => {
-  await authStore().save("anthropic", new ApiKeyCredentials("sk-saved-anthropic"), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key: "sk-saved-anthropic", model: "claude-x" });
   vars.set("ANTHROPIC_API_KEY", "sk-env-anthropic");
   const config = resolved("anthropic", "claude-x");
   expect(connectionOf(config).source).toBe("store");
@@ -116,16 +110,16 @@ describe("saved subscription tokens", () => {
     ["fresh", 3600],
     ["expired", -3600],
   ])("%s", async (_id, expiresIn) => {
-    await authStore().save(
-      "openai",
-      new OAuthCredentials({
+    await seedLogin(env, {
+      provider: "openai",
+      tokens: {
         accessToken: "access-secret",
         refreshToken: "refresh-secret",
         expiresAt: Date.now() / 1000 + expiresIn,
         accountId: "acct",
-      }),
-      "gpt-x",
-    );
+      },
+      model: "gpt-x",
+    });
     const config = resolved("openai", "gpt-x");
     expect(connectionOf(config).method).toBe("subscription");
     expect(new Set(listed(config))).toEqual(new Set(["access-secret", "refresh-secret", "acct"]));
@@ -173,7 +167,7 @@ test("environment header values are not listed", () => {
 });
 
 test("unresolved config is resolved first", async () => {
-  await authStore().save("anthropic", new ApiKeyCredentials("sk-saved-anthropic"), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key: "sk-saved-anthropic", model: "claude-x" });
   expect(listed({ provider: "anthropic", model: "c" })).toEqual(["sk-saved-anthropic"]);
 });
 
@@ -195,7 +189,7 @@ test("a malformed store gives no store secrets", () => {
 });
 
 test("a store connection without a usable store path gives no store secrets", async () => {
-  await authStore().save("anthropic", new ApiKeyCredentials("sk-saved-anthropic"), "c");
+  await seedLogin(env, { provider: "anthropic", key: "sk-saved-anthropic", model: "c" });
   const pinned = { method: "api_key", source: "store", credential_id: "abc", endpoint: null };
   for (const connection of [pinned, { ...pinned, store_path: 5 }]) {
     expect(listed({ provider: "anthropic", model: "c", _connection: connection })).toEqual([]);
@@ -207,7 +201,7 @@ test("a store connection without a usable store path gives no store secrets", as
 
 test("a provider in another case, which no call takes, lists its key variable and its saved login", async () => {
   vars.set("VLLM_API_KEY", "sk-env-vllm");
-  await authStore().save("vllm", new ApiKeyCredentials("sk-saved-vllm"), "m");
+  await seedLogin(env, { provider: "vllm", key: "sk-saved-vllm", model: "m" });
   expect(listed({ provider: "vllm", model: "m" })).toEqual(["sk-saved-vllm"]);
   expect(listed({ provider: "VLLM", model: "m" })).toEqual(["sk-env-vllm", "sk-saved-vllm"]);
 });
@@ -219,7 +213,7 @@ test("an invalid provider lists nothing", () => {
 describe("an empty config uses the saved default", () => {
   test.each([[null], [{}]])("%#", async (config) => {
     expect(listed(config)).toEqual([]);
-    await authStore().save("anthropic", new ApiKeyCredentials("sk-saved-anthropic"), "claude-x");
+    await seedLogin(env, { provider: "anthropic", key: "sk-saved-anthropic", model: "claude-x" });
     expect(listed(config)).toEqual(["sk-saved-anthropic"]);
   });
 });
@@ -232,7 +226,7 @@ describe("garbage configs never throw", () => {
 
 test("a masked saved key is removed through redactKeys", async () => {
   const key = "sk-saved-sentinel-zqxw";
-  await authStore().save("anthropic", new ApiKeyCredentials(key), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key, model: "claude-x" });
   const config = resolved("anthropic", "claude-x");
   const message = redactKeys(`invalid x-api-key: ${key.slice(0, 8)}****${key.slice(-4)}`, listed(config));
   expect(message).toBe("invalid x-api-key: [REDACTED]");
@@ -242,7 +236,7 @@ test("a masked saved key is removed through redactKeys", async () => {
 
 test("a masked saved key is removed from a ProviderError cause", async () => {
   const key = "sk-saved-sentinel-zqxw";
-  await authStore().save("anthropic", new ApiKeyCredentials(key), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key, model: "claude-x" });
   const config = resolved("anthropic", "claude-x");
   const cause = new ProviderError("auth", `invalid x-api-key: ${key.slice(0, 8)}****${key.slice(-4)}`);
   const error = new Error("model call failed", { cause });
@@ -291,11 +285,12 @@ test("a missing openai connection sends nothing", () => {
 });
 
 test("saved login header values are listed", async () => {
-  await authStore().save(
-    "anthropic",
-    new ApiKeyCredentials("sk-saved-anthropic", { "X-Gateway": "gw-saved", "X-Env": "prod" }),
-    "claude-x",
-  );
+  await seedLogin(env, {
+    provider: "anthropic",
+    key: "sk-saved-anthropic",
+    headers: { "X-Gateway": "gw-saved", "X-Env": "prod" },
+    model: "claude-x",
+  });
   vars.set("ANTHROPIC_API_KEY", "sk-env-anthropic");
   const config = resolved("anthropic", "claude-x");
   expect(connectionOf(config).source).toBe("store");
@@ -304,7 +299,8 @@ test("saved login header values are listed", async () => {
 
 /** Save a deepseek login whose `X-Env` header is the short value `prod`, and return its config. */
 async function shortHeaderLogin(): Promise<AgentConfig> {
-  await authStore().save("deepseek", new ApiKeyCredentials("sk-saved-sentinel-zqxw", { "X-Env": "prod" }), "m");
+  const key = "sk-saved-sentinel-zqxw";
+  await seedLogin(env, { provider: "deepseek", key, headers: { "X-Env": "prod" }, model: "m" });
   return { provider: "deepseek", model: "m" };
 }
 
@@ -331,16 +327,16 @@ test("a sent credential is removed with the listed ones", () => {
 });
 
 test("a saved subscription's account id is removed", async () => {
-  await authStore().save(
-    "openai",
-    new OAuthCredentials({
+  await seedLogin(env, {
+    provider: "openai",
+    tokens: {
       accessToken: "access-secret",
       refreshToken: "refresh-secret",
       expiresAt: Date.now() / 1000 + 3600,
       accountId: "acct-sentinel-zqxw",
-    }),
-    "gpt-x",
-  );
+    },
+    model: "gpt-x",
+  });
   const error = new ProviderError("auth", "account acct-sentinel-zqxw has no access-secret");
   scrubCallCredentials(error, resolved("openai", "gpt-x"), { env });
   expect(error.message).toBe("account [REDACTED] has no [REDACTED]");
@@ -365,7 +361,11 @@ describe("scrubbing with a config no call takes keeps the error and removes what
     const provider = (config as { provider: string }).provider.toLowerCase();
     vars.set("VLLM_API_KEY", "sk-env-vllm-zqxw");
     vars.set("AZURE_OPENAI_API_KEY", "sk-env-azure-zqxw");
-    await authStore().save(provider, new ApiKeyCredentials("sk-saved-zqxw", { "X-Saved": "saved-header-zqxw" }), "m", {
+    await seedLogin(env, {
+      provider,
+      key: "sk-saved-zqxw",
+      headers: { "X-Saved": "saved-header-zqxw" },
+      model: "m",
       endpoint: provider === "azure" ? AZURE_URL : null,
     });
     const said = `${host} sk-env-${provider}-zqxw sk-saved-zqxw saved-header-zqxw route-token-sentinel`;
@@ -377,14 +377,14 @@ describe("scrubbing with a config no call takes keeps the error and removes what
   });
 
   test("no provider: the value goes, and the default provider's login", async () => {
-    await authStore().save("anthropic", new ApiKeyCredentials("sk-saved-zqxw"), "claude-x");
+    await seedLogin(env, { provider: "anthropic", key: "sk-saved-zqxw", model: "claude-x" });
     const error = new Error(`rejected ${host} and sk-saved-zqxw`);
     expect(scrubCallCredentials(error, { api_key: host }, { env })).toBe(error);
     expect(error.message).toBe("rejected [REDACTED] and [REDACTED]");
   });
 
   test("a login that can't be read keeps the key variables hidden, both of Google's", async () => {
-    await authStore().save("google", new ApiKeyCredentials("sk-saved-zqxw"), "m");
+    await seedLogin(env, { provider: "google", key: "sk-saved-zqxw", model: "m" });
     const bound = resolved("google", "m");
     writeFileSync(join(home, "auth", "auth.json"), "not json");
     vars.set("GOOGLE_API_KEY", "sk-env-google-zqxw");

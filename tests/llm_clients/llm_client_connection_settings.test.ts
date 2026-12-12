@@ -16,10 +16,9 @@ import type { Env } from "../../src/defaults.ts";
 import { ExtraHeadersAuth } from "../../src/llm/auth.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
-import { ApiKeyCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 /** The runtime's own formatter, the one `console.log` uses: Bun's on Bun, `node:util`'s on Node. */
 const show = typeof Bun === "undefined" ? inspect : Bun.inspect;
@@ -117,7 +116,7 @@ const LOGINS: Record<string, Login> = {
 /** Save `provider`'s login (`LOGINS`) with `headers`, and return the config that selects it. */
 async function saved(provider: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
   const { model, key, options } = LOGINS[provider]!;
-  await new AuthStore(null, { env }).save(provider, new ApiKeyCredentials(key, headers), model, options);
+  await seedLogin(env, { provider, key, headers, model, ...options });
   return { provider, model };
 }
 
@@ -210,7 +209,11 @@ test("google sends headers", async () => {
 });
 
 test("a saved openai login sends its settings", async () => {
-  await new AuthStore(null, { env }).save("openai", new ApiKeyCredentials("sk-saved", { "X-Gateway": GATEWAY }), "gpt-5.5", {
+  await seedLogin(env, {
+    provider: "openai",
+    key: "sk-saved",
+    headers: { "X-Gateway": GATEWAY },
+    model: "gpt-5.5",
     organization: "org-saved",
     project: "proj-saved",
   });
@@ -225,11 +228,12 @@ test("a saved openai login sends its settings", async () => {
 });
 
 test("a saved anthropic login sends its headers", async () => {
-  await new AuthStore(null, { env }).save(
-    "anthropic",
-    new ApiKeyCredentials("sk-ant-saved", { "X-Gateway": GATEWAY }),
-    "claude-sonnet-4-5",
-  );
+  await seedLogin(env, {
+    provider: "anthropic",
+    key: "sk-ant-saved",
+    headers: { "X-Gateway": GATEWAY },
+    model: "claude-sonnet-4-5",
+  });
   const headers = await ask({ provider: "anthropic", model: "claude-sonnet-4-5" });
   expect(picked(headers, ["x-api-key", "x-gateway"])).toEqual({ "x-api-key": "sk-ant-saved", "x-gateway": GATEWAY });
   assertNoEnvValues(headers);

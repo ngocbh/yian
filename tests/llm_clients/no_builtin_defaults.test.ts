@@ -14,12 +14,10 @@ import { copyGraph } from "../../src/compile/model.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { ApiKeyCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { connectionSnapshot, resolveModelConfig } from "../../src/llm_clients/connection.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { type RunFlowOptions, runFlow } from "../../src/run.ts";
-import { NO_ENV, rejected, textReply } from "../helpers/run_state_fixtures.ts";
+import { NO_ENV, rejected, seedLogin, textReply } from "../helpers/run_state_fixtures.ts";
 
 const FIXES = ["llm_config.provider/model", "--provider/--model", "yian auth <provider>"];
 
@@ -72,9 +70,8 @@ test.each<[Record<string, string>, Record<string, unknown>, string | null, [stri
     ["anthropic", "flow-m"],
   ],
 ])("each layer wins over lower layers %#", async (envVars, layer, flowConfig, expected) => {
-  const store = new AuthStore(null, { env });
-  await store.save("openai", new ApiKeyCredentials("k1"), "saved-oai");
-  await store.save("anthropic", new ApiKeyCredentials("k2"), "saved-anth");
+  await seedLogin(env, { provider: "openai", key: "k1", model: "saved-oai" });
+  await seedLogin(env, { provider: "anthropic", key: "k2", model: "saved-anth" });
   for (const [name, value] of Object.entries(envVars)) vars.set(name, value);
 
   const config = resolve(await flow(flowConfig), layer)["write"]!;
@@ -153,9 +150,8 @@ test.each([
 });
 
 test("run records the layer that wins", async () => {
-  const store = new AuthStore(null, { env });
-  await store.save("openai", new ApiKeyCredentials("k1"), "saved-oai");
-  await store.save("anthropic", new ApiKeyCredentials("k2"), "saved-anth");
+  await seedLogin(env, { provider: "openai", key: "k1", model: "saved-oai" });
+  await seedLogin(env, { provider: "anthropic", key: "k2", model: "saved-anth" });
   vars.set("YIAN_DEFAULT_PROVIDER", "openai");
   vars.set("YIAN_DEFAULT_MODEL", "env-m");
   const model = new ScriptedModel([textReply("ok")]);

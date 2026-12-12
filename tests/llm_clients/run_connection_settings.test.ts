@@ -12,11 +12,18 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { LoadError } from "../../src/compose/helpers/errors.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import { runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
-import { anthropicText, expectHidden, recording, rejected, responsesText, type Sent } from "../helpers/run_state_fixtures.ts";
+import {
+  anthropicText,
+  expectHidden,
+  recording,
+  rejected,
+  responsesText,
+  seedLogin,
+  type Sent,
+} from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-run-connection-settings-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -131,12 +138,14 @@ test("a saved login's settings go with its key to its provider's agents only", a
   // The credential store refuses a directory others can read.
   mkdirSync(root, { mode: 0o700 });
   const saved: Env = hostEnv(root, { ANTHROPIC_API_KEY: "sk-environment-key" });
-  await new AuthStore(null, { env: saved }).save(
-    "openai",
-    new ApiKeyCredentials(SENTINEL, { "x-trace": OTHER_VALUE, "X-Gateway": HEADER_VALUE }),
-    "gpt-5.4",
-    { organization: "org-abc", project: "proj-abc" },
-  );
+  await seedLogin(saved, {
+    provider: "openai",
+    key: SENTINEL,
+    headers: { "x-trace": OTHER_VALUE, "X-Gateway": HEADER_VALUE },
+    model: "gpt-5.4",
+    organization: "org-abc",
+    project: "proj-abc",
+  });
   const path = join(root, "run.jsonl");
   const models = recording(saved, (sent) =>
     new URL(sent.url).pathname.endsWith("/messages") ? anthropicText("ok") : responsesText("ok"),

@@ -31,7 +31,6 @@ import { structuredTarget } from "../../src/llm/structured.ts";
 import { type Cassette, CASSETTE_REDACTED, CassetteReplay, IGNORED_HEADERS, loadCassette } from "../../src/llm/testing.ts";
 import { getApiKeyEnv } from "../../src/llm_clients/api_key_env.ts";
 import { ApiKeyCredentials, AuthError, isAuthFailure, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
   type AgentConfig,
@@ -46,6 +45,7 @@ import { accountHash, chatModelFromConfig, chatModelTarget, warnOnce } from "../
 import { AnthropicMessagesBlock } from "../../src/llm_clients/provider_blocks.ts";
 import { virtualScheduler } from "../../src/platform.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 const CASSETTES = fileURLToPath(new URL("../llm/cassettes/", import.meta.url));
 // Far enough ahead that the build-time read never refreshes: the default refresh would use
@@ -119,10 +119,9 @@ interface Login {
   project?: string;
 }
 
-/** What a config function may use: the case's environment and store. */
+/** What a config function may use: the case's environment. */
 interface Setup {
   env: Env;
-  store: AuthStore;
 }
 
 /** How the golden's one recorded request differs for the case. */
@@ -470,9 +469,9 @@ const CASES: Case[] = [
   },
   {
     name: "openai saved login saved again unchanged after resolving",
-    config: async ({ env, store }) => {
+    config: async ({ env }) => {
       const config = resolveModelConfig({}, { env });
-      await store.save("openai", new ApiKeyCredentials(SAVED_KEY), "gpt-5.4");
+      await seedLogin(env, { provider: "openai", key: SAVED_KEY, model: "gpt-5.4" });
       return config;
     },
     saved: SAVED,
@@ -482,9 +481,9 @@ const CASES: Case[] = [
   },
   {
     name: "openai saved login saved again after resolving",
-    config: async ({ env, store }) => {
+    config: async ({ env }) => {
       const config = resolveModelConfig({}, { env });
-      await store.save("openai", new ApiKeyCredentials("test-new-key"), "gpt-5.5");
+      await seedLogin(env, { provider: "openai", key: "test-new-key", model: "gpt-5.5" });
       return config;
     },
     saved: SAVED,
@@ -1137,17 +1136,20 @@ afterEach(() => {
 
 /**
  * Return the case's environment (`vars` and an auth file in `home`, changeable through the
- * returned map) and store, with `saved` saved into it.
+ * returned map), with `saved` saved into its store.
  */
 async function caseSetup(vars: Record<string, string>, saved?: Login): Promise<Setup & { vars: Map<string, string> }> {
   const map = new Map(Object.entries({ ...vars, YIAN_AUTH_FILE: join(home, "auth.json") }));
   const env: Env = (name) => map.get(name);
-  const store = new AuthStore(null, { env });
   if (saved) {
-    const { provider = "openai", credentials, model, endpoint, organization, project } = saved;
-    await store.save(provider, credentials, model, { endpoint, organization, project });
+    const { provider = "openai", credentials, ...settings } = saved;
+    const secret =
+      credentials instanceof ApiKeyCredentials
+        ? { key: credentials.apiKey, headers: Object.fromEntries(credentials.headers) }
+        : { tokens: credentials ?? undefined };
+    await seedLogin(env, { provider, ...secret, ...settings });
   }
-  return { env, store, vars: map };
+  return { env, vars: map };
 }
 
 /** Return the golden cassette, deep-copied, with `edit` applied to its one request. */
@@ -1188,8 +1190,8 @@ function expectTracked(model: RouteModel, config: AgentConfig | LLMConfig, env: 
 describe("chatModelFromConfig", () => {
   for (const each of CASES) {
     test(each.name, async () => {
-      const { env, store, vars } = await caseSetup(each.env, each.saved);
-      const config = typeof each.config === "function" ? await each.config({ env, store }) : each.config;
+      const { env, vars } = await caseSetup(each.env, each.saved);
+      const config = typeof each.config === "function" ? await each.config({ env }) : each.config;
       const cassette = editedGolden(each.golden, each.edit);
       const replay = new CassetteReplay(cassette);
       const warnings: string[] = [];

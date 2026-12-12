@@ -18,13 +18,7 @@ import type { Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { planStructured, structuredTarget } from "../../src/llm/structured.ts";
-import {
-  ApiKeyCredentials,
-  AuthError,
-  HttpResponse,
-  OAuthCredentials,
-  type ProviderSelection,
-} from "../../src/llm_clients/auth/common.ts";
+import { ApiKeyCredentials, AuthError, HttpResponse, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
@@ -40,7 +34,7 @@ import {
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
-import { recorder, responsesText, toolReply } from "../helpers/run_state_fixtures.ts";
+import { recorder, responsesText, seedLogin, toolReply } from "../helpers/run_state_fixtures.ts";
 
 // Each test's environment: a private store in a fresh directory and no default provider, model,
 // OpenAI key or endpoint.
@@ -62,18 +56,18 @@ function authStore(): AuthStore {
   return new AuthStore(null, { env });
 }
 
-/** Save an OpenAI subscription for `gpt-selected` and make it the default. */
-function subscription(): Promise<ProviderSelection> {
-  return authStore().save(
-    "openai",
-    new OAuthCredentials({
+/** Save an OpenAI subscription for `gpt-selected`, make it the default, and return its credential id. */
+function subscription(): Promise<string> {
+  return seedLogin(env, {
+    provider: "openai",
+    tokens: {
       accessToken: "access-secret",
       refreshToken: "refresh-secret",
       expiresAt: Date.now() / 1000 + 3600,
       accountId: "account",
-    }),
-    "gpt-selected",
-  );
+    },
+    model: "gpt-selected",
+  });
 }
 
 /** Return the error `run` throws, failing the test if it throws none. */
@@ -123,13 +117,13 @@ test("azure deployment environment is not a model default", () => {
 });
 
 test("saved selection wins incidental key and is nonsecret", async () => {
-  const selected = await subscription();
+  const credentialId = await subscription();
   vars.set("OPENAI_API_KEY", "incidental-secret");
   const config = resolveModelConfig({}, { env });
   expect(config["model"]).toBe("gpt-selected");
   const connection = config["_connection"] as Connection;
   expect(connection.method).toBe("subscription");
-  expect(connection.credential_id).toBe(selected.credentialId);
+  expect(connection.credential_id).toBe(credentialId);
   expect(JSON.stringify(config)).not.toContain("secret");
 });
 
@@ -139,7 +133,7 @@ test("authored model wins saved default", async () => {
 });
 
 test("provider only cascade uses that providers saved model", async () => {
-  await authStore().save("anthropic", new ApiKeyCredentials("key"), "saved-anthropic");
+  await seedLogin(env, { provider: "anthropic", key: "key", model: "saved-anthropic" });
   const snap = connectionSnapshot({ env });
   const flow = await loadFlow(
     "id: test\nname: test\n" +
@@ -169,7 +163,7 @@ test("snapshot does not follow reconnect", async () => {
   // The pinned login is read at build, so the build fails.
   await subscription();
   const config = resolveModelConfig({}, { env });
-  await authStore().save("openai", new ApiKeyCredentials("new-secret"), "other");
+  await seedLogin(env, { provider: "openai", key: "new-secret", model: "other" });
   const { requests, send } = recorder(TEXT_REPLY);
   const error = await rejected(build(config, send));
   expect(error).toBeInstanceOf(AuthError);
@@ -202,9 +196,9 @@ test("changed environment key says start a new run", async () => {
 
 test("reconnected store credential names one fix", async () => {
   // A pinned saved credential that was replaced names one fix, without 'reconnect'.
-  await authStore().save("openai", new ApiKeyCredentials("old-secret"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "old-secret", model: "gpt-5.5" });
   const connection = connectionSnapshot({ env }).connections["openai"];
-  await authStore().save("openai", new ApiKeyCredentials("new-secret"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "new-secret", model: "gpt-5.5" });
   const error = await rejected(connectionCredentials(connection, "openai", { env }));
   expect(error).toBeInstanceOf(AuthError);
   expect(error.message).toContain("changed");
@@ -261,7 +255,7 @@ test("factory subscription supports structured output on responses", async () =>
 
 test("saved api key ignores incidental environment", async () => {
   // The factory half; the key preflight goes with the CLI.
-  await authStore().save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   vars.set("OPENAI_API_KEY", "incidental-key");
   const { requests, send } = recorder(TEXT_REPLY);
   await collect((await build({}, send)).stream(HI));
@@ -276,7 +270,7 @@ const OTHER_ENDPOINT =
   "'yian auth openai' again, and start a new run";
 
 test("a run after a gateway login, without OPENAI_BASE_URL, sends nothing to api.openai.com", async () => {
-  await authStore().save("openai", new ApiKeyCredentials("gateway-key"), "gpt-5.5", { endpoint: GATEWAY });
+  await seedLogin(env, { provider: "openai", key: "gateway-key", model: "gpt-5.5", endpoint: GATEWAY });
   const { requests, send } = recorder(TEXT_REPLY);
 
   const error = await rejected(build({}, send));
@@ -291,7 +285,7 @@ test("a run after a gateway login, without OPENAI_BASE_URL, sends nothing to api
 });
 
 test("a gateway login runs at its endpoint when OPENAI_BASE_URL names it, a trailing slash or not", async () => {
-  await authStore().save("openai", new ApiKeyCredentials("gateway-key"), "gpt-5.5", { endpoint: `${GATEWAY}/` });
+  await seedLogin(env, { provider: "openai", key: "gateway-key", model: "gpt-5.5", endpoint: `${GATEWAY}/` });
   vars.set("OPENAI_BASE_URL", GATEWAY);
   const { requests, send } = recorder(TEXT_REPLY);
   await collect((await build({}, send)).stream(HI));
@@ -305,7 +299,7 @@ test("a gateway login runs at its endpoint when OPENAI_BASE_URL names it, a trai
 
 test("an OpenAI API-key login saved without its endpoint is refused until it is saved again", async () => {
   // As logins were saved before they recorded their endpoint.
-  await authStore().save("openai", new ApiKeyCredentials("old-key"), "gpt-5.5", { endpoint: null });
+  await seedLogin(env, { provider: "openai", key: "old-key", model: "gpt-5.5", endpoint: null });
   const { requests, send } = recorder(TEXT_REPLY);
   const error = await rejected(build({}, send));
   expect(error).toBeInstanceOf(AuthError);
@@ -316,14 +310,13 @@ test("an OpenAI API-key login saved without its endpoint is refused until it is 
 });
 
 test("a pinned record whose endpoint isn't its login's is refused, as on a resume", async () => {
-  const saved = await authStore().save("openai", new ApiKeyCredentials("gateway-key"), "gpt-5.5", {
-    endpoint: GATEWAY,
-  });
+  const login = { provider: "openai", key: "gateway-key", model: "gpt-5.5", endpoint: GATEWAY };
+  const credentialId = await seedLogin(env, login);
   // A run started before the login recorded its endpoint pinned OpenAI's API.
   const pinned: Connection = {
     method: "api_key",
     source: "store",
-    credential_id: saved.credentialId,
+    credential_id: credentialId,
     endpoint: "https://api.openai.com/v1",
     store_path: authStore().path,
   };
@@ -389,18 +382,18 @@ test("subscription needs no api key", async () => {
   expect(requests[0]!.headers.get("authorization")).toBe("Bearer access-secret");
 });
 
-/** Save an OpenAI subscription for `gpt-5.5` that expires in a second and make it the default. */
-function expiringSubscription(): Promise<ProviderSelection> {
-  return authStore().save(
-    "openai",
-    new OAuthCredentials({
+/** Save an OpenAI subscription for `gpt-5.5` that expires in a second, as `subscription` does. */
+function expiringSubscription(): Promise<string> {
+  return seedLogin(env, {
+    provider: "openai",
+    tokens: {
       accessToken: "expired-token",
       refreshToken: "refresh-token",
       expiresAt: Date.now() / 1000 + 1,
       accountId: "account",
-    }),
-    "gpt-5.5",
-  );
+    },
+    model: "gpt-5.5",
+  });
 }
 
 /** Return fresh subscription tokens for the same account. */
@@ -415,7 +408,7 @@ function freshTokens(): OAuthCredentials {
 
 test("refresh retains connection identity on model requests", async () => {
   // Model requests resolve credentials this way.
-  const selected = await expiringSubscription();
+  const credentialId = await expiringSubscription();
   const refreshed: OAuthCredentials[] = [];
   const spy = spyOn(OpenAIAuth.prototype, "refresh").mockImplementation(async (credentials) => {
     refreshed.push(credentials);
@@ -431,8 +424,8 @@ test("refresh retains connection identity on model requests", async () => {
     expect(refreshed.length).toBe(1);
     expect(refreshed[0]!.accessToken).toBe("expired-token");
     expect(tokens).toEqual(["fresh-token", "fresh-token"]);
-    expect(connection.credential_id).toBe(selected.credentialId);
-    expect(authStore().selection("openai")?.credentialId).toBe(selected.credentialId);
+    expect(connection.credential_id).toBe(credentialId);
+    expect(authStore().selection("openai")?.credentialId).toBe(credentialId);
   } finally {
     spy.mockRestore();
   }
@@ -540,7 +533,7 @@ describe("check model config checks the openai block against the subscription en
 
 describe("check model config accepts the openai block on an api key connection", () => {
   test.each([[{ temperature: 0.2 }], [{ max_output_tokens: 100n }]])("%#", async (block) => {
-    await authStore().save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");
+    await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
     const config = resolveModelConfig({ openai: block }, { env });
     expect((config["_connection"] as Connection).method).toBe("api_key");
     checkModelConfig(config);

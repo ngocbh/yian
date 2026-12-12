@@ -13,10 +13,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
-import { AuthError, isAuthFailure, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
+import { AuthError, isAuthFailure } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
+import { seedLogin } from "../helpers/run_state_fixtures.ts";
 
 // Each test's environment: a private store in a fresh directory, holding one subscription login.
 let home: string;
@@ -26,17 +27,17 @@ const env: Env = (name) => vars.get(name);
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), "yian-openai-subscription-"));
   vars = new Map([["YIAN_AUTH_FILE", join(home, "auth.json")]]);
-  await new AuthStore(null, { env }).save(
-    "openai",
-    new OAuthCredentials({
+  await seedLogin(env, {
+    provider: "openai",
+    tokens: {
       accessToken: "synthetic-access",
       refreshToken: "synthetic-refresh",
       // Far ahead, so no read refreshes.
       expiresAt: 4_102_444_800,
       accountId: "synthetic-account",
-    }),
-    "gpt-5.5",
-  );
+    },
+    model: "gpt-5.5",
+  });
 });
 
 afterEach(() => {

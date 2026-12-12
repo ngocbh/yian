@@ -10,7 +10,7 @@ import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { NodeStarted, type RunEvent } from "../../src/events.ts";
-import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
+import { AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { advance, runFlow, type RunFlowOptions } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
@@ -21,6 +21,7 @@ import {
   recording,
   rejected,
   responsesText,
+  seedLogin,
   type Sent,
 } from "../helpers/run_state_fixtures.ts";
 
@@ -88,15 +89,15 @@ function recorded(path: string): Record<string, any> {
 
 test("store connection is pinned across resume", async () => {
   const { env, path } = fresh();
-  const saved = await new AuthStore(null, { env }).save("anthropic", new ApiKeyCredentials("old-key"), "claude-x");
+  const credentialId = await seedLogin(env, { provider: "anthropic", key: "old-key", model: "claude-x" });
   const flow = await flowOf(env, "anthropic", "claude-x");
   await interrupt(flow, path, { env });
   const connection = recorded(path)["_connection"];
   expect(connection["source"]).toBe("store");
-  expect(connection["credential_id"]).toBe(saved.credentialId);
+  expect(connection["credential_id"]).toBe(credentialId);
   expect(readFileSync(path, "utf8")).not.toContain("old-key");
 
-  await new AuthStore(null, { env }).save("anthropic", new ApiKeyCredentials("new-key"), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key: "new-key", model: "claude-x" });
   const models = recording(env, answers("ok"));
   const result = await advance({ log: path, models, env });
 
@@ -112,7 +113,7 @@ test("environment connection never switches to a later login", async () => {
   await interrupt(flow, path, { env });
   expect(recorded(path)["_connection"]["source"]).toBe("environment");
 
-  await new AuthStore(null, { env }).save("anthropic", new ApiKeyCredentials("later-key"), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key: "later-key", model: "claude-x" });
   const models = recording(env, answers("ok"));
   const result = await advance({ log: path, models, env });
 
@@ -123,7 +124,7 @@ test("environment connection never switches to a later login", async () => {
 
 test("removed login fails cleanly", async () => {
   const { env, path } = fresh();
-  await new AuthStore(null, { env }).save("anthropic", new ApiKeyCredentials("old-key"), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key: "old-key", model: "claude-x" });
   const flow = await flowOf(env, "anthropic", "claude-x");
   await interrupt(flow, path, { env });
 
@@ -155,12 +156,14 @@ const CONNECTION_FIELDS = ["credential_id", "endpoint", "method", "source", "sto
 
 test("saved settings are recorded by name and sent on resume", async () => {
   const { env, path } = fresh();
-  await new AuthStore(null, { env }).save(
-    "openai",
-    new ApiKeyCredentials("sk-saved", { "X-Gateway": SAVED_HEADER }),
-    "gpt-x",
-    { organization: "org-saved", project: "proj-saved" },
-  );
+  await seedLogin(env, {
+    provider: "openai",
+    key: "sk-saved",
+    headers: { "X-Gateway": SAVED_HEADER },
+    model: "gpt-x",
+    organization: "org-saved",
+    project: "proj-saved",
+  });
   const flow = await flowOf(env, "openai", "gpt-x");
   await interrupt(flow, path, { env });
   const connection = recorded(path)["_connection"];
@@ -187,7 +190,7 @@ test("saved settings are recorded by name and sent on resume", async () => {
 
 test("a login without settings records and replays the old fields", async () => {
   const { env, path } = fresh();
-  await new AuthStore(null, { env }).save("anthropic", new ApiKeyCredentials("saved-key"), "claude-x");
+  await seedLogin(env, { provider: "anthropic", key: "saved-key", model: "claude-x" });
   const flow = await flowOf(env, "anthropic", "claude-x");
   await interrupt(flow, path, { env });
   expect(Object.keys(recorded(path)["_connection"]).sort()).toEqual(CONNECTION_FIELDS);

@@ -2,11 +2,11 @@
  * Builders shared by the run-state tests.
  *
  * A `*.test.ts` imported by another test file registers its tests twice, so a helper that two or
- * more run-state test files use lives here: also the recording `send`, reply streams and secret
- * scan the provider and host-credential tests share, and the `runFlow` and `advance` helpers of
- * the run-level AGENT tests (`PLAIN_FLOW`, `runWith`, `resumeWith`, `CrashAt`, `crashes`,
- * `sentTexts`, `reply`) and the in-process `yian run` over a fake chat endpoint (`runCli`,
- * `ChatText`), and the chat examples' model that answers by system prompt
+ * more run-state test files use lives here: also the recording `send`, reply streams, saved logins
+ * (`seedLogin`) and secret scan the provider and host-credential tests share, and the `runFlow` and
+ * `advance` helpers of the run-level AGENT tests (`PLAIN_FLOW`, `runWith`, `resumeWith`, `CrashAt`,
+ * `crashes`, `sentTexts`, `reply`) and the in-process `yian run` over a fake chat endpoint
+ * (`runCli`, `ChatText`), and the chat examples' model that answers by system prompt
  * (`PromptModel`) and small-budget copy (`writeSmallBudgetChat`).
  */
 
@@ -53,6 +53,7 @@ import { NodeStarted, type RunEvent, type RunFailed, type RunSucceeded, StreamCh
 import { type ChatModel, EventStream } from "../../src/llm/events.ts";
 import { Message, type Request, Response, TextPart, ToolCallPart } from "../../src/llm/messages.ts";
 import { ScriptedModel, type ScriptedReply } from "../../src/llm/testing.ts";
+import { ApiKeyCredentials, AuthStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
 import {
@@ -644,6 +645,44 @@ export function keyEcho401(key: string): globalThis.Response {
     { error: { message, type: "invalid_request_error", code: "invalid_api_key" } },
     { status: 401 },
   );
+}
+
+/**
+ * The login `seedLogin` saves: an API key's when it has a `key`, a subscription's when it has
+ * `tokens`, else one without a credential.
+ */
+export interface LoginFields {
+  provider: string;
+  key?: string;
+  /** Extra request headers saved with `key`. */
+  headers?: Record<string, string>;
+  /** Subscription tokens; `expiresAt` is in epoch seconds. */
+  tokens?: {
+    accessToken: string;
+    refreshToken: string;
+    expiresAt: number;
+    accountId: string;
+    residency?: string | null;
+  };
+  model: string;
+  /** Default OpenAI's API for an `openai` key, else none; `null` saves an `openai` key without one. */
+  endpoint?: string | null;
+  organization?: string;
+  project?: string;
+  /** Whether the login becomes the store's default (it does unless `false`). */
+  makeDefault?: boolean;
+}
+
+/**
+ * Save a login in the credential store at `auth`, a path or the environment a run finds its store
+ * in, replacing the provider's saved one; return the credential id a run on it records.
+ */
+export async function seedLogin(auth: string | Env, login: LoginFields): Promise<string> {
+  const { provider, key, headers, tokens, model, ...settings } = login;
+  const store = typeof auth === "string" ? new AuthStore(auth) : new AuthStore(null, { env: auth });
+  const secret = key !== undefined ? new ApiKeyCredentials(key, headers) : tokens ? new OAuthCredentials(tokens) : null;
+  const { credentialId } = await store.save(provider, secret, model, settings);
+  return credentialId;
 }
 
 /**

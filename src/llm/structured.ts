@@ -24,6 +24,7 @@ import {
   hasOpenSchema,
   moveAzureKeywords,
   strictJsonSchema,
+  withinAnthropicGrammarLimits,
 } from "./json_schema.ts";
 import {
   copyJson,
@@ -187,7 +188,7 @@ export class StructuredPlan {
    * @throws {StructuredOutputError} A tool strategy's calls of the schema's tool have no JSON
    *   object for arguments; the message gives the first one's raw text, cut to 200 characters. A
    *   text strategy's reply holds no JSON object; the message names the model's refusal, if any,
-   *   else the text.
+   *   else the text, or, for a reply with no text, the tools it called.
    */
   parse(response: Response): JsonObject {
     const parts = response.message.parts;
@@ -214,7 +215,10 @@ export class StructuredPlan {
     if (refusals.length > 0) {
       throw new StructuredOutputError(`the model refused: ${refusals.map((part) => part.text).join("\n")}`);
     }
-    throw new StructuredOutputError(`Invalid json output: ${text.trim()}${cutOff}`);
+    if (text.trim() !== "") throw new StructuredOutputError(`Invalid json output: ${text.trim()}${cutOff}`);
+    const calls = parts.filter((part) => part instanceof ToolCallPart).map((part) => part.name);
+    const only = calls.length > 0 ? `, only tool calls (${calls.join(", ")})` : "";
+    throw new StructuredOutputError(`Invalid json output: the reply held no text${only}${cutOff}`);
   }
 }
 
@@ -283,15 +287,25 @@ function parseObject(text: string): JsonObject | null {
 }
 
 /**
+ * Whether a structured call to `target` keeps the tools the earlier requests sent: a model on
+ * Anthropic Messages with preserved thinking (`preservedThinking`).
+ */
+export function keepsSentTools(target: StructuredTarget): boolean {
+  return target.protocol === "anthropic_messages" && modelProfile(target.protocol, target.model).preservedThinking;
+}
+
+/**
  * Return how a structured call for `schema` is sent to `target`: the first matching row wins.
  *
  * 1. the target's `structuredOutput` is `prompt` (`structured_output: prompt` in `llm_config`):
  *    `prompt`;
  * 1a. no wire protocol: `json_schema` with the tool's parameters (the provider-neutral form);
- * 1b. Anthropic, a model with preserved thinking (`preservedThinking`) after requests that sent
- *    tools: `json_schema` with `anthropicOutputSchema`, or `prompt` for an open schema;
- * 2. Anthropic with `thinking` on and an open schema: the tool, unforced (thinking forbids a
- *    forced tool, and the output format's grammar rejects an open schema);
+ * 1b. Anthropic, a model that keeps the tools sent before (`keepsSentTools`) after requests that
+ *    sent tools: `json_schema` with `anthropicOutputSchema`, or `prompt` for an open schema or one
+ *    past the grammar limits (`withinAnthropicGrammarLimits`, with `sent`'s strict tools);
+ * 2. Anthropic with `thinking` on and an open schema, or one past the grammar limits: the tool,
+ *    unforced (thinking forbids a forced tool, and the output format's grammar rejects an open
+ *    schema and refuses one past its limits);
  * 3. Anthropic with `thinking` on: `json_schema` with `anthropicOutputSchema`;
  * 4. Anthropic, a model whose profile (`modelProfile`) takes a named tool choice: the tool, forced;
  * 5. Anthropic otherwise: the tool, unforced;
@@ -307,9 +321,9 @@ function parseObject(text: string): JsonObject | null {
  * Azure's tool rows send `parallelToolCalls: false` on Chat and leave it unsent on Responses;
  * row 11 sends `false`.
  *
- * Rows 1 and 1b keep `sent` on a model with preserved thinking, with tool choice `none`. That model
- * checks each thinking block sent back against the tools before it, so the tool loop's thinking
- * stays valid only while the tools stay the same.
+ * Rows 1 and 1b keep `sent`, with tool choice `none`, on a model with preserved thinking. That
+ * model checks each thinking block sent back against the tools before it, so the tool loop's
+ * thinking stays valid only while the tools stay the same.
  *
  * @param target The route and model, from `structuredTarget`.
  * @param schema The JSON schema; it is not changed.
@@ -332,10 +346,7 @@ export function planStructured(
     new OutputFormat({ name, schema: formatSchema, strict });
   const tools = (strict: boolean | null) => [functionTool(schema, strict)];
 
-  const keep =
-    sent.length > 0 &&
-    target.protocol === "anthropic_messages" &&
-    modelProfile(target.protocol, target.model).preservedThinking;
+  const keep = sent.length > 0 && keepsSentTools(target);
   const kept: PlanFields = keep ? { tools: sent, toolChoice: "none" } : {};
 
   if (target.structuredOutput === "prompt") return plan("prompt", kept);
@@ -344,14 +355,27 @@ export function planStructured(
   }
   const open = hasOpenSchema(schema);
   const responses = target.protocol === "openai_responses";
-  if (keep && open) return plan("prompt", kept);
-  if (keep) return plan("json_schema", { ...kept, outputFormat: format(anthropicOutputSchema(schema)) });
+  /** The schema as Anthropic's output format beside `beside`, or `null` when the format can't take it. */
+  const anthropicFormat = (beside: readonly ToolSpec[]): OutputFormat | null => {
+    if (open) return null;
+    const formatSchema = anthropicOutputSchema(schema);
+    // The limits are for all the strict schemas of the request together.
+    const strict = beside.filter((tool) => tool.strict === true).map((tool) => tool.parameters);
+    return withinAnthropicGrammarLimits([formatSchema, ...strict]) ? format(formatSchema) : null;
+  };
+  if (keep) {
+    const outputFormat = anthropicFormat(sent);
+    return outputFormat === null ? plan("prompt", kept) : plan("json_schema", { ...kept, outputFormat });
+  }
 
   if (target.protocol === "anthropic_messages") {
     const thinking = target.block?.["thinking"];
     const thinkingOn = isPlainObject(thinking) && thinking["type"] !== "disabled";
-    if (thinkingOn && open) return plan("unforced_tool", { tools: tools(null) });
-    if (thinkingOn) return plan("json_schema", { outputFormat: format(anthropicOutputSchema(schema)) });
+    if (thinkingOn) {
+      const outputFormat = anthropicFormat([]);
+      if (outputFormat === null) return plan("unforced_tool", { tools: tools(null) });
+      return plan("json_schema", { outputFormat });
+    }
     if (modelProfile(target.protocol, target.model).namedToolChoice) {
       return plan("forced_tool", { tools: tools(null), toolChoice: new NamedTool(name) });
     }

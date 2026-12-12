@@ -170,6 +170,17 @@ const BOUNDED = SCHEMAS["corpus:Bounded"]!;
 const OPEN = SCHEMAS["corpus:Open"]!;
 const UNION = SCHEMAS["corpus:Union"]!;
 
+/** A record schema titled `Record` of `count` fields, each `field`, all of them required when `required`. */
+function wide(count: number, field: JsonObject, required: boolean): JsonObject {
+  const names = Array.from({ length: count }, (_, i) => `f${i}`);
+  return {
+    properties: Object.fromEntries(names.map((name) => [name, field])),
+    required: required ? names : [],
+    title: "Record",
+    type: "object",
+  };
+}
+
 /** Return a target on OpenAI's Responses with `fields` over it. */
 function target(fields: Partial<StructuredTarget> = {}): StructuredTarget {
   return {
@@ -384,6 +395,21 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
     expect(planStructured(anthropic("claude-opus-5-5", block), OPEN).strategy).toBe("unforced_tool");
   });
 
+  test("row 2: under thinking, a closed schema past the grammar limits goes as an unforced tool too", () => {
+    const block: JsonObject = { thinking: { type: "adaptive" } };
+    const union: JsonObject = { anyOf: [{ type: "string" }, { type: "null" }] };
+    for (const [within, over] of [
+      [wide(24, { type: "string" }, false), wide(25, { type: "string" }, false)],
+      [wide(16, union, true), wide(17, union, true)],
+    ]) {
+      const format = { schema: anthropicOutputSchema(within!) };
+      const opus = anthropic("claude-opus-4-8", block);
+      expectSame(fields(planStructured(opus, within!)), want({ strategy: "json_schema", format }));
+      const tools = [{ schema: over!, strict: null }];
+      expectSame(fields(planStructured(opus, over!)), want({ strategy: "unforced_tool", tools }));
+    }
+  });
+
   test("a thinking value that is not an object is not thinking", () => {
     expect(planStructured(anthropic("claude-opus-4-8", { thinking: true }), OPEN).strategy).toBe("forced_tool");
   });
@@ -492,6 +518,34 @@ describe("planStructured: row 1b, after a tool loop on a model with preserved th
     for (const each of targets) {
       expectSame(fields(planStructured(each, REC, [LOOKUP])), fields(planStructured(each, REC)));
     }
+  });
+
+  test("a schema past Anthropic's grammar limits goes in the prompt beside them", () => {
+    const opus = anthropic("claude-opus-5-5");
+    const union: JsonObject = { anyOf: [{ type: "string" }, { type: "null" }] };
+    // 24 optional fields, then 25; 16 required fields with a union type, then 17.
+    for (const [within, over] of [
+      [wide(24, { type: "string" }, false), wide(25, { type: "string" }, false)],
+      [wide(16, union, true), wide(17, union, true)],
+    ]) {
+      const format = { schema: anthropicOutputSchema(within!) };
+      expectSame(fields(planStructured(opus, within!, [LOOKUP])), keeping({ strategy: "json_schema", format }));
+      expectSame(fields(planStructured(opus, over!, [LOOKUP])), keeping({ strategy: "prompt" }));
+    }
+  });
+
+  test("a record of 17 Optional(str) fields goes in the prompt", () => {
+    const fields17 = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`f${i}`, "Optional(str)"]));
+    const schema = typeToSchema(typeFor("Wide", readTypedefs({ Wide: fields17 })))!;
+    expect(planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP]).strategy).toBe("prompt");
+  });
+
+  test("a strict tool sent before counts toward the limits; one that isn't strict doesn't", () => {
+    const schema = wide(20, { type: "string" }, false);
+    const tool = (strict: boolean | null) =>
+      new ToolSpec({ name: "save", description: "Save.", parameters: wide(5, { type: "string" }, false), strict });
+    expect(planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP, tool(true)]).strategy).toBe("prompt");
+    expect(planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP, tool(null)]).strategy).toBe("json_schema");
   });
 
   test("apply sends the loop's tools with tool_choice none, and the messages as they were", () => {
@@ -1054,7 +1108,8 @@ describe("StructuredPlan: parse a text reply", () => {
     test.each(invalid)(`${strategy}: %s is invalid`, (_label, text) => {
       const error = thrown(() => plan.parse(reply([new TextPart(text)])));
       expect(error.constructor).toBe(StructuredOutputError);
-      expect(error.message).toBe(`Invalid json output: ${text.trim()}`);
+      const shown = text.trim() === "" ? "the reply held no text" : text.trim();
+      expect(error.message).toBe(`Invalid json output: ${shown}`);
     });
   }
 
@@ -1095,6 +1150,19 @@ describe("StructuredPlan: parse a text reply", () => {
   test.each(textPlans)("%s: a refusal beside valid JSON gives the value", (_strategy, plan) => {
     const parts = [new RefusalPart("I can't help with that."), new TextPart('{"answer": "x"}')];
     expect(plan.parse(reply(parts))).toEqual({ answer: "x" });
+  });
+
+  test.each(textPlans)("%s: a reply with only tool calls names them", (_strategy, plan) => {
+    const parts = [
+      new ToolCallPart({ id: "c1", name: "lookup", arguments: { topic: "a" } }),
+      new ToolCallPart({ id: "c2", name: "save", arguments: {} }),
+    ];
+    expect(thrown(() => plan.parse(reply(parts))).message).toBe(
+      "Invalid json output: the reply held no text, only tool calls (lookup, save)",
+    );
+    expect(thrown(() => plan.parse(reply(parts.slice(0, 1), "length"))).message).toBe(
+      "Invalid json output: the reply held no text, only tool calls (lookup); the reply was cut off at the token limit",
+    );
   });
 
   test.each(textPlans)("%s: tool calls are ignored", (_strategy, plan) => {

@@ -22,12 +22,14 @@ import { RouteModel } from "../src/llm/executor.ts";
 import { Message as ModelMessage, NamedTool, type Request, Response, ToolCallPart, Usage } from "../src/llm/messages.ts";
 import { AnthropicMessages } from "../src/llm/protocols/anthropic_messages.ts";
 import { Route } from "../src/llm/route.ts";
+import { type StructuredTarget, structuredTarget } from "../src/llm/structured.ts";
 import { BindingError } from "../src/nodes/binding.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import { AuthError } from "../src/llm_clients/auth/index.ts";
 import { MemoryBase, type MemoryContract, type MemorySession } from "../src/memory/base.ts";
 import { FileMemory } from "../src/memory/file.ts";
 import type { ModelAccess } from "../src/llm_clients/factory.ts";
+import { rebuildStepRequests } from "../src/nodes/agent/loop.ts";
 import { fromModelMessage } from "../src/nodes/agent/messages.ts";
 import { AgentNode } from "../src/nodes/agent/node.ts";
 import type { RebuiltRequests } from "../src/nodes/base.ts";
@@ -54,7 +56,8 @@ import { Skill } from "../src/skills/catalog.ts";
 import { LOAD_SKILL } from "../src/skills/tool.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
 import { mcpServer } from "../src/tools/mcp.ts";
-import { logJson } from "../src/typesys/json.ts";
+import { type JsonObject, logJson } from "../src/typesys/json.ts";
+import { Type, type ValueRecord, ValueKind } from "../src/typesys/values.ts";
 import { killMarkers, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { RecordingSession } from "./helpers/memory_fakes.ts";
 import { aborted, callReply, crashAfter, NO_ENV, serving, textReply } from "./helpers/run_state_fixtures.ts";
@@ -674,11 +677,25 @@ const toolUse = (id: string, name: string, args: object): [object, object[]] => 
   [{ type: "input_json_delta", partial_json: JSON.stringify(args) }],
 ];
 
-/** Claude Opus 5.5 on a stubbed Messages route, answering with `replies` in turn; each body sent goes to `sent`. */
-function opusOnStub(replies: string[], sent: Record<string, unknown>[]): RouteModel {
+/** A signed `thinking` block, and its signature's delta. */
+const signedThinking = (signature: string): [object, object[]] => [
+  { type: "thinking", thinking: "", signature: "" },
+  [{ type: "signature_delta", signature }],
+];
+
+/**
+ * Claude Opus 5.5 on a stubbed Messages route, answering with `replies` in turn; each body sent
+ * goes to `sent`. `block` is its `anthropic` block, and `structuredOutput` its setting.
+ */
+function opusOnStub(
+  replies: string[],
+  sent: Record<string, unknown>[],
+  options: { block?: JsonObject; structuredOutput?: "native" | "prompt" } = {},
+): RouteModel {
   return new RouteModel({
     route: new Route({ provider: "anthropic", baseUrl: "https://api.example", path: "v1/messages", auth: new NoAuth() }),
-    protocol: new AnthropicMessages({ model: "claude-opus-5-5", provider: "anthropic" }),
+    protocol: new AnthropicMessages({ model: "claude-opus-5-5", provider: "anthropic", block: options.block }),
+    structuredOutput: options.structuredOutput,
     send: async (_url, init) => {
       sent.push(JSON.parse(String(init.body)));
       const reply = replies.shift();
@@ -689,6 +706,27 @@ function opusOnStub(replies: string[], sent: Record<string, unknown>[]): RouteMo
   });
 }
 
+/** What a Messages body sends of its tools, the tool choice and the output format, and the text of its last message. */
+function bodyShape(body: Record<string, unknown>) {
+  const messages = body["messages"] as { content: unknown }[];
+  const last = messages.at(-1)!.content;
+  const blocks = Array.isArray(last) ? (last as Record<string, unknown>[]) : [{ text: last }];
+  return {
+    tools: (body["tools"] as { name: string }[]).map(({ name }) => name),
+    tool_choice: body["tool_choice"] ?? null,
+    format: (body["output_config"] as Record<string, unknown> | undefined)?.["format"] !== undefined,
+    last: blocks.map((block) => String(block["text"] ?? block["content"] ?? "")).join(""),
+  };
+}
+
+/** Assert every model call `log` lists rebuilds to the request `model` was sent. */
+async function expectRebuilt(log: string, model: ChatModel): Promise<void> {
+  for (const entry of agentCalls(log)) {
+    const view = await agentCall(log, entry, { env: NO_ENV, models: serving(model) });
+    expect(view.digestMismatch, `call ${entry.n}`).toBe(false);
+  }
+}
+
 // A closed output goes as the output format; an open one, which the format can't take, in the prompt.
 for (const [output, answer, value, format] of [
   ["!int", '{"value":3}', 3n, true],
@@ -696,11 +734,7 @@ for (const [output, answer, value, format] of [
 ] as const) {
   test(`on a model with preserved thinking, the structured call after a tool loop keeps its tools, turned off (${output})`, async () => {
     const replies = [
-      anthropicStream(
-        "tool_use",
-        [{ type: "thinking", thinking: "", signature: "" }, [{ type: "signature_delta", signature: "SIG-1" }]],
-        toolUse("toolu_01", "lookup", { topic: "a" }),
-      ),
+      anthropicStream("tool_use", signedThinking("SIG-1"), toolUse("toolu_01", "lookup", { topic: "a" })),
       anthropicStream("end_turn", textBlock("Three.")),
       anthropicStream("end_turn", textBlock(answer)),
     ];
@@ -735,12 +769,154 @@ for (const [output, answer, value, format] of [
       { tools: ["lookup"], tool_choice: { type: "none" }, format, thinking: true },
     ]);
     for (const body of sent) expect(body).not.toHaveProperty("thinking");
-    for (const entry of agentCalls(log)) {
-      const view = await agentCall(log, entry, { env: NO_ENV, models: serving(model) });
-      expect(view.digestMismatch).toBe(false);
-    }
+    await expectRebuilt(log, model);
   });
 }
+
+/** The loop's first two replies: a signed thought and a lookup call, then the loop's last text. */
+const LOOP_REPLIES = () => [
+  anthropicStream("tool_use", signedThinking("SIG-1"), toolUse("toolu_01", "lookup", { topic: "a" })),
+  anthropicStream("end_turn", textBlock("Three.")),
+];
+const FINAL_ASK = "Give your final answer in the required format.";
+const KEPT = { tools: ["lookup"], tool_choice: { type: "none" } };
+
+test("under row 1b, an invalid structured reply is corrected and the retry keeps the loop's tools", async () => {
+  const replies = [
+    ...LOOP_REPLIES(),
+    anthropicStream("end_turn", textBlock("three")),
+    anthropicStream("end_turn", textBlock('{"value":3}')),
+  ];
+  const sent: Record<string, unknown>[] = [];
+  const model = opusOnStub(replies, sent);
+  const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5");
+  const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(result.output).toBe(3n);
+  expect(sent.slice(2).map(bodyShape)).toEqual([
+    { ...KEPT, format: true, last: FINAL_ASK },
+    {
+      ...KEPT,
+      format: true,
+      last: "Your previous output was invalid: Invalid json output: three. Respond with valid data matching the schema.",
+    },
+  ]);
+  await expectRebuilt(log, model);
+});
+
+test("under row 1b, a loop tool the model calls anyway never runs, and the retry keeps the tools", async () => {
+  let runs = 0;
+  const replies = [
+    ...LOOP_REPLIES(),
+    anthropicStream("tool_use", signedThinking("SIG-2"), toolUse("toolu_02", "lookup", { topic: "b" })),
+    anthropicStream("end_turn", textBlock('{"value":3}')),
+  ];
+  const sent: Record<string, unknown>[] = [];
+  const model = opusOnStub(replies, sent);
+  const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5");
+  const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup", () => runs++) } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(result.output).toBe(3n);
+  // Only the loop's call ran.
+  expect(runs).toBe(1);
+  // The call gets the correction as its error result.
+  const correction =
+    "Your previous output was invalid: Invalid json output: the reply held no text, only tool calls (lookup). " +
+    "Respond with valid data matching the schema.";
+  expect(sent.slice(2).map(bodyShape)).toEqual([
+    { ...KEPT, format: true, last: FINAL_ASK },
+    { ...KEPT, format: true, last: correction },
+  ]);
+  await expectRebuilt(log, model);
+});
+
+test("under row 1b, the structured call after the tool cap keeps the loop's tools", async () => {
+  const replies = [
+    anthropicStream("tool_use", signedThinking("SIG-1"), toolUse("toolu_01", "lookup", { topic: "a" })),
+    anthropicStream("tool_use", toolUse("toolu_02", "lookup", { topic: "b" })),
+    anthropicStream("end_turn", textBlock('{"value":3}')),
+  ];
+  const sent: Record<string, unknown>[] = [];
+  const model = opusOnStub(replies, sent);
+  const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5").replace(
+    "    tools: [lookup]\n",
+    "    tools: [lookup]\n    env: {max_tool_iterations: 1}\n",
+  );
+  let runs = 0;
+  const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup", () => runs++) } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(result.output).toBe(3n);
+  // Both replies' calls are refused at the cap; the second reply's then goes straight to the answer.
+  expect(runs).toBe(0);
+  expect(sent.map(bodyShape).map(({ tools, tool_choice, format }) => ({ tools, tool_choice, format }))).toEqual([
+    { tools: ["lookup"], tool_choice: null, format: false },
+    { tools: ["lookup"], tool_choice: null, format: false },
+    { ...KEPT, format: true },
+  ]);
+  await expectRebuilt(log, model);
+});
+
+test("under row 1b, thinking set in the block changes nothing: the structured call keeps the loop's tools", async () => {
+  const sent: Record<string, unknown>[] = [];
+  const block = { thinking: { type: "adaptive" } };
+  const model = opusOnStub([...LOOP_REPLIES(), anthropicStream("end_turn", textBlock('{"value":3}'))], sent, { block });
+  const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5");
+  const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(sent.map((body) => body["thinking"])).toEqual([block.thinking, block.thinking, block.thinking]);
+  expect(bodyShape(sent[2]!)).toEqual({ ...KEPT, format: true, last: FINAL_ASK });
+  await expectRebuilt(log, model);
+});
+
+test("with structured_output: prompt, the structured call keeps the loop's tools and asks in the prompt", async () => {
+  const sent: Record<string, unknown>[] = [];
+  const replies = [...LOOP_REPLIES(), anthropicStream("end_turn", textBlock('{"value":3}'))];
+  const model = opusOnStub(replies, sent, { structuredOutput: "prompt" });
+  const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5");
+  const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const structured = bodyShape(sent[2]!);
+  expect({ ...structured, last: structured.last.split("\n")[0] }).toEqual({
+    ...KEPT,
+    format: false,
+    last: "Respond with ONLY a JSON object matching this JSON schema (no prose, no code fences):",
+  });
+  expect(agentCalls(log).map(({ purpose }) => purpose)).toEqual(["chat", "chat", "structured_fallback"]);
+  await expectRebuilt(log, model);
+});
+
+test("a structured call after chat calls without their tools has no request on a model that keeps them", async () => {
+  const model = new ScriptedModel(
+    [callReply(["lookup", { topic: "a" }, "call-a"]), textReply("Three."), textReply('{"value": 3}')],
+    { provider: "anthropic", model: "claude-test" },
+  );
+  const { log, result } = await run(CHAT_THEN_STRUCTURED, model, {}, { tools: { lookup: topicTool("lookup") } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const steps = [...iterRunRecords(log, { kinds: ["node_step"] })]
+    .map(({ envelope }) => envelope!.record as NodeStepRecord)
+    .filter(({ nodeId }) => nodeId === "count")
+    .map(({ step }) => step as ValueRecord);
+  const rebuild = (target: StructuredTarget) =>
+    rebuildStepRequests(steps, {
+      messages: model.requests[0]!.messages,
+      tools: null,
+      structured: async () => ({ target, typ: Type.scalar(ValueKind.INTEGER) }),
+    });
+  // The structured call is the fourth `model_call` step, after the two chat calls and a tool result.
+  const kept = await rebuild({
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+    protocol: "anthropic_messages",
+    block: null,
+    subscription: false,
+  });
+  expect(kept.digestOk).toBe(false);
+  expect(kept.requests.get(3)).toEqual({ request: null, digestOk: false });
+  // A model that doesn't keep them sends none, so its request still rebuilds.
+  const other = await rebuild(structuredTarget(model));
+  expect(other.requests.get(3)!.request).not.toBeNull();
+  expect(other.requests.get(3)!.digestOk).toBe(true);
+});
 
 test("on a model with preserved thinking, a structured call with no tool loop sends only the schema's tool", async () => {
   // The background built-ins are the agent's chat tools, which it never sends without a tool loop.

@@ -156,7 +156,7 @@ import {
   unparsedText,
 } from "./results.ts";
 import { foldSteps, type SteerRender, steerMessages, steerValues } from "./messages.ts";
-import type { StructuredTarget } from "../../llm/structured.ts";
+import { keepsSentTools, type StructuredTarget } from "../../llm/structured.ts";
 import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, typeToSchema } from "./structured.ts";
 
 /**
@@ -513,7 +513,8 @@ function steerReads(steps: AgentSteps, inbox: SteerInbox | undefined): (readonly
  *
  * @param steps The invocation's steps across its starts.
  * @param options `messages` are the system message and the prompt's messages; `tools` the specs
- *   every chat request carries, `null` when they can't be rebuilt (no chat request then matches);
+ *   every chat request carries, `null` when they can't be rebuilt (no chat request then matches,
+ *   nor a structured one after them on a model that keeps them, `keepsSentTools`);
  *   `structured` gives what the structured calls read their plan off (`structuredTarget`) and the
  *   output type, or `null` when it can't (no structured request then matches); `renderSteer` is the
  *   agent's steer render, which steer steps render through as the live loop did.
@@ -555,12 +556,12 @@ export async function rebuildStepRequests(
       if (step["purpose"] !== "chat") {
         const rest = [...exchange.attempts.slice(at), ...turns.slice(turn + 1).flatMap((later) => later.attempts)];
         const structured = await options.structured();
-        if (structured === null) {
+        // A structured call after chat calls sent their tools on a model that keeps them, so it
+        // can't be rebuilt without them; an agent with only a structured call sent none.
+        if (structured === null || (chatted && options.tools === null && keepsSentTools(structured.target))) {
           for (const later of rest) requests.set(later.n - 1, { request: null, digestOk: false });
           return { requests, digestOk: false };
         }
-        // A structured call after chat calls kept their tools; an agent with only a structured
-        // call sent none.
         const sent = chatted ? (options.tools ?? []) : [];
         const rebuilt = rebuildStructuredRequests(
           structured.target,

@@ -237,6 +237,9 @@ system prompt, the tools or an earlier message. On these models yian leaves that
 still sends the text, the tool calls and any later thinking. To keep it, put text that changes every
 turn, such as the time, in a message that stays in the history, not in `system_prompt:`.
 
+yian can't send back a blank text, or a tool call it can't read, as the model wrote it. On the same
+models, thinking that follows one in its own reply is always left out.
+
 ## Structured output
 
 An `output:` of `!str` or `!Optional(str)` keeps the reply as free text. Any other type, such as

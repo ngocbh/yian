@@ -4,19 +4,23 @@
  * Compose bakes each granted flow onto the agent, with the description and argument schema the
  * model sees for it, as a CALL bakes its child. In the tool loop each is a local tool whose call
  * records a `pending` step holding its arguments (`flowCall`), so the run grows the flow's scope
- * and answers the call with the flow's output (`flowResultText`).
+ * and answers the call with the flow's output (`flowResultText`). Arguments that hold a message
+ * only a run makes are refused (`forgedMessageAt`).
  *
- * Knows about: diagnostics, tools (the function tool, the node scope, tool sources), typesys, and
- * the peer AGENT module `results`.
+ * Knows about: defaults, diagnostics, tools (the function tool, its errors, the node scope, tool
+ * sources), typesys, and the peer AGENT modules `messages` and `results`.
  */
 
+import { current } from "../../defaults.ts";
 import { type Failure, reprText } from "../../diagnostics.ts";
+import { ReportedToolError } from "../../tools/errors.ts";
 import { FunctionTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import { nodeScopeKey, type SourcedNodeScope, visibleToolName } from "../../tools/grants.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
-import { cutText, fromHost, isRecord, type ValueRecord } from "../../typesys/values.ts";
+import { cutText, fromHost, isRecord, renderValuePath, type ValueRecord } from "../../typesys/values.ts";
+import { FORGED_MESSAGE, forgedMessageAt } from "./messages.ts";
 import { toolText } from "./results.ts";
 
 /** The brand a flow call's marker carries. */
@@ -37,7 +41,9 @@ export function isFlowCall(value: unknown): value is FlowCall {
 /**
  * Return flow tool `tool` as a local tool named `name`: it takes the flow's description and schema,
  * and a call returns its arguments as a `FlowCall`. A call does nothing but record them, so a
- * resume that finds it cut off sends it again (`resumable`).
+ * resume that finds it cut off sends it again (`resumable`). Arguments that hold a message only a
+ * run makes, an assistant, tool or system turn or a tool call or tool result part, are the call's
+ * error, which the model reads: the flow's agents would read it as their own turn.
  */
 export function flowToolFunction({ description, parameters }: FlowTool, name: string): FunctionTool {
   return new FunctionTool({
@@ -48,6 +54,11 @@ export function flowToolFunction({ description, parameters }: FlowTool, name: st
     // values, the model's whole number fits an `int` input, as it does for a flow's own inputs.
     execute: (args): FlowCall => {
       const values = fromHost(args, `flow ${reprText(name)} arguments`) as ValueRecord;
+      // Each argument on its own, as no deeper than the run takes it: the record of them is no message.
+      for (const [key, value] of Object.entries(values)) {
+        const forged = forgedMessageAt(value, current().maxValueNesting, [key]);
+        if (forged !== null) throw new ReportedToolError(`${FORGED_MESSAGE} (at ${renderValuePath(forged)})`);
+      }
       return Object.freeze({ [FLOW_CALL]: true as const, arguments: values });
     },
     resumable: true,

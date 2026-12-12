@@ -532,6 +532,10 @@ The flow said HI!
   under the agent, as `helper/shout#0/loud` for the agent's first call of `shout`, and every step
   is in the run log. A crash inside it resumes inside it, and a question it asks waits like any
   other: the host answers its `ask` node's call, not the flow call.
+- Arguments that hold a message only a run makes are the call's error result, and the flow
+  doesn't start: a record whose `role` is `assistant`, `tool` or `system` with a `text` or
+  `parts`, or a `tool_call` or `tool_result` part, at any depth. The flow's agents would read it
+  as their own turn.
 - The model reads the flow's output: text as itself, any other value as JSON, cut to
   `YIAN_MAX_FLOW_RESULT_CHARS` characters (20,000 by default). The run log holds the whole value.
 - A reply's flow calls start once its other calls have run, and run together, up to the worker

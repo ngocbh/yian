@@ -4,7 +4,7 @@ import { current } from "../../defaults.ts";
 import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
-import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
+import { ENV_CONNECTION_VARIABLES, OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
 import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
 import { validateHeaderName, validateHeaders, validateOrganization } from "../connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
@@ -344,6 +344,83 @@ export function checkConnectionName(name: unknown): string {
   throw new YianRangeError(
     "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit",
   );
+}
+
+// The variables an `env:` connection can name.
+const ENV_VARIABLES: ReadonlySet<string> = new Set(ENV_CONNECTION_VARIABLES.map((each) => each.variable));
+
+/**
+ * Return `name` if a run can request a connection by it: a saved connection's name
+ * (`checkConnectionName`), or `env:` and a variable an environment connection is read from
+ * (`ENV_CONNECTION_VARIABLES`). Throws `RangeError` otherwise, never echoing the name.
+ */
+export function checkRequestedName(name: unknown): string {
+  if (typeof name === "string" && name.startsWith("env:")) {
+    if (ENV_VARIABLES.has(name.slice("env:".length))) return name;
+    throw new YianRangeError(
+      "An env: connection names a provider key variable, AZURE_OPENAI_AD_TOKEN, OLLAMA_BASE_URL or VLLM_BASE_URL",
+    );
+  }
+  return checkConnectionName(name);
+}
+
+/** The code of a connection fault: the connection a run uses is gone, or is another one now. */
+export type ConnectionFaultCode = "provider.connection_missing" | "provider.connection_changed";
+
+/** The message of a fault of `code` on the requested name `connection`: what happened, and the two fixes. */
+function faultMessage(code: ConnectionFaultCode, connection: string): string {
+  // Written as the object key a host would type.
+  const key = /^[a-z_$][a-z0-9_$]*$/.test(connection) ? connection : JSON.stringify(connection);
+  const rebind = `rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
+  if (code === "provider.connection_changed") {
+    return `connection '${connection}' this run uses changed since the run bound it; restore it, or ${rebind}`;
+  }
+  const restore = connection.startsWith("env:")
+    ? `set ${connection.slice("env:".length)} again`
+    : `add it back with \`yian connection add ${connection}\``;
+  return `connection '${connection}' this run uses is gone; ${restore}, or ${rebind}`;
+}
+
+/**
+ * A connection a run uses is gone, or is another one now, so the call that needs it never goes
+ * out.
+ *
+ * It is a host fault, not a failure: the run stays resumable, and goes on once the host restores
+ * the connection, or rebinds the run's name for it to another one. `connection` is the name the
+ * run requested it by; `provider` the faulted start's provider, when known; `recordedId` the id
+ * the run bound, if any; `currentId` the id the name has now, if any. The message names the
+ * connection and both fixes, never a path or a secret. Throws `RangeError` if `code` is neither
+ * code, or `connection` isn't a name a run can request (`checkRequestedName`), so a value pasted
+ * by mistake never shows.
+ */
+export class ConnectionFault extends AuthError {
+  override name = "ConnectionFault";
+  readonly code: ConnectionFaultCode;
+  readonly connection: string;
+  readonly provider: string | null;
+  readonly recordedId: string | null;
+  readonly currentId: string | null;
+
+  constructor(fields: {
+    code: ConnectionFaultCode;
+    connection: string;
+    provider?: string | null;
+    recordedId?: string | null;
+    currentId?: string | null;
+  }) {
+    const { code, connection, provider = null, recordedId = null, currentId = null } = fields;
+    if (code !== "provider.connection_missing" && code !== "provider.connection_changed") {
+      throw new YianRangeError(
+        "A connection fault's code is provider.connection_missing or provider.connection_changed",
+      );
+    }
+    super(faultMessage(code, checkRequestedName(connection)));
+    this.code = code;
+    this.connection = connection;
+    this.provider = provider;
+    this.recordedId = recordedId;
+    this.currentId = currentId;
+  }
 }
 
 /**

@@ -197,15 +197,6 @@ function changed(part: Part, path: string): StorageError {
   return new StorageError(`${named(part, path)} changed while in use; try again`);
 }
 
-/** Return the error for the store file at `path` whose logins can't be read, `problem` saying why. */
-function damaged(path: string, problem: string): StorageError {
-  return new StorageError(
-    `${named("file", path)} ${problem}; restore it, or delete every saved login in it and log in again ` +
-      `(yian auth --remove --auth-file ${shellQuote(path)})`,
-    true,
-  );
-}
-
 /** Return the storage access error; it has no cause, so no path or system detail shows. */
 function accessError(): StorageError {
   return new StorageError("Could not access private credential storage");
@@ -371,32 +362,27 @@ function parseStore(text: string): Saved {
 }
 
 /**
- * Persist one saved login per provider, with an optional default, and an optional default
- * embedding model, privately.
- *
- * A login holds an API key, a subscription, or no credential; an Azure login also holds its
- * endpoint. An API-key login may hold connection settings: extra request headers and, for
- * `openai`, an organization and project id. The store is a JSON file in a directory that, like
- * the file, must be private to its owner and not a symbolic link. Reading a missing store never
- * creates a directory or lock file. Selection and credentials are committed together by `save`;
- * `setDefaultEmbedding` also creates a store, while `remove`, `setDefault` and `delete` change a
- * saved store and never create one. Writes and
- * refreshes hold the `<path>.lock` file lock; a refresh reloads under it and cannot replace a newer
- * connection. The store is POSIX-only.
+ * A store's private JSON file: the checked folder and file, reads without a lock, the
+ * `<path>.lock` file lock, and atomic writes. Reading a missing file creates nothing. POSIX-only.
  *
  * The path is `path`, else `YIAN_AUTH_FILE`, else `<XDG_CONFIG_HOME or ~/.config>/yian/auth.json`,
  * with `~` and a leading `~/` expanded from `HOME` (or the account's home directory) and made
- * absolute. Throws `RangeError` if a timing option is out of range.
+ * absolute. `fix` gives the advice a damaged file's message ends with, from the quoted path.
+ * Throws `RangeError` if a timing option is out of range.
  */
-export class AuthStore {
-  /** The store file's absolute path. */
+class PrivateFile {
+  /** The file's absolute path. */
   readonly path: string;
-  readonly #scheduler: Scheduler;
-  readonly #signal: AbortSignal | undefined;
+  /** Once aborted, calls throw its reason before touching storage. */
+  readonly signal: AbortSignal | undefined;
+  /** The clock for token expiry and the sleep for the lock wait. */
+  readonly scheduler: Scheduler;
+  /** How long before expiry a subscription token is refreshed, in milliseconds. */
+  readonly refreshMarginMs: number;
   readonly #lockTimeoutMs: number;
-  readonly #refreshMarginMs: number;
+  readonly #fix: string;
 
-  constructor(path?: string | null, options: AuthStoreOptions = {}) {
+  constructor(path: string | null | undefined, options: AuthStoreOptions, fix: (quoted: string) => string) {
     const {
       env = processEnv,
       scheduler = realScheduler,
@@ -411,10 +397,11 @@ export class AuthStore {
     }
     if (target === "~" || target.startsWith("~/")) target = home() + target.slice(1);
     this.path = resolve(target);
-    this.#scheduler = scheduler;
-    this.#signal = signal;
+    this.signal = signal;
+    this.scheduler = scheduler;
+    this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
-    this.#refreshMarginMs = refreshMarginMs;
+    this.#fix = fix(shellQuote(this.path));
     if (
       typeof lockTimeoutMs !== "number" ||
       !(lockTimeoutMs > 0 && lockTimeoutMs <= Number.MAX_VALUE) ||
@@ -425,11 +412,16 @@ export class AuthStore {
     }
   }
 
+  /** Return the error for the file, whose contents can't be read, `problem` saying why. */
+  damaged(problem: string): StorageError {
+    return new StorageError(`${named("file", this.path)} ${problem}; restore it, or ${this.#fix}`, true);
+  }
+
   /**
-   * Open and check the store's directory, creating it (0700) first with `create`; return `null`
+   * Open and check the file's directory, creating it (0700) first with `create`; return `null`
    * if it is missing and `create` is not set. The caller closes the descriptor.
    */
-  #openDirectory(create = false): Directory | null {
+  openDirectory(create = false): Directory | null {
     const directory = dirname(this.path);
     if (create) access(() => fs.mkdirSync(directory, { recursive: true, mode: 0o700 }));
     let fd: number;
@@ -450,19 +442,22 @@ export class AuthStore {
   }
 
   /**
-   * Throw unless the store's directory path still names the open `directory`.
+   * Throw unless the file's directory path still names the open `directory`.
    *
-   * The store file is reached by path, not through the checked directory's descriptor, so a
-   * directory swapped in meanwhile would go unchecked.
+   * The file is reached by path, not through the checked directory's descriptor, so a directory
+   * swapped in meanwhile would go unchecked.
    */
-  #checkSameDirectory(directory: Directory): void {
+  checkSameDirectory(directory: Directory): void {
     const info = access(() => fs.lstatSync(dirname(this.path), { bigint: true }));
     if (info.dev !== directory.dev || info.ino !== directory.ino) throw changed("folder", dirname(this.path));
   }
 
-  /** Read what the store in `directory` holds; empty if none. */
-  #load(directory: Directory | null): Saved {
-    if (directory === null) return [null, new Map(), null];
+  /**
+   * Return the file in `directory` read by `parse`; `null` if there is none. A `StorageError`
+   * `parse` throws propagates; anything else it throws makes the file malformed.
+   */
+  load<T>(directory: Directory | null, parse: (text: string) => T): T | null {
+    if (directory === null) return null;
     const limit = current().maxAuthStoreBytes;
     let fd: number;
     try {
@@ -471,13 +466,13 @@ export class AuthStore {
       if (isWrongKind(error)) throw notRegular("file", this.path);
       if (!isMissing(error)) throw accessError();
       // A missing file in a swapped-in directory says nothing about the checked one.
-      this.#checkSameDirectory(directory);
-      return [null, new Map(), null];
+      this.checkSameDirectory(directory);
+      return null;
     }
     let raw: Uint8Array;
     let size = 0;
     try {
-      this.#checkSameDirectory(directory);
+      this.checkSameDirectory(directory);
       const info = checkPrivate(fd, this.path, "file");
       // Sized to the file and one byte more, which shows the file grew: then the read goes on, up
       // to one byte past the limit.
@@ -496,43 +491,44 @@ export class AuthStore {
     } finally {
       closeFd(fd);
     }
-    if (size > limit) throw damaged(this.path, "exceeds its size limit");
+    if (size > limit) throw this.damaged("exceeds its size limit");
     try {
-      return parseStore(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(0, size)));
-    } catch {
-      throw damaged(this.path, "is malformed");
+      return parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(0, size)));
+    } catch (error) {
+      if (error instanceof StorageError) throw error;
+      throw this.damaged("is malformed");
     }
   }
 
-  /** Load the store without the lock, creating nothing. */
-  #snapshot(): Saved {
-    this.#signal?.throwIfAborted();
-    const directory = this.#openDirectory();
+  /** Read the file with `parse` without the lock, creating nothing; `null` if there is none. */
+  snapshot<T>(parse: (text: string) => T): T | null {
+    this.signal?.throwIfAborted();
+    const directory = this.openDirectory();
     try {
-      return this.#load(directory);
+      return this.load(directory, parse);
     } finally {
       if (directory !== null) closeFd(directory.fd);
     }
   }
 
   /**
-   * Run `body` holding the store's lock, waiting for it up to the lock timeout.
+   * Run `body` holding the file's lock, waiting for it up to the lock timeout.
    *
    * The lock file is only ever touched through `waitForLock`: closing any other descriptor on it
    * would drop this process's lock.
    */
-  async #locked<T>(body: () => T | Promise<T>): Promise<T> {
+  async locked<T>(body: () => T | Promise<T>): Promise<T> {
     const path = `${this.path}.lock`;
     let lock: FileLock;
     try {
       lock = await waitForLock(path, {
         private: true,
         timeoutMs: this.#lockTimeoutMs,
-        signal: this.#signal,
-        scheduler: this.#scheduler,
+        signal: this.signal,
+        scheduler: this.scheduler,
       });
     } catch (error) {
-      if (this.#signal?.aborted && error === this.#signal.reason) throw error;
+      if (this.signal?.aborted && error === this.signal.reason) throw error;
       if (!(error instanceof FileLockError)) throw accessError();
       if (error.reason === "busy") throw new StorageError("Timed out waiting for credential storage");
       if (error.reason === "not-private") throw notPrivate("lock", path, ownedByUser(path));
@@ -548,12 +544,140 @@ export class AuthStore {
   }
 
   /**
-   * Atomically replace the store in `directory` with `saved`.
+   * Atomically replace the file in `directory` with `value` as spaced JSON.
    *
    * Checks that the directory path still names `directory`, writes a private temporary file
    * beside the store, then renames it over the store and checks that the store path and its
    * directory still name what was written and checked.
    */
+  write(directory: Directory, value: Record<string, unknown>): void {
+    const raw = new TextEncoder().encode(`${spacedJson(value)}\n`);
+    if (raw.length > current().maxAuthStoreBytes) throw new AuthError(OVERSIZED);
+    // Checked before the temporary file exists, so a swapped-in directory never receives it.
+    this.checkSameDirectory(directory);
+    const temporary = join(dirname(this.path), `.auth-${randomBytes(16).toString("hex")}`);
+    const { O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY } = fs.constants;
+    const fd = access(() => fs.openSync(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600));
+    try {
+      let written: fs.BigIntStats;
+      try {
+        written = access(() => fs.fstatSync(fd, { bigint: true }));
+        if (written.dev !== directory.dev) throw changed("folder", dirname(this.path));
+        let offset = 0;
+        while (offset < raw.length) offset += access(() => fs.writeSync(fd, raw, offset));
+        access(() => fs.fsyncSync(fd));
+      } finally {
+        closeFd(fd);
+      }
+      this.signal?.throwIfAborted();
+      access(() => fs.renameSync(temporary, this.path));
+      const target = access(() => fs.lstatSync(this.path, { bigint: true }));
+      if (target.dev !== written.dev || target.ino !== written.ino) throw changed("file", this.path);
+      this.checkSameDirectory(directory);
+      access(() => fs.fsyncSync(directory.fd));
+    } finally {
+      try {
+        fs.unlinkSync(temporary);
+      } catch (error) {
+        if (!isMissing(error)) throw accessError();
+      }
+    }
+  }
+
+  /**
+   * Delete the file under its lock, keeping the lock file.
+   *
+   * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
+   * is removed, never followed.
+   */
+  async delete(): Promise<void> {
+    this.signal?.throwIfAborted();
+    const directory = this.openDirectory();
+    if (directory === null) return;
+    try {
+      const exists = (path: string) => {
+        try {
+          fs.lstatSync(path);
+          return true;
+        } catch (error) {
+          if (isMissing(error)) return false;
+          throw accessError();
+        }
+      };
+      if (!exists(this.path) && !exists(`${this.path}.lock`)) {
+        // Missing files in a swapped-in directory say nothing about the checked one.
+        this.checkSameDirectory(directory);
+        return;
+      }
+      // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
+      // the store goes.
+      await this.locked(() => {
+        // The unlink goes by path, not through the checked directory's descriptor, so check the
+        // path still names that directory, as `write` does.
+        this.checkSameDirectory(directory);
+        try {
+          fs.unlinkSync(this.path);
+        } catch (error) {
+          if (isMissing(error)) return;
+          throw accessError();
+        }
+        access(() => fs.fsyncSync(directory.fd));
+      });
+    } finally {
+      closeFd(directory.fd);
+    }
+  }
+}
+
+/**
+ * Persist one saved login per provider, with an optional default, and an optional default
+ * embedding model, privately.
+ *
+ * A login holds an API key, a subscription, or no credential; an Azure login also holds its
+ * endpoint. An API-key login may hold connection settings: extra request headers and, for
+ * `openai`, an organization and project id. The store is a JSON file in a directory that, like
+ * the file, must be private to its owner and not a symbolic link. Reading a missing store never
+ * creates a directory or lock file. Selection and credentials are committed together by `save`;
+ * `setDefaultEmbedding` also creates a store, while `remove`, `setDefault` and `delete` change a
+ * saved store and never create one. Writes and
+ * refreshes hold the `<path>.lock` file lock; a refresh reloads under it and cannot replace a newer
+ * connection. The store is POSIX-only.
+ *
+ * The path is `path`, else `YIAN_AUTH_FILE`, else `<XDG_CONFIG_HOME or ~/.config>/yian/auth.json`,
+ * with `~` and a leading `~/` expanded from `HOME` (or the account's home directory) and made
+ * absolute. Throws `RangeError` if a timing option is out of range.
+ */
+export class AuthStore {
+  /** The store file's absolute path. */
+  readonly path: string;
+  readonly #file: PrivateFile;
+  readonly #scheduler: Scheduler;
+  readonly #signal: AbortSignal | undefined;
+  readonly #refreshMarginMs: number;
+
+  constructor(path?: string | null, options: AuthStoreOptions = {}) {
+    this.#file = new PrivateFile(
+      path,
+      options,
+      (quoted) => `delete every saved login in it and log in again (yian auth --remove --auth-file ${quoted})`,
+    );
+    this.path = this.#file.path;
+    this.#scheduler = this.#file.scheduler;
+    this.#signal = this.#file.signal;
+    this.#refreshMarginMs = this.#file.refreshMarginMs;
+  }
+
+  /** Read what the store in `directory` holds; empty if none. */
+  #load(directory: Directory | null): Saved {
+    return this.#file.load(directory, parseStore) ?? [null, new Map(), null];
+  }
+
+  /** Load the store without the lock, creating nothing. */
+  #snapshot(): Saved {
+    return this.#file.snapshot(parseStore) ?? [null, new Map(), null];
+  }
+
+  /** Atomically replace the store in `directory` with `saved`. */
   #write(directory: Directory, [defaultProvider, providers, defaultEmbedding]: Saved): void {
     const value: Record<string, unknown> = {
       version: 1,
@@ -574,37 +698,7 @@ export class AuthStore {
       ),
     };
     if (defaultEmbedding !== null) value[EMBEDDING_KEY] = defaultEmbedding;
-    const raw = new TextEncoder().encode(`${spacedJson(value)}\n`);
-    if (raw.length > current().maxAuthStoreBytes) throw new AuthError(OVERSIZED);
-    // Checked before the temporary file exists, so a swapped-in directory never receives it.
-    this.#checkSameDirectory(directory);
-    const temporary = join(dirname(this.path), `.auth-${randomBytes(16).toString("hex")}`);
-    const { O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY } = fs.constants;
-    const fd = access(() => fs.openSync(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600));
-    try {
-      let written: fs.BigIntStats;
-      try {
-        written = access(() => fs.fstatSync(fd, { bigint: true }));
-        if (written.dev !== directory.dev) throw changed("folder", dirname(this.path));
-        let offset = 0;
-        while (offset < raw.length) offset += access(() => fs.writeSync(fd, raw, offset));
-        access(() => fs.fsyncSync(fd));
-      } finally {
-        closeFd(fd);
-      }
-      this.#signal?.throwIfAborted();
-      access(() => fs.renameSync(temporary, this.path));
-      const target = access(() => fs.lstatSync(this.path, { bigint: true }));
-      if (target.dev !== written.dev || target.ino !== written.ino) throw changed("file", this.path);
-      this.#checkSameDirectory(directory);
-      access(() => fs.fsyncSync(directory.fd));
-    } finally {
-      try {
-        fs.unlinkSync(temporary);
-      } catch (error) {
-        if (!isMissing(error)) throw accessError();
-      }
-    }
+    this.#file.write(directory, value);
   }
 
   /** Read a nonsecret snapshot without creating or changing storage. */
@@ -700,9 +794,9 @@ export class AuthStore {
       throw new AuthError(`A ${provider} login can't be saved with this credential or endpoint`);
     }
     this.#signal?.throwIfAborted();
-    const directory = this.#openDirectory(true)!;
+    const directory = this.#file.openDirectory(true)!;
     try {
-      await this.#locked(() => {
+      await this.#file.locked(() => {
         const [defaultProvider, providers, defaultEmbedding] = this.#load(directory);
         const previous = providers.get(provider);
         if (previous !== undefined && sameLogin(previous, selection, credentials)) {
@@ -721,10 +815,10 @@ export class AuthStore {
   async #update(provider: string, remove: boolean): Promise<void> {
     const missing = () => new AuthError(`There is no saved ${provider} login; run 'yian auth' to list them`);
     this.#signal?.throwIfAborted();
-    const directory = this.#openDirectory();
+    const directory = this.#file.openDirectory();
     if (directory === null) throw missing();
     try {
-      await this.#locked(() => {
+      await this.#file.locked(() => {
         let [defaultProvider, providers, defaultEmbedding] = this.#load(directory);
         if (!providers.has(provider)) throw missing();
         if (remove) {
@@ -766,9 +860,9 @@ export class AuthStore {
    */
   async setDefaultEmbedding(embedding: string): Promise<void> {
     this.#signal?.throwIfAborted();
-    const directory = this.#openDirectory(true)!;
+    const directory = this.#file.openDirectory(true)!;
     try {
-      await this.#locked(() => {
+      await this.#file.locked(() => {
         const [defaultProvider, providers] = this.#load(directory);
         this.#write(directory, [defaultProvider, providers, embedding]);
       });
@@ -785,42 +879,8 @@ export class AuthStore {
    *
    * @throws AuthError The directory is not private, the lock wait times out, or storage fails.
    */
-  async delete(): Promise<void> {
-    this.#signal?.throwIfAborted();
-    const directory = this.#openDirectory();
-    if (directory === null) return;
-    try {
-      const exists = (path: string) => {
-        try {
-          fs.lstatSync(path);
-          return true;
-        } catch (error) {
-          if (isMissing(error)) return false;
-          throw accessError();
-        }
-      };
-      if (!exists(this.path) && !exists(`${this.path}.lock`)) {
-        // Missing files in a swapped-in directory say nothing about the checked one.
-        this.#checkSameDirectory(directory);
-        return;
-      }
-      // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
-      // the store goes.
-      await this.#locked(() => {
-        // The unlink goes by path, not through the checked directory's descriptor, so check the
-        // path still names that directory, as `#write` does.
-        this.#checkSameDirectory(directory);
-        try {
-          fs.unlinkSync(this.path);
-        } catch (error) {
-          if (isMissing(error)) return;
-          throw accessError();
-        }
-        access(() => fs.fsyncSync(directory.fd));
-      });
-    } finally {
-      closeFd(directory.fd);
-    }
+  delete(): Promise<void> {
+    return this.#file.delete();
   }
 
   /** Start the refresh flight `key` running `locked`, registered until it settles. */
@@ -873,12 +933,12 @@ export class AuthStore {
       credentials instanceof ApiKeyCredentials ||
       credentials.expiresAt * 1000 > this.#scheduler.now() + this.#refreshMarginMs;
     this.#signal?.throwIfAborted();
-    const directory = this.#openDirectory();
+    const directory = this.#file.openDirectory();
     try {
       const [, saved] = pinned(this.#load(directory)[1]);
       if (fresh(saved)) return saved;
       // A saved login means the directory exists.
-      const locked = () => this.#locked(async () => {
+      const locked = () => this.#file.locked(async () => {
         const [defaultProvider, providers, defaultEmbedding] = this.#load(directory!);
         const [selection, credentials] = pinned(providers);
         if (fresh(credentials)) return credentials;

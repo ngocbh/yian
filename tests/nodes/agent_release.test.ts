@@ -138,8 +138,8 @@ function hostTools(log: string, starts: Start[]) {
 }
 
 /** The call id of the first reply's call `index`. */
-// With the MCP server granted, the agent's listing of its tools is its first step.
-const heldId = (index: number, mcp = false) => `r/reply/${mcp ? 2 : 1}/${index}`;
+// With the MCP server granted, the listing of its tools and the agent's offer are its first two steps.
+const heldId = (index: number, mcp = false) => `r/reply/${mcp ? 3 : 1}/${index}`;
 
 /** The steps node `reply` recorded in the log at `log`; none before the log exists. */
 const stepsOf = (log: string) =>

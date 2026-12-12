@@ -58,6 +58,7 @@ import { FunctionTool } from "../src/tools/function_tools.ts";
 import { mcpServer } from "../src/tools/mcp.ts";
 import { type JsonObject, logJson } from "../src/typesys/json.ts";
 import { Type, type ValueRecord, ValueKind } from "../src/typesys/values.ts";
+import { anthropicStream, signedThinking, textBlock, toolUse } from "./helpers/anthropic_stub.ts";
 import { killMarkers, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { RecordingSession } from "./helpers/memory_fakes.ts";
 import { aborted, callReply, crashAfter, NO_ENV, serving, textReply } from "./helpers/run_state_fixtures.ts";
@@ -650,38 +651,6 @@ test("a chat loop then its final structured call: each request is the one sent",
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
   }
 });
-
-/** An Anthropic Messages stream of `blocks`, each a started block and its deltas, ending with `stop`. */
-function anthropicStream(stop: string, ...blocks: [start: object, deltas: object[]][]): string {
-  const event = (type: string, data: object = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-  const usage = { input_tokens: 10, output_tokens: 5 };
-  const message = { id: "msg_1", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], usage };
-  return [
-    event("message_start", { message }),
-    ...blocks.flatMap(([start, deltas], index) => [
-      event("content_block_start", { index, content_block: start }),
-      ...deltas.map((delta) => event("content_block_delta", { index, delta })),
-      event("content_block_stop", { index }),
-    ]),
-    event("message_delta", { delta: { stop_reason: stop }, usage }),
-    event("message_stop"),
-  ].join("");
-}
-
-/** A text block holding `text`, and its one delta. */
-const textBlock = (text: string): [object, object[]] => [{ type: "text", text: "" }, [{ type: "text_delta", text }]];
-
-/** A `tool_use` block calling `name` with `args`, and its one delta. */
-const toolUse = (id: string, name: string, args: object): [object, object[]] => [
-  { type: "tool_use", id, name, input: {} },
-  [{ type: "input_json_delta", partial_json: JSON.stringify(args) }],
-];
-
-/** A signed `thinking` block, and its signature's delta. */
-const signedThinking = (signature: string): [object, object[]] => [
-  { type: "thinking", thinking: "", signature: "" },
-  [{ type: "signature_delta", signature }],
-];
 
 /**
  * Claude Opus 5.5 on a stubbed Messages route, answering with `replies` in turn; each body sent

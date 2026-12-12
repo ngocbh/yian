@@ -1676,6 +1676,18 @@ describe("auth device sign-in as JSON lines", () => {
     expect(setup.store.read().default).toBe("anthropic");
     expect(setup.store.get("openai")?.model).toBe("gpt-other");
   });
+
+  test("a login saved during the sign-in stays the default", async () => {
+    const setup = deviceJson();
+    const listed = setup.service.subscriptionModels;
+    setup.service.subscriptionModels = async () => {
+      await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
+      return listed();
+    };
+    expect((await runDevice(setup)).code).toBe(0);
+    const { default: name, providerDefaults } = setup.store.read();
+    expect([name, { ...providerDefaults }]).toEqual(["anthropic", { anthropic: "anthropic", openai: "openai" }]);
+  });
 });
 
 /** An answer the fake terminal never gives: the prompt waits until its signal aborts, then rejects with its reason. */
@@ -1875,6 +1887,28 @@ describe("auth OpenAI setup", () => {
     expect(setup.store.read().default).toBe("anthropic");
     expect(setup.store.get("openai")?.model).toBe("gpt-test");
     expect(result.out).toEndWith("Default connection: anthropic (switch with 'yian auth openai --default')\n");
+  });
+
+  test("a new key or header value for the same login is said, with how to save another account's", async () => {
+    const setup = setupAuth();
+    const CHANGED =
+      "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
+      "another account's, run 'yian auth openai --remove', then sign in again\n";
+    const save = async (env: Record<string, string>, options: Record<string, OptionValue> = {}) => {
+      const result = await runSetup(setup, { method: "api-key", model: "gpt-test", ...options }, { env });
+      expect(result.code).toBe(0);
+      expect(result.output).not.toContain("private-");
+      return result.out;
+    };
+    expect(await save({})).not.toContain("changed");
+    expect(await save({}, { model: "gpt-other" })).not.toContain("changed");
+    expect(await save({ OPENAI_API_KEY: "private-b" })).toBe(
+      `Saved OpenAI api-key authentication with model gpt-test\n${CHANGED}Default connection: openai\n`,
+    );
+    // Another header or endpoint makes another login, which no unfinished run uses.
+    const header = { header: ["X-G=GW_TOKEN"] };
+    expect(await save({ OPENAI_API_KEY: "private-c", GW_TOKEN: "private-gw" }, header)).not.toContain("changed");
+    expect(await save({ OPENAI_API_KEY: "private-c", GW_TOKEN: "private-gw2" }, header)).toContain(CHANGED);
   });
 
   // Openai api key setup saves connection settings.
@@ -2637,6 +2671,48 @@ describe("auth provider setup", () => {
     }
     expect(ids[1]).toBe(ids[0]!);
     expect(ids[2]).not.toBe(ids[0]!);
+  });
+
+  test("setup with another key says so, and with the same one doesn't", async () => {
+    const c = checks();
+    const outputs: string[] = [];
+    for (const key of ["private-a", "private-a", "private-b"]) {
+      c.env["ANTHROPIC_API_KEY"] = key;
+      outputs.push((await runAuth(c, "anthropic", { model: "m1" })).output);
+    }
+    const saved = "Saved anthropic login (api-key) with model m1\n";
+    const changed =
+      "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
+      "another account's, run 'yian auth anthropic --remove', then sign in again\n";
+    const shown = "Default connection: anthropic\n";
+    expect(outputs).toEqual([saved + shown, saved + shown, saved + changed + shown]);
+  });
+
+  test.each<[string, (path: string) => Promise<unknown>, string, string]>([
+    [
+      "another login saved meanwhile stays the default",
+      (path) => seedLogin(path, { provider: "openai", key: "private-other", model: "gpt-test" }),
+      "openai",
+      "Default connection: openai (switch with 'yian auth anthropic --default')\n",
+    ],
+    [
+      "it becomes the default when the one there was is removed meanwhile",
+      (path) => new ConnectionStore(path).remove("xai"),
+      "anthropic",
+      "Default connection: anthropic\n",
+    ],
+  ])("setup reads the default when it saves: %s", async (_, change, name, shown) => {
+    const c = checks();
+    if (name === "anthropic") await seedLogin(c.path, { provider: "xai", key: "private-x", model: "m" });
+    c.env["ANTHROPIC_API_KEY"] = "private-key";
+    const listModels = (async () => {
+      await change(c.path);
+      return ["m1"];
+    }) as NonNullable<AuthDeps["listModels"]>;
+    const result = await runAuth(c, "anthropic", { model: "m1" }, { listModels });
+    expect(result.code).toBe(0);
+    expect(c.store.read().default).toBe(name);
+    expect(result.out).toEndWith(shown);
   });
 
   // Vertex switch does not skip the google listing.

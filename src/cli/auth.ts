@@ -534,7 +534,6 @@ async function setupOpenai(
   login: string | undefined,
   model: string | undefined,
   apiKeyEnv: string,
-  makeDefault: boolean,
   organization: string | undefined,
   project: string | undefined,
   sources: ReadonlyMap<string, string | null>,
@@ -605,8 +604,9 @@ async function setupOpenai(
   }
   if (!models.includes(model)) throw new AuthError("The selected model is not available for this connection");
   const fields = { provider: "openai", credentials, model, endpoint, organization, project };
-  await store.add("openai", fields, { makeDefault });
+  const { keyChanged } = await store.add("openai", fields);
   await ctx.io.stdout.write(`Saved OpenAI ${method} authentication with model ${model}\n`);
+  if (keyChanged) await ctx.io.stdout.write(keyChangedNote("openai"));
   return model;
 }
 
@@ -628,8 +628,8 @@ async function signInLines(
   signal: AbortSignal,
 ): Promise<void> {
   const store = new ConnectionStore(authFile, { env: io.env, signal });
-  // Reading first also diagnoses an unusable store before any request.
-  const makeDefault = store.read().default === null;
+  // Diagnoses an unusable store before any request.
+  store.read();
   const service = (deps.openAIAuth ?? newOpenAIAuth)({ signal });
   const credentials = await service.deviceLogin(async (url, code) => {
     await printJson({ event: "code", user_code: code, verification_uri: url }, io.stdout);
@@ -640,8 +640,19 @@ async function signInLines(
   if (chosen === undefined || !models.includes(chosen)) {
     throw new AuthError("The selected model is not available for this connection");
   }
-  await store.add("openai", { provider: "openai", credentials, model: chosen }, { makeDefault });
+  await store.add("openai", { provider: "openai", credentials, model: chosen });
   await printJson({ event: "done", models: [...models], model: chosen }, io.stdout);
+}
+
+/**
+ * What a sign-in that changed only `name`'s key or a header value says: the login keeps its id, and
+ * yian can't tell a rotated key from another account's.
+ */
+function keyChangedNote(name: string): string {
+  return (
+    "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
+    `another account's, run 'yian auth ${name} --remove', then sign in again\n`
+  );
 }
 
 // The texts the reply check's other warnings have emitted, so each shows once per process.
@@ -767,7 +778,6 @@ async function setupProvider(
   model: string | undefined,
   apiKeyEnv: string | undefined,
   endpoint: string | undefined,
-  makeDefault: boolean,
   sources: ReadonlyMap<string, string | null>,
   ctx: SetupContext,
 ): Promise<string> {
@@ -819,8 +829,9 @@ async function setupProvider(
     if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
   }
   const credentials = key === null ? null : new ApiKeyCredentials(key, values);
-  await store.add(provider, { provider, credentials, model, endpoint }, { makeDefault });
+  const { keyChanged } = await store.add(provider, { provider, credentials, model, endpoint });
   await ctx.io.stdout.write(`Saved ${provider} login (${key ? "api-key" : "none"}) with model ${model}\n`);
+  if (keyChanged) await ctx.io.stdout.write(keyChangedNote(provider));
   return model;
 }
 
@@ -837,30 +848,22 @@ async function saveLogin(
   sources: ReadonlyMap<string, string | null>,
   ctx: SetupContext,
 ): Promise<string> {
-  // Reading first also diagnoses an unusable store before account sign-in.
-  const current = store.read().default;
-  const makeDefault = current === null;
+  // Diagnoses an unusable store before account sign-in.
+  store.read();
   let saved: string;
   if (name === "openai") {
     const { method, login, model, apiKeyEnv, organization, project } = options;
     const keyEnv = apiKeyEnv ?? "OPENAI_API_KEY";
-    saved = await setupOpenai(
-      store,
-      method,
-      login,
-      model,
-      keyEnv,
-      makeDefault,
-      organization,
-      project,
-      sources,
-      ctx,
-    );
+    saved = await setupOpenai(store, method, login, model, keyEnv, organization, project, sources, ctx);
   } else {
     const { model, apiKeyEnv, endpoint } = options;
-    saved = await setupProvider(store, name, model, apiKeyEnv, endpoint, makeDefault, sources, ctx);
+    saved = await setupProvider(store, name, model, apiKeyEnv, endpoint, sources, ctx);
   }
-  if (current === null || current === name) {
+  // Read again: `add` makes it the default only when the store has none then.
+  const current = store.read().default;
+  if (current === null) {
+    await ctx.io.stdout.write(`${NO_DEFAULT}\n`);
+  } else if (current === name) {
     await ctx.io.stdout.write(`Default connection: ${name}\n`);
   } else {
     const switching = `switch with 'yian auth ${name} --default'`;

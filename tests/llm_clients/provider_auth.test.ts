@@ -35,6 +35,7 @@ import {
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import { AuthStore, StorageError } from "../../src/llm_clients/auth/store.ts";
+import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
 import { SCENARIOS } from "./auth_both_runtimes.ts";
@@ -1969,6 +1970,7 @@ describe("SavedConnection", () => {
       "http://gpu-box:11434",
     );
     expect(make({ endpoint: "http://127.0.0.1:8000/v1" }).endpoint).toBe("http://127.0.0.1:8000/v1");
+    expect(make({ method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT }).endpoint).toBe(SUBSCRIPTION_ENDPOINT);
   });
 
   const refusals: [string, Record<string, unknown>][] = [
@@ -1983,6 +1985,17 @@ describe("SavedConnection", () => {
     ["plain http to another host for a key", { endpoint: "http://gateway.example/v1" }],
     ["plain http to another host for a subscription", { method: "subscription", endpoint: "http://chat.example/" }],
   ];
+  // A subscription's tokens go only to ChatGPT's endpoint, spelled exactly.
+  for (const endpoint of [
+    "https://evil.example/codex",
+    "https://chatgpt.com.evil.com/backend-api/codex",
+    "https://chatgpt.com/backend-api/codex/",
+    "HTTPS://chatgpt.com/backend-api/codex",
+    "http://localhost:1455/backend-api/codex",
+    "https://api.openai.com/v1",
+  ]) {
+    refusals.push([`a subscription to ${endpoint}`, { method: "subscription", endpoint }]);
+  }
   for (const [label, fields] of refusals) {
     test(`refuses ${label}`, () => {
       expect(thrown(() => make(fields))).toBeInstanceOf(AuthError);
@@ -2021,8 +2034,8 @@ describe("isUsableConnection", () => {
       const keyless = PROVIDER_API_KEY_ENV[provider] === null || OPTIONAL_API_KEY_PROVIDERS.has(provider);
       expect([provider, usable({ provider, method: "none" })]).toEqual([provider, keyless]);
     }
-    expect(usable({ provider: "openai", method: "subscription" })).toBe(true);
-    expect(usable({ provider: "anthropic", method: "subscription" })).toBe(false);
+    expect(usable({ provider: "openai", method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT })).toBe(true);
+    expect(usable({ provider: "anthropic", method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT })).toBe(false);
     expect(usable({ provider: "ollama", method: "api_key" })).toBe(false);
     expect(usable({ provider: "not-a-provider", method: "api_key" })).toBe(false);
     // Azure's resource endpoint must also pass validateBaseUrl, which takes only a lowercase scheme.

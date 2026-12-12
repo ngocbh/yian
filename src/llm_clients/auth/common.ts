@@ -7,6 +7,7 @@ import { isRecord } from "../../typesys/index.ts";
 import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
 import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
 import { validateHeaderName, validateHeaders, validateOrganization } from "../connection_settings.ts";
+import { SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
 
 /**
  * An authentication or credential-storage failure safe to show to a user.
@@ -351,7 +352,7 @@ export function checkConnectionName(name: unknown): string {
  * `id` is `c_` and 32 hex digits, minted when the connection is added. `method` is `"none"` for
  * a connection without a credential, such as a local server. `endpoint` is the URL its calls go
  * to: never with userinfo, a query or a fragment, and `https://` (or `http://` to loopback)
- * unless `method` is `"none"`. `organization` and `project` are the OpenAI ids an `openai` API
+ * unless `method` is `"none"`; a subscription's is exactly `SUBSCRIPTION_ENDPOINT`. `organization` and `project` are the OpenAI ids an `openai` API
  * key sends; `headerNames` names, sorted, the extra headers its API key sends, whose values stay
  * with the secret. `model` is the default model. Throws `AuthError` if a field is invalid.
  */
@@ -393,6 +394,10 @@ export class SavedConnection {
       this.name = checkConnectionName(fields.name);
       // The endpoint shows in `read()` and the log, so it carries no userinfo, query or fragment.
       this.endpoint = validateEndpoint(endpoint, { plainHttp: method === "none" });
+      // A subscription's tokens are ChatGPT's, so they never go anywhere else.
+      if (method === "subscription" && endpoint !== SUBSCRIPTION_ENDPOINT) {
+        throw new YianRangeError(`a subscription's endpoint is ${SUBSCRIPTION_ENDPOINT}`);
+      }
     } catch (error) {
       if (error instanceof RangeError) throw new AuthError(`Invalid connection: ${error.message}`);
       throw error;

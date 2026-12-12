@@ -1327,19 +1327,25 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     case-sensitive. `allow` keeps only those tools, so it is the closed form, and `allow: []` keeps
     none; `deny` drops its own. A name the server doesn't list is ignored. A name in both lists, or
     an option `mcpServer` doesn't take, is a `RangeError`. No call to a tool left out reaches the
-    server, and an agent that lists the server isn't offered it; a run that recorded the server's
-    tools earlier keeps them (below). `server.toolFilter` gives both lists, sorted, no repeats.
+    server, and no agent that starts under the filter is offered it; an agent already running
+    keeps the tools it was offered (below). `server.toolFilter` gives both lists, sorted, no
+    repeats.
   - A server you pass unopened opens on first use: when an agent that grants it starts, or when a
     TOOL node calls it. yian closes it when the `runFlow` or `advance` call ends; the next call
     opens it again when it needs it. A bare tool name never reaches its tools: grant
     `{github: [search]}` or `github`, and call `{github: search}`. The call claims it for the
     run, so another run given it meanwhile is refused at its start, as for one the run opened.
-  - The first agent to list a server records its tools in the log, and the run keeps them: a later
-    agent, a resume and `agentCall` read them there, and the server opens only for a call. A call
-    to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server 'github'
-    doesn't offer the tool 'x' now` and is never sent.
+  - The first agent to list a server records its tools in the log (`tools_listed`), and the run
+    keeps them: a later agent start reuses them, and the server opens only for a call. Each agent
+    start records what it was offered (`tools_offered`), which a resume and `agentCall` read. A
+    call to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server
+    'github' doesn't offer the tool 'x' now` and is never sent.
+  - Change a server's `version` to have the run list it again: the next agent start lists a server
+    whose `version` or `tools` filter is new to the run, and an agent already running keeps its
+    tools. It is a token you choose, 1 to 64 letters, digits, `.`, `_`, `:` or `-`. The log holds
+    it as given, so never build it from a secret. `server.version` gives it, or `null`.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
-    a line of its system prompt says it didn't start; its `mcp_unavailable` step keeps why. A call
+    a line of its system prompt says it didn't start; its `tools_offered` step keeps why. A call
     to it fails with `McpConnectError`, a call to one that dies, or that you closed mid-run, with
     `McpServerClosed`, and one an HTTP server doesn't answer with `McpTransportError`. An
     interrupt or a stop ends a wait on the start. A missing MCP SDK (`McpSdkMissingError`) rejects
@@ -1355,9 +1361,9 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     goes to the host only: stderr, exit status, spawn and transport errors. For those the model
     reads only `MCP server 'github' didn't start (McpConnectError)`, `... stopped (McpServerClosed)`
     or `... failed to answer (McpTransportError)`. The full message, which may name the command's
-    path or folder, stays in fields only the host reads: `mcp_unavailable`'s `error`, a call's
-    `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a failed node's
-    message and traceback; a flow tool's caller reads the failure's `model_text`.
+    path or folder, stays in fields only the host reads: a `tools_offered` `left_out` entry's
+    `error`, a call's `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a
+    failed node's message and traceback; a flow tool's caller reads the failure's `model_text`.
   - yian scrubs a server's secrets of 8 or more characters from every error it builds for it,
     stderr included. In any letter case: each value of `env` and `headers` (and the token after a
     scheme word, as in `Bearer …`), and the URL's username, password and query values. As written:

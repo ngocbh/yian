@@ -420,7 +420,7 @@ The file uses the `mcpServers` format other MCP clients use:
 - A server the flow names (a grant of `github` or `{github: [search]}`, or a TOOL node's
   `call: {github: search}`) starts on first use: when an agent that grants it starts, or when a
   TOOL node calls it. A server nothing reaches never starts. The run lists each server's tools
-  once and keeps that list.
+  once, records them in its log and keeps that list.
 - A bare tool name, as `call: search` or a grant of `search`, starts the servers before the run,
   in file order, until one lists it, then stops those the flow doesn't use. So name the server
   when one is slow to start or does something when it starts.

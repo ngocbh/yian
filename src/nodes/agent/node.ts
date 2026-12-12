@@ -105,14 +105,7 @@ import {
 } from "./llm_values.ts";
 import { rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
-import {
-  grantedServers,
-  listServers,
-  type ServerTools,
-  unavailableServers,
-  withoutServers,
-  withServerNotes,
-} from "./servers.ts";
+import { bindToolGroups, type BoundGroups, offeredGrants, offerNotes, recordedOffer } from "./servers.ts";
 import {
   checkMessage,
   checkModelConversation,
@@ -968,10 +961,10 @@ export class AgentNode extends Node {
       skills: readonly Skill[];
       models: ModelAccess;
       steerInbox: SteerInbox | undefined;
-      servers: ServerTools;
+      bound: BoundGroups;
     },
   ): AgentRunContext {
-    const { tools, toolset } = this.invocationTools(options.inputs, caps, options.servers);
+    const { tools, toolset } = this.invocationTools(options.inputs, caps, options.bound);
     return {
       nodeId: this.id,
       messages,
@@ -1002,11 +995,11 @@ export class AgentNode extends Node {
   /**
    * Return the grants one invocation's model is given and the tool set they resolve in: every
    * authored grant in its order, but none of a memory left out (an Optional one, null) or of a
-   * server that didn't start, and the run's tools with this node's own as its node scope: each
+   * group left out of its offer, and the run's tools with this node's own as its node scope: each
    * bound memory's granted tools as a group over its run session, each granted library's defs as
    * a group, the other granted flows as top-level tools, each granted tool module's tools
-   * (`moduleScope`), whose modules print to `caps.console`, and each listed server's tools
-   * (`servers`) as a group; each with its source, which the host's check before a call reads.
+   * (`moduleScope`), whose modules print to `caps.console`, and each group it was offered
+   * (`bound`); each with its source, which the host's check before a call reads.
    *
    * @throws CapabilityFault carrying the error when a memory is bound but the evaluator gave no
    *   memory sessions, or none on that memory.
@@ -1015,7 +1008,7 @@ export class AgentNode extends Node {
   private invocationTools(
     inputs: Readonly<Record<string, unknown>>,
     caps: NodeCaps,
-    servers: ServerTools,
+    bound: BoundGroups,
   ): { tools: ToolGrant[]; toolset: ToolSet | null } {
     const { tools, memories } = this.memoryPlan(inputs);
     const groups = new Map<string, FunctionTool[]>();
@@ -1028,18 +1021,18 @@ export class AgentNode extends Node {
       for (const { name } of local) sources.set(nodeScopeKey(input, name), { kind: "memory", input, tool: name });
     }
     let toolset = caps.tools ?? null;
-    if (groups.size > 0 || this.flowTools.length > 0 || this.moduleTools.length > 0 || servers.groups.size > 0) {
+    if (groups.size > 0 || this.flowTools.length > 0 || this.moduleTools.length > 0 || bound.groups.size > 0) {
       const run = toolset ?? new ToolSet();
       const flows = flowToolScope(this.flowTools, flowToolFunction);
       const modules = moduleScope(this.moduleTools, run, caps.console ?? null);
       toolset = run.withNodeScope({
-        groups: new Map([...groups, ...flows.groups, ...modules.groups, ...servers.groups]),
+        groups: new Map([...groups, ...flows.groups, ...modules.groups, ...bound.groups]),
         tools: [...flows.tools, ...modules.tools],
         identities: modules.identities,
-        sources: new Map([...sources, ...flows.sources, ...modules.sources, ...servers.sources]),
+        sources: new Map([...sources, ...flows.sources, ...modules.sources, ...bound.sources]),
       });
     }
-    return { tools: withoutServers(withoutServers(tools, servers.unavailable), servers.unlisted), toolset };
+    return { tools: offeredGrants(tools, bound), toolset };
   }
 
   /**
@@ -1205,18 +1198,18 @@ export class AgentNode extends Node {
     const models = caps.models ?? defaultModelAccess();
     const env = models.env;
     checkStopped(caps);
-    const servers = await listServers(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps, {
+    const bound = await bindToolGroups(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps, {
       nodeId: this.id,
       interrupt: steerInbox?.interrupt,
     });
     checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {
       inputs,
-      systemPrompt: withServerNotes(rendered.systemPrompt, servers.unavailable),
+      systemPrompt: offerNotes(rendered.systemPrompt, bound.leftOut),
       skills: rendered.skills,
       models,
       steerInbox,
-      servers,
+      bound,
     });
     let result: Output | Pending | Interrupted;
     try {
@@ -1351,19 +1344,23 @@ export class AgentNode extends Node {
       return { ...none, digestOk: false };
     }
     // This node's own tools as the live loop built them: its memories' from the values the run
-    // recorded, the flows it grants, its tool modules' tools as the run recorded them, and the
-    // tools the run recorded of each server it opens on first use, but one that didn't start.
+    // recorded, the flows it grants, its tool modules' tools as the run recorded them, and each
+    // group its offer names, from the listing it was offered. An invocation with no offer bound
+    // no group, so a grant of one is unknown and its requests can't be rebuilt.
     const { tools: grants, memories } = this.memoryPlan(inputs);
-    const unavailable = unavailableServers(steps);
+    const offer = recordedOffer(steps);
+    const bound = { leftOut: offer?.left_out ?? [], unlisted: new Set<string>() };
     const system = new ModelMessage({
       role: "system",
-      parts: [new TextPart(withServerNotes(rendered.systemPrompt, unavailable))],
+      parts: [new TextPart(offerNotes(rendered.systemPrompt, bound.leftOut))],
     });
     const groups = new Map(
       [...memories].map(([input, value]) => [input, grantedMemorySpecs(value, { input, tools: this.grantedMemoryTools(input) })]),
     );
-    const listed = (name: string) => (unavailable.has(name) ? null : (caps.serverSpecs?.(name) ?? null));
-    const servers = grantedServers(grants, (name) => listed(name) !== null).map((name) => [name, listed(name)!] as const);
+    const servers = (offer?.groups ?? []).flatMap(({ group, source, digest }) => {
+      const specs = caps.listing?.(group, source, digest) ?? null;
+      return specs === null ? [] : [[group, specs] as const];
+    });
     const flows = flowToolScope(this.flowTools, ({ description, parameters }, name) => ({ name, description, parameters }));
     const modules = caps.moduleSpecs(this.moduleTools);
     const own = {
@@ -1372,7 +1369,7 @@ export class AgentNode extends Node {
       identities: modules.identities,
     };
     const loadSkill = rendered.skills.length > 0 ? loadSkillTool() : null;
-    const tools = caps.toolSpecs(withoutServers(grants, unavailable), loadSkill, own, this.backgroundTools);
+    const tools = caps.toolSpecs(offeredGrants(grants, bound), loadSkill, own, this.backgroundTools);
     const contract = this.outputContract;
     const structured = async () => {
       const models = caps.models;

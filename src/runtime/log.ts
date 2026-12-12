@@ -21,6 +21,7 @@ import { AUTHOR_KINDS, type Author, isAuthorKind } from "../memory/base.ts";
 import { retainFailure } from "../nodes/base.ts";
 import { type FileLock, FileLockError, isLocked, lockFile, syncFolder, VERSION } from "../platform.ts";
 import { checkSeconds, type RecordedBackground } from "../tools/background.ts";
+import type { RecordedTool } from "../tools/function_tools.ts";
 import { isExactly } from "../nodes/contracts.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import {
@@ -162,25 +163,6 @@ export interface FlowSource {
   /** Each flow file the load read, and each file one included, by key. */
   readonly files: Readonly<Record<string, FlowSourceFile>>;
 }
-
-/**
- * A tool an AGENT of the run grants, or a tool of a group or tool module one grants, as the model
- * is told about it. The run keys a host tool by its record name: a top-level tool's name, or
- * `<group>_<tool>` under the first group holding it; and lists a module's tools under the module's
- * key, each by its export name. A type, not an interface, so it is a `JsonObject` as recorded.
- */
-export type RecordedTool = {
-  /** The tool's own name. */
-  readonly name: string;
-  /** The tool's description. */
-  readonly description: string;
-  /** The tool's parameters, a JSON Schema object. */
-  readonly parameters: Readonly<JsonObject>;
-  /** Whether a resume sends a call to the tool that a crash or a stop cut off again. */
-  readonly resumable: boolean;
-  /** How the tool's calls may run in the background, resolved; `null` for a tool that declares none. */
-  readonly background: RecordedBackground | null;
-};
 
 /** A skill an AGENT of the run grants. A type, not an interface, so it is a `JsonObject` as recorded. */
 export type RecordedSkill = {
@@ -403,7 +385,7 @@ function validatedToolGroups(
  * @throws RangeError when the name is empty, the parameters aren't JSON, or the background is
  *   out of range (`validatedBackground`).
  */
-function validatedTool(tool: Readonly<Record<string, unknown>>, label: string): RecordedTool {
+export function validatedTool(tool: Readonly<Record<string, unknown>>, label: string): RecordedTool {
   if (!isRecord(tool["parameters"])) throw new YianTypeError(`${label} parameters must be an object`);
   return {
     name: requireName(tool["name"], `${label} name`),
@@ -3345,7 +3327,13 @@ function toolModulesPayload(modules: Readonly<Record<string, readonly RecordedTo
 }
 
 /** The fields of a recorded tool's wire object. */
-const RECORDED_TOOL_FIELDS = ["name", "description", "parameters", "resumable", "background"];
+export const RECORDED_TOOL_FIELDS: readonly string[] = Object.freeze([
+  "name",
+  "description",
+  "parameters",
+  "resumable",
+  "background",
+]);
 
 /** The fields of a recorded tool's background. */
 const RECORDED_BACKGROUND_FIELDS = ["wait_s", "max_wait_s", "time_limit_s", "label", "on_yield"];

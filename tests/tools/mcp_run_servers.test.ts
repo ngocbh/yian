@@ -20,9 +20,13 @@ import {
   McpServerClosed,
   mcpServer,
   McpToolError,
+  canonicalListing,
+  listingDigest,
+  NO_LISTINGS,
   RunServers,
-  type ServerToolSpec,
+  withListing,
 } from "../../src/tools/mcp.ts";
+import type { RecordedTool } from "../../src/tools/function_tools.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import { expectClosed, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 
@@ -43,7 +47,13 @@ afterAll(() => {
   expect(strayProcesses()).toEqual([]);
 });
 
-const ECHO: ServerToolSpec = { name: "echo", description: "Echo.", parameters: { type: "object", properties: { text: { type: "string" } } } };
+const ECHO: RecordedTool = {
+  name: "echo",
+  description: "Echo.",
+  parameters: { type: "object", properties: { text: { type: "string" } } },
+  resumable: false,
+  background: null,
+};
 
 /** A server that never finishes starting, its pid in a fresh marker file, and the segment's servers holding it. */
 function hanging() {
@@ -124,9 +134,39 @@ for (const [what, flags, filter] of [
 }
 
 /** A spec for the fake server's tool `name`, which takes no arguments. */
-function bare(name: string): ServerToolSpec {
-  return { name, description: name, parameters: { type: "object", properties: {} } };
+function bare(name: string): RecordedTool {
+  return { name, description: name, parameters: { type: "object", properties: {} }, resumable: false, background: null };
 }
+
+test("a server's listing is reused under its version and filter, and a new version or filter has none", () => {
+  const opts = (version: string | undefined, deny: string[] = []) => ({ command: "never-started", label: "x", version, tools: { deny } });
+  const servers = new RunServers([["gh", mcpServer(opts("v1", ["merge"]))]], "run-test");
+  const { digest, tools } = canonicalListing([ECHO]);
+  expect(servers.listing("gh")).toBeNull();
+  const listing = { group: "gh", source: "mcp", version: "v1", allow: null, deny: ["merge"], digest, tools } as const;
+  servers.noteListing(listing);
+  expect(servers.listing("gh")).toEqual({ digest, tools: [ECHO] });
+  expect(servers.listed("gh", "mcp", digest)).toEqual([ECHO]);
+  expect(servers.listed("gh", "host", digest)).toBeNull();
+  expect(servers.listing("absent")).toBeNull();
+  const held = withListing(NO_LISTINGS, listing);
+  expect(new RunServers([["gh", mcpServer(opts("v1", ["merge"]))]], "run-test", held).listing("gh")).toEqual({ digest, tools: [ECHO] });
+  for (const other of [opts("v2", ["merge"]), opts(undefined, ["merge"]), opts("v1")]) {
+    const next = new RunServers([["gh", mcpServer(other)]], "run-test", held);
+    expect(next.listing("gh")).toBeNull();
+    expect(next.listed("gh", "mcp", digest)).toEqual([ECHO]);
+  }
+});
+
+test("a listing's digest is the SHA-256 of its tools as the log writes them, so 1 and 1.0 hash alike", () => {
+  const one = { ...ECHO, parameters: { type: "object", maximum: 1 } };
+  const { digest, tools } = canonicalListing([one]);
+  expect(digest).toMatch(/^[0-9a-f]{64}$/);
+  expect(digest).toBe(listingDigest([one]));
+  expect(digest).toBe(listingDigest(tools));
+  expect(digest).not.toBe(listingDigest([ECHO]));
+  expect(Object.isFrozen(tools[0])).toBe(true);
+});
 
 /** A fresh marker file the fake server appends its pid to; `afterEach` kills what it lists. */
 function marker(): string {

@@ -34,6 +34,7 @@ import {
   RunStoppedRecord,
   SCHEMA_VERSION,
 } from "../../src/runtime/log.ts";
+import { canonicalListing, listingDigest } from "../../src/tools/mcp.ts";
 import * as json from "../../src/typesys/json.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
 import { testNode } from "../helpers/test_node.ts";
@@ -199,6 +200,18 @@ test.each<[number, string]>([
   const error = expectError(() => decodeRecord(line), RunLogSchemaError, retired(schema)) as RunLogSchemaError;
   expect(error.schema).toBe(schema);
   expectError(() => new RecordEnvelope(schema, "run", 0, new NodeStartedRecord("work")), RunLogSchemaError, retired(schema));
+});
+
+test("a listing's digest survives the log round trip: integer-valued floats, big ints and -0", () => {
+  const properties = { n: { type: "number", minimum: 1, maximum: 2n ** 70n, default: -0, multipleOf: 0.5 } };
+  const tools = [{ name: "t", description: "d", parameters: { type: "object", properties }, resumable: false, background: null }];
+  const { digest, tools: canonical } = canonicalListing(tools);
+  expect(listingDigest(tools)).toBe(digest);
+  const step = { kind: "tools_listed", group: "g", source: "mcp", version: null, allow: null, deny: null, digest, tools: canonical };
+  const line = encodeRecord(new RecordEnvelope(SCHEMA_VERSION, "run", 0, new NodeStepRecord("a", 1, step as never), AT));
+  expect(line).toContain('"default":0.0,"maximum":1180591620717411303424,"minimum":1.0');
+  const read = decodeRecord(line).record as NodeStepRecord;
+  expect(listingDigest(read.step["tools"] as never)).toBe(digest);
 });
 
 test("a schema-39 log, whose run start names the run that started it, is refused by name and left as it was", () => {

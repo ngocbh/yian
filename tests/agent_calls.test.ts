@@ -52,7 +52,9 @@ import { ReportedToolError } from "../src/tools/errors.ts";
 import { Skill } from "../src/skills/catalog.ts";
 import { LOAD_SKILL } from "../src/skills/tool.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
+import { mcpServer } from "../src/tools/mcp.ts";
 import { logJson } from "../src/typesys/json.ts";
+import { killMarkers, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { RecordingSession } from "./helpers/memory_fakes.ts";
 import { aborted, callReply, crashAfter, NO_ENV, serving, textReply } from "./helpers/run_state_fixtures.ts";
 import { outputTag } from "./helpers/output_tags.ts";
@@ -863,6 +865,79 @@ test("agentCall refuses the memory option and its view has no memorySections", a
     agentCall(log, { nodeId: "writer", n: 1 }, { env: NO_ENV, memory: new Map() }),
   ).rejects.toThrow("the memory option was removed: pass each memory as a flow input");
 });
+
+/** An agent granted the servers `fake` and `gone`. */
+const SERVERS = `
+id: servers
+name: servers
+llm_config: {provider: anthropic, model: claude-test}
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [fake, gone]
+output: \${worker.output}
+`;
+
+/** A run of `SERVERS` whose `fake` lists and `gone` doesn't start; the fake server's marker file. */
+async function serversRun(model: ChatModel) {
+  const folder = mkdtempSync(join(root, "servers-"));
+  const file = join(folder, "fake-pids");
+  const fake = mcpServer({ ...stdioOptions("--marker", file), label: "fake" });
+  const gone = mcpServer({ command: join(folder, "no-such-command"), label: "gone" });
+  const ran = await run(SERVERS, model, {}, { tools: { fake, gone } });
+  expect(ran.result.status, ran.result.failure?.message).toBe("succeeded");
+  return { ...ran, file };
+}
+
+test(
+  "an agent offered one server and not another rebuilds from the log alone: the listing's tools and the note",
+  async () => {
+    const model = new ScriptedModel([callReply(["fake_echo", { text: "hi" }, "c1"]), textReply("done")], {
+      provider: "anthropic",
+      model: "claude-test",
+    });
+    const { log, file } = await serversRun(model);
+    const note = "The tools of MCP server 'gone' aren't offered: it didn't start.";
+    // No tools, servers or store: nothing opens.
+    for (const [index, entry] of agentCalls(log).entries()) {
+      const view = await agentCall(log, entry, { env: NO_ENV });
+      expect(view.digestMismatch).toBe(false);
+      expect(requestOf(view).system).toContain(note);
+      expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
+    }
+    expect(requestOf(await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV })).tools.map(({ name }) => name)).toContain("fake_echo");
+    expect(readFileSync(file, "utf8").trim().split("\n")).toHaveLength(1);
+    killMarkers([file]);
+  },
+  30_000,
+);
+
+test(
+  "an agent with a server grant whose steps hold a model call but no offer can't be rebuilt",
+  async () => {
+    const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
+    const { log, file } = await serversRun(model);
+    killMarkers([file]);
+    const whole = await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV });
+    expect([whole.request === null, whole.digestMismatch]).toEqual([false, false]);
+    // The same log without the agent's `tools_offered`, each later record and step renumbered. The
+    // lines are edited as text: a JSON round trip would turn a schema's 1.0 into 1.
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    const at = lines.findIndex((line) => line.includes('"kind":"tools_offered"'));
+    const minus = (line: string, pattern: RegExp) => line.replace(pattern, (_, head: string, n: string, tail: string) => `${head}${Number(n) - 1}${tail}`);
+    const kept = lines
+      .filter((_, index) => index !== at)
+      .map((line, index) => (index < at ? line : minus(minus(line, /("seq":)(\d+)(\})$/), /("payload":\{"n":)(\d+)(,"node_id":"worker")/)));
+    const doctored = runLog();
+    writeFileSync(doctored, `${kept.join("\n")}\n`);
+    // Its grant names a group the rebuild doesn't hold, so the request is one the recorded specs lack.
+    const [entry] = agentCalls(doctored);
+    const view = await agentCall(doctored, entry!, { env: NO_ENV });
+    expect([view.request, view.digestMismatch]).toEqual([null, false]);
+  },
+  30_000,
+);
 
 test("an agent's rebuildRequests returns each request and whether all digests matched", async () => {
   const node = new AgentNode("writer", { prompt: "hi" });

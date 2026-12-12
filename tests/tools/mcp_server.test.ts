@@ -171,6 +171,7 @@ describe("mcpServer arguments", () => {
       label: null,
       concurrencySafe: null,
       tools: null,
+      version: null,
     });
     expect(server.label).toBe("x");
     expect((server as unknown as { spec: Record<string, unknown> }).spec).toEqual({
@@ -185,6 +186,7 @@ describe("mcpServer arguments", () => {
       label: undefined,
       concurrencySafe: false,
       tools: { allow: null, deny: null },
+      version: null,
     });
     expect(build({ url: "https://h/mcp", command: null, args: null, env: null, cwd: null }).label).toBe("h");
   });
@@ -275,7 +277,7 @@ describe("tool filter", () => {
   ];
 
   test("a misspelled option is refused, so a filter can't be dropped by a typo", () => {
-    const known = "command, args, env, cwd, url, headers, timeout, connectTimeout, label, concurrencySafe, tools";
+    const known = "command, args, env, cwd, url, headers, timeout, connectTimeout, label, concurrencySafe, tools, version";
     for (const key of ["toolz", "Tools", "deny", "allow"]) {
       expect(() => build({ command: "x", [key]: ["a"] })).toThrow(`mcpServer has no option '${key}'; it takes ${known}`);
     }
@@ -361,6 +363,37 @@ describe("tool filter", () => {
     expect(error).toBeInstanceOf(McpConnectError);
     expect((error as Error).message).toBe(`MCP server 'listing' marks tools it doesn't list as concurrency-safe: ["nope"]`);
   });
+});
+
+describe("version", () => {
+  test("a token of 1 to 64 letters, digits, '.', '_', ':' or '-' is the server's version; absent or null it is null", () => {
+    for (const version of ["r7", "2026-12-12.1", "a:b_c", "v".repeat(64)]) expect(build({ command: "x", version }).version).toBe(version);
+    expect(build({ command: "x" }).version).toBeNull();
+    expect(build({ url: "https://h/mcp", version: null }).version).toBeNull();
+  });
+
+  for (const [version, error] of [
+    ["v".repeat(65), RangeError],
+    ["", RangeError],
+    ["r 7", RangeError],
+    ["a/b", RangeError],
+    ["SECRET-VALUE\n", RangeError],
+    [7, TypeError],
+    [["r7"], TypeError],
+  ] as const) {
+    test(`version ${JSON.stringify(version)} raises ${error.name}, and the message never holds it`, () => {
+      let thrown: unknown;
+      try {
+        build({ command: "x", version });
+      } catch (caught) {
+        thrown = caught;
+      }
+      expect(thrown).toBeInstanceOf(error);
+      const message = (thrown as Error).message;
+      expect(message).toStartWith("mcpServer version must be ");
+      if (typeof version === "string" && version !== "") expect(message).not.toContain(version);
+    });
+  }
 });
 
 describe("McpServer", () => {

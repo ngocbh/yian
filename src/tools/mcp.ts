@@ -17,6 +17,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import type { Socket } from "node:net";
 import type { Writable } from "node:stream";
 
@@ -29,11 +30,12 @@ import { encodeBody } from "../llm/body.ts";
 import { parseReceivedJson, receivedBound, scrubError } from "../llm/errors.ts";
 import { LOOPBACK_HOSTS, processWarn, RedirectError, safeFetch, VERSION } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
-import type { JsonObject } from "../typesys/json.ts";
+import { freezeParsed, type JsonObject, logJson, parseJson } from "../typesys/json.ts";
 import {
   buildValueAs,
   fromHost,
   isRecord,
+  jsonPart,
   jsTypeName,
   renderValuePath,
   type Type,
@@ -42,7 +44,7 @@ import {
 } from "../typesys/values.ts";
 import type { ToolContext } from "./context.ts";
 import { MODEL_TEXT, ownModelText, TOOL_ERROR, ToolCheckError, type ToolErrorKind } from "./errors.ts";
-import { FunctionTool } from "./function_tools.ts";
+import { FunctionTool, type RecordedTool } from "./function_tools.ts";
 import { inputTypeFromJsonSchema } from "./types.ts";
 
 /**
@@ -288,6 +290,13 @@ export interface McpServerOptions {
    * doesn't list is ignored. A call to a tool left out never reaches the server.
    */
   tools?: { readonly allow?: readonly string[]; readonly deny?: readonly string[] };
+  /**
+   * The server's version, which the host chooses: a run that opens the server on first use lists
+   * it again when the version or `tools` changes, and reuses its recorded tools while neither does.
+   * 1 to 64 letters, digits, `.`, `_`, `:` or `-`. It is recorded as given, so it must hold no
+   * secret: build it from the server's non-secret definition.
+   */
+  version?: string;
 }
 
 /** A server's `tools` option, checked: each list sorted by code unit and without duplicates. */
@@ -311,6 +320,7 @@ const OPTION_KEYS: readonly string[] = Object.freeze([
   "label",
   "concurrencySafe",
   "tools",
+  "version",
 ]);
 
 /** The checked options of an MCP server, as `mcpServer` builds them. */
@@ -326,6 +336,7 @@ export interface McpServerSpec {
   readonly label: string | undefined;
   readonly concurrencySafe: boolean | readonly string[];
   readonly tools: McpToolFilter;
+  readonly version: string | null;
 }
 
 /**
@@ -338,13 +349,14 @@ export interface McpServerSpec {
  * @throws {TypeError} An option has the wrong type: `args` a string or holding a non-string, `env`
  *   or `headers` not a record of strings to strings, a timeout not a number, `concurrencySafe`
  *   neither a boolean nor an array of strings, `tools` not a plain object or a list of it not an
- *   array of strings.
+ *   array of strings, or `version` not a string.
  * @throws {RangeError} Neither or both of `command` and `url` are given, `url` is not an `http` or
  *   `https` URL with a host or is an `http` URL of a host other than `localhost`, `127.0.0.1` and
  *   `[::1]`, an option is given for the other kind of server, a timeout is not positive and
  *   finite, `command` or `label` is empty, `tools` has a key other than `allow` and `deny`, an
- *   empty name, or a name in both lists, or `options` has a key that is no option, so a misspelled
- *   `tools` can't leave every tool offered.
+ *   empty name, or a name in both lists, `version` isn't 1 to 64 letters, digits, `.`, `_`, `:` or
+ *   `-`, or `options` has a key that is no option, so a misspelled `tools` can't leave every tool
+ *   offered.
  *
  * @example
  * const files = mcpServer({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."] });
@@ -368,6 +380,7 @@ export function mcpServer(options: McpServerOptions): McpServer {
   const label = absent(options.label);
   const concurrencySafe = absent(options.concurrencySafe);
   const tools = absent(options.tools);
+  const version = absent(options.version);
   if ((command === undefined) === (url === undefined)) {
     throw new YianRangeError("mcpServer needs exactly one of command or url");
   }
@@ -421,6 +434,7 @@ export function mcpServer(options: McpServerOptions): McpServer {
     label,
     concurrencySafe: checkConcurrencySafe(concurrencySafe),
     tools: checkToolFilter(tools),
+    version: checkVersion(version),
   });
 }
 
@@ -528,6 +542,21 @@ function checkToolNames(list: "allow" | "deny", value: unknown): readonly string
     names.add(name);
   }
   return Object.freeze([...names].sort(compareCodeUnits));
+}
+
+/** A server's `version`: 1 to 64 letters, digits, `.`, `_`, `:` or `-`. */
+export const SERVER_VERSION = /^[A-Za-z0-9._:-]{1,64}$/;
+
+/** Return `value`, a server's version, or `null` when absent; or throw, never naming the value. */
+function checkVersion(value: unknown): string | null {
+  if (value === undefined) return null;
+  if (typeof value !== "string") {
+    throw new YianTypeError(`mcpServer version must be a string, got ${jsTypeName(value)}`);
+  }
+  if (!SERVER_VERSION.test(value)) {
+    throw new YianRangeError("mcpServer version must be 1 to 64 letters, digits, '.', '_', ':' or '-'");
+  }
+  return value;
 }
 
 /** Whether `filter` keeps the listed tool `name`, matched exactly. */
@@ -760,6 +789,11 @@ export class McpServer {
   /** The `tools` option, checked: the names its listing keeps and drops. Known without opening. */
   get toolFilter(): McpToolFilter {
     return this.spec.tools;
+  }
+
+  /** The `version` option; `null` when absent. */
+  get version(): string | null {
+    return this.spec.version;
   }
 
   /**
@@ -1581,12 +1615,73 @@ export async function openTogether<T>(
   );
 }
 
-/** A tool of an MCP server as a run records it when it first lists the server: what a model is shown. */
-export interface ServerToolSpec {
-  readonly name: string;
-  readonly description: string;
-  /** The tool's input schema. */
-  readonly parameters: JsonObject;
+/** Where a listing's tools come from: an MCP server, or an array of the host's tools. */
+export type ListingSource = "mcp" | "host";
+
+/**
+ * One listing of a tool group, as an agent's `tools_listed` step records it: the group's key, the
+ * listing's source, an MCP server's version and filter (`null` for a host group), the digest of
+ * its tools (`listingDigest`) and its tools, or `null` when the run holds that listing already.
+ */
+export interface ToolListing {
+  readonly group: string;
+  readonly source: ListingSource;
+  readonly version: string | null;
+  readonly allow: readonly string[] | null;
+  readonly deny: readonly string[] | null;
+  readonly digest: string;
+  readonly tools: readonly RecordedTool[] | null;
+}
+
+/**
+ * @internal The listings a run recorded: each listing's tools by `listingId`, and the digest of the
+ * listing an MCP server gave under each of its reuse keys (`reuseId`), in record order.
+ */
+export interface RunListings {
+  readonly tools: Readonly<Record<string, readonly RecordedTool[]>>;
+  readonly reuse: Readonly<Record<string, string>>;
+}
+
+/** @internal A run's listings before it records any. */
+export const NO_LISTINGS: RunListings = Object.freeze({ tools: Object.freeze({}), reuse: Object.freeze({}) });
+
+/** The SHA-256 of `tools`' canonical JSON as the run log writes it (`logJson`): a listing's digest. */
+export function listingDigest(tools: readonly RecordedTool[]): string {
+  return sha256Hex(logJson(jsonPart(tools, [], "refuse")));
+}
+
+/**
+ * `tools` as the run log reads them back, frozen, with their digest (`listingDigest`), so a digest
+ * taken live is the one a replay of their record takes.
+ */
+export function canonicalListing(tools: readonly RecordedTool[]): { digest: string; tools: readonly RecordedTool[] } {
+  const text = logJson(jsonPart(tools, [], "refuse"));
+  const parsed = freezeParsed(parseJson(text, "codec")) as unknown as readonly RecordedTool[];
+  return { digest: sha256Hex(text), tools: parsed };
+}
+
+/** The SHA-256 of `text`'s UTF-8 bytes, as 64 lowercase hex digits. */
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** @internal The key a run keeps the listing `(group, source, digest)` under. */
+export function listingId(group: string, source: ListingSource, digest: string): string {
+  return JSON.stringify([group, source, digest]);
+}
+
+/** @internal The key a run reuses an MCP server's listing under: its `tools` key, version and filter. */
+export function reuseId(group: string, version: string | null, filter: McpToolFilter): string {
+  return JSON.stringify([group, version, filter.allow, filter.deny]);
+}
+
+/** @internal `listings` with `listing`: its tools, when it gives them, and an MCP server's reuse key. */
+export function withListing(listings: RunListings, listing: ToolListing): RunListings {
+  const { group, source, version, digest, tools } = listing;
+  return {
+    tools: tools === null ? listings.tools : { ...listings.tools, [listingId(group, source, digest)]: tools },
+    reuse: source === "mcp" ? { ...listings.reuse, [reuseId(group, version, listing)]: digest } : listings.reuse,
+  };
 }
 
 /**
@@ -1629,7 +1724,7 @@ function keyedError(error: unknown, names: readonly string[], key: string): unkn
 /**
  * @internal The MCP servers a host passed one segment of a run unopened, by `tools` key, which
  * the segment opens on first use under the run's token and closes when it ends (`close`); and
- * the tools the run recorded of each when it first listed it.
+ * the run's listings, those its log holds and those the segment's agents record.
  *
  * A server opens once for every use that waits on it. One server under two keys opens once, and
  * each use's error names its own key. A failed open is remembered for the segment only by the
@@ -1640,7 +1735,7 @@ function keyedError(error: unknown, names: readonly string[], key: string): unkn
 export class RunServers {
   readonly #servers: ReadonlyMap<string, McpServer>;
   readonly #token: string;
-  readonly #listed: Map<string, readonly ServerToolSpec[]>;
+  #listings: RunListings;
   /** The opens in flight, which every use of the server waits on, each with the stop it opens under. */
   readonly #opening = new Map<McpServer, { readonly open: Promise<McpServer>; readonly stop: AbortSignal }>();
   /** The error of each server whose open failed in this segment, for the uses that remember it. */
@@ -1653,16 +1748,12 @@ export class RunServers {
   /**
    * @param servers The unopened servers by `tools` key.
    * @param token The run's ownership token, which `openForRun` takes.
-   * @param listed The tools the run recorded of each server it listed, by key.
+   * @param listings The listings the run recorded.
    */
-  constructor(
-    servers: Iterable<readonly [string, McpServer]>,
-    token: string,
-    listed: Readonly<Record<string, readonly ServerToolSpec[]>> = {},
-  ) {
+  constructor(servers: Iterable<readonly [string, McpServer]>, token: string, listings: RunListings = NO_LISTINGS) {
     this.#servers = new Map(servers);
     this.#token = token;
-    this.#listed = new Map(Object.entries(listed));
+    this.#listings = listings;
   }
 
   /**
@@ -1697,28 +1788,53 @@ export class RunServers {
     return [...this.#servers.keys()];
   }
 
-  /** The tools the run recorded of the server under `key`, or `null` before it lists them. */
-  listed(key: string): readonly ServerToolSpec[] | null {
-    return this.#listed.get(key) ?? null;
+  /**
+   * The listing the run recorded of the server under `key` under the server's version and filter,
+   * which an agent's start takes without opening it; `null` before one.
+   */
+  listing(key: string): { readonly digest: string; readonly tools: readonly RecordedTool[] } | null {
+    if (!this.#servers.has(key)) return null;
+    const { group, version, allow, deny } = this.reuseKey(key);
+    const reuse = reuseId(group, version, { allow, deny });
+    if (!Object.hasOwn(this.#listings.reuse, reuse)) return null;
+    const digest = this.#listings.reuse[reuse]!;
+    return { digest, tools: this.listed(key, "mcp", digest)! };
   }
 
-  /** Keep `tools` as the tools the run recorded of the server under `key`. */
-  noteListed(key: string, tools: readonly ServerToolSpec[]): void {
-    this.#listed.set(key, tools);
+  /** The key the server under `key` reuses a listing under: `key`, the server's version and its filter. */
+  reuseKey(key: string): Pick<ToolListing, "group" | "version" | "allow" | "deny"> {
+    const server = this.#servers.get(key)!;
+    // `??`: a server from an older copy of yian has no version or filter.
+    const { allow, deny } = server.toolFilter ?? { allow: null, deny: null };
+    return { group: key, version: server.version ?? null, allow, deny };
+  }
+
+  /** The tools of the listing `(group, source, digest)` the run recorded, or `null`. */
+  listed(group: string, source: ListingSource, digest: string): readonly RecordedTool[] | null {
+    const id = listingId(group, source, digest);
+    return Object.hasOwn(this.#listings.tools, id) ? this.#listings.tools[id]! : null;
+  }
+
+  /** Keep `listing`, which an agent of the segment recorded. */
+  noteListing(listing: ToolListing): void {
+    this.#listings = withListing(this.#listings, listing);
   }
 
   /**
-   * Open the server under `key`, unless this segment has, and return its tools as it listed them:
-   * for an agent's start, which remembers a failed open (`open`'s `remember`).
+   * Open the server under `key`, unless this segment has, and return its tools as it listed them,
+   * as a run records them: for an agent's start, which remembers a failed open (`open`'s
+   * `remember`).
    *
    * @throws As `open`.
    */
-  async list(key: string, signal?: AbortSignal): Promise<ServerToolSpec[]> {
+  async list(key: string, signal?: AbortSignal): Promise<RecordedTool[]> {
     const server = await this.open(key, signal, { remember: true });
     return server.tools.map(({ name, description, parametersJsonSchema }) => ({
       name,
       description,
       parameters: parametersJsonSchema,
+      resumable: false,
+      background: null,
     }));
   }
 
@@ -1800,7 +1916,7 @@ export class RunServers {
    */
   tools(
     key: string,
-    specs: readonly ServerToolSpec[],
+    specs: readonly RecordedTool[],
     signal?: AbortSignal,
     hostFault: (error: unknown) => unknown = (error) => error,
   ): FunctionTool[] {

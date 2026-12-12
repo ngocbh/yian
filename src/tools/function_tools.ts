@@ -4,7 +4,8 @@
  * `FunctionTool` describes a tool by its argument JSON Schema and an `execute` function, and may
  * carry Standard Schema v1 validators and an output JSON Schema. `tool()` builds one from a
  * validator (zod, valibot, ArkType, ...) or a raw JSON Schema; yian imports no validator library.
- * `stringArguments` and `stringArg` declare and read a tool's string arguments.
+ * `stringArguments` and `stringArg` declare and read a tool's string arguments. `RecordedTool` is a
+ * tool as a run log records it.
  *
  * Knows about: `tools/background` (its options' check), `tools/context`, `tools/errors`, `tools/gate`
  * (its text check), `llm/messages` (the JSON check), typesys and diagnostics.
@@ -15,7 +16,13 @@ import { checkJsonValue, MessageFormatError } from "../llm/messages.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { isRecord, jsTypeName } from "../typesys/values.ts";
-import { type BackgroundOptions, checkBackgroundOptions, type ToolBackground, WAIT_ARGUMENT } from "./background.ts";
+import {
+  type BackgroundOptions,
+  checkBackgroundOptions,
+  type RecordedBackground,
+  type ToolBackground,
+  WAIT_ARGUMENT,
+} from "./background.ts";
 import type { ToolContext } from "./context.ts";
 import { ReportedToolError } from "./errors.ts";
 import { checkGateText } from "./gate.ts";
@@ -25,6 +32,24 @@ import { checkGateText } from "./gate.ts";
  * tool built against another copy of yian (an npm install beside a workspace one) is accepted.
  */
 const FUNCTION_TOOL = Symbol.for("yian.function_tool");
+
+/**
+ * A tool as the model is told about it, as a run records it: in `run_started`, a tool an AGENT
+ * grants, or of a group or tool module one reaches; in an agent's `tools_listed` step, a tool of
+ * a group it binds when it starts. A type, not an interface, so it is a `JsonObject` as recorded.
+ */
+export type RecordedTool = {
+  /** The tool's own name. */
+  readonly name: string;
+  /** The tool's description. */
+  readonly description: string;
+  /** The tool's parameters, a JSON Schema object. */
+  readonly parameters: Readonly<JsonObject>;
+  /** Whether a resume sends a call to the tool that a crash or a stop cut off again. */
+  readonly resumable: boolean;
+  /** How the tool's calls may run in the background, resolved; `null` for a tool that declares none. */
+  readonly background: RecordedBackground | null;
+};
 
 /** The members of a Standard Schema v1 validator yian reads (standardschema.dev). */
 export interface StandardSchemaV1<Input = unknown, Output = Input> {

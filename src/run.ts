@@ -195,7 +195,6 @@ import {
   readRunLog,
   runRecordAt,
   type RecordedSkill,
-  type RecordedTool,
   type RecordEnvelope,
   type RunLog,
   type RunLogEntry,
@@ -243,10 +242,10 @@ import {
 } from "./runtime/state.ts";
 import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
-import { isMcpServer, type McpServer, RunServers } from "./tools/mcp.ts";
+import { isMcpServer, listingId, type McpServer, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
 import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
-import type { FunctionTool } from "./tools/function_tools.ts";
+import type { FunctionTool, RecordedTool } from "./tools/function_tools.ts";
 import {
   checkVisibleNames,
   expandGrants,
@@ -2459,7 +2458,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       }
       // Skills need no server, so a changed one is refused before any server starts.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
-      runServers = new RunServers(split.servers, runToken(), state.listedServers);
+      runServers = new RunServers(split.servers, runToken(), state.listings);
       claimServers(runServers);
       runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal, (identity = { key, runId: opened.runId }));
       const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
@@ -4651,7 +4650,7 @@ function typeLabel(type: Type | null): string {
 function recordedGrants(
   state: RunState,
   dir: string | null,
-): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "serverSpecs"> {
+): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "listing"> {
   const skills = new Map(
     Object.entries(state.recordedSkills).map(([name, { description, instructions }]) => [
       name,
@@ -4694,9 +4693,12 @@ function recordedGrants(
       const key = moduleKey(path, dir);
       return Object.hasOwn(modules, key) ? modules[key]! : null;
     });
-  const listed = state.listedServers;
-  const serverSpecs = (key: string) => (Object.hasOwn(listed, key) ? listed[key]! : null);
-  return { skills, toolSpecs, moduleSpecs, serverSpecs };
+  const listings = state.listings.tools;
+  const listing = (group: string, source: "mcp" | "host", digest: string) => {
+    const id = listingId(group, source, digest);
+    return Object.hasOwn(listings, id) ? listings[id]! : null;
+  };
+  return { skills, toolSpecs, moduleSpecs, listing };
 }
 
 /**

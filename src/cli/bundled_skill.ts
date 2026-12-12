@@ -8,13 +8,12 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { loadSkillDir } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
-import { isSystemError } from "../platform.ts";
+import { homeDir, isSystemError } from "../platform.ts";
 import { Skill, SkillError } from "../skills/catalog.ts";
 import { SKILL } from "./bundled.ts";
 
@@ -105,7 +104,7 @@ function loadIntact(folder: string): Skill | "absent" | "damaged" {
  * @throws {SkillError} When the folder's `SKILL.md` doesn't load.
  */
 export function bundledSkill(env: Env, options: { beforeRename?: () => void } = {}): Skill {
-  const cache = join(env("HOME") || homedir(), ".yian", "cache", "skills");
+  const cache = join(homeDir(env), ".yian", "cache", "skills");
   const folder = join(cache, `${NAME}-${contentHash(SKILL).slice(0, HASH_DIGITS)}`);
   let found = loadIntact(folder);
   if (found === "damaged") found = loadIntact(folder);

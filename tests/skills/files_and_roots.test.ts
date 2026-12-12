@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -219,7 +219,7 @@ test("default roots read the home from the injected env", () => {
 
 test("default roots treat an empty HOME as unset", () => {
   const roots = defaultSkillRoots({ cwd: tmp, env: () => "" });
-  const homeDir = userInfo().homedir;
+  const homeDir = os.userInfo().homedir;
   expect(roots.slice(0, 2)).toEqual([join(homeDir, ".claude", "skills"), join(homeDir, ".agents", "skills")]);
 });
 

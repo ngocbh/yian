@@ -25,7 +25,6 @@ import { ApiKeyCredentials, AuthError, AuthStore, type OAuthCredentials, OpenAIA
 import {
   LLM_CONFIG_KEYS,
   LLMConfig,
-  popHostCredentials,
   responsesBlockError,
   SUPPORTED_LLM_PROVIDERS,
   validateBaseUrl,
@@ -36,9 +35,15 @@ import {
   validateHeaderValue,
   validateOrganization,
 } from "../llm_clients/connection_settings.ts";
-import { callCredentials, checkLoginEndpoint, ConnectionSnapshot, embeddingModel } from "../llm_clients/connection.ts";
+import {
+  callCredentials,
+  checkLoginEndpoint,
+  type Connection,
+  ConnectionSnapshot,
+  embeddingModel,
+} from "../llm_clients/connection.ts";
 import { OPENAI_API_ENDPOINT, prefersResponses } from "../llm_clients/endpoints.ts";
-import { chatModelFromConfig, warnOnce } from "../llm_clients/factory.ts";
+import { chatModelFromConfig, savedKeyId, type SavedKeys, warnOnce } from "../llm_clients/factory.ts";
 import { listModels, ModelListError, timeoutMilliseconds } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
 import { redactKeys } from "../llm_clients/redact.ts";
@@ -616,9 +621,9 @@ const WARNED = new Set<string>();
 /**
  * Send the model one short prompt and say why it failed, if it did.
  *
- * The model is built from the given key, endpoint and headers only, over an empty snapshot, so no
- * saved login or default selection takes part. Without a key, vLLM gets the dummy key its client
- * sends to a keyless server, and Ollama sends none. The build and the call get
+ * The model is built as a run builds it once this login is saved, over a snapshot of this login
+ * alone, so no other saved login or default selection takes part. Without a key, vLLM gets the
+ * dummy key its client sends to a keyless server, and Ollama sends none. The build and the call get
  * `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` (30 by default) together on `deps.scheduler`.
  *
  * An Azure deployment goes where a run with no `api` sends it, by its name. When that is Chat
@@ -626,7 +631,7 @@ const WARNED = new Set<string>();
  * serve, the Responses API is asked too; if it answers, a line on stdout says to set
  * `api: responses`, else the Chat Completions error is the one reported.
  *
- * @param provider Provider name.
+ * @param provider Provider name, `openai` excepted.
  * @param model Model id, or the Azure deployment name.
  * @param key API key to send, or `null` for none.
  * @param endpoint Azure resource endpoint, or `null`.
@@ -646,16 +651,25 @@ export async function modelAnswers(
   deps: AuthDeps,
   stop: AbortSignal,
 ): Promise<string | null> {
-  const config: Record<string, unknown> = { provider, model };
-  if (key !== null) {
-    config["api_key"] = key;
-  } else if (OPTIONAL_API_KEY_PROVIDERS.has(provider)) {
-    // Passed explicitly so an ambient VLLM_API_KEY doesn't stand in for the keyless login being
-    // saved.
-    config["api_key"] = "EMPTY";
+  // Passed explicitly so an ambient VLLM_API_KEY doesn't stand in for the keyless login being saved.
+  const sentKey = key ?? (OPTIONAL_API_KEY_PROVIDERS.has(provider) ? "EMPTY" : null);
+  const connections: Record<string, Connection> = {};
+  const savedKeys: SavedKeys = new Map();
+  if (sentKey !== null) {
+    const credentials = new ApiKeyCredentials(sentKey, headers);
+    const names = credentials.headers.map(([name]) => name);
+    // The login as its store will hold it. `savedKeys` has its key already, so no store is read.
+    const login: Connection = {
+      method: "api_key",
+      source: "store",
+      credential_id: "unsaved",
+      endpoint,
+      store_path: "/",
+      ...(names.length > 0 ? { header_names: names } : {}),
+    };
+    connections[provider] = login;
+    savedKeys.set(savedKeyId(login, provider), credentials);
   }
-  if (endpoint !== null) config["base_url"] = endpoint;
-  if (Object.keys(headers).length > 0) config["headers"] = { ...headers };
   const seconds = current().modelCheckTimeoutSeconds;
   const timedOut = new TimeoutError(`The model didn't reply within ${seconds} seconds`);
   let responsesOnly = false;
@@ -666,7 +680,8 @@ export async function modelAnswers(
         const ask = async (sent: Record<string, unknown>) => {
           const chat = await (deps.chatModel ?? chatModelFromConfig)(sent, {
             env: io.env,
-            snapshot: new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: {} }),
+            snapshot: new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections }),
+            savedKeys,
             signal,
             onWarning: (message) => {
               // The reply decides whether the model is usable, not yian's catalog.
@@ -677,12 +692,12 @@ export async function modelAnswers(
           await collect(chat.stream(new Request({ messages: [prompt] }), { signal }));
         };
         try {
-          await ask(config);
+          await ask({ provider, model });
         } catch (error) {
           const refused = error instanceof ProviderError && error.status === 400;
           if (!(provider === "azure" && !prefersResponses(model) && refused)) throw error;
           try {
-            await ask({ ...config, api: "responses" });
+            await ask({ provider, model, api: "responses" });
           } catch (second) {
             // Unless a stop or the deadline cut it short, the refusal a run would meet is the one to report.
             throw signal.aborted ? second : error;
@@ -698,11 +713,10 @@ export async function modelAnswers(
     // A stopped call throws the signal's reason: the stop's is a cancel, rethrown; the deadline's
     // is `timedOut`, reported below like any failure.
     if (stop.aborted) throw error;
-    // callCredentials also lists a set token variable (AZURE_OPENAI_AD_TOKEN, ANTHROPIC_AUTH_TOKEN),
-    // though a call given a key doesn't send it. A keyless check sends no saved or ambient key, so
-    // none is looked up.
-    const sent = { provider, api_key: key, headers: { ...headers } };
-    const secrets = key === null ? Object.values(headers) : callCredentials(sent, { env: io.env });
+    // callCredentials lists what the environment would send too, such as AZURE_OPENAI_AD_TOKEN,
+    // though a call given a key doesn't send it. A keyless check sends none, so none is looked up.
+    const secrets = key === null ? [] : [key, ...callCredentials({ provider }, { env: io.env })];
+    secrets.push(...Object.values(headers));
     const message = error instanceof Error ? error.message : String(error);
     const folded = redactKeys(message, secrets).split(/\s+/).filter(Boolean).join(" ");
     // Cut by code points, so no surrogate pair splits.
@@ -1080,11 +1094,10 @@ export interface ConfigProblem {
  * Check a host `llm_config` layer as a run does and return its errors: the check `configCheck`
  * runs.
  *
- * The credentials are popped from a copy, then the rest is validated; the first failing step's
- * errors are returned. No key the host chose is named, since a pasted key could be the name: an
- * unknown top-level key is reported without its name, a provider block reports its own unknown
- * keys at the object holding them, and a mapping field (`headers`, `openai.metadata`) reports a
- * bad entry at the field, without the entry's key. When the layer sets both the provider and the
+ * A credential field (`credentialFieldError`) is reported by name. No key the host chose is, since
+ * a pasted key could be the name: an unknown top-level key is reported without its name, a provider
+ * block reports its own unknown keys at the object holding them, and a mapping field
+ * (`openai.metadata`) reports a bad entry at the field, without the entry's key. When the layer sets both the provider and the
  * model, its block is then checked against the model's API as if no flow or agent layer overrides
  * either, so a layer a run with such overrides accepts can still be refused here.
  *
@@ -1094,11 +1107,9 @@ export interface ConfigProblem {
  *   take; empty when the layer is valid.
  */
 export function configErrors(layer: Readonly<Record<string, unknown>>): ConfigProblem[] {
-  const rest = { ...layer };
   let config: LLMConfig;
   try {
-    popHostCredentials(rest);
-    config = new LLMConfig(rest);
+    config = new LLMConfig(layer);
   } catch (error) {
     if (error instanceof ValidationError) {
       const errors: ConfigProblem[] = [];
@@ -1135,7 +1146,7 @@ export function configErrors(layer: Readonly<Record<string, unknown>>): ConfigPr
 }
 
 /**
- * Check the host llm_config layer given as a JSON object on stdin, key included.
+ * Check the host llm_config layer given as a JSON object on stdin.
  *
  * The layer is checked as a run checks the llm_config it is given; values never appear in the
  * errors. Prints a `yian.cli.v1` document `{ok, errors}` with `--json`, else "ok" or one error

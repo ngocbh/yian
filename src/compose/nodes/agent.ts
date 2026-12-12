@@ -25,11 +25,11 @@ import { current } from "../../defaults.ts";
 import { MISSING_ROOT } from "../../expr/expressions.ts";
 import { wholeSpanInterior } from "../../expr/grammar.ts";
 import { evalBinding, Verbatim } from "../../expr/template.ts";
-import { hostOnlyFieldError, LLMConfig, responsesBlockError } from "../../llm_clients/config.ts";
+import { credentialFieldError, LLMConfig, responsesBlockError } from "../../llm_clients/config.ts";
 import { locatedBlockProblems, PROVIDER_BLOCKS, ValidationError } from "../../llm_clients/provider_blocks.ts";
 import {
   BASE_URL_FROM_VALUE,
-  declaredHostOnlyError,
+  declaredCredentialError,
   isValue,
   LLM_CONFIG_KEY,
   valueLeaves,
@@ -287,8 +287,8 @@ function literalPart(tree: unknown): unknown {
   return tree;
 }
 
-/** Put `prefix` in place of the leading `llm_config` of a host-only field message. */
-function hostOnlyMessage(prefix: string, message: string): string {
+/** Put `prefix` in place of the leading `llm_config` of a credential field message. */
+function credentialMessage(prefix: string, message: string): string {
   // A message that does not start with `llm_config` is kept whole after the prefix.
   return message.startsWith("llm_config") ? prefix + message.slice("llm_config".length) : `${prefix}: ${message}`;
 }
@@ -331,7 +331,7 @@ export function checkLlmConfigValue(
 ): [ValueTemplate | Binding, boolean] {
   const { allowInherit = true } = options;
   if (cfg instanceof Binding) {
-    const message = cfg.contract === null ? null : declaredHostOnlyError(declaredFields(cfg.contract.type));
+    const message = cfg.contract === null ? null : declaredCredentialError(declaredFields(cfg.contract.type));
     if (message !== null) throw diagnostics.error(`${prefix}: ${message}`, { range: sourceRange });
     return [cfg, true];
   }
@@ -365,10 +365,10 @@ export function checkLlmConfigValue(
   const literal = Object.fromEntries(
     Object.entries(tree).map(([key, item]) => [key, holdsValue(item) ? null : literalPart(item)]),
   );
-  const hostOnly = hostOnlyFieldError(literal);
-  if (hostOnly !== null) {
-    const [field, message] = hostOnly;
-    throw diagnostics.error(hostOnlyMessage(prefix, message), { range: at(field) });
+  const credential = credentialFieldError(literal);
+  if (credential !== null) {
+    const [field, message] = credential;
+    throw diagnostics.error(credentialMessage(prefix, message), { range: at(field) });
   }
   if (Object.hasOwn(tree, "base_url") && holdsValue(tree["base_url"])) {
     throw diagnostics.error(`${prefix}.${BASE_URL_FROM_VALUE}`, { range: at("base_url") });
@@ -463,7 +463,7 @@ function checkLiteralFields(
  *   default); elsewhere it is an unknown field.
  * @returns The layer without `inherit`, then `inherit`.
  * @throws LoadError, located at the offending field when its range is known, when the layer is not
- *   a mapping, sets a non-boolean `inherit`, sets a host-only field (`api_key`, `organization`,
+ *   a mapping, sets a non-boolean `inherit`, sets a credential field (`api_key`, `organization`,
  *   `project`, `headers`, or `base_url` other than beside `provider: azure`), violates
  *   `LLMConfig`, or writes a block its model can't take (`checkResponsesBlock`).
  */
@@ -491,8 +491,8 @@ export function validateLlmConfig(
       { range: at("inherit") },
     );
   }
-  const hostOnly = hostOnlyFieldError(rest);
-  if (hostOnly !== null) throw diagnostics.error(hostOnlyMessage(prefix, hostOnly[1]), { range: at(hostOnly[0]) });
+  const credential = credentialFieldError(rest);
+  if (credential !== null) throw diagnostics.error(credentialMessage(prefix, credential[1]), { range: at(credential[0]) });
   checkLiteralFields(rest, prefix, sourceRange, diagnostics, at);
   checkResponsesBlock(rest["provider"], rest["model"], rest["api"], rest, prefix, diagnostics, at);
   return [rest, inherit];

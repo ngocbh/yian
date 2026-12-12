@@ -15,8 +15,7 @@ import { type OriginRef, reprText } from "../../diagnostics.ts";
 import { type DeclaredTypes, ExpressionError, exprRefsOf, scanTemplate } from "../../expr/index.ts";
 import { Span, type TemplateSegment } from "../../expr/template.ts";
 import {
-  type HostConnection,
-  hostOnlyFieldError,
+  credentialFieldError,
   LLMConfig,
   mergeLlmConfig,
   SUPPORTED_LLM_PROVIDERS,
@@ -25,8 +24,7 @@ import {
   type AgentConfig,
   blockProblem,
   checkModelConfig,
-  type ConnectionSelection,
-  HOST_KEY_MARKER,
+  type ConnectionSnapshot,
   refusedBlock,
 } from "../../llm_clients/connection.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../../llm_clients/layers.ts";
@@ -55,26 +53,27 @@ export type FieldWhere = (field: ValuePath) => string;
 /** The reserved AGENT wiring key that carries the node and own-flow layers. */
 export const LLM_CONFIG_KEY = "__llm_config";
 
-/** Why a host-only field may not come from a value. */
-export const HOST_ONLY_FROM_VALUE = "credentials and where they are sent stay with the host or yian auth";
+/** Why a credential field may not come from a value. */
+export const CREDENTIAL_FROM_VALUE =
+  "credentials and where they are sent come from `yian auth` or the run's environment";
 
 /** Why `base_url` may not come from a value, even beside `provider: azure`. */
 export const BASE_URL_FROM_VALUE =
-  "base_url can't come from a value: it decides where the key is sent, which stays with the host or " +
-  "`yian auth`; write the Azure resource endpoint as literal text";
+  "base_url can't come from a value: it decides where the key is sent; write the Azure resource endpoint " +
+  "as literal text";
 
 /**
  * Return why a whole-record `llm_config` value whose type declares the fields `names` is refused
- * for a host-only one, or `null`.
+ * for a credential one, or `null`.
  *
- * No value may set a host-only field, so a declared `base_url` is refused beside
+ * No value may set a credential field, so a declared `base_url` is refused beside
  * `provider: azure` too.
  */
-export function declaredHostOnlyError(names: Iterable<string>): string | null {
+export function declaredCredentialError(names: Iterable<string>): string | null {
   // The provider is left out: whatever it is, the value can't set base_url.
-  const hostOnly = hostOnlyFieldError(Object.fromEntries([...names].map((name) => [name, null])));
-  if (hostOnly === null) return null;
-  const [field, message] = hostOnly;
+  const credential = credentialFieldError(Object.fromEntries([...names].map((name) => [name, null])));
+  if (credential === null) return null;
+  const [field, message] = credential;
   return `its type declares \`${field}\`; ${field === "base_url" ? `llm_config.${BASE_URL_FROM_VALUE}` : message}`;
 }
 
@@ -84,15 +83,15 @@ export function declaredHostOnlyError(names: Iterable<string>): string | null {
  *
  * `path` is the agent's static path. `base` holds the layers below the agent's node and own-flow
  * layers: the enclosing flows' layers and the host layer, merged; empty under `inherit: false`.
- * It holds no key or header value. `selection` is the run's recorded selection: the defaults and
- * saved models the resolved config falls back to, and the connection it binds.
+ * `selection` is the run's recorded selection: the defaults and saved models the resolved config
+ * falls back to, and the connection it binds.
  */
 export class CallTimeLLM {
   readonly path: string;
   readonly base: Readonly<Record<string, unknown>>;
-  readonly selection: ConnectionSelection;
+  readonly selection: ConnectionSnapshot;
 
-  constructor(fields: { path: string; base: Readonly<Record<string, unknown>>; selection: ConnectionSelection }) {
+  constructor(fields: { path: string; base: Readonly<Record<string, unknown>>; selection: ConnectionSnapshot }) {
     this.path = fields.path;
     this.base = fields.base;
     this.selection = fields.selection;
@@ -388,10 +387,10 @@ export function resolveLayer(
 /**
  * Return why a layer resolved from values sets a field no flow file may set, or `null`.
  *
- * `_connection` is internal to recorded runs. A host-only field (`api_key`, `base_url`,
+ * `_connection` is internal to recorded runs. A credential field (`api_key`, `base_url`,
  * `organization`, `project`, `headers`) that a value set, as the whole record, a whole block or
  * the field itself, is refused whatever it resolved beside, since the same value may have set the
- * provider too. A host-only field written as a literal key is checked as an authored layer is,
+ * provider too. A credential field written as a literal key is checked as an authored layer is,
  * against the layer's literal keys only: `base_url` passes only beside a literal
  * `provider: azure`.
  *
@@ -433,7 +432,7 @@ export class LayerFieldError extends YianRangeError {
  *
  * Messages read `<subject>.<field><callsite>: ...` for the first field at fault (a provider
  * block's problems name their key path), or `<subject><callsite>: ...` for a problem of the layer
- * as a whole, and never echo a value. A host-only field or `_connection` is refused first
+ * as a whole, and never echo a value. A credential field or `_connection` is refused first
  * (`refusedResolvedField`).
  *
  * @param layer The resolved layer.
@@ -509,60 +508,32 @@ export function fieldWhere(subject: string, field: ValuePath): string {
 }
 
 /**
- * Return the config one model call uses: `canonical` with the host's secrets joined.
- *
- * The host key and header values are joined only when `canonical` is marked for the host key
- * (`HOST_KEY_MARKER`). The result is for that call alone; it is never stored or recorded.
- *
- * @param canonical A resolved config with no secrets.
- * @param credentials The run's host key and header values.
- * @returns A new config.
- */
-export function invocationConfig(
-  canonical: Readonly<Record<string, unknown>>,
-  credentials: HostConnection | null,
-): AgentConfig {
-  const config = structuredClone(canonical) as AgentConfig;
-  if (config[HOST_KEY_MARKER] === true && credentials !== null) {
-    if (credentials.apiKey !== null) config["api_key"] = credentials.apiKey;
-    const headers = credentials.headers;
-    if (headers !== null && Object.keys(headers).length > 0) config["headers"] = { ...headers };
-  }
-  return config;
-}
-
-/**
- * Resolve and check a call-time agent's config; return it with no secrets.
+ * Resolve and check a call-time agent's config.
  *
  * The node and own-flow layers resolve against `pool` and are each checked as an authored layer
  * is. They merge over the recorded base, the defaults and saved models of the recorded selection
- * fill the gaps, and the selection binds the connection: an agent of the host key's provider is
- * marked for it with the host's base_url and nonsecret settings, as run start marks a static
- * agent. The result has the shape of a `RunStarted` map entry. It is then checked as the model
- * call would check it, with the host's secrets joined only when it is marked.
+ * fill the gaps, and the selection binds the connection. The result has the shape of a
+ * `RunStarted` map entry. It is then checked as the model call would check it.
  *
  * @param template The agent's reserved `__llm_config` binding.
  * @param pool The pool its values read.
  * @param callTime What run start fixed for the agent.
  * @param options.label The authored site of a synthesized agent's `llm_config`, named instead of
  *   its path.
- * @param options.credentials The run's host key and header values.
  * @param options.declared As `resolveLayers` takes it.
- * @returns The canonical config: no key or header value.
+ * @returns The canonical config.
  * @throws {BindingError} A value breaks its tag (`binding.type`) or fails to resolve (its own
  *   code), or the resolved config is refused (`contract.input`). The message names the field,
  *   under `node '<path>' llm_config` or the label, and the origin is that field's authored site
  *   when known.
- * @throws {AuthError} The config is marked for the host key, but the run holds no key, or header
- *   names other than those run start recorded.
  */
 export function callTimeConfig(
   template: Binding,
   pool: VariablePool,
   callTime: CallTimeLLM,
-  options: { label: string | null; credentials: HostConnection | null; declared?: DeclaredTypes | null },
+  options: { label: string | null; declared?: DeclaredTypes | null },
 ): AgentConfig {
-  const { label, credentials, declared = null } = options;
+  const { label, declared = null } = options;
   const path = callTime.path;
   const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
   const site = label || `node ${reprText(path)} llm_config`;
@@ -588,31 +559,27 @@ export function callTimeConfig(
       throw refused(error.message, fieldOrigin(template, [part, ...error.field]));
     }
   }
-  const selection = callTime.selection;
-  const snapshot = selection.snapshot;
+  const { selection } = callTime;
   let canonical: AgentConfig;
   try {
     const config = resolveAgentConfig(mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, callTime.base)), {
-      defaults: snapshot.defaults,
-      providerModels: snapshot.providerModels,
-      strayModel: snapshot.strayModel,
+      defaults: selection.defaults,
+      providerModels: selection.providerModels,
+      strayModel: selection.strayModel,
       path,
       label,
     });
-    canonical = selection.bind(config);
+    canonical = selection.bindOne(config);
     requireConcreteSelection(canonical, { path, label });
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
     throw refused(error.message, null);
   }
-  const probe = invocationConfig(canonical, credentials);
   try {
-    checkModelConfig(probe);
+    checkModelConfig(canonical);
   } catch (error) {
-    // An `AuthError` (the host key or a header missing) propagates: it is the host's to fix by
-    // resuming with the key, not a failure of this node.
     if (!(error instanceof RangeError)) throw error;
-    const block = refusedBlock(probe);
+    const block = refusedBlock(canonical);
     const origin = block
       ? (fieldOrigin(template, ["node", block.slice(1)]) ?? fieldOrigin(template, ["flow", block.slice(1)]))
       : null;
@@ -649,11 +616,11 @@ function refusal(written: unknown, resolved: Readonly<Record<string, unknown>>):
   if (Object.hasOwn(resolved, "_connection")) return [["_connection"], "internal to recorded runs"];
   const literal = literalFields(written);
   for (const field of Object.keys(resolved)) {
-    if (hostOnlyFieldError({ [field]: null }) === null) continue;
-    if (literal === null || !Object.hasOwn(literal, field)) return [[field], HOST_ONLY_FROM_VALUE];
+    if (credentialFieldError({ [field]: null }) === null) continue;
+    if (literal === null || !Object.hasOwn(literal, field)) return [[field], CREDENTIAL_FROM_VALUE];
   }
-  const hostOnly = hostOnlyFieldError(literal ?? {});
-  return hostOnly === null ? null : [[], hostOnly[1]];
+  const credential = credentialFieldError(literal ?? {});
+  return credential === null ? null : [[], credential[1]];
 }
 
 /**

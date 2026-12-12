@@ -57,9 +57,7 @@ import { itemDeclaredType, localTypes, nodeOutputType } from "./compile/declared
 import { buildGrow } from "./compile/expand.ts";
 import {
   applyEffectiveLlmMap,
-  bindHostCredentials,
   callTimeSelection,
-  hostKeyProviders,
   inFlightLlmConfigs,
   knownCallTimeProviders,
   resolveRunLlm,
@@ -107,23 +105,20 @@ import {
 } from "./events.ts";
 import { ExpressionError } from "./expr/expressions.ts";
 import { checkTemplateCalls } from "./expr/template.ts";
-import { LLMConfig, popHostCredentials } from "./llm_clients/config.ts";
+import { credentialFieldError } from "./llm_clients/config.ts";
 import {
   type AgentConfig,
   blockProblem,
   checkModelConfig,
   type ConnectionSnapshot,
   connectionSnapshot,
-  HEADER_NAMES_KEY,
-  HOST_KEY_MARKER,
-  headerNameDiff,
   legacyConnectionConfig,
   legacyConnectionMap,
   refusedBlock,
   type SelectionRecord,
   splitModelConfig,
+  usedHostKey,
 } from "./llm_clients/connection.ts";
-import { validateHeaders } from "./llm_clients/connection_settings.ts";
 import { defaultModelAccess, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
@@ -558,8 +553,6 @@ interface IdleRun {
   readonly flow: ComposedFlow;
   /** The code-built flow the run was given, or `null` for one recompiled from its recorded files. */
   readonly hostFlow: ComposedFlow | null;
-  readonly apiKey: string | null;
-  readonly headers: Readonly<Record<string, string>> | null;
   /** The log's first record, its `run_started`, so a call that reuses the entry needn't read it. */
   readonly first: RecordEnvelope;
   /** The seq of the log's last record when the run was left. */
@@ -991,17 +984,13 @@ async function liveOrHold<T>(
 
 /**
  * Return `idle` when the log is the same file, ends where it left it, and this call would rebuild
- * the same state; else `null`. Credentials matter only when given: `advance` always gives them,
- * and a delivery, which calls no model, only when its caller does.
+ * the same state (with `hostFlow`, the code-built flow it was given, or `null`); else `null`.
  */
 function reusable(
   idle: IdleRun | null,
   authority: JsonlRunLog,
   key: string,
-  want: {
-    hostFlow: ComposedFlow | null;
-    credentials?: { apiKey: string | null; headers: Readonly<Record<string, string>> | null };
-  },
+  hostFlow: ComposedFlow | null,
 ): IdleRun | null {
   if (idle === null) return null;
   const stat = statSync(key, { bigint: true });
@@ -1009,20 +998,7 @@ function reusable(
   if (idle.size !== stat.size || idle.dev !== stat.dev || idle.ino !== stat.ino || idle.mtimeNs !== stat.mtimeNs) {
     return null;
   }
-  if (idle.hostFlow !== want.hostFlow) return null;
-  const credentials = want.credentials;
-  if (
-    credentials !== undefined &&
-    (idle.apiKey !== credentials.apiKey || !sameHeaders(idle.headers, credentials.headers))
-  ) {
-    return null;
-  }
-  return idle;
-}
-
-/** Whether two header maps hold the same names and values. */
-function sameHeaders(a: Readonly<Record<string, string>> | null, b: Readonly<Record<string, string>> | null): boolean {
-  return logJson(a ?? {}) === logJson(b ?? {});
+  return idle.hostFlow === hostFlow ? idle : null;
 }
 
 /** The idle entry for a waiting `state`, read while the lock is held; `null` for any other state. */
@@ -1031,7 +1007,7 @@ function idleRun(
   flow: ComposedFlow,
   key: string,
   authority: JsonlRunLog,
-  keep: Pick<IdleRun, "hostFlow" | "apiKey" | "headers">,
+  hostFlow: ComposedFlow | null,
 ): IdleRun | null {
   if (state.result !== null || state.waits.waiting.size === 0) return null;
   const stat = statSync(key, { bigint: true });
@@ -1039,7 +1015,7 @@ function idleRun(
     kind: "idle",
     state,
     flow,
-    ...keep,
+    hostFlow,
     first: authority.first()!,
     lastSeq: authority.nextSequence - 1,
     size: stat.size,
@@ -1154,10 +1130,10 @@ export interface RunFlowOptions {
   live?: LiveChannel | null;
   /**
    * The per-run outer model configuration layer, taken through host intake (`{max_tokens: 1000}`
-   * holds the int `1000n`). Its `api_key` goes only to the agents of its `provider`, with its
-   * `base_url`, `organization`, `project` and `headers`. The key and the header values are never
-   * recorded; `base_url`, `organization`, `project` and the header names are, on the agents that
-   * use the key. A key no agent uses is dropped with its headers.
+   * holds the int `1000n`) and recorded. It takes no credential: a provider's key, organization,
+   * project and headers come from its saved login (`yian auth`) or its variables in `env`, so
+   * `api_key`, `organization`, `project`, `headers`, and a `base_url` without `provider: "azure"`,
+   * are refused.
    */
   llmConfig?: Readonly<Record<string, unknown>> | null;
   /**
@@ -1263,10 +1239,10 @@ export interface BackgroundRunOptions {
  *   its input's; a memory grant's input is also a host tool or group of the run, or its tool
  *   shows under a name the node's host grants show; an AGENT grants a tool, group or
  *   skill this run lacks; a TOOL node names a tool this run lacks, or its inputs or output can't
- *   fit that tool's types; `llmConfig` or an agent's resolved model config is invalid, an agent
- *   has no provider or model, or `llmConfig.api_key` has no `provider`; or the identity, worker
- *   count or prepared start state breaks its contract; or a `tools` server was opened by, or
- *   given to, another run in progress. A message never echoes the key.
+ *   fit that tool's types; `llmConfig` or an agent's resolved model config is invalid or
+ *   `llmConfig` sets a credential field, or an agent has no provider or model; or the identity,
+ *   worker count or prepared start state breaks its contract; or a `tools` server was opened by,
+ *   or given to, another run in progress; or a removed option is given.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
  * @throws AuthError when the credential store can't be read.
@@ -1320,6 +1296,8 @@ function checkStartOptions(options: RunFlowOptions): void {
   if (Object.hasOwn(options, "parent")) {
     throw new YianRangeError("parent was removed: a run log describes one run; keep links between runs in your host");
   }
+  const credential = credentialFieldError(options.llmConfig);
+  if (credential !== null) throw new YianRangeError(credential[1]);
   const { runId = null, numWorkers } = options;
   if (runId !== null) validatedRunId(runId);
   if (numWorkers !== undefined) requireWorkerCount(numWorkers);
@@ -1333,12 +1311,33 @@ type DriveOptions = Pick<
 >;
 
 /**
- * Refuse, by name, an option yian removed: `learnable` (learning) and, unless `takesMemory` (a
- * resume, which binds its run's memories again), `memory` (memories are flow inputs now).
+ * Refuse, by name, the credentials a host used to pass to a call on a run. They count whatever
+ * their value, `undefined`, `null` or inherited too: ignored, the run could use another key than
+ * the host meant.
  *
- * @throws RangeError when `options` holds either.
+ * @throws RangeError when `options` holds `apiKey` or `headers`.
+ */
+function refuseCredentials(options: object): void {
+  if ("apiKey" in options) {
+    throw new YianRangeError(
+      "apiKey was removed: save the key with `yian auth`, or set the provider's key variable (such as " +
+        "OPENAI_API_KEY) in env",
+    );
+  }
+  if ("headers" in options) {
+    throw new YianRangeError("headers was removed: save them with the provider's login by `yian auth`");
+  }
+}
+
+/**
+ * Refuse, by name, an option yian removed: `apiKey` and `headers` (`refuseCredentials`),
+ * `learnable` (learning) and, unless `takesMemory` (a resume, which binds its run's memories
+ * again), `memory` (memories are flow inputs now).
+ *
+ * @throws RangeError when `options` holds one.
  */
 function refuseRemovedOptions(options: object, takesMemory = false): void {
+  refuseCredentials(options);
   if (Object.hasOwn(options, "learnable")) {
     throw new YianRangeError("learnable was removed: yian no longer learns from runs; drop the option");
   }
@@ -1611,114 +1610,9 @@ type CallTimeLlm = {
 };
 
 /**
- * Return whether a run's recorded agents may use the host key: a static agent is marked for it, or
- * the call-time agents' selection names its provider.
- *
- * @param effective The recorded effective model map, keyed by static agent path.
- * @param callTime The recorded `RunStarted.call_time_llm`, or `null`.
- */
-function usesHostKey(
-  effective: Readonly<Record<string, Readonly<AgentConfig>>>,
-  callTime: Readonly<CallTimeLlm> | null,
-): boolean {
-  return hostKeyProviders(effective).size > 0 || (callTime !== null && callTime.selection.host !== null);
-}
-
-/**
- * Return the host key the call-time agents' selection names, for a resume check.
- *
- * A call-time agent that has not started may still resolve to that key's provider, so a resume
- * that can't supply the key is refused up front, as for a marked agent.
- *
- * @param callTime The recorded `RunStarted.call_time_llm`, or `null`.
- * @returns `{provider, header_names}` (header names only when recorded), or `null` when the
- *   selection names no host key.
- */
-function selectionHost(callTime: Readonly<CallTimeLlm> | null): Record<string, unknown> | null {
-  const host = callTime === null ? null : callTime.selection.host;
-  if (host === null) return null;
-  const selected: Record<string, unknown> = { provider: host["provider"] };
-  const names = host["header_names"] as readonly string[] | undefined;
-  if (names !== undefined && names.length > 0) selected["header_names"] = [...names];
-  return selected;
-}
-
-/**
- * Check that the host's headers have the names recorded for its key's agents; names compare
- * without case, as HTTP compares them.
- *
- * @param effective The recorded effective model map, keyed by static agent path.
- * @param headers The headers given for the host key; `null` gives none.
- * @param callTime The recorded `RunStarted.call_time_llm`; the header names its selection records
- *   for the host key are expected too.
- * @throws RangeError when the names differ; the message names the missing and unrecorded header
- *   names, never a value.
- */
-function checkHostHeaderNames(
-  effective: Readonly<Record<string, Readonly<AgentConfig>>>,
-  headers: Readonly<Record<string, unknown>> | null,
-  callTime: Readonly<CallTimeLlm> | null,
-): void {
-  const expected: string[] = [];
-  for (const config of Object.values(effective)) {
-    if (config[HOST_KEY_MARKER] === true) expected.push(...((config[HEADER_NAMES_KEY] as string[] | undefined) ?? []));
-  }
-  const host = callTime === null ? null : callTime.selection.host;
-  if (host !== null) expected.push(...((host["header_names"] as string[] | undefined) ?? []));
-  const diff = headerNameDiff(expected, Object.keys(headers ?? {}));
-  if (diff !== null) {
-    throw new YianRangeError(`headers must have the header names this run recorded for its host key: ${diff}`);
-  }
-}
-
-/**
- * Return the error refusing a resume that wasn't given the host key a run's agents use: it names
- * the key's providers and the call that passes it again, headers included when the key came with
- * some.
- *
- * @param effective The recorded effective model map, keyed by static agent path.
- * @param callTime The recorded `RunStarted.call_time_llm`, or `null`.
- */
-function hostKeyNotGiven(
-  effective: Readonly<Record<string, Readonly<AgentConfig>>>,
-  callTime: Readonly<CallTimeLlm> | null,
-): RangeError {
-  const providers = hostKeyProviders(effective);
-  const host = selectionHost(callTime);
-  if (host !== null) providers.add(String(host["provider"]));
-  const names = Object.values(effective).flatMap((config) =>
-    config[HOST_KEY_MARKER] === true ? ((config[HEADER_NAMES_KEY] as string[] | undefined) ?? []) : [],
-  );
-  if (host?.["header_names"] !== undefined) names.push(...(host["header_names"] as string[]));
-  const given = names.length > 0 ? "apiKey, headers" : "apiKey";
-  return new YianRangeError(
-    `this run's ${[...providers].sort(compareCodeUnits).join(", ")} API key came from the host's ` +
-      `llmConfig.api_key and is not recorded; pass it again: advance({ log, ${given} })`,
-  );
-}
-
-/** Validate a host key without echoing it in errors. */
-function secretKey(raw: string): string {
-  return new LLMConfig({ api_key: raw }).apiKey!;
-}
-
-/** Validate a host key and the headers sent with it, without echoing a value; a missing one is `null`. */
-function hostCredentials(
-  apiKey: string | null | undefined,
-  headers: Readonly<Record<string, string>> | null | undefined,
-): { apiKey: string | null; headers: Record<string, string> | null } {
-  return {
-    apiKey: apiKey == null ? null : secretKey(apiKey),
-    headers: headers == null ? null : validateHeaders(headers, null),
-  };
-}
-
-/**
  * Reject any agent config its model call would reject, before the run starts.
  *
  * @param effectiveLlm The effective model map, keyed by static agent path.
- * @param apiKey The host key, supplied to each config marked for it.
- * @param headers The header values sent with the host key, supplied beside it.
  * @param labels The authored site of each synthesized agent's `llm_config`, keyed by static agent
  *   path; a message names it instead of the path.
  * @param located The `llm_config` subject of each agent whose layers carry values
@@ -1729,27 +1623,17 @@ function hostCredentials(
  */
 function checkEffectiveLlm(
   effectiveLlm: Readonly<Record<string, Readonly<AgentConfig>>>,
-  apiKey: string | null,
-  headers: Readonly<Record<string, string>> | null,
   labels: ReadonlyMap<string, string>,
   located: ReadonlyMap<string, string> | null = null,
 ): void {
   for (const [path, config] of Object.entries(effectiveLlm)) {
-    // The host key and header values stay out of the map; supply them where the marker expects
-    // them.
-    let probe = config;
-    if (HOST_KEY_MARKER in config) {
-      const supplied: AgentConfig = { ...config, api_key: apiKey };
-      if (headers !== null && Object.keys(headers).length > 0) supplied["headers"] = headers;
-      probe = supplied;
-    }
     try {
-      checkModelConfig(probe);
+      checkModelConfig(config);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       const subject = located?.get(path);
       if (subject !== undefined) {
-        throw new YianRangeError(blockProblem(subject, refusedBlock(probe).slice(1), error.message), { cause: error });
+        throw new YianRangeError(blockProblem(subject, refusedBlock(config).slice(1), error.message), { cause: error });
       }
       const where = labels.get(path) ?? `Agent ${reprText(path)}`;
       throw new YianRangeError(`${where}: ${error.message}`, { cause: error });
@@ -1810,7 +1694,7 @@ export function runStartInputs(
  *
  * @param compiled The run's private flow copy; its agents get their effective configs.
  * @param coerced The supplied inputs, already coerced at the run boundary.
- * @param llmConfig The host layer, without the host key and its settings.
+ * @param llmConfig The host layer.
  * @param snapshot The one selection snapshot that determines every agent's defaults.
  * @returns The resolved configurations, before any connection is bound.
  * @throws RangeError as `resolveRunLlm` throws it.
@@ -1879,47 +1763,24 @@ async function startRun(
     // the authority for required/default handling and contract validation.
     const coerced = boundaryInputs(flow.input, inputs);
 
-    // The key stays out of the cascade so RunStarted never records it. Its base_url and connection
-    // settings stay out too, so no authored layer can pair the key with another. Host intake makes
-    // the copy they are taken from, with an integral number as an int.
+    // With an integral number as an int.
     const runLlmConfig = fromHost(options.llmConfig ?? {}, "llm_config");
     if (!isRecord(runLlmConfig)) throw new YianTypeError("llmConfig must be a record or null");
-    const host = popHostCredentials(runLlmConfig);
-    let apiKey = host.apiKey;
-    let headers = host.headers;
-    // The idle entry keeps the given credentials, as `advance`'s does, before a flow that sends no
-    // host key drops them below: a later call passing the same ones then reuses it.
-    const credentials = { apiKey, headers };
 
     // One selection snapshot determines every static agent before RunStarted, and what each agent
     // resolved only when it runs binds from.
     const snapshot = connectionSnapshot({ env });
-    const hostKeyProvider = apiKey === null ? null : (runLlmConfig["provider"] as string);
     const runLlm = runStartLlm(privateFlow, coerced, runLlmConfig, snapshot);
-    const effectiveLlm = snapshot.bind(runLlm.effective, {
-      hostKeyProvider,
-      hostBaseUrl: host.baseUrl,
-      hostSettings: host,
-    });
+    const effectiveLlm = snapshot.bind(runLlm.effective);
     // Each call-time agent's provider when run start already knows it: it limits the recorded
     // selection.
     const known = knownCallTimeProviders(privateFlow, runLlm.callTime, snapshot.defaults);
     let callTimeLlm: CallTimeLlm | null = null;
     if (Object.keys(runLlm.callTime).length > 0) {
-      callTimeLlm = {
-        selection: callTimeSelection(snapshot, { known, hostKeyProvider, hostBaseUrl: host.baseUrl, hostSettings: host }),
-        agents: runLlm.callTime,
-      };
+      callTimeLlm = { selection: callTimeSelection(snapshot, known), agents: runLlm.callTime };
     }
     applyEffectiveLlmMap(privateFlow, effectiveLlm, callTimeLlm);
-    // A key that neither marks an agent nor is in the call-time agents' selection has nothing to
-    // authenticate, so the run keeps neither it nor its headers.
-    if (apiKey !== null && !usesHostKey(effectiveLlm, callTimeLlm)) {
-      apiKey = null;
-      headers = null;
-    }
-    if (apiKey !== null) bindHostCredentials(privateFlow, apiKey, headers);
-    checkEffectiveLlm(effectiveLlm, apiKey, headers, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow));
+    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow));
 
     // Last before the log: a memory read now is each memory's recall for the whole run.
     memories = await RunMemories.open(memoryBindings(flow.input, inputs), {
@@ -1976,8 +1837,8 @@ async function startRun(
       runHold = hold(key, null);
       const opened = authority as JsonlRunLog;
       const hostFlow = flow.source === null ? flow : null;
-      keep = () => idleRun(state, flow, key, opened, { hostFlow, ...credentials });
-      const delivery = { env, flow: hostFlow, ...credentials };
+      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      const delivery = { env, flow: hostFlow };
       // Once the run start is committed: the owner reads the run's id and recorded limits.
       segment = () => segmentBackground(state, key, { log: log!, delivery, scheduler, options: options.background ?? null });
     }
@@ -2180,12 +2041,11 @@ function recordedSkills(flow: CompiledFlow, skills: ReadonlyMap<string, Skill> |
  * @internal A check of the recorded model configs before a resume appends anything (the CLI's
  * credential check). It gets a copy of the recorded effective map plus each started call-time
  * agent's recorded config keyed by its node id (old OpenAI records adapted to their legacy
- * connection), and as `callTimeHost` the host key the call-time agents' selection names. A throw,
- * or a rejection of the promise it returns, stops the resume and appends nothing.
+ * connection). A throw, or a rejection of the promise it returns, stops the resume and appends
+ * nothing.
  */
 export type LlmConfigsCheck = (
   configs: Record<string, AgentConfig>,
-  options: { callTimeHost: Record<string, unknown> | null },
 ) => unknown;
 
 /** The options of one `advance` call. */
@@ -2238,18 +2098,6 @@ export interface AdvanceOptions {
    * granted one with its recorded description and instructions.
    */
   skills?: ReadonlyMap<string, Skill> | null;
-  /**
-   * The provider key of a run started with `llmConfig.api_key`, for the agents the log marks for it
-   * (and a call-time agent resolving to its provider); never recorded, so an unfinished run that
-   * uses it can't resume without it. A log that marks no agent ignores it.
-   */
-  apiKey?: string | null;
-  /**
-   * The header values a run started with `llmConfig.headers` sent with its key; their names must
-   * be the recorded ones, compared without case. Never recorded; a log that marks no agent ignores
-   * them.
-   */
-  headers?: Readonly<Record<string, string>> | null;
   /** The host's app object a tool receives as `ctx.context`; the log doesn't hold it. */
   context?: unknown;
   /** As `runFlow`'s, for this segment's calls; the log doesn't hold it. */
@@ -2320,7 +2168,7 @@ export interface AdvanceOptions {
  *
  * When the run ends waiting, the log's lock is released and its state stays in an in-process
  * registry keyed by the log's real path, so a later `advance` (or delivery) in this process reuses
- * it while the log is the file it left, with the same code-built flow and credentials.
+ * it while the log is the file it left, with the same code-built flow.
  * An `advance` of a run this process's engine is moving (its loop running) rejects with
  * `RunBusyError`; one of a run another call is setting up, or closing after its loop ended, waits
  * for it.
@@ -2337,25 +2185,22 @@ export interface AdvanceOptions {
  * @throws ExpressionError as `runFlow`, for an unfinished run.
  * @throws RangeError when the log's prefix is invalid, the run's flow was built in code and no
  *   `flow` was passed, or its flow files were recorded and one was, `codeRoot` isn't the recorded
- *   code root, the flow fingerprint differs, the worker count is negative, `apiKey` or `headers`
- *   is refused or their header names aren't the recorded ones (the message never echoes a value),
- *   a recorded agent config has an invalid field, or, for an unfinished run, its agents use the
- *   host key and `apiKey` isn't given (before anything is appended), a tool or skill check of
- *   `runFlow` fails, a granted tool's spec, a granted tool module's tool's spec or a skill's text
- *   differs from the recorded one (`resume refused: tools.<name> description differs from the
- *   recorded one`, `resume refused: tool_modules.<key>.<name> ...`), a `tools` server
- *   was opened by, or given to, another run in progress, or a started call-time agent resolves to another config
- *   than the one it recorded (`node '<path>' llm_config: recorded config differs from the
- *   recomputed one; ...`), before its model call. Also when `learnable`, a removed option, is
- *   given; when `memory` names an input that isn't a memory input, or gives an instance to one
- *   recorded null (checked for any run, finished or not); or, for an unfinished run, a memory it
- *   recorded isn't bound or isn't at its location, or differs from the recorded one. Also, before
- *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook
- *   checked) advanced without a hook: `run log <log> is gated: a host checked its tool calls with
- *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
- * @throws AuthError when a call-time agent resolves to the provider of the run's host key and
- *   `apiKey` (or a recorded header) wasn't given, before its model call, or the credential store
- *   can't be read.
+ *   code root, the flow fingerprint differs, the worker count is negative, a recorded agent config
+ *   has an invalid field, or, for an unfinished run, its agents used a key its host passed (before
+ *   anything is appended), a tool or skill check of `runFlow` fails, a granted tool's spec, a
+ *   granted tool module's tool's spec or a skill's text differs from the recorded one (`resume
+ *   refused: tools.<name> description differs from the recorded one`, `resume refused:
+ *   tool_modules.<key>.<name> ...`), a `tools` server was opened by, or given to, another run in
+ *   progress, or a started call-time agent resolves to another config than the one it recorded
+ *   (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`), before its
+ *   model call. Also when a removed option (`apiKey`, `headers`, `learnable`) is given; when
+ *   `memory` names an input that isn't a memory input, or gives an instance to one recorded null
+ *   (checked for any run, finished or not); or, for an unfinished run, a memory it recorded isn't
+ *   bound or isn't at its location, or differs from the recorded one. Also, before anything opens
+ *   or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked) advanced
+ *   without a hook: `run log <log> is gated: a host checked its tool calls with beforeToolCall;
+ *   resume it with one (advance({ log, beforeToolCall }))`.
+ * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
  * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
@@ -2380,7 +2225,6 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       throw new YianTypeError("advance's flow must be a ComposedFlow or null");
     }
     const split = checkDriveOptions(options, true);
-    let { apiKey, headers } = hostCredentials(options.apiKey, options.headers);
     // The absolute path is taken once, so a later directory change can't move the log.
     const locator = resolve(log);
     // The registry's key: the file itself, however the path names it (throws ENOENT when missing).
@@ -2410,24 +2254,14 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Values like AGENT_RETRIES change the loaded flow, so they are checked before it loads.
       checkRecorded(start.defaults);
       checkCodeRoot(log, start, root);
-      const credentials = { apiKey, headers };
-      const kept = reusable(runHold.idle, authority, key, { hostFlow, credentials });
+      const kept = reusable(runHold.idle, authority, key, hostFlow);
       const flow = kept?.flow ?? (await resumedFlow(log, start, hostFlow));
-      const state = kept?.state ?? replayRunLog(flow, authority, credentials);
+      const state = kept?.state ?? replayRunLog(flow, authority);
       settingUp = state;
-      // The caller's credentials, which the replay used, before a flow that sends no host key
-      // drops them below: a later call passing the same ones then reuses the entry.
-      keep = () => idleRun(state, flow, key, opened, { hostFlow, ...credentials });
+      keep = () => idleRun(state, flow, key, opened, hostFlow);
       // Checked before any early return, so a bad binding is never silently ignored.
       const recordedMemories = startMemories(flow.input, state);
       const memoryBound = resumeBindings(flow.input, options.memory ?? null, recordedMemories);
-      const callTime = state.callTimeLlm as CallTimeLlm | null;
-      if (!usesHostKey(state.effectiveLlmByStaticPath, callTime)) {
-        apiKey = null;
-        headers = null;
-      } else if (apiKey !== null || headers !== null) {
-        checkHostHeaderNames(state.effectiveLlmByStaticPath, headers, callTime);
-      }
       // A finished run opens no tools. Another process may have ended it: the calls it ran here stop.
       if (state.result !== null) {
         BACKGROUND.ownerOf(key)?.sawState(state.background, state.waits);
@@ -2447,7 +2281,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       const crashed =
         state.inFlight.size > 0 || state.lastStopSequence !== null || state.waits.lastFrontier !== "run_waiting";
       const forced = crashed || numWorkers !== state.numWorkers;
-      const delivery = { env, flow: hostFlow, ...credentials };
+      const delivery = { env, flow: hostFlow };
       const background = segmentBackground(state, key, { log, delivery, scheduler, options: options.background ?? null });
       // The background calls no live owner minds, which the reconcile below takes up.
       const loose = background?.owner.loose(state.background) ?? [];
@@ -2463,6 +2297,8 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
       // A started call-time agent resumes with the config it recorded; one not yet started is
       // checked when it resolves.
+      const callTime = state.callTimeLlm as CallTimeLlm | null;
+      if (callTime !== null && callTime.selection.host !== null) throw new YianRangeError(HOST_KEY_RUN);
       const inFlight = inFlightLlmConfigs(state.flow.nodes, state.nodeSteps);
       const recordedLlm = { ...state.effectiveLlmByStaticPath, ...inFlight };
       checkRecordedLlmFields(
@@ -2471,11 +2307,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         staticPathKeys(Object.keys(inFlight)),
       );
       if (options.checkLlmConfigs != null) {
-        await options.checkLlmConfigs(legacyConnectionMap(recordedLlm), { callTimeHost: selectionHost(callTime) });
-      }
-      // A resume without the key would fail its agent for good, so it is refused before any append.
-      if (apiKey === null && usesHostKey(state.effectiveLlmByStaticPath, callTime)) {
-        throw hostKeyNotGiven(state.effectiveLlmByStaticPath, callTime);
+        await options.checkLlmConfigs(legacyConnectionMap(recordedLlm));
       }
       // Skills need no server, so a changed one is refused before any server starts.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
@@ -2738,8 +2570,8 @@ function checkRecordedToolGroups(
 }
 
 /**
- * The options of a host call on a run log. A live delivery ignores them, except `by`, `codeRoot`'s
- * check and the checks of `apiKey` and `headers`.
+ * The options of a host call on a run log. A live delivery ignores them, except `by` and
+ * `codeRoot`'s check.
  */
 export interface DeliveryOptions {
   /**
@@ -2762,15 +2594,6 @@ export interface DeliveryOptions {
   codeRoot?: string | null;
   /** The flow of a run built in code (`RunStarted` recorded no flow files), as `advance`'s. */
   flow?: ComposedFlow | null;
-  /**
-   * As `advance`'s, never recorded. A delivery calls no model, but the waiting state it leaves for
-   * the next `advance` holds them: pass the ones that `advance` will, and it reuses that state
-   * instead of replaying the log. With both `null` (the default), the call reuses this process's
-   * state whatever credentials it holds, and keeps them.
-   */
-  apiKey?: string | null;
-  /** As `advance`'s, never recorded; sent with `apiKey`, as above. */
-  headers?: Readonly<Record<string, string>> | null;
 }
 
 /** The options of `send`: `DeliveryOptions`, and the send's idempotency key. */
@@ -2803,6 +2626,7 @@ interface Delivered {
  * sees the state just before the delivery, synchronously, when there is one. `options.by` is
  * checked first and goes with `op`, and to `fromRecords`.
  *
+ * @throws RangeError when `options` holds `apiKey` or `headers` (`refuseCredentials`).
  * @throws TypeError, RangeError when `options.by` isn't an author or null (`validatedBy`).
  */
 async function deliverTo(
@@ -2812,16 +2636,16 @@ async function deliverTo(
   before: (state: RunState) => void = () => {},
   fromRecords: ((authority: JsonlRunLog, by: Author | null) => Delivered) | null = null,
 ): Promise<Delivered> {
+  refuseCredentials(options);
   const by = validatedBy(options.by, "a host call's by");
   const op: DeliveryOp = { ...bare, by };
   const env = options.env ?? processEnv;
   return withEnv(env, async () => {
     current();
-    const { flow: hostFlow = null, apiKey = null, headers = null } = options;
+    const { flow: hostFlow = null } = options;
     if (hostFlow !== null && !(hostFlow instanceof ComposedFlow)) {
       throw new YianTypeError("a host call's flow must be a ComposedFlow or null");
     }
-    const given = apiKey === null && headers === null ? null : hostCredentials(apiKey, headers);
     // The absolute path is taken once, so a later directory change can't move the log.
     const locator = resolve(log);
     // The registry's key: the file itself, however the path names it (throws ENOENT when missing).
@@ -2850,8 +2674,7 @@ async function deliverTo(
       const opened = authority;
       const start = startRecord(authority.first());
       checkRecorded(start.defaults);
-      const want = given === null ? { hostFlow } : { hostFlow, credentials: given };
-      const kept = reusable(runHold.idle, authority, key, want);
+      const kept = reusable(runHold.idle, authority, key, hostFlow);
       if (kept === null && fromRecords !== null) {
         const delivered = fromRecords(opened, by);
         appended = delivered.record !== null;
@@ -2860,10 +2683,9 @@ async function deliverTo(
         return delivered;
       }
       const flow = kept?.flow ?? (await resumedFlow(log, start, hostFlow));
-      const state = kept?.state ?? replayRunLog(flow, authority, given ?? {});
+      const state = kept?.state ?? replayRunLog(flow, authority);
       // Set before preparing: a refused delivery changes nothing, so the state stays reusable.
-      const credentials = given ?? { apiKey: kept?.apiKey ?? null, headers: kept?.headers ?? null };
-      keep = () => idleRun(state, flow, key, opened, { hostFlow, ...credentials });
+      keep = () => idleRun(state, flow, key, opened, hostFlow);
       before(state);
       const prepared = prepareDelivery(state, op);
       if (prepared === null) return { seq: null, events: [], record: null };
@@ -2897,8 +2719,7 @@ async function deliverTo(
  * it next takes from the inbox.
  *
  * Through this process's engine when it is moving the run (the options are ignored then, though a
- * `codeRoot` other than the recorded one, or a refused `apiKey` or `headers`, is still refused);
- * else under the log's lock, taken without blocking, reusing the state of a waiting run this process left while the log is
+ * `codeRoot` other than the recorded one is still refused); else under the log's lock, taken without blocking, reusing the state of a waiting run this process left while the log is
  * unchanged, or compiling the recorded flow and replaying the log as `advance` does. A send doesn't move the run: `advance` does (or the live engine).
  *
  * @param log The run's JSONL log.
@@ -2917,8 +2738,8 @@ async function deliverTo(
  * @throws RunBusyError when another writer holds the log.
  * @throws RangeError when the log is empty or doesn't start with `RunStarted`, the run's flow was
  *   built in code and `options.flow` is missing (or was recorded and it is given),
- *   `options.codeRoot` isn't the recorded code root, or `options.apiKey` or `options.headers` is
- *   refused (the message never echoes a value).
+ *   `options.codeRoot` isn't the recorded code root, or a removed option (`apiKey`, `headers`) is
+ *   given.
  * @throws LoadError when the recorded flow no longer loads (a CODE file gone, or outside the
  *   recorded code root), before anything is appended.
  * @throws DefaultsMismatchError when the run recorded `YIAN_*` values that differ from `env`'s.
@@ -3172,7 +2993,7 @@ export async function withdraw(
  *   `not_started` when the log ends inside its run start.
  * @throws RunBusyError, DefaultsMismatchError and `ENOENT`, as `send`; RangeError when a field of
  *   `options.by` is empty, the log is empty or doesn't start with `RunStarted`, `options.codeRoot`
- *   isn't the recorded code root, or `options.apiKey` or `options.headers` is refused.
+ *   isn't the recorded code root, or a removed option (`apiKey`, `headers`) is given.
  */
 export async function cancel(log: string, options: DeliveryOptions = {}): Promise<readonly PendingCall[]> {
   let open: readonly PendingCall[] = [];
@@ -4038,7 +3859,7 @@ export interface AgentCallAttempt {
 export interface AgentCallRequest {
   /** The model the call reached, as its step records it. */
   readonly model: string;
-  /** The model config the call used, without the host's key, headers or connection. */
+  /** The model config the call used, without its connection. */
   readonly params: JsonObject;
   /** The system message's text; `null` without one. */
   readonly system: string | null;
@@ -4212,7 +4033,7 @@ function listedToolCalls(
  * it first starts, as the run bound it, and rendered with the skills and tool specs the run
  * recorded; the steps before the call give the history, steers and tool results its request
  * carried. The model config comes from `run_started` (or the call's `llm_config` step for a
- * call-time agent), without the host's key, headers or connection. The reply, tool results,
+ * call-time agent), without its connection. The reply, tool results,
  * attempts and usage are read from the steps as recorded.
  *
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
@@ -4227,10 +4048,6 @@ function listedToolCalls(
  *   they must be the ones the run recorded.
  * @param options.flow The flow, required when the run's flow was built in code, refused otherwise.
  * @param options.codeRoot As `foldRunLog`'s.
- * @param options.apiKey As `advance`'s: the host key a run started with `llmConfig.api_key` used.
- *   A call-time agent of such a run binds its config with it, and a structured call's model is
- *   built with it; it never reaches the view.
- * @param options.headers As `advance`'s: the header values sent with `apiKey`.
  * @param options.models Builds a structured call's model to read its plan off; never called
  *   (default `defaultModelAccess(env)`).
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
@@ -4238,11 +4055,7 @@ function listedToolCalls(
  * @returns The call's view.
  * @throws RangeError when the log has no model call `n` of `nodeId`, or the node's binding, which
  *   finished in the run, no longer does (the `BindingError` is its cause); `foldRunLog`'s errors.
- * @throws RangeError as `advance`'s, when `apiKey` or `headers` is refused, or `headers` differ
- *   from the header names a run that uses the host key recorded.
- * @throws AuthError when a call-time agent's run used a host key and `apiKey` isn't given, or
- *   `headers` lack the names it recorded.
- * @throws RangeError when `learnable` or `memory`, a removed option, is given.
+ * @throws RangeError when `apiKey`, `headers`, `learnable` or `memory`, a removed option, is given.
  *
  * @example
  * const [first] = agentCalls(log);
@@ -4256,8 +4069,6 @@ export async function agentCall(
     env?: Env | null;
     flow?: ComposedFlow | null;
     codeRoot?: string | null;
-    apiKey?: string | null;
-    headers?: Readonly<Record<string, string>> | null;
     models?: ModelAccess | null;
     maxLineBytes?: number | null;
   } = {},
@@ -4265,7 +4076,6 @@ export async function agentCall(
   refuseRemovedOptions(options);
   const { nodeId, n } = call;
   const missing = () => new YianRangeError(`run log ${log} has no model call ${n} of node ${reprText(nodeId)}`);
-  const { apiKey, headers } = hostCredentials(options.apiKey, options.headers);
   const env = options.env ?? processEnv;
   const root = resolvedRoot(options.codeRoot);
   const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
@@ -4285,8 +4095,6 @@ export async function agentCall(
   let inputs: Record<string, unknown> | null = null;
   const state = withEnv(env, () =>
     replayRunLog(flow, MemoryRunLog.fromRecords(entries.slice(0, end + 1).map((entry) => entry.envelope)), {
-      apiKey,
-      headers,
       onPrepared: ({ record }, state) => {
         if (!(record instanceof NodeStartedRecord) || record.nodeId !== nodeId || node !== null) return;
         node = state.flow.nodes.get(nodeId)!;
@@ -4304,10 +4112,6 @@ export async function agentCall(
       },
     }),
   );
-  const callTime = state.callTimeLlm as CallTimeLlm | null;
-  if ((apiKey !== null || headers !== null) && usesHostKey(state.effectiveLlmByStaticPath, callTime)) {
-    checkHostHeaderNames(state.effectiveLlmByStaticPath, headers, callTime);
-  }
   const steps = stepsWithSteerValues(state, nodeId);
   const { calls, folded } = agentStepCalls(steps);
   const exchange = calls.find((each) => each.attempts.some((attempt) => attempt.n === n));
@@ -4335,7 +4139,7 @@ export async function agentCall(
     nodeId,
     n: last.n,
     purpose: last.step["purpose"] as string,
-    request: request === null ? null : requestView(request, last.step["model"] as string, withoutCredentials(config)),
+    request: request === null ? null : requestView(request, last.step["model"] as string, publicConfig(config)),
     digestMismatch: request !== null && attempts.some((attempt) => rebuilt(attempt)?.digestOk !== true),
     attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!)),
     reply: output == null ? null : fromModelMessage(Message.fromJSON(output)),
@@ -4430,9 +4234,8 @@ interface AttemptRecords {
  * The status, times, failure and case are read from the records. The inputs and outputs are rebuilt
  * as `foldRunLog` rebuilds values: the log is replayed over the recorded flow, compiled under
  * `env`'s `YIAN_*` values, up to the attempt's end. Each input is bound from the pool when the
- * attempt starts, by the binding the run itself ran, without the node's reserved values, so the
- * host's key is never needed, and a memory input reads as the value the run recorded, its store
- * never opened. Each output is the value the attempt's success accepted, a derived one (a child
+ * attempt starts, by the binding the run itself ran, without the node's reserved values, and
+ * a memory input reads as the value the run recorded, its store never opened. Each output is the value the attempt's success accepted, a derived one (a child
  * START's, a turn's END's, a take's, an AGENT's new messages) rebuilt from what it points at.
  *
  * When the flow doesn't load (a CODE file or tool module gone, or `env` lacking the `YIAN_*` values
@@ -4757,14 +4560,9 @@ function recordedScope(state: RunState): GrantScope {
   };
 }
 
-/**
- * `config` without what says how the host authenticated: `api_key`, `headers`, and yian's
- * `_`-prefixed `_host_key`, `_header_names` and `_connection`.
- */
-function withoutCredentials(config: Readonly<Record<string, unknown>>): JsonObject {
-  return Object.fromEntries(
-    Object.entries(config).filter(([key]) => key !== "api_key" && key !== "headers" && !key.startsWith("_")),
-  ) as JsonObject;
+/** `config` without the `_`-prefixed keys yian records, such as `_connection`. */
+function publicConfig(config: Readonly<Record<string, unknown>>): JsonObject {
+  return Object.fromEntries(Object.entries(config).filter(([key]) => !key.startsWith("_"))) as JsonObject;
 }
 
 /** `request` as an `AgentCallRequest` of `model` with `params`. */
@@ -5346,13 +5144,17 @@ function staticPathKeys(nodeIds: Iterable<string>): Map<string, string> {
 }
 
 /**
+ * Why a run whose host passed its provider key, when hosts still passed keys, isn't resumed: the key
+ * isn't recorded, and another one must not take its place.
+ */
+const HOST_KEY_RUN =
+  "this run used a provider key its host passed (llm_config.api_key), which yian no longer takes; start a new run";
+
+/**
  * @internal Check the public fields of each recorded agent config before a resume appends.
  *
  * A record written before a key was retired may carry it set; resuming would then run with a config
- * the current carrier refuses. No key is required here, so the host-key marker is left out, and
- * with it the base_url and connection settings bound to that key (replay has already checked them;
- * the model call checks the URL against its connection and the header names against the headers
- * given).
+ * the current carrier refuses. One written when hosts passed keys may say its agent used such a key.
  *
  * @param effective The recorded configs: the effective model map keyed by static agent path, and
  *   the config of each started call-time agent keyed by its runtime id.
@@ -5360,8 +5162,9 @@ function staticPathKeys(nodeIds: Iterable<string>): Map<string, string> {
  *   path; a message names it instead of the path.
  * @param staticPaths The static path of each runtime id in `effective`, under which its label is
  *   looked up; other keys are static paths already.
- * @throws RangeError when a config has an invalid or retired field; the message names its agent
- *   path or runtime id, or the authored site of a synthesized agent, and never echoes values.
+ * @throws RangeError when a config has an invalid or retired field, or used a key its host passed;
+ *   the message names its agent path or runtime id, or the authored site of a synthesized agent,
+ *   and never echoes values.
  */
 export function checkRecordedLlmFields(
   effective: Readonly<Record<string, Readonly<AgentConfig>>>,
@@ -5369,11 +5172,9 @@ export function checkRecordedLlmFields(
   staticPaths: ReadonlyMap<string, string> = new Map(),
 ): void {
   for (const [path, config] of Object.entries(effective)) {
-    const hostOnly: readonly string[] =
-      HOST_KEY_MARKER in config ? [HOST_KEY_MARKER, "base_url", "organization", "project", HEADER_NAMES_KEY] : [];
-    const publicFields = Object.fromEntries(Object.entries(config).filter(([key]) => !hostOnly.includes(key)));
     try {
-      splitModelConfig(legacyConnectionConfig(publicFields));
+      if (usedHostKey(config)) throw new YianRangeError(HOST_KEY_RUN);
+      splitModelConfig(legacyConnectionConfig(config));
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       const where = labels.get(staticPaths.get(path) ?? path) ?? `Agent ${reprText(path)}`;
@@ -5485,9 +5286,8 @@ function collectStaticNodes(graph: Flow, path: readonly string[], found: [string
  * The authored fingerprint is checked before copying. The private graph gets only the complete
  * effective model map and the call-time agents `RunStarted` recorded; recovery never reads the
  * current model defaults. Recorded transitions go through the live reducer and growth builder.
- * A host `apiKey`, and the `headers` sent with it, go to the agents the map marks for it and to
- * the call-time agents. The run result reads its files through the flow's output contract, as
- * `runFlow`'s does. `allowUnstarted` as `replayCompiledRunLog`'s.
+ * The run result reads its files through the flow's output contract, as `runFlow`'s does.
+ * `allowUnstarted` as `replayCompiledRunLog`'s.
  *
  * @throws TypeError when `flow` isn't a `ComposedFlow`.
  * @throws RangeError, and the other errors of `replayCompiledRunLog`.
@@ -5496,8 +5296,6 @@ export function replayRunLog(
   flow: ComposedFlow,
   log: RunLog,
   options: {
-    apiKey?: string | null;
-    headers?: Readonly<Record<string, string>> | null;
     onPrepared?: ((prepared: PreparedTransition, state: RunState) => void) | null;
     allowUnstarted?: boolean;
   } = {},
@@ -5526,14 +5324,12 @@ export function replayCompiledRunLog(
   flow: CompiledFlow,
   log: RunLog,
   options: {
-    apiKey?: string | null;
-    headers?: Readonly<Record<string, string>> | null;
     resultContract?: OutputContract | null;
     onPrepared?: ((prepared: PreparedTransition, state: RunState) => void) | null;
     allowUnstarted?: boolean;
   } = {},
 ): RunState {
-  const { apiKey = null, headers = null, resultContract = null, onPrepared = null, allowUnstarted = false } = options;
+  const { resultContract = null, onPrepared = null, allowUnstarted = false } = options;
   const sourceRunId = log.runId;
   const sourceSequence = log.nextSequence;
   if (typeof sourceRunId !== "string" || sourceRunId === "") {
@@ -5587,12 +5383,6 @@ export function replayCompiledRunLog(
 
   const privateFlow = copyGraph(flow);
   applyEffectiveLlmMap(privateFlow, legacyConnectionMap(first.effectiveLlmByStaticPath), first.callTimeLlm);
-  if (apiKey !== null) {
-    // A run that marked no agent ignores the key and headers: no static agent is marked, and a
-    // call-time agent gets them only when its selection names the key's provider, and uses them
-    // only when its resolved config is marked.
-    bindHostCredentials(privateFlow, apiKey, headers);
-  }
   const state = replayRecords(new RunState(privateFlow, { resultContract }), canonical, {
     growBuilder: buildGrow,
     onPrepared,

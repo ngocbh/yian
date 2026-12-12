@@ -58,8 +58,6 @@ import {
   type Connection,
   connectionCredentials,
   defaultEmbedding,
-  HEADER_NAMES_KEY,
-  HOST_KEY_MARKER,
   keyIdentity,
 } from "../llm_clients/connection.ts";
 import { checkInputNames } from "../nodes/binding.ts";
@@ -1023,21 +1021,6 @@ async function resumeEnvKey(
 }
 
 /**
- * Return the error refusing a resume whose `provider` key came from a host's
- * `llm_config.api_key`, pointing to the host's `advance`; `headerNames` are the recorded names of
- * headers sent with the key, if any.
- */
-function hostKeyRefusal(provider: string, headerNames: unknown): ResumeKeyError {
-  // Header values the host sent with its key are not recorded either.
-  const withHeaders = Array.isArray(headerNames) && headerNames.length > 0;
-  const given = withHeaders ? "apiKey, headers" : "apiKey";
-  return new ResumeKeyError(
-    `this run's ${provider} API key came from a host's llm_config.api_key, which the CLI cannot ` +
-      `supply; resume it from the host with advance({ log, ${given} })`,
-  );
-}
-
-/**
  * Check that the recorded model configs of a resumed run can authenticate (`advance`'s
  * `checkLlmConfigs`).
  *
@@ -1050,20 +1033,15 @@ function hostKeyRefusal(provider: string, headerNames: unknown): ResumeKeyError 
  * are skipped.
  *
  * @param effective The recorded effective model map, keyed by static agent path, with the config
- *   each started call-time agent recorded. Only each config's `provider`, `_connection`, host-key
- *   marker and recorded header names are read.
- * @param callTimeHost The host key the call-time agents' selection names (`provider` and any
- *   `header_names`); a call-time agent that hasn't started may still resolve to it, so it is
- *   refused like a marked agent.
+ *   each started call-time agent recorded. Only each config's `provider` and
+ *   `_connection` are read.
  * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
- *   prompt, belongs to a host, or a recorded saved or OpenAI connection can no longer resolve its
- *   credentials.
+ *   prompt, or a recorded saved or OpenAI connection can no longer resolve its credentials.
  * @throws {RangeError} As `connectionCredentials` does, for invalid connection metadata.
  * @throws The signal's reason when the stop closes a prompt.
  */
 async function checkResumeCredentials(
   effective: Readonly<Record<string, AgentConfig>>,
-  callTimeHost: Readonly<Record<string, unknown>> | null,
   context: ResumeKeyContext,
 ): Promise<void> {
   const connections: [string, Connection][] = [];
@@ -1071,18 +1049,12 @@ async function checkResumeCredentials(
   for (const config of Object.values(effective)) {
     const provider = config["provider"] as string;
     const connection = (config["_connection"] as Connection | undefined) ?? null;
-    if (config[HOST_KEY_MARKER] || connection?.source === "host") {
-      throw hostKeyRefusal(provider, config[HEADER_NAMES_KEY]);
-    }
     if (connection !== null && (provider === "openai" || connection.source === "store")) {
       const pair: [string, Connection] = [provider, connection];
       if (!connections.some((other) => isDeepStrictEqual(other, pair))) connections.push(pair);
     } else if (!providers.includes(provider)) {
       providers.push(provider);
     }
-  }
-  if (callTimeHost !== null) {
-    throw hostKeyRefusal(callTimeHost["provider"] as string, callTimeHost["header_names"]);
   }
 
   for (const [provider, connection] of connections) {
@@ -1112,7 +1084,7 @@ async function checkResumeCredentials(
  * `checkResumeCredentials` with `context`.
  */
 export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
-  return (effective, { callTimeHost }) => checkResumeCredentials(effective, callTimeHost, context);
+  return (effective) => checkResumeCredentials(effective, context);
 }
 
 /**

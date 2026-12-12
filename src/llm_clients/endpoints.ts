@@ -58,6 +58,26 @@ export const PROVIDER_BASE_URL: Readonly<Record<string, string>> = Object.freeze
   vllm: "http://localhost:8000/v1",
 });
 
+// The endpoints of the providers outside `PROVIDER_BASE_URL` that have one of their own.
+const OWN_ENDPOINT: Readonly<Record<string, string>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, string>, {
+    anthropic: ANTHROPIC_ENDPOINT,
+    google: GOOGLE_ENDPOINT,
+    ollama: OLLAMA_ENDPOINT,
+  }),
+);
+
+/**
+ * Return the endpoint a connection of `provider` signed in by `method` calls unless it names
+ * another: an OpenAI subscription's or API's, or the provider's default. `null` for Azure, whose
+ * resource has none, and for an unknown provider.
+ */
+export function defaultEndpoint(provider: string, method: string): string | null {
+  if (provider === "openai") return method === "subscription" ? SUBSCRIPTION_ENDPOINT : OPENAI_API_ENDPOINT;
+  if (Object.hasOwn(PROVIDER_BASE_URL, provider)) return PROVIDER_BASE_URL[provider]!;
+  return OWN_ENDPOINT[provider] ?? null;
+}
+
 const RESPONSES_PREFIXES = ["gpt-5-pro", "gpt-5.2-pro", "gpt-5.4-pro", "gpt-5.5-pro", "gpt-5.6-sol"];
 
 /**

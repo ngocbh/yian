@@ -190,10 +190,11 @@ export function retiredKeyError(config: unknown): string | null {
  * (`http://` only for exactly `localhost`, `127.0.0.1`, or `[::1]`) of a host, an optional port
  * from 1 to 65535, and a path, at most `maxBaseUrlChars` characters long (default 2048).
  * Credentials, a query, a fragment, whitespace, control characters, and non-ASCII characters are
- * refused rather than normalised; write an internationalised host in its `xn--` form. Throws
+ * refused rather than normalised; write an internationalised host in its `xn--` form. With
+ * `plainHttp`, `http://` may name any host, for an endpoint no secret is sent to. Throws
  * `RangeError` if `value` is not an allowed URL; messages never echo the value.
  */
-export function validateBaseUrl(value: unknown): string {
+export function validateBaseUrl(value: unknown, options: { plainHttp?: boolean } = {}): string {
   if (typeof value !== "string") throw new YianRangeError("base_url must be a string");
   const limit = current().maxBaseUrlChars;
   if ([...value].length > limit) throw new YianRangeError(`base_url must be at most ${limit} characters`);
@@ -219,7 +220,7 @@ export function validateBaseUrl(value: unknown): string {
   if (port !== undefined && !(Number(port) >= 1 && Number(port) <= 65535)) {
     throw new YianRangeError("base_url port must be a number from 1 to 65535");
   }
-  if (groups["scheme"] !== "https" && !LOOPBACK_HOSTS.includes(host)) {
+  if (groups["scheme"] !== "https" && !options.plainHttp && !LOOPBACK_HOSTS.includes(host)) {
     throw new YianRangeError("base_url must use https; http is allowed only for localhost, 127.0.0.1, and ::1");
   }
   return value;
@@ -229,11 +230,12 @@ export function validateBaseUrl(value: unknown): string {
  * Return `value` unchanged if it is an allowed endpoint for an OpenAI key from a saved login or
  * the environment, such as `OPENAI_BASE_URL`: `validateBaseUrl`'s rule, the scheme read in any
  * case as a URL reads it, so a key goes over plain `http` only to `localhost`, `127.0.0.1` or
- * `::1`. Throws `RangeError` as `validateBaseUrl` does; messages never echo the value.
+ * `::1`. `options` are `validateBaseUrl`'s. Throws `RangeError` as `validateBaseUrl` does; messages
+ * never echo the value.
  */
-export function validateEndpoint(value: unknown): string {
-  if (typeof value !== "string") return validateBaseUrl(value);
-  validateBaseUrl(value.replace(/^[A-Za-z]+(?=:\/\/)/, (scheme) => scheme.toLowerCase()));
+export function validateEndpoint(value: unknown, options: { plainHttp?: boolean } = {}): string {
+  if (typeof value !== "string") return validateBaseUrl(value, options);
+  validateBaseUrl(value.replace(/^[A-Za-z]+(?=:\/\/)/, (scheme) => scheme.toLowerCase()), options);
   return value;
 }
 

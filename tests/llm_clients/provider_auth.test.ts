@@ -22,16 +22,20 @@ import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../../src/llm_
 import {
   ApiKeyCredentials,
   AuthError,
+  checkConnectionName,
   type Credentials,
   HttpResponse,
   isAuthFailure,
+  isUsableConnection,
   isUsableLogin,
   OAuthCredentials,
   ProviderSelection,
+  SavedConnection,
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import { AuthStore, StorageError } from "../../src/llm_clients/auth/store.ts";
+import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
 import { SCENARIOS } from "./auth_both_runtimes.ts";
@@ -1893,6 +1897,151 @@ describe("AuthStore", () => {
     },
     20_000,
   );
+});
+
+const ID_A = `c_${"a".repeat(32)}`;
+const NAME_RULE =
+  "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit";
+const RESERVED = "Connection names starting with env: are reserved for environment keys";
+
+describe("connection names", () => {
+  test("connection names follow the pattern", () => {
+    for (const name of ["a", "0", "work", "qwen-cn", "a--b", "a".repeat(32)]) {
+      expect(checkConnectionName(name)).toBe(name);
+    }
+    const refused: unknown[] = [
+      "a".repeat(33),
+      "-a",
+      "a-",
+      "-",
+      "Work",
+      "a_b",
+      "a.b",
+      "a b",
+      "a\n",
+      "\x1b[31ma",
+      "é",
+      "",
+      "env:X",
+      "env:OPENAI_API_KEY",
+      1,
+      null,
+      ["a"],
+    ];
+    for (const name of refused) {
+      const error = thrown(() => checkConnectionName(name));
+      expect(error).toBeInstanceOf(RangeError);
+      // The name is never echoed, so no control character reaches a terminal or a log.
+      expect(error.message).toBe(typeof name === "string" && name.startsWith("env:") ? RESERVED : NAME_RULE);
+    }
+  });
+});
+
+describe("SavedConnection", () => {
+  /** An openai API-key connection `work`, `fields` over its fields. */
+  const make = (fields: Record<string, unknown> = {}) =>
+    new SavedConnection({
+      name: "work",
+      id: ID_A,
+      provider: "openai",
+      method: "api_key",
+      endpoint: "https://api.openai.com/v1",
+      model: "m",
+      ...fields,
+    });
+
+  test("holds checked, nonsecret fields and is frozen", () => {
+    const connection = make({ organization: "org-1", project: "proj-1", headerNames: ["X-B", "X-A"] });
+    expect({ ...connection }).toEqual({
+      name: "work",
+      id: ID_A,
+      provider: "openai",
+      method: "api_key",
+      endpoint: "https://api.openai.com/v1",
+      organization: "org-1",
+      project: "proj-1",
+      headerNames: ["X-A", "X-B"],
+      model: "m",
+    });
+    expect(Object.isFrozen(connection) && Object.isFrozen(connection.headerNames)).toBe(true);
+    expect([make().organization, make().project, make().headerNames]).toEqual([null, null, []]);
+    // A keyless connection may call plain http on another host; a secret goes only over https or to loopback.
+    expect(make({ provider: "ollama", method: "none", endpoint: "http://gpu-box:11434" }).endpoint).toBe(
+      "http://gpu-box:11434",
+    );
+    expect(make({ endpoint: "http://127.0.0.1:8000/v1" }).endpoint).toBe("http://127.0.0.1:8000/v1");
+    expect(make({ method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT }).endpoint).toBe(SUBSCRIPTION_ENDPOINT);
+  });
+
+  const refusals: [string, Record<string, unknown>][] = [
+    ["a bad name", { name: "Work" }],
+    ["an env: name", { name: "env:OPENAI_API_KEY" }],
+    ["a version 1 id", { id: "a".repeat(32) }],
+    ["an upper-case id", { id: ID_A.toUpperCase() }],
+    ["an environment method", { method: "ad_token" }],
+    ["no endpoint", { endpoint: null }],
+    ["an empty model", { model: "" }],
+    ["an organization beside a subscription", { method: "subscription", organization: "org-1" }],
+    ["plain http to another host for a key", { endpoint: "http://gateway.example/v1" }],
+    ["plain http to another host for a subscription", { method: "subscription", endpoint: "http://chat.example/" }],
+  ];
+  // A subscription's tokens go only to ChatGPT's endpoint, spelled exactly.
+  for (const endpoint of [
+    "https://evil.example/codex",
+    "https://chatgpt.com.evil.com/backend-api/codex",
+    "https://chatgpt.com/backend-api/codex/",
+    "HTTPS://chatgpt.com/backend-api/codex",
+    "http://localhost:1455/backend-api/codex",
+    "https://api.openai.com/v1",
+  ]) {
+    refusals.push([`a subscription to ${endpoint}`, { method: "subscription", endpoint }]);
+  }
+  for (const [label, fields] of refusals) {
+    test(`refuses ${label}`, () => {
+      expect(thrown(() => make(fields))).toBeInstanceOf(AuthError);
+    });
+  }
+
+  test("an endpoint with userinfo, a query or a fragment is refused for every method, without echoing it", () => {
+    const endpoints = [
+      "https://user:do-not-echo@host.example/v1",
+      "http://user:do-not-echo@localhost:11434",
+      "https://host.example/v1?key=do-not-echo",
+      "https://host.example/v1#do-not-echo",
+    ];
+    for (const [provider, method] of [
+      ["openai", "api_key"],
+      ["openai", "subscription"],
+      ["ollama", "none"],
+      ["vllm", "none"],
+    ]) {
+      for (const endpoint of endpoints) {
+        const error = thrown(() => make({ provider, method, endpoint }));
+        expect(error).toBeInstanceOf(AuthError);
+        expect(error.message).not.toContain("do-not-echo");
+      }
+    }
+  });
+});
+
+describe("isUsableConnection", () => {
+  test("a connection is usable when its provider can run it", () => {
+    const usable = (fields: Record<string, unknown>) =>
+      isUsableConnection(
+        new SavedConnection({ name: "c", id: ID_A, endpoint: "https://e.example/", model: "m", ...fields } as never),
+      );
+    for (const provider of Object.keys(PROVIDER_API_KEY_ENV)) {
+      const keyless = PROVIDER_API_KEY_ENV[provider] === null || OPTIONAL_API_KEY_PROVIDERS.has(provider);
+      expect([provider, usable({ provider, method: "none" })]).toEqual([provider, keyless]);
+    }
+    expect(usable({ provider: "openai", method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT })).toBe(true);
+    expect(usable({ provider: "anthropic", method: "subscription", endpoint: SUBSCRIPTION_ENDPOINT })).toBe(false);
+    expect(usable({ provider: "ollama", method: "api_key" })).toBe(false);
+    expect(usable({ provider: "not-a-provider", method: "api_key" })).toBe(false);
+    // Azure's resource endpoint must also pass validateBaseUrl, which takes only a lowercase scheme.
+    expect(usable({ provider: "azure", method: "api_key", endpoint: "https://r.openai.azure.com/" })).toBe(true);
+    expect(usable({ provider: "azure", method: "api_key", endpoint: "HTTPS://r.openai.azure.com/" })).toBe(false);
+  });
 });
 
 /** A request a local server received. */

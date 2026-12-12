@@ -64,11 +64,29 @@ function connectionOf(config: AgentConfig): Connection {
   return config["_connection"] as Connection;
 }
 
-test("host key is the only key read", () => {
+test("a config that sets a credential field is refused by name, never listed without it", () => {
+  // No call takes the key, so a caller that scrubbed with this list would let it show.
+  const key = "sk-host-sentinel-zqxw";
+  for (const [field, value] of Object.entries({ api_key: key, headers: { "X-Gateway": key }, organization: key, project: key })) {
+    const config = { provider: "vllm", model: "m", [field]: value };
+    for (const list of [() => listed(config), () => scrubCallCredentials(new Error(key), config, { env })]) {
+      let message = "";
+      try {
+        list();
+      } catch (error) {
+        expect(error).toBeInstanceOf(RangeError);
+        message = (error as Error).message;
+      }
+      expect(message).toContain(`llm_config.${field} is not accepted`);
+      expect(message).not.toContain(key);
+    }
+  }
+});
+
+test("an LLMConfig lists what its record does", () => {
   vars.set("VLLM_API_KEY", "sk-env-vllm");
-  const host = "sk-host-sentinel-zqxw";
-  expect(listed({ provider: "vllm", model: "m", api_key: host })).toEqual([host]);
-  expect(listed(new LLMConfig({ provider: "vllm", model: "m", api_key: host }))).toEqual([host]);
+  expect(listed({ provider: "vllm", model: "m" })).toEqual(["sk-env-vllm"]);
+  expect(listed(new LLMConfig({ provider: "vllm", model: "m" }))).toEqual(["sk-env-vllm"]);
 });
 
 test("provider key variable", () => {
@@ -145,13 +163,6 @@ test("always sent variables", () => {
   expect(listed(resolved("anthropic", "claude-x"))).toEqual(["sk-env-anthropic"]);
 });
 
-test("a host azure key is listed beside the AD token", () => {
-  vars.set("AZURE_OPENAI_API_KEY", "sk-env-azure");
-  vars.set("AZURE_OPENAI_AD_TOKEN", "ad-token-secret");
-  const hosted = { provider: "azure", model: "dep", base_url: AZURE_URL, api_key: "sk-host" };
-  expect(new Set(listed(hosted))).toEqual(new Set(["sk-host", "ad-token-secret"]));
-});
-
 test("environment header values are not listed", () => {
   // The clients drop SDK header variables, so their values are never sent.
   vars.set("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer custom-secret");
@@ -197,8 +208,8 @@ test("a store connection without a usable store path gives no store secrets", as
   ]);
 });
 
-test("an invalid provider still gives the host key", () => {
-  expect(listed({ provider: "nope", api_key: "sk-x" })).toEqual(["sk-x"]);
+test("an invalid provider lists nothing", () => {
+  expect(listed({ provider: "nope" })).toEqual([]);
 });
 
 describe("an empty config uses the saved default", () => {
@@ -275,16 +286,6 @@ test("a missing openai connection sends nothing", () => {
   expect(listed(config)).toEqual([]);
 });
 
-test("host header values are listed", () => {
-  const host = "sk-host-sentinel-zqxw";
-  const headers = { "X-Gateway": "gw-token-plain", "X-Env": "prod" };
-  const expected = new Set([host, "gw-token-plain", "prod"]);
-  expect(new Set(listed({ provider: "deepseek", model: "m", api_key: host, headers }))).toEqual(expected);
-  expect(new Set(listed(new LLMConfig({ provider: "deepseek", model: "m", api_key: host, headers })))).toEqual(
-    expected,
-  );
-});
-
 test("saved login header values are listed", async () => {
   await authStore().save(
     "anthropic",
@@ -295,15 +296,6 @@ test("saved login header values are listed", async () => {
   const config = resolved("anthropic", "claude-x");
   expect(connectionOf(config).source).toBe("store");
   expect(new Set(listed(config))).toEqual(new Set(["sk-saved-anthropic", "gw-saved", "prod"]));
-});
-
-test("a host key never lists the saved header values", async () => {
-  await authStore().save(
-    "anthropic",
-    new ApiKeyCredentials("sk-saved-anthropic", { "X-Gateway": "gw-saved" }),
-    "claude-x",
-  );
-  expect(listed({ provider: "anthropic", model: "c", api_key: "sk-host" })).toEqual(["sk-host"]);
 });
 
 /** Save a deepseek login whose `X-Env` header is the short value `prod`, and return its config. */

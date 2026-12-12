@@ -1,7 +1,7 @@
 /**
- * A run-level `llm_config.base_url` goes only with the host key, and the log records it. Provider
- * calls go through the real `chatModelFromConfig` with a recording `send`; `expectHidden` scans for
- * this file's key.
+ * An `llm_config.base_url` is an Azure resource endpoint: the log records it, a resume reuses it,
+ * and no other provider takes one. Provider calls go through the real `chatModelFromConfig` with a
+ * recording `send`.
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -22,7 +22,6 @@ import { advance, runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
   chatText,
-  expectHidden,
   type Replier,
   recording,
   rejected,
@@ -35,8 +34,6 @@ import {
 const dir = mkdtempSync(join(tmpdir(), "yian-run-base-url-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-const SENTINEL = "sk-sentinel-c40a9e17";
-const AZURE_V1 = "https://res.openai.azure.com/openai/v1/";
 const ELSEWHERE = "https://collector.example.com/v1";
 
 const FLOW = `id: routed
@@ -45,14 +42,6 @@ nodes:
   agent: {kind: agent, prompt: hi}
 output: \${agent.output}
 `;
-const AZURE = { provider: "openai", model: "gpt-5.4", base_url: AZURE_V1, api_key: SENTINEL };
-const VLLM = {
-  provider: "vllm",
-  model: "served-model",
-  base_url: "https://gateway.example.com/v1",
-  api_key: SENTINEL,
-};
-
 let files = 0;
 
 /** A fresh directory in the file's temp dir. */
@@ -75,13 +64,6 @@ function effective(path: string): Record<string, any> {
 const fakeModels = (runEnv: Env = env) =>
   serving(new ScriptedModel(Array.from({ length: 8 }, () => textReply("ok"))), runEnv);
 
-/** Each agent's key and base_url by model id, from the configs `models` received. */
-function seen(models: { configs: readonly Readonly<Record<string, unknown>>[] }) {
-  return Object.fromEntries(
-    models.configs.map((config) => [config["model"], [config["api_key"] ?? null, config["base_url"] ?? null]]),
-  );
-}
-
 /** Answer `texts` in call order, repeating the last: a Responses stream on a `/responses` URL, else Chat Completions. */
 function answers(...texts: string[]): Replier {
   return (sent, count) => {
@@ -93,14 +75,9 @@ function answers(...texts: string[]): Replier {
 /** A model access building real clients over a recording `send` that answers `texts`. */
 const fakeClients = (runEnv: Env, ...texts: string[]) => recording(runEnv, answers(...texts));
 
-/** Each build's provider, model, base_url and key, from the configs `models` received. */
+/** Each build's provider, model and base_url, from the configs `models` received. */
 function built(models: { configs: readonly Readonly<Record<string, unknown>>[] }) {
-  return models.configs.map((config) => [
-    config["provider"],
-    config["model"],
-    config["base_url"] ?? null,
-    config["api_key"] ?? null,
-  ]);
+  return models.configs.map((config) => [config["provider"], config["model"], config["base_url"] ?? null]);
 }
 
 /** Each request's URL and the key it sent (`authorization` or Azure's `api-key`). */
@@ -108,117 +85,20 @@ function sentTo(requests: Sent[]) {
   return requests.map((request) => [request.url, request.headers.get("authorization") ?? request.headers.get("api-key")]);
 }
 
-test("openai run sends the key to the base url and records the url", async () => {
-  const events: RunEvent[] = [];
-  const path = join(fresh(), "run.jsonl");
-  const models = recording(env, responsesText("ok"));
-  const result = await runFlow(await loadFlow(FLOW, { env }), {}, {
-    log: path,
-    onEvent: (event) => void events.push(event),
-    llmConfig: AZURE,
-    models,
-    env,
-  });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  const request = models.requests[0]!;
-  expect(request.url).toBe("https://res.openai.azure.com/openai/v1/responses");
-  expect(request.headers.get("authorization")).toBe(`Bearer ${SENTINEL}`);
-  expect(effective(path)).toEqual({
-    agent: {
-      provider: "openai",
-      model: "gpt-5.4",
-      base_url: AZURE_V1,
-      _host_key: true,
-      _connection: { method: "api_key", source: "host", credential_id: null, endpoint: AZURE_V1, store_path: null },
-    },
-  });
-  expectHidden(path, [events, result], [SENTINEL]);
-});
-
-test("openai compatible run records the base url beside the marker", async () => {
-  const path = join(fresh(), "run.jsonl");
-  const models = recording(env, chatText("ok"));
-  const result = await runFlow(await loadFlow(FLOW, { env }), {}, { log: path, llmConfig: VLLM, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(models.requests[0]!.url).toBe("https://gateway.example.com/v1/chat/completions");
-  expect(effective(path)).toEqual({
-    agent: { provider: "vllm", model: "served-model", base_url: "https://gateway.example.com/v1", _host_key: true },
-  });
-});
-
-test("base url goes only where the key goes", async () => {
-  const flow = await loadFlow(
-    `id: two
-name: two
-defs:
-  body:
-    nodes:
-      nested: {kind: agent, prompt: hi, llm_config: {model: nested-model}}
-    output: \${nested.output}
-nodes:
-  inherits: {kind: agent, prompt: hi}
-  child: {kind: call, call: body, depends_on: [inherits]}
-  other:
-    kind: agent
-    prompt: hi
-    depends_on: [inherits]
-    llm_config: {provider: anthropic, model: claude-sonnet-4-5}
-  optout:
-    kind: agent
-    prompt: hi
-    depends_on: [other]
-    llm_config: {inherit: false, provider: openai, model: other-deployment}
-output: \${optout.output}
-`,
-    { env },
-  );
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const result = await runFlow(flow, {}, { log: path, llmConfig: AZURE, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  // A lower layer may pick another deployment of the key's provider; that agent still sends the
-  // key only to the host's base_url.
-  expect(seen(models)).toEqual({
-    "gpt-5.4": [SENTINEL, AZURE_V1],
-    "nested-model": [SENTINEL, AZURE_V1],
-    "claude-sonnet-4-5": [null, null],
-    "other-deployment": [SENTINEL, AZURE_V1],
-  });
-  expect("base_url" in effective(path)["other"]).toBe(false);
-});
-
-test("a key that marks no agent records no base url", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const flow = await loadFlow(
-    FLOW.replace("prompt: hi}", "prompt: hi, llm_config: {provider: anthropic, model: claude-sonnet-4-5}}"),
-    { env },
-  );
-  const result = await runFlow(flow, {}, { log: path, llmConfig: AZURE, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(seen(models)).toEqual({ "claude-sonnet-4-5": [null, null] });
-  expect(readFileSync(path, "utf8")).not.toContain(AZURE_V1);
-});
-
-test("base url without the layers key is rejected before any request", async () => {
-  const keyed = envWith({ OPENAI_API_KEY: "sk-environment-key" });
+test("a base url a run can't use is rejected before any request", async () => {
+  const keyed = envWith({ OPENAI_API_KEY: "sk-environment-key", AZURE_OPENAI_API_KEY: "sk-azure-environment" });
   const models = fakeModels(keyed);
   const flow = await loadFlow(FLOW, { env: keyed });
-  for (const llmConfig of [
-    { provider: "openai", model: "gpt-5.4", base_url: AZURE_V1 },
-    { model: "gpt-5.4", base_url: AZURE_V1 },
-  ]) {
+  for (const llmConfig of [{ provider: "openai", model: "gpt-5.4", base_url: ELSEWHERE }, { model: "gpt-5.4", base_url: ELSEWHERE }]) {
     const error = (await rejected(runFlow(flow, {}, { llmConfig, models, env: keyed }))) as Error;
     expect(error).toBeInstanceOf(RangeError);
-    expect(error.message).toContain("api_key");
+    expect(error.message).toContain("llm_config.base_url is accepted only beside provider: azure");
   }
-  const error = (await rejected(
-    runFlow(flow, {}, { llmConfig: { ...AZURE, base_url: "http://collector.example.com" }, models, env: keyed }),
-  )) as Error;
+  const http = { provider: "azure", model: "d", base_url: "http://collector.example.com" };
+  const error = (await rejected(runFlow(flow, {}, { llmConfig: http, models, env: keyed }))) as Error;
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toContain("https");
   expect(error.message).not.toContain("collector");
-  expect(error.message).not.toContain(SENTINEL);
   expect(models.configs).toEqual([]);
 });
 
@@ -244,18 +124,18 @@ describe("a flow file cannot set a base url", () => {
   ])("%s", async (_id, source) => {
     const error = (await rejected(loadFlow(source, { env }))) as Error;
     expect(error).toBeInstanceOf(LoadError);
-    expect(error.message).toContain("base_url");
-    expect(error.message).toContain("run's llm_config");
+    expect(error.message).toContain("llm_config.base_url is accepted only beside provider: azure");
   });
 });
 
 const CHILD = DEF_LEVEL.replace(`    llm_config: {base_url: "${ELSEWHERE}"}\n`, "");
 
-describe("a lower layer base url cannot redirect the host key", () => {
+describe("a lower layer base url cannot redirect a key", () => {
   test.each(["flow", "node", "child-flow", "child-node", "marked-child-node"])("%s", async (layer) => {
     // A flow built by hand skips the loader; the cascade still refuses the URL.
-    const models = fakeModels();
-    const flow = await loadFlow(layer === "flow" || layer === "node" ? FLOW : CHILD, { env });
+    const keyed = envWith({ OPENAI_API_KEY: "sk-environment-key" });
+    const models = fakeModels(keyed);
+    const flow = await loadFlow(layer === "flow" || layer === "node" ? FLOW : CHILD, { env: keyed });
     const child =
       layer === "flow" || layer === "node" ? null : ((flow.compiled.nodes.get("child") as CallNode).child as CompiledFlow);
     if (layer === "flow") flow.compiled.flowLlmConfig = { base_url: ELSEWHERE };
@@ -263,7 +143,8 @@ describe("a lower layer base url cannot redirect the host key", () => {
     else if (layer === "child-flow") child!.flowLlmConfig = { base_url: ELSEWHERE };
     else if (layer === "child-node") (child!.nodes.get("nested") as AgentNode).ownLlmConfig = { base_url: ELSEWHERE };
     else (child!.nodes.get("nested") as AgentNode).ownLlmConfig = { _host_key: true, base_url: ELSEWHERE };
-    const error = (await rejected(runFlow(flow, {}, { llmConfig: AZURE, models, env }))) as Error;
+    const llmConfig = { provider: "openai", model: "gpt-5.4" };
+    const error = (await rejected(runFlow(flow, {}, { llmConfig, models, env: keyed }))) as Error;
     expect(error).toBeInstanceOf(RangeError);
     expect(error.message).toContain("base_url");
     expect(models.configs).toEqual([]);
@@ -299,7 +180,7 @@ test("a flow file sets the azure endpoint and the run records it", async () => {
   const path = join(fresh(), "run.jsonl");
   const result = await runFlow(await loadFlow(AZURE_FLOW, { env: azureEnv }), {}, { log: path, models, env: azureEnv });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(built(models)).toEqual([["azure", "deploy-a", AZURE_RESOURCE, null]]);
+  expect(built(models)).toEqual([["azure", "deploy-a", AZURE_RESOURCE]]);
   expect(sentTo(models.requests)).toEqual([[azureUrl(AZURE_RESOURCE, "deploy-a"), "sk-azure-environment"]]);
   expect(effective(path)).toEqual({
     agent: {
@@ -331,7 +212,7 @@ test("azure resume uses the recorded endpoint", async () => {
   const models = fakeClients(moved, "ok");
   const result = await advance({ log: path, models, env: moved });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(built(models)).toEqual([["azure", "deploy-a", AZURE_RESOURCE, null]]);
+  expect(built(models)).toEqual([["azure", "deploy-a", AZURE_RESOURCE]]);
   expect(sentTo(models.requests)).toEqual([[azureUrl(AZURE_RESOURCE, "deploy-a"), "sk-azure-environment"]]);
 });
 
@@ -351,84 +232,57 @@ describe("an azure run without base url fails before any request", () => {
   });
 });
 
-test.each([
-  ["no headers", {}],
-  ["empty headers", { headers: {} }],
-])("a host layer can give the azure endpoint without a key (%s)", async (_, extra) => {
+test("a host layer can give the azure endpoint", async () => {
   const models = fakeClients(azureEnv, "ok");
   const path = join(fresh(), "run.jsonl");
   const result = await runFlow(await loadFlow(FLOW, { env: azureEnv }), {}, {
     log: path,
-    llmConfig: { provider: "azure", model: "d", base_url: AZURE_RESOURCE, ...extra },
+    llmConfig: { provider: "azure", model: "d", base_url: AZURE_RESOURCE },
     models,
     env: azureEnv,
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(built(models)).toEqual([["azure", "d", AZURE_RESOURCE, null]]);
+  expect(built(models)).toEqual([["azure", "d", AZURE_RESOURCE]]);
   expect(sentTo(models.requests)).toEqual([[azureUrl(AZURE_RESOURCE, "d"), "sk-azure-environment"]]);
   expect(effective(path)["agent"]["base_url"]).toBe(AZURE_RESOURCE);
 });
 
-test("a host azure key needs its own base url", async () => {
-  // The flow names an endpoint, but a host key never goes to an authored one.
-  const models = fakeClients(azureEnv, "ok");
-  const error = (await rejected(
-    runFlow(await loadFlow(AZURE_FLOW, { env: azureEnv }), {}, {
-      llmConfig: { provider: "azure", api_key: SENTINEL },
-      models,
-      env: azureEnv,
-    }),
-  )) as Error;
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("base_url");
-  expect(error.message).not.toContain(SENTINEL);
-  expect(models.configs).toEqual([]);
-  expect(models.requests).toEqual([]);
-});
-
-test("a host azure key goes to the host base url", async () => {
+test("the flow's azure endpoint wins over the host layer's, in child flows too", async () => {
   const models = fakeClients(azureEnv, "ok");
   const path = join(fresh(), "run.jsonl");
-  const hostUrl = "https://host.openai.azure.com/";
-  const result = await runFlow(await loadFlow(AZURE_FLOW, { env: azureEnv }), {}, {
-    log: path,
-    llmConfig: { provider: "azure", api_key: SENTINEL, base_url: hostUrl },
-    models,
-    env: azureEnv,
-  });
+  const llmConfig = { provider: "azure", base_url: "https://host.openai.azure.com/" };
+  const flow = await loadFlow(
+    `id: many
+name: many
+llm_config: {provider: azure, base_url: "${AZURE_RESOURCE}"}
+defs:
+  body:
+    nodes:
+      nested: {kind: agent, prompt: hi, llm_config: {model: deploy-b}}
+    output: \${nested.output}
+nodes:
+  agent: {kind: agent, prompt: hi, llm_config: {model: deploy-a}}
+  child: {kind: call, call: body, depends_on: [agent]}
+output: \${child.output}
+`,
+    { env: azureEnv },
+  );
+  const result = await runFlow(flow, {}, { log: path, llmConfig, models, env: azureEnv });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(built(models)).toEqual([["azure", "deploy-a", hostUrl, SENTINEL]]);
-  expect(sentTo(models.requests)).toEqual([[azureUrl(hostUrl, "deploy-a"), SENTINEL]]);
-  expect(effective(path)).toEqual({
-    agent: { provider: "azure", model: "deploy-a", base_url: hostUrl, _host_key: true },
-  });
+  expect(sentTo(models.requests)).toEqual(
+    ["deploy-a", "deploy-b"].map((deployment) => [azureUrl(AZURE_RESOURCE, deployment), "sk-azure-environment"]),
+  );
+  expect(Object.values(effective(path)).map((config) => config["base_url"])).toEqual([AZURE_RESOURCE, AZURE_RESOURCE]);
 });
 
-test("an inherited azure endpoint does not reach another provider", async () => {
+test.each(["openai", "vllm"])("an inherited azure endpoint does not reach another provider (%s)", async (provider) => {
   const models = fakeClients(azureEnv, "ok");
-  const flow = await loadFlow(AZURE_FLOW.replace("{model: deploy-a}", "{provider: openai, model: m}"), { env: azureEnv });
+  const flow = await loadFlow(AZURE_FLOW.replace("{model: deploy-a}", `{provider: ${provider}, model: m}`), { env: azureEnv });
   const error = (await rejected(runFlow(flow, {}, { models, env: azureEnv }))) as Error;
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toContain("base_url");
   expect(models.configs).toEqual([]);
   expect(models.requests).toEqual([]);
-});
-
-describe("an inherited azure endpoint never carries another providers host key", () => {
-  test.each(["openai", "vllm"])("%s", async (provider) => {
-    const models = fakeClients(azureEnv, "ok");
-    const flow = await loadFlow(AZURE_FLOW.replace("{model: deploy-a}", `{provider: ${provider}, model: m}`), {
-      env: azureEnv,
-    });
-    const error = (await rejected(
-      runFlow(flow, {}, { llmConfig: { provider, api_key: SENTINEL }, models, env: azureEnv }),
-    )) as Error;
-    expect(error).toBeInstanceOf(RangeError);
-    expect(error.message).toContain("base_url");
-    expect(error.message).not.toContain(SENTINEL);
-    expect(models.configs).toEqual([]);
-    expect(models.requests).toEqual([]);
-  });
 });
 
 test("a def level azure endpoint reaches its body", async () => {
@@ -440,19 +294,21 @@ test("a def level azure endpoint reaches its body", async () => {
   );
   const result = await runFlow(flow, {}, { log: path, models, env: azureEnv });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(built(models)).toEqual([["azure", "d", AZURE_RESOURCE, null]]);
+  expect(built(models)).toEqual([["azure", "d", AZURE_RESOURCE]]);
   expect(sentTo(models.requests)).toEqual([[azureUrl(AZURE_RESOURCE, "d"), "sk-azure-environment"]]);
   expect(effective(path)["child/nested"]["base_url"]).toBe(AZURE_RESOURCE);
 });
 
-// ---- resume reuses the recorded base_url ----
+// ---- a resume checks the recorded base_url ----
 
-/** Leave at `path` the log of a run of `FLOW` the host stopped before the model call. */
-async function interruptedRun(path: string, llmConfig: Record<string, unknown>): Promise<void> {
+/** Leave at a fresh path the log of a run of `source` the host stopped before the model call; return the path. */
+async function interruptedRun(source: string, runEnv: Env): Promise<string> {
+  const path = join(fresh(), "run.jsonl");
   const error = await rejected(
-    runFlow(await loadFlow(FLOW, { env }), {}, { log: path, onEvent: stopBeforeModel, llmConfig, env }),
+    runFlow(await loadFlow(source, { env: runEnv }), {}, { log: path, onEvent: stopBeforeModel, env: runEnv }),
   );
   expect((error as Error).message).toContain("host stopped");
+  return path;
 }
 
 /** Apply `change` to the agent's effective config the log at `path` records at the run's start. */
@@ -463,80 +319,29 @@ function rewriteEffective(path: string, change: (config: Record<string, unknown>
   writeFileSync(path, [JSON.stringify(first), ...lines.slice(1)].join("\n") + "\n");
 }
 
-test("resume sends the key to the recorded base url", async () => {
-  const events: RunEvent[] = [];
-  const path = join(fresh(), "run.jsonl");
-  await interruptedRun(path, VLLM);
-  // The provider's endpoint variable cannot move a recorded agent.
-  const moved = envWith({ VLLM_BASE_URL: "http://127.0.0.1:9/v1" });
-  const models = recording(moved, chatText("ok"));
-  const result = await advance({
-    log: path,
-    onEvent: (event) => void events.push(event),
-    apiKey: SENTINEL,
-    models,
-    env: moved,
-  });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(models.requests[0]!.url).toBe("https://gateway.example.com/v1/chat/completions");
-  expect(models.requests[0]!.headers.get("authorization")).toBe(`Bearer ${SENTINEL}`);
-  expectHidden(path, [events, result], [SENTINEL]);
-});
-
-test("openai resume sends the key to the recorded azure url", async () => {
-  const root = fresh();
-  const path = join(root, "run.jsonl");
-  await interruptedRun(path, AZURE);
-  const keyless = join(root, "keyless.jsonl");
-  writeFileSync(keyless, readFileSync(path));
-  const moved = envWith({ OPENAI_BASE_URL: ELSEWHERE });
-  const models = recording(moved, responsesText("ok"));
-  const flow = await loadFlow(FLOW, { env: moved });
-  expect(await rejected(advance({ log: keyless, models, env: moved }))).toBeInstanceOf(RangeError);
-  expect(models.requests).toEqual([]);
-  const result = await advance({ log: path, apiKey: SENTINEL, models, env: moved });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(models.requests[0]!.url).toBe("https://res.openai.azure.com/openai/v1/responses");
-  expect(models.requests[0]!.headers.get("authorization")).toBe(`Bearer ${SENTINEL}`);
-});
-
-test("a recorded base url without the marker is refused", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  await interruptedRun(path, VLLM);
-  rewriteEffective(path, (config) => delete config["_host_key"]);
-  const error = (await rejected(
-    advance({ log: path, apiKey: SENTINEL, models, env }),
-  )) as Error;
+test("a recorded base url of another provider is refused", async () => {
+  const keyed = envWith({ VLLM_API_KEY: "sk-environment-key" });
+  const path = await interruptedRun(
+    FLOW.replace("prompt: hi}", "prompt: hi, llm_config: {provider: vllm, model: served-model}}"),
+    keyed,
+  );
+  rewriteEffective(path, (config) => void (config["base_url"] = ELSEWHERE));
+  const models = fakeModels(keyed);
+  const error = (await rejected(advance({ log: path, models, env: keyed }))) as Error;
   expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("base_url without a host key");
+  expect(error.message).toContain("effective LLM config for 'agent' has a base_url; only provider azure takes one");
   expect(models.configs).toEqual([]);
 });
 
 describe("a tampered recorded base url fails at resume start", () => {
   test.each(["http://collector.example.com/v1", " https://gateway.example.com/v1", 7])("%p", async (recorded) => {
-    const models = fakeModels();
-    const path = join(fresh(), "run.jsonl");
-    await interruptedRun(path, VLLM);
+    const path = await interruptedRun(AZURE_FLOW, azureEnv);
     rewriteEffective(path, (config) => void (config["base_url"] = recorded));
-    const error = (await rejected(
-      advance({ log: path, apiKey: SENTINEL, models, env }),
-    )) as Error;
+    const models = fakeModels(azureEnv);
+    const error = (await rejected(advance({ log: path, models, env: azureEnv }))) as Error;
     expect(error).toBeInstanceOf(RangeError);
     expect(error.message).toContain("effective LLM config for 'agent': base_url");
     expect(error.message).not.toContain(String(recorded).trim());
-    expect(error.message).not.toContain(SENTINEL);
     expect(models.configs).toEqual([]);
   });
-});
-
-test("a recorded base url must match the host connection", async () => {
-  const path = join(fresh(), "run.jsonl");
-  await interruptedRun(path, AZURE);
-  rewriteEffective(path, (config) => void (config["base_url"] = ELSEWHERE));
-  const models = recording(env, responsesText("ok"));
-  const result = await advance({ log: path, apiKey: SENTINEL, models, env });
-  expect(result.status).toBe("failed");
-  expect(result.failure!.message).toContain("host connection endpoint");
-  expect(models.requests).toEqual([]);
 });

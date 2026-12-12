@@ -316,7 +316,7 @@ describe("ProviderSelection", () => {
     [
       "OpenAI-Project header",
       { headerNames: ["OpenAI-Project"] },
-      "Invalid provider selection: header OpenAI-Project is refused: use llm_config.organization / project",
+      "Invalid provider selection: header OpenAI-Project is refused: save the id as the login's organization or project",
     ],
     [
       "case-repeated header",

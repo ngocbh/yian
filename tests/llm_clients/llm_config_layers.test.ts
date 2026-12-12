@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { resolveRunLlm } from "../../src/compile/llm_cascade.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { current } from "../../src/defaults.ts";
-import { HOST_KEY_MARKER, missingModelMessage } from "../../src/llm_clients/connection.ts";
+import { missingModelMessage } from "../../src/llm_clients/connection.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../../src/llm_clients/layers.ts";
 
 const DEFAULTS = { provider: "anthropic", model: "default-model" };
@@ -99,9 +99,10 @@ test("a stray default model is named", () => {
 });
 
 test.each([
-  [HOST_KEY_MARKER, true, "internal to recorded runs"],
-  ["base_url", "https://example.test/v1", "base_url"],
-])("a host marker or base_url is rejected: %s", (field, value, message) => {
+  ["_host_key", true, 'unknown field(s) ["_host_key"]'],
+  ["base_url", "https://example.test/v1", "only provider azure takes one"],
+  ["api_key", "sk-x", "llm_config.api_key is not accepted"],
+])("a credential field or the old host key marker is rejected: %s", (field, value, message) => {
   expect(rangeError(() => resolve({ provider: "openai", model: "m", [field]: value }))).toContain(message);
 });
 
@@ -144,8 +145,8 @@ describe("edge cases", () => {
     expect(rangeError(() => requireConcreteSelection({ provider: "openai" }, { path: "agent" }))).toBe(
       'effective LLM config for \'agent\' lacks concrete fields: ["model"]',
     );
-    expect(rangeError(() => validateLayer({ _header_names: [] }))).toBe(
-      "llm_config._header_names is internal to recorded runs",
+    expect(rangeError(() => requireConcreteSelection({ provider: "azure", model: "m", base_url: "http://x" }, { path: "agent" }))).toBe(
+      "effective LLM config for 'agent': base_url must use https; http is allowed only for localhost, 127.0.0.1, and ::1",
     );
   });
 
@@ -165,19 +166,11 @@ describe("edge cases", () => {
 
   test("undefined values are absent", () => {
     requireConcreteSelection(
-      {
-        provider: "openai",
-        model: "m",
-        [HOST_KEY_MARKER]: undefined,
-        base_url: undefined,
-        organization: undefined,
-        project: undefined,
-        _header_names: undefined,
-      },
+      { provider: "openai", model: "m", api: undefined, _connection: undefined, _host_key: undefined },
       { path: "agent" },
     );
     const config = resolve(
-      { provider: "openai", model: undefined, [HOST_KEY_MARKER]: undefined, _header_names: undefined },
+      { provider: "openai", model: undefined, _host_key: undefined },
       { providerModels: { openai: "gpt-saved" } },
     );
     expect(config).toEqual({ provider: "openai", model: "gpt-saved" });

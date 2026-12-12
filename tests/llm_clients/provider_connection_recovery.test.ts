@@ -150,24 +150,6 @@ test("ollama resume never reads the snapshot", async () => {
   expect(new URL(models.requests[0]!.url).pathname).toBe("/api/chat");
 });
 
-test("host key resume", async () => {
-  const { env, auth, path } = fresh();
-  await new AuthStore(null, { env }).save("anthropic", new ApiKeyCredentials("saved-key"), "claude-x");
-  const flow = await flowOf(env, "anthropic", "claude-x");
-  await interrupt(flow, path, { llmConfig: { provider: "anthropic", api_key: "host-key" }, env });
-  expect("_connection" in recorded(path)).toBe(false);
-  expect(readFileSync(path, "utf8")).not.toContain("host-key");
-
-  await breakStore(env, auth, flow);
-  const models = recording(env, answers("ok"));
-  const result = await advance({ log: path, apiKey: "host-key", models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-
-  expect(models.requests.map((sent) => [sent.url, keyOf(sent)])).toEqual([
-    ["https://api.anthropic.com/v1/messages", "host-key"],
-  ]);
-});
-
 const SAVED_HEADER = "saved-gw-51ad0e";
 const CONNECTION_FIELDS = ["credential_id", "endpoint", "method", "source", "store_path"];
 
@@ -215,25 +197,5 @@ test("a login without settings records and replays the old fields", async () => 
 
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(keyOf(models.requests[0]!)).toBe("saved-key");
-  expect(models.requests[0]!.headers.get("X-Gateway")).toBeNull();
-});
-
-test("a host key run never sends the saved settings", async () => {
-  const { env, path } = fresh();
-  await new AuthStore(null, { env }).save(
-    "anthropic",
-    new ApiKeyCredentials("saved-key", { "X-Gateway": SAVED_HEADER }),
-    "claude-x",
-  );
-  const flow = await flowOf(env, "anthropic", "claude-x");
-  await interrupt(flow, path, { llmConfig: { provider: "anthropic", api_key: "host-key" }, env });
-  const config = recorded(path);
-  expect("_connection" in config || "_header_names" in config).toBe(false);
-
-  const models = recording(env, answers("ok"));
-  const result = await advance({ log: path, apiKey: "host-key", models, env });
-
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(keyOf(models.requests[0]!)).toBe("host-key");
   expect(models.requests[0]!.headers.get("X-Gateway")).toBeNull();
 });

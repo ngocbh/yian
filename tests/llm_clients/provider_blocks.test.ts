@@ -1183,8 +1183,6 @@ describe("provider registry", () => {
   test("block schema picks the API actually called", () => {
     const subscription = { method: "subscription" };
     expect(blockSchema("openai", subscription)).toBe(OpenAISubscriptionBlock);
-    expect(blockSchema("openai", subscription, null)).toBe(OpenAISubscriptionBlock);
-    expect(blockSchema("openai", subscription, "sk-x")).toBe(OpenAIResponsesBlock);
     expect(blockSchema("openai", { method: "api_key" })).toBe(OpenAIResponsesBlock);
     expect(blockSchema("openai")).toBe(OpenAIResponsesBlock);
     expect(blockSchema("azure", subscription)).toBe(AzureChatBlock);

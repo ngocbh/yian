@@ -1,8 +1,8 @@
 /**
- * Base URLs and host fields in `LLMConfig`, pinned connections, `splitOllamaBaseUrl`, and the
- * requests each client sends to a fake `send` (it answers 400, so a test checks the request, not
- * a reply). `safeFetch` refuses every 3xx, so one redirect test runs through the factory for
- * Anthropic and Google, over two loopback servers with the default transport.
+ * `LLMConfig`'s `base_url` (Azure's resource endpoint) and the fields it refuses, `splitOllamaBaseUrl`,
+ * and where the clients send the key when an endpoint variable is set: to a fake `send`, which
+ * answers 400, so a test checks the request, not a reply. `safeFetch` refuses every 3xx, so one
+ * redirect test runs through the factory, over two loopback servers with the default transport.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,7 +10,6 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inspect } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
@@ -18,28 +17,18 @@ import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
-import { OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
 import {
   azureResourceEndpoint,
-  HostConnection,
-  hostOnlyFieldError,
+  credentialFieldError,
   LLMConfig,
-  popApiKey,
-  popHostCredentials,
   splitOllamaBaseUrl,
 } from "../../src/llm_clients/config.ts";
-import {
-  checkModelConfig,
-  type Connection,
-  resolveModelConfig,
-  splitModelConfig,
-} from "../../src/llm_clients/connection.ts";
+import { checkModelConfig, resolveModelConfig, splitModelConfig } from "../../src/llm_clients/connection.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import { type Send, virtualScheduler } from "../../src/platform.ts";
 
-const SENTINEL = "sk-sentinel-7d1f3b20";
+const KEY = "sk-sentinel-7d1f3b20";
 const AZURE_V1 = "https://res.openai.azure.com/openai/v1/";
 const AZURE_RESOURCE = "https://res.openai.azure.com/";
 const GATEWAY = "https://gateway.example.com/";
@@ -57,14 +46,6 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
-
-/** Return each field of `host`, read through its getters. */
-function fields(host: HostConnection): Record<string, unknown> {
-  const { apiKey, baseUrl, organization, project, headers } = host;
-  return { apiKey, baseUrl, organization, project, headers };
-}
-
-const NO_CONNECTION = { apiKey: null, baseUrl: null, organization: null, project: null, headers: null };
 
 /** Return the error `run` throws. */
 function caught(run: () => unknown): Error {
@@ -88,11 +69,10 @@ function thrown(data: Record<string, unknown>): ValidationError {
 }
 
 test("a set base_url dumps and an unset one adds nothing", () => {
-  const config = new LLMConfig({ provider: "openai", model: "gpt-5.4", base_url: AZURE_V1, api_key: SENTINEL });
-  expect(config.dump()).toEqual({ provider: "openai", model: "gpt-5.4", base_url: AZURE_V1 });
-  expect(JSON.stringify(config)).not.toContain(SENTINEL);
+  const config = new LLMConfig({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
+  expect(config.dump()).toEqual({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
   // Recorded snapshots compare full dumps, so an unset base_url must add nothing.
-  expect(Object.hasOwn(new LLMConfig({ provider: "openai", model: "gpt-5.5" }).dump(), "base_url")).toBe(false);
+  expect(Object.hasOwn(new LLMConfig({ provider: "azure", model: "gpt-4o" }).dump(), "base_url")).toBe(false);
 });
 
 test.each([
@@ -109,7 +89,7 @@ test.each([
   "https://gateway.example.com/openai/v1/deployments/a-b_c~d%20e",
   GATEWAY + "a".repeat(2048 - GATEWAY.length),
 ])("https and local http url %# is accepted", (url) => {
-  expect(new LLMConfig({ provider: "vllm", base_url: url, api_key: SENTINEL }).baseUrl).toBe(url);
+  expect(new LLMConfig({ provider: "azure", base_url: url }).baseUrl).toBe(url);
 });
 
 test.each([
@@ -166,11 +146,10 @@ test.each([
   "https://" + "a".repeat(100_000) + ".example.com/v1",
   GATEWAY + "a".repeat(2049 - GATEWAY.length),
 ])("other url %# is rejected without echoing it", (url) => {
-  const message = thrown({ provider: "openai", base_url: url, api_key: SENTINEL }).message;
+  const message = thrown({ provider: "azure", base_url: url }).message;
   expect(message).toContain("base_url");
   // The shape message contains "https://", so the bare "https://" value can't be checked for an echo.
   if (url !== "https://") expect(message).not.toContain(url);
-  expect(message).not.toContain(SENTINEL);
 });
 
 test.each([
@@ -181,148 +160,76 @@ test.each([
   "https://res.openai.azure.com/openai/v1/a?b/c",
   "https://res.openai.azure.com?api-version=1",
   "https://res.openai.azure.com#frag",
-  "http://127.0.0.1:1/v1?key=" + SENTINEL,
+  "http://127.0.0.1:1/v1?key=" + KEY,
   "http://[::1]:8000/v1#f",
   "http://[::1]?x=1",
 ])("a url with a query or fragment %# is rejected as a query or fragment", (url) => {
-  const message = thrown({ provider: "openai", base_url: url, api_key: SENTINEL }).message;
+  const message = thrown({ provider: "azure", base_url: url }).message;
   expect(message).toContain("without credentials, query, or fragment");
   expect(message).not.toContain("ASCII URL characters");
   expect(message).not.toContain(url);
-  expect(message).not.toContain(SENTINEL);
+  expect(message).not.toContain(KEY);
 });
 
 test("a url with whitespace and a query gets the character message", () => {
   const url = "https://res.openai azure.com/openai/v1/?x=1";
-  const message = thrown({ provider: "openai", base_url: url, api_key: SENTINEL }).message;
+  const message = thrown({ provider: "azure", base_url: url }).message;
   expect(message).toContain("ASCII URL characters");
   expect(message).not.toContain(url);
 });
 
-test.each([[{ provider: "openai" }], [{ api_key: SENTINEL }], [{}]])(
-  "base_url needs a key and provider in the same config %#",
-  (fields) => {
-    const message = thrown({ base_url: AZURE_V1, ...fields }).message;
-    expect(message).toContain("api_key and llm_config.provider");
-    expect(message).not.toContain(SENTINEL);
-  },
-);
+// One row per field, with what its message must say.
+const CREDENTIALS: [string, unknown, string][] = [
+  ["api_key", KEY, "save the key with `yian auth`, or set the provider's key variable"],
+  ["base_url", AZURE_V1, "accepted only beside provider: azure"],
+  ["organization", "org-1", "save it with the provider's login by `yian auth`"],
+  ["project", "proj-1", "save it with the provider's login by `yian auth`"],
+  ["headers", { "X-Team": KEY }, "save them with the provider's login by `yian auth`"],
+];
 
-test("ollama rejects base_url", () => {
-  expect(thrown({ provider: "ollama", base_url: AZURE_V1, api_key: SENTINEL }).message).toContain(
-    "provider ollama does not take",
-  );
-});
-
-test("azure takes its resource endpoint as base_url with or without a key", () => {
-  const config = new LLMConfig({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
-  expect(config.dump()).toEqual({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
-  const keyed = new LLMConfig({ provider: "azure", base_url: AZURE_RESOURCE, api_key: SENTINEL });
-  expect(keyed.baseUrl).toBe(AZURE_RESOURCE);
-  expect(thrown({ provider: "azure", base_url: "http://res.openai.azure.com/" }).message).toContain("https");
-});
-
-test("an authored layer may set base_url only beside provider azure", () => {
-  expect(hostOnlyFieldError({ provider: "azure", base_url: AZURE_RESOURCE })).toBeNull();
-  for (const layer of [{ base_url: AZURE_RESOURCE }, { provider: "openai", base_url: AZURE_V1 }]) {
-    expect(hostOnlyFieldError(layer)?.[0]).toBe("base_url");
-    expect(hostOnlyFieldError(layer)?.[1]).toContain("provider: azure");
+test.each(CREDENTIALS)("an LLMConfig refuses %s whatever its value", (field, value, says) => {
+  for (const given of [value, null, undefined, ""]) {
+    for (const layer of [{ [field]: given }, { provider: "openai", [field]: given }]) {
+      const error = thrown(layer);
+      expect(error.issues.map(({ loc, type }) => [loc, type])).toEqual([[[field], "value_error"]]);
+      expect(error.message).toContain(`llm_config.${field} is `);
+      expect(error.message).toContain(says);
+      expect(error.message).not.toContain(KEY);
+    }
   }
-  expect(hostOnlyFieldError({ provider: "azure", api_key: SENTINEL })).not.toBeNull();
 });
 
-test("popHostCredentials takes the url only with the layer's key", () => {
-  let layer: Record<string, unknown> = { provider: "openai", model: "gpt-5.4", base_url: AZURE_V1, api_key: SENTINEL };
-  let host = popHostCredentials(layer);
-  expect([host.apiKey, host.baseUrl]).toEqual([SENTINEL, AZURE_V1]);
-  expect(layer).toEqual({ provider: "openai", model: "gpt-5.4" });
-  host = popHostCredentials({ provider: "openai", api_key: SENTINEL });
-  expect([host.apiKey, host.baseUrl]).toEqual([SENTINEL, null]);
-  expect(fields(popHostCredentials({ provider: "openai" }))).toEqual(NO_CONNECTION);
-
-  let error = caught(() => popHostCredentials({ provider: "openai", base_url: AZURE_V1 }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("api_key");
-
-  // Without a host key, an Azure endpoint is an ordinary layer setting.
-  layer = { provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE };
-  expect(fields(popHostCredentials(layer))).toEqual(NO_CONNECTION);
-  expect(layer).toEqual({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
-  // Empty headers are no headers, so the endpoint stays a layer setting beside them too.
-  for (const headers of [{}, { "X-A": undefined }]) {
-    layer = { provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE, headers };
-    expect(fields(popHostCredentials(layer))).toEqual(NO_CONNECTION);
-    expect(layer).toEqual({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
+test("only azure takes a base_url, and nothing else that says where a key goes", () => {
+  expect(credentialFieldError({ provider: "azure", base_url: AZURE_RESOURCE })).toBeNull();
+  expect(credentialFieldError({ provider: "azure", base_url: null })).toBeNull();
+  for (const provider of ["openai", "ollama", "Azure", null]) {
+    expect(credentialFieldError({ provider, base_url: AZURE_RESOURCE })?.[0]).toBe("base_url");
   }
-  // A host Azure key never goes to an endpoint another layer names.
-  error = caught(() => popHostCredentials({ provider: "azure", model: "gpt-4o", api_key: SENTINEL }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("base_url");
-  expect(error.message).not.toContain(SENTINEL);
-  host = popHostCredentials({ provider: "azure", base_url: AZURE_RESOURCE, api_key: SENTINEL });
-  expect([host.apiKey, host.baseUrl]).toEqual([SENTINEL, AZURE_RESOURCE]);
-
-  const unsafe = { provider: "openai", base_url: "http://gateway.example.com", api_key: SENTINEL };
-  error = caught(() => popHostCredentials(unsafe));
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("https");
-  expect(error.message).not.toContain("gateway.example.com");
-  expect(error.message).not.toContain(SENTINEL);
+  // An inherited provider is another layer's: it can't let a base_url through.
+  expect(credentialFieldError(Object.assign(Object.create({ provider: "azure" }), { base_url: AZURE_RESOURCE }))?.[0]).toBe("base_url");
+  expect(credentialFieldError({ provider: "azure", base_url: AZURE_RESOURCE, api_key: KEY })?.[0]).toBe("api_key");
+  // The first field in their fixed order is the one named.
+  expect(credentialFieldError({ headers: {}, project: "p" })?.[0]).toBe("project");
+  for (const other of [["api_key"], null, "api_key", { model: "m" }]) expect(credentialFieldError(other)).toBeNull();
 });
 
 test("azure config without base_url fails the model check", () => {
   expect(() => checkModelConfig({ provider: "azure", model: "gpt-4o" })).toThrow(/set llm_config\.base_url/);
-  expect(() => checkModelConfig({ provider: "azure", model: "gpt-4o", api_key: SENTINEL })).toThrow(
-    /set llm_config\.base_url/,
-  );
   const [validated] = checkModelConfig({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
   expect(validated.baseUrl).toBe(AZURE_RESOURCE);
 });
 
-test("an openai base_url pins a host connection to that endpoint", () => {
-  const resolved = resolveModelConfig(
-    { provider: "openai", model: "gpt-5.4", base_url: AZURE_V1, api_key: SENTINEL },
-    { env },
-  );
-  expect(resolved["base_url"]).toBe(AZURE_V1);
-  expect((resolved["_connection"] as Connection).source).toBe("host");
-  expect((resolved["_connection"] as Connection).endpoint).toBe(AZURE_V1);
-  const { api_key: _key, ...rest } = resolved;
-  expect(JSON.stringify(rest)).not.toContain(SENTINEL);
-  const [validated, connection] = splitModelConfig(resolved);
-  expect([validated.baseUrl, connection!.endpoint]).toEqual([AZURE_V1, AZURE_V1]);
+test("a recorded openai config with a base_url is refused, even its connection's endpoint", async () => {
+  vars.set("OPENAI_API_KEY", KEY);
+  vars.set("OPENAI_BASE_URL", AZURE_V1);
+  const config = { ...resolveModelConfig({ provider: "openai", model: "gpt-5.4" }, { env }), base_url: AZURE_V1 };
+  expect(caught(() => splitModelConfig(config)).message).toContain("only beside provider: azure");
+  const built = await chatModelFromConfig(config, { env, onWarning: () => {} }).catch((thrown: Error) => thrown);
+  expect(built).toBeInstanceOf(RangeError);
+  expect((built as Error).message).toContain("only beside provider: azure");
 });
 
-test("a base_url must match its pinned connection", async () => {
-  const resolved = resolveModelConfig(
-    { provider: "openai", model: "gpt-5.4", base_url: AZURE_V1, api_key: SENTINEL },
-    { env },
-  );
-  const moved = {
-    ...resolved,
-    _connection: { ...(resolved["_connection"] as Connection), endpoint: "https://api.openai.com/v1" },
-  };
-  const stored = {
-    ...resolved,
-    _connection: {
-      method: "api_key",
-      source: "environment",
-      credential_id: "a".repeat(64),
-      endpoint: AZURE_V1,
-      store_path: null,
-    },
-  };
-  for (const config of [moved, stored]) {
-    const error = caught(() => splitModelConfig(config));
-    expect(error).toBeInstanceOf(RangeError);
-    expect(error.message).toContain("host connection endpoint");
-    const built = await chatModelFromConfig(config, { env, onWarning: () => {} }).catch((thrown: Error) => thrown);
-    expect(built).toBeInstanceOf(RangeError);
-    expect((built as Error).message).toContain("host connection endpoint");
-  }
-});
-
-// --- clients send the key to the base_url --- //
+// --- clients send the key to the endpoint variable's URL --- //
 
 interface Sent {
   url: string;
@@ -356,58 +263,41 @@ async function ask(config: Record<string, unknown>, send?: Send): Promise<unknow
   );
 }
 
-const COMPATIBLE = ["vllm", "deepseek", "openrouter"];
-
-test.each(COMPATIBLE)("openai-compatible clients send the key to the base_url (%s)", async (provider) => {
-  // The provider's own endpoint variable and key must not win over the config.
-  vars.set("VLLM_BASE_URL", "http://127.0.0.1:9/v1");
-  vars.set(`${provider.toUpperCase()}_API_KEY`, "sk-environment-key");
-  const { requests, send } = recorder();
-  await ask({ provider, model: "m", base_url: "https://gateway.example.com/v1", api_key: SENTINEL }, send);
-  expect(requests.map(({ url }) => url)).toEqual(["https://gateway.example.com/v1/chat/completions"]);
-  expect(requests[0]!.headers.get("authorization")).toBe(`Bearer ${SENTINEL}`);
-});
-
-test("openai sends the key to an azure v1 base_url", async () => {
-  vars.set("OPENAI_API_KEY", "sk-environment-key");
-  vars.set("OPENAI_BASE_URL", "https://proxy.example.com/v1");
-  // A saved subscription must not take over a keyed config either.
-  await new AuthStore(null, { env }).save(
-    "openai",
-    new OAuthCredentials({
-      accessToken: "access-secret",
-      refreshToken: "refresh-secret",
-      expiresAt: 4102444800,
-      accountId: "account",
-    }),
-    "gpt-5.5",
-  );
-  const { requests, send } = recorder();
-  await ask({ provider: "openai", model: "gpt-5.4", base_url: AZURE_V1, api_key: SENTINEL }, send);
-  expect(requests.map(({ url }) => url)).toEqual(["https://res.openai.azure.com/openai/v1/responses"]);
-  expect(requests[0]!.headers.get("authorization")).toBe(`Bearer ${SENTINEL}`);
-  expect(JSON.parse(requests[0]!.body).model).toBe("gpt-5.4");
-});
-
-// Gemini's base_url is the API root, and the route streams with `alt=sse`.
-const DEDICATED: [string, string, string, string][] = [
-  ["anthropic", "claude-sonnet-4-5", "x-api-key", "v1/messages"],
-  ["google", "gemini-2.5-flash", "x-goog-api-key", "v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"],
+/** A model id, the variable that names the endpoint, the key's header, its value and the path under the endpoint. */
+const CLIENTS: [string, string, string, string, string, string][] = [
+  ["openai", "gpt-5.4", "OPENAI_BASE_URL", "authorization", `Bearer ${KEY}`, "responses"],
+  ["vllm", "m", "VLLM_BASE_URL", "authorization", `Bearer ${KEY}`, "chat/completions"],
+  ["anthropic", "claude-sonnet-4-5", "ANTHROPIC_BASE_URL", "x-api-key", KEY, "v1/messages"],
 ];
 
-test.each(DEDICATED)("dedicated clients send the key to the base_url (%s)", async (provider, model, header, path) => {
-  // Neither the provider's own key nor its endpoint variables may win over the config.
-  for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL", "GOOGLE_GEMINI_BASE_URL"]) {
-    vars.set(name, "https://decoy.example.com");
-  }
-  vars.set(`${provider.toUpperCase()}_API_KEY`, "sk-environment-key");
+test.each(CLIENTS)("clients send the key to the endpoint variable's URL (%s)", async (provider, model, variable, header, value, path) => {
+  vars.set(variable, AZURE_V1);
+  vars.set(`${provider.toUpperCase()}_API_KEY`, KEY);
   const { requests, send } = recorder();
-  const error = await ask({ provider, model, base_url: GATEWAY, api_key: SENTINEL }, send);
-  expect(error).toBeInstanceOf(ProviderError);
-  expect(requests.map(({ url, headers }) => [url, headers.get(header)])).toEqual([[`${GATEWAY}${path}`, SENTINEL]]);
+  expect(await ask({ provider, model }, send)).toBeInstanceOf(ProviderError);
+  expect(requests.map(({ url, headers }) => [url, headers.get(header)])).toEqual([[`${AZURE_V1}${path}`, value]]);
+  if (provider === "openai") expect(JSON.parse(requests[0]!.body).model).toBe(model);
 });
 
-const REDIRECT = "dedicated clients do not follow a redirect with the key (%s)";
+test("endpoint variables yian doesn't read move no client", async () => {
+  for (const name of ["ANTHROPIC_API_URL", "GOOGLE_GEMINI_BASE_URL", "DEEPSEEK_BASE_URL"]) {
+    vars.set(name, "https://decoy.example.com");
+  }
+  for (const [provider, model, url] of [
+    ["anthropic", "claude-sonnet-4-5", "https://api.anthropic.com/v1/messages"],
+    [
+      "google",
+      "gemini-2.5-flash",
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    ],
+    ["deepseek", "deepseek-chat", "https://api.deepseek.com/chat/completions"],
+  ] as const) {
+    vars.set(`${provider.toUpperCase()}_API_KEY`, KEY);
+    const { requests, send } = recorder();
+    expect(await ask({ provider, model }, send)).toBeInstanceOf(ProviderError);
+    expect(requests.map((request) => request.url)).toEqual([url]);
+  }
+});
 
 /** Listen on a free loopback port and return the server's root URL. */
 async function listen(server: http.Server): Promise<string> {
@@ -421,7 +311,7 @@ async function stop(server: http.Server): Promise<void> {
   await new Promise((resolve) => server.close(resolve));
 }
 
-test.each(DEDICATED)(REDIRECT, async (provider, model, header, path) => {
+test("a client does not follow a redirect with the key", async () => {
   // The first server answers 307 to the second, which must never be contacted.
   const seen: http.IncomingMessage[] = [];
   let contacted = 0;
@@ -435,10 +325,12 @@ test.each(DEDICATED)(REDIRECT, async (provider, model, header, path) => {
   });
   const root = await listen(first);
   try {
-    const error = await ask({ provider, model, base_url: `${root}/`, api_key: SENTINEL });
+    vars.set("ANTHROPIC_BASE_URL", `${root}/`);
+    vars.set("ANTHROPIC_API_KEY", KEY);
+    const error = await ask({ provider: "anthropic", model: "claude-sonnet-4-5" });
     expect(error).toBeInstanceOf(ProviderError);
     expect((error as ProviderError).kind).toBe("redirect");
-    expect(seen.map((req) => [req.url, req.headers[header]])).toEqual([[`/${path}`, SENTINEL]]);
+    expect(seen.map((req) => [req.url, req.headers["x-api-key"]])).toEqual([["/v1/messages", KEY]]);
     expect(contacted).toBe(0);
   } finally {
     await Promise.all([stop(first), stop(second)]);
@@ -539,109 +431,5 @@ describe("edge cases", () => {
     // Only one suffix is stripped.
     expect(azureResourceEndpoint("https://res.example.com/openai/openai/v1")).toBe("https://res.example.com/openai");
     expect(azureResourceEndpoint("https://res.example.com/v1")).toBe("https://res.example.com/v1");
-  });
-
-  test("a HostConnection hides its key and headers and is frozen", () => {
-    const host = popHostCredentials({
-      provider: "openai",
-      api_key: SENTINEL,
-      organization: "org-1",
-      headers: { "X-Team": "sentinel-header-value" },
-    });
-    expect(fields(host)).toEqual({
-      apiKey: SENTINEL,
-      baseUrl: null,
-      organization: "org-1",
-      project: null,
-      headers: { "X-Team": "sentinel-header-value" },
-    });
-    for (const shown of [JSON.stringify(host), inspect(host, { showHidden: true, depth: null })]) {
-      expect(shown).not.toContain(SENTINEL);
-      expect(shown).not.toContain("sentinel-header-value");
-    }
-    expect(JSON.parse(JSON.stringify(host))).toEqual({ baseUrl: null, organization: "org-1", project: null });
-    expect(Object.isFrozen(host)).toBe(true);
-    expect(Object.isFrozen(host.headers)).toBe(true);
-    expect(host.headers).not.toBe(host.headers);
-    expect(fields(new HostConnection())).toEqual(NO_CONNECTION);
-  });
-
-  test("popHostCredentials removes the fields it takes, null ones too", () => {
-    const layer: Record<string, unknown> = {
-      provider: "openai",
-      api_key: null,
-      organization: null,
-      project: null,
-      headers: null,
-      base_url: null,
-      model: "m",
-    };
-    expect(fields(popHostCredentials(layer))).toEqual(NO_CONNECTION);
-    expect(layer).toEqual({ provider: "openai", model: "m" });
-    expect(Object.keys(layer)).toEqual(["provider", "model"]);
-  });
-
-  test("popHostCredentials refuses Azure settings without a key", () => {
-    const layer: Record<string, unknown> = { provider: "azure", organization: "org-1", base_url: AZURE_RESOURCE };
-    const error = caught(() => popHostCredentials(layer));
-    expect(error).toBeInstanceOf(ValidationError);
-    expect(error.message).toContain("apply only to provider openai");
-    expect(caught(() => popHostCredentials({ provider: "azure", headers: { "X-Team": "t" } })).message).toContain(
-      "llm_config.headers needs llm_config.api_key",
-    );
-    const badUrl = caught(() => popHostCredentials({ provider: "azure", base_url: "http://res.openai.azure.com/" }));
-    expect(badUrl).toBeInstanceOf(RangeError);
-    expect(badUrl).not.toBeInstanceOf(ValidationError);
-    expect(badUrl.message).toContain("https");
-  });
-
-  test("hostOnlyFieldError counts a null value and follows the field order", () => {
-    expect(hostOnlyFieldError({ api_key: null })).toEqual([
-      "api_key",
-      "llm_config.api_key is a host credential; pass it in the run's llm_config, not in a flow file",
-    ]);
-    expect(hostOnlyFieldError({ headers: {}, project: "p" })).toEqual([
-      "project",
-      "llm_config.project goes wherever the host's api_key is sent; pass it with that key in the run's " +
-        "llm_config, or save it with the login by `yian auth`, not in a flow file",
-    ]);
-    expect(hostOnlyFieldError({ api_key: undefined, model: "m" })).toBeNull();
-    expect(hostOnlyFieldError(["api_key"])).toBeNull();
-    expect(hostOnlyFieldError(null)).toBeNull();
-  });
-
-  test("popApiKey needs a provider", () => {
-    for (const provider of [undefined, null]) {
-      const layer: Record<string, unknown> = { provider, api_key: SENTINEL };
-      const error = caught(() => popApiKey(layer));
-      expect(error).toBeInstanceOf(RangeError);
-      expect(error).not.toBeInstanceOf(ValidationError);
-      expect(error.message).toBe(
-        "llm_config.api_key needs llm_config.provider, so the key goes only to that provider",
-      );
-      expect(Object.hasOwn(layer, "api_key")).toBe(false);
-    }
-  });
-
-  test("popApiKey names a provider that is set but not a provider", () => {
-    for (const provider of [false, "", 0n, 0, [], {}]) {
-      const layer: Record<string, unknown> = { provider, api_key: SENTINEL };
-      const error = caught(() => popApiKey(layer));
-      expect(error).toBeInstanceOf(ValidationError);
-      expect((error as ValidationError).issues.map(({ loc, type }) => [loc, type])).toEqual([
-        [["provider"], "literal_error"],
-      ]);
-      expect(error.message).not.toContain(SENTINEL);
-      expect(Object.hasOwn(layer, "api_key")).toBe(false);
-    }
-  });
-
-  test("popApiKey returns a valid key and refuses a bad one", () => {
-    const layer: Record<string, unknown> = { provider: "openai", api_key: SENTINEL };
-    expect(popApiKey(layer)).toBe(SENTINEL);
-    expect(layer).toEqual({ provider: "openai" });
-    expect(popApiKey({ api_key: null })).toBeNull();
-    expect(caught(() => popApiKey({ provider: "bogus", api_key: SENTINEL }))).toBeInstanceOf(ValidationError);
-    expect(caught(() => popApiKey({ provider: "openai", api_key: "" })).message).toContain("must not be empty");
   });
 });

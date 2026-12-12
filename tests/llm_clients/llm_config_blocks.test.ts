@@ -1,4 +1,9 @@
-/** Provider blocks in `llm_config`: which block checks each key, block names, and dumps. */
+/**
+ * Provider blocks in `llm_config`: which block checks each key, block names, and dumps; host intake
+ * through `LLMConfig.fromHost`; and validation messages, which never hold a value.
+ */
+
+import { inspect } from "node:util";
 
 import { describe, expect, test } from "bun:test";
 
@@ -10,10 +15,10 @@ import { fromHost } from "../../src/typesys/values.ts";
 
 const SENTINEL = "sk-sentinel-5f0c2a9e";
 
-/** Return the `ValidationError` that building an `LLMConfig` from `data` throws. */
-function failure(data: unknown): ValidationError {
+/** Return the `ValidationError` that building an `LLMConfig` from `data` (with `make`) throws. */
+function failure(data: unknown, make: (data: unknown) => unknown = (value) => new LLMConfig(value)): ValidationError {
   try {
-    new LLMConfig(data);
+    make(data);
   } catch (error) {
     expect(error).toBeInstanceOf(ValidationError);
     expect((error as ValidationError).title).toBe("LLMConfig");
@@ -46,11 +51,7 @@ test("llm config keys are spelled as authored", () => {
     new Set([
       "provider",
       "model",
-      "api_key",
       "base_url",
-      "organization",
-      "project",
-      "headers",
       "structured_output",
       "api",
       ...SUPPORTED_LLM_PROVIDERS,
@@ -97,11 +98,6 @@ test("keyword construction still works", () => {
   const config = new LLMConfig({ provider: "openai", model: "gpt-5.4" });
   expect(config.provider).toBe("openai");
   expect(config.model).toBe("gpt-5.4");
-});
-
-test("keyword construction takes an api_key", () => {
-  const config = new LLMConfig({ provider: "openai", model: "gpt-5.4", api_key: "sk-x" });
-  expect(config.apiKey).toBe("sk-x");
 });
 
 test("unset blocks are absent from every dump", () => {
@@ -278,6 +274,74 @@ test("host layer accepts a dash block", () => {
   validateLayer({ "qwen-cn": { enable_thinking: true } });
 });
 
+describe("fromHost", () => {
+  test("fromHost takes a JSON config with whole numbers as ints", () => {
+    const data = { provider: "anthropic", anthropic: { max_tokens: 1024 } };
+    const config = LLMConfig.fromHost(data);
+    expect(config.blockFor("anthropic")["max_tokens"]).toBe(1024n);
+    expect(failure(data).issues.map((issue) => issue.type)).toContain("int_type");
+  });
+
+  test("fromHost refuses what the constructor refuses", () => {
+    const data = { provider: "nope" };
+    expect(failure(data, LLMConfig.fromHost).issues).toEqual(failure(data).issues);
+  });
+
+  test("fromHost refuses a value that is not a yian value", () => {
+    const key = "sk-proj-SENTINEL-0123456789abcdef";
+    for (const data of [{ model: NaN }, JSON.parse('{"model": "\\ud800"}'), { model: `${key}\ud800` }]) {
+      let error: unknown;
+      try {
+        LLMConfig.fromHost(data);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(RangeError);
+      expect((error as Error).name).toBe("TypeCheckError");
+      expect((error as Error).message).not.toContain("SENTINEL");
+    }
+  });
+});
+
+describe("value-free validation messages", () => {
+  const K = "sk-proj-SENTINEL-0123456789abcdef";
+  // Each config is refused and holds K as a value, never as a key.
+  const CASES: [string, Record<string, unknown>][] = [
+    ["provider", { provider: K }],
+    ["api_key", { provider: "openai", api_key: K }],
+    ["base_url", { provider: "openai", base_url: `https://${K}.example/` }],
+    ["base_url userinfo", { provider: "azure", base_url: `https://${K}@x.example/` }],
+    ["base_url query", { provider: "azure", base_url: `https://x.example/?k=${K}` }],
+    ["organization", { organization: K }],
+    ["project", { project: K }],
+    ["headers", { headers: { "X-Gateway": K } }],
+    ["reasoning effort", { openai: { reasoning: { effort: K } } }],
+    ["reasoning", { openai: { reasoning: K } }],
+    ["long safety_identifier", { openai: { safety_identifier: K.repeat(4) } }],
+    ["long metadata value", { openai: { metadata: { a: K.repeat(20) } } }],
+    ["temperature", { temperature: K }],
+    ["retired anthropic_effort", { anthropic_effort: K }],
+    ["anthropic block", { anthropic: { output_config: { effort: K } } }],
+    ["google block", { google: { generationConfig: { thinkingConfig: { thinkingLevel: K } } } }],
+    ["sandbox", { sandbox: K }],
+  ];
+
+  test.each(CASES)("validation messages and issues never hold a key-shaped value (%s)", (_label, data) => {
+    for (const make of [(value: unknown) => new LLMConfig(value), LLMConfig.fromHost]) {
+      const error = failure(data, make);
+      expect(error.message).not.toContain("SENTINEL");
+      expect(inspect(error)).not.toContain("SENTINEL");
+      expect(JSON.stringify(error.issues)).not.toContain("SENTINEL");
+    }
+  });
+
+  test("validation messages name keys as written, at any depth", () => {
+    for (const data of [{ [K]: 1 }, { openai: { [K]: 1 } }, { openai: { metadata: { [K]: 5 } } }]) {
+      expect(error(data)).toContain(K);
+    }
+  });
+});
+
 describe("edge cases", () => {
   test("a non-record is not a config", () => {
     for (const data of [[1], null, "provider: openai", new Map()]) {
@@ -300,24 +364,19 @@ describe("edge cases", () => {
       issues({
         zzz: 1n,
         anthropic: 3n,
-        headers: { "X-A": 1n },
-        project: 3n,
-        organization: "",
+        api: "tty",
+        structured_output: "json",
         base_url: "ftp://x",
-        api_key: "",
         model: 1n,
-        provider: "x",
+        provider: "azure",
         aaa: 2n,
         openai: { x: 1n },
       }).map(({ loc, type }) => [loc, type]),
     ).toEqual([
-      [["provider"], "literal_error"],
       [["model"], "string_type"],
-      [["api_key"], "value_error"],
       [["base_url"], "value_error"],
-      [["organization"], "value_error"],
-      [["project"], "string_type"],
-      [["headers", "X-A"], "string_type"],
+      [["structured_output"], "literal_error"],
+      [["api"], "literal_error"],
       [["openai"], "value_error"],
       [["anthropic"], "model_type"],
       [["zzz"], "extra_forbidden"],
@@ -337,40 +396,18 @@ describe("edge cases", () => {
     ]);
   });
 
-  test("field errors come before the connection rule", () => {
-    expect(issues({ base_url: "https://a.example", model: 1n })).toEqual([
-      { loc: ["model"], type: "string_type", msg: "Input should be a valid string" },
-    ]);
+  test("a credential field is refused before the other fields are read", () => {
+    expect(issues({ base_url: "https://a.example", model: 1n }).map(({ loc }) => loc)).toEqual([["base_url"]]);
+    expect(issues({ provider: "x", headers: {}, zzz: 1n }).map(({ loc }) => loc)).toEqual([["headers"]]);
   });
 
   test("value errors carry the validator's own message", () => {
-    expect(failure({ provider: "openai", api_key: "" }).issues).toEqual([
-      {
-        loc: ["api_key"],
-        type: "value_error",
-        msg: "Value error, api_key must not be empty",
-        error: "api_key must not be empty",
-      },
-    ]);
-    const connection = failure({ base_url: "https://a.example" }).issues;
-    expect(connection).toHaveLength(1);
-    expect(connection[0]!.loc).toEqual([]);
-    expect(connection[0]!.msg).toBe(`Value error, ${connection[0]!.error!}`);
-    expect(connection[0]!.error).toContain("llm_config.base_url needs llm_config.api_key");
-  });
-
-  test("headers must be a record of strings", () => {
-    expect(issues({ headers: ["X-A"] })).toEqual([
-      { loc: ["headers"], type: "dict_type", msg: "Input should be a valid dictionary" },
-    ]);
-    expect(issues({ headers: { "A B": "1" } })).toEqual([
-      {
-        loc: ["headers"],
-        type: "value_error",
-        msg: "Value error, header names must be HTTP tokens: letters, digits and !#$%&'*+-.^_`|~",
-      },
-    ]);
-    expect(new LLMConfig({ provider: "openai", headers: { "X-A": undefined } }).headers).toBeNull();
+    const found = failure({ provider: "azure", base_url: "ftp://x" }).issues;
+    expect(found).toHaveLength(1);
+    expect(found[0]!.loc).toEqual(["base_url"]);
+    expect(found[0]!.type).toBe("value_error");
+    expect(found[0]!.error).toStartWith("base_url must");
+    expect(found[0]!.msg).toBe(`Value error, ${found[0]!.error!}`);
   });
 
   test("blockFor returns fresh copies and refuses a name with no block", () => {
@@ -383,41 +420,35 @@ describe("edge cases", () => {
   });
 
   test("an instance is frozen", () => {
-    const config = new LLMConfig({ provider: "openai", api_key: SENTINEL });
+    const config = new LLMConfig({ provider: "openai" });
     expect(Object.isFrozen(config)).toBe(true);
     expect(() => {
       (config as { model: string | null }).model = "x";
     }).toThrow(TypeError);
-    expect(config.apiKey).toBe(SENTINEL);
   });
 
-  test("JSON.stringify shows exactly the seven public fields", () => {
+  test("JSON.stringify shows exactly the five public fields", () => {
     const config = new LLMConfig({
       provider: "openai",
       model: "gpt-5.4",
-      api_key: SENTINEL,
       openai: { max_output_tokens: 100n },
     });
     expect(JSON.parse(JSON.stringify(config))).toEqual({
       provider: "openai",
       model: "gpt-5.4",
       baseUrl: null,
-      organization: null,
-      project: null,
       structuredOutput: null,
       api: null,
     });
-    expect(JSON.stringify(config)).not.toContain(SENTINEL);
   });
 
   test("undefined properties read as absent", () => {
     const config = new LLMConfig({
       provider: "openai",
-      api_key: undefined,
+      model: undefined,
       temperature: undefined,
       qwen_cn: undefined,
     });
-    expect(config.apiKey).toBeNull();
     expect(config.dump()).toEqual({ provider: "openai", model: null });
     expect(new LLMConfig({ openai: { stream: undefined } }).blockFor("openai")).toEqual({});
   });

@@ -1,37 +1,28 @@
 /**
- * The connection settings (`organization`, `project`, `headers`) come only from the host layer and
- * travel with the host key; header values stay in private fields that neither `inspect` nor JSON
- * shows.
+ * The connection settings (`organization`, `project`, `headers`) come only from a saved login and
+ * travel with its key: no layer sets them, a run records the header names and never a value.
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inspect } from "node:util";
 
 import { afterAll, describe, expect, test } from "bun:test";
 
 import { LoadError } from "../../src/compose/helpers/errors.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { NodeStarted, type RunEvent } from "../../src/events.ts";
-import { ScriptedModel } from "../../src/llm/testing.ts";
-import { type HostConnection, popHostCredentials } from "../../src/llm_clients/config.ts";
+import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
-import { checkRecordedLlmFields, advance, runFlow } from "../../src/run.ts";
+import { runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
-import {
-  rejected,
-  serving,
-  textReply,
-} from "../helpers/run_state_fixtures.ts";
+import { anthropicText, expectHidden, recording, rejected, responsesText, type Sent } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-run-connection-settings-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const SENTINEL = "sk-sentinel-5e0c27b4";
 const HEADER_VALUE = "gw-token-91c3d0aa";
-const AZURE_RESOURCE = "https://res.openai.azure.com/";
 
 const FLOW = `id: routed
 name: routed
@@ -44,44 +35,7 @@ const SETTINGS: Record<string, string> = {
   organization: "{organization: org-abc}",
   project: "{project: proj-abc}",
 };
-const KEYED = { provider: "openai", model: "gpt-5.4", api_key: SENTINEL };
-
-let files = 0;
-
-/** A fresh directory in the file's temp dir. */
-function fresh(): string {
-  const path = join(dir, String(files++));
-  mkdirSync(path);
-  return path;
-}
-
-/** The file's environment with `vars` set. */
-const envWith = (vars: Record<string, string> = {}): Env => hostEnv(dir, vars);
-const env = envWith();
-
-/** Return the error `fn` throws; fails the test when it returns. */
-function thrown(fn: () => unknown): Error {
-  try {
-    fn();
-  } catch (error) {
-    return error as Error;
-  }
-  throw new Error("expected a throw");
-}
-
-/** A model access whose builds answer `ok` and record their configs. */
-const fakeModels = (runEnv: Env = env) =>
-  serving(new ScriptedModel(Array.from({ length: 8 }, () => textReply("ok"))), runEnv);
-
-/** Each agent's organization, project and headers by model id, from the configs `models` received. */
-function seen(models: { configs: readonly Readonly<Record<string, unknown>>[] }) {
-  return Object.fromEntries(
-    models.configs.map((config) => [
-      config["model"],
-      [config["organization"] ?? null, config["project"] ?? null, config["headers"] ?? null],
-    ]),
-  );
-}
+const env = hostEnv(dir, { OPENAI_API_KEY: "sk-environment-key" });
 
 const flowLevel = (layer: string) => FLOW.replace("nodes:", `llm_config: ${layer}\nnodes:`);
 
@@ -126,7 +80,6 @@ describe("a flow file cannot set a connection setting", () => {
         expect(error).toBeInstanceOf(LoadError);
         const message = (error as Error).message;
         expect(message).toContain(`${prefix}${field} `);
-        expect(message).toContain("run's llm_config");
         expect(message).toContain("yian auth");
         expect(message).not.toContain(HEADER_VALUE);
       });
@@ -138,123 +91,23 @@ describe("a flow layer set in code cannot set a connection setting", () => {
   for (const field of ["organization", "project", "headers"]) {
     test(field, async () => {
       // A flow built in code skips the loader; the cascade still refuses the setting.
-      const models = fakeModels();
+      const models = recording(env, responsesText("ok"));
       const flow = await loadFlow(FLOW, { env });
       const value = field === "headers" ? { "X-Gateway": HEADER_VALUE } : "org-abc";
       (flow.compiled.nodes.get("agent") as AgentNode).ownLlmConfig = { [field]: value };
-      const error = await rejected(runFlow(flow, {}, { llmConfig: KEYED, models, env }));
+      const llmConfig = { provider: "openai", model: "gpt-5.4" };
+      const error = await rejected(runFlow(flow, {}, { llmConfig, models, env }));
       expect(error).toBeInstanceOf(RangeError);
       expect((error as Error).message).toContain(`llm_config.${field} `);
       expect((error as Error).message).not.toContain(HEADER_VALUE);
-      expect(models.configs).toEqual([]);
+      expect(models.requests).toEqual([]);
     });
   }
 });
 
-/** A host connection's fields, its key and header values included. */
-function fields(host: HostConnection) {
-  return {
-    apiKey: host.apiKey,
-    baseUrl: host.baseUrl,
-    organization: host.organization,
-    project: host.project,
-    headers: host.headers,
-  };
-}
-
-test("pop host credentials takes the settings with the key", () => {
-  const layer: Record<string, unknown> = {
-    ...KEYED,
-    organization: "org-abc",
-    project: "proj-abc",
-    headers: { "X-Gateway": HEADER_VALUE },
-  };
-  const host = popHostCredentials(layer);
-  expect(layer).toEqual({ provider: "openai", model: "gpt-5.4" });
-  expect(host.apiKey).toBe(SENTINEL);
-  expect([host.baseUrl, host.organization, host.project]).toEqual([null, "org-abc", "proj-abc"]);
-  expect(host.headers).toEqual({ "X-Gateway": HEADER_VALUE });
-  for (const shown of [inspect(host, { depth: null }), JSON.stringify(host)]) {
-    expect(shown).not.toContain(HEADER_VALUE);
-    expect(shown).not.toContain(SENTINEL);
-  }
-  expect(() => {
-    (host as { organization: string | null }).organization = "org-other";
-  }).toThrow(TypeError);
-});
-
-test("pop host credentials without settings returns none for them", () => {
-  const none = { apiKey: null, baseUrl: null, organization: null, project: null, headers: null };
-  expect(fields(popHostCredentials({ provider: "openai" }))).toEqual(none);
-  const host = popHostCredentials({ provider: "anthropic", api_key: SENTINEL, headers: {} });
-  expect([host.organization, host.project, host.headers]).toEqual([null, null, null]);
-});
-
-describe("pop host credentials refuses settings without the layers key", () => {
-  for (const [id, layer] of [
-    ["organization", { provider: "openai", organization: "org-abc" }],
-    ["project", { provider: "openai", project: "proj-abc" }],
-    ["headers", { provider: "openai", headers: { "X-Gateway": HEADER_VALUE } }],
-    ["no-provider", { organization: "org-abc" }],
-    ["keyless-azure", { provider: "azure", base_url: AZURE_RESOURCE, headers: { "X-Gateway": HEADER_VALUE } }],
-  ] as const) {
-    test(id, () => {
-      const error = thrown(() => popHostCredentials({ ...layer }));
-      expect(error).toBeInstanceOf(RangeError);
-      expect(error.message).toContain("api_key");
-      expect(error.message).not.toContain(HEADER_VALUE);
-    });
-  }
-});
-
-test("pop host credentials checks the settings against the provider", () => {
-  let error = thrown(() => popHostCredentials({ provider: "anthropic", api_key: SENTINEL, project: "p" }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("provider openai");
-  error = thrown(() => popHostCredentials({ ...KEYED, headers: { Authorization: HEADER_VALUE } }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("Authorization");
-  expect(error.message).not.toContain(HEADER_VALUE);
-});
-
-test("settings without a host key fail before any node runs", async () => {
-  const keyed = envWith({ OPENAI_API_KEY: "sk-environment-key" });
-  const models = fakeModels(keyed);
-  for (const setting of [
-    { organization: "org-abc" },
-    { project: "proj-abc" },
-    { headers: { "X-Gateway": HEADER_VALUE } },
-  ]) {
-    const llmConfig = { provider: "openai", model: "gpt-5.4", ...setting };
-    const error = await rejected(runFlow(await loadFlow(FLOW, { env: keyed }), {}, { llmConfig, models, env: keyed }));
-    expect(error).toBeInstanceOf(RangeError);
-    expect((error as Error).message).toContain("api_key");
-    expect((error as Error).message).not.toContain(HEADER_VALUE);
-  }
-  expect(models.configs).toEqual([]);
-});
-
-test("a run with settings beside its key records no header value", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const llmConfig = { ...KEYED, organization: "org-abc", headers: { "X-Gateway": HEADER_VALUE } };
-  const result = await runFlow(await loadFlow(FLOW, { env }), {}, { log: path, llmConfig, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(models.configs.map((config) => config["model"])).toEqual(["gpt-5.4"]);
-  expect(readFileSync(path, "utf8")).not.toContain(HEADER_VALUE);
-  expect(readFileSync(path, "utf8")).not.toContain(SENTINEL);
-});
-
-// ---- the run records the settings without secrets and binds the values ----
+// ---- a run records a login's settings without secrets, and sends them with its key ----
 
 const OTHER_VALUE = "gw-trace-0b7d41e2";
-const HOST_CONNECTION = {
-  method: "api_key",
-  source: "host",
-  credential_id: null,
-  endpoint: "https://api.openai.com/v1",
-  store_path: null,
-};
 const TWO_PROVIDERS = `id: two
 name: two
 defs:
@@ -268,289 +121,46 @@ nodes:
   other:
     kind: agent
     prompt: hi
-    depends_on: [agent]
+    depends_on: [child]
     llm_config: {provider: anthropic, model: claude-sonnet-4-5}
 output: \${other.output}
 `;
-const HEADERS = { "X-Gateway": HEADER_VALUE, "X-Trace": OTHER_VALUE };
-const ALL_SETTINGS = { ...KEYED, organization: "org-abc", project: "proj-abc", headers: HEADERS };
 
-/** The effective LLM configs the log at `path` records at the run's start. */
-function effective(path: string): Record<string, any> {
-  return JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload["effective_llm_by_static_path"];
-}
-
-test("the run records the settings on the key agents only", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const result = await runFlow(await loadFlow(TWO_PROVIDERS, { env }), {}, {
+test("a saved login's settings go with its key to its provider's agents only", async () => {
+  const root = join(dir, "saved");
+  // The credential store refuses a directory others can read.
+  mkdirSync(root, { mode: 0o700 });
+  const saved: Env = hostEnv(root, { ANTHROPIC_API_KEY: "sk-environment-key" });
+  await new AuthStore(null, { env: saved }).save(
+    "openai",
+    new ApiKeyCredentials(SENTINEL, { "x-trace": OTHER_VALUE, "X-Gateway": HEADER_VALUE }),
+    "gpt-5.4",
+    { organization: "org-abc", project: "proj-abc" },
+  );
+  const path = join(root, "run.jsonl");
+  const models = recording(saved, (sent) =>
+    new URL(sent.url).pathname.endsWith("/messages") ? anthropicText("ok") : responsesText("ok"),
+  );
+  const result = await runFlow(await loadFlow(TWO_PROVIDERS, { env: saved }), {}, {
     log: path,
-    llmConfig: ALL_SETTINGS,
+    llmConfig: { provider: "openai", model: "gpt-5.4" },
     models,
-    env,
+    env: saved,
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const recorded = {
-    provider: "openai",
-    organization: "org-abc",
-    project: "proj-abc",
-    _header_names: ["X-Gateway", "X-Trace"],
-    _host_key: true,
-    _connection: HOST_CONNECTION,
-  };
-  expect(effective(path)["agent"]).toEqual({ ...recorded, model: "gpt-5.4" });
-  expect(effective(path)["child/nested"]).toEqual({ ...recorded, model: "nested-model" });
-  // Another provider's agent gets none of the key's settings.
-  expect(effective(path)["other"]).toEqual({
-    provider: "anthropic",
-    model: "claude-sonnet-4-5",
-    _connection: { method: "api_key", source: "environment", credential_id: null, endpoint: null, store_path: null },
-  });
-  const log = readFileSync(path, "utf8");
-  for (const secret of [HEADER_VALUE, OTHER_VALUE, SENTINEL]) expect(log).not.toContain(secret);
-  // The in-memory node configs carry the values next to the key.
-  expect(seen(models)).toEqual({
-    "gpt-5.4": ["org-abc", "proj-abc", HEADERS],
-    "nested-model": ["org-abc", "proj-abc", HEADERS],
-    "claude-sonnet-4-5": [null, null, null],
-  });
-});
 
-test("header names are recorded sorted for any keyed provider", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const llmConfig = {
-    provider: "anthropic",
-    model: "claude-sonnet-4-5",
-    api_key: SENTINEL,
-    headers: { "x-trace": OTHER_VALUE, "X-Gateway": HEADER_VALUE },
-  };
-  const result = await runFlow(await loadFlow(FLOW, { env }), {}, { log: path, llmConfig, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(effective(path)["agent"]).toEqual({
-    provider: "anthropic",
-    model: "claude-sonnet-4-5",
-    _header_names: ["X-Gateway", "x-trace"],
-    _host_key: true,
-  });
-  expect(seen(models)["claude-sonnet-4-5"]).toEqual([null, null, { "x-trace": OTHER_VALUE, "X-Gateway": HEADER_VALUE }]);
-  expect(readFileSync(path, "utf8")).not.toContain(HEADER_VALUE);
-});
+  const { agent, "child/nested": nested, other } = JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload[
+    "effective_llm_by_static_path"
+  ];
+  const connection = { source: "store", organization: "org-abc", project: "proj-abc", header_names: ["X-Gateway", "x-trace"] };
+  expect(agent).toMatchObject({ provider: "openai", model: "gpt-5.4", _connection: connection });
+  expect(nested).toMatchObject({ provider: "openai", model: "nested-model", _connection: connection });
+  // Another provider's agent gets none of the login's settings.
+  expect(Object.keys(other["_connection"]).sort()).toEqual(["credential_id", "endpoint", "method", "source", "store_path"]);
+  expectHidden(path, [result], [HEADER_VALUE, OTHER_VALUE, SENTINEL]);
 
-test("a key that marks no agent records no settings", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const flow = await loadFlow(
-    FLOW.replace("prompt: hi}", "prompt: hi, llm_config: {provider: anthropic, model: claude-sonnet-4-5}}"),
-    { env },
-  );
-  const result = await runFlow(flow, {}, { log: path, llmConfig: ALL_SETTINGS, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(seen(models)).toEqual({ "claude-sonnet-4-5": [null, null, null] });
-  const agent = effective(path)["agent"];
-  for (const key of ["organization", "project", "_header_names", "_host_key"]) expect(key in agent).toBe(false);
-  expect(readFileSync(path, "utf8")).not.toContain("org-abc");
-  expect(readFileSync(path, "utf8")).not.toContain(HEADER_VALUE);
-});
-
-test("a finished run with recorded settings replays without the key", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const first = await runFlow(await loadFlow(FLOW, { env }), {}, { log: path, llmConfig: ALL_SETTINGS, models, env });
-  expect(first.status, first.failure?.message).toBe("succeeded");
-  const replayed = await advance({ log: path, models, env });
-  expect(replayed.status, replayed.failure?.message).toBe("succeeded");
-  expect(replayed.output).toBe(first.output);
-});
-
-/** Throw when the agent starts, as a host stopping before the model call. */
-function stopBeforeModel(event: RunEvent): void {
-  if (event instanceof NodeStarted && event.nodeId === "agent") throw new Error("host stopped before model");
-}
-
-test("resume with the key keeps the recorded organization", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const llmConfig = { ...KEYED, organization: "org-abc", project: "proj-abc" };
-  const stopped = await rejected(
-    runFlow(await loadFlow(FLOW, { env }), {}, { log: path, onEvent: stopBeforeModel, llmConfig, models, env }),
-  );
-  expect((stopped as Error).message).toContain("host stopped");
-  const result = await advance({ log: path, apiKey: SENTINEL, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(seen(models)).toEqual({ "gpt-5.4": ["org-abc", "proj-abc", null] });
-});
-
-/** Leave at a fresh path the log of a run the host stopped before the model call; return the path. */
-async function interruptedHeaderRun(
-  models: ReturnType<typeof fakeModels>,
-  llmConfig: Record<string, unknown> = ALL_SETTINGS,
-  runEnv: Env = env,
-): Promise<string> {
-  const path = join(fresh(), "run.jsonl");
-  const stopped = await rejected(
-    runFlow(await loadFlow(FLOW, { env: runEnv }), {}, {
-      log: path,
-      onEvent: stopBeforeModel,
-      llmConfig,
-      models,
-      env: runEnv,
-    }),
-  );
-  expect((stopped as Error).message).toContain("host stopped");
-  return path;
-}
-
-test("resume sends the given headers to the key agents", async () => {
-  const models = fakeModels();
-  const path = await interruptedHeaderRun(models);
-  // Names compare without case, as they do in HTTP.
-  const headers = { "x-gateway": HEADER_VALUE, "X-TRACE": OTHER_VALUE };
-  const result = await advance({ log: path, apiKey: SENTINEL, headers, models, env });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(seen(models)).toEqual({ "gpt-5.4": ["org-abc", "proj-abc", { "x-gateway": HEADER_VALUE, "X-TRACE": OTHER_VALUE }] });
-  expect(readFileSync(path, "utf8")).not.toContain(HEADER_VALUE);
-});
-
-describe("resume needs exactly the recorded header names", () => {
-  for (const [headers, named] of [
-    [null, "missing X-Gateway, X-Trace"],
-    [{ "X-Gateway": HEADER_VALUE }, "missing X-Trace"],
-    [{ ...HEADERS, "X-Extra": "extra-3f1c" }, "not recorded X-Extra"],
-  ] as const) {
-    test(named, async () => {
-      const models = fakeModels();
-      const path = await interruptedHeaderRun(models);
-      const before = readFileSync(path);
-      const error = await rejected(
-        advance({ log: path, apiKey: SENTINEL, headers, models, env }),
-      );
-      expect(error).toBeInstanceOf(RangeError);
-      const message = (error as Error).message;
-      expect(message.endsWith(named)).toBe(true);
-      for (const value of [HEADER_VALUE, OTHER_VALUE, "extra-3f1c", SENTINEL]) expect(message).not.toContain(value);
-      expect(readFileSync(path)).toEqual(before);
-      expect(seen(models)).toEqual({});
-    });
-  }
-});
-
-test("resume reports extra header names beside missing ones", async () => {
-  const models = fakeModels();
-  const path = await interruptedHeaderRun(models);
-  const error = await rejected(
-    advance({
-      log: path,
-      apiKey: SENTINEL,
-      headers: { "X-Gateway": HEADER_VALUE, "X-Other": OTHER_VALUE },
-      models,
-      env,
-    }),
-  );
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toContain("missing X-Trace; not recorded X-Other");
-});
-
-test("resume without recorded headers refuses given ones", async () => {
-  const models = fakeModels();
-  const path = await interruptedHeaderRun(models, KEYED);
-  const before = readFileSync(path);
-  const error = await rejected(
-    advance({
-      log: path,
-      apiKey: SENTINEL,
-      headers: { "X-Gateway": HEADER_VALUE },
-      models,
-      env,
-    }),
-  );
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toContain("not recorded X-Gateway");
-  expect(readFileSync(path)).toEqual(before);
-});
-
-test("resume checks the given header values", async () => {
-  const models = fakeModels();
-  const path = await interruptedHeaderRun(models);
-  const before = readFileSync(path);
-  const error = await rejected(
-    advance({
-      log: path,
-      apiKey: SENTINEL,
-      headers: { "X-Gateway": HEADER_VALUE, "X-Trace": "bad\nvalue-77" },
-      models,
-      env,
-    }),
-  );
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toContain("header X-Trace value");
-  expect((error as Error).message).not.toContain("value-77");
-  expect(readFileSync(path)).toEqual(before);
-});
-
-test("resume ignores headers on a run with no key agents", async () => {
-  const keyed = envWith({ OPENAI_API_KEY: "sk-env" });
-  const models = fakeModels(keyed);
-  const path = await interruptedHeaderRun(models, { provider: "openai", model: "gpt-5.4" }, keyed);
-  const result = await advance({
-    log: path,
-    apiKey: SENTINEL,
-    headers: { "X-Anything": HEADER_VALUE },
-    models,
-    env: keyed,
-  });
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(seen(models)).toEqual({ "gpt-5.4": [null, null, null] });
-});
-
-test("a finished run checks the given header names", async () => {
-  const models = fakeModels();
-  const path = join(fresh(), "run.jsonl");
-  const first = await runFlow(await loadFlow(FLOW, { env }), {}, {
-    log: path,
-    llmConfig: ALL_SETTINGS,
-    models,
-    env,
-  });
-  expect(first.status, first.failure?.message).toBe("succeeded");
-  const before = readFileSync(path);
-  let error = await rejected(
-    advance({
-      log: path,
-      apiKey: SENTINEL,
-      headers: { "X-Gateway": HEADER_VALUE },
-      models,
-      env,
-    }),
-  );
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toContain("missing X-Trace");
-  error = await rejected(advance({ log: path, apiKey: SENTINEL, models, env }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toContain("X-Gateway, X-Trace");
-  const replayed = await advance({
-    log: path,
-    apiKey: SENTINEL,
-    headers: HEADERS,
-    models,
-    env,
-  });
-  expect(replayed.output).toBe(first.output);
-  expect(readFileSync(path)).toEqual(before);
-});
-
-test("recorded header names pass the resume field check", () => {
-  const marked = {
-    provider: "openai",
-    model: "gpt-5.4",
-    organization: "org-abc",
-    _header_names: ["X-Gateway"],
-    _host_key: true,
-    _connection: HOST_CONNECTION,
-  };
-  checkRecordedLlmFields({ agent: marked }, new Map());
-  const { _host_key: _, ...unmarked } = marked;
-  const error = thrown(() => checkRecordedLlmFields({ agent: unmarked }, new Map()));
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("Agent 'agent'");
+  const names = ["authorization", "x-api-key", "openai-organization", "openai-project", "x-gateway", "x-trace"];
+  const sent = (request: Sent) => names.map((name) => request.headers.get(name));
+  const settings = [`Bearer ${SENTINEL}`, null, "org-abc", "proj-abc", HEADER_VALUE, OTHER_VALUE];
+  expect(models.requests.map(sent)).toEqual([settings, settings, [null, "sk-environment-key", null, null, null, null]]);
 });

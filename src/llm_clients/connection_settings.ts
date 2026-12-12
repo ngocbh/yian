@@ -14,7 +14,7 @@ import { isRecord } from "../typesys/index.ts";
 
 const CREDENTIAL = "yian sends the credential itself";
 const TRANSPORT = "yian's client sets it";
-const OPENAI_IDS = "give them as the login's organization and project";
+const OPENAI_IDS = "save the id as the login's organization or project";
 
 /**
  * Header names refused for every provider, lowercase name to reason.

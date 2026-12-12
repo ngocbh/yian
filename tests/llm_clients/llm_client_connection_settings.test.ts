@@ -1,8 +1,8 @@
 /**
  * Connection settings (organization, project, headers) reach the request and nothing else. The
- * models are built with `chatModelFromConfig` from a config's `organization`, `project` and
- * `headers` or a saved login, in an environment holding every SDK header and credential variable
- * as an `env-` value, and call a recording `send` (it answers 400, so a test checks the request).
+ * models are built with `chatModelFromConfig` from a saved login, in an environment holding every
+ * SDK header and credential variable as an `env-` value, and call a recording `send` (it answers
+ * 400, so a test checks the request).
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,11 +16,9 @@ import type { Env } from "../../src/defaults.ts";
 import { ExtraHeadersAuth } from "../../src/llm/auth.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
-import { ApiKeyCredentials, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
+import { ApiKeyCredentials } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
-import { LLMConfig } from "../../src/llm_clients/config.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
-import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import type { Send } from "../../src/platform.ts";
 
 /** The runtime's own formatter, the one `console.log` uses: Bun's on Bun, `node:util`'s on Node. */
@@ -74,12 +72,12 @@ function recorder(): { requests: Headers[]; send: Send } {
 const HI = new Request({ messages: [new Message({ role: "user", parts: [new TextPart("hi")] })] });
 
 /** Build `config` without a transport. */
-function build(config: Record<string, unknown> | LLMConfig) {
+function build(config: Record<string, unknown>) {
   return chatModelFromConfig(config, { env, onWarning: () => {} });
 }
 
 /** Build `config`, ask it "hi" and return the one request's headers; the 400 is swallowed. */
-async function ask(config: Record<string, unknown> | LLMConfig): Promise<Headers> {
+async function ask(config: Record<string, unknown>): Promise<Headers> {
   const { requests, send } = recorder();
   const model = await chatModelFromConfig(config, { env, send, onWarning: () => {} });
   await collect(model.stream(HI)).catch(() => null);
@@ -182,48 +180,12 @@ test.each(["anthropic", "google"])(
   assertHeaderValueStaysOut,
 );
 
-test.each(["LLMConfig", "dict"])("model from config sends the settings (%s)", async (carrier) => {
-  const fields = {
-    provider: "openai",
-    model: "gpt-5.5",
-    api_key: "sk-host",
-    organization: "org-config",
-    project: "proj-config",
-    headers: { "X-Gateway": GATEWAY },
-  };
-  const headers = await ask(carrier === "LLMConfig" ? new LLMConfig(fields) : fields);
-  expect(picked(headers, OPENAI_SETTINGS)).toEqual({
-    authorization: "Bearer sk-host",
-    "openai-organization": "org-config",
-    "openai-project": "proj-config",
-    "x-gateway": GATEWAY,
-  });
-  assertNoEnvValues(headers);
-});
-
 test("model from config without settings passes no connection headers", async () => {
   vars.set("OPENAI_API_KEY", "sk-env");
   const model = await build({ provider: "openai", model: "gpt-5.5" });
   expect(model.route.headers).toEqual({});
   expect(model.route.auth).not.toBeInstanceOf(ExtraHeadersAuth);
   expect(await model.route.auth.headers()).toEqual({ Authorization: "Bearer sk-env" });
-});
-
-test("model from config sends anthropic headers", async () => {
-  const headers = await ask(
-    new LLMConfig({
-      provider: "anthropic",
-      model: "claude-sonnet-4-5",
-      api_key: "sk-ant-host",
-      headers: { "X-Gateway": GATEWAY },
-    }),
-  );
-  expect(picked(headers, ["x-api-key", "authorization", "x-gateway"])).toEqual({
-    "x-api-key": "sk-ant-host",
-    authorization: null,
-    "x-gateway": GATEWAY,
-  });
-  assertNoEnvValues(headers);
 });
 
 test("anthropic sends headers", async () => {
@@ -245,37 +207,6 @@ test("google sends headers", async () => {
     "x-gateway": GATEWAY,
   });
   assertNoEnvValues(headers);
-});
-
-/** Build `config` with a recording `send` and return the build error and the requests sent. */
-async function refused(config: Record<string, unknown>): Promise<[Error, Headers[]]> {
-  const { requests, send } = recorder();
-  const error = await chatModelFromConfig(config, { env, send, onWarning: () => {} }).catch((thrown: Error) => thrown);
-  expect(error).toBeInstanceOf(ValidationError);
-  expect((error as Error).message).not.toContain(GATEWAY);
-  return [error as Error, requests];
-}
-
-test("ollama refuses connection headers", async () => {
-  const [error, requests] = await refused({ provider: "ollama", model: "qwen3", headers: { "X-Gateway": GATEWAY } });
-  expect(error.message).toContain("provider ollama does not take llm_config.headers");
-  expect(requests).toEqual([]);
-});
-
-test("subscription model refuses connection headers", async () => {
-  await new AuthStore(null, { env }).save(
-    "openai",
-    new OAuthCredentials({
-      accessToken: "synthetic-access",
-      refreshToken: "synthetic-refresh",
-      expiresAt: 4_102_444_800,
-      accountId: "synthetic-account",
-    }),
-    "gpt-5.5",
-  );
-  const [error, requests] = await refused({ provider: "openai", model: "gpt-5.5", headers: { "X-Gateway": GATEWAY } });
-  expect(error.message).toContain("llm_config.headers needs llm_config.api_key");
-  expect(requests).toEqual([]);
 });
 
 test("a saved openai login sends its settings", async () => {

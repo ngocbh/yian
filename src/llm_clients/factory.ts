@@ -158,6 +158,7 @@ export interface Resolved {
   key: Secret | null;
   /** The key as read at build, for the replay account; outside OpenAI it equals `key`. */
   keyAtBuild: string | null;
+  /** OpenAI's endpoint or the Azure resource's; `null` for a provider whose client picks its own. */
   baseUrl: string | null;
   /** OpenAI-Organization and OpenAI-Project, sent as route headers. */
   idHeaders: Record<string, string>;
@@ -239,10 +240,9 @@ function missingKey(provider: string, variables: readonly string[]): RangeError 
  * Return the key and base URL a Chat Completions vendor's calls use (xAI, DeepSeek, Qwen, GLM,
  * MiniMax, OpenRouter, vLLM).
  *
- * The key is the resolved one, else the provider's non-empty key variable, else `null` for vLLM;
- * the base URL the resolved one, else (vLLM) a non-empty `VLLM_BASE_URL` as written, else
- * `PROVIDER_BASE_URL`; each variable is read only when no earlier source matched. Throws
- * `RangeError` naming the key variable if no key is found.
+ * The key is the resolved one, else the provider's non-empty key variable, read only then, else
+ * `null` for vLLM; the base URL is (vLLM) a non-empty `VLLM_BASE_URL` as written, else
+ * `PROVIDER_BASE_URL`. Throws `RangeError` naming the key variable if no key is found.
  */
 function vendorAccess(provider: string, resolved: Resolved, env: Env): { key: string | null; baseUrl: string } {
   // Every Chat Completions vendor has a key variable.
@@ -251,8 +251,8 @@ function vendorAccess(provider: string, resolved: Resolved, env: Env): { key: st
   if (key === null && !OPTIONAL_API_KEY_PROVIDERS.has(provider)) {
     throw missingKey(provider, [variable]);
   }
-  const envBaseUrl = resolved.baseUrl === null && provider === "vllm" ? env("VLLM_BASE_URL") : undefined;
-  return { key, baseUrl: resolved.baseUrl ?? (envBaseUrl || PROVIDER_BASE_URL[provider]!) };
+  const envBaseUrl = provider === "vllm" ? env("VLLM_BASE_URL") : undefined;
+  return { key, baseUrl: envBaseUrl || PROVIDER_BASE_URL[provider]! };
 }
 
 /** Build the OpenAI API-key route: Responses with a bearer key. */
@@ -381,7 +381,7 @@ function anthropicModel(resolved: Resolved, wiring: Wiring): RouteModel {
   if (key === null) throw missingKey("anthropic", ["ANTHROPIC_API_KEY"]);
   const route = new Route({
     provider: "anthropic",
-    baseUrl: resolved.baseUrl ?? (env("ANTHROPIC_BASE_URL") || ANTHROPIC_ENDPOINT),
+    baseUrl: env("ANTHROPIC_BASE_URL") || ANTHROPIC_ENDPOINT,
     path: "v1/messages",
     auth: withHeaders(new HeaderKeyAuth("x-api-key", key), resolved.secretHeaders),
     headers: { "anthropic-version": ANTHROPIC_VERSION },
@@ -427,7 +427,7 @@ function googleModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const [path, id] = geminiPath(resolved.model);
   const route = new Route({
     provider: "google",
-    baseUrl: resolved.baseUrl ?? GOOGLE_ENDPOINT,
+    baseUrl: GOOGLE_ENDPOINT,
     path,
     query: { alt: "sse" },
     auth: withHeaders(new HeaderKeyAuth("x-goog-api-key", key), resolved.secretHeaders),

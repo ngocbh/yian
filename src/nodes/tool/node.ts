@@ -32,6 +32,7 @@ import {
   isTransientToolError,
   MODEL_TEXT,
   ownModelText,
+  PermanentToolError,
   ToolCheckError,
 } from "../../tools/errors.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
@@ -128,6 +129,17 @@ export function backoff(failure: number, error: unknown, random: () => number): 
 
 /** The `kind` of each step a TOOL records. */
 const STEP_KIND = "tool_attempt";
+
+/** The number, 1-based, of the attempt a start makes first, and how many attempts before it failed. */
+function attemptsOf({ steps }: NodeCaps): { attempt: number; failures: number } {
+  const events = (steps?.prior ?? []).map((step) => step["event"]);
+  // The first attempt of each start is the node's start itself; only in-evaluation retries record a
+  // `started` step.
+  return {
+    attempt: (steps?.starts ?? 1) + events.filter((event) => event === "started").length,
+    failures: events.filter((event) => event === "failed").length,
+  };
+}
 
 /**
  * Return the recorded form of a failed attempt's error: its type name and message, and the text an
@@ -532,6 +544,8 @@ export class ToolNode extends Node {
    * @throws QuestionSpecError when an `ask`'s question list is invalid, before the handler runs.
    * @throws ToolCheckError when a pending call's arguments are over the run's event size limit.
    * @throws CompletedError when the host completed the held call with an error.
+   * @throws PermanentToolError when the call names a tool group the run stopped passing, or
+   *   ToolAttemptsFailed ending with it when an earlier attempt failed.
    * @throws ToolTimeoutError when an `ask` timed out and the declared output doesn't allow null.
    */
   override async forward(inputs: Record<string, unknown>, caps: NodeCaps): Promise<Output | Pending> {
@@ -549,9 +563,28 @@ export class ToolNode extends Node {
       const scope = moduleScope([this.module], tools, caps.console ?? null);
       return await this.callTool(inputs, caps, tools.withNodeScope(scope), callId);
     }
-    const server = this.toolRef.group ?? this.toolRef.name;
-    if (tools.servers?.has(server) === true) return await this.callTool(inputs, caps, tools, callId, server);
-    return await this.callTool(inputs, caps, tools, callId);
+    const group = this.toolRef.group ?? this.toolRef.name;
+    const perStart = tools.perStart(group, this.toolRef.group === null);
+    if (perStart === "absent") throw this.absentError(group, caps);
+    return await this.callTool(inputs, caps, tools, callId, perStart === null ? null : group);
+  }
+
+  /**
+   * Return the error a call of a tool group the run stopped passing fails with, never retried. Its
+   * text says the outcome is unknown when an earlier attempt was cut off, as that one may have run:
+   * the caller of a flow tool may read it.
+   */
+  private absentError(group: string, caps: NodeCaps): Error {
+    const history = (caps.steps?.prior ?? []) as readonly ValueRecord[];
+    const { attempt, failures } = attemptsOf(caps);
+    const cutOff = attempt - 1 > failures;
+    const error = new PermanentToolError(
+      cutOff
+        ? `the call was interrupted and its outcome is unknown; tool group ${reprText(group)} isn't passed to run it ` +
+            "again. Check its effect before retrying"
+        : `tool group ${reprText(group)} isn't available now`,
+    );
+    return failures === 0 ? error : attemptsFailed(this.toolId, history, attempt, error);
   }
 
   /**
@@ -826,10 +859,7 @@ export class ToolNode extends Node {
     const random = caps.random ?? Math.random;
     const { signal, steps } = caps;
     const history: ValueRecord[] = steps === undefined ? [] : [...steps.prior];
-    // The first attempt of each start is the node's start itself; only in-evaluation retries
-    // record a `started` step.
-    let attempt = (steps?.starts ?? 1) + history.filter((step) => step.event === "started").length;
-    let failures = history.filter((step) => step.event === "failed").length;
+    let { attempt, failures } = attemptsOf(caps);
     const record = (step: ValueRecord): void => {
       history.push(step);
       steps?.record(step);

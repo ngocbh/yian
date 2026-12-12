@@ -1830,6 +1830,12 @@ export class RunServers {
     return Object.hasOwn(this.#listings.tools, id) ? this.#listings.tools[id]! : null;
   }
 
+  /** The source of the run's latest listing of the group `key`, passed now or not; `null` when it never listed it. */
+  listedSource(key: string): ListingSource | null {
+    const listed = Object.keys(this.#listings.tools).map((id) => JSON.parse(id) as [string, ListingSource, string]);
+    return listed.findLast(([group]) => group === key)?.[1] ?? null;
+  }
+
   /** Keep `listing`, which an agent of the segment recorded. */
   noteListing(listing: ToolListing): void {
     this.#listings = withListing(this.#listings, listing);

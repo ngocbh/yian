@@ -1746,7 +1746,7 @@ async function startRun(
     runServers = new RunServers(split.servers, runToken());
     claimServers(runServers);
     runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal);
-    const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
+    const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers, perStart: null });
     const hostTypes = memoryTypeTools(flow.memoryTypes);
     checkToolGrants(flow.compiled, runTools);
     checkMemoryGrantNames(flow.compiled, runTools, hostTypes);
@@ -1887,8 +1887,9 @@ async function startRun(
 /**
  * Return the tool set a segment of a run gives its nodes: the host's `tools` but its unopened MCP
  * servers, with `context`, the tool modules the segment started, whether its host completes calls,
- * the host's check before each agent tool call (`null` for none), and the servers the segment
- * opens on first use. `runFlow` and `advance` both build theirs here.
+ * the host's check before each agent tool call (`null` for none), the servers the segment opens on
+ * first use, and the groups the run recorded as resolved per agent start (`null` at run start).
+ * `runFlow` and `advance` both build theirs here.
  */
 function runToolSet(
   tools: Readonly<Record<string, ToolEntry>> | null,
@@ -1898,20 +1899,25 @@ function runToolSet(
     completesCalls: boolean;
     gate: BeforeToolCall | null;
     servers: RunServers;
+    perStart: readonly string[] | null;
   },
 ): ToolSet {
-  const { context, modules, completesCalls, gate, servers } = options;
-  return new ToolSet(tools, { context }).withModules(modules, { completesCalls }).withGate(gate).withServers(servers);
+  const { context, modules, completesCalls, gate, servers, perStart } = options;
+  return new ToolSet(tools, { context }).withModules(modules, { completesCalls }).withGate(gate).withServers(servers, perStart);
 }
 
 /**
- * Return the grants of `node` that resolve in the run's `tools`: all but those naming an MCP server
- * the run opens on first use, whose tools an agent checks when it lists them.
+ * Return the grants of `node` that resolve in the run's `tools`: all but those naming a group the
+ * run resolves at each agent start (`ToolSet.perStart`), passed now or not, whose tools an agent
+ * checks when it lists them.
  */
 function hostGrants(node: Node, tools: ToolSet): readonly ToolGrant[] {
-  const servers = tools.servers;
-  const grants = node.grantedTools();
-  return servers === null ? grants : grants.filter((grant) => !servers.has(grant.kind === "group" ? grant.group : grant.name));
+  return node.grantedTools().filter((grant) => !isPerStart(grant, tools));
+}
+
+/** Whether `grant` names a group the run resolves at each agent start (`ToolSet.perStart`). */
+function isPerStart(grant: ToolGrant, tools: ToolSet): boolean {
+  return tools.perStart(grant.kind === "group" ? grant.group : grant.name, grant.kind === "name") !== null;
 }
 
 /**
@@ -1920,12 +1926,10 @@ function hostGrants(node: Node, tools: ToolSet): readonly ToolGrant[] {
  * name.
  */
 function perStartNames(flow: CompiledFlow, tools: ToolSet): PerStart {
-  const servers = tools.servers;
   const groups = new Set<string>();
-  for (const [, node] of servers === null ? [] : staticNodes(flow)) {
+  for (const [, node] of staticNodes(flow)) {
     for (const grant of node.grantedTools()) {
-      const name = grant.kind === "group" ? grant.group : grant.name;
-      if (servers!.has(name)) groups.add(name);
+      if (isPerStart(grant, tools)) groups.add(grant.kind === "group" ? grant.group : grant.name);
     }
     const call = node.hostToolCall();
     if (call !== null && servedCall(call, tools)) groups.add(call.group ?? call.toolId);
@@ -1933,9 +1937,36 @@ function perStartNames(flow: CompiledFlow, tools: ToolSet): PerStart {
   return { sets: [], groups: [...groups].sort(compareCodeUnits) };
 }
 
-/** Whether a TOOL node's `call` names an MCP server the run opens on first use, which checks it at the call. */
+/**
+ * Whether a TOOL node's `call` names a group the run resolves per start (`ToolSet.perStart`), passed
+ * now or not, which the node checks at the call.
+ */
 function servedCall(call: HostToolCall, tools: ToolSet): boolean {
-  return call.module === null && tools.servers?.has(call.group ?? call.toolId) === true;
+  return call.module === null && tools.perStart(call.group ?? call.toolId, call.group === null) !== null;
+}
+
+/**
+ * Return the groups a resume of `flow` still resolves per agent start: those `recorded` at the run's
+ * start, but the ones only TOOL nodes call that the resume passes as a tool, a group or an open
+ * server, which the nodes call as any of the run's own tools.
+ *
+ * @throws RangeError naming the first group passed so that an agent grants: an agent's key keeps its
+ *   kind for the run. One the call doesn't pass is fine, as an agent that starts without it is told.
+ */
+function resumedPerStart(flow: CompiledFlow, recorded: PerStart, { others }: SplitTools): readonly string[] {
+  const passed = new Set(recorded.groups.filter((group) => others !== null && Object.hasOwn(others, group)));
+  if (passed.size === 0) return recorded.groups;
+  for (const [, node] of staticNodes(flow)) {
+    for (const grant of node.grantedTools()) {
+      const name = grant.kind === "group" ? grant.group : grant.name;
+      if (!passed.has(name)) continue;
+      throw new YianRangeError(
+        `resume refused: ${reprText(name)} was given as an MCP server the run opens on first use when the run ` +
+          "started; pass it the same way, or leave it out",
+      );
+    }
+  }
+  return recorded.groups.filter((group) => !passed.has(group));
 }
 
 /**
@@ -2091,7 +2122,9 @@ export interface AdvanceOptions {
    * grant are recorded, so pass the tools the run used (`ask_user` included); for an unfinished
    * run, each granted tool's description and parameters must be the recorded ones. An unopened
    * `McpServer` is opened on first use, as `runFlow` opens one, and closed when the resume ends; a
-   * finished log opens none. Its tools aren't checked: the run keeps the ones it listed first.
+   * finished log opens none. Its tools aren't checked: the run keeps the ones it listed first. A
+   * call may leave out one the run started with, and a later call pass it again; one an AGENT
+   * grants must stay unopened.
    */
   tools?: Readonly<Record<string, ToolEntry>> | null;
   /**
@@ -2144,7 +2177,11 @@ export interface AdvanceOptions {
  * or configuration. A finished log returns its result with no events, opening no server. Otherwise
  * a log another yian version started is resumed with a warning naming both versions, and the host's
  * specs of the tools and skills the AGENTs grant must be the recorded ones (the skills checked
- * before any server starts, the tools once the servers are open).
+ * before any server starts, the tools once the servers are open). The MCP servers the run opens on
+ * first use aren't compared: one may be left out, or passed again, at each call. An AGENT that
+ * starts without one is told its tools aren't offered; one in progress keeps the tools it was
+ * offered, and a call of one that is gone ends with an error the model reads; a TOOL node that
+ * calls one fails.
  *
  * An unfinished run binds the memories it started with again (`memory`): each is opened with
  * `create: false` and must match the identity, type, settings and tool specs its run recorded. The
@@ -2191,16 +2228,17 @@ export interface AdvanceOptions {
  *   anything is appended), a tool or skill check of `runFlow` fails, a granted tool's spec, a
  *   granted tool module's tool's spec or a skill's text differs from the recorded one (`resume
  *   refused: tools.<name> description differs from the recorded one`, `resume refused:
- *   tool_modules.<key>.<name> ...`), a `tools` server was opened by, or given to, another run in
- *   progress, or a started call-time agent resolves to another config than the one it recorded
- *   (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`), before its
- *   model call. Also when a removed option (`apiKey`, `headers`, `learnable`) or `llmConfig` is
- *   given; when `memory` names an input that isn't a memory input, or gives an instance to one
- *   recorded null (checked for any run, finished or not); or, for an unfinished run, a memory it
- *   recorded isn't bound or isn't at its location, or differs from the recorded one. Also, before
- *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked)
- *   advanced without a hook: `run log <log> is gated: a host checked its tool calls with beforeToolCall;
- *   resume it with one (advance({ log, beforeToolCall }))`.
+ *   tool_modules.<key>.<name> ...`), a server an AGENT grants that the run started with unopened is
+ *   passed as a tool, a group or an open server, a `tools` server was opened by, or given to,
+ *   another run in progress, or a started call-time agent resolves to another config than the one it
+ *   recorded (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`),
+ *   before its model call. Also when a removed option (`apiKey`, `headers`, `learnable`) or
+ *   `llmConfig` is given; when `memory` names an input that isn't a memory input, or gives an
+ *   instance to one recorded null (checked for any run, finished or not); or, for an unfinished run,
+ *   a memory it recorded isn't bound or isn't at its location, or differs from the recorded one.
+ *   Also, before anything opens or is appended, for an unfinished gated run (one a `beforeToolCall`
+ *   hook checked) advanced without a hook: `run log <log> is gated: a host checked its tool calls
+ *   with beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
  * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
@@ -2316,12 +2354,21 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       if (options.checkLlmConfigs != null) {
         await options.checkLlmConfigs(legacyConnectionMap(recordedLlm));
       }
-      // Skills need no server, so a changed one is refused before any server starts.
+      // Skills need no server, so a changed one is refused before any server starts, as is a server
+      // passed as something else.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
+      const perStart = resumedPerStart(flow.compiled, start.perStart, split);
       runServers = new RunServers(split.servers, runToken(), state.listings);
       claimServers(runServers);
       runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal, (identity = { key, runId: opened.runId }));
-      const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers });
+      const runTools = runToolSet(split.others, {
+        context,
+        modules: runModules,
+        completesCalls,
+        gate,
+        servers: runServers,
+        perStart,
+      });
       const hostTypes = memoryTypeTools(flow.memoryTypes);
       checkToolGrants(flow.compiled, runTools);
       checkMemoryGrantNames(flow.compiled, runTools, hostTypes);

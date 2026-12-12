@@ -43,12 +43,16 @@ export interface BoundGroups {
   readonly unlisted: ReadonlySet<string>;
 }
 
-/** The names `grants` give that `isServer` takes, once each, in grant order: a group grant's group, or a name. */
-function grantedServers(grants: readonly ToolGrant[], isServer: (name: string) => boolean): string[] {
-  const named: string[] = [];
+/**
+ * The groups `grants` name that the run resolves at each agent start (`ToolSet.perStart`), once
+ * each, in grant order, with whether this call passes each.
+ */
+function perStartGroups(grants: readonly ToolGrant[], tools: ToolSet): Map<string, "passed" | "absent"> {
+  const named = new Map<string, "passed" | "absent">();
   for (const grant of grants) {
     const name = grant.kind === "group" ? grant.group : grant.name;
-    if (isServer(name) && !named.includes(name)) named.push(name);
+    const now = tools.perStart(name, grant.kind === "name");
+    if (now !== null) named.set(name, now);
   }
   return named;
 }
@@ -95,8 +99,8 @@ const NOTES: Readonly<Record<LeftOutReason, string>> = {
  * progress keeps its recorded offer, and nothing opens. A fresh one takes, for each server in grant
  * order, the listing the run recorded under the server's version and filter, or else opens the
  * server now, together with the others, and records its listing (`tools_listed`), or, when it
- * doesn't start, leaves it out (naming it by its key); then records its offer (`tools_offered`),
- * unless it names no server. A server whose open failed earlier in the segment isn't started
+ * doesn't start, leaves it out (naming it by its key), as it does one the call doesn't pass; then
+ * records its offer (`tools_offered`), unless it names no server. A server whose open failed earlier in the segment isn't started
  * again: the start reads that failure. A host interrupt ends the wait: the servers not listed yet
  * are left unlisted, and nothing more is recorded.
  *
@@ -156,20 +160,26 @@ export async function bindToolGroups(
   }
   if (servers === null) return bound;
   const signal = tools!.signal;
-  const keys = grantedServers(grants, (name) => servers.has(name));
-  if (keys.length === 0) return bound;
+  const named = [...perStartGroups(grants, tools!)];
+  if (named.length === 0) return bound;
   // The servers the run hasn't listed under their version and filter open together, unless an
   // interrupt is pending already.
   const opened =
     options.interrupt?.aborted === true
       ? null
       : await untilInterrupted(
-          Promise.allSettled(keys.map((key) => (servers.listing(key) === null ? servers.list(key, signal) : null))),
+          Promise.allSettled(
+            named.map(([key, now]) => (now === "passed" && servers.listing(key) === null ? servers.list(key, signal) : null)),
+          ),
           options.interrupt,
         );
   signal?.throwIfAborted();
   const offered: OfferedGroup[] = [];
-  for (const [index, key] of keys.entries()) {
+  for (const [index, [key, now]] of named.entries()) {
+    if (now === "absent") {
+      leftOut.push({ group: key, place: null, source: servers.listedSource(key), reason: "not_passed", error: null });
+      continue;
+    }
     // Another agent of the run may have recorded the listing while this one waited.
     let listing = servers.listing(key);
     if (listing === null) {

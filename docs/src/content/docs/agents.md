@@ -272,7 +272,9 @@ $ yian run extract.yaml --input text="Ada loved the new release."
 ## Tools
 
 `tools:` grants tools by name. The model sees each tool's name, description and argument schema,
-and decides when to call it.
+and decides when to call it. On OpenAI's Responses API, a tool whose arguments take any keys or
+any value, such as a flow's `object`, `Any` or dict input, isn't sent as strict, since strict mode
+can't take it.
 
 ```yaml check=fragment
 researcher:

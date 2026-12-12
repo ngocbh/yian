@@ -170,6 +170,7 @@ describe("mcpServer arguments", () => {
       connectTimeout: null,
       label: null,
       concurrencySafe: null,
+      tools: null,
     });
     expect(server.label).toBe("x");
     expect((server as unknown as { spec: Record<string, unknown> }).spec).toEqual({
@@ -183,6 +184,7 @@ describe("mcpServer arguments", () => {
       connectTimeout: undefined,
       label: undefined,
       concurrencySafe: false,
+      tools: { allow: null, deny: null },
     });
     expect(build({ url: "https://h/mcp", command: null, args: null, env: null, cwd: null }).label).toBe("h");
   });
@@ -225,6 +227,139 @@ describe("mcpServer arguments", () => {
     expect(server).toBeInstanceOf(McpServer);
     expect(server.isOpen).toBe(false);
     expect(mcpServer({ command: "x", concurrencySafe: true }).isOpen).toBe(false);
+  });
+});
+
+describe("tool filter", () => {
+  test("allow, deny, both when disjoint, and repeats are accepted, each list sorted without duplicates", () => {
+    expect(build({ command: "x" }).toolFilter).toEqual({ allow: null, deny: null });
+    expect(build({ command: "x", tools: {} }).toolFilter).toEqual({ allow: null, deny: null });
+    expect(build({ command: "x", tools: { deny: ["b", "a", "b"] } }).toolFilter).toEqual({ allow: null, deny: ["a", "b"] });
+    expect(build({ command: "x", tools: { allow: ["search", "fetch"] } }).toolFilter).toEqual({
+      allow: ["fetch", "search"],
+      deny: null,
+    });
+    expect(build({ url: "https://h/mcp", tools: { allow: ["b", "a"], deny: ["c", "c"] } }).toolFilter).toEqual({
+      allow: ["a", "b"],
+      deny: ["c"],
+    });
+    // Code units, as the run log's canonical JSON orders keys: `Z` before `a`, `é` after `z`.
+    expect(build({ command: "x", tools: { deny: ["é", "z", "a", "Z"] } }).toolFilter.deny).toEqual(["Z", "a", "z", "é"]);
+    expect(build({ command: "x", tools: { allow: [] } }).toolFilter).toEqual({ allow: [], deny: null });
+  });
+
+  test("null counts as absent, for the option and each list", () => {
+    expect(build({ command: "x", tools: null }).toolFilter).toEqual({ allow: null, deny: null });
+    expect(build({ command: "x", tools: { allow: null, deny: ["a"] } }).toolFilter).toEqual({ allow: null, deny: ["a"] });
+  });
+
+  test("the filter is a frozen copy, so a later change to the lists given changes nothing", () => {
+    const deny = ["b", "a"];
+    const server = build({ command: "x", tools: { deny } });
+    deny.push("c");
+    const filter = server.toolFilter;
+    expect(filter.deny).toEqual(["a", "b"]);
+    expect(Object.isFrozen(filter)).toBe(true);
+    expect(Object.isFrozen(filter.deny)).toBe(true);
+  });
+
+  const rows: [unknown, typeof RangeError | typeof TypeError, string][] = [
+    ["deny", TypeError, "mcpServer tools must be an object holding allow or deny, got string"],
+    [["echo"], TypeError, "mcpServer tools must be an object holding allow or deny, got Array"],
+    [{ deny: "echo" }, TypeError, "mcpServer tools.deny must be an array of tool names"],
+    [{ allow: ["echo", 1] }, TypeError, "mcpServer tools.allow must be an array of tool names"],
+    [{ allow: [, "echo"] }, TypeError, "mcpServer tools.allow must be an array of tool names"],
+    [{ deny: [""] }, RangeError, "mcpServer tools.deny must not hold an empty name"],
+    [{ allow: ["a", "b"], deny: ["c", "b", "a"] }, RangeError, `mcpServer tools names ["a","b"] in both allow and deny`],
+    [{ allow: ["a"], only: ["b"] }, RangeError, "mcpServer tools takes allow and deny, not 'only'"],
+  ];
+
+  test("a misspelled option is refused, so a filter can't be dropped by a typo", () => {
+    const known = "command, args, env, cwd, url, headers, timeout, connectTimeout, label, concurrencySafe, tools";
+    for (const key of ["toolz", "Tools", "deny", "allow"]) {
+      expect(() => build({ command: "x", [key]: ["a"] })).toThrow(`mcpServer has no option '${key}'; it takes ${known}`);
+    }
+    expect(() => build({ command: "x", toolz: undefined })).toThrow(RangeError);
+  });
+
+  for (const [tools, error, message] of rows) {
+    test(`tools ${JSON.stringify(tools)} raises ${error.name}`, () => {
+      let thrown: unknown;
+      try {
+        build({ command: "x", tools });
+      } catch (caught) {
+        thrown = caught;
+      }
+      expect(thrown).toBeInstanceOf(error);
+      expect((thrown as Error).message).toBe(message);
+    });
+  }
+
+  /** A stand-in lister serving `names` as one listing, each with an object schema. */
+  const lister = (names: string[], schemas: Record<string, unknown> = {}) => ({
+    listTools: async () => ({
+      tools: names.map((name) => ({ name, inputSchema: schemas[name] ?? { type: "object", properties: {} } })),
+    }),
+    getServerCapabilities: () => ({ tools: {} }),
+  });
+
+  /** The names `listAll` keeps of `names` under `filter`, with `concurrencySafe`. */
+  const kept = async (
+    names: string[],
+    filter: Record<string, unknown>,
+    options: { concurrencySafe?: boolean | readonly string[]; schemas?: Record<string, unknown> } = {},
+  ) => {
+    const { tools } = await listAll(lister(names, options.schemas), {
+      label: "listing",
+      concurrencySafe: options.concurrencySafe ?? false,
+      toolFilter: build({ command: "x", tools: filter }).toolFilter,
+      call: () => Promise.reject(new Error("no calls here")),
+    });
+    return tools.map((tool) => tool.name);
+  };
+
+  test("allow keeps those tools in the order the server lists them, deny drops its own, and an unknown name is ignored", async () => {
+    expect(await kept(["echo", "add", "fail"], { allow: ["add", "echo", "nope"] })).toEqual(["echo", "add"]);
+    expect(await kept(["echo", "add", "fail"], { deny: ["echo", "nope"] })).toEqual(["add", "fail"]);
+    expect(await kept(["echo", "add", "fail"], { allow: ["add", "fail"], deny: ["echo"] })).toEqual(["add", "fail"]);
+    expect(await kept(["echo", "add"], { allow: [] })).toEqual([]);
+    expect(await kept(["echo", "add"], {})).toEqual(["echo", "add"]);
+  });
+
+  test("a name matches exactly: no case folding, prefix or pattern", async () => {
+    expect(await kept(["Echo", "echo", "echo_all", "e*"], { deny: ["echo"] })).toEqual(["Echo", "echo_all", "e*"]);
+    expect(await kept(["Echo", "echo", "echo_all"], { allow: ["e*"] })).toEqual([]);
+  });
+
+  test("a tool the filter drops skips yian's checks, so a repeat or a schema yian refuses doesn't fail the listing", async () => {
+    // The SDK passes a schema this deep, and FunctionTool refuses it; the SDK checks the
+    // listing's shape (an object schema for every tool) before yian sees it.
+    let deep: Record<string, unknown> = { type: "string" };
+    for (let i = 0; i < 120; i++) deep = { type: "object", properties: { a: deep } };
+    const schemas = { schemas: { deep } };
+    expect(await kept(["echo", "deep"], { deny: ["deep"] }, schemas)).toEqual(["echo"]);
+    expect(await kept(["echo", "deep"], { allow: ["echo"] }, schemas)).toEqual(["echo"]);
+    expect(await kept(["twin", "echo", "twin"], { deny: ["twin"] })).toEqual(["echo"]);
+    let error: unknown;
+    try {
+      await kept(["echo", "deep"], { deny: ["echo"] }, schemas);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(McpConnectError);
+    expect((error as Error).message).toStartWith("MCP server 'listing' tool 'deep' is unusable: ");
+  });
+
+  test("concurrencySafe is checked against the full listing, so it may name a tool the filter drops", async () => {
+    expect(await kept(["echo", "add"], { deny: ["echo"] }, { concurrencySafe: ["echo"] })).toEqual(["add"]);
+    let error: unknown;
+    try {
+      await kept(["echo"], { deny: ["echo"] }, { concurrencySafe: ["echo", "nope"] });
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(McpConnectError);
+    expect((error as Error).message).toBe(`MCP server 'listing' marks tools it doesn't list as concurrency-safe: ["nope"]`);
   });
 });
 
@@ -830,6 +965,7 @@ describe("McpServer open and close", () => {
   const listing = (label: string, concurrencySafe: boolean | readonly string[] = false) => ({
     label,
     concurrencySafe,
+    toolFilter: { allow: null, deny: null },
     call: () => Promise.reject(new Error("no calls here")),
   });
 
@@ -1194,6 +1330,24 @@ describe("McpServer open and close", () => {
       expect(await safe(some, "echo", { text: "x" })).toBe(true);
       expect(await safe(some, "add", { a: 1, b: 2 })).toBe(false);
       expect(some.tools.find((tool) => tool.name === "add")!.isConcurrencySafe).toBeNull();
+    },
+    SLOW,
+  );
+
+  test(
+    "a denied tool is never offered, and a call to it by name doesn't run",
+    async () => {
+      const denied = await server(["--only", "echo,add,calls"], { tools: { deny: ["add"] } }).open();
+      expect(denied.tools.map((tool) => tool.name)).toEqual(["echo", "calls"]);
+      const tools = new ToolSet({ fake: denied });
+      expect(tools.scope().group("fake")).toEqual(["echo", "calls"]);
+      await expect(tools.invoke({ group: "fake", name: "add" }, { a: 1, b: 2 })).rejects.toThrow("`fake` has no tool `add`");
+      await expect(tools.invoke("add", { a: 1, b: 2 })).rejects.toThrow("'add'");
+      expect(await tools.invoke("echo", { text: "hi" })).toBe("hi");
+      expect(await tools.invoke("calls", {})).toEqual({ result: 1 });
+      // An allow list keeps only the tools the server lists: a name it doesn't list adds nothing.
+      const allowed = await server(["--only", "echo,add"], { tools: { allow: ["echo", "nope"] } }).open();
+      expect(allowed.tools.map((tool) => tool.name)).toEqual(["echo"]);
     },
     SLOW,
   );

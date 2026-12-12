@@ -14,7 +14,7 @@ import process from "node:process";
 import type { Env } from "../defaults.ts";
 import { reprText, shellQuote } from "../diagnostics.ts";
 import { homeDir, isSystemError, warn as platformWarn } from "../platform.ts";
-import { type McpServer, mcpServer } from "../tools/mcp.ts";
+import { type McpServer, type McpServerOptions, mcpServer } from "../tools/mcp.ts";
 import { RESERVED_TOOL_NAMES } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../typesys/json.ts";
@@ -31,6 +31,7 @@ const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "type",
   "disabled",
   "concurrencySafe",
+  "tools",
 ]);
 const TYPES: readonly string[] = ["stdio", "http", "streamable-http"];
 // `$$` first so `$${X}` is a literal `${X}`; any other `${` that doesn't match the reference form
@@ -57,12 +58,12 @@ export function userMcpConfig(env: Env): string {
  * A later file's entry replaces an earlier entry of the same name whole; an entry with
  * `"disabled": true` drops the server, so `{"disabled": true}` alone turns off a server an earlier
  * file defines. Entry keys read are `command`, `args`, `env`, `cwd`, `url`, `headers`, `type`
- * (`"stdio"`, `"http"` or `"streamable-http"`), `disabled` and `concurrencySafe` (`true`, `false`
- * or a list of tool names, as `mcpServer` takes it), each absent when `null`; any other key is
- * ignored with a warning. In `command`, each `args` item, `cwd`, `url`, and the values of
- * `env` and `headers`, `${VAR}` expands to `env(VAR)`, `${VAR:-default}` to `default` when `VAR`
- * is unset or empty, and `$$` to `$`; a default can't contain `$`, and any other `$` stays as
- * written.
+ * (`"stdio"`, `"http"` or `"streamable-http"`), `disabled`, `concurrencySafe` (`true`, `false`
+ * or a list of tool names) and `tools` (`{"allow": [...], "deny": [...]}`), the last two as
+ * `mcpServer` takes them, each absent when `null`; any other key is ignored with a warning. In
+ * `command`, each `args` item, `cwd`, `url`, and the values of `env` and `headers`, `${VAR}`
+ * expands to `env(VAR)`, `${VAR:-default}` to `default` when `VAR` is unset or empty, and `$$` to
+ * `$`; a default can't contain `$`, and any other `$` stays as written. Tool names never expand.
  *
  * The user's own config, `userConfig`, holds commands that run as this user, so it is read only
  * when this user owns it (its target, for a symlink) and no one else may write it. Other files,
@@ -242,6 +243,8 @@ function build(
   const headers = optionalStringRecord(where, entry, "headers");
   const cwd = optionalString(where, entry, "cwd");
   const concurrencySafe = optionalConcurrencySafe(where, entry);
+  // As written: `mcpServer` checks it, and a tool name never expands.
+  const tools = Object.hasOwn(entry, "tools") ? (entry.tools as McpServerOptions["tools"] | null) : null;
 
   const expandText = (field: string, text: string | undefined): string | undefined =>
     text === undefined ? undefined : expand(where, field, text, env);
@@ -265,7 +268,7 @@ function build(
     headers: expandRecord("headers", headers),
   };
   try {
-    return mcpServer({ ...fields, label: name, concurrencySafe });
+    return mcpServer({ ...fields, label: name, concurrencySafe, tools: tools ?? undefined });
   } catch (error) {
     if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
     throw new McpConfigError(`${where}: ${error.message}`, { cause: error });

@@ -316,6 +316,72 @@ output: \${b.output}
 );
 
 test(
+  "a denied tool of a server the run opens is offered to no agent nor recorded, and a call to it never reaches the server",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const file = marker("fake");
+    const server = mcpServer({ ...stdioOptions("--marker", file), label: "fake", tools: { deny: ["add", "nope"] } });
+    const model = new ScriptedModel([calling("fake_add", { a: 1, b: 2 }), calling("fake_calls", {}, "c1"), answer()]);
+    const result = await run(await agentFlow("fake"), { fake: server }, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    const offered = sent(model, 0).tools;
+    expect(offered.slice(0, 2)).toEqual(["fake_echo", "fake_fail"]);
+    expect(offered).not.toContain("fake_add");
+    const [[, listed]] = stepsOf(log, "mcp_tools") as [[string, JsonObject]];
+    expect((listed["tools"] as JsonObject[]).map((spec) => `fake_${spec["name"] as string}`)).toEqual(offered);
+    // The call is refused as a name the agent wasn't granted, before any check, and the server
+    // then reports it served no call.
+    expect(toolResults(model, 2)).toEqual([
+      ["Unavailable tool: fake_add", true],
+      ['{"result":0}', false],
+    ]);
+    await expectClosed(server, file);
+    // A TOOL node that calls it finds no such tool in the server's group.
+    const toolNode = await run(await toolFlow("{fake: add}", "{a: 1, b: 2}"), {
+      fake: mcpServer({ ...stdioOptions("--marker", marker("tool")), tools: { deny: ["add"] } }),
+    });
+    expect(toolNode.status).toBe("failed");
+    expect(toolNode.failure!.message).toContain("`fake` has no tool `add`");
+  },
+  SLOW,
+);
+
+for (const [what, names, filter] of [
+  ["lists it", ["fetch", "x"], {}],
+  ["denies it", ["fetch", "x"], { deny: ["fetch"] }],
+  ["doesn't list it", ["x"], {}],
+] as const) {
+  test(
+    `a TOOL node's bare call of a server's own-name tool, when the server ${what}, never reaches another group's tool of that name`,
+    async () => {
+      let ran = 0;
+      const other = tool({
+        name: "fetch",
+        description: "Another group's fetch.",
+        parameters: { type: "object", properties: {} },
+        execute: () => {
+          ran += 1;
+          return "the other fetch ran";
+        },
+      });
+      const server = mcpServer({ ...namedOptions(...names), label: "fetch", tools: filter });
+      const result = await run(await toolFlow("fetch", "{}", 2), { fetch: server, web: [other] });
+      expect(ran).toBe(0);
+      if (names.length === 2 && !("deny" in filter)) {
+        expect(result.output).toBe("fetch ran");
+      } else {
+        // Refused as a check of the call, so `retries:` doesn't try it again.
+        expect(result.status).toBe("failed");
+        expect(result.failure!.message).toContain("MCP server 'fetch' doesn't offer the tool 'fetch' now");
+        expect(result.failure!.message).not.toContain("attempt");
+      }
+      await expectClosed(server);
+    },
+    SLOW,
+  );
+}
+
+test(
   "a TOOL node opens its server in each attempt, so retries: starts one that didn't start again",
   async () => {
     const file = marker("bad");
@@ -609,26 +675,32 @@ test(
   SLOW,
 );
 
-test(
-  "a call to a tool the server no longer lists reads so, and the agent keeps the tools the run listed",
-  async () => {
-    const log = join(dir, "run.jsonl");
-    const flow = await agentFlow("fake");
-    const hold = () => pending();
-    const first = fake("fake", marker("one"));
-    expect((await run(flow, { fake: first }, gated({ log, models: serving(new ScriptedModel([calling("fake_pid", {})])) }, hold))).status).toBe("waiting");
-    await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
-    const second = fake("fake", marker("two"), "--only", "echo");
-    const model = new ScriptedModel([answer()]);
-    const resumed = await advance(gated({ log, env: hostEnv(dir), tools: { fake: second }, models: serving(model) }, hold));
-    expect(resumed.failure).toBeNull();
-    expect(toolResults(model, 0)).toEqual([["MCP server 'fake' no longer lists the tool 'pid'", true]]);
-    expect(onlyFake(sent(model, 0).tools)).toBe(true);
-    await expectClosed(first);
-    await expectClosed(second);
-  },
-  SLOW,
-);
+for (const [what, narrowed] of [
+  ["no longer lists", (file: string) => fake("fake", file, "--only", "echo,calls")],
+  ["now denies", (file: string) => mcpServer({ ...stdioOptions("--marker", file), label: "fake", tools: { deny: ["pid"] } })],
+] as const) {
+  test(
+    `a call to a tool the server ${what} reads that it doesn't offer it now, never reaches it, and the agent keeps the tools the run listed`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const flow = await agentFlow("fake");
+      const hold = () => pending();
+      const first = fake("fake", marker("one"));
+      expect((await run(flow, { fake: first }, gated({ log, models: serving(new ScriptedModel([calling("fake_pid", {})])) }, hold))).status).toBe("waiting");
+      await release(log, pendingCalls(log)[0]!.callId, { env: hostEnv(dir) });
+      const second = narrowed(marker("two"));
+      const model = new ScriptedModel([calling("fake_calls", {}, "c1"), answer()]);
+      const resumed = await advance(gated({ log, env: hostEnv(dir), tools: { fake: second }, models: serving(model) }, () => undefined));
+      expect(resumed.failure).toBeNull();
+      expect(toolResults(model, 0)).toEqual([["MCP server 'fake' doesn't offer the tool 'pid' now", true]]);
+      expect(toolResults(model, 1)[1]).toEqual(['{"result":0}', false]);
+      expect(onlyFake(sent(model, 0).tools)).toBe(true);
+      await expectClosed(first);
+      await expectClosed(second);
+    },
+    SLOW,
+  );
+}
 
 test(
   "a crash right after the listing: the resume opens nothing to list and rebuilds the same request",

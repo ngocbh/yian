@@ -381,8 +381,16 @@ The file uses the `mcpServers` format other MCP clients use:
 | `type` | Optional: `stdio`, `http` or `streamable-http`; must match `command` or `url` |
 | `disabled` | `true` turns the server off, even one an earlier file defines |
 | `concurrencySafe` | `true`, or a list of tool names: those tools' calls in one reply may run together (default `false`) |
+| `tools` | `{"allow": [...], "deny": [...]}`: keep only the tools in `allow`, drop those in `deny` |
 
 - An entry has exactly one of `command` and `url`. SSE servers aren't supported.
+- `tools` names the server's own tools (`merge_pull_request`, not `github_merge_pull_request`),
+  exact and case-sensitive. `allow` is the closed form: a tool the server adds later stays out,
+  and `allow: []` keeps none. A name the server doesn't list is ignored; one in both lists is an
+  error.
+- A tool `tools` leaves out is offered to no agent that lists the server, and no call reaches it.
+  A run that recorded the server's tools earlier keeps them: its agents may still see a tool the
+  filter now drops, and a call to it fails without being sent.
 - A `url` must use `https`. Plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`,
   as for a provider's `base_url`, so headers and tokens never cross the network in cleartext.
 - A key set to `null` counts as absent.
@@ -390,7 +398,7 @@ The file uses the `mcpServers` format other MCP clients use:
   `ask_user`, `load_skill`, `background_list`, `background_wait`, `background_cancel`.
 - A server may share its name with one of its own tools, as a server keyed `fetch` that lists
   `fetch` does. `tools: [fetch]` then grants the whole server, `{fetch: [fetch]}` just the tool,
-  and a TOOL node's `call: fetch` calls the tool.
+  and a TOOL node's `call: fetch` calls the tool, or fails if the server doesn't offer it.
 - A model sees a server's tools as `<server>_<tool>`, so name servers with letters, digits, `_`
   and `-`. The run fails before it starts on a name a model can't call, or one past 64 characters.
 - In `command`, `args`, `cwd`, `url` and the values of `env` and `headers`, `${VAR}` reads an

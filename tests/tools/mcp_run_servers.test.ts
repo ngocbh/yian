@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { McpCallCancelled, McpCallInterrupted, mcpServer, RunServers, type ServerToolSpec } from "../../src/tools/mcp.ts";
+import { McpCallCancelled, McpCallInterrupted, mcpServer, McpToolError, RunServers, type ServerToolSpec } from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import { expectClosed, killMarkers, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 
@@ -77,6 +77,33 @@ for (const [what, kind, text] of [
       expect(other).toBe("waiting");
       await servers.close();
       expect(await waitFor(() => other === "failed", 5000)).toBe(true);
+      await expectClosed(server, file);
+    },
+    SLOW,
+  );
+}
+
+for (const [what, flags, filter] of [
+  ["doesn't list", ["--only", "calls"], {}],
+  ["denies", [], { deny: ["echo"] }],
+] as const) {
+  test(
+    `a stand-in whose live server ${what} its tool reads that the key's server doesn't offer it now, and sends nothing`,
+    async () => {
+      const file = join(dir, `marker-${markers.length}`);
+      markers.push(file);
+      const server = mcpServer({ ...stdioOptions("--marker", file, ...flags), label: "LABEL_MARKER", tools: filter });
+      const servers = new RunServers([["fake", server]], "run-test");
+      try {
+        const error = await rejection(new ToolSet({ fake: servers.tools("fake", [ECHO]) }).invoke("echo", { text: "x" }));
+        expect(error).toBeInstanceOf(McpToolError);
+        expect(error.message).toBe("MCP server 'fake' doesn't offer the tool 'echo' now");
+        const live = (await servers.open("fake")).tools;
+        expect(live.map((tool) => tool.name)).not.toContain("echo");
+        expect(await new ToolSet({ fake: live }).invoke("calls", {})).toEqual({ result: 0 });
+      } finally {
+        await servers.close();
+      }
       await expectClosed(server, file);
     },
     SLOW,

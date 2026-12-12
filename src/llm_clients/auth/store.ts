@@ -1,4 +1,7 @@
-/** Private credential storage: one saved login per provider, with locked atomic writes and refresh. */
+/**
+ * Private credential storage, with locked atomic writes: one saved login per provider (version 1,
+ * with refresh), or named connections (version 2).
+ */
 
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -22,15 +25,18 @@ import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../config.ts";
-import { OPENAI_API_ENDPOINT } from "../endpoints.ts";
+import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
   AuthError,
   type AuthState,
+  checkConnectionName,
   type Credentials,
+  isUsableConnection,
   isUsableLogin,
   OAuthCredentials,
   ProviderSelection,
+  SavedConnection,
 } from "./common.ts";
 
 // Entry keys written only when set, so a login without them is stored as before.
@@ -150,6 +156,21 @@ function sameLogin(
     return savedCredentials === null && credentials === null;
   }
   return timingSafeEqual(keyDigest(savedCredentials), keyDigest(credentials));
+}
+
+/** Throw unless `credentials` is `null` or exactly an `ApiKeyCredentials` or `OAuthCredentials`. */
+function checkCredentialClass(credentials: unknown): void {
+  // Exactly these classes, not subclasses: a subclass could change what is stored.
+  if (
+    credentials !== null &&
+    !(
+      typeof credentials === "object" &&
+      (Object.getPrototypeOf(credentials) === ApiKeyCredentials.prototype ||
+        Object.getPrototypeOf(credentials) === OAuthCredentials.prototype)
+    )
+  ) {
+    throw new AuthError("Unsupported credential type");
+  }
 }
 
 /** Return the sha256 digest of an API key and its headers, sorted by name. */
@@ -767,17 +788,7 @@ export class AuthStore {
     const { organization = null, project = null, makeDefault = true } = options;
     const openaiKey = provider === "openai" && credentials instanceof ApiKeyCredentials;
     const endpoint = options.endpoint === undefined ? (openaiKey ? OPENAI_API_ENDPOINT : null) : options.endpoint;
-    // Exactly these classes, not subclasses: a subclass could change what is stored.
-    if (
-      credentials !== null &&
-      !(
-        typeof credentials === "object" &&
-        (Object.getPrototypeOf(credentials) === ApiKeyCredentials.prototype ||
-          Object.getPrototypeOf(credentials) === OAuthCredentials.prototype)
-      )
-    ) {
-      throw new AuthError("Unsupported credential type");
-    }
+    checkCredentialClass(credentials);
     const fields = {
       provider,
       method: credentials === null ? "none" : credentials.method,
@@ -979,5 +990,342 @@ export class AuthStore {
     } finally {
       if (directory !== null) closeFd(directory.fd);
     }
+  }
+}
+
+// Version 2 stores named connections; optional keys are written only when set.
+const STORE_V2_KEYS = ["version", "connections", "default", "provider_defaults"];
+const CONNECTION_KEYS = ["id", "provider", "method", "endpoint", "model", "credentials"];
+const OPTIONAL_CONNECTION_KEYS = ["organization", "project"];
+
+/** A saved connection and its secret: `null` for one without a credential. */
+type Entry = [SavedConnection, Credentials | null];
+
+/** What a version 2 store holds; an edit changes it in place. */
+interface SavedConnections {
+  entries: Map<string, Entry>;
+  default: string | null;
+  providerDefaults: Map<string, string>;
+  defaultEmbedding: string | null;
+}
+
+/** Return an empty version 2 store. */
+function emptyStore(): SavedConnections {
+  return { entries: new Map(), default: null, providerDefaults: new Map(), defaultEmbedding: null };
+}
+
+/** Return the refusal of the version 1 store at `path`, which this yian doesn't migrate. */
+function versionOne(path: string): StorageError {
+  return new StorageError(
+    `${named("file", path)} holds version 1 logins, which this yian can't read; remove it with ` +
+      `\`yian connection remove --all --auth-file ${shellQuote(path)}\` and sign in again with \`yian connection add\``,
+    true,
+  );
+}
+
+/**
+ * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store, and
+ * another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated
+ * id, or a default that names no connection or one of another provider.
+ */
+function parseStoreV2(text: string, path: string): SavedConnections {
+  const value = parseJson(text, "plain");
+  if (!isRecord(value)) throw new YianTypeError("store");
+  if (value["version"] === 1n) throw versionOne(path);
+  const embedding = value[EMBEDDING_KEY];
+  if (
+    value["version"] !== 2n ||
+    !hasKeys(value, embedding === undefined ? STORE_V2_KEYS : [...STORE_V2_KEYS, EMBEDDING_KEY])
+  ) {
+    throw new YianTypeError("store");
+  }
+  if (embedding !== undefined && typeof embedding !== "string") throw new YianTypeError(EMBEDDING_KEY);
+  const connections = value["connections"];
+  const pointers = value["provider_defaults"];
+  if (!isRecord(connections) || !isRecord(pointers)) throw new YianTypeError("store");
+  const saved = emptyStore();
+  const ids = new Set<string>();
+  for (const [name, entry] of Object.entries(connections)) {
+    if (!isRecord(entry)) throw new YianTypeError("entry");
+    const optional = OPTIONAL_CONNECTION_KEYS.filter((key) => Object.hasOwn(entry, key));
+    // The writer omits unset keys, so a stored null is not canonical.
+    if (!hasKeys(entry, [...CONNECTION_KEYS, ...optional]) || optional.some((key) => entry[key] === null)) {
+      throw new YianTypeError("entry");
+    }
+    const stored = entry["credentials"];
+    if (isRecord(stored) && stored["residency"] === null) throw new YianTypeError("credentials");
+    const credentials = loadCredentials(entry["method"], stored);
+    const connection = new SavedConnection({
+      name,
+      id: entry["id"],
+      provider: entry["provider"],
+      method: entry["method"],
+      endpoint: entry["endpoint"],
+      model: entry["model"],
+      organization: entry["organization"],
+      project: entry["project"],
+      headerNames: credentials instanceof ApiKeyCredentials ? credentials.headers.map(([header]) => header) : [],
+    });
+    if (ids.has(connection.id)) throw new YianTypeError("id");
+    ids.add(connection.id);
+    saved.entries.set(name, [connection, credentials]);
+  }
+  const fallback = value["default"];
+  if (fallback !== null && (typeof fallback !== "string" || !saved.entries.has(fallback))) {
+    throw new YianTypeError("default");
+  }
+  saved.default = fallback;
+  for (const [provider, name] of Object.entries(pointers)) {
+    if (typeof name !== "string" || saved.entries.get(name)?.[0].provider !== provider) {
+      throw new YianTypeError("provider_defaults");
+    }
+    saved.providerDefaults.set(provider, name);
+  }
+  saved.defaultEmbedding = embedding ?? null;
+  return saved;
+}
+
+/** Return the stored form of `saved`. */
+function dumpStoreV2(saved: SavedConnections): Record<string, unknown> {
+  const connections = Array.from(saved.entries, ([name, [connection, credentials]]) => {
+    const { id, provider, method, endpoint, model, organization, project } = connection;
+    const stored = dumpCredentials(credentials);
+    if (stored?.["residency"] === null) delete stored["residency"];
+    const entry: Record<string, unknown> = { id, provider, method, endpoint, model, credentials: stored };
+    if (organization !== null) entry["organization"] = organization;
+    if (project !== null) entry["project"] = project;
+    return [name, entry];
+  });
+  const value: Record<string, unknown> = {
+    version: 2,
+    connections: Object.fromEntries(connections),
+    default: saved.default,
+    provider_defaults: Object.fromEntries(saved.providerDefaults),
+  };
+  if (saved.defaultEmbedding !== null) value[EMBEDDING_KEY] = saved.defaultEmbedding;
+  return value;
+}
+
+/**
+ * Whether `connection` with `credentials` is the saved `entry` again, so it keeps its id: the
+ * same provider, method, endpoint, organization, project and header names, and for a
+ * subscription the same account. The key, header values, tokens and model may differ.
+ */
+function sameConnection(
+  [saved, savedCredentials]: Entry,
+  connection: SavedConnection,
+  credentials: Credentials | null,
+): boolean {
+  const fields = ["provider", "method", "endpoint", "organization", "project"] as const;
+  if (
+    fields.some((key) => saved[key] !== connection[key]) ||
+    saved.headerNames.join("\n") !== connection.headerNames.join("\n")
+  ) {
+    return false;
+  }
+  if (!(savedCredentials instanceof OAuthCredentials && credentials instanceof OAuthCredentials)) return true;
+  return savedCredentials.accountId === credentials.accountId;
+}
+
+/** Return `name` if it can name a saved connection; throw `checkConnectionName`'s refusal as an `AuthError`. */
+function savedName(name: unknown): string {
+  try {
+    return checkConnectionName(name);
+  } catch (error) {
+    if (error instanceof RangeError) throw new AuthError(error.message);
+    throw error;
+  }
+}
+
+/** Return the saved entry `name`; throw if there is none. */
+function found(saved: SavedConnections, name: string): Entry {
+  const entry = saved.entries.get(name);
+  if (entry === undefined) {
+    throw new AuthError(`There is no connection '${name}'; run \`yian connection list\` to list them`);
+  }
+  return entry;
+}
+
+/** Options of a `ConnectionStore`: those of an `AuthStore`. */
+export type ConnectionStoreOptions = AuthStoreOptions;
+
+/** What `ConnectionStore.add` saves. */
+export interface ConnectionFields {
+  provider: string;
+  /** The checked secret: an API key with its headers, subscription tokens, or `null` for none. */
+  credentials: Credentials | null;
+  /** The default model. */
+  model: string;
+  /** Where calls go; default the provider's (`defaultEndpoint`). Azure's is its resource. */
+  endpoint?: string | null;
+  /** The OpenAI ids an `openai` API key sends. */
+  organization?: string | null;
+  project?: string | null;
+}
+
+/** A detached, nonsecret snapshot of a store. */
+export interface StoreState {
+  /** The saved connections, in file order. */
+  readonly connections: readonly SavedConnection[];
+  /** The connection used when nothing names one, if any. */
+  readonly default: string | null;
+  /** Each provider's default connection, by provider. */
+  readonly providerDefaults: Readonly<Record<string, string>>;
+  /** The saved `provider/model` a new VectorDB memory is made with, if any. */
+  readonly defaultEmbedding: string | null;
+}
+
+/**
+ * Named connections in one private file, `auth.json` version 2: each a nonsecret
+ * `SavedConnection` with its secret, plus the store's default connection, each provider's
+ * default, and the default embedding model.
+ *
+ * The file follows `AuthStore`'s private-file rules, at the same path. Reads take no lock and
+ * create nothing. Each edit holds the `<path>.lock` file lock only for its read-modify-write. A
+ * version 1 file is refused, never migrated; `delete` removes it. Names are
+ * `checkConnectionName`'s, so the environment's `env:` connections are never saved. Throws
+ * `RangeError` if a timing option is out of range.
+ */
+export class ConnectionStore {
+  /** The store file's absolute path. */
+  readonly path: string;
+  readonly #file: PrivateFile;
+  readonly #parse = (text: string) => parseStoreV2(text, this.path);
+
+  constructor(path?: string | null, options: ConnectionStoreOptions = {}) {
+    this.#file = new PrivateFile(
+      path,
+      options,
+      (quoted) => `remove it with \`yian connection remove --all --auth-file ${quoted}\` and add the connections again`,
+    );
+    this.path = this.#file.path;
+  }
+
+  /**
+   * Run `change` on the store under the file lock, write what it leaves, and return what it
+   * returns. With `create`, a missing folder is made. Without it, a missing folder is an empty
+   * store that nothing is written to: only an edit that fails there may leave out `create`.
+   */
+  async #edit<T>(change: (saved: SavedConnections) => T, create = false): Promise<T> {
+    this.#file.signal?.throwIfAborted();
+    const directory = this.#file.openDirectory(create);
+    if (directory === null) return change(emptyStore());
+    try {
+      return await this.#file.locked(() => {
+        const saved = this.#file.load(directory, this.#parse) ?? emptyStore();
+        const result = change(saved);
+        this.#file.write(directory, dumpStoreV2(saved));
+        return result;
+      });
+    } finally {
+      closeFd(directory.fd);
+    }
+  }
+
+  /** Read a frozen, nonsecret snapshot without creating or changing storage. */
+  read(): StoreState {
+    const saved = this.#file.snapshot(this.#parse) ?? emptyStore();
+    return Object.freeze({
+      connections: Object.freeze(Array.from(saved.entries.values(), ([connection]) => connection)),
+      default: saved.default,
+      providerDefaults: Object.freeze(Object.fromEntries(saved.providerDefaults)),
+      defaultEmbedding: saved.defaultEmbedding,
+    });
+  }
+
+  /** The saved connections, in file order. */
+  list(): readonly SavedConnection[] {
+    return this.read().connections;
+  }
+
+  /** The saved connection `name`; `null` if there is none. */
+  get(name: string): SavedConnection | null {
+    return this.list().find((connection) => connection.name === name) ?? null;
+  }
+
+  /** The saved connection with `id`; `null` if there is none. */
+  getById(id: string): SavedConnection | null {
+    return this.list().find((connection) => connection.id === id) ?? null;
+  }
+
+  /**
+   * Save `name`, replacing any connection of that name.
+   *
+   * A replacement keeps the id when it has the same provider, method, endpoint, organization,
+   * project and header names and, for a subscription, the same account; then `keyChanged` says
+   * whether an API key or a header value changed, which may mean another account. Anything else
+   * mints a new id. The connection becomes its provider's default when the provider has none,
+   * and the store's when there is none; `makeDefault` makes it both. A connection replaced by
+   * another provider's stops being its old provider's default, and none takes its place.
+   *
+   * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
+   *   connection, or storage fails.
+   */
+  async add(
+    name: string,
+    fields: ConnectionFields,
+    options: { makeDefault?: boolean } = {},
+  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+    const { provider, credentials, model, organization = null, project = null } = fields;
+    checkCredentialClass(credentials);
+    const method = credentials === null ? "none" : credentials.method;
+    const settings = {
+      name: savedName(name),
+      provider,
+      method,
+      endpoint: fields.endpoint ?? defaultEndpoint(provider, method),
+      model,
+      organization,
+      project,
+      headerNames: credentials instanceof ApiKeyCredentials ? credentials.headers.map(([header]) => header) : [],
+    };
+    let connection = new SavedConnection({ ...settings, id: `c_${randomBytes(16).toString("hex")}` });
+    if (!isUsableConnection(connection)) {
+      throw new AuthError("This connection can't be saved: its provider can't use this credential or endpoint");
+    }
+    return this.#edit((saved) => {
+      const previous = saved.entries.get(name);
+      let keptId = false;
+      let keyChanged = false;
+      if (previous !== undefined && sameConnection(previous, connection, credentials)) {
+        connection = new SavedConnection({ ...settings, id: previous[0].id });
+        keptId = true;
+        keyChanged =
+          credentials instanceof ApiKeyCredentials &&
+          !timingSafeEqual(keyDigest(credentials), keyDigest(previous[1] as ApiKeyCredentials));
+      }
+      // Set again below when the provider is the same.
+      if (previous !== undefined && saved.providerDefaults.get(previous[0].provider) === name) {
+        saved.providerDefaults.delete(previous[0].provider);
+      }
+      saved.entries.set(name, [connection, credentials]);
+      if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);
+      if (options.makeDefault || saved.default === null) saved.default = name;
+      return { connection, keptId, keyChanged };
+    }, true);
+  }
+
+  /**
+   * Make the saved connection `name` its provider's default and, unless `providerOnly`, the
+   * store's.
+   *
+   * @throws AuthError The name is invalid or saves no connection, or storage fails.
+   */
+  async setDefault(name: string, options: { providerOnly?: boolean } = {}): Promise<void> {
+    savedName(name);
+    await this.#edit((saved) => {
+      saved.providerDefaults.set(found(saved, name)[0].provider, name);
+      if (!options.providerOnly) saved.default = name;
+    });
+  }
+
+  /**
+   * Delete the whole store without reading it: the way out of a version 1 or damaged file. Every
+   * lock file stays, so a waiter and a newcomer never lock different files. Creates nothing when there is no store.
+   *
+   * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
+   */
+  delete(): Promise<void> {
+    return this.#file.delete();
   }
 }

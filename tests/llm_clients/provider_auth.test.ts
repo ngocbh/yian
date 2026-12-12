@@ -34,7 +34,12 @@ import {
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { AuthStore, StorageError } from "../../src/llm_clients/auth/store.ts";
+import {
+  AuthStore,
+  type ConnectionFields,
+  ConnectionStore,
+  StorageError,
+} from "../../src/llm_clients/auth/store.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
@@ -1900,9 +1905,15 @@ describe("AuthStore", () => {
 });
 
 const ID_A = `c_${"a".repeat(32)}`;
+const ID_B = `c_${"b".repeat(32)}`;
 const NAME_RULE =
   "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit";
 const RESERVED = "Connection names starting with env: are reserved for environment keys";
+
+/** Subscription credentials for `accountId`, the refresh token named after the access token. */
+function oauthFor(accessToken: string, accountId = "acct"): OAuthCredentials {
+  return new OAuthCredentials({ accessToken, refreshToken: `${accessToken}-refresh`, expiresAt: 9000, accountId });
+}
 
 describe("connection names", () => {
   test("connection names follow the pattern", () => {
@@ -2042,6 +2053,282 @@ describe("isUsableConnection", () => {
     expect(usable({ provider: "azure", method: "api_key", endpoint: "https://r.openai.azure.com/" })).toBe(true);
     expect(usable({ provider: "azure", method: "api_key", endpoint: "HTTPS://r.openai.azure.com/" })).toBe(false);
   });
+});
+
+describe("ConnectionStore", () => {
+  let tmp: string;
+  let file: string;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(join(tmpdir(), "yian-connections-"));
+    file = join(tmp, "auth", "auth.json");
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /** Write `contents` as the store: its folder 0700, the file 0600. */
+  function writeRaw(contents: string): void {
+    fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, contents, { mode: 0o600 });
+  }
+
+  /** The store's default and provider defaults. */
+  function pointers(store: ConnectionStore): [string | null, Readonly<Record<string, string>>] {
+    const state = store.read();
+    return [state.default, state.providerDefaults];
+  }
+
+  /** An openai API key with one header. */
+  const openaiKey = (key = "sk-work", team = "team-secret"): ConnectionFields => ({
+    provider: "openai",
+    credentials: new ApiKeyCredentials(key, { "X-Team": team }),
+    model: "gpt",
+  });
+  /** An openai subscription. */
+  const subscription = (accessToken = "at-secret", accountId = "acct"): ConnectionFields => ({
+    provider: "openai",
+    credentials: oauthFor(accessToken, accountId),
+    model: "gpt",
+  });
+  /** The error a malformed store reports. */
+  const damagedMessage = () =>
+    `Credential storage at ${file} is malformed; restore it, or remove it with ` +
+    `\`yian connection remove --all --auth-file ${file}\` and add the connections again`;
+
+  const EXAMPLE =
+    '{"connections": {"me": {"credentials": {"access_token": "at-secret", "account_id": "acct", "expires_at": ' +
+    '1767225600, "refresh_token": "rt-secret"}, "endpoint": "https://chatgpt.com/backend-api/codex", "id": ' +
+    `"${ID_A}", "method": "subscription", "model": "gpt-5.5", "provider": "openai"}, "work": {"credentials": ` +
+    '{"api_key": "sk-work", "headers": {"X-Team": "team-secret"}}, "endpoint": "https://api.openai.com/v1", ' +
+    `"id": "${ID_B}", "method": "api_key", "model": "gpt-5.5", "organization": "org-123", "provider": "openai"}}, ` +
+    '"default": "work", "default_embedding": "openai/text-embedding-3-small", "provider_defaults": {"openai": ' +
+    '"work"}, "version": 2}\n';
+
+  test("the design's example reads and is written back byte for byte", async () => {
+    writeRaw(EXAMPLE);
+    const store = new ConnectionStore(file);
+    const state = store.read();
+    expect(state.connections.map((item) => [item.name, item.id, item.method, item.headerNames])).toEqual([
+      ["me", ID_A, "subscription", []],
+      ["work", ID_B, "api_key", ["X-Team"]],
+    ]);
+    expect([state.default, state.providerDefaults, state.defaultEmbedding]).toEqual([
+      "work",
+      { openai: "work" },
+      "openai/text-embedding-3-small",
+    ]);
+    await store.setDefault("work");
+    expect(fs.readFileSync(file, "utf8")).toBe(EXAMPLE);
+  });
+
+  test("optional keys are written only when set, and the endpoint defaults to the provider's", async () => {
+    const store = new ConnectionStore(file);
+    await store.add("me", subscription());
+    await store.add("box", { provider: "ollama", credentials: null, model: "llama3" });
+    await store.setDefault("me");
+    const text = fs.readFileSync(file, "utf8");
+    for (const key of ["organization", "project", "residency", "default_embedding", "headers"]) {
+      expect(text).not.toContain(key);
+    }
+    expect(store.get("box")?.endpoint).toBe("http://localhost:11434");
+    expect(store.get("me")?.endpoint).toBe("https://chatgpt.com/backend-api/codex");
+    expect(text).toContain('"credentials": null');
+  });
+
+  const WORK = {
+    credentials: { api_key: "do-not-echo" },
+    endpoint: "https://api.openai.com/v1",
+    id: ID_A,
+    method: "api_key",
+    model: "m",
+    provider: "openai",
+  };
+  /** A store holding `WORK` as `work`: `top` over the store's keys, `entry` over the connection's. */
+  const v2 = (top: Record<string, unknown> = {}, entry: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      connections: { work: { ...WORK, ...entry } },
+      default: "work",
+      provider_defaults: { openai: "work" },
+      version: 2,
+      ...top,
+    });
+  const oauthEntry = { access_token: "do-not-echo", account_id: "acct", expires_at: 9000, refresh_token: "r" };
+  const malformed: [string, string][] = [
+    ["not JSON", "{"],
+    ["an unknown key", v2({ secret: "do-not-echo" })],
+    ["an unknown connection key", v2({}, { secret: "do-not-echo" })],
+    ["stored header names", v2({}, { header_names: ["X-Team"] })],
+    ["an unknown credential key", v2({}, { credentials: { api_key: "k", extra: "do-not-echo" } })],
+    ["a version 1 id", v2({}, { id: "a".repeat(32) })],
+    ["an upper-case id", v2({}, { id: ID_A.toUpperCase() })],
+    ["a short id", v2({}, { id: ID_A.slice(0, -1) })],
+    ["a repeated id", v2({ connections: { other: WORK, work: WORK } })],
+    ["a dangling default", v2({ default: "gone" })],
+    ["a dangling provider default", v2({ provider_defaults: { openai: "gone" } })],
+    ["a provider default of another provider", v2({ provider_defaults: { anthropic: "work" } })],
+    ["an env: connection", v2({ connections: { "env:OPENAI_API_KEY": WORK }, default: null, provider_defaults: {} })],
+    ["a bad name", v2({ connections: { Work: WORK }, default: null, provider_defaults: {} })],
+    ["no default", v2({ default: undefined })],
+    ["a null organization", v2({}, { organization: null })],
+    ["a null residency", v2({}, { method: "subscription", credentials: { ...oauthEntry, residency: null } })],
+    ["userinfo in the endpoint", v2({}, { endpoint: "https://user:do-not-echo@api.example/v1" })],
+    ["a query in the endpoint", v2({}, { endpoint: "https://api.example/v1?key=do-not-echo" })],
+    ["plain http to another host for a key", v2({}, { endpoint: "http://api.example/v1" })],
+    ["an environment method", v2({}, { method: "ad_token" })],
+    ["version 3", v2({ version: 3 })],
+    ["version 2.0", v2().replace('"version":2', '"version":2.0')],
+    ["a default embedding that isn't text", v2({ default_embedding: 1 })],
+  ];
+  for (const [label, contents] of malformed) {
+    test(`a malformed store is refused without echoing it: ${label}`, () => {
+      writeRaw(contents);
+      const error = thrown(() => new ConnectionStore(file).read());
+      expect(error).toBeInstanceOf(StorageError);
+      const { damaged } = error as StorageError;
+      expect([error.message, damaged, error.cause]).toEqual([damagedMessage(), true, undefined]);
+    });
+  }
+
+  test("a version 1 store is refused with the way to sign in again, and delete clears it", async () => {
+    writeRaw(
+      JSON.stringify({
+        version: 1,
+        default_provider: "openai",
+        providers: {
+          openai: { method: "api_key", model: "m", credential_id: "c".repeat(32), credentials: { api_key: "sk-v1" } },
+        },
+      }),
+    );
+    const message =
+      `Credential storage at ${file} holds version 1 logins, which this yian can't read; remove it with ` +
+      `\`yian connection remove --all --auth-file ${file}\` and sign in again with \`yian connection add\``;
+    const store = new ConnectionStore(file);
+    const error = thrown(() => store.read());
+    expect(error).toBeInstanceOf(StorageError);
+    expect([error.message, (error as StorageError).damaged]).toEqual([message, true]);
+    expect((await rejected(store.add("work", openaiKey()))).message).toBe(message);
+    await store.delete();
+    expect(store.read().connections).toEqual([]);
+  });
+
+  const base = { provider: "openai", model: "gpt", organization: "org-1", project: "proj-1" };
+  /** An API key with the header `X-Team: t1`, or `headers`. */
+  const key = (apiKey: string, headers: Record<string, string> = { "X-Team": "t1" }) =>
+    new ApiKeyCredentials(apiKey, headers);
+  const first = { ...base, credentials: key("sk-1") };
+  const idRows: [string, ConnectionFields, ConnectionFields, "kept" | "rotated" | "new"][] = [
+    ["another model", first, { ...first, model: "gpt-2" }, "kept"],
+    ["a rotated key", first, { ...base, credentials: key("sk-2") }, "rotated"],
+    ["a rotated header value", first, { ...base, credentials: key("sk-1", { "X-Team": "t2" }) }, "rotated"],
+    ["another endpoint", first, { ...first, endpoint: "https://gateway.example/v1" }, "new"],
+    ["another organization", first, { ...first, organization: "org-2" }, "new"],
+    ["another project", first, { ...first, project: "proj-2" }, "new"],
+    ["other header names", first, { ...base, credentials: key("sk-1", { "X-Other": "t1" }) }, "new"],
+    ["another provider", first, { provider: "xai", credentials: key("sk-1"), model: "grok" }, "new"],
+    [
+      "another method",
+      { provider: "vllm", credentials: key("sk-1"), model: "m" },
+      { provider: "vllm", credentials: null, model: "m" },
+      "new",
+    ],
+    ["a sign-in to the same account", subscription("at-1"), subscription("at-2"), "kept"],
+    ["a sign-in to another account", subscription("at-1"), subscription("at-2", "other"), "new"],
+  ];
+  for (const [label, before, after, expected] of idRows) {
+    test(`adding again with ${label} ${expected === "new" ? "mints a new id" : "keeps the id"}`, async () => {
+      const store = new ConnectionStore(file);
+      const added = await store.add("work", before);
+      expect([added.keptId, added.keyChanged]).toEqual([false, false]);
+      const replaced = await store.add("work", after);
+      expect(replaced.connection.id === added.connection.id).toBe(expected !== "new");
+      expect([replaced.keptId, replaced.keyChanged]).toEqual([expected !== "new", expected === "rotated"]);
+      expect(replaced.connection.id).toMatch(/^c_[0-9a-f]{32}$/);
+      expect(store.get("work")).toEqual(replaced.connection);
+    });
+  }
+
+  test("a provider's first connection is its default, the first of all the store's, and makeDefault both", async () => {
+    const store = new ConnectionStore(file);
+    await store.add("work", openaiKey());
+    await store.add("me", subscription());
+    await store.add("claude", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" });
+    expect(pointers(store)).toEqual(["work", { openai: "work", anthropic: "claude" }]);
+    await store.add("me", subscription(), { makeDefault: true });
+    expect(pointers(store)).toEqual(["me", { openai: "me", anthropic: "claude" }]);
+    // Replaced by another provider's connection, it stops being openai's default, and none is promoted.
+    await store.add("me", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant-2"), model: "c" });
+    expect(pointers(store)).toEqual(["me", { anthropic: "claude" }]);
+  });
+
+  test("setDefault sets the provider's default, and the store's unless providerOnly", async () => {
+    const store = new ConnectionStore(file);
+    await store.add("work", openaiKey());
+    await store.add("me", subscription());
+    await store.add("claude", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" });
+    await store.setDefault("me", { providerOnly: true });
+    expect(pointers(store)).toEqual(["work", { openai: "me", anthropic: "claude" }]);
+    await store.setDefault("claude");
+    expect(pointers(store)).toEqual(["claude", { openai: "me", anthropic: "claude" }]);
+  });
+
+  test("add refuses what its provider can't use or a bad endpoint, without echoing it or writing", async () => {
+    const store = new ConnectionStore(file);
+    const secret = new ApiKeyCredentials("do-not-echo");
+    const refused: ConnectionFields[] = [
+      { provider: "anthropic", credentials: oauthFor("do-not-echo"), model: "m" },
+      { provider: "ollama", credentials: secret, model: "m" },
+      { provider: "azure", credentials: secret, model: "m" },
+      { provider: "not-a-provider", credentials: secret, model: "m", endpoint: "https://e.example/" },
+      { provider: "ollama", credentials: null, model: "m", endpoint: "http://user:do-not-echo@gpu-box:11434" },
+      { provider: "openai", credentials: secret, model: "m", endpoint: "https://e.example/v1?key=do-not-echo" },
+      { provider: "openai", credentials: oauthFor("a"), model: "m", endpoint: "https://chatgpt.com/#do-not-echo" },
+      { provider: "openai", credentials: secret, model: "m", organization: "do not-echo" },
+    ];
+    for (const fields of refused) {
+      const error = await rejected(store.add("work", fields));
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).not.toContain("echo");
+    }
+    // Exactly the credential classes: a subclass could change what is stored.
+    class Subclass extends ApiKeyCredentials {}
+    const error = await rejected(store.add("work", { provider: "openai", credentials: new Subclass("k"), model: "m" }));
+    expect(error.message).toBe("Unsupported credential type");
+    expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
+  });
+
+  test("reads are frozen and nonsecret, and a missing store reads empty and creates nothing", async () => {
+    const store = new ConnectionStore(file);
+    expect(store.read()).toEqual({ connections: [], default: null, providerDefaults: {}, defaultEmbedding: null });
+    expect([store.list(), store.get("work"), store.getById(ID_A)]).toEqual([[], null, null]);
+    expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
+    const { connection } = await store.add("work", openaiKey());
+    await store.add("me", subscription());
+    const state = store.read();
+    const frozen = [state, state.connections, state.providerDefaults, ...state.connections];
+    expect(frozen.every((value) => Object.isFrozen(value))).toBe(true);
+    for (const text of [JSON.stringify(state), inspect(state, { depth: null }), inspect(store), inspect(connection)]) {
+      for (const secret of ["sk-work", "team-secret", "at-secret"]) expect(text).not.toContain(secret);
+    }
+    expect([store.get("work"), store.getById(connection.id)]).toEqual([connection, connection]);
+    expect(store.list().map((item) => item.name)).toEqual(["me", "work"]);
+    expect(store.get("env:OPENAI_API_KEY")).toBeNull();
+    expect(fs.readFileSync(file, "utf8")).toContain("sk-work");
+  });
+
+  test("delete removes the file, keeps every lock, and creates nothing", async () => {
+    await new ConnectionStore(join(tmp, "missing", "auth.json")).delete();
+    expect(fs.existsSync(join(tmp, "missing"))).toBe(false);
+    const store = new ConnectionStore(file);
+    const { connection } = await store.add("work", openaiKey());
+    // A connection's own lock, as a refresh takes it.
+    fs.writeFileSync(`${file}.${connection.id}.lock`, "", { mode: 0o600 });
+    await store.delete();
+    expect(fs.readdirSync(join(tmp, "auth")).sort()).toEqual([`auth.json.${connection.id}.lock`, "auth.json.lock"]);
+    expect(store.read().connections).toEqual([]);
+  });
+
 });
 
 /** A request a local server received. */

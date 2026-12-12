@@ -231,6 +231,12 @@ say so), so there each call and its result go as text, the result quoted:
 `Called the tool github_search (call id toolu_01) with {"q":"x"}.` and
 `The tool github_search (call id toolu_01) returned: "issue 7"`.
 
+The model's thinking goes back with a history's messages. Claude Fable and Mythos 5.1 and 5.2, and
+Claude Opus, Sonnet and Haiku 5.5, can refuse a request with thinking written before a change to the
+system prompt, the tools or an earlier message. On these models yian leaves that thinking out, and
+still sends the text, the tool calls and any later thinking. To keep it, put text that changes every
+turn, such as the time, in a message that stays in the history, not in `system_prompt:`.
+
 ## Structured output
 
 An `output:` of `!str` or `!Optional(str)` keeps the reply as free text. Any other type, such as

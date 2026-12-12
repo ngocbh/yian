@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 
 import { loadFlow } from "../src/compose/loader.ts";
 import { ProviderError } from "../src/llm/errors.ts";
@@ -30,6 +30,7 @@ import { FileMemory } from "../src/memory/file.ts";
 import type { ModelAccess } from "../src/llm_clients/factory.ts";
 import { fromModelMessage } from "../src/nodes/agent/messages.ts";
 import { AgentNode } from "../src/nodes/agent/node.ts";
+import type { RebuiltRequests } from "../src/nodes/base.ts";
 import { virtualScheduler } from "../src/platform.ts";
 import {
   advance,
@@ -931,10 +932,19 @@ test(
       .map((line, index) => (index < at ? line : minus(minus(line, /("seq":)(\d+)(\})$/), /("payload":\{"n":)(\d+)(,"node_id":"worker")/)));
     const doctored = runLog();
     writeFileSync(doctored, `${kept.join("\n")}\n`);
-    // Its grant names a group the rebuild doesn't hold, so the request is one the recorded specs lack.
+    // Its grant names a group the rebuild doesn't hold, so the request is one the recorded specs
+    // lack: the node's digest check fails, and `agentCall` gives no request.
     const [entry] = agentCalls(doctored);
-    const view = await agentCall(doctored, entry!, { env: NO_ENV });
-    expect([view.request, view.digestMismatch]).toEqual([null, false]);
+    const rebuild = spyOn(AgentNode.prototype, "rebuildRequests");
+    try {
+      const view = await agentCall(doctored, entry!, { env: NO_ENV });
+      expect([view.request, view.digestMismatch]).toEqual([null, false]);
+      const material = (await rebuild.mock.results[0]!.value) as RebuiltRequests;
+      expect(material.digestOk).toBe(false);
+      expect([...material.requests.values()]).toEqual([{ request: null, digestOk: false }]);
+    } finally {
+      rebuild.mockRestore();
+    }
   },
   30_000,
 );

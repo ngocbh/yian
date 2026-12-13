@@ -1073,6 +1073,26 @@ function usedOn(provider: string, { providerDefaults }: StoreState, env: CliIo["
   return connectionView(false, env).providerDefault(provider);
 }
 
+/**
+ * Return what a run started now takes from `store` and `env`, or the line that says why none can start, such
+ * as a wrong `YIAN_DEFAULT_PROVIDER`.
+ */
+function runStart(store: ConnectionStore, env: CliIo["env"]): ConnectionSnapshot | string {
+  try {
+    return connectionSnapshot({ store, env });
+  } catch (error) {
+    if (error instanceof RangeError) return `No run can start: ${error.message}\n`;
+    throw error;
+  }
+}
+
+/** `usedOn` for a run started now, null too when it would fail: its variables are refused, or no run can start. */
+function canUseOn(provider: string, store: ConnectionStore, env: CliIo["env"]): string | null {
+  if (typeof runStart(store, env) === "string") return null;
+  const used = usedOn(provider, store.read(), env);
+  return used !== null && envConnections(env).refused.has(used) ? null : used;
+}
+
 /** What to say of runs that use the connection `name` (`usedOn`), such as "use 'work'". */
 function usePhrase(name: string | null, env: CliIo["env"]): string {
   if (name === null) return "have no connection";
@@ -1105,13 +1125,8 @@ function runsNow(
   const now = afterChange(store, io);
   const state = now.read();
   const { connections, default: saved } = state;
-  let snapshot: ConnectionSnapshot;
-  try {
-    snapshot = connectionSnapshot({ store: now, env });
-  } catch (error) {
-    if (error instanceof RangeError) return `No run can start: ${error.message}\n`;
-    throw error;
-  }
+  const snapshot = runStart(now, env);
+  if (typeof snapshot === "string") return snapshot;
   const used = usedOn(provider, state, env);
   const unused = !removed && used !== name;
   // Told that `name` isn't used, the user needs no default that works.
@@ -1668,11 +1683,17 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
     if (name === undefined) {
       const { removed, signIns, said } = await removeAll(store, "connections");
       if (json) return printJson({ ok: true, removed, unfinished_sign_ins: BigInt(signIns) }, io.stdout);
+      let runs = "";
+      const now = afterChange(store, io);
       // Runs read this file only where the environment says it is.
-      const read = removed !== null && store.path === new ConnectionStore(null, { env: io.env }).path;
-      const keys = ENV_CONNECTION_VARIABLES.filter(({ variable, method }) => method !== "none" && io.env(variable));
-      const names = keys.map(({ variable }) => `env:${variable}`).join(", ");
-      const runs = read && names !== "" ? `Runs now use the keys in your environment: ${names}\n` : "";
+      if (removed !== null && now.path === new ConnectionStore(null, { env: io.env }).path) {
+        const start = runStart(now, io.env);
+        const keys = ENV_CONNECTION_VARIABLES.filter(({ method }) => method !== "none");
+        const used = keys.filter(({ variable, provider }) => canUseOn(provider, now, io.env) === `env:${variable}`);
+        const names = used.map(({ variable }) => `env:${variable}`).join(", ");
+        if (typeof start === "string") runs = start;
+        else if (names !== "") runs = `Runs now use the keys in your environment: ${names}\n`;
+      }
       await io.stdout.write(forTerminal(said + runs, io.stdout));
       return;
     }
@@ -1680,7 +1701,7 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
     const { provider } = connection;
     if (json) {
       const cleared = { default: was.default, provider_default: was.providerDefault ? provider : null };
-      const provider_uses = usedOn(provider, afterChange(store, io).read(), io.env);
+      const provider_uses = canUseOn(provider, afterChange(store, io), io.env);
       return printJson({ ok: true, cleared, provider_uses }, io.stdout);
     }
     const runs = runsNow(store, io, connectionCommands(o), connection, { removed: true, showDefault: was.default });

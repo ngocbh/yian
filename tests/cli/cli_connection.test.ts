@@ -4175,6 +4175,8 @@ describe("connection list", () => {
 });
 
 describe("connection remove", () => {
+  const AZURE = { AZURE_OPENAI_API_KEY: "k", AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com" };
+
   test("removes one connection and says which defaults named it", async () => {
     const { store, call } = await threeConnections();
     expect(await call("remove", "work")).toEqual({ code: 0, out: "Removed connection work\n", err: "" });
@@ -4247,6 +4249,26 @@ describe("connection remove", () => {
     expect((await cleared("me")).error.code).toBe("connection.failed");
   });
 
+  test("--json's provider_uses is null for a key whose URL is refused", async () => {
+    const env: Record<string, string> = { ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: "http://gw.example" };
+    const { store, call } = await threeConnections(env);
+    const uses = async () => JSON.parse((await call("remove", "claude", "--json")).out).provider_uses;
+    expect(await uses()).toBeNull();
+    env["ANTHROPIC_BASE_URL"] = "https://gw.example";
+    await store.add("claude", { provider: "anthropic", credentials: new ApiKeyCredentials("k"), model: "m" });
+    expect(await uses()).toBe("env:ANTHROPIC_API_KEY");
+  });
+
+  test("azure's saved default comes before the environment's token", async () => {
+    const { store, call } = await threeConnections({ ...AZURE, AZURE_OPENAI_AD_TOKEN: "k" });
+    const azure = { provider: "azure", credentials: new ApiKeyCredentials("k"), model: "d", endpoint: "https://r.openai.azure.com" };
+    for (const name of ["box", "spare"]) await store.add(name, azure);
+    expect((await call("remove", "spare")).out).toBe("Removed connection spare\n");
+    await store.add("spare", azure);
+    expect(JSON.parse((await call("remove", "spare", "--json")).out).provider_uses).toBe("box");
+    expect(JSON.parse((await call("remove", "box", "--json")).out).provider_uses).toBe("env:AZURE_OPENAI_AD_TOKEN");
+  });
+
   test.each([
     ["a version 1", '{"version": 1, "default_provider": null, "providers": {}}'],
     ["a damaged", "{"],
@@ -4302,8 +4324,7 @@ describe("connection remove", () => {
   });
 
   test("--all removes the file --auth-file names, and says that runs go to the environment's keys", async () => {
-    // Azure's has no endpoint here, but a run whose llm_config names one uses it.
-    const keys = { XAI_API_KEY: "private-x", GOOGLE_API_KEY: "private-g", AZURE_OPENAI_API_KEY: "private-z" };
+    const keys = { XAI_API_KEY: "private-x", GOOGLE_API_KEY: "private-g" };
     const { path, call } = await threeConnections(keys);
     const other = join(tmp, "auth", "other.json");
     fs.copyFileSync(path, other);
@@ -4312,9 +4333,33 @@ describe("connection remove", () => {
     expect([existsSync(other), readFileSync(path)]).toEqual([false, before]);
     expect((await call("remove", "--all")).out).toBe(
       `Removed the saved connections in ${path}\nRuns now use the keys in your environment: ` +
-        "env:GOOGLE_API_KEY, env:AZURE_OPENAI_API_KEY, env:XAI_API_KEY\n",
+        "env:GOOGLE_API_KEY, env:XAI_API_KEY\n",
     );
     expect((await call("remove", "--all")).out).toBe(`There was no file ${path} to remove\n`);
+  });
+
+  test.each<[string, Record<string, string>, string]>([
+    ["one of a provider's two keys", { GEMINI_API_KEY: "k", GOOGLE_API_KEY: "k" }, "env:GOOGLE_API_KEY"],
+    ["azure's token, not its key", { ...AZURE, AZURE_OPENAI_AD_TOKEN: "k" }, "env:AZURE_OPENAI_AD_TOKEN"],
+    ["azure's key alone", AZURE, "env:AZURE_OPENAI_API_KEY"],
+    ["no key without an endpoint", { AZURE_OPENAI_API_KEY: "k" }, ""],
+    ["no key whose URL is refused", { ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: "http://gw.example", XAI_API_KEY: "k" }, "env:XAI_API_KEY"],
+    ["no local server", { VLLM_BASE_URL: "http://gpu-box:8000/v1" }, ""],
+  ])("--all names only the keys runs would use: %s", async (_, env, names) => {
+    const { path, call } = await threeConnections(env);
+    const runs = names === "" ? "" : `Runs now use the keys in your environment: ${names}\n`;
+    expect((await call("remove", "--all")).out).toBe(`Removed the saved connections in ${path}\n${runs}`);
+  });
+
+  test.each<[string, Record<string, string>, string]>([
+    ["YIAN_DEFAULT_PROVIDER", { YIAN_DEFAULT_PROVIDER: "nope" }, "YIAN_DEFAULT_PROVIDER='nope' is not a supported provider"],
+    ["OPENAI_BASE_URL", { OPENAI_BASE_URL: "http://gw.example" }, "Invalid OPENAI_BASE_URL: "],
+  ])("when %s stops every run, that is said in place of what they use", async (_, env, why) => {
+    const { path, call } = await threeConnections({ OPENAI_API_KEY: "k", ANTHROPIC_API_KEY: "k", ...env });
+    expect(JSON.parse((await call("remove", "claude", "--json")).out).provider_uses).toBeNull();
+    const { out } = await call("remove", "--all");
+    expect(out).toStartWith(`Removed the saved connections in ${path}\nNo run can start: ${why}`);
+    expect(out).not.toContain("env:");
   });
 
   test("takes either a NAME or --all", async () => {

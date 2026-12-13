@@ -789,8 +789,8 @@ const WARNED = new Set<string>();
  * Send the model one short prompt and say why it failed, if it did.
  *
  * The model is built as a run builds it over `store`, which holds this login alone, so no other
- * saved login, default selection or environment credential takes part. The build and the call get `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` (30 by default) together on
- * `deps.scheduler`.
+ * saved login, default selection or environment credential takes part. The build and the call get
+ * `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` (30 by default) together on `deps.scheduler`.
  *
  * An Azure deployment goes where a run with no `api` sends it, by its name. When that is Chat
  * Completions and it refuses with HTTP 400, as Azure refuses an operation a deployment doesn't
@@ -1265,9 +1265,16 @@ function loginOptions(o: ParsedArgs["options"]): LoginOptions {
   };
 }
 
-/** The store a command line names: `--auth-file`'s, else the environment's. */
+/**
+ * The store a command line names: `--auth-file`'s, else the environment's.
+ *
+ * @throws {AuthError} `--auth-file` is empty.
+ */
 function commandStore(o: ParsedArgs["options"], { io, signal }: SetupContext): ConnectionStore {
-  return new ConnectionStore((o["auth-file"] as string | undefined) ?? null, { env: io.env, signal });
+  const path = o["auth-file"] as string | undefined;
+  // Read as a path, it would be the current folder, and its lock a stray file beside it.
+  if (path === "") throw new AuthError("--auth-file needs a path");
+  return new ConnectionStore(path ?? null, { env: io.env, signal });
 }
 
 /**

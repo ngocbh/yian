@@ -3877,6 +3877,56 @@ describe("connection add", () => {
     });
   });
 
+  test("--login device --json takes --default", async () => {
+    const c = adding({ ANTHROPIC_API_KEY: "private-key" });
+    await c.add(["anthropic", "--model", "m1"]);
+    const device = ["me", "--provider", "openai", "--login", "device", "--json"];
+    const done = async (...more: string[]) =>
+      JSON.parse((await c.add([...device, ...more])).out.trimEnd().split("\n").at(-1)!).default;
+    expect(await done()).toBe("anthropic");
+    expect(await done("--default")).toBe("me");
+    expect(c.store.read().default).toBe("me");
+  });
+
+  test.each<[string, Record<string, string>]>([
+    ["another provider's", { YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-x" }],
+    ["none", { YIAN_DEFAULT_PROVIDER: "nope" }],
+    ["a connection that isn't saved", { YIAN_DEFAULT_CONNECTION: "elsewhere" }],
+  ])("the model is checked whatever the environment's defaults name: %s", async (_, env) => {
+    const c = adding({ KEY: "private-key", ...env });
+    const result = await c.add(["work", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "unlisted"]);
+    expect(result).toMatchObject({ code: 0, err: "" });
+    expect(c.answers()).toEqual([["anthropic", "unlisted", "private-key", "https://api.anthropic.com"]]);
+    expect(c.chat.built[0]!.options.snapshot!.defaults).toEqual({ provider: "anthropic", model: "unlisted" });
+  });
+
+  test("what is saved is what the check left, such as tokens refreshed during it", async () => {
+    const c = adding({ KEY: "private-old" });
+    c.chat.build = async (_config, options) => {
+      const credentials = new ApiKeyCredentials("private-new");
+      await (options.connections as ConnectionStore).add("work", { provider: "anthropic", credentials, model: "unlisted" });
+    };
+    const result = await c.add(["work", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "unlisted"]);
+    expect(result).toMatchObject({ code: 0, err: "" });
+    expect(((await savedSecret(c.store, "work")) as ApiKeyCredentials).apiKey).toBe("private-new");
+  });
+
+  test("an empty --auth-file is refused by each command, and nothing is made where it would point", async () => {
+    const c = adding({ KEY: "private-key" });
+    for (const [verb, ...argv] of [
+      ["add", "anthropic", "--model", "m1", "--api-key-env", "KEY"],
+      ["list"],
+      ["remove", "anthropic"],
+      ["remove", "--all"],
+      ["default", "anthropic"],
+    ]) {
+      const result = await connection([verb!, ...argv, "--auth-file", ""], fakeIo({ env: c.env }), c.deps);
+      expect([verb, result.code, result.err]).toEqual([verb, 1, "--auth-file needs a path\n"]);
+    }
+    expect(existsSync(`${process.cwd()}.lock`)).toBe(false);
+    expect([c.fake.listings, readdirSync(dirname(c.path))]).toEqual([[], []]);
+  });
+
   test.each([false, true])("a stop during the check saves nothing and leaves no folder (--json %p)", async (json) => {
     const c = adding({ ANTHROPIC_API_KEY: "private-key" });
     c.chat.hang = true;

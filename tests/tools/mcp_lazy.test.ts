@@ -1591,8 +1591,9 @@ output: \${worker.output}
       expect(existsSync(log)).toBe(false);
     }
     const model = new ScriptedModel([answer()]);
-    const result = await run(flow, { mcp: foreignSet({ fake: named("echo") }) }, { log, models: serving(model) });
-    expect([result.failure, sent(model, 0).tools]).toEqual([null, ["fake_echo"]]);
+    const mcp = foreignSet({ fake: named("echo"), notes: [hostTool("read")] });
+    const result = await run(await agentFlow("mcp"), { mcp }, { log, models: serving(model) });
+    expect([result.failure, sent(model, 0).tools]).toEqual([null, ["fake_echo", "notes_read"]]);
   }, SLOW);
 
   test(

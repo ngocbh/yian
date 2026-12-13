@@ -1117,6 +1117,49 @@ describe("a restart of an agent offered an array", () => {
     }
   });
 
+  test("ends from a cut after every record, its set emptied or one tool changed, and runs no call twice", async () => {
+    const named = (name: string, over: Parameters<typeof noted>[1] = {}) =>
+      noted(name, { ...over, execute: (args) => (ran.push((args as { text: string }).text), `${name} ran`) });
+    const [read, sync] = [named("read"), named("sync", { resumable: true })];
+    const other = named("sync", { resumable: true, description: "Another." });
+    const pair = (a: string, b: string) => callReply(["notes_read", { text: a }, a], ["notes_sync", { text: b }, b]);
+    const replies = [pair("c1", "c2"), pair("c3", "c4"), textReply("done")];
+    const flow = await loadFlow(worker("mcp"));
+    const whole = freshLog();
+    await runFlow(flow, {}, { log: whole, tools: notes(read, sync), models: serving(new ScriptedModel(replies, CONFIG)) });
+    expect(ran).toEqual(["c1", "c2", "c3", "c4"]);
+    const records = readRunLog(whole);
+    // The invocation's first cut is before its first step, as a fresh start.
+    const first = records.findIndex(({ record }) => record instanceof NodeStepRecord);
+    const texts = { emptied: "tool group 'notes' isn't available now", changed: "tool 'notes_sync' isn't available now: its group changed" };
+    const seen = new Set<unknown>();
+    for (const [what, tools] of [["emptied", { mcp: toolGroups({}) }], ["changed", notes(read, other)]] as const) {
+      for (let cut = first; cut < records.length; cut++) {
+        ran = [];
+        const log = freshLog();
+        await crashAfter(cut, () => runFlow(flow, {}, { log, tools: notes(read, sync), models: serving(new ScriptedModel(replies, CONFIG)) }));
+        const offered = steps(log, "tools_offered").length === 1;
+        const [before, answered] = [[...ran], resultsOf(log)];
+        const left = replies.slice(steps(log, "model_call").length);
+        const at = `${what}, cut after ${cut} records`;
+        const result = await advance({ log, tools, models: serving(new ScriptedModel(left, CONFIG)) });
+        expect([result.failure, result.output], at).toEqual([null, "done"]);
+        expect(new Set(ran).size, at).toBe(ran.length);
+        for (const [index, call] of ["c1", "c2", "c3", "c4"].entries()) {
+          const name = index % 2 === 0 ? "read" : "sync";
+          const gone = what === "emptied" || name === "sync";
+          // A start the cut left without an offer is offered the groups of now.
+          const now = offered ? (gone ? texts[what] : `${name} ran`) : what === "emptied" ? `Unavailable tool: notes_${name}` : `${name} ran`;
+          const wanted = answered[call] ?? (before.includes(call) && name === "read" ? TOOL_OUTCOME_UNKNOWN : now);
+          expect(resultsOf(log)[call], `${at}: ${call}`).toEqual(wanted);
+          seen.add(wanted);
+        }
+        await expectRequestsRebuild(log);
+      }
+    }
+    expect(seen).toContain(TOOL_OUTCOME_UNKNOWN);
+  }, 60_000);
+
   test("a call the host holds open stays pending through an advance without its array, and complete answers it", async () => {
     const log = freshLog();
     const ask = noted("ask", { execute: () => pending() });

@@ -1511,7 +1511,7 @@ output: \${worker.output}
 );
 
 test(
-  "a member added at advance is no part of the invocation in progress, and is offered to the next start; a member moved to another set is unavailable to it, the host unasked",
+  "a member added at advance is no part of the invocation in progress, and is offered to the next start; a member moved to another set, or now an array, is unavailable to it, the host unasked",
   async () => {
     const log = join(dir, "run.jsonl");
     const flow = await loadFlow(`
@@ -1525,29 +1525,35 @@ output: \${worker.output}
 `);
     const ask_user = () => pending();
     const first = new ScriptedModel([calling(["ask_user", { question: "Go on?" }])]);
-    const mcp = toolGroups({ kept: server("echo"), moved: server("echo") });
+    const mcp = toolGroups({ kept: server("echo"), moved: server("echo"), turned: server("echo") });
     expect((await run(flow, {}, { log, tools: { ask_user, mcp, other: toolGroups({}) }, models: serving(first) })).status).toBe("waiting");
     await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
 
-    const now = { mcp: toolGroups({ added: server("echo"), kept: server("echo") }), other: toolGroups({ moved: server("echo") }) };
+    const turned = [staticTool("echo")];
+    const now = { mcp: toolGroups({ added: server("echo"), kept: server("echo"), turned }), other: toolGroups({ moved: server("echo") }) };
     const asked: string[] = [];
     const model = new ScriptedModel([
-      calling(["moved_echo", {}], ["added_echo", {}], ["kept_echo", {}]), answer(),
-      calling(["added_echo", {}], ["moved_echo", {}]), answer("later"),
+      calling(["moved_echo", {}], ["turned_echo", {}], ["added_echo", {}], ["kept_echo", {}]), answer(),
+      calling(["added_echo", {}], ["moved_echo", {}], ["turned_echo", {}]), answer("later"),
     ]);
     const options = { log, tools: { ask_user, ...now }, models: serving(model) };
     const result = await resume(flow, gated(options, (call) => void asked.push(`${call.node} ${call.tool}`)));
     expect([result.failure, result.status]).toEqual([null, "succeeded"]);
-    const offer = ["ask_user", "kept_echo", "moved_echo"];
-    const later = ["added_echo", "kept_echo", "moved_echo"];
+    const offer = ["ask_user", "kept_echo", "moved_echo", "turned_echo"];
+    const later = ["added_echo", "kept_echo", "turned_echo", "moved_echo"];
     expect([toolsOf(first), toolsOf(model)]).toEqual([[offer], [offer, offer, later, later]]);
-    expect(asked).toEqual(["worker kept_echo", "after added_echo", "after moved_echo"]);
+    expect(asked).toEqual(["worker kept_echo", "after added_echo", "after moved_echo", "after turned_echo"]);
     expect(stepsOf(log, "tool_result").slice(1).map((step) => step["output"])).toEqual([
       "MCP server 'moved' isn't available now",
+      "MCP server 'turned' isn't available now",
       "Unavailable tool: added_echo",
-      "echo ran", "echo ran", "echo ran",
+      "echo ran", "echo ran", "echo ran", "static",
     ]);
-    expect(offersOf(log)).toEqual([[["mcp/kept", "mcp/moved"], []], [["mcp/added", "mcp/kept", "other/moved"], []]]);
+    expect(offersOf(log)).toEqual([
+      [["mcp/kept", "mcp/moved", "mcp/turned"], []],
+      [["mcp/added", "mcp/kept", "mcp/turned", "other/moved"], []],
+    ]);
+    expect(stepsOf(log, "tools_listed").map((step) => `${String(step["source"])} ${String(step["group"])}`).slice(-1)).toEqual(["host turned"]);
     await expectRebuilt(log);
     expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
   },

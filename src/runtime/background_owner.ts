@@ -578,8 +578,7 @@ export class LogOwner {
    * or a signer's, or one `labels` refuse for `tool` (`toolLabelRefusal`) falls back to
    * `<tool> <k>`, or to `<stem> <k>` when `labels` refuse the name itself, `stem` being the tool's
    * own label, which the run checked at its start, or the agent at its own for a tool of a tool
-   * set's array; `k` is the first number above the run's labels
-   * of it that none of these refuse.
+   * set's array; `k` is the first number above the run's labels of it that none of these refuse.
    * So does a call whose hook `failed`, which says why it named no label. A fallback warns once, in
    * the caller's context. The claim takes this owner's lease (`owner()`), and holds until
    * `committed()` or `drop()`; a dropped number is free again, and a drop that leaves nothing live

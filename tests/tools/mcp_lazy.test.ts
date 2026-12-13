@@ -1532,23 +1532,38 @@ output: \${worker.output}
     expect(existsSync(log)).toBe(false);
   }, SLOW);
 
-  test("run start refuses a grant of a set's key, and a bare name only a member's tool has, with the group to name", async () => {
+  test("run start refuses a set the call doesn't pass, a set named as a group, and a bare name only a member's tool has, with what to write", async () => {
     const file = marker("fake");
-    const tools = () => ({ toolbox: [hostTool("search")], mcp: toolGroups({ fake: fake("fake", file) }) });
-    const refusal = async (flow: Promise<ComposedFlow>) => ((await rejected(run(await flow, tools()))) as Error).message;
-    expect(await refusal(agentFlow("mcp"))).toBe(
-      "AGENT node 'worker' grants unknown tool or group 'mcp'; tool groups in this run: [toolbox, fake]",
+    const toolbox = [hostTool("search")];
+    const members = () => ({ idle: fake("idle", file), fake: fake("fake", file) });
+    const refusal = async (flow: Promise<ComposedFlow>, mcp: Record<string, McpServer> | null) =>
+      ((await rejected(run(await flow, { toolbox, ...(mcp === null ? {} : { mcp: toolGroups(mcp) }) }))) as Error).message;
+    expect(await refusal(agentFlow("mcp"), null)).toBe(
+      "AGENT node 'worker' grants unknown tool or group 'mcp'; tool groups in this run: [toolbox]",
     );
-    expect(await refusal(agentFlow("{mcp: [fake]}"))).toBe(
-      "AGENT node 'worker' grants unknown tool group 'mcp'; tool groups in this run: [toolbox, fake]",
-    );
+    const set = "`mcp` is a set of tool groups; ";
+    for (const [grant, mcp, member] of [
+      ["{mcp: [fake]}", members(), "fake"],
+      // No member's key, so a tool's name, perhaps: any member shows the form.
+      ["{mcp: [echo]}", members(), "idle"],
+      ["{mcp: [echo]}", {}, "<member>"],
+    ] as const) {
+      expect(await refusal(agentFlow(grant), mcp)).toBe(
+        `AGENT node 'worker' grants ${grant}: ${set}grant it whole (\`mcp\`) or name a member (\`${member}\`, \`{${member}: [<tool>]}\`)`,
+      );
+    }
+    for (const call of ["{mcp: fake}", "mcp"]) {
+      expect(await refusal(toolFlow(call, "{text: hi}"), members())).toBe(
+        `TOOL node 'call' names ${call}: ${set}name a tool of one member, as \`{${call === "mcp" ? "idle" : "fake"}: <tool>}\``,
+      );
+    }
     const hint = "; a bare name never reaches a tool of a set member or of an MCP server the run opens on first use; name its group, as ";
-    expect(await refusal(agentFlow("echo"))).toBe(
+    const one = { fake: fake("fake", file) };
+    expect(await refusal(agentFlow("echo"), one)).toBe(
       `AGENT node 'worker' grants unknown tool or group 'echo'; tool groups in this run: [toolbox, fake]${hint}\`{fake: [echo]}\``,
     );
-    expect(await refusal(toolFlow("echo", "{text: hi}"))).toEndWith(`${hint}\`{fake: echo}\``);
-    const two = { one: fake("one", file), mcp: toolGroups({ two: fake("two", file) }) };
-    expect(((await rejected(run(await agentFlow("echo"), two))) as Error).message).toEndWith(`${hint}\`{<group>: [echo]}\``);
+    expect(await refusal(toolFlow("echo", "{text: hi}"), one)).toEndWith(`${hint}\`{fake: echo}\``);
+    expect(await refusal(agentFlow("echo"), members())).toEndWith(`${hint}\`{<group>: [echo]}\``);
     expect(pids(file)).toEqual([]);
   });
 
@@ -1595,6 +1610,11 @@ output: \${worker.output}
         true,
         "AGENT node 'worker': `probe_flow` is both a flow it grants and a tool group of this run; rename one",
       ]);
+      // So is a set's key.
+      const set = { echo: hostTool("echo"), probe_flow: toolGroups({}) };
+      expect(((await rejected(run(await flowToolFlow("echo", "{}"), set))) as Error).message).toBe(
+        "AGENT node 'worker': `probe_flow` is both a flow it grants and a tool set of this run; rename one",
+      );
     },
     SLOW,
   );

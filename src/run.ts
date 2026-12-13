@@ -4829,14 +4829,21 @@ function* streamedEnvelopes(log: string, maxLineBytes: number | null): Generator
  * run before any record is written instead of failing its node when the node starts.
  *
  * @throws RangeError when an AGENT grants a built-in (`take`, `sleep`, `ask`), a tool or group
- *   this run lacks, a tool of two groups by its bare name, a tool its group lacks, two tools that
- *   would show one name, a module tool that would show under a built-in's name, or `ask_user` with
- *   no handler; or a TOOL node names a tool or group this run lacks, a tool of two groups by its
- *   bare name, a tool group, or `ask` or `ask_user` with no handler; or as `checkSplitNames` throws.
+ *   this run lacks, a tool of two groups by its bare name, a tool its group lacks, a tool set as a
+ *   group, two tools that would show one name, a module tool that would show under a built-in's
+ *   name, or `ask_user` with no handler; or a TOOL node names a tool or group this run lacks, a tool
+ *   of two groups by its bare name, a tool group, a tool set, or `ask` or `ask_user` with no handler;
+ *   or as `checkSplitNames` throws.
  */
 function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
   const memories = memoryInputNames(flow);
   for (const [nodeId, node] of staticNodes(flow)) {
+    for (const grant of node.grantedTools()) {
+      if (grant.kind !== "group" || !tools.isSet(grant.group)) continue;
+      const member = setMember(tools, grant.group, grant.tools[0]!);
+      const fix = `grant it whole (\`${grant.group}\`) or name a member (\`${member}\`, \`{${member}: [<tool>]}\`)`;
+      throw new YianRangeError(`AGENT node ${reprText(nodeId)} grants ${grantText(grant)}: \`${grant.group}\` is a set of tool groups; ${fix}`);
+    }
     const grants = hostGrants(node, tools);
     for (const grant of grants) {
       if (grant.kind !== "name") continue;
@@ -4880,6 +4887,12 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
     }
     const call = node.hostToolCall();
     if (call === null || (call.group === null && isEngineBuiltin(call.toolId)) || servedCall(call, tools)) continue;
+    const set = call.group ?? call.toolId;
+    if (call.module === null && tools.isSet(set)) {
+      const fix = `name a tool of one member, as \`${writtenTool(setMember(tools, set, call.toolId), "<tool>", call.site)}\``;
+      const written = writtenTool(call.group, call.toolId, call.site);
+      throw new YianRangeError(`${toolNodeName(nodeId, call)} names ${written}: \`${set}\` is a set of tool groups; ${fix}`);
+    }
     try {
       callTools(call, tools).resolve([callRef(call)]);
     } catch (error) {
@@ -4931,6 +4944,12 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
     }
   }
   checkSplitNames(flow, tools);
+}
+
+/** The member of the tool set `set` a refusal shows: `named` when it is one, else the set's first. */
+function setMember(tools: ToolSet, set: string, named: string): string {
+  const members = tools.servers?.members(set) ?? [];
+  return members.includes(named) ? named : (members[0] ?? "<member>");
 }
 
 /** Tool `name` of `group` as a node writes it: `{group: name}`, or `group.name` in a `call(...)`. */
@@ -5013,9 +5032,10 @@ export function runStartTools(flow: ComposedFlow | Flow): RunStartTool[] {
 
 /**
  * Refuse a memory grant this run's tools clash with, before any record is written: one whose
- * memory input is also a host tool or tool group of the run, and one whose tool would show to a
- * model under the name of a host tool, flow or module tool the same node grants. Every static
- * node is checked, child flows' included, each against its own flow's inputs, except a TOOL node.
+ * memory input is also a host tool, tool group or tool set of the run, and one whose tool would
+ * show to a model under the name of a host tool, flow or module tool the same node grants. Every
+ * static node is checked, child flows' included, each against its own flow's inputs, except a TOOL
+ * node.
  *
  * @param hostTypes The tool names of the host memory types the flow was loaded with, by type.
  * @throws RangeError naming the node, the input and the fix.
@@ -5025,7 +5045,6 @@ function checkMemoryGrantNames(
   tools: ToolSet,
   hostTypes: ReadonlyMap<string, readonly string[]>,
 ): void {
-  const scope = tools.scope();
   for (const { path: nodeId, node, inputs } of nodesWithFlowInputs(flow)) {
     // A TOOL node calls its memory's tool before any run tool, so a host tool or group of that name
     // is shadowed there, not ambiguous.
@@ -5041,7 +5060,7 @@ function checkMemoryGrantNames(
     );
     for (const each of grants) {
       const { input, tools: listed } = each;
-      const host = scope.group(input) !== null || tools.servers?.place(input) === null ? "a tool group" : scope.hasTool(input) ? "a tool" : null;
+      const host = topLevelKind(input, tools);
       if (host !== null) {
         throw new YianRangeError(`${where}: \`${input}\` is both a memory input and ${host} of this run; rename one`);
       }
@@ -5060,14 +5079,24 @@ function checkMemoryGrantNames(
 }
 
 /**
- * Refuse a flow, library or tool module a node grants under the name of a host tool or tool group
- * of the run, before any record is written: the name would mean two tools. Every static node is
- * checked, child flows' included, except a TOOL node.
+ * What the top-level entry `name` of the run's `tools` is, as a refusal names it; `null` for none. A
+ * tool set's member is none: a node's own name comes before it.
+ */
+function topLevelKind(name: string, tools: ToolSet): string | null {
+  if (tools.isSet(name)) return "a tool set";
+  const scope = tools.scope();
+  if (scope.group(name) !== null || tools.servers?.place(name) === null) return "a tool group";
+  return scope.hasTool(name) ? "a tool" : null;
+}
+
+/**
+ * Refuse a flow, library or tool module a node grants under the name of a host tool, tool group or
+ * tool set of the run, before any record is written: the name would mean two tools. Every static
+ * node is checked, child flows' included, except a TOOL node.
  *
  * @throws RangeError naming the node, the flow, library or module, and the fix.
  */
 function checkFlowGrantNames(flow: CompiledFlow, tools: ToolSet): void {
-  const scope = tools.scope();
   for (const [nodeId, node] of staticNodes(flow)) {
     // A TOOL node calls its module's tool before any run tool, so a host tool or group of that name
     // is shadowed there, not ambiguous.
@@ -5079,7 +5108,7 @@ function checkFlowGrantNames(flow: CompiledFlow, tools: ToolSet): void {
       ...node.toolModules().map(({ alias }): [string, string] => [alias, "a tool module it grants"]),
     ];
     for (const [name, what] of names) {
-      const host = scope.group(name) !== null || tools.servers?.place(name) === null ? "a tool group" : scope.hasTool(name) ? "a tool" : null;
+      const host = topLevelKind(name, tools);
       if (host === null) continue;
       throw new YianRangeError(
         `${node.kind.toUpperCase()} node ${reprText(nodeId)}: \`${name}\` is both ${what} and ${host} of this run; rename one`,

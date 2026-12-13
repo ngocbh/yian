@@ -10,9 +10,11 @@ env:
   YIAN_DEFAULT_MODEL: m
 run:
   num_workers: 0
+host:
+  connections: {}
 expect:
   raises:
     class: RangeError
-    message: Agent 'write' has no provider or model; set llm_config.provider/model, pass --provider/--model, or run `yian connection add <provider>`; YIAN_DEFAULT_MODEL is set but names no provider; set YIAN_DEFAULT_PROVIDER or run `yian connection add <provider>`
+    message: Agent 'write' has no provider or model; set llm_config.provider/model, pass --provider/--model, or run `yian connection add <provider>`; YIAN_DEFAULT_MODEL is set but names no provider; set YIAN_DEFAULT_CONNECTION or run `yian connection add <provider>`
   trace: []
   events: []

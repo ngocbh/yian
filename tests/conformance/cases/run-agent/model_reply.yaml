@@ -42,7 +42,7 @@ host:
                 parts: [{type: text, text: Greet Ada.}]
 expect:
   output: {status: succeeded, output: Hello Ada}
-  # The model call events name its step (n 1). The usage is a nested structure, so its unreported
+  # The model call events name its step (n 2). The usage is a nested structure, so its unreported
   # counts stay as nulls.
   events:
     - [RunStarted]
@@ -50,7 +50,7 @@ expect:
     - [NodeSucceeded, {node_id: __start__, output: {name: Ada}, interrupted: false}]
     - [NodeStarted, {node_id: write}]
     - - ModelCallStarted
-      - {node_id: write, purpose: chat, provider: openai, model: gpt-5.5, n: 1}
+      - {node_id: write, purpose: chat, provider: openai, model: gpt-5.5, n: 2}
     - - ModelCallFinished
       - node_id: write
         purpose: chat
@@ -63,12 +63,12 @@ expect:
           cache_read_tokens: 4
           cache_creation_tokens: null
           reasoning_tokens: null
-        n: 1
+        n: 2
     - [NodeSucceeded, {node_id: write, output: Hello Ada, interrupted: false}]
     - [NodeStarted, {node_id: __end__}]
     - [NodeSucceeded, {node_id: __end__, output: Hello Ada, interrupted: false}]
     - [RunSucceeded, {output: Hello Ada}]
   # A reply served to a streamed call streams as one chunk, then the final chunk.
   stream:
-    - {node_id: write, key: text, chunk: Hello Ada, final: false, n: 1, index: 0}
-    - {node_id: write, key: text, chunk: "", final: true, n: 1, index: 1}
+    - {node_id: write, key: text, chunk: Hello Ada, final: false, n: 2, index: 0}
+    - {node_id: write, key: text, chunk: "", final: true, n: 2, index: 1}

@@ -14,9 +14,11 @@ host:
   models:
     chat:
       agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: lost}]}
       - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ok}]}
-  # Record 7 is __start__'s success: the run is cut before chat starts.
-  crash_after_record: 7
+  # Record 9 is chat's llm_config step: the run is cut once chat bound its connection, and its first
+  # model call runs, its result refused.
+  crash_after_record: 9
 resume:
   connections:
     work: {id: 1, provider: openai, model: gpt-5.4, key: <key:2>}
@@ -27,12 +29,9 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: store
           model: gpt-5.5
           provider: openai
+          connection: openai
       num_workers: 0
   - - pool_commit
     - __start__
@@ -53,15 +52,55 @@ expect:
   - - node_succeeded
     - __start__
     - {commit: 6}
-  - - run_resumed
-    - null
-    - num_workers: 0
-      retry_node_ids: []
   - [node_started, chat]
   - - node_step
     - chat
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config:
+          _connection:
+            endpoint: https://api.openai.com/v1
+            header_names: []
+            id: c_00000000000000000000000000000001
+            method: api_key
+            name: openai
+            organization: null
+            project: null
+            provider: openai
+          connection: openai
+          model: gpt-5.5
+          provider: openai
+        layered_llm_config: null
+  - - run_resumed
+    - null
+    - num_workers: 0
+      retry_node_ids: [chat]
+  - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 2
+      step:
+        effective_llm_config:
+          _connection:
+            endpoint: https://api.openai.com/v1
+            header_names: []
+            id: c_00000000000000000000000000000001
+            method: api_key
+            name: work
+            organization: null
+            project: null
+            provider: openai
+          connection: openai
+          model: gpt-5.5
+          provider: openai
+        kind: llm_config
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 3
+      step:
+        connection: {id: c_00000000000000000000000000000001, name: openai}
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -80,25 +119,27 @@ expect:
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [10]
+      steps: [13]
   - - node_succeeded
     - chat
-    - {commit: 11, messages: 12}
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: ok}
   - - node_succeeded
     - __end__
-    - {commit: 15}
+    - {commit: 18}
   events:
   - [RunResumed]
+  - - NodeAttemptResumed
+    - {node_id: chat, crashed: 1}
   - - NodeStarted
     - {node_id: chat}
   - - ModelCallStarted
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 3, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: openai, id: c_00000000000000000000000000000001}}
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 3, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: openai, id: c_00000000000000000000000000000001}}
   - - NodeSucceeded
     - {node_id: chat, output: ok, interrupted: false}
   - - NodeStarted

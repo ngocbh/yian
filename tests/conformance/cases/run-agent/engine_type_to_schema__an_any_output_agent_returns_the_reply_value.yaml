@@ -10,11 +10,9 @@ flow: |2
       prompt: say anything
       output: !Any
   output: ${a.output}
-env:
-  YIAN_DEFAULT_MODEL: gpt-5.5
-  YIAN_DEFAULT_PROVIDER: openai
 run:
   num_workers: 0
+  llm_config: {provider: openai, model: gpt-5.5}
 host:
   models:
     a:
@@ -61,10 +59,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         a:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -92,6 +86,14 @@ expect:
     - a
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - a
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -110,10 +112,10 @@ expect:
         a: [1, null]
   - - pool_commit
     - a
-    - {key: a.new_messages, steps: [9]}
+    - {key: a.new_messages, steps: [10]}
   - - node_succeeded
     - a
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -121,7 +123,7 @@ expect:
         a: [1, null]
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 15}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -137,13 +139,13 @@ expect:
       node_id: a
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-5.5
       node_id: a
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: a
       output:

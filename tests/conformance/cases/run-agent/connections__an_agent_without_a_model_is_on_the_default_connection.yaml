@@ -23,12 +23,9 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: store
           model: claude-opus-4-8
           provider: anthropic
+          connection: home
       num_workers: 0
   - - pool_commit
     - __start__
@@ -54,6 +51,26 @@ expect:
     - chat
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config:
+          _connection:
+            endpoint: https://api.anthropic.com
+            header_names: []
+            id: c_00000000000000000000000000000002
+            method: api_key
+            name: home
+            organization: null
+            project: null
+            provider: anthropic
+          connection: home
+          model: claude-opus-4-8
+          provider: anthropic
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 2
+      step:
+        connection: {id: c_00000000000000000000000000000002, name: home}
         finish: null
         kind: model_call
         model: claude-opus-4-8
@@ -72,17 +89,17 @@ expect:
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [9]
+      steps: [10]
   - - node_succeeded
     - chat
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: ok}
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 15}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -94,9 +111,9 @@ expect:
   - - NodeStarted
     - {node_id: chat}
   - - ModelCallStarted
-    - {node_id: chat, n: 1, purpose: chat, provider: anthropic, model: claude-opus-4-8}
+    - {node_id: chat, n: 2, purpose: chat, provider: anthropic, model: claude-opus-4-8, connection: {name: home, id: c_00000000000000000000000000000002}}
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: anthropic, model: claude-opus-4-8}
+    - {node_id: chat, n: 2, purpose: chat, provider: anthropic, model: claude-opus-4-8, connection: {name: home, id: c_00000000000000000000000000000002}}
   - - NodeSucceeded
     - {node_id: chat, output: ok, interrupted: false}
   - - NodeStarted

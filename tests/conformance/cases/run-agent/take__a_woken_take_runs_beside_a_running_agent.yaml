@@ -43,7 +43,7 @@ expect:
     status: succeeded
     output: {answer: done, heard: [hi]}
   trace:
-  - [run_started, null, {effective_llm_by_static_path: {chat: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}}}, num_workers: 1}]
+  - [run_started, null, {effective_llm_by_static_path: {chat: {model: gpt-5.5, provider: openai}}, num_workers: 1}]
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -77,18 +77,10 @@ expect:
     - chat
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: gpt-5.5
-        output:
-          format: yian.message.v1
-          parts:
-          - {text: done, type: text}
-          role: assistant
-        purpose: chat
-        request_sha256: 8480e0c6fbe2bb9c3ada3605f9c864a8581ce044ad1c099e3436bf9550c39a13
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - [node_step, chat, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: done, type: text}], role: assistant}, purpose: chat, request_sha256: 8480e0c6fbe2bb9c3ada3605f9c864a8581ce044ad1c099e3436bf9550c39a13, response_id: null, usage: null}}]
   - - pool_commit
     - chat
     - {value: done}
@@ -106,6 +98,6 @@ expect:
   - - pool_commit
     - heard
     - closed: false
-      events: [11]
+      events: [12]
       inbox: notes
   - [node_succeeded, heard]

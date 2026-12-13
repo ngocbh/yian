@@ -30,5 +30,5 @@ expect:
   # The chunks shown before the failure, and no final chunk: the host discards that attempt's
   # partial text.
   stream:
-    - {node_id: write, key: text, chunk: hel, final: false, n: 1, index: 0}
-    - {node_id: write, key: text, chunk: lo, final: false, n: 1, index: 1}
+    - {node_id: write, key: text, chunk: hel, final: false, n: 2, index: 0}
+    - {node_id: write, key: text, chunk: lo, final: false, n: 2, index: 1}

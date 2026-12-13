@@ -16,11 +16,9 @@ flow: |2
       prompt: "Count ${count}"
       output: !str
   output: ${ask.output}
-env:
-  YIAN_DEFAULT_MODEL: gpt-5.5
-  YIAN_DEFAULT_PROVIDER: openai
 run:
   num_workers: 0
+  llm_config: {provider: openai, model: gpt-5.5}
 expect:
   output:
     status: failed
@@ -36,10 +34,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         ask:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0

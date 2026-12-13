@@ -355,6 +355,15 @@ export interface ChildFlowsSettings {
   ) => Promise<void> | void;
   /** The skills a child's flow grants, as `yian run` reads them, or `null` for none. */
   skillsFor: (flow: ComposedFlow) => ReadonlyMap<string, Skill> | null;
+  /**
+   * Host tools every child gets, over the registered ones and under its own
+   * (`ChildStartOptions.tools`). Called with the child's run id before each pass, so before each
+   * `runFlow` and `advance` on its log. So a tool set may hold other members at each pass, and its
+   * unopened MCP servers must be new ones, as children's passes run at once; the other tools must
+   * stay the same, as for `advance`. `null` (the default) adds none. What it throws, `start` throws;
+   * once the child has started, it fails the child and leaves its run as it is.
+   */
+  tools?: ((runId: string) => Readonly<Record<string, ToolEntry>>) | null;
   /** Gets each line the children's CODE nodes print; `null` (the default) leaves it on the console. */
   onConsole?: ConsoleHook | null;
   /**
@@ -388,8 +397,9 @@ export interface ChildStartOptions {
   /** What `live` lists the child by (the flow's file, say); the flow's name when absent. */
   name?: string;
   /**
-   * Host tools this child alone gets, beside the registered ones; or a function that builds them
-   * from the child's run id, for tools that act as the child (its own `ChildFlows.owner`, say).
+   * Host tools this child alone gets, over the registered ones and the host's
+   * (`ChildFlowsSettings.tools`); or a function that builds them from the child's run id, once, for
+   * tools that act as the child (its own `ChildFlows.owner`, say).
    */
   tools?: Readonly<Record<string, ToolEntry>> | ((runId: string) => Readonly<Record<string, ToolEntry>>);
   /** Its skills in place of `skillsFor`'s, when given. */
@@ -677,8 +687,8 @@ interface Child {
   /** When it started, on the children's clock. */
   readonly since: number;
   readonly log: string;
-  /** The tools, skills and memories every pass of the child is given. */
-  readonly tools: Record<string, ToolEntry>;
+  /** The tools its start gave it, and the skills and memories, for every pass. */
+  readonly tools: Readonly<Record<string, ToolEntry>>;
   readonly skills: ReadonlyMap<string, Skill> | null;
   readonly memory: BoundMemories;
   /** The last published status. */
@@ -1478,8 +1488,7 @@ export class ChildFlows {
         name,
         since: this.#options.scheduler.now(),
         log,
-        // One handler serves `ask` and `ask_user` (passing both is refused).
-        tools: { ...registeredTools(), ...tools, ask: () => pending() },
+        tools: { ...tools },
         skills: skills ?? skillsFor(flow),
         memory,
         status: { run: id, status: "running", log, seq },
@@ -1977,7 +1986,7 @@ export class ChildFlows {
     inputs: Readonly<Record<string, unknown>>,
     started: PromiseWithResolvers<void>,
   ): Promise<void> {
-    const { env, models = null, scheduler, memories, beforeToolCall = null, advance: move = advance } = this.#options;
+    const { env, models = null, scheduler, memories, tools: hostTools, beforeToolCall = null, advance: move = advance } = this.#options;
     const llmConfig = this.#llmConfig;
     const onEvent = (event: RunEvent) => {
       if (event instanceof RunStarted) {
@@ -1999,8 +2008,14 @@ export class ChildFlows {
     };
     const reserved = this.#options.background?.reserved ?? null;
     const background = { people, reserved, signers: () => this.#signers(child.runId), onNote };
+    const passTools = () => ({
+      ...registeredTools(),
+      ...hostTools?.(child.runId),
+      ...child.tools,
+      // One handler serves `ask` and `ask_user` (passing both is refused).
+      ask: () => pending(),
+    });
     const common = {
-      tools: child.tools,
       skills: child.skills,
       onEvent,
       onConsole: this.#options.onConsole ?? null,
@@ -2017,6 +2032,7 @@ export class ChildFlows {
         log: child.log,
         runId: child.runId,
         llmConfig: Object.keys(llmConfig).length > 0 ? llmConfig : null,
+        tools: passTools(),
         ...common,
       });
       // Already settled by `RunStarted`; kept so that `start` can never hang.
@@ -2036,7 +2052,7 @@ export class ChildFlows {
         const wake: string | null = next === spent ? null : next;
         if (await this.#rest(child, wake)) spent = wake;
         if (child.halt.signal.aborted) return;
-        result = await move({ log: child.log, ...this.#deliveryOptions(child), ...common, memory: child.memory });
+        result = await move({ log: child.log, ...this.#deliveryOptions(child), tools: passTools(), ...common, memory: child.memory });
       }
     } catch (thrown) {
       // A memory's open may name its folder or store.

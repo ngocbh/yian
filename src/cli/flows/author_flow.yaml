@@ -119,9 +119,12 @@ defs:
             !/\.ya?ml$/.test(path) ? "it doesn't end in .yaml or .yml"
             : /^[\/\\~]|^[A-Za-z]:/.test(path) ? "it isn't relative to the chat's folder"
             : path.split(/[\/\\]/).includes("..") ? "it goes up a folder with .."
-            : /[\x00-\x1f\x7f]/.test(path) ? "it has a control character"
+            : /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(path) ? "it has a control character or a line break"
             : "";
-          return { path, problem: bad === "" ? "" : `The path ${path} was refused: ${bad}.` };
+          // Quoted, so that nothing in the path starts a line in the next prompt. JSON leaves some breaks as they are.
+          const shown = JSON.stringify(path)
+            .replace(/[\x7f-\x9f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+          return { path, problem: bad === "" ? "" : `The path ${shown} was refused: ${bad}.` };
     output:
       contract: !Optional(Contract)
         path: ${path_ok.output.path}
@@ -178,10 +181,13 @@ defs:
           if (inputs.check.error !== null) return inputs.check.error;
           type Hint = { what: string; name: string };
           type Tool = { node: string; site: string | null; name: string; hint: Hint | null };
+          // A draft may name a tool with a line break in it, which here must stay on its line.
+          const plain = (name: string) =>
+            name.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
           const hinted = (inputs.check.run_start_tools as Tool[]).filter((tool) => tool.hint !== null);
           const lines = hinted.map((tool) => {
             const where = tool.site ?? `node '${tool.node}'`;
-            return `- ${tool.name} (${where}): did you mean the ${tool.hint!.what} ${tool.hint!.name}?`;
+            return `- ${plain(tool.name)} (${where}): did you mean the ${tool.hint!.what} ${tool.hint!.name}?`;
           });
           const head = "It loads, but it calls these names, which only the run could supply as tools:";
           return [head, ...lines].join("\n");

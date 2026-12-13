@@ -1475,10 +1475,15 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
 - A granted set's server is left out, and never opens, when its key names another entry of the call,
   or when the agent's `tools:` use that name for something else, such as `search` for `toolbox`'s
   tool. It is also left out when one of its tools would show under a name that another of the agent's
-  tools has, that yian reserves or that a model can't call. A line of the system prompt says so, and
-  the server's `left_out` entry in the `tools_offered` step has the `reason` `name_clash`,
-  `reserved_name` or `bad_name`. When the agent names the server itself, such a tool name fails the
-  agent's start instead.
+  tools has, that yian reserves or that a model can't call. A line of the system prompt says so, unless
+  the agent is offered another server under that key, and the server's `left_out` entry in the
+  `tools_offered` step has the `reason` `name_clash`, `reserved_name` or `bad_name`. When the agent
+  names the server itself, such a tool name fails the agent's start instead.
+- The names under a longer key belong to it, even when its server doesn't start. So beside
+  `google_drive`, a `google` server with a `drive_search` tool is left out too: give it another key, or
+  name it in the agent's `tools:`.
+- yian doesn't limit how many tools a server lists, nor check their schemas against what your model
+  provider accepts. Give a server you don't control a `tools` filter.
 - The agents of a flow granted as a tool, of a `call:` child, and of a child run you pass the set to
   may grant it too. `beforeToolCall` is asked about each call their models make, but not about a TOOL
   node's, which the flow's author wrote: a flow that calls `{github: merge}` from a TOOL node runs it
@@ -1511,8 +1516,9 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | A TOOL node that calls it | It fails with `tool group 'github' isn't available now`, and `retries:` doesn't call it again |
 
 - A server the run opens on first use may move between the top level and a tool set, or from one set
-  to another. An agent that starts is offered it where it is now. For an agent already running, a
-  server that moved counts as left out. An `advance` refuses a move to the top level when a node's
+  to another. An agent that starts and names the server is offered it where it is now; one that grants
+  only the set gets nothing of it once it leaves the set. For an agent already running, a server that
+  moved counts as left out. An `advance` refuses a move to the top level when a node's
   own flow, library, module or memory has the server's key.
 - A running agent also keeps a tool that the server's `tools` filter drops. A call to it reads
   `MCP server 'github' doesn't offer the tool 'x' now`.

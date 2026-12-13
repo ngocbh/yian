@@ -337,8 +337,8 @@ server. Each entry grants one of these:
   same flow names `{search: [query]}`, a server in a tool set. Name the tool as
   `{toolbox: [search]}`.
 - One key names one group. A server of a granted tool set is left out, with a line in the system
-  prompt, when its key or one of its tools' shown names is used already, by another entry of the
-  run's tools or by the agent's own list.
+  prompt, when its key names another entry of the run's tools, or when the agent's own list uses its
+  key or a name one of its tools would show under ([the details](/embedding/#tool-sets)).
 
 | Where tools come from | How |
 |---|---|

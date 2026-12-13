@@ -1126,7 +1126,7 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
  * const cases = new VectorDBMemory({
  *   path: "/srv/memory/cases.db",
  *   embedding: { provider: "openai", model: "text-embedding-3-small" },
- *   embed: defaultEmbed(env),
+ *   embed: defaultEmbed(env, { connections }),
  * });
  */
 export class VectorDBMemory extends MemoryBase {

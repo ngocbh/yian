@@ -4,7 +4,7 @@
  * hooks that do nothing unless a test gives its own.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -46,7 +46,9 @@ import type { ChatModel } from "../src/llm/events.ts";
 import { withAuthorWrapper } from "../src/llm/body.ts";
 import { type Response, ToolResultPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { ConnectionStore, defaultEmbed } from "../src/llm_clients/index.ts";
 import { FileMemory } from "../src/memory/file.ts";
+import { VectorDBMemory } from "../src/memory/vectordb.ts";
 import { lockFile, withWarnings } from "../src/platform.ts";
 import {
   InterruptedRecord,
@@ -79,8 +81,10 @@ import {
   turnsOf,
 } from "./helpers/forged_messages.ts";
 import { chatLoop, slowTool } from "./helpers/background_flows.ts";
-import { callReply, NO_ENV, serving, textReply, userText } from "./helpers/run_state_fixtures.ts";
+import { besideDecoys } from "./helpers/decoy_store.ts";
+import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
+import { seedLogin } from "./helpers/seed_login.ts";
 
 const TIMEOUT = 10_000;
 const CHAT = "chat-1";
@@ -255,6 +259,66 @@ test(
   },
   TIMEOUT,
 );
+
+test.each(["its path", "a ConnectionStore"])(
+  "the children and their memories read the store passed as %s, and never the environment's",
+  async (form) => {
+    mkdirSync(join(root, "own"), { mode: 0o700 });
+    const own = join(root, "own", "auth.json");
+    await seedLogin(own, { provider: "openai", key: "sk-own-2c9d4e6f", model: "gpt-5.5" });
+    const connections = form === "its path" ? own : new ConnectionStore(own);
+    const waits = `id: waits
+name: waits
+input:
+  m: !Inbox(str)
+  cases: !VectorDBMemory
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.m}", take: one}}
+  said: {kind: agent, depends_on: [heard], prompt: hi, output: !str}
+  found: {kind: call, depends_on: [said], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${said.output}
+`;
+    const requests = await besideDecoys({}, (env) =>
+      withFetch(
+        ({ url }) =>
+          url.endsWith("/embeddings")
+            ? globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] })
+            : responsesText("ok"),
+        async (sent) => {
+          const cases = new VectorDBMemory({
+            path: join(root, "cases.db"),
+            embedding: { provider: "openai", model: "small" },
+            embed: defaultEmbed(env, { connections }),
+          });
+          const memories = { bind: () => ({ cases }), drift: () => "", scrub: (error: unknown) => error };
+          const children = childRuns({ env, connections, memories });
+          const loaded = await loadFlow(waits, { baseDir: root, codeRoot: root, env });
+          const { id, seq } = await chat(children).start(loaded, {});
+          const waiting = await settled(children, id);
+          expect(waiting.status, waiting.note).toBe("waiting");
+          // Its agent runs in the pass this send starts, an `advance`.
+          await children.message(id, "m", "go");
+          const done = await settled(children, id, Math.max(seq, waiting.seq));
+          expect([done.status, done.output], JSON.stringify(done)).toEqual(["succeeded", "ok"]);
+          await children.dispose();
+          return sent;
+        },
+      ),
+    );
+    expect(requests.map(({ url, headers }) => [new URL(url).pathname, headers.get("authorization")])).toEqual([
+      ["/v1/responses", "Bearer sk-own-2c9d4e6f"],
+      ["/v1/embeddings", "Bearer sk-own-2c9d4e6f"],
+    ]);
+  },
+  TIMEOUT,
+);
+
+test("the driver refuses null connections, and connections beside models", () => {
+  const connections = null as unknown as false;
+  expect(() => childRuns({ connections })).toThrow("omit `connections` for the environment's store, or pass `false`");
+  const models = serving(new ScriptedModel([]));
+  expect(() => childRuns({ connections: false, models })).toThrow("models and connections can't be given together");
+});
 
 test(
   "a child started with tools of its own can call them, and only that child",

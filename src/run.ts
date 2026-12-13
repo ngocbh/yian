@@ -105,11 +105,13 @@ import {
 } from "./events.ts";
 import { ExpressionError } from "./expr/expressions.ts";
 import { checkTemplateCalls } from "./expr/template.ts";
+import { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import {
   type AgentConfig,
   blockProblem,
   checkModelConfig,
+  type Connections,
   type ConnectionSnapshot,
   connectionSnapshot,
   legacyConnectionConfig,
@@ -119,7 +121,7 @@ import {
   splitModelConfig,
   usedHostKey,
 } from "./llm_clients/connection.ts";
-import { defaultModelAccess, type ModelAccess } from "./llm_clients/factory.ts";
+import { defaultModelAccess, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
 import {
@@ -1175,7 +1177,18 @@ export interface RunFlowOptions {
   scheduler?: Scheduler | null;
   /** For tests: a draw in [0, 1) for backoff jitter (default `Math.random`). */
   random?: (() => number) | null;
-  /** For tests: the model builder AGENT nodes use (default `defaultModelAccess(env)`). */
+  /**
+   * The saved connections the run may use: a `ConnectionStore`, the path of one, or `false` for none,
+   * which leaves the environment's keys. Without it, those of the store `env` names
+   * (`YIAN_AUTH_FILE`, else the one in the home folder); a run given it never reads that store.
+   * `null` is refused, so a host with no store of its own doesn't use the user's by accident. Give a
+   * memory's `defaultEmbed` the same.
+   */
+  connections?: Connections;
+  /**
+   * For tests: the model builder AGENT nodes use (default `defaultModelAccess(env, { connections })`).
+   * It has its own connections, so giving both is refused.
+   */
   models?: ModelAccess | null;
   /** Whom the run's background tool calls may not sign as (`BackgroundRunOptions`); never recorded. */
   background?: BackgroundRunOptions | null;
@@ -1227,9 +1240,11 @@ export interface BackgroundRunOptions {
  *   Proxy included), `llmConfig` is a primitive or an array, a `tools` entry is malformed, `skills`
  *   isn't a `Map` of `Skill`s each keyed by its name, `completesCalls` isn't a boolean,
  *   `beforeToolCall` isn't a function or `null`, `scheduler` lacks `now` or `sleep`, `random` isn't
- *   a function, or `models` lacks `env` or `createModel`.
+ *   a function, `models` lacks `env` or `createModel`, or `connections` is `null` or another value it
+ *   doesn't take.
  * @throws RangeError when `learnable`, `memory` or `parent`, a removed option, is given, or `flow`
  *   is a library (`libraryRunMessage`).
+ * @throws RangeError when `models` and `connections` are both given.
  * @throws ExpressionError when a condition, binding or prompt set in code can't run.
  * @throws TypeCheckError when an input holds an accessor, NaN, a lone surrogate, a cycle or
  *   another non-yian value, nests deeper than `YIAN_MAX_VALUE_NESTING` levels, or has text that
@@ -1269,9 +1284,10 @@ export async function runFlow(
     if (!(flow instanceof ComposedFlow)) throw new YianTypeError("runFlow expects a ComposedFlow");
     if (flow.library !== null) throw new YianRangeError(libraryRunMessage(flow));
     const split = checkDriveOptions(options);
+    const connections = givenConnections(options, env);
     checkStartOptions(options);
     const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
-    return await startRun(flow, inputs, { ...options, skills }, split, runDefaults, env);
+    return await startRun(flow, inputs, { ...options, connections, skills }, split, runDefaults, env);
   });
 }
 
@@ -1308,7 +1324,7 @@ function checkStartOptions(options: RunFlowOptions): void {
 type DriveOptions = Pick<
   RunFlowOptions,
   | "tools" | "context" | "completesCalls" | "signal" | "live" | "onEvent" | "onStream" | "onConsole"
-  | "scheduler" | "random" | "models" | "beforeToolCall" | "background"
+  | "scheduler" | "random" | "models" | "connections" | "beforeToolCall" | "background"
 >;
 
 /**
@@ -1470,12 +1486,17 @@ function backgroundGrants(node: Node, tools: ToolSet): { tools: ToolSet; granted
 /**
  * Check a host model access's shape.
  *
- * @throws TypeError when `models` isn't `null` and lacks a function `env` and `createModel`.
+ * @throws TypeError when `models` isn't `null` and lacks a function `env` and `createModel`, or its
+ *   `connections` are neither absent, a `ConnectionStore` nor `false`.
  */
 function requireModels(models: unknown): void {
   const access = models as Partial<ModelAccess> | null | undefined;
   if (models !== null && !(typeof access?.env === "function" && typeof access.createModel === "function")) {
     throw new YianTypeError("models must provide env(name) and createModel(config, options), or be null");
+  }
+  const connections = access?.connections;
+  if (connections !== undefined && connections !== false && !(connections instanceof ConnectionStore)) {
+    throw new YianTypeError("models.connections must be a ConnectionStore or false; without it, the environment's is used");
   }
 }
 
@@ -1733,7 +1754,7 @@ async function startRun(
   const live = options.live ?? null;
   const { skills = null, context, completesCalls = false, signal = null } = options;
   const scheduler = options.scheduler ?? realScheduler;
-  const models = options.models ?? defaultModelAccess(env);
+  const models = options.models ?? defaultModelAccess(env, { connections: options.connections });
   let runServers: RunServers | null = null;
   let runModules: StartedToolModule[] = [];
   let memories: RunMemories | null = null;
@@ -1771,7 +1792,7 @@ async function startRun(
 
     // One selection snapshot determines every static agent before RunStarted, and what each agent
     // resolved only when it runs binds from.
-    const snapshot = connectionSnapshot({ env });
+    const snapshot = connectionSnapshot({ env, store: models.connections });
     const runLlm = runStartLlm(privateFlow, coerced, runLlmConfig, snapshot);
     const effectiveLlm = snapshot.bind(runLlm.effective);
     // Each call-time agent's provider when run start already knows it: it limits the recorded
@@ -2159,6 +2180,12 @@ export interface AdvanceOptions {
   scheduler?: Scheduler | null;
   /** For tests: as `runFlow`'s `random`. */
   random?: (() => number) | null;
+  /**
+   * As `runFlow`'s, given again: the run goes on with the connections it recorded, found here by
+   * their ids, wherever the store is now. An agent fails when its connection isn't here, or sends
+   * another way now.
+   */
+  connections?: Connections;
   /** For tests: as `runFlow`'s `models`. */
   models?: ModelAccess | null;
   /** As `runFlow`'s, checked again on each resume; the log doesn't hold it. */
@@ -2218,10 +2245,11 @@ export interface AdvanceOptions {
  * @throws TypeError when `flow` isn't a `ComposedFlow` or `null`, `signal` isn't an `AbortSignal`,
  *   `live` isn't a `LiveChannel`, `onEvent`, `onStream` or `onConsole` isn't a function, a `tools` entry is
  *   malformed, `completesCalls` isn't a boolean, `beforeToolCall` isn't a function or `null`,
- *   `skills`, `scheduler`, `random` or `models` is malformed, a worker count isn't an integer, a
- *   recorded carrier has the wrong type, or `memory` isn't a record of `MemoryBase` instances (or
- *   `null`, for an Optional memory).
+ *   `skills`, `scheduler`, `random` or `models` is malformed, `connections` is `null` or another
+ *   value it doesn't take, a worker count isn't an integer, a recorded carrier has the wrong type, or
+ *   `memory` isn't a record of `MemoryBase` instances (or `null`, for an Optional memory).
  * @throws ExpressionError as `runFlow`, for an unfinished run.
+ * @throws RangeError when `models` and `connections` are both given.
  * @throws RangeError when the log's prefix is invalid, the run's flow was built in code and no
  *   `flow` was passed, or its flow files were recorded and one was, `codeRoot` isn't the recorded
  *   code root, the flow fingerprint differs, the worker count is negative, a recorded agent config
@@ -2265,6 +2293,8 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       throw new YianTypeError("advance's flow must be a ComposedFlow or null");
     }
     const split = checkDriveOptions(options, true);
+    // Like the log, before the hold is awaited.
+    const connections = givenConnections(options, env);
     if ("llmConfig" in options) {
       throw new YianRangeError(
         "advance takes no llmConfig: a run keeps the model settings its log recorded, and its provider's key comes " +
@@ -2321,7 +2351,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
             "resume it with one (advance({ log, beforeToolCall }))",
         );
       }
-      const models = options.models ?? defaultModelAccess(env);
+      const models = options.models ?? defaultModelAccess(env, { connections });
       const numWorkers = options.numWorkers ?? state.numWorkers;
       // A crash or a stop left work unfinished, or the last segment ended before its run_waiting.
       const crashed =
@@ -4106,7 +4136,7 @@ function listedToolCalls(
  * @param options.flow The flow, required when the run's flow was built in code, refused otherwise.
  * @param options.codeRoot As `foldRunLog`'s.
  * @param options.models Builds a structured call's model to read its plan off; never called
- *   (default `defaultModelAccess(env)`).
+ *   (default `defaultModelAccess(env, { connections: false })`, as no store is read).
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
  * @returns The call's view.
@@ -4185,7 +4215,7 @@ export async function agentCall(
 
   const caps: RebuildCaps = {
     ...recordedGrants(state, flow.source?.dir ?? null),
-    models: options.models ?? defaultModelAccess(env),
+    models: options.models ?? defaultModelAccess(env, { connections: false }),
     localTypes: localTypes(state.flow, agent),
   };
   const rebuiltRequests = await withEnv(env, () => agent.rebuildRequests(inputs, steps, caps));

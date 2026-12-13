@@ -38,9 +38,11 @@ import { DefaultsMismatchError } from "../src/defaults.ts";
 import { CallClosed, NodeStarted, NodeSucceeded, NodeWaiting, type RunEvent, RunStarted, RunWaiting } from "../src/events.ts";
 import * as yian from "../src/index.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { ConnectionStore, defaultEmbed, defaultModelAccess, isStorageError } from "../src/llm_clients/index.ts";
 import {
   advance,
   agentCall,
+  agentCalls,
   cancel,
   cancelBackground,
   close,
@@ -67,7 +69,21 @@ import { inboxType, Type, TypeCheckError, ValueKind } from "../src/typesys/value
 import { gateTool, handClock } from "./helpers/inbox_fixtures.ts";
 import { wordEmbed } from "./helpers/memory_fakes.ts";
 import { processChatFlow, processEnv } from "./helpers/yian-host-api-child-hold.ts";
-import { callReply, graph, NO_ENV, rejected, serving, textReply } from "./helpers/run_state_fixtures.ts";
+import { besideDecoys } from "./helpers/decoy_store.ts";
+import {
+  anthropicText,
+  callReply,
+  graph,
+  NO_ENV,
+  rejected,
+  type Replier,
+  responsesText,
+  serving,
+  textReply,
+  toolReply,
+  withFetch,
+} from "./helpers/run_state_fixtures.ts";
+import { seedLogin } from "./helpers/seed_login.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "host-api-"));
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -1251,4 +1267,312 @@ output: \${found.output}
   const result = await yian.runFlow(flow, { cases }, { models: serving(model), env, log: freshLog() });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect((result.output as { items: { text: string }[] }).items.map((item) => item.text)).toEqual(["bravo outage"]);
+});
+
+describe("connections: the saved connections a host passes", () => {
+  const OWN_KEY = "sk-own-2c9d4e6f";
+  const NULL_REFUSED = "omit `connections` for the environment's store, or pass `false` for none";
+  /** Not a type a host may pass, as one whose lookup of its own store came back empty does. */
+  const NONE = null as unknown as false;
+
+  /** A folder for one store, as private as the store asks. */
+  const ownPath = () => join(mkdtempSync(join(ROOT, "own-")), "auth.json");
+
+  /** The key a request sent. */
+  const keyOf = (sent: { headers: Headers }) =>
+    sent.headers.get("x-api-key") ?? sent.headers.get("authorization")?.replace(/^Bearer /, "");
+
+  /** Answer an embeddings request with one vector, a Messages request and a Responses request with text. */
+  const answer: Replier = ({ url }) => {
+    if (url.endsWith("/embeddings")) return globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+    return url.endsWith("/messages") ? anthropicText("ok") : responsesText("ok");
+  };
+
+  /**
+   * A static agent on the host's default login, one whose model a CODE node picks as the run goes,
+   * and a search of the memory `cases`.
+   */
+  const TWO_AGENTS = `id: two
+name: two
+input:
+  cases: !VectorDBMemory
+nodes:
+  first: {kind: agent, prompt: hi}
+  pick: {kind: code, depends_on: [first], output: !str, code: "return 'claude-sonnet-4-5'"}
+  second:
+    kind: agent
+    prompt: hi
+    llm_config: {provider: anthropic, model: "\${pick.output}"}
+  found:
+    kind: call
+    depends_on: [second]
+    call: {cases: search}
+    input: {query: bravo, k: 1}
+output: \${second.output}
+`;
+
+  test.each(["its path", "a ConnectionStore"])(
+    "a run, its resume and its memories read the store passed as %s, and never the environment's",
+    async (form) => {
+      const own = ownPath();
+      await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+      await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
+      const connections = form === "its path" ? own : new ConnectionStore(own);
+      const log = freshLog();
+      const requests = await besideDecoys({ OPENAI_API_KEY: "sk-environment" }, (runEnv) =>
+        withFetch(answer, async (sent) => {
+          const cases = new yian.VectorDBMemory({
+            path: join(mkdtempSync(join(ROOT, "vector-")), "cases.db"),
+            embedding: { provider: "openai", model: "small" },
+            embed: defaultEmbed(runEnv, { connections }),
+          });
+          const flow = await loadFlow(TWO_AGENTS, { env: runEnv });
+          const stop = (event: RunEvent) => {
+            if (event instanceof NodeStarted && event.nodeId === "second") throw new Error("host stopped");
+          };
+          const options = { log, env: runEnv, connections };
+          const error = (await rejected(runFlow(flow, { cases }, { ...options, onEvent: stop }))) as Error;
+          expect(error.message).toBe("host stopped");
+          const result = await advance({ ...options, memory: { cases } });
+          expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", "ok"]);
+          return sent;
+        }),
+      );
+      expect(requests.map((sent) => [new URL(sent.url).pathname, sent.body["model"], keyOf(sent)])).toEqual([
+        ["/v1/responses", "gpt-5.5", OWN_KEY],
+        ["/v1/messages", "claude-sonnet-4-5", "sk-ant-own"],
+        ["/v1/embeddings", "small", OWN_KEY],
+      ]);
+      expect(readFileSync(log, "utf8")).not.toMatch(/sk-/);
+    },
+  );
+
+  test("without `connections` the same run reaches the environment's store, and can't start here", async () => {
+    const run = besideDecoys({}, async (runEnv) => {
+      await runFlow(await loadFlow(PLAIN, { env: runEnv }), {}, { env: runEnv });
+    });
+    expect(isStorageError(await rejected(run))).toBe(true);
+  });
+
+  const PLAIN = `id: plain
+name: plain
+nodes:
+  a: {kind: agent, prompt: hi, llm_config: {provider: openai, model: gpt-5.5}}
+output: \${a.output}
+`;
+
+  test("without `connections` a run keeps the store its environment named first", async () => {
+    const [own, other] = [ownPath(), ownPath()];
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    await seedLogin(other, { provider: "openai", key: "sk-other", model: "gpt-5.5" });
+    let asked = 0;
+    const runEnv = (name: string) => (name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : other) : undefined);
+    await withFetch(answer, async (sent) => {
+      const result = await runFlow(await loadFlow(PLAIN, { env: runEnv }), {}, { env: runEnv });
+      expect(result.status, result.failure?.message).toBe("succeeded");
+      expect(sent.map(keyOf)).toEqual([OWN_KEY]);
+    });
+  });
+
+  test("`false` reads only the environment's connections", async () => {
+    const requests = await besideDecoys({ OPENAI_API_KEY: "sk-environment" }, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        const flow = await loadFlow(PLAIN, { env: runEnv });
+        const result = await runFlow(flow, {}, { env: runEnv, connections: false });
+        expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", "ok"]);
+        return sent;
+      }),
+    );
+    expect(requests.map(keyOf)).toEqual(["sk-environment"]);
+  });
+
+  test("`false` fails an agent whose key the environment doesn't have, and resumes no saved connection", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    const [fresh, resumed, requests] = await besideDecoys({}, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        const flow = await loadFlow(PLAIN, { env: runEnv });
+        const fresh = await runFlow(flow, {}, { env: runEnv, connections: false });
+        const log = freshLog();
+        const stop = (event: RunEvent) => {
+          if (event instanceof NodeStarted && event.nodeId === "a") throw new Error("host stopped");
+        };
+        await rejected(runFlow(flow, {}, { log, env: runEnv, connections: own, onEvent: stop }));
+        return [fresh, await advance({ log, env: runEnv, connections: false }), sent];
+      }),
+    );
+    expect([fresh.status, fresh.failure!.message]).toEqual([
+      "failed",
+      expect.stringContaining("No OpenAI connection was selected"),
+    ]);
+    expect([resumed.status, resumed.failure!.message]).toEqual([
+      "failed",
+      expect.stringContaining("The saved openai connection this run uses is gone"),
+    ]);
+    expect(requests).toEqual([]);
+  });
+
+  test("a resume reads the store it is given, whatever path the run recorded", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    const log = freshLog();
+    const stop = (event: RunEvent) => {
+      if (event instanceof NodeStarted && event.nodeId === "a") throw new Error("host stopped");
+    };
+    await besideDecoys({}, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        await rejected(
+          runFlow(await loadFlow(PLAIN, { env: runEnv }), {}, { log, env: runEnv, connections: own, onEvent: stop }),
+        );
+        const moved = ownPath();
+        renameSync(own, moved);
+        // A login at the recorded path now is another account's.
+        await seedLogin(own, { provider: "openai", key: "sk-planted", model: "gpt-5.5" });
+        const result = await advance({ log, env: runEnv, connections: moved });
+        expect(result.status, result.failure?.message).toBe("succeeded");
+        expect(sent.map(keyOf)).toEqual([OWN_KEY]);
+      }),
+    );
+  });
+
+  test("a failed call shows no secret of the store it used", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, headers: { "X-Gateway": "gw-own-7a8b" }, model: "gpt-5.5" });
+    // A key saved but not sent: only the store passed can tell the scrub it is one.
+    const rotated = "sk-rotated-1d2e3f4a";
+    const refusing: Replier = () =>
+      globalThis.Response.json({ error: { message: `no ${OWN_KEY}, gw-own-7a8b or ${rotated}` } }, { status: 401 });
+    const log = freshLog();
+    const result = await besideDecoys({}, (runEnv) =>
+      withFetch(
+        (sent, count) => {
+          // The key is rotated while the call is out.
+          const text = readFileSync(own, "utf8");
+          writeFileSync(own, text.replace(OWN_KEY, rotated), { mode: 0o600 });
+          return refusing(sent, count);
+        },
+        async () => runFlow(await loadFlow(PLAIN, { env: runEnv }), {}, { log, env: runEnv, connections: own }),
+      ),
+    );
+    expect(result.status).toBe("failed");
+    expect(result.failure!.message).toContain("no [REDACTED], [REDACTED] or [REDACTED]");
+    expect(readFileSync(log, "utf8")).not.toMatch(/sk-own|sk-rotated|gw-own/);
+  });
+
+  test("null is refused by every call that takes connections, before anything is read or written", async () => {
+    const { log: waiting, flow } = await waitingChat();
+    const before = readFileSync(waiting);
+    const log = freshLog();
+    await besideDecoys({}, async (runEnv) => {
+      for (const refused of [
+        runFlow(chatFlow(), {}, { log, env: runEnv, connections: NONE }),
+        advance({ log: waiting, flow, env: runEnv, connections: NONE }),
+      ]) {
+        const error = (await rejected(refused)) as Error;
+        expect([error instanceof TypeError, error.message]).toEqual([true, expect.stringContaining(NULL_REFUSED)]);
+      }
+      expect(() => defaultModelAccess(runEnv, { connections: NONE })).toThrow(NULL_REFUSED);
+      for (const other of ["", true, 5, {}, []]) {
+        expect(() => defaultModelAccess(runEnv, { connections: other as string })).toThrow(NULL_REFUSED);
+      }
+    });
+    expect(existsSync(log)).toBe(false);
+    expect(readFileSync(waiting).equals(before)).toBe(true);
+  });
+
+  test("models with connections is refused: a model access has its own", async () => {
+    const { log: waiting, flow } = await waitingChat();
+    const before = readFileSync(waiting);
+    const models = serving(new ScriptedModel([]));
+    const log = freshLog();
+    for (const connections of [ownPath(), new ConnectionStore(ownPath()), false, NONE] as const) {
+      for (const refused of [
+        runFlow(chatFlow(), {}, { log, env, models, connections }),
+        advance({ log: waiting, flow, env, models, connections }),
+      ]) {
+        const error = (await rejected(refused)) as Error;
+        expect([error instanceof RangeError, error.message]).toEqual([
+          true,
+          "models and connections can't be given together: a model access has its own (defaultModelAccess(env, { connections }))",
+        ]);
+      }
+    }
+    expect(existsSync(log)).toBe(false);
+    expect(readFileSync(waiting).equals(before)).toBe(true);
+  });
+
+  test("a model access a host makes carries its store to the run's choice of login", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    const requests = await besideDecoys({}, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        const unset = PLAIN.replace(", llm_config: {provider: openai, model: gpt-5.5}", "");
+        const flow = await loadFlow(unset, { env: runEnv });
+        const models = defaultModelAccess(runEnv, { connections: own });
+        const result = await runFlow(flow, {}, { env: runEnv, models });
+        expect(result.status, result.failure?.message).toBe("succeeded");
+        const broken = { ...models, connections: null as unknown as undefined };
+        expect(String(await rejected(runFlow(flow, {}, { env: runEnv, models: broken })))).toContain(
+          "models.connections must be a ConnectionStore or false",
+        );
+        return sent;
+      }),
+    );
+    expect(requests.map((sent) => [sent.body["model"], keyOf(sent)])).toEqual([["gpt-5.5", OWN_KEY]]);
+  });
+
+  test("rebuilding a call reads no store", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    const structured = PLAIN.replace("prompt: hi", "prompt: hi, output: {said: !str}").replace("output}", "output.said}");
+    const log = freshLog();
+    await besideDecoys({}, (runEnv) =>
+      withFetch(toolReply("Record", '{"said":"ok"}'), async () => {
+        const flow = await loadFlow(structured, { env: runEnv });
+        const result = await runFlow(flow, {}, { log, env: runEnv, connections: own });
+        expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", "ok"]);
+        const view = await agentCall(log, agentCalls(log)[0]!, { env: runEnv });
+        expect([view.digestMismatch, view.request === null]).toEqual([false, false]);
+      }),
+    );
+  });
+
+  test("a stop ends a run whose credential read waits on another process's refresh", async () => {
+    const own = ownPath();
+    const tokens = { accessToken: "access", refreshToken: "refresh", expiresAt: 1, accountId: "account" };
+    const id = await seedLogin(own, { provider: "openai", tokens, model: "gpt-5.5" });
+    const saved = readFileSync(own);
+    // As another process holds it while its refresh request is out.
+    const holder = lockFile(`${own}.${id}.lock`, { private: true });
+    const stop = new AbortController();
+    const reason = new Error("host stopped");
+    try {
+      await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async (sent) => {
+          const log = freshLog();
+          const flow = await loadFlow(PLAIN, { env: runEnv });
+          const started = Promise.withResolvers<void>();
+          const onEvent = (event: RunEvent) => {
+            if (event instanceof NodeStarted && event.nodeId === "a") started.resolve();
+          };
+          const run = rejected(runFlow(flow, {}, { log, env: runEnv, connections: own, signal: stop.signal, onEvent }));
+          await started.promise;
+          // Long enough for the read to find the lock held and wait for its next try.
+          await new Promise((done) => setTimeout(done, 300));
+          const stopped = performance.now();
+          stop.abort(reason);
+          expect(await run).toBe(reason);
+          // The wait for the lock would last 30 s.
+          expect(performance.now() - stopped).toBeLessThan(5_000);
+          expect(sent).toEqual([]);
+          // The run goes on once the lock is free: nothing failed.
+          const last = readRunLog(log).at(-1)!.record;
+          expect(last.constructor.name).toBe("RunStoppedRecord");
+        }),
+      );
+    } finally {
+      holder.release();
+    }
+    expect(readFileSync(own).equals(saved)).toBe(true);
+  });
 });

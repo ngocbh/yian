@@ -226,7 +226,10 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     ctx.steps,
     () => (ctx.scheduler ?? realScheduler).now(),
     ctx.runDir ?? null,
-    (error) => scrubCallCredentials(error, ctx.llmConfig, { env: ctx.models.env, sent: sentCredentials(ctx) }),
+    (error) => {
+      const { env, connections: store } = ctx.models;
+      return scrubCallCredentials(error, ctx.llmConfig, { env, store, sent: sentCredentials(ctx) });
+    },
     ctx.nodeId,
   );
   const retry = { scheduler: ctx.scheduler, random: ctx.random };

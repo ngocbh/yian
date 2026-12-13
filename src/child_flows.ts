@@ -73,8 +73,10 @@ import {
   type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
+import type { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
-import type { ModelAccess } from "./llm_clients/factory.ts";
+import type { Connections } from "./llm_clients/connection.ts";
+import { givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
 import { checkInputNames } from "./nodes/binding.ts";
@@ -312,7 +314,13 @@ export interface ChildFlowsOptions {
   env: Env;
   /** The `--provider`/`--model` layer, possibly empty; `setLlmConfig` replaces it and checks both. */
   llmConfig: Readonly<Record<string, string>>;
-  /** For tests: the model builder AGENT nodes use. */
+  /**
+   * The saved connections every child may use, as `runFlow`'s: without it, the store `env` names. Give
+   * the children what their parent's run got, the `defaultEmbed` of the memories `memories.bind` makes
+   * included.
+   */
+  connections?: Connections;
+  /** For tests: the model builder AGENT nodes use; refused beside `connections`, as `runFlow` refuses it. */
   models?: ModelAccess | null;
   /** The clock the children's records and waits, and the group's `wait`, run on. */
   scheduler: Scheduler;
@@ -1083,6 +1091,8 @@ function relaySender(person: string, owner: Owned): ChildSender {
  */
 export class ChildFlows {
   readonly #options: ChildFlowsOptions;
+  /** `ChildFlowsOptions.connections`, a path resolved once. */
+  readonly #connections: ConnectionStore | false | undefined;
   /** The provider and model layer the children started from now on get. */
   #llmConfig: Readonly<Record<string, string>> = {};
   readonly #children = new Map<string, Child>();
@@ -1107,9 +1117,14 @@ export class ChildFlows {
   /** Aborted by `haltAll`: a dispose waits no longer. */
   readonly #halting = new AbortController();
 
-  /** @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does. */
+  /**
+   * @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does, or
+   *   both `models` and `connections` are given.
+   * @throws {TypeError} When `options.connections` is `null`, or another value `runFlow` refuses.
+   */
   constructor(options: ChildFlowsOptions) {
     this.#options = options;
+    this.#connections = givenConnections(options, options.env);
     this.setLlmConfig(options.llmConfig);
   }
 
@@ -1955,6 +1970,7 @@ export class ChildFlows {
       signal: child.halt.signal,
       env,
       scheduler,
+      connections: this.#connections,
       models,
       beforeToolCall,
       background,

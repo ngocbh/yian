@@ -1204,7 +1204,7 @@ export class AgentNode extends Node {
       result = await runAgent(ctx);
     } catch (error) {
       // Providers may echo any credential the call sent; the failure record must not carry it.
-      throw scrubCallCredentials(error, config, { env, sent: sentCredentials(ctx) });
+      throw scrubCallCredentials(error, config, { env, store: models.connections, sent: sentCredentials(ctx) });
     }
     if (!(result instanceof Interrupted)) return result;
     // An interrupted reply has no answer: null, which only an output that allows it takes. No

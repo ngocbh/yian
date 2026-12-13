@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { inspect } from "node:util";
 
-import { expect } from "bun:test";
+import { expect, spyOn } from "bun:test";
 
 import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
@@ -537,6 +537,20 @@ export function recorder(reply: Reply | Replier): { requests: Sent[]; send: Send
     return new globalThis.Response(answer.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   return { requests, send };
+}
+
+/**
+ * Run `body` with the runtime's own `fetch` answering as a `recorder` of `reply` does, for a run on
+ * the default model access, which takes no `send`; `body` gets the requests it received.
+ */
+export async function withFetch<T>(reply: Reply | Replier, body: (requests: Sent[]) => Promise<T>): Promise<T> {
+  const { requests, send } = recorder(reply);
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(send as typeof globalThis.fetch);
+  try {
+    return await body(requests);
+  } finally {
+    fetch.mockRestore();
+  }
 }
 
 /** Answer the requests with `replies` in order, repeating the last. */

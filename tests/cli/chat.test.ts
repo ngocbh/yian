@@ -366,6 +366,31 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
   );
 
   test(
+    "are named in a warning once for the chat when they don't start, before the first reply",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { gone: { command: join(tmp, "missing") } } }));
+      const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true });
+      const warned: boolean[] = [];
+      const model = new AnsweringModel((_, count) => {
+        warned.push(stderr().includes("warning: MCP server 'gone' didn't start: "));
+        return textReply(count === 1 ? "first" : "second");
+      });
+      const chatting = runChat(io, model);
+      await until(() => screen().includes("You:"));
+      stdin.write(`hi${ENTER}`);
+      await until(() => stdout().includes("first"));
+      stdin.write(`again${ENTER}`);
+      await until(() => stdout().includes("second"));
+      stdin.write(`/exit${ENTER}`);
+      expect((await chatting).code).toBe(0);
+
+      expect(warned[0]).toBe(true);
+      expect(stderr().split("warning: ")).toHaveLength(2);
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
     "reach the flows it starts, whose card names those the flow can reach",
     async () => {
       userConfig(JSON.stringify({ mcpServers: { fake: fake(), idle: { command: join(tmp, "missing") } } }));

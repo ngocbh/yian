@@ -72,6 +72,7 @@ const ALLOWED: Record<string, string> = {
   "cli/chat_tools.ts: READ_FLOW_BYTES": "size of a flow file read_flow shows the chat's model",
   "cli/diff.ts: CONTEXT": "lines of context around a change in a diff",
   "cli/inbox_chat.ts: SECOND_PRESS_MS": "how soon a second Ctrl-C cancels the chat's run",
+  "cli/mcp_config.ts: FAILURE_CHARS": "most of why a server did not start a warning shows; the run log has it whole",
   "cli/memory_bind.ts: PROJECT_KEY_HEX": "hex digits of a project key",
   "cli/memory_bind.ts: PROJECT_NAME_CHARS": "longest folder-name part of a project key",
   "compose/template.ts: PLAIN_ID_CHARS": "longest flow id a default memory identity takes",

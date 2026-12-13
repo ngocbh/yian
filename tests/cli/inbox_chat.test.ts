@@ -1373,6 +1373,30 @@ describe("runOrChat", () => {
       3 * TIMEOUT,
     );
 
+    test.each([[false, false], [true, false], [false, true], [true, true]])(
+      "a server its agent doesn't get is said once for the chat, however many turns ask: --quiet %p, --resume %p",
+      async (quiet, resumed) => {
+        const model = new ScriptedModel(["first", "second", "bye"].map((text) => textReply(text)), { provider: "xai", model: "grok-4.3" });
+        const mcpConfig = [config({ gone: { command: join(tmp, "missing") } })];
+        const log = join(tmp, "waiting.jsonl");
+        const llmConfig = { provider: "xai", model: "grok-4.3" };
+        if (resumed) await runFlow(await loadFlow(AGENT_CHAT), {}, { log, llmConfig, tools: { mcp: toolGroups({}) }, env: NO_ENV });
+        const options = { env: XAI, mcpConfig, quiet, ...(resumed ? { resume: log } : {}) };
+
+        const result = await runOn(resumed ? undefined : flowFile(AGENT_CHAT), {
+          ...options,
+          typed: `hi${ENTER}again${ENTER}/exit${ENTER}`,
+          models: serving(model),
+        });
+
+        expect([result.code, result.stdout], result.stderr).toEqual([0, "first\nsecond\nbye\n"]);
+        const said = result.stderr.split("\n").filter((line) => line.includes("MCP server"));
+        expect(said).toHaveLength(quiet ? 0 : 1);
+        if (!quiet) expect(said[0]).toMatch(/warning: MCP server 'gone' didn't start: .*missing/);
+      },
+      2 * TIMEOUT,
+    );
+
     // A run of an earlier yian had its servers outside a set, so a resume gives each in both places.
     test.each(["[fake]", "[mcp, {fake: [echo]}]"])(
       "--resume of a chat that stopped in an agent given its server outside a set goes on there, and a turn starts the server once: tools: %s",

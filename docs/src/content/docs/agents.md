@@ -328,7 +328,7 @@ server. Each entry grants one of these:
 | `ask_user` | One tool | `ask_user` |
 | `github` | A whole group | `github_search`, `github_create_issue`, ... |
 | `{github: [search]}` | Some tools of a group | `github_search` |
-| `mcp` | Every server in a program's [tool set](/embedding/#tool-sets) | `github_search`, `notes_read`, ... |
+| `mcp` | Every group in a program's [tool set](/embedding/#tool-sets) | `github_search`, `notes_read`, ... |
 
 - A group's tools show as `<group>_<tool>`, so two groups may each have a `search`.
 - A bare tool name, such as `search`, finds a group's tool when only one group has it, and keeps
@@ -337,9 +337,9 @@ server. Each entry grants one of these:
 - The run fails before it starts when a granted name is missing or held by two groups, a group
   lacks a listed tool, or two granted tools would show one name.
 - It also fails when a node names `search` bare, which is another group's tool, and a node of the
-  same flow names `{search: [query]}`, a server in a tool set. Name the tool as
+  same flow names `{search: [query]}`, a group in a tool set. Name the tool as
   `{toolbox: [search]}`.
-- One key names one group. A server of a granted tool set is left out, with a line in the system
+- One key names one group. A group of a granted tool set is left out, with a line in the system
   prompt, when its key names another entry of the run's tools, or when the agent's own list uses its
   key or a name one of its tools would show under ([the details](/embedding/#tool-sets)).
 

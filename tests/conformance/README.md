@@ -58,5 +58,10 @@ named as one you read.
    `bun tests/conformance/runner.ts --write-expect --case <group>/<name>`.
 3. Read the written values and check each one is what yian should do, then run the case again.
 
+A case's host passes a tool set as `host.tools.<set>: {set: {<member>: {group: {...}}}}`, and a
+`resume` case's `resume.sets` gives the resume other members. `--crash-sweep` resumes each cut with
+the host it had, and skips `resume` cases, so what a changed set does at each cut is tested in
+`tests/nodes/agent_tool_groups.test.ts`.
+
 Files several cases share (CODE helpers, stub data) go in `fixtures/`; a case's flow names them
 as `./fixtures/<file>`.

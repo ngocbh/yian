@@ -384,6 +384,8 @@ class PrivateFile {
   // Named after a digest of the file's name, so a sweep never takes another store's temporary in
   // the folder, and a long name leaves room for it.
   readonly #temporary: string;
+  /** What the names of sign-ins' folders begin with. */
+  readonly #login: string;
 
   constructor(path: string | null | undefined, options: ConnectionStoreOptions) {
     const {
@@ -405,6 +407,7 @@ class PrivateFile {
     this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
     this.#temporary = `.auth-${createHash("sha256").update(basename(this.path)).digest("hex").slice(0, 16)}-`;
+    this.#login = `${this.#temporary}login-`;
     if (
       typeof lockTimeoutMs !== "number" ||
       !(lockTimeoutMs > 0 && lockTimeoutMs <= Number.MAX_VALUE) ||
@@ -616,16 +619,22 @@ class PrivateFile {
     }
   }
 
+  /** Make the empty private folder of a sign-in to this store, and return its path. */
+  loginFolder(): string {
+    return access(() => fs.mkdtempSync(join(dirname(this.path), this.#login)));
+  }
+
   /**
-   * Remove from `directory` the folders that sign-ins made (`makeLoginFolder`), with `age` only
-   * those at least that many milliseconds old. Only this user's folders go, never what a link of
+   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), with `age`
+   * only those at least that many milliseconds old. Only this user's folders go, never what a link of
    * such a name points to, and one that can't go stays.
    */
   sweepLogins(directory: Directory, age?: number): void {
     this.checkSameDirectory(directory);
     const folder = dirname(this.path);
     for (const name of access(() => fs.readdirSync(folder))) {
-      if (!/^\.login-[A-Za-z0-9]{6}$/.test(name)) continue;
+      // The whole name `mkdtemp` gives, so no folder of a user's own goes.
+      if (!name.startsWith(this.#login) || !/^[A-Za-z0-9]{6}$/.test(name.slice(this.#login.length))) continue;
       const path = join(folder, name);
       try {
         const info = fs.lstatSync(path);
@@ -900,7 +909,7 @@ export function checkReplaces(saved: SavedConnection, provider: string): void {
 /**
  * Make an empty private folder beside the file of `store`, for a store that holds a login until it is
  * checked and copied to `store` (`addFrom`), and return its path. The caller removes it; first the ones
- * that killed sign-ins left at least an hour ago are removed.
+ * that killed sign-ins to `store` left at least an hour ago are removed.
  *
  * @throws AuthError The folder of `store` isn't private, or storage fails.
  */
@@ -910,7 +919,7 @@ export function makeLoginFolder(store: ConnectionStore): string {
   try {
     // A check takes a minute or two, and writes to its folder, so an hour-old one is a killed sign-in's.
     file.sweepLogins(directory, 3_600_000);
-    return access(() => fs.mkdtempSync(join(dirname(file.path), ".login-")));
+    return file.loginFolder();
   } finally {
     closeFd(directory.fd);
   }

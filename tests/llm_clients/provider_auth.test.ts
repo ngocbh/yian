@@ -1133,65 +1133,138 @@ describe("ConnectionStore", () => {
     expect(store.read().connections).toEqual([]);
   });
 
-  /** Lay out beside the store what `.login-` sweeps meet, and return the names that stay whatever their age. */
+  /** The names of folders a user might make, which no sweep takes. */
+  const USERS = [".login-backup", ".login-config", ".login-assets"];
+  const minutesAgo = (minutes: number) => (Date.now() - minutes * 60_000) / 1000;
+
+  /**
+   * Lay out beside the store what a sweep of sign-ins' folders meets: one of this store an hour old,
+   * `…aaaaaa`, and one a few minutes old, `…Zz09Zz`, as a sign-in in progress has. Returns the names
+   * that stay whatever their age, all an hour old.
+   */
   function loginLeftovers() {
     const folder = join(tmp, "auth");
     const outside = join(tmp, "outside");
     fs.mkdirSync(outside, { recursive: true });
     fs.writeFileSync(join(outside, "keep"), "keep");
-    const hold = (name: string) => {
+    const ours = `${temporaryPrefix("auth.json")}login-`;
+    const others = [
+      ...["aaaaa", "aaaaaaa", "aaa.aa", "aaaaaa.json"].map((end) => `${ours}${end}`),
+      `x${ours}aaaaaa`,
+      `${temporaryPrefix("other.json")}login-aaaaaa`,
+      `${temporaryPrefix("auth.json")}${"0".repeat(32)}`,
+      `.auth-${"a".repeat(32)}`,
+      ...USERS,
+    ];
+    for (const name of [`${ours}aaaaaa`, `${ours}Zz09Zz`, ...others]) {
       fs.mkdirSync(join(folder, name), { recursive: true, mode: 0o700 });
       fs.writeFileSync(join(folder, name, "auth.json"), "sk-old");
-    };
-    const kept = [".login-aaaaa", ".login-aaaaaaa", ".login-aaa.aa", "x.login-aaaaaa", ".login-aaaaaa.json"];
-    for (const name of [".login-aaaaaa", ".login-Zz09Zz", ...kept]) hold(name);
-    fs.symlinkSync(outside, join(folder, ".login-bbbbbb"));
-    fs.writeFileSync(join(folder, ".login-cccccc"), "a file");
-    const hourAgo = (Date.now() - 61 * 60_000) / 1000;
-    for (const name of fs.readdirSync(folder)) if (name !== ".login-Zz09Zz") fs.lutimesSync(join(folder, name), hourAgo, hourAgo);
-    return { folder, outside, kept: [...kept, ".login-bbbbbb", ".login-cccccc"] };
+    }
+    fs.symlinkSync(outside, join(folder, `${ours}bbbbbb`));
+    fs.writeFileSync(join(folder, `${ours}cccccc`), "a file");
+    for (const name of fs.readdirSync(folder)) fs.lutimesSync(join(folder, name), minutesAgo(61), minutesAgo(61));
+    fs.utimesSync(join(folder, `${ours}Zz09Zz`), minutesAgo(5), minutesAgo(5));
+    return { folder, outside, ours, others: [...others, `${ours}bbbbbb`, `${ours}cccccc`] };
   }
 
   test("makeLoginFolder makes a private folder, after removing killed sign-ins' ones an hour old", () => {
-    const store = new ConnectionStore(file);
-    const { folder, outside, kept } = loginLeftovers();
-    const made = makeLoginFolder(store);
+    const { folder, outside, ours, others } = loginLeftovers();
+    const made = makeLoginFolder(new ConnectionStore(file));
     expect(dirname(made)).toBe(folder);
-    expect(basename(made)).toMatch(/^\.login-[A-Za-z0-9]{6}$/);
+    expect(basename(made).slice(0, ours.length)).toBe(ours);
+    expect(basename(made).slice(ours.length)).toMatch(/^[A-Za-z0-9]{6}$/);
     expect(fs.statSync(made).mode & 0o777).toBe(0o700);
-    expect(fs.readdirSync(folder).sort()).toEqual([...kept, ".login-Zz09Zz", basename(made)].sort());
+    expect(fs.readdirSync(folder).sort()).toEqual([...others, `${ours}Zz09Zz`, basename(made)].sort());
     expect(fs.readdirSync(outside)).toEqual(["keep"]);
   });
 
   test("makeLoginFolder leaves another user's folder, and refuses a store folder that isn't private", () => {
     const store = new ConnectionStore(file);
-    const { folder } = loginLeftovers();
+    const { folder, ours } = loginLeftovers();
     const uid = process.getuid!();
     const lstat = fs.lstatSync;
     const spy = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: fs.StatSyncOptions) => {
       const info = lstat(path, options)!;
-      return basename(path) === ".login-aaaaaa" ? Object.assign(info, { uid: uid + 1 }) : info;
+      return basename(path) === `${ours}aaaaaa` ? Object.assign(info, { uid: uid + 1 }) : info;
     }) as typeof fs.lstatSync);
     try {
       makeLoginFolder(store);
     } finally {
       spy.mockRestore();
     }
-    expect(fs.existsSync(join(folder, ".login-aaaaaa", "auth.json"))).toBe(true);
+    expect(fs.existsSync(join(folder, `${ours}aaaaaa`, "auth.json"))).toBe(true);
     const names = fs.readdirSync(folder);
     fs.chmodSync(folder, 0o755);
     expect(() => makeLoginFolder(store)).toThrow(AuthError);
     expect(fs.readdirSync(folder)).toEqual(names);
   });
 
-  test("delete removes every sign-in's folder, with no store too, as nothing of it may stay", async () => {
-    const { folder, outside, kept } = loginLeftovers();
+  test("a sign-in's folder that can't be removed stops neither a sign-in nor a delete", async () => {
+    const { folder, ours } = loginLeftovers();
+    const store = new ConnectionStore(file);
+    await store.add("work", openaiKey());
+    const remove = fs.rmSync;
+    const spy = spyOn(fs, "rmSync").mockImplementation((path, options) => {
+      if (basename(path as string) === `${ours}aaaaaa`) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      remove(path, options);
+    });
+    let made: string;
+    try {
+      made = makeLoginFolder(store);
+      await store.delete();
+    } finally {
+      spy.mockRestore();
+    }
+    expect([basename(made), `${ours}Zz09Zz`, `${ours}aaaaaa`, "auth.json"].map((name) => fs.existsSync(join(folder, name)))).toEqual(
+      [false, false, true, false],
+    );
+  });
+
+  test("delete removes every sign-in's folder of this store, with no store too, as nothing of it may stay", async () => {
+    const { folder, outside, ours, others } = loginLeftovers();
     // The clock of a network file system can be ahead.
-    const ahead = Date.now() / 1000 + 3600;
-    fs.utimesSync(join(folder, ".login-Zz09Zz"), ahead, ahead);
+    fs.utimesSync(join(folder, `${ours}Zz09Zz`), minutesAgo(-60), minutesAgo(-60));
     await new ConnectionStore(file).delete();
-    expect(fs.readdirSync(folder).sort()).toEqual([...kept].sort());
+    expect(fs.readdirSync(folder).sort()).toEqual([...others].sort());
     expect(fs.readdirSync(outside)).toEqual(["keep"]);
+  });
+
+  test("the sweeps of temporaries and of sign-ins' folders never take each other's", async () => {
+    const folder = join(tmp, "auth");
+    fs.mkdirSync(folder, { mode: 0o700 });
+    const ours = temporaryPrefix("auth.json");
+    const temporaries = [`${ours}${"0".repeat(32)}`, `.auth-${"a".repeat(32)}`];
+    // Files under sign-ins' names, which a temporary's sweep would otherwise unlink.
+    const logins = [`${ours}login-aaaaaa`, `${ours}login-abcdef`];
+    for (const name of [...temporaries, ...logins]) {
+      fs.writeFileSync(join(folder, name), "sk-old");
+      fs.utimesSync(join(folder, name), minutesAgo(61), minutesAgo(61));
+    }
+    const made = makeLoginFolder(new ConnectionStore(file));
+    expect(fs.readdirSync(folder).sort()).toEqual([...temporaries, ...logins, basename(made)].sort());
+    // An edit under the lock sweeps the temporary that names this store, and delete the older one too.
+    const store = new ConnectionStore(file);
+    await store.add("work", openaiKey());
+    expect(fs.existsSync(made)).toBe(true);
+    expect(temporaries.map((name) => fs.existsSync(join(folder, name)))).toEqual([false, true]);
+    await store.delete();
+    expect(fs.readdirSync(folder).sort()).toEqual([...logins, "auth.json.lock"].sort());
+  });
+
+  test.each(USERS)("a user's own folder %s stays, old or new, whatever removes sign-ins' folders", async (name) => {
+    const store = new ConnectionStore(file);
+    for (const minutes of [0, 5, 61]) {
+      for (const saved of [false, true]) {
+        const folder = join(tmp, "auth", name);
+        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(join(folder, "auth.json"), "mine");
+        fs.utimesSync(folder, minutesAgo(minutes), minutesAgo(minutes));
+        if (saved) await store.add("work", openaiKey());
+        fs.rmdirSync(makeLoginFolder(store));
+        await store.delete();
+        expect(fs.readFileSync(join(folder, "auth.json"), "utf8")).toBe("mine");
+      }
+    }
   });
 
   test("an edit removes the temporaries a crashed write of this store left, and nothing else", async () => {
@@ -2303,6 +2376,32 @@ describe("a ConnectionStore's private-file rules", () => {
       });
     });
   }
+
+  test("a folder swapped before a sweep of sign-ins' folders keeps its own", async () => {
+    const login = `${temporaryPrefix("auth.json")}login-aaaaaa`;
+    for (const [round, call] of [
+      (store: ConnectionStore) => makeLoginFolder(store),
+      (store: ConnectionStore) => store.delete(),
+    ].entries()) {
+      let swapped = false;
+      // Once the folder is checked.
+      const swap = (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+        const info = Reflect.apply(real, fs, args);
+        if (!swapped) {
+          swapped = true;
+          fs.renameSync(folder, join(tmp, `moved-${round}`));
+          fs.mkdirSync(join(folder, login), { recursive: true, mode: 0o700 });
+          fs.lutimesSync(join(folder, login), 0, 0);
+        }
+        return info;
+      };
+      await patched("fstatSync", swap, async () => {
+        const error = await rejected(Promise.resolve().then(() => call(open(file))));
+        expect([swapped, error.message]).toEqual([true, `Credential storage folder ${folder} changed while in use; try again`]);
+      });
+      expect(fs.readdirSync(folder)).toEqual([login]);
+    }
+  });
 
   test("a folder swapped before a write never receives the file", async () => {
     let swapped = false;

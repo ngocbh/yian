@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import fs, {
   chmodSync,
@@ -24,7 +25,7 @@ import fs, {
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -102,10 +103,16 @@ function filesWith(folder: string, text: string): string[] {
   return found.map((entry) => join(entry.parentPath, entry.name)).filter((path) => readFileSync(path).includes(text));
 }
 
-/** The folders sign-ins hold a login in beside the store at `path`. */
+/** The folder `suffix` a sign-in to the store at `path` would hold a login in, its name's last six characters. */
+function loginFolder(path: string, suffix: string): string {
+  const digest = createHash("sha256").update(basename(path)).digest("hex").slice(0, 16);
+  return join(dirname(path), `.auth-${digest}-login-${suffix}`);
+}
+
+/** The folders sign-ins to the store at `path` hold a login in. */
 function loginFolders(path: string): string[] {
-  const folder = dirname(path);
-  return existsSync(folder) ? readdirSync(folder).filter((name) => name.startsWith(".login-")) : [];
+  const names = existsSync(dirname(path)) ? readdirSync(dirname(path)) : [];
+  return names.filter((name) => name.startsWith(basename(loginFolder(path, ""))));
 }
 
 /** A writer collecting what it is given. */
@@ -3357,17 +3364,64 @@ describe("a login checked before it is saved", () => {
 
   test("a sign-in removes the folder a killed one left an hour ago, and leaves one in use", async () => {
     const setup = staged();
-    const [old, recent] = [".login-aB3xY9", ".login-aB3xY8"].map((name) => join(dirname(setup.path), name));
+    const [old, recent] = ["aB3xY9", "aB3xY8"].map((suffix) => loginFolder(setup.path, suffix));
     for (const folder of [old!, recent!]) {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       writeFileSync(join(folder, "auth.json"), "private-old");
     }
-    const hourAgo = (Date.now() - 61 * 60_000) / 1000;
-    fs.utimesSync(old!, hourAgo, hourAgo);
+    for (const [folder, minutes] of [[old!, 61], [recent!, 5]] as const) {
+      const at = Date.now() / 1000 - minutes * 60;
+      fs.utimesSync(folder, at, at);
+    }
     // Removed first, so a sign-in that fails has removed it too.
     setup.chat.failure = named("ProviderError", "refused");
     expect((await setup.signIn()).code).toBe(1);
-    expect(loginFolders(setup.path)).toEqual([".login-aB3xY8"]);
+    expect(loginFolders(setup.path)).toEqual([basename(recent!)]);
+  });
+
+  test.each([0, 61])("a user's own .login- folders stay, %p minutes old, whatever removes sign-ins' ones", async (minutes) => {
+    const setup = staged();
+    const users = [".login-backup", ".login-config", ".login-assets"].map((name) => join(dirname(setup.path), name));
+    const mine = () => {
+      for (const folder of users) {
+        mkdirSync(folder, { recursive: true, mode: 0o700 });
+        writeFileSync(join(folder, "keep"), "mine");
+        fs.utimesSync(folder, Date.now() / 1000 - minutes * 60, Date.now() / 1000 - minutes * 60);
+      }
+    };
+    const io = () => fakeIo({ env: setup.env });
+    const commands: (() => Promise<{ code: number }>)[] = [
+      () => setup.signIn(),
+      () => connection(["add", "work", "--provider", "anthropic", "--model", "unlisted"], io(), setup.deps),
+      () => connection(["remove", "--all"], io()),
+      // With no store there.
+      () => connection(["remove", "--all"], io()),
+      () => run(auth, authArgs(undefined, { remove: true, "auth-file": setup.path }), io()),
+      () => setup.signIn(),
+      () => run(auth, authArgs(undefined, { remove: true, "auth-file": setup.path }), io()),
+    ];
+    for (const command of commands) {
+      mine();
+      expect((await command()).code).toBe(0);
+      expect(users.map((folder) => readFileSync(join(folder, "keep"), "utf8"))).toEqual(["mine", "mine", "mine"]);
+    }
+  });
+
+  test.each(["connection remove --all", "auth --remove"])("%s of another store leaves a sign-in in progress to save", async (command) => {
+    const setup = staged();
+    const other = join(dirname(setup.path), "other.json");
+    await new ConnectionStore(other).add("work", { provider: "xai", credentials: new ApiKeyCredentials("k"), model: "m" });
+    mkdirSync(loginFolder(other, "aB3xY9"), { mode: 0o700 });
+    setup.chat.build = async () => {
+      const io = fakeIo({ env: setup.env });
+      const { code } =
+        command === "auth --remove"
+          ? await run(auth, authArgs(undefined, { remove: true, "auth-file": other }), io)
+          : await connection(["remove", "--all", "--auth-file", other], io);
+      expect([code, existsSync(other), loginFolders(other), loginFolders(setup.path).length]).toEqual([0, false, [], 1]);
+    };
+    expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
+    expect(setup.store.get("anthropic")?.model).toBe("unlisted");
   });
 
   test("a folder removed while the sign-in waits is made again, private, and removed", async () => {

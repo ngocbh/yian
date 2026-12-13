@@ -413,16 +413,24 @@ async function headers(
 }
 
 /**
- * Throw if `endpoint` or a `--header` option of `specs` contains `key`, pasted there by mistake: run logs
- * hold a connection's endpoint and its headers' names. Messages never say where in the text. A key under 8
- * characters is no secret, as in `secretFormsOf`, and may well be part of an address: `local`, of `localhost`.
+ * Throw if `endpoint`, `--organization`, `--project` or a `--header` contains `key`, pasted there by mistake:
+ * run logs hold a connection's endpoint, organization, project and headers' names. Messages never say where in
+ * the text. A key under 8 characters is no secret, as in `secretFormsOf`, and may well be part of an address:
+ * `local`, of `localhost`.
  */
-function checkKeyApart(key: string, endpoint: string, specs: readonly string[]): void {
+function checkKeyApart(
+  key: string,
+  endpoint: string,
+  { organization, project, header }: Pick<LoginOptions, "organization" | "project" | "header">,
+): void {
   if (key.length < 8) return;
   if (endpoint.includes(key)) {
     throw new AuthError("The endpoint contains the API key, which run logs would show; leave the key out of it");
   }
-  if (specs.some((spec) => spec.includes(key))) {
+  for (const [option, value] of [["--organization", organization], ["--project", project]] as const) {
+    if (value?.includes(key)) throw new AuthError(`${option} contains the API key, which run logs would show; give the id`);
+  }
+  if (header.some((spec) => spec.includes(key))) {
     throw new AuthError(
       "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
         "prompt or in a variable",
@@ -749,7 +757,7 @@ async function openaiLogin(
     endpoint = signInEndpoint("openai", true, ctx.io.env, options.endpoint);
     // A required key is never null.
     const key = (await apiKey("openai", [options.apiKeyEnv ?? "OPENAI_API_KEY"], ctx))!;
-    checkKeyApart(key, endpoint, options.header);
+    checkKeyApart(key, endpoint, options);
     const values = await headers(sources, "openai", ctx);
     const apiCredentials = new ApiKeyCredentials(key, values);
     credentials = apiCredentials;
@@ -934,7 +942,7 @@ async function providerLogin(
     key = await apiKey(provider, variables, ctx, { optional });
   }
   endpoint = signInEndpoint(provider, key !== null, ctx.io.env, endpoint);
-  if (key !== null) checkKeyApart(key, endpoint, options.header);
+  if (key !== null) checkKeyApart(key, endpoint, options);
   const values = await headers(sources, provider, ctx);
   let models: readonly string[] | null = null;
   if (provider === "azure") {

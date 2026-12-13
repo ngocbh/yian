@@ -3146,6 +3146,18 @@ describe("auth provider setup", () => {
     expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
   });
 
+  test.each(["organization", "project"])("the key itself as --%s is refused, and never shown", async (option) => {
+    const c = checks();
+    c.env["OPENAI_API_KEY"] = "sk-proj-pasted";
+    const result = await runAuth(c, "openai", { method: "api-key", [option]: "sk-proj-pasted", model: "m1" });
+    expect(result).toMatchObject({
+      code: 1,
+      out: "",
+      err: `--${option} contains the API key, which run logs would show; give the id\n`,
+    });
+    expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
+  });
+
   test("a key too short for a secret may be part of the endpoint or a header's name", async () => {
     const c = checks();
     Object.assign(c.env, { VLLM_API_KEY: "local", VLLM_BASE_URL: "http://localhost:8000/v1", GW_TOKEN: "g" });

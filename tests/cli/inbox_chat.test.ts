@@ -29,8 +29,8 @@ import { type CliIo, holdForRefresh, HostStop, UsageError, type Writer } from ".
 import { ModelCallStarted, type RunEvent } from "../../src/events.ts";
 import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, type Request as ModelRequest, TextPart, ToolResultPart } from "../../src/llm/messages.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
-import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { FileLockError, lockFile, virtualScheduler } from "../../src/platform.ts";
 import {
   advance,
@@ -68,6 +68,7 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { backgroundModule } from "../helpers/background_module.ts";
 import {
   callReply,
+  chatServing,
   chatText,
   NO_ENV,
   recording,
@@ -1694,6 +1695,42 @@ describe("runOrChat", () => {
         expect([code, stdout]).toEqual([1, ""]);
         expect(stderr).toContain("$XAI_API_KEY is not the key this run started with; set it to that key and resume again\n");
         expect(readFileSync(log)).toEqual(before);
+      },
+      TIMEOUT,
+    );
+
+    // With servers the command's own check advances the run first.
+    test.each([["with servers", "[mcp]"], ["without any", "[]"]])(
+      "--resume --rebind of a run %s goes on as a chat on the other connection, and one that is refused opens none",
+      async (_what, granted) => {
+        const log = join(tmp, "rebound.jsonl");
+        const tools: Record<string, ToolEntry> = granted === "[mcp]" ? { mcp: toolGroups({}) } : {};
+        const env = { ...XAI, HOME: join(tmp, "home"), YIAN_AUTH_FILE: join(tmp, "auth", "auth.json") };
+        const read = (name: string) => (Object.hasOwn(env, name) ? env[name as keyof typeof env] : undefined);
+        const given = { log, tools, env: read, models: recording(read, []) };
+        expect((await runFlow(await loadFlow(agentChat(granted)), {}, given)).status).toBe("waiting");
+        await send(log, "messages", "hi", { env: read });
+        const cut = (event: RunEvent) => {
+          if (event instanceof ModelCallStarted) throw new Error("cut");
+        };
+        await expect(advance({ ...given, onEvent: cut })).rejects.toThrow("cut");
+        const store = new ConnectionStore(null, { env: read });
+        await store.add("work", { provider: "xai", credentials: new ApiKeyCredentials("key-of-work"), model: "grok-work" });
+        await store.add("gpt", { provider: "openai", credentials: new ApiKeyCredentials("key-of-gpt"), model: "gpt-5.5" });
+        const before = readFileSync(log);
+        const options = { resume: log, env: { ...env, XAI_API_KEY: "" } };
+
+        for (const connection of ["gpt", "ghost"]) {
+          const refused = runOn(undefined, { ...options, rebind: [`env:XAI_API_KEY=${connection}`], typed: `again${ENTER}` });
+          await expect(refused).rejects.toThrow(/^Invalid value for --rebind: .* \(rebind\.(provider|target)\)$/);
+          expect(readFileSync(log)).toEqual(before);
+        }
+
+        const models = chatServing(new ScriptedModel([textReply("hello"), textReply("bye")]), read);
+        const typed = `/exit${ENTER}`;
+        const result = await runOn(undefined, { ...options, models, rebind: ["env:XAI_API_KEY=work"], typed });
+        expect([result.code, result.stdout], result.stderr).toEqual([0, "hello\nbye\n"]);
+        expect(models.configs.map((config) => (config["_connection"] as { name: string }).name)).toEqual(["work", "work"]);
       },
       TIMEOUT,
     );

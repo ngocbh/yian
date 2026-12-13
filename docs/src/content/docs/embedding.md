@@ -306,6 +306,8 @@ import { advance } from "@ngocbh/yian/run";
 await advance({ log, env, connections, rebind: { work: "work-2" } });
 ```
 
+`yian run --resume LOG --rebind work=work-2` does the same for a run `yian run` started.
+
 - The new one is named as your store or `env` names it now. For a login removed and added again as `work`,
   that is `{ work: "work" }`.
 - The log records it, so later calls need no `rebind`. Each agent that asks for the name goes on there with

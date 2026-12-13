@@ -165,6 +165,15 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
             "Recover the run recorded at PATH with the flow it recorded; FLOW and fresh input, " +
             "--fill/--fill-file, connection/provider/model, and log flags are forbidden.",
         },
+        {
+          name: "rebind",
+          type: "string",
+          multiple: true,
+          metavar: "NAME=CONNECTION",
+          help:
+            "With --resume, the connection that NAME, the one the run asks for, stands for from now on " +
+            "(repeatable).",
+        },
         { name: "quiet", short: "q", type: "boolean", help: "Suppress per-node progress." },
         { name: "verbose", short: "v", type: "boolean", help: "Also print each node's output as it finishes." },
         {
@@ -238,6 +247,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
             inputs: o["inputs"] as string | undefined,
             log: o["log"] as string | undefined,
             resume: o["resume"] as string | undefined,
+            rebind: o["rebind"] as string[],
             quiet: o["quiet"] === true,
             verbose: o["verbose"] === true,
             numWorkers: o["num-workers"] as number | undefined,

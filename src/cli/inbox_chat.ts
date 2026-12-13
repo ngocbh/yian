@@ -43,6 +43,7 @@ import {
   interrupt as interruptReply,
   loadRecordedFlow,
   type NoteEvent,
+  RebindRefused,
   RunBusyError,
   type RunResult,
   runFlow,
@@ -87,6 +88,8 @@ import {
   mergeInputs,
   needsMcp,
   readGrantedSkills,
+  rebindFlags,
+  rebindRefused,
   renderRunError,
   reportRunLog,
   resumeCommand,
@@ -125,6 +128,8 @@ export interface InboxChatOptions {
   inputs?: string | undefined;
   log?: string | undefined;
   resume?: string | undefined;
+  /** With `resume`, the `--rebind NAME=CONNECTION` flags (`rebindFlags`). */
+  rebind?: readonly string[] | undefined;
   numWorkers?: number | undefined;
   connection?: string | undefined;
   provider?: string | undefined;
@@ -588,6 +593,7 @@ export async function inboxChat(
 ): Promise<number> {
   validateRunLogOptions({ ...options, flow: flowPath });
   validateFillOptions(options);
+  const rebind = rebindFlags(options.rebind ?? [], options.resume);
   const resumed = options.resume ?? null;
   const flow =
     resumed === null
@@ -1357,7 +1363,7 @@ export async function inboxChat(
               numWorkers: options.numWorkers,
               ...shared,
             })
-          : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, ...shared }),
+          : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, rebind, ...shared }),
       ),
     );
     let cancelled = false;
@@ -1519,6 +1525,7 @@ export async function inboxChat(
       await printStyled(io, error.message, "red");
       return 1;
     }
+    if (error instanceof RebindRefused) throw rebindRefused(error);
     // Another writer holding the run's log is a busy run, not a bug.
     if (!(error instanceof RunBusyError || isSetupError(error))) throw error;
     await io.stderr.write(`chat failed: ${forTerminal(error.message, io.stderr)}\n`);
@@ -1585,16 +1592,16 @@ export async function runOrChat(
       if (code === 0) await io.stderr.write(`chat not opened: ${forTerminal(refusal, io.stderr)}\n`);
       return code;
     }
-    const { inbox, numWorkers, engineTrace, resume, mcpConfig, quiet, memory, fillId } = options;
-    const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, mcpConfig, quiet, memory, fillId };
-    return inboxChat(undefined, resumeOptions, io, deps, { by: TYPIST });
+    const { inbox, numWorkers, engineTrace, resume, rebind, mcpConfig, quiet, memory, fillId } = options;
+    const given = { inbox, numWorkers, engineTrace, resume, rebind, mcpConfig, quiet, memory, fillId };
+    return inboxChat(undefined, { ...given, inputValues: [] }, io, deps, { by: TYPIST });
   }
   const flow = await chatFlow(flowPath, options, io);
   if (flow === null) return run(flowPath, options, io);
   const { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding } = options;
   const chatOptions = { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding };
-  const { connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId } = options;
-  const all = { ...chatOptions, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId };
+  const { rebind, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId } = options;
+  const all = { ...chatOptions, rebind, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId };
   return inboxChat(flowPath!, all, io, deps, { flow, by: TYPIST });
 }
 
@@ -1652,7 +1659,7 @@ async function resumeRefusal(flow: ComposedFlow, options: RunOrChatOptions, io: 
     });
     const skills = await readGrantedSkills(flow, env, silent);
     const tools = { ...registeredTools(), ...servers.entries(), ask: () => null };
-    await advance({ log, tools, skills, env, memory, checkOnly: true });
+    await advance({ log, tools, skills, env, memory, rebind: rebindFlags(options.rebind ?? [], log), checkOnly: true });
   };
   try {
     await withWarnings(() => {}, check);

@@ -56,6 +56,7 @@ yian run --resume ~/.yian/runs/4f1c/log.jsonl
 | `--inbox` | name | On a terminal, the inbox input to send typed lines to, when the flow has several (see [Chatting on a terminal](#chatting-on-a-terminal)) |
 | `--log` | path | Write the run log here instead of the default location. The path must not exist, and its folder must |
 | `--resume` | path | Resume the run recorded in this run log, with the flow it recorded |
+| `--rebind` | `NAME=CONNECTION` | With `--resume`: go on with another connection in place of `NAME`. Repeat it for more (see [Run logs and resuming](#run-logs-and-resuming)) |
 | `-q`, `--quiet` | | Print no banner, no per-node progress, and no line for an [MCP server that doesn't start](#skills-and-mcp-servers) |
 | `-v`, `--verbose` | | Also print each node's output as it finishes |
 | `-w`, `--num-workers` | int | How many nodes may run at once. Default 8 for a fresh run; `0` runs nodes one at a time |
@@ -149,8 +150,8 @@ yian creates `~/.yian` and the run folders with mode `0700` and the log with mod
 `--resume PATH` continues the run recorded in that log. It runs the flow files the run started
 with, not the files on disk now, so an edited flow needs a new run. It takes no `FLOW`, `--input`,
 `--inputs`, `--fill`, `--fill-file`, `--connection`, `--provider`, `--model`, `--embedding` or `--log`:
-the log holds all of those. It does take `-w`, `--mcp-config` and `--memory`, and a `--fill-id` that
-matches the run's flow id.
+the log holds all of those. It does take `-w`, `--rebind`, `--mcp-config` and `--memory`, and a `--fill-id`
+that matches the run's flow id.
 
 - A finished run prints its recorded result again and runs nothing.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
@@ -160,6 +161,11 @@ matches the run's flow id.
   to, or a login that was removed or now has another account or endpoint stops the resume with exit 1 and
   leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
   with.
+- A run keeps the connections it started with. When one is gone for good, `--rebind NAME=CONNECTION` puts
+  another of the same provider in its place from then on, such as `--rebind work=work-2`. `NAME` is the one
+  the run asks for, and either may be an `env:` one. For a login you removed and added again as `work`, give
+  `--rebind work=work`. A rebind that can't be done is a usage error (exit 2) with
+  [its code](/embedding/#rebind-a-connection), and leaves the log as it was.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.
@@ -338,7 +344,7 @@ yian chat hello.yaml
 It needs a model: set one with `yian connection add`, or pass `--connection`, or `--provider` and `--model`.
 A chat going on from an earlier one keeps the model that chat chose with `/model`, unless you pass one of
 those flags. With `--connection`, another model of its provider that you pick with `/model` stays on that
-connection. A resumed chat also keeps that chat's images: yian copies them into the new chat's run folder, and
+connection. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
 outside `~/.yian/runs` can't be resumed. After its first
 reply, a new chat names itself in a few words with one more call to the reply's model, its input
@@ -958,7 +964,7 @@ instead. `error.code` is one of the [CLI error codes](/reference/#cli-error-code
 |---|---|
 | `0` | Success. Also a run that ends waiting, and `yian status` whatever the status |
 | `1` | A reported problem: a failed run, a flow that doesn't load, a setup error, a bad `YIAN_*` value, a cancelled input prompt, a failed check, login or listing. With `--json`, its document is on stdout |
-| `2` | A usage error: an unknown flag, a missing argument, an undeclared input or a value for an inbox input, missing required inputs off a terminal, or flags that don't go together. The message is on stderr and there is no document |
+| `2` | A usage error: an unknown flag, a missing argument, an undeclared input or a value for an inbox input, missing required inputs off a terminal, flags that don't go together, or a `--rebind` that can't be done. The message is on stderr. With `--json`, only a refused `--rebind` and the removed `yian auth` print a document |
 | `70` | A crash: an internal error, a bug in yian. Its stack is on stderr and there is no document |
 | `130` | Stopped by a signal, or by Ctrl-C during the run. There is no document |
 

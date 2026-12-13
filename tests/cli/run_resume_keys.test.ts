@@ -12,7 +12,7 @@ import { main } from "../../src/cli/index.ts";
 import { type CliIo, HostStop } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallStarted, NodeStarted, type RunEvent } from "../../src/events.ts";
-import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { lockFile, realScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
@@ -168,6 +168,15 @@ function expire(): void {
   writeFileSync(auth, saved.replace(String(LATER), "1"));
   expect(readFileSync(auth, "utf8")).not.toBe(saved);
 }
+
+/** Save the API key connection `name` of `provider`, its key `key-of-<name>`. */
+async function saveNamed(name: string, provider = "openai"): Promise<void> {
+  const credentials = new ApiKeyCredentials(`key-of-${name}`);
+  await new ConnectionStore(null, { env }).add(name, { provider, credentials, model: "gpt-5.5" });
+}
+
+/** The flow, its agent asking for the connection `work`. */
+const ON_WORK = FLOW.replace("provider: PROVIDER", "connection: work");
 
 /** Run `yian run --resume <log> --quiet`, stdin a fake TTY given `keys` when set. */
 function resume(log: string, keys?: (input: FakeInput) => void) {
@@ -784,4 +793,103 @@ test("a run and its resume each check, run and embed on the store the environmen
   const resumed = await withFetch(model, () => resume(cut));
   expect([resumed.code, resumed.stdout], resumed.output).toEqual([0, "written offline\n"]);
   expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
+});
+
+describe("--rebind", () => {
+  const rebound = (log: string, pairs: string[], ...more: string[]) =>
+    command(["run", "--resume", log, "--quiet", ...pairs.flatMap((pair) => ["--rebind", pair]), ...more]);
+
+  test("a run whose connection is gone goes on on another one", async () => {
+    await saveNamed("work");
+    await saveNamed("work-2");
+    const log = await unfinishedLog(flowFile(tmp, "", ON_WORK), { envVar: null });
+    await new ConnectionStore(null, { env }).remove("work");
+
+    const result = await withFetch(fakeModel, () => rebound(log, ["work=work-2"]));
+
+    expect([result.code, result.stdout], result.output).toEqual([0, "written offline\n"]);
+    expect(authorizations).toEqual(["Bearer key-of-work-2"]);
+  });
+
+  test("a key of the environment can give way to a saved login, with no prompt for it, and the other way round", async () => {
+    // Before the login is saved, which its provider's agents would then ask for.
+    const onKey = await unfinishedLog(flowFile());
+    await saveNamed("work");
+    const saved = await withFetch(fakeModel, () =>
+      command(["run", "--resume", onKey, "--quiet", "--rebind", "env:OPENAI_API_KEY=work"], () => {}),
+    );
+    expect([saved.code, saved.prompts, authorizations], saved.output).toEqual([0, 0, ["Bearer key-of-work"]]);
+
+    mkdirSync(join(tmp, "two"));
+    const onWork = await unfinishedLog(flowFile(join(tmp, "two"), "", ON_WORK), { envVar: null });
+    vars["OPENAI_API_KEY"] = "sk-fake";
+    const keyed = await withFetch(fakeModel, () => rebound(onWork, ["work=env:OPENAI_API_KEY"]));
+    expect([keyed.code, authorizations], keyed.output).toEqual([0, ["Bearer sk-fake"]]);
+  });
+
+  test("a connection that can't stand in is a usage error with its code, in a document too under --json", async () => {
+    await saveNamed("work");
+    await saveNamed("claude", "anthropic");
+    const log = await unfinishedLog(flowFile(tmp, "", ON_WORK), { envVar: null });
+    const before = readFileSync(log);
+    for (const [pair, code, why] of [
+      ["work=claude", "rebind.provider", "it bound a connection of provider openai, and that one's is anthropic"],
+      ["work=ghost", "rebind.target", "there is no such connection"],
+      ["work=", "rebind.target", "there is no such connection"],
+      ["home=work", "rebind.unknown_name", "it can rebind 'work'"],
+    ] as const) {
+      const said = await withFetch(noModel, () => rebound(log, [pair]));
+      expect([said.code, said.stdout, reached], said.output).toEqual([2, "", []]);
+      expect(said.output).toContain("Usage: yian run");
+      expect(said.output).toMatch(new RegExp(`Error: Invalid value for --rebind: .* \\(${code}\\)$`));
+      expect(said.output).toContain(why);
+
+      const json = await withFetch(noModel, () => rebound(log, [pair], "--json"));
+      expect(json.code).toBe(2);
+      expect(JSON.parse(json.stdout)).toEqual({ format: "yian.cli.v1", error: { code, message: expect.stringContaining(why) } });
+    }
+    expect(readFileSync(log)).toEqual(before);
+  });
+
+  test.each([
+    ["a key as the connection", (key: string) => [`work=${key}`], "rebind.target"],
+    ["a key as the name", (key: string) => [`${key}=work`], "rebind.name"],
+    ["a key and no =", (key: string) => [key], null],
+    ["a key as a name given twice", (key: string) => [`${key}=work`, `${key}=work`], null],
+  ])("%s is never shown", async (_, pairs, code) => {
+    await saveNamed("work");
+    const log = await unfinishedLog(flowFile(tmp, "", ON_WORK), { envVar: null });
+    const before = readFileSync(log);
+    vars["XAI_API_KEY"] = "a-plain-looking-key";
+    // Shaped like a key, one the environment has, and one a saved login has.
+    for (const key of ["sk-proj-0123456789abcdef0123456789abcdef", "a-plain-looking-key", "key-of-work"]) {
+      for (const json of [[], ["--json"]]) {
+        const result = await withFetch(noModel, () => rebound(log, pairs(key), ...json));
+        expect([result.code, reached], result.output).toEqual([2, []]);
+        expect(result.output).not.toContain(key);
+        expect(result.output).toContain("--rebind");
+        if (code !== null) expect(result.output).toContain(code);
+        expect(result.stdout === "").toBe(json.length === 0 || code === null);
+      }
+    }
+    expect(readFileSync(log)).toEqual(before);
+  });
+
+  test("it goes with --resume only", async () => {
+    const log = join(tmp, "fresh.jsonl");
+    for (const keys of [undefined, () => {}]) {
+      const result = await command(["run", flowFile(), "--log", log, "--rebind", "work=home"], keys);
+      expect([result.code, result.stdout, existsSync(log)]).toEqual([2, "", false]);
+      expect(result.output).toContain("Error: Invalid value: --rebind goes with --resume; for a fresh run, give --connection");
+    }
+  });
+
+  test("a run that has ended prints its result, whatever it is given", async () => {
+    const log = join(tmp, "done.jsonl");
+    vars["OPENAI_API_KEY"] = "sk-fake";
+    const fresh = await withFetch(fakeModel, () => command(["run", flowFile(), "-i", "topic=x", "--log", log, "--quiet"]));
+    expect(fresh.code, fresh.output).toBe(0);
+    const result = await withFetch(noModel, () => rebound(log, ["work=home"]));
+    expect([result.code, result.stdout, reached], result.output).toEqual([0, "written offline\n", []]);
+  });
 });

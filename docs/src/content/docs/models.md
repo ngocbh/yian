@@ -204,7 +204,8 @@ llm_config:
   giving it a new key or model, changes nothing for the run. If it is gone by a later agent's start, or the
   name is another connection's by then, the run stops, as a [host fault](/reference/#host-faults). A resume
   that would need it is refused and leaves the log as it was. Either way the run goes on once the connection
-  is back, or a host [rebinds the name](/embedding/#rebind-a-connection) to another.
+  is back, or you rebind the name to another, with [`--rebind`](/cli/#run-logs-and-resuming) or
+  [in code](/embedding/#rebind-a-connection).
 - The run log records each connection an agent used: its name, id, provider, endpoint, organization,
   project and header names, never a secret.
 - Messages and the log show names, so one that looks like an API key, or is or holds a key or a header value
@@ -319,8 +320,8 @@ A run records which login each agent used, never the key. Saving that login agai
 new header values or another model keeps it, and so do renaming it and signing in again to the same
 ChatGPT account: an unfinished run resumes with what is saved now. If you remove the login, or save it with
 another endpoint, organization, project, ChatGPT account or other header names, the run stops as a
-[host fault](/reference/#host-faults): put the login's file back to resume it, have its host
-[rebind the name](/embedding/#rebind-a-connection), or start a new run.
+[host fault](/reference/#host-faults): put the login's file back to resume it, or resume it on another login with
+[`--rebind`](/cli/#run-logs-and-resuming).
 An agent reads an API key once, as it starts, and finishes with it; a subscription's tokens are read
 for each model call.
 

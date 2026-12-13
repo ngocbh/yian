@@ -78,6 +78,7 @@ import {
   type LlmConfigsCheck,
   loadRecordedFlow,
   readRunIndex,
+  RebindRefused,
   RunIndexBusyError,
   type RunIndexRow,
   type RunInspection,
@@ -697,6 +698,32 @@ export function validateRunLogOptions(options: {
   if (!stats.isDirectory()) throw new UsageError(`Invalid value for --log: not a folder: ${folder}`);
 }
 
+/**
+ * Return `advance`'s `rebind` for the `--rebind NAME=CONNECTION` flags of a resume. Either side may be a key
+ * given by mistake, so no error shows what was given.
+ *
+ * @throws {UsageError} For one given without `resume` or without its `=`, or a name given twice.
+ */
+export function rebindFlags(pairs: readonly string[], resume: string | undefined): Record<string, string> {
+  if (pairs.length > 0 && resume === undefined) {
+    throw new UsageError("Invalid value: --rebind goes with --resume; for a fresh run, give --connection");
+  }
+  const rebind = new Map<string, string>();
+  for (const pair of pairs) {
+    const at = pair.indexOf("=");
+    if (at === -1) throw new UsageError("Invalid value for --rebind: give it as NAME=CONNECTION");
+    const name = pair.slice(0, at);
+    if (rebind.has(name)) throw new UsageError("Invalid value for --rebind: one name is given twice");
+    rebind.set(name, pair.slice(at + 1));
+  }
+  return Object.fromEntries(rebind);
+}
+
+/** The usage error for a `--rebind` that `advance` refused: it says why and its code, never the connection given. */
+export function rebindRefused(error: RebindRefused): UsageError {
+  return new UsageError(`Invalid value for --rebind: ${error.message} (${error.code})`);
+}
+
 /** The usage error for a `--log` path that is already taken. */
 function logExists(log: string): UsageError {
   return new UsageError(`Invalid value for --log: --log path already exists: ${log}`);
@@ -751,6 +778,8 @@ export interface RunOptions {
   inputs?: string | undefined;
   log?: string | undefined;
   resume?: string | undefined;
+  /** The `--rebind NAME=CONNECTION` flags. */
+  rebind?: readonly string[] | undefined;
   quiet: boolean;
   verbose: boolean;
   numWorkers?: number | undefined;
@@ -1066,7 +1095,7 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  *
  * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`),
  * never a file on disk, and its skills and MCP config are read as for a fresh run; then the log
- * path is printed and `advance` recovers the run, with no input prompts, no `llmConfig`
+ * path is printed and `advance` recovers the run, on the connections `rebind` gives (`rebindFlags`), with no input prompts, no `llmConfig`
  * layer and no key preflight; `numWorkers` absent keeps the recorded count. A log whose flow was
  * built in code, or that `yian chat` wrote (its flow's id `CHAT_FLOW_ID` and its file
  * `CHAT_FLOW_FILE`), can't be resumed here and prints `resume failed: ...`. Before anything is
@@ -1080,15 +1109,16 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  *
  * Under `json`, stdout holds one
  * document: the output (`status: "succeeded"`), the failure (`status: "failed"`), the waits and
- * `wake_at` (`status: "waiting"`) or the error (`compose.load`, `run.cancelled`, `run.setup`).
+ * `wake_at` (`status: "waiting"`) or the error (`compose.load`, `run.cancelled`, `run.setup`, and a refused
+ * rebind's code).
  *
  * SIGINT, SIGTERM or SIGHUP from the command's start, Ctrl-C at a prompt during the run, or
  * `io.stop` aborting (with a `HostStop`) stops the run, closing a prompt that is up before it:
  * `cancelled by user` on stderr, exit 130, no document. The end of input at a prompt during the
  * run prints `run cancelled` and exits 1 (`run.cancelled`). The first stop wins.
  *
- * @throws {UsageError} As `validateRunLogOptions` and `mergeInputs` do; for an input the flow
- *   doesn't declare (or an inbox); off a TTY, for missing required inputs; for a registered tool
+ * @throws {UsageError} As `validateRunLogOptions`, `rebindFlags` and `mergeInputs` do; for a rebind that
+ *   `advance` refuses, its document printed first; for an input the flow doesn't declare (or an inbox); off a TTY, for missing required inputs; for a registered tool
  *   named `mcp`, as the tool set of MCP servers is.
  */
 export async function run(flowPath: string | undefined, options: RunOptions, io: CliIo): Promise<number> {
@@ -1178,6 +1208,7 @@ async function startRun(
   const { terminal, controller, reporter } = host;
   validateRunLogOptions({ ...options, flow: flowPath });
   validateFillOptions(options);
+  const rebind = rebindFlags(options.rebind ?? [], options.resume);
   const { json, quiet, engineTrace } = options;
   const fail = async (diagnostic: Diagnostic) => {
     if (json) await printJson({ error: diagnosticJson(diagnostic) }, io.stdout);
@@ -1317,6 +1348,7 @@ async function startRun(
             signal: controller.signal,
             checkLlmConfigs,
             memory,
+            rebind,
           }),
         );
       }
@@ -1380,6 +1412,11 @@ async function startRun(
     // The end of input isn't Ctrl-C: the same outcome as a cancelled prompt before the run.
     if (error instanceof TerminalStopped && error.reason === "eof") return cancelled();
     if (error instanceof ResumeKeyError) return refused(error.message);
+    if (error instanceof RebindRefused) {
+      // Its code is a program's to read, so this usage error has a document too.
+      await fail(new Diagnostic({ code: error.code, message: error.message }));
+      throw rebindRefused(error);
+    }
     if (!isSetupError(error)) throw error;
     // The same usage error as when the path was there before the command.
     if (options.log !== undefined && lostLogRace(error, options.log)) throw logExists(options.log);

@@ -264,6 +264,7 @@ A `--json` command that fails without its own result prints an error document wh
 | `compose.outside_root` | `yian check --root`: a flow or a `uses:` import is outside the root |
 | `defaults.invalid` | A `YIAN_*` variable holds a value it doesn't take (any command) |
 | `run.setup` | The run couldn't start or resume: a library file, skills or MCP setup, a missing or changed provider key, the run log (missing, damaged, locked), or an input that fails its check. Also a log or index `yian status` can't read |
+| `rebind.*` | `yian run --resume --rebind`: the rebind can't be done, for the reason [its code](/embedding/#rebind-a-connection) says. Exits 2 |
 | `run.cancelled` | You cancelled the run at a prompt, input ended there, or the host cancelled the run |
 | `connection.failed` | `yian connection` failed: options that don't go together, a name another provider's connection has, an unusable file, a connection that isn't saved, or a failed sign-in or model check |
 | `models.failed` | `yian models` couldn't list the models. `error.status` is the HTTP status, or `null` |

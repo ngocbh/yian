@@ -1717,7 +1717,7 @@ function checkEffectiveLlm(
     try {
       const [validated, connection] = checkModelConfig(config);
       passed = true;
-      checkAzureResource(validated, connection, env, given);
+      if (!given) checkAzureResource(validated, connection, env);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       const subject = located.get(path);

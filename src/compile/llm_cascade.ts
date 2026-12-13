@@ -646,25 +646,6 @@ export function knownProvider(
   return (base["provider"] || defaults["provider"] || null) as string | null;
 }
 
-/**
- * Return the `base_url` a call-time agent's layers set, when one does.
- *
- * `base_url` is never a value, so the first layer setting it, walking down the node layer, the
- * own-flow layer (unless `inherit: false`) and `base`, gives it.
- *
- * @param node The agent.
- * @param flow The flow `node` is in, whose layer is its own-flow layer.
- * @param base The agent's call-time base.
- * @returns The endpoint, or `null` when no layer sets one.
- */
-export function knownBaseUrl(node: AgentNode, flow: CascadeFlow, base: Readonly<Config>): string | null {
-  for (const layer of ownLayers(node, flow)) {
-    const literal = literalFields(layer, flow);
-    if (literal["base_url"] !== undefined && literal["base_url"] !== null) return literal["base_url"] as string;
-  }
-  return (base["base_url"] ?? null) as string | null;
-}
-
 /** Return a call-time agent's node layer and, unless it opts out, its own-flow layer. */
 function ownLayers(node: AgentNode, flow: CascadeFlow): unknown[] {
   const layers: unknown[] = [node.ownLlmConfig];
@@ -696,28 +677,6 @@ export function knownCallTimeProviders(
     if (Object.hasOwn(callTime, path)) known.set(path, knownProvider(node, owner, callTime[path]!, defaults));
   }
   return known;
-}
-
-/**
- * Return the `knownBaseUrl` of each call-time agent that has one.
- *
- * @param flow The run's flow; its static call tree is walked, unchanged.
- * @param callTime Each call-time agent's base, keyed by static agent path.
- * @returns The endpoint, keyed by static agent path, for each agent in `callTime` whose layers set
- *   one.
- */
-export function knownCallTimeBaseUrls(
-  flow: CascadeFlow,
-  callTime: Readonly<Record<string, Readonly<Config>>>,
-): Map<string, string> {
-  const urls = new Map<string, string>();
-  for (const [path, node, owner] of staticAgents(flow)) {
-    if (Object.hasOwn(callTime, path)) {
-      const url = knownBaseUrl(node, owner, callTime[path]!);
-      if (url !== null) urls.set(path, url);
-    }
-  }
-  return urls;
 }
 
 /**

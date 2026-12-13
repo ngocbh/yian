@@ -46,11 +46,11 @@ nodes:
 output: \${w.output}
 `;
 
-/** Replay `text`'s resolved map with a base_url added at `path`; return the error message. */
-async function replayWithBaseUrl(text: string, path: string): Promise<string> {
+/** Replay `text`'s resolved map without the model at `path`; return the error message. */
+async function replayWithoutModel(text: string, path: string): Promise<string> {
   const flow = (await loadFlow(text)).compiled;
   const effective = resolveRunLlm(copyGraph(flow), {}, { defaults: { provider: "openai", model: "m" } }).effective;
-  effective[path]!["base_url"] = "https://x.example.com/v1";
+  delete effective[path]!["model"];
   try {
     applyEffectiveLlmMap(copyGraph(flow), effective);
   } catch (error) {
@@ -61,10 +61,10 @@ async function replayWithBaseUrl(text: string, path: string): Promise<string> {
 }
 
 test("a replayed map error names the gate", async () => {
-  const gate = await replayWithBaseUrl(GATE_FLOW, "ask__compose");
-  expect(gate).toStartWith(`effective LLM config for ${LLM_SITE} has a base_url; only provider azure takes one`);
-  const agent = await replayWithBaseUrl(AGENT_FLOW, "w");
-  expect(agent).toStartWith("effective LLM config for 'w' has a base_url");
+  const gate = await replayWithoutModel(GATE_FLOW, "ask__compose");
+  expect(gate).toStartWith(`effective LLM config for ${LLM_SITE} lacks concrete fields`);
+  const agent = await replayWithoutModel(AGENT_FLOW, "w");
+  expect(agent).toStartWith("effective LLM config for 'w' lacks concrete fields");
 });
 
 test("a resumed record names the gate by its static label", async () => {

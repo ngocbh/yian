@@ -22,8 +22,6 @@ import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../../src/llm_
 import {
   ApiKeyCredentials,
   AuthError,
-  checkConnectionName,
-  checkRequestedName,
   ConnectionFault,
   type Credentials,
   HttpResponse,
@@ -45,6 +43,7 @@ import {
   type RefreshWait,
   waitForRefreshes,
 } from "../../src/llm_clients/auth/store.ts";
+import { checkConnectionName, checkRequestedName } from "../../src/llm_clients/connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { type FileLock, lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";

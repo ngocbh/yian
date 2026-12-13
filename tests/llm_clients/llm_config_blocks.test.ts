@@ -49,9 +49,9 @@ test("every provider's block is checked by its own block schema", () => {
 test("llm config keys are spelled as authored", () => {
   expect(LLM_CONFIG_KEYS).toEqual(
     new Set([
+      "connection",
       "provider",
       "model",
-      "base_url",
       "structured_output",
       "api",
       ...SUPPORTED_LLM_PROVIDERS,
@@ -183,6 +183,39 @@ test("a non-record base block is kept for validation", () => {
   expect(mergeLlmConfig({ openai: { temperature: 0.7 } }, { openai: "high" })).toEqual({ openai: "high" });
 });
 
+// The specific layer, the base under it, and their merge.
+const CONNECTION_MERGES: [string, Record<string, unknown>, Record<string, unknown>, Record<string, unknown>][] = [
+  ["a connection drops the lower provider and model", { connection: "work" }, { provider: "openai", model: "m", api: "chat" }, { connection: "work", api: "chat" }],
+  ["even the same connection's", { connection: "work" }, { connection: "work", model: "m" }, { connection: "work" }],
+  ["a connection's own model stays", { connection: "work", model: "n" }, { provider: "openai", model: "m" }, { connection: "work", model: "n" }],
+  ["a connection's own provider stays", { connection: "work", provider: "azure" }, { provider: "openai", model: "m" }, { connection: "work", provider: "azure" }],
+  ["another provider drops the lower connection and model", { provider: "openai" }, { connection: "work", provider: "anthropic", model: "m" }, { provider: "openai" }],
+  ["the same provider keeps them", { provider: "openai" }, { connection: "work", provider: "openai", model: "m" }, { connection: "work", provider: "openai", model: "m" }],
+  ["a provider keeps a connection whose provider no layer names", { provider: "openai" }, { connection: "work", model: "m" }, { connection: "work", provider: "openai", model: "m" }],
+  ["a model keeps the lower connection", { model: "n" }, { connection: "work", model: "m" }, { connection: "work", model: "n" }],
+  ["a null connection drops nothing", { connection: null }, { connection: "work", provider: "openai", model: "m" }, { connection: "work", provider: "openai", model: "m" }],
+];
+
+test.each(CONNECTION_MERGES)("merge: %s", (_label, specific, base, merged) => {
+  expect(mergeLlmConfig(specific, base)).toEqual(merged);
+});
+
+test("a connection is a name a run can request, and dumps when set", () => {
+  for (const connection of ["work", "a", "env:ANTHROPIC_API_KEY", "env:OLLAMA_BASE_URL"]) {
+    const config = new LLMConfig({ connection, model: "m" });
+    expect(config.connection).toBe(connection);
+    expect(config.dump()).toEqual({ provider: null, model: "m", connection });
+  }
+  // Recorded configs compare full dumps, so an unset one adds nothing.
+  expect(new LLMConfig({ connection: null }).dump()).toEqual({ provider: null, model: null });
+  for (const connection of ["Work", "env:HOME", "", "sk_proj_0123", "a\u0000b", "q".repeat(33)]) {
+    const found = failure({ connection }).issues;
+    expect(found.map(({ loc, type }) => [loc, type])).toEqual([[["connection"], "value_error"]]);
+    if (connection !== "") expect(found[0]!.msg).not.toContain(connection);
+  }
+  expect(issues({ connection: 3n })).toEqual([{ loc: ["connection"], type: "string_type", msg: "Input should be a valid string" }]);
+});
+
 test("_connection is replaced whole", () => {
   const specific = { _connection: { method: "api_key" } };
   const base = { _connection: { method: "subscription", source: "store" } };
@@ -310,8 +343,9 @@ describe("value-free validation messages", () => {
     ["provider", { provider: K }],
     ["api_key", { provider: "openai", api_key: K }],
     ["base_url", { provider: "openai", base_url: `https://${K}.example/` }],
-    ["base_url userinfo", { provider: "azure", base_url: `https://${K}@x.example/` }],
-    ["base_url query", { provider: "azure", base_url: `https://x.example/?k=${K}` }],
+    ["azure base_url", { provider: "azure", base_url: `https://${K}@x.example/` }],
+    ["connection", { connection: K }],
+    ["env connection", { connection: `env:${K}` }],
     ["organization", { organization: K }],
     ["project", { project: K }],
     ["headers", { headers: { "X-Gateway": K } }],
@@ -366,7 +400,7 @@ describe("edge cases", () => {
         anthropic: 3n,
         api: "tty",
         structured_output: "json",
-        base_url: "ftp://x",
+        connection: "Work",
         model: 1n,
         provider: "azure",
         aaa: 2n,
@@ -374,7 +408,7 @@ describe("edge cases", () => {
       }).map(({ loc, type }) => [loc, type]),
     ).toEqual([
       [["model"], "string_type"],
-      [["base_url"], "value_error"],
+      [["connection"], "value_error"],
       [["structured_output"], "literal_error"],
       [["api"], "literal_error"],
       [["openai"], "value_error"],
@@ -402,11 +436,11 @@ describe("edge cases", () => {
   });
 
   test("value errors carry the validator's own message", () => {
-    const found = failure({ provider: "azure", base_url: "ftp://x" }).issues;
+    const found = failure({ connection: "Work" }).issues;
     expect(found).toHaveLength(1);
-    expect(found[0]!.loc).toEqual(["base_url"]);
+    expect(found[0]!.loc).toEqual(["connection"]);
     expect(found[0]!.type).toBe("value_error");
-    expect(found[0]!.error).toStartWith("base_url must");
+    expect(found[0]!.error).toStartWith("A connection name has");
     expect(found[0]!.msg).toBe(`Value error, ${found[0]!.error!}`);
   });
 
@@ -434,9 +468,9 @@ describe("edge cases", () => {
       openai: { max_output_tokens: 100n },
     });
     expect(JSON.parse(JSON.stringify(config))).toEqual({
+      connection: null,
       provider: "openai",
       model: "gpt-5.4",
-      baseUrl: null,
       structuredOutput: null,
       api: null,
     });

@@ -23,12 +23,11 @@ import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
 import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
+import { checkConnectionName, checkRequestedName } from "../connection_settings.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
   AuthError,
-  checkConnectionName,
-  checkRequestedName,
   ConnectionFault,
   type Credentials,
   isUsableConnection,

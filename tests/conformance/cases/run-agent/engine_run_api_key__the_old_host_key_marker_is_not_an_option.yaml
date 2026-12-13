@@ -14,6 +14,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: 'llm_config has unknown field(s) ["_host_key"] (allowed: anthropic, api, azure, base_url, deepseek, glm, glm-cn, google, minimax, minimax-cn, model, ollama, openai, openrouter, provider, qwen, qwen-cn, structured_output, vllm, xai)'
+    message: 'llm_config has unknown field(s) ["_host_key"] (allowed: anthropic, api, azure, connection, deepseek, glm, glm-cn, google, minimax, minimax-cn, model, ollama, openai, openrouter, provider, qwen, qwen-cn, structured_output, vllm, xai)'
   trace: []
   events: []

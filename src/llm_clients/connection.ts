@@ -48,7 +48,6 @@ import {
 import {
   ApiKeyCredentials,
   AuthError,
-  checkRequestedName,
   ConnectionFault,
   type ConnectionFaultCode,
   type Credentials,
@@ -77,7 +76,7 @@ import {
   validateBaseUrl,
   validateEndpoint,
 } from "./config.ts";
-import { validateHeaderName, validateOrganization } from "./connection_settings.ts";
+import { checkRequestedName, validateHeaderName, validateOrganization } from "./connection_settings.ts";
 import {
   defaultEndpoint,
   OLLAMA_ENDPOINT,
@@ -268,10 +267,7 @@ export class ConnectionSnapshot {
    *
    * `effective` maps agent paths to configs of yian values with their `provider` set (converting
    * host values is the host entry points' job). Every agent records its provider's connection from
-   * the snapshot; an `ollama` agent without a saved one records none. An `azure` agent with a saved
-   * login and no `base_url` gets the login's endpoint as its `base_url`; one whose `base_url` names
-   * another resource records the environment connection instead, since the saved key belongs to
-   * the saved resource.
+   * the snapshot; an `ollama` agent without a saved one records none.
    */
   bind(effective: Readonly<Record<string, Readonly<AgentConfig>>>): Record<string, AgentConfig> {
     return Object.fromEntries(Object.entries(effective).map(([path, config]) => [path, this.bindOne(config)]));
@@ -285,24 +281,11 @@ export class ConnectionSnapshot {
   }
 }
 
-/**
- * Record the provider's snapshot connection on one mutable config. An `azure` config may get its
- * `base_url` from the saved login.
- */
+/** Record the provider's snapshot connection on one mutable config. */
 function attach(snapshot: ConnectionSnapshot, config: AgentConfig): void {
   const provider = config["provider"];
   if (typeof provider !== "string" || !Object.hasOwn(snapshot.connections, provider)) return;
-  let connection = validateConnection(snapshot.connections[provider], provider);
-  if (provider === "azure" && connection.source === "store") {
-    const baseUrl = config["base_url"];
-    if (baseUrl === undefined || baseUrl === null) {
-      config["base_url"] = connection.endpoint;
-    } else if (!sameEndpoint("azure", baseUrl as string, connection.endpoint as string)) {
-      // The saved key belongs to its own resource; another one reads AZURE_OPENAI_API_KEY as before.
-      connection = structuredClone(ENVIRONMENT_CONNECTION);
-    }
-  }
-  config["_connection"] = connection;
+  config["_connection"] = validateConnection(snapshot.connections[provider], provider);
 }
 
 /** The JSON record of a connection selection, as `recordSelection` writes it into a run log. */
@@ -812,25 +795,13 @@ function setFields(config: LLMConfig): AgentConfig {
  * `config` holds yian values (ints as `bigint`, as YAML and run records give them); host configs go
  * through `fromHost` at the host entry points (`runFlow`, the factory). `config` is not mutated.
  *
- * Throws `RangeError` if a public field or the metadata is invalid, or an Azure `base_url` names
- * another resource than its saved login.
+ * Throws `RangeError` if a public field or the metadata is invalid.
  */
 export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LLMConfig, Connection | null] {
   const { _connection: metadata = null, ...raw } = config instanceof LLMConfig ? setFields(config) : config;
   const validated = new LLMConfig(raw);
   if (metadata === null) return [validated, null];
-  const connection = validateConnection(metadata, validated.provider);
-  if (
-    validated.provider === "azure" &&
-    validated.baseUrl !== null &&
-    connection.source === "store" &&
-    // `validateConnection` requires a saved Azure login to record its endpoint as a string.
-    !sameEndpoint("azure", validated.baseUrl, connection.endpoint as string)
-  ) {
-    // The saved key belongs to one resource; never send it to another.
-    throw new YianRangeError("llm_config.base_url names another Azure resource than its saved login");
-  }
-  return [validated, connection];
+  return [validated, validateConnection(metadata, validated.provider)];
 }
 
 /**
@@ -921,8 +892,7 @@ function blockErrorText(provider: string, issue: Issue): string {
  * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
  * entry points. An unset provider or model comes from the snapshot's defaults and saved models. A
  * config with a model and a pinned connection returns without reading the snapshot. Any other gets
- * its provider's connection as `ConnectionSnapshot.bind` attaches it, including an Azure login's
- * endpoint as `base_url`. The snapshot is `snapshot`, else one of `store` (default the store `env`
+ * its provider's connection as `ConnectionSnapshot.bind` attaches it. The snapshot is `snapshot`, else one of `store` (default the store `env`
  * names) and `env`, read then.
  *
  * With `recorded`, `config` is one a run bound: an Ollama one without a connection was bound to
@@ -1223,27 +1193,11 @@ function refusal({ variable, provider }: EnvConnectionVariable, env: Env, error:
 }
 
 /**
- * Refuse, before a run starts, an Azure config whose call would be refused for where it goes: on the
- * environment's `connection`, it needs `AZURE_OPENAI_ENDPOINT`, and a `base_url` naming the same resource
- * (`otherAzureResource`). With `given`, a host's models make the calls: the config then only needs either
- * one. Throws `RangeError` naming the variable.
+ * Refuse, before a run starts, an Azure config on the environment's `connection` without a valid
+ * `AZURE_OPENAI_ENDPOINT`. Throws `RangeError` naming the variable.
  */
-export function checkAzureResource(config: LLMConfig, connection: Connection | null, env: Env, given: boolean): void {
-  if (config.provider !== "azure" || connection?.source === "store" || (given && config.baseUrl !== null)) return;
-  const other = otherAzureResource(config.baseUrl, keyedEndpoint("azure", env));
-  if (other !== null) throw new YianRangeError(other);
-}
-
-/**
- * Return why an Azure call whose config sets `baseUrl` can't send the environment's key or token, which
- * belongs to the resource at `endpoint`; `null` when it can.
- */
-export function otherAzureResource(baseUrl: string | null, endpoint: string): string | null {
-  if (baseUrl === null || sameEndpoint("azure", baseUrl, endpoint)) return null;
-  return (
-    "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT, which the environment's key " +
-    "belongs to; set both to one resource, or save a connection for it with `yian connection add`"
-  );
+export function checkAzureResource(config: LLMConfig, connection: Connection | null, env: Env): void {
+  if (config.provider === "azure" && connection?.source !== "store") keyedEndpoint("azure", env);
 }
 
 /**

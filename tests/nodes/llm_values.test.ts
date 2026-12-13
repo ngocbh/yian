@@ -464,23 +464,13 @@ test("a call-time flow whole record may not set a credential field", () => {
   expect(message).toBe(`flow llm_config.api_key: ${CREDENTIAL}`);
 });
 
-test("a credential field value is refused even beside a literal azure provider", () => {
-  const layer = new ValueTemplate({ provider: "azure", base_url: "${input.url}" });
+test("a credential field is refused as a value, and as literal text an authored layer can't hold", () => {
   const resolved = { provider: "azure", base_url: "https://elsewhere.example" };
 
-  expect(refused(layer, resolved)).toBe(`${SUBJECT}.base_url: ${CREDENTIAL}`);
-});
-
-test("a literal base_url passes only beside a literal azure provider", () => {
-  const url = "https://res.openai.azure.com";
-  const resolved = { provider: "azure", base_url: url };
-  const literal = new ValueTemplate({ provider: "azure", base_url: url });
-  const fromValue = new ValueTemplate({ provider: "${input.p}", base_url: url });
-  const tagged = new ValueTemplate({ provider: new Binding("azure"), base_url: url });
-
-  expect(refused(literal, resolved)).toBeNull();
-  expect(refused(tagged, resolved)).toBeNull();
-  expect(refused(fromValue, resolved)!.startsWith(`${SUBJECT}: llm_config.base_url `)).toBe(true);
+  expect(refused(new ValueTemplate({ provider: "azure", base_url: "${input.url}" }), resolved)).toBe(
+    `${SUBJECT}.base_url: ${CREDENTIAL}`,
+  );
+  expect(refused(new ValueTemplate(resolved), resolved)).toStartWith(`${SUBJECT}: \`base_url\` was removed`);
 });
 
 test("a layer resolved from values may not set a recorded connection", () => {

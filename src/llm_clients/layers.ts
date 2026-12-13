@@ -21,7 +21,6 @@ import {
   removedFormError,
   RETIRED_LLM_CONFIG_KEYS,
   SUPPORTED_LLM_PROVIDERS,
-  validateBaseUrl,
 } from "./config.ts";
 import {
   type AgentConfig,
@@ -93,23 +92,13 @@ export function resolveAgentConfig(
  * agent's static path, unless `label`, the authored site of a synthesized agent's `llm_config`, is
  * given.
  *
- * Throws `RangeError` if the config has an invalid base_url, a bad field, or no concrete
- * provider/model.
+ * Throws `RangeError` if the config has a bad field, or no concrete provider/model.
  */
 export function requireConcreteSelection(
   config: Readonly<AgentConfig>,
   options: { path: string; label?: string | null },
 ): void {
   const subject = options.label || reprText(options.path);
-  if (has(config, "base_url")) {
-    if (own(config, "provider") !== "azure") {
-      throw new YianRangeError(
-        `effective LLM config for ${subject} has a base_url; only provider azure takes one, as its resource endpoint`,
-      );
-    }
-    // A recorded map is replayed on resume; check its URL before any node runs.
-    prefixed(subject, () => validateBaseUrl(config["base_url"]));
-  }
   // A retired key can only come from a map recorded before it retired; such a finished run still
   // replays, and resuming an unfinished one refuses it per agent.
   validateLayer(Object.fromEntries(Object.entries(config).filter(([key]) => !RETIRED_LLM_CONFIG_KEYS.has(key))));
@@ -167,16 +156,6 @@ function rejectDeepBlocks(config: Readonly<AgentConfig>): void {
     }
   }
   if (issues.length > 0) throw new ValidationError("LLMConfig", issues);
-}
-
-/** Run `check`, prefixing the message of a `RangeError` it throws with the config's subject. */
-function prefixed(subject: string, check: () => unknown): void {
-  try {
-    check();
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
-    throw new YianRangeError(`effective LLM config for ${subject}: ${error.message}`);
-  }
 }
 
 /** Whether the yian value `value` counts as set: empty strings, lists and records don't. */

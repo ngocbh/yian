@@ -33,7 +33,7 @@ import {
   OPTIONAL_API_KEY_PROVIDERS,
   PROVIDER_API_KEY_ENV,
 } from "../llm_clients/api_key_env.ts";
-import { checkConnectionName, isUsableConnection } from "../llm_clients/auth/common.ts";
+import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import {
   type AddedConnection,
   ApiKeyCredentials,
@@ -59,6 +59,7 @@ import {
   validateEndpoint,
 } from "../llm_clients/config.ts";
 import {
+  checkConnectionName,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -528,7 +529,7 @@ function overrideNote(env: CliIo["env"]): string {
 }
 
 /**
- * Refuse an Azure endpoint that a config's `base_url` could not name.
+ * Refuse an Azure endpoint no key may be sent to.
  *
  * @throws {AuthError} The endpoint is invalid.
  */

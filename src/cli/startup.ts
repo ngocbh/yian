@@ -12,7 +12,7 @@ import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync } from "node
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { knownCallTimeBaseUrls, knownCallTimeProviders } from "../compile/llm_cascade.ts";
+import { knownCallTimeProviders } from "../compile/llm_cascade.ts";
 import { copyGraph } from "../compile/model.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
@@ -385,8 +385,8 @@ export function defaultRunsDir(env: Env): string {
  * Snapshots the provider and model defaults and the connections once, resolves the `llm_config`
  * cascade as a fresh run would (`cliCfg` its outermost gap-fill layer, values read from `inputs`)
  * on a throwaway copy of the compiled flow, and binds each agent's connection as a fresh run would.
- * An agent whose config resolves only when it runs counts when its provider is already known, an
- * Azure one with the `base_url` its layers set; otherwise its key is checked at its model call.
+ * An agent whose config resolves only when it runs counts when its provider is already known;
+ * otherwise its key is checked at its model call.
  *
  * @param cliCfg The `--provider`/`--model` layer, possibly empty.
  * @param options.inputs The run's supplied inputs, before coercion; absent supplies none.
@@ -412,15 +412,8 @@ export function agentConnections(
   // A call-time agent whose provider no value can change needs its key as surely as a static
   // agent; finding out at its model call would waste the nodes before it.
   const known = knownCallTimeProviders(probe, runLlm.callTime, snapshot.defaults);
-  const baseUrls = knownCallTimeBaseUrls(probe, runLlm.callTime);
   const effective: Record<string, Record<string, unknown>> = { ...runLlm.effective };
-  for (const [path, provider] of known) {
-    if (!provider) continue;
-    effective[path] = { provider };
-    // A saved Azure key covers only its own resource, so the endpoint picks the key.
-    const baseUrl = baseUrls.get(path);
-    if (provider === "azure" && baseUrl !== undefined) effective[path]["base_url"] = baseUrl;
-  }
+  for (const [path, provider] of known) if (provider) effective[path] = { provider };
   const seen: [string, Connection | null][] = [];
   for (const config of Object.values(snapshot.bind(effective))) {
     const connection = (config["_connection"] as Connection | undefined) ?? null;
@@ -436,8 +429,7 @@ export function agentConnections(
  *
  * Each distinct agent connection (`agentConnections`) is checked once, by resolving what its calls
  * send (`connectionCredentials`): a saved login without a prompt, and the environment's once
- * `ensureEnvKey` asked for the key variable of a provider that has nothing set (`usedVariable`). An
- * Azure agent whose `base_url` names another resource than the saved login is on the environment's.
+ * `ensureEnvKey` asked for the key variable of a provider that has nothing set (`usedVariable`).
  * A prompted key is `set` in `context.env`.
  *
  * @param cliCfg The `--provider`/`--model` layer, possibly empty.

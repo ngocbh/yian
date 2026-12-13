@@ -37,7 +37,6 @@ import { type Scheduler, type Send, warn } from "../platform.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { fromHost } from "../typesys/values.ts";
-import { AZURE_AD_TOKEN_ENV, PROVIDER_API_KEY_ENV } from "./api_key_env.ts";
 import {
   ApiKeyCredentials,
   AuthError,
@@ -57,7 +56,6 @@ import {
   connectionsOption,
   connectionStore,
   keyIdentity,
-  otherAzureResource,
   resolveModelConfig,
 } from "./connection.ts";
 import { openaiIdHeaders } from "./connection_settings.ts";
@@ -101,8 +99,6 @@ interface Selection {
   block: JsonObject;
   /** The API `llm_config.api` names for Azure or a Chat Completions vendor, or `null` when unset. */
   api: ChatApi | null;
-  /** The Azure resource endpoint the config names, or `null`. */
-  baseUrl: string | null;
   /** The pinned connection, whose settings the calls also send; `null` for Ollama on the environment's. */
   connection: Connection | null;
   /** How the model's structured calls ask for their schema (`structured_output`). */
@@ -370,7 +366,6 @@ function selectModel(
     model: validated.model!,
     block: validated.blockFor(provider),
     api: validated.api,
-    baseUrl: validated.baseUrl,
     connection,
     structuredOutput: validated.structuredOutput ?? "native",
   };
@@ -386,22 +381,11 @@ interface Reading {
 
 /**
  * Return `selection` with what its calls send and where, read once, together (`connectionCredentials`).
- * A config's `base_url` only says which Azure resource it means: it never moves a key there.
  *
- * Rejects as `connectionCredentials` does, and with `ConnectionFault` if `base_url` names another Azure
- * resource than the environment's, whose key then goes to neither.
+ * Rejects as `connectionCredentials` does.
  */
 async function resolveAccess(selection: Selection, reading: Reading): Promise<Resolved> {
-  const { provider, baseUrl, connection } = selection;
-  const access = await connectionCredentials(connection, provider, reading);
-  // A saved connection's own resource was checked with the config.
-  const other = provider === "azure" ? otherAzureResource(baseUrl, access.endpoint) : null;
-  if (other !== null) {
-    const variable = access.adToken ? AZURE_AD_TOKEN_ENV : PROVIDER_API_KEY_ENV[provider];
-    const code = "provider.connection_changed";
-    throw new ConnectionFault({ code, connection: `env:${variable}`, provider, message: other });
-  }
-  return { ...selection, access };
+  return { ...selection, access: await connectionCredentials(selection.connection, selection.provider, reading) };
 }
 
 /**

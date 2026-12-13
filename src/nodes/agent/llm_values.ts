@@ -57,24 +57,15 @@ export const LLM_CONFIG_KEY = "__llm_config";
 export const CREDENTIAL_FROM_VALUE =
   "credentials and where they are sent come from a saved connection (`yian connection add NAME`) or the run's environment";
 
-/** Why `base_url` may not come from a value, even beside `provider: azure`. */
-export const BASE_URL_FROM_VALUE =
-  "base_url can't come from a value: it decides where the key is sent; write the Azure resource endpoint " +
-  "as literal text";
-
 /**
  * Return why a whole-record `llm_config` value whose type declares the fields `names` is refused
  * for a credential one, or `null`.
- *
- * No value may set a credential field, so a declared `base_url` is refused beside
- * `provider: azure` too.
  */
 export function declaredCredentialError(names: Iterable<string>): string | null {
-  // The provider is left out: whatever it is, the value can't set base_url.
   const credential = credentialFieldError(Object.fromEntries([...names].map((name) => [name, null])));
   if (credential === null) return null;
   const [field, message] = credential;
-  return `its type declares \`${field}\`; ${field === "base_url" ? `llm_config.${BASE_URL_FROM_VALUE}` : message}`;
+  return `its type declares \`${field}\`; ${message}`;
 }
 
 /**
@@ -389,10 +380,8 @@ export function resolveLayer(
  *
  * `_connection` is internal to recorded runs. A credential field (`api_key`, `base_url`,
  * `organization`, `project`, `headers`) that a value set, as the whole record, a whole block or
- * the field itself, is refused whatever it resolved beside, since the same value may have set the
- * provider too. A credential field written as a literal key is checked as an authored layer is,
- * against the layer's literal keys only: `base_url` passes only beside a literal
- * `provider: azure`.
+ * the field itself, is refused at that field. One written as a literal key is refused as an authored
+ * layer's is.
  *
  * @param written The layer as written: a layer (record, `ValueTemplate`, `Binding` or `null`), or
  *   its part of a `splitLayers` binding.

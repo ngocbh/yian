@@ -4,9 +4,15 @@ import { current } from "../../defaults.ts";
 import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
-import { ENV_CONNECTION_VARIABLES, OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
+import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
 import { isProvider, SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
-import { validateHeaderName, validateHeaders, validateOrganization } from "../connection_settings.ts";
+import {
+  checkConnectionName,
+  checkRequestedName,
+  validateHeaderName,
+  validateHeaders,
+  validateOrganization,
+} from "../connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
 
 /**
@@ -268,43 +274,8 @@ function checkSettings(
   }
 }
 
-// A saved connection's name; `env:` names are the environment's key connections.
-const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 // A saved connection's id: random, minted when it is added.
 const CONNECTION_ID = /^c_[0-9a-f]{32}$/;
-
-/**
- * Return `name` if it can name a saved connection: 1 to 32 lowercase letters, digits and hyphens,
- * starting and ending with a letter or digit. Throws `RangeError` otherwise, never echoing the
- * name; one starting with `env:`, the environment's key connections, gets its own message.
- */
-export function checkConnectionName(name: unknown): string {
-  if (typeof name === "string" && CONNECTION_NAME.test(name)) return name;
-  if (typeof name === "string" && name.startsWith("env:")) {
-    throw new YianRangeError("Connection names starting with env: are reserved for environment keys");
-  }
-  throw new YianRangeError(
-    "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit",
-  );
-}
-
-// The variables an `env:` connection can name.
-const ENV_VARIABLES: ReadonlySet<string> = new Set(ENV_CONNECTION_VARIABLES.map((each) => each.variable));
-
-/**
- * Return `name` if a run can request a connection by it: a saved connection's name
- * (`checkConnectionName`), or `env:` and a variable an environment connection is read from
- * (`ENV_CONNECTION_VARIABLES`). Throws `RangeError` otherwise, never echoing the name.
- */
-export function checkRequestedName(name: unknown): string {
-  if (typeof name === "string" && name.startsWith("env:")) {
-    if (ENV_VARIABLES.has(name.slice("env:".length))) return name;
-    throw new YianRangeError(
-      "An env: connection names a provider key variable, AZURE_OPENAI_AD_TOKEN, OLLAMA_BASE_URL or VLLM_BASE_URL",
-    );
-  }
-  return checkConnectionName(name);
-}
 
 /** The code of a connection fault: the connection a run uses is gone, or is another one now. */
 export type ConnectionFaultCode = "provider.connection_missing" | "provider.connection_changed";

@@ -9,7 +9,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: 'node ''agent'': llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another provider''s endpoint variable (such as OPENAI_BASE_URL) in the run''s environment'
+      message: 'node ''agent'': llm_config: `base_url` was removed: an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)'
       frames:
       - label: flow.yaml
         range: [4, 59, 4, 93]

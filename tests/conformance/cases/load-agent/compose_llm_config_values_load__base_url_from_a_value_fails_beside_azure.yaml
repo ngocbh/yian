@@ -23,7 +23,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: 'node ''a'': llm_config.base_url can''t come from a value: it decides where the key is sent; write the Azure resource endpoint as literal text'
+      message: 'node ''a'': llm_config: `base_url` was removed: an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)'
       frames:
       - label: flow.yaml
         range: [18, 17, 18, 27]

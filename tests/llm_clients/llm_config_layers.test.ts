@@ -100,7 +100,7 @@ test("a stray default model is named", () => {
 
 test.each([
   ["_host_key", true, 'unknown field(s) ["_host_key"]'],
-  ["base_url", "https://example.test/v1", "only provider azure takes one"],
+  ["base_url", "https://example.test/v1", "`base_url` was removed"],
   ["api_key", "sk-x", "llm_config.api_key is not accepted"],
 ])("a credential field or the old host key marker is rejected: %s", (field, value, message) => {
   expect(rangeError(() => resolve({ provider: "openai", model: "m", [field]: value }))).toContain(message);
@@ -144,9 +144,6 @@ describe("edge cases", () => {
   test("the exact messages", () => {
     expect(rangeError(() => requireConcreteSelection({ provider: "openai" }, { path: "agent" }))).toBe(
       'effective LLM config for \'agent\' lacks concrete fields: ["model"]',
-    );
-    expect(rangeError(() => requireConcreteSelection({ provider: "azure", model: "m", base_url: "http://x" }, { path: "agent" }))).toBe(
-      "effective LLM config for 'agent': base_url must use https; http is allowed only for localhost, 127.0.0.1, and ::1",
     );
   });
 

@@ -17,6 +17,7 @@ import { isRecord } from "../typesys/index.ts";
 import type { StructuredOutput } from "../llm/events.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { fromHost as hostValue } from "../typesys/values.ts";
+import { checkRequestedName } from "./connection_settings.ts";
 import { CHAT_APIS, type ChatApi, PROVIDER_BASE_URL, sendsToResponses, takesApi } from "./endpoints.ts";
 import { blockSchema, checkBlock, choices, type Issue, PROVIDER_BLOCKS, ValidationError } from "./provider_blocks.ts";
 
@@ -91,9 +92,9 @@ const PROVIDER_CHOICES = `Input should be ${choices(SUPPORTED_LLM_PROVIDERS)}`;
 
 /** Every top-level `llm_config` key, spelled as authored. */
 export const LLM_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  "connection",
   "provider",
   "model",
-  "base_url",
   "structured_output",
   "api",
   ...SUPPORTED_LLM_PROVIDERS,
@@ -174,7 +175,7 @@ export function retiredKeyError(config: unknown): string | null {
 }
 
 /**
- * Return `value` unchanged if it is an allowed `llm_config.base_url`.
+ * Return `value` unchanged if it is an allowed base URL, such as an Azure connection's endpoint.
  *
  * The check runs on the exact string the client will use: it must be a lowercase `https://` URL
  * (`http://` only for exactly `localhost`, `127.0.0.1`, or `[::1]`) of a host, an optional port
@@ -335,8 +336,8 @@ function readApi(value: unknown, provider: LLMProvider | null, issues: Issue[]):
  *
  * `new LLMConfig(data)` validates a plain record and throws `ValidationError` (title "LLMConfig")
  * on any problem. A field given `null` or `undefined` is unset. Every field is optional: an unset
- * `provider`/`model` comes from `YIAN_DEFAULT_PROVIDER`/`YIAN_DEFAULT_MODEL`, then the default
- * connection (`yian connection`); with neither, building the model fails, since no provider or model is built in.
+ * `provider`/`model` comes from the connection; with no connection to take it from, building the model
+ * fails, since no provider or model is built in.
  * Only the block named by the selected provider is sent. An unknown key is refused, so a mistyped
  * `llm_config:` key is loud at load time, and a retired key (`temperature`, `anthropic_effort`,
  * ...) fails with its new form (see `retiredKeyError`). Validation errors never hold an input
@@ -344,21 +345,16 @@ function readApi(value: unknown, provider: LLMProvider | null, issues: Issue[]):
  * any depth (an unknown key or block field, a `metadata` name). Instances are frozen.
  *
  * No credential goes in an `llm_config`: the key, organization, project and headers come from the
- * provider's saved login or its environment variables, and `api_key`, `organization`, `project` and
- * `headers` are refused with what to do instead (`credentialFieldError`).
+ * connection, as its endpoint does, and `api_key`, `organization`, `project`, `headers` and `base_url`
+ * are refused with what to do instead (`credentialFieldError`).
  *
  * Fields (keys of `data`):
- * - `provider`: one of `SUPPORTED_LLM_PROVIDERS`. Unset takes `YIAN_DEFAULT_PROVIDER`, else the
- *   saved default provider.
- * - `model`: provider-specific model id. Unset takes that provider's default:
- *   `YIAN_DEFAULT_MODEL` for the default provider, else its saved model.
- * - `base_url`: the Azure OpenAI resource endpoint, such as `https://<resource>.openai.azure.com/`:
- *   which resource the config means, and so which of its connections a call uses; unset, its
- *   connection's. Only `provider: "azure"` in the same config takes it. It must
- *   pass `validateBaseUrl`: a lowercase `https://` URL without credentials, query, or fragment
- *   (`http://` only for exactly `localhost`, `127.0.0.1` and `[::1]`), checked and stored as
- *   written, at most `YIAN_MAX_BASE_URL_CHARS` characters (default 2048). It appears in `dump()`
- *   when set.
+ * - `connection`: the name of the connection its calls use: a saved one's, or `env:` and a provider's
+ *   variable (`checkRequestedName`). Unset takes the provider's default connection, else the overall
+ *   default. It appears in `dump()` when set.
+ * - `provider`: one of `SUPPORTED_LLM_PROVIDERS`. Unset takes the connection's.
+ * - `model`: provider-specific model id. Unset takes the connection's model, else
+ *   `YIAN_DEFAULT_MODEL`.
  * - `structured_output`: how an agent with a declared output asks for it: `"native"` (the route's
  *   structured output, a tool or a JSON-schema format; unset means this) or `"prompt"` (the schema
  *   as an instruction in the prompt, for a model that can't call tools). It appears in `dump()`
@@ -377,9 +373,9 @@ function readApi(value: unknown, provider: LLMProvider | null, issues: Issue[]):
  * `{provider: "anthropic", model: "claude-sonnet-4-5"}`.
  */
 export class LLMConfig {
+  readonly connection: string | null;
   readonly provider: LLMProvider | null;
   readonly model: string | null;
-  readonly baseUrl: string | null;
   readonly structuredOutput: StructuredOutput | null;
   readonly api: ChatApi | null;
   // Private, so JSON.stringify, inspect and spreads never show the blocks.
@@ -418,7 +414,7 @@ export class LLMConfig {
       issues.push({ loc: ["provider"], type: "literal_error", msg: PROVIDER_CHOICES });
     }
     const model = text("model");
-    const baseUrl = text("base_url", validateBaseUrl);
+    const connection = text("connection", checkRequestedName);
     const structured = own(data, "structured_output");
     const structuredOutput = structured === "native" || structured === "prompt" ? structured : null;
     if (structured !== null && structured !== undefined && structuredOutput === null) {
@@ -446,9 +442,9 @@ export class LLMConfig {
     }
     if (issues.length > 0) throw new ValidationError("LLMConfig", issues);
 
+    this.connection = connection;
     this.provider = provider;
     this.model = model;
-    this.baseUrl = baseUrl;
     this.structuredOutput = structuredOutput;
     this.api = api;
     this.#blocks = blocks;
@@ -483,13 +479,13 @@ export class LLMConfig {
   /**
    * Return the config as a fresh record.
    *
-   * `provider` and `model` are always there (`null` when unset); `base_url`, `structured_output`
+   * `provider` and `model` are always there (`null` when unset); `connection`, `structured_output`
    * and `api` only when set; then each set block by its authored name, in
    * `SUPPORTED_LLM_PROVIDERS` order.
    */
   dump(): JsonObject {
     const dumped: JsonObject = { provider: this.provider, model: this.model };
-    if (this.baseUrl !== null) dumped["base_url"] = this.baseUrl;
+    if (this.connection !== null) dumped["connection"] = this.connection;
     if (this.structuredOutput !== null) dumped["structured_output"] = this.structuredOutput;
     if (this.api !== null) dumped["api"] = this.api;
     for (const [key, block] of this.#blocks) dumped[key] = structuredClone(block);
@@ -523,8 +519,8 @@ export function azureResourceEndpoint(url: string): string {
   return stripTrailingSlashes(base);
 }
 
-// What no `llm_config` takes: credentials, and where they are sent. Each message starts with
-// `llm_config.`: the AGENT load check swaps that for its own prefix.
+// What no `llm_config` takes: credentials, and where they are sent. The AGENT load check swaps a
+// leading `llm_config` for its own prefix.
 const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
   [
     "api_key",
@@ -533,8 +529,7 @@ const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
   ],
   [
     "base_url",
-    "llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another " +
-      "provider's endpoint variable (such as OPENAI_BASE_URL) in the run's environment",
+    "`base_url` was removed: an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)",
   ],
   [
     "organization",
@@ -553,8 +548,7 @@ const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
  *
  * The fields are `api_key`, `base_url`, `organization`, `project` and `headers`, whichever layer
  * sets them. A field counts whatever its value, `null`, `undefined` or inherited too: a caller that
- * passes one means a key yian would not use, so it must hear so. A `base_url` beside
- * `provider: azure` is allowed: it is the Azure resource endpoint. A non-record has no such field.
+ * passes one means a key yian would not use, so it must hear so. A non-record has no such field.
  * The message never echoes a value.
  */
 export function credentialFieldError(config: unknown): readonly [field: string, message: string] | null {
@@ -583,8 +577,7 @@ export function credentialFieldValues(config: unknown): string[] {
 
 /** Return the names of `config`'s fields that `credentialFieldError` refuses, in the order it does. */
 function credentialFields(config: object): string[] {
-  const azure = own(config as Data, "provider") === "azure";
-  return [...CREDENTIAL_FIELDS.keys()].filter((field) => field in config && !(azure && field === "base_url"));
+  return [...CREDENTIAL_FIELDS.keys()].filter((field) => field in config);
 }
 
 /** Return a provider block record without its unset fields; any other value unchanged. */
@@ -605,10 +598,12 @@ function unsetDropped(key: string, value: unknown): unknown {
  * `specific`'s set fields win, `base` fills the rest, and a value inside a field (e.g.
  * `thinking: {...}`) is replaced whole. A block that is not a record is kept over the other
  * layer's block, whichever layer sets it (the `specific` one when both do), so it reaches
- * validation instead of being hidden. Every other key, `_connection` included, is replaced whole,
- * with one exception: when `specific` sets `provider` to another one than `base`'s and sets no
- * `model`, `base`'s `model` is dropped, since it was chosen for that other provider; a `model` in a
- * `base` with no `provider` is kept. So a cascade is merged from its innermost layer over the
+ * validation instead of being hidden. Every other key is replaced whole, with two exceptions, since
+ * a connection, its provider and its model belong together:
+ * - when `specific` sets `connection`, `base`'s `provider` and `model` are dropped;
+ * - when `specific` sets `provider` to another one than `base`'s, `base`'s `connection` and `model`
+ *   are dropped; beside a `base` with no `provider` they are kept.
+ * What `specific` sets itself always stays. So a cascade is merged from its innermost layer over the
  * merge of the layers outside it. Block records in the result are new; other values are shared
  * with the inputs.
  *
@@ -636,9 +631,13 @@ export function mergeLlmConfig(
       out.set(key, unsetDropped(key, value));
     }
   }
-  const provider = specific["provider"];
-  const changed = provider !== null && provider !== undefined && !isSet(specific["model"]);
-  if (changed && isSet(base["provider"]) && base["provider"] !== provider) out.delete("model");
+  const { provider } = specific;
+  const dropped = isSet(specific["connection"])
+    ? ["provider", "model"]
+    : isSet(provider) && isSet(base["provider"]) && base["provider"] !== provider
+      ? ["connection", "model"]
+      : [];
+  for (const key of dropped) if (!isSet(specific[key])) out.delete(key);
   return Object.fromEntries(out);
 }
 

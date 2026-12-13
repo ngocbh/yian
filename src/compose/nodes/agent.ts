@@ -28,7 +28,6 @@ import { evalBinding, Verbatim } from "../../expr/template.ts";
 import { credentialFieldError, LLMConfig, responsesBlockError } from "../../llm_clients/config.ts";
 import { locatedBlockProblems, PROVIDER_BLOCKS, ValidationError } from "../../llm_clients/provider_blocks.ts";
 import {
-  BASE_URL_FROM_VALUE,
   declaredCredentialError,
   isValue,
   LLM_CONFIG_KEY,
@@ -305,11 +304,10 @@ function declaredFields(typ: Type): Set<string> {
 /**
  * Check an `llm_config` layer holding values, and split off its literal `inherit`.
  *
- * Fields that only the host sets may not appear, from a value or not, and a whole-record type may
- * not declare them; `base_url` beside a literal `provider: azure` must itself be literal.
- * `inherit` must be a literal boolean. The literal top-level fields are checked as `LLMConfig`
- * fields, the literal parts of a provider block holding values against that block, and a literal
- * provider and model against the block (`checkResponsesBlock`).
+ * Credential fields (`credentialFieldError`) may not appear, from a value or not, and a
+ * whole-record type may not declare them. `inherit` must be a literal boolean. The literal top-level
+ * fields are checked as `LLMConfig` fields, the literal parts of a provider block holding values
+ * against that block, and a literal provider and model against the block (`checkResponsesBlock`).
  *
  * @param cfg The layer, or the whole-record value.
  * @param prefix Message prefix naming the layer.
@@ -369,9 +367,6 @@ export function checkLlmConfigValue(
   if (credential !== null) {
     const [field, message] = credential;
     throw diagnostics.error(credentialMessage(prefix, message), { range: at(field) });
-  }
-  if (Object.hasOwn(tree, "base_url") && holdsValue(tree["base_url"])) {
-    throw diagnostics.error(`${prefix}.${BASE_URL_FROM_VALUE}`, { range: at("base_url") });
   }
   checkLiteralFields(literal, prefix, sourceRange, diagnostics, at);
   for (const [key, block] of Object.entries(tree)) {
@@ -463,9 +458,8 @@ function checkLiteralFields(
  *   default); elsewhere it is an unknown field.
  * @returns The layer without `inherit`, then `inherit`.
  * @throws LoadError, located at the offending field when its range is known, when the layer is not
- *   a mapping, sets a non-boolean `inherit`, sets a credential field (`api_key`, `organization`,
- *   `project`, `headers`, or `base_url` other than beside `provider: azure`), violates
- *   `LLMConfig`, or writes a block its model can't take (`checkResponsesBlock`).
+ *   a mapping, sets a non-boolean `inherit`, sets a credential field (`credentialFieldError`),
+ *   violates `LLMConfig`, or writes a block its model can't take (`checkResponsesBlock`).
  */
 export function validateLlmConfig(
   cfg: unknown,

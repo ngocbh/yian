@@ -145,8 +145,6 @@ interface Built {
   credential: Record<string, string>;
   provider: string;
   model: string;
-  /** Whether the route ties what it replays to the connection, by its id. */
-  account: boolean;
   /** The `onWarning` texts; defaults to none. */
   warnings?: string[];
 }
@@ -203,13 +201,12 @@ const SAVED_SETTINGS: Login = {
 
 /** The built expectation of an OpenAI API-key route sending `key`. */
 function openaiKey(key: string): Built {
-  return { credential: { authorization: `Bearer ${key}` }, ...OPENAI, account: true };
+  return { credential: { authorization: `Bearer ${key}` }, ...OPENAI };
 }
 
 const SUBSCRIBED: Built = {
   credential: { authorization: `Bearer ${ACCESS}`, "chatgpt-account-id": ACCOUNT },
   ...OPENAI,
-  account: true,
 };
 
 /** The unknown-model warning for `model` on `provider`. */
@@ -217,18 +214,15 @@ function unknownModel(provider: string, model: string): string {
   return `Model '${model}' is not in the known model list for provider '${provider}'. Continuing anyway.`;
 }
 
-/**
- * The built expectation of a route sending `credential`: without an account unless `account`, and
- * with the unknown-model warning when `warns`.
- */
+/** The built expectation of a route sending `credential`, with the unknown-model warning when `warns`. */
 function sends(
   provider: string,
   model: string,
   credential: Record<string, string>,
-  options: { account?: boolean; warns?: boolean } = {},
+  options: { warns?: boolean } = {},
 ): Built {
-  const { account = false, warns = false } = options;
-  return { credential, provider, model, account, warnings: warns ? [unknownModel(provider, model)] : [] };
+  const { warns = false } = options;
+  return { credential, provider, model, warnings: warns ? [unknownModel(provider, model)] : [] };
 }
 
 const XAI = { provider: "xai", model: "grok-4" };
@@ -315,7 +309,7 @@ const googKey = (key: string) => ({ "x-goog-api-key": key });
 
 /** The built expectation of the Anthropic route sending `key`. */
 function anthropicKey(key: string): Built {
-  return sends("anthropic", "claude-sonnet-4-5", xApiKey(key), { account: true });
+  return sends("anthropic", "claude-sonnet-4-5", xApiKey(key));
 }
 
 const CASES: Case[] = [
@@ -806,21 +800,21 @@ const CASES: Case[] = [
     config: { provider: "openrouter", model: "openai/gpt-5-codex" },
     env: { OPENROUTER_API_KEY: ENV_KEY },
     golden: "openai_responses/openrouter_codex",
-    expect: sends("openrouter", "openai/gpt-5-codex", bearer(ENV_KEY), { account: true }),
+    expect: sends("openrouter", "openai/gpt-5-codex", bearer(ENV_KEY)),
   },
   {
     name: "vllm name-routed my-codex-finetune, keyless",
     config: { provider: "vllm", model: "my-codex-finetune" },
     env: {},
     golden: "openai_responses/vllm_codex",
-    expect: sends("vllm", "my-codex-finetune", bearer("EMPTY"), { account: true }),
+    expect: sends("vllm", "my-codex-finetune", bearer("EMPTY")),
   },
   {
     name: "azure name-routed gpt-5-codex, AZURE_OPENAI_API_KEY",
     config: { ...AZURE, model: "gpt-5-codex" },
     env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/azure_codex",
-    expect: sends("azure", "gpt-5-codex", apiKey(ENV_KEY), { account: true }),
+    expect: sends("azure", "gpt-5-codex", apiKey(ENV_KEY)),
   },
   {
     name: "azure name-routed gpt-5-codex, AD token",
@@ -828,7 +822,7 @@ const CASES: Case[] = [
     env: { ...AZURE_ENV, AZURE_OPENAI_AD_TOKEN: AD_TOKEN },
     golden: "openai_responses/azure_codex",
     edit: { headers: { "api-key": null, authorization: "<redacted>" } },
-    expect: sends("azure", "gpt-5-codex", bearer(AD_TOKEN), { account: true }),
+    expect: sends("azure", "gpt-5-codex", bearer(AD_TOKEN)),
   },
   {
     name: "xai key missing",
@@ -1297,9 +1291,9 @@ describe("chatModelFromConfig", () => {
       replay.assertDone();
       expect(model.provider).toBe(expected.provider);
       expect(model.model).toBe(expected.model);
-      const { account = null } = model.protocol as { account?: string | null };
+      const { account } = model.protocol as { account?: string | null };
       const { id } = resolveModelConfig(config, { env: bound })["_connection"] as Connection;
-      expect(account).toBe(expected.account ? id : null);
+      expect(account).toBe(id);
       expect(warnings).toEqual(expected.warnings ?? []);
       const sent = replay.requests[0]!.headers;
       for (const [name, value] of Object.entries(expected.credential)) expect(sent.get(name)).toBe(value);

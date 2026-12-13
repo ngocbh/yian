@@ -185,7 +185,7 @@ function vendorModel(provider: string, resolved: Resolved, wiring: Wiring): Rout
   const { onReplayDegraded } = wiring;
   const protocol = responses
     ? new OpenAIResponses({ model, provider, account: connection.id, onReplayDegraded })
-    : new OpenAIChat({ model, provider, block, onReplayDegraded });
+    : new OpenAIChat({ model, provider, account: connection.id, block, onReplayDegraded });
   return routeModel(route, protocol, wiring);
 }
 
@@ -222,7 +222,7 @@ function azureModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const { onReplayDegraded } = wiring;
   const protocol = responses
     ? new OpenAIResponses({ model, provider: "azure", account: connection.id, onReplayDegraded })
-    : new OpenAIChat({ model, provider: "azure", block, onReplayDegraded });
+    : new OpenAIChat({ model, provider: "azure", account: connection.id, block, onReplayDegraded });
   return routeModel(route, protocol, wiring);
 }
 
@@ -280,6 +280,7 @@ function googleModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const protocol = new Gemini({
     model: id,
     provider: "google",
+    account: resolved.connection.id,
     block: resolved.block,
     onReplayDegraded: wiring.onReplayDegraded,
   });
@@ -301,6 +302,7 @@ function ollamaModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const protocol = new OllamaChat({
     model: resolved.model,
     provider: "ollama",
+    account: resolved.connection.id,
     block: resolved.block,
     onReplayDegraded: wiring.onReplayDegraded,
   });

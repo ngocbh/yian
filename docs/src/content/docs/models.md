@@ -254,6 +254,10 @@ and needs `VLLM_API_KEY` only when its server was started with a key. Beside tha
 must use `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. For a server that takes no key,
 leave the key unset. A saved login keeps the address it was saved with.
 
+Some models served by vLLM, such as Mistral's and Gemma's, refuse two user messages in a row, so
+yian sends vLLM user messages in a row as one, with a blank line between them. They also refuse a
+user message right after a tool's result, as when you send one while a tool runs.
+
 ## ChatGPT subscription
 
 `provider: openai` can run on a ChatGPT subscription instead of a billed API key. Sign in with a

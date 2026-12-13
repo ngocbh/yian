@@ -2,13 +2,14 @@
  * The OpenAI Chat Completions wire format (`POST /chat/completions`), spoken by Azure OpenAI and
  * the OpenAI-compatible vendors (xAI, DeepSeek, Qwen, GLM, MiniMax, OpenRouter, vLLM).
  *
- * Each message becomes a chat message: system and user text, an assistant message's text and
- * tool calls, and one `tool` message per tool result. Every call streams. The vendors differ in
- * a few request rules, which `ChatOptions` holds per route: DeepSeek gets earlier reasoning back
- * as `reasoning_content`, MiniMax's reasoning models get `reasoning_split`, some models refuse a
- * named tool choice, and most Azure deployments refuse `parallel_tool_calls`. A user message's
- * author is folded into its first and last texts as the author wrapper, and its inline JPEG, PNG,
- * GIF or WebP image is sent as an `image_url` part holding a data URL.
+ * Each message becomes a chat message: system and user text, an assistant message's text and tool
+ * calls, and one `tool` message per tool result. Every call streams. The vendors differ in a few
+ * request rules, which `ChatOptions` holds per route: DeepSeek gets earlier reasoning back as
+ * `reasoning_content`, MiniMax's reasoning models get `reasoning_split`, some models refuse a named
+ * tool choice, most Azure deployments refuse `parallel_tool_calls`, and vLLM gets user messages in
+ * a row as one. A user message's author is folded into its first and last texts as the author
+ * wrapper, and its inline JPEG, PNG, GIF or WebP image is sent as an `image_url` part holding a
+ * data URL.
  *
  * Replies stream text, reasoning and tool calls as deltas; a refusal is collected into one part.
  * A call without an id, or with one an earlier call took, gets `yian_call_<n>`. The finish is
@@ -42,7 +43,7 @@ import {
   copyJson,
   isPlainObject,
   MediaPart,
-  type Message,
+  Message,
   NamedTool,
   type OutputFormat,
   type Part,
@@ -139,6 +140,8 @@ export interface ChatOptions {
   readonly namedToolChoice: boolean;
   /** Send `parallel_tool_calls` when the request sets it. */
   readonly sendParallelToolCalls: boolean;
+  /** Send user messages in a row as one (`joinUserMessages`). */
+  readonly joinUserMessages: boolean;
 }
 
 /**
@@ -147,7 +150,7 @@ export interface ChatOptions {
  * Only DeepSeek echoes reasoning, for any model. MiniMax's reasoning models get
  * `reasoning_split`. A named tool choice is sent unless the model's profile (`modelProfile`),
  * read by model name only, refuses it; Azure always sends it. Azure sends `parallel_tool_calls` only for a
- * deployment named `gpt-4o`.
+ * deployment named `gpt-4o`. Only vLLM gets user messages in a row as one.
  *
  * @param provider The route's provider name.
  * @param model The model name (the deployment name on Azure).
@@ -162,6 +165,9 @@ export function chatOptions(provider: string, model: string): ChatOptions {
     // LangChain's Azure client disables `parallel_tool_calls` for every deployment but `gpt-4o`;
     // kept so today's requests stay the same.
     sendParallelToolCalls: !azure || model === "gpt-4o",
+    // Joining them elsewhere could make a cache that counts whole messages miss the first one, and
+    // no other provider is known to refuse two in a row.
+    joinUserMessages: provider === "vllm",
   });
 }
 
@@ -451,16 +457,16 @@ export class OpenAIChat implements SseProtocol {
     const requireReasoning = this.options.echoReasoningContent && request.tools.length > 0;
     checkMedia(PROTOCOL, request.messages);
     const rendered: JsonObject[] = [];
-    for (const message of request.messages) {
-      // Folded inline, so a one-text message still goes as a string.
-      const shown = withAuthorWrapper(message, { inline: true });
-      if (shown.role === "system" || shown.role === "user") {
-        const item = inputMessage(shown);
+    // Folded inline, so a one-text message still goes as a string.
+    const shown = request.messages.map((message) => withAuthorWrapper(message, { inline: true }));
+    for (const message of this.options.joinUserMessages ? joinUserMessages(shown) : shown) {
+      if (message.role === "system" || message.role === "user") {
+        const item = inputMessage(message);
         if (item !== null) rendered.push(item);
-      } else if (shown.role === "assistant") {
-        rendered.push(this.#assistant(shown, requireReasoning));
+      } else if (message.role === "assistant") {
+        rendered.push(this.#assistant(message, requireReasoning));
       } else {
-        for (const part of shown.parts) {
+        for (const part of message.parts) {
           if (!(part instanceof ToolResultPart)) throw new YianTypeError(wrongPart(PROTOCOL, part, message.role));
           // Chat Completions has no error flag; the error text is the content.
           rendered.push({ role: "tool", tool_call_id: part.callId, content: part.content });
@@ -700,6 +706,34 @@ function usageOf(usage: JsonValue | undefined, provider: string): Usage | null {
 /** Render a tool call with its arguments text. */
 function toolCall(part: ToolCallPart, args: string): JsonObject {
   return { type: "function", id: part.id, function: { name: part.name, arguments: args } };
+}
+
+/**
+ * Return `messages` with each run of user messages joined into one, a blank line between two texts.
+ * System, user and tool messages with no parts send nothing, so they are left out and end no run.
+ *
+ * vLLM renders a model's own chat template, and some, such as Mistral's and Gemma's, refuse two user
+ * messages in a row. The texts become one because those templates print a message's parts with
+ * nothing between them. Mistral's own library and Ollama's server join user messages the same way.
+ */
+function joinUserMessages(messages: readonly Message[]): Message[] {
+  const joined: Message[] = [];
+  for (const message of messages) {
+    if (message.parts.length === 0 && message.role !== "assistant") continue;
+    const before = joined.at(-1);
+    if (message.role !== "user" || before?.role !== "user") {
+      joined.push(message);
+      continue;
+    }
+    const last = before.parts.at(-1);
+    const [first, ...rest] = message.parts;
+    const parts =
+      last instanceof TextPart && first instanceof TextPart
+        ? [...before.parts.slice(0, -1), new TextPart(`${last.text}\n\n${first.text}`), ...rest]
+        : [...before.parts, ...message.parts];
+    joined[joined.length - 1] = new Message({ role: "user", parts });
+  }
+  return joined;
 }
 
 /**

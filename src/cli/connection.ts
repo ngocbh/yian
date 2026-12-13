@@ -1076,6 +1076,19 @@ function afterChange(store: ConnectionStore, io: CliIo): ConnectionStore {
 }
 
 /**
+ * Return what `read` returns once a change is made. An `AuthError` it throws is rethrown after `done`, what
+ * the change did, so a store that can't be read again doesn't hide it.
+ */
+function onceDone<T>(done: string, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    if (error instanceof AuthError) throw new AuthError(`${done}, but then: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
  * Return the name of the connection a run on `provider` uses: its saved default, else the
  * environment's, `env:` and a variable; null for none.
  */
@@ -1610,22 +1623,13 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     const sources = checkLogin(provider, options, ctx);
     const store = commandStore(o, ctx);
     const makeDefault = o["default"] === true;
-    const document = (added: AddedConnection) => {
-      let state: StoreState;
-      try {
-        state = afterChange(store, io).read();
-      } catch (error) {
-        if (!(error instanceof AuthError)) throw error;
-        throw new AuthError(`Connection '${name}' is saved, but then: ${error.message}`);
-      }
-      return {
-        connection: connectionDocument(added.connection),
-        replaced: added.replaced !== null,
-        kept_id: added.keptId,
-        key_changed: added.keyChanged,
-        ...defaultsDocument(state),
-      };
-    };
+    const document = (added: AddedConnection) => ({
+      connection: connectionDocument(added.connection),
+      replaced: added.replaced !== null,
+      kept_id: added.keptId,
+      key_changed: added.keyChanged,
+      ...onceDone(`Connection '${name}' is saved`, () => defaultsDocument(afterChange(store, io).read())),
+    });
     if (events) return signInLines(store, name, options.model, { ...ctx, io }, { makeDefault, saved: document });
     const added = await saveLogin(store, name, provider, options, sources, makeDefault, ctx);
     if (json) return printJson(document(added), io.stdout);
@@ -1709,6 +1713,7 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
     if (name === undefined) {
       const { removed, signIns, said } = await removeAll(store, "connections");
       if (json) return printJson({ ok: true, removed, unfinished_sign_ins: BigInt(signIns) }, io.stdout);
+      await io.stdout.write(forTerminal(said, io.stdout));
       let runs = "";
       const now = afterChange(store, io);
       // Runs read this file only where the environment says it is.
@@ -1720,18 +1725,20 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
         if (typeof start === "string") runs = start;
         else if (names !== "") runs = `Runs now use the keys in your environment: ${names}\n`;
       }
-      await io.stdout.write(forTerminal(said + runs, io.stdout));
+      await io.stdout.write(forTerminal(runs, io.stdout));
       return;
     }
     const { connection, ...was } = await store.remove(name);
     const { provider } = connection;
     if (json) {
       const cleared = { default: was.default, provider_default: was.providerDefault ? provider : null };
-      const provider_uses = canUseOn(provider, afterChange(store, io), io.env);
+      const uses = () => canUseOn(provider, afterChange(store, io), io.env);
+      const provider_uses = onceDone(`Connection '${name}' is removed`, uses);
       return printJson({ ok: true, cleared, provider_uses }, io.stdout);
     }
+    await io.stdout.write(`Removed connection ${name}\n`);
     const runs = runsNow(store, io, connectionCommands(o), connection, { removed: true, showDefault: was.default });
-    await io.stdout.write(forTerminal(`Removed connection ${name}\n${runs}`, io.stdout));
+    await io.stdout.write(forTerminal(runs, io.stdout));
   });
 }
 

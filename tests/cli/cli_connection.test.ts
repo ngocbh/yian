@@ -4410,6 +4410,41 @@ describe("connection remove", () => {
     expect(out).not.toContain("env:");
   });
 
+  test("a store that can't be read again after the removal doesn't hide the removal", async () => {
+    const { path, store, call } = await threeConnections({ XAI_API_KEY: "k" });
+    const openai = { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "m" };
+    const [rename, unlink] = [fs.renameSync, fs.unlinkSync];
+    const problem = `Credential storage at ${path} is malformed; `;
+    // Damaged as soon as the command has changed it, or made again damaged once deleted.
+    const damage = async (...argv: string[]) => {
+      const spies = [
+        spyOn(fs, "renameSync").mockImplementation((...args) => {
+          rename(...args);
+          if (args[1] === path) writeFileSync(path, "{");
+        }),
+        spyOn(fs, "unlinkSync").mockImplementation((target) => {
+          unlink(target);
+          if (target === path) writeFileSync(path, "{", { mode: 0o600 });
+        }),
+      ];
+      try {
+        return await call(...argv);
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+        rmSync(path);
+        await store.add("work", openai);
+      }
+    };
+    const text = await damage("remove", "work");
+    expect([text.code, text.out]).toEqual([1, "Removed connection work\n"]);
+    expect(text.err).toStartWith(problem);
+    const { error } = JSON.parse((await damage("remove", "work", "--json")).out);
+    expect(error.message).toStartWith(`Connection 'work' is removed, but then: ${problem}`);
+    const all = await damage("remove", "--all");
+    expect([all.code, all.out]).toEqual([1, `Removed the saved connections in ${path}\n`]);
+    expect(all.err).toStartWith(problem);
+  });
+
   test("takes either a NAME or --all", async () => {
     const { path, call } = await threeConnections();
     const before = readFileSync(path);

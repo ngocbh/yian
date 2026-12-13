@@ -459,6 +459,22 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       return connectionDefault;
     },
   },
+  "connection rename": {
+    spec: {
+      name: "connection rename",
+      summary: "Rename a saved connection. It keeps its id, so a run that uses it can go on.",
+      positionals: [
+        { name: "from", help: "The connection to rename." },
+        { name: "to", help: "Its new name: lowercase letters, digits and hyphens." },
+      ],
+      hidesExtra: true,
+      options: [AUTH_FILE_OPTION],
+    },
+    load: async () => {
+      const { connectionRename } = await import("./connection.ts");
+      return connectionRename;
+    },
+  },
   check: {
     spec: {
       name: "check",
@@ -743,7 +759,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
 /** The groups by name, each with its one-line summary. */
 export const GROUPS: Readonly<Record<string, string>> = {
   config: "Check an llm_config layer, or set the default embedding model.",
-  connection: "Add, list, choose the default among, or remove named provider logins.",
+  connection: "Add, list, rename, choose the default among, or remove named provider logins.",
   memory: "List the memories flows keep, and show or change one.",
   skills: "Check skill directories.",
 };

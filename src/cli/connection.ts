@@ -2,8 +2,8 @@
  * Saved connections and signing in to them, `llm_config` checks, the default embedding model, the
  * provider list, and model listings.
  *
- * `connectionAdd`, `connectionList`, `connectionRemove` and `connectionDefault` (`yian connection`) work
- * on the store at `--auth-file`, `$YIAN_AUTH_FILE` or the default path, and so does `auth`, whose
+ * `connectionAdd`, `connectionList`, `connectionRemove`, `connectionDefault` and `connectionRename`
+ * (`yian connection`) work on the store at `--auth-file`, `$YIAN_AUTH_FILE` or the default path, and so does `auth`, whose
  * logins are the connections named after their providers. Both sign in through `saveLogin`, which
  * checks a login in a temporary store before it is saved. With `--json` each prints one
  * `yian.cli.v1` document, and an OpenAI device sign-in JSON lines.
@@ -97,6 +97,8 @@ import {
 
 const KINDS: Readonly<Record<string, string>> = { api_key: "api-key", subscription: "subscription", none: "none" };
 const CANCELLED = "Authentication cancelled; the previous login is unchanged";
+/** What a stopped edit of the store prints: its wait for the store's lock ended, so it wrote nothing. */
+const EDIT_CANCELLED = "Cancelled; nothing was changed";
 const SETTINGS_NEED_API_KEY = "--organization, --project and --header apply to API-key authentication";
 /** The message for an unknown top-level `llm_config` key, which never names the key. */
 export const EXTRA_FIELD = `llm_config has an extra field; the fields are ${[...LLM_CONFIG_KEYS].sort(compareCodeUnits).join(", ")}`;
@@ -1146,7 +1148,7 @@ function usePhrase(name: string | null, env: CliIo["env"]): string {
  * Return the lines, two at most, that say which connection runs use after a change of the connection
  * `name` of `provider`, as a run started now reads the store and the environment:
  *
- * - those on `provider`, when it isn't `name`;
+ * - those on `provider`, when it isn't `name`, unless it was only `renamed`, which changes none of them;
  * - those that name no provider, when they fail or have no connection, or else with `showDefault`.
  *
  * They offer one command at most, which puts right all they say.
@@ -1156,7 +1158,11 @@ function runsNow(
   io: CliIo,
   commands: Commands,
   { name, provider }: { name: string; provider: string },
-  { removed = false, showDefault = true }: { removed?: boolean; showDefault?: boolean } = {},
+  { removed = false, renamed = false, showDefault = true }: {
+    removed?: boolean;
+    renamed?: boolean;
+    showDefault?: boolean;
+  } = {},
 ): string {
   const { env } = io;
   const now = afterChange(store, io);
@@ -1166,7 +1172,7 @@ function runsNow(
   const snapshot = runStart(now, env);
   if (typeof snapshot === "string") return snapshot;
   const used = usedOn(provider, state, env);
-  const unused = !removed && used !== name;
+  const unused = !removed && !renamed && used !== name;
   // Told that `name` isn't used, the user needs no default that works.
   const shown = showDefault && !unused;
   const variable = ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION"].find((each) => env(each));
@@ -1369,16 +1375,17 @@ function commandStore(o: ParsedArgs["options"], { io, signal }: SetupContext): C
  * An `AuthError` is printed on stderr, or with `json` on stdout as a document whose error code is
  * `code`, an `error` event line with `events`.
  *
- * @returns 0; 1 when `work` fails or is stopped; 130, printing nothing, when a `json` command is
- *   stopped.
+ * @returns 0; 1 when `work` fails, or is stopped, which prints `cancelled`; 130, printing nothing, when a
+ *   `json` command is stopped.
  */
 async function guarded(
   io: CliIo,
   deps: AuthDeps,
-  { json, code, events = false, names }: {
+  { json, code, events = false, cancelled = CANCELLED, names }: {
     json: boolean;
     code: string;
     events?: boolean;
+    cancelled?: string;
     names?: readonly NodeJS.Signals[] | undefined;
   },
   work: (ctx: SetupContext) => Promise<void>,
@@ -1394,7 +1401,7 @@ async function guarded(
   } catch (error) {
     if (stop.signal.aborted) {
       if (json) return 130;
-      await io.stderr.write(`${CANCELLED}\n`);
+      await io.stderr.write(`${cancelled}\n`);
       return 1;
     }
     if (!(error instanceof AuthError)) throw error;
@@ -1718,7 +1725,7 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
   const name = command.args["name"] as string | undefined;
   const json = o["json"] === true;
   if ((name === undefined) !== (o["all"] === true)) throw new UsageError("Give either NAME or --all");
-  return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
+  return guarded(io, deps, { json, code: "connection.failed", cancelled: EDIT_CANCELLED }, async (ctx) => {
     const store = commandStore(o, ctx);
     if (name === undefined) {
       const { removed, signIns, said } = await removeAll(store, "connections");
@@ -1760,12 +1767,29 @@ export async function connectionDefault(command: ParsedArgs, io: CliIo, deps: Au
   const o = command.options;
   const name = command.args["name"] as string;
   const providerOnly = o["provider-only"] === true;
-  return guarded(io, deps, { json: false, code: "connection.failed" }, async (ctx) => {
+  return guarded(io, deps, { json: false, code: "connection.failed", cancelled: EDIT_CANCELLED }, async (ctx) => {
     const store = commandStore(o, ctx);
     const connection = await store.setDefault(name, { providerOnly });
     const said = providerOnly ? `Default ${connection.provider} connection: ${name}\n` : "";
     const runs = runsNow(store, io, connectionCommands(o), connection, { showDefault: !providerOnly });
     await io.stdout.write(forTerminal(said + runs, io.stdout));
+  });
+}
+
+/**
+ * Rename the saved connection FROM to TO, with the defaults that name it, and say when a variable that
+ * names the default doesn't anymore. Its id stays, so a run that uses it goes on.
+ */
+export async function connectionRename(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
+  const o = command.options;
+  const [from, to] = [command.args["from"] as string, command.args["to"] as string];
+  return guarded(io, deps, { json: false, code: "connection.failed", cancelled: EDIT_CANCELLED }, async (ctx) => {
+    const store = commandStore(o, ctx);
+    const connection = await store.rename(from, to);
+    await io.stdout.write(`Renamed connection ${from} to ${to}; it keeps its id, so unfinished runs on it can go on\n`);
+    const showDefault = afterChange(store, io).read().default === to;
+    const runs = runsNow(store, io, connectionCommands(o), connection, { renamed: true, showDefault });
+    await io.stdout.write(forTerminal(runs, io.stdout));
   });
 }
 

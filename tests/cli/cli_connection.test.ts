@@ -4512,6 +4512,103 @@ describe("connection default", () => {
   });
 });
 
+describe("connection rename", () => {
+  test("gives a connection another name, keeping its id, secret and settings, and moves its defaults", async () => {
+    const { path, store, call } = await threeConnections();
+    const before = JSON.parse(readFileSync(path, "utf8"));
+    expect(await call("rename", "me", "home")).toEqual({
+      code: 0,
+      out: "Renamed connection me to home; it keeps its id, so unfinished runs on it can go on\nDefault connection: home\n",
+      err: "",
+    });
+    const { me, ...rest } = before.connections;
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      version: 2,
+      connections: { ...rest, home: me },
+      default: "home",
+      provider_defaults: { openai: "home", anthropic: "claude" },
+    });
+    expect(store.get("me")).toBeNull();
+    // Not the default, so there is nothing to say of runs.
+    expect((await call("rename", "work", "old")).out).toBe(
+      "Renamed connection work to old; it keeps its id, so unfinished runs on it can go on\n",
+    );
+    expect((await call("rename", "claude", "anthropic")).out).toBe(
+      "Renamed connection claude to anthropic; it keeps its id, so unfinished runs on it can go on\n",
+    );
+  });
+
+  test("says when a variable that names a default no longer does", async () => {
+    const { env, call } = await threeConnections({ YIAN_DEFAULT_CONNECTION: "me" });
+    const renamed = (from: string, to: string) =>
+      `Renamed connection ${from} to ${to}; it keeps its id, so unfinished runs on it can go on\n`;
+    expect((await call("rename", "me", "home")).out).toBe(
+      `${renamed("me", "home")}YIAN_DEFAULT_CONNECTION names a connection runs can't use now, so runs that name no ` +
+        "provider fail; change or unset it\n",
+    );
+    env["YIAN_DEFAULT_CONNECTION"] = "claude";
+    expect((await call("rename", "home", "me")).out).toBe(
+      `${renamed("home", "me")}YIAN_DEFAULT_CONNECTION overrides the saved default 'me', so runs that name no ` +
+        "provider use 'claude'\n",
+    );
+    env["YIAN_DEFAULT_CONNECTION"] = "home";
+    expect((await call("rename", "me", "home")).out).toBe(`${renamed("me", "home")}Default connection: home\n`);
+  });
+
+  test.each<[string, string, string]>([
+    ["none", "other", "There is no connection 'none'; run `yian connection list` to list them"],
+    ["work", "claude", "There is already a connection 'claude'; remove it or pick another name"],
+    ["work", "work", "The connection 'work' already has that name"],
+    ["env:OPENAI_API_KEY", "other", "Connection names starting with env: are reserved for environment keys"],
+    ["work", "env:OPENAI_API_KEY", "Connection names starting with env: are reserved for environment keys"],
+    ["work", PASTED, expect.stringMatching(/^A connection name has 1 to 32 lowercase letters/) as unknown as string],
+    [PASTED, "other", expect.stringMatching(/^A connection name has 1 to 32 lowercase letters/) as unknown as string],
+  ])("refuses %s to %s, and changes nothing", async (from, to, message) => {
+    const { path, call } = await threeConnections();
+    const before = readFileSync(path, "utf8");
+    const result = await call("rename", from, to);
+    expect([result.code, result.out, result.err.trimEnd()]).toEqual([1, "", message]);
+    expect(result.err).not.toContain(PASTED);
+    expect(readFileSync(path, "utf8")).toBe(before);
+  });
+
+  test("an extra argument, which may be a pasted key, is refused without being shown", async () => {
+    const { call } = await threeConnections();
+    const result = await call("rename", "work", "old", PASTED);
+    expect(result).toMatchObject({ code: 2, out: "" });
+    expect(result.err).not.toContain(PASTED);
+  });
+
+  test("a stop while another command holds the store changes nothing", async () => {
+    const { path, env } = await threeConnections();
+    const before = readFileSync(path, "utf8");
+    const lock = lockFile(`${path}.lock`, { private: true });
+    const signals = new EventEmitter();
+    const renaming = connection(["rename", "me", "home"], fakeIo({ env }), { signals });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    signals.emit("SIGTERM");
+    expect(await renaming).toEqual({ code: 1, out: "", err: "Cancelled; nothing was changed\n" });
+    lock.release();
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(signals.eventNames()).toEqual([]);
+  });
+
+  test("a token refreshed while its connection is renamed is saved under the new name", async () => {
+    const { store, call } = await threeConnections();
+    const tokens = (accessToken: string, expiresAt: number) =>
+      new OAuthCredentials({ accessToken, refreshToken: `${accessToken}-refresh`, expiresAt, accountId: "private-acct" });
+    await store.add("me", { provider: "openai", credentials: tokens("old", 1), model: "gpt-b" });
+    const { id } = store.get("me")!;
+    const refresh = async () => {
+      expect((await call("rename", "me", "home")).code).toBe(0);
+      return tokens("new", 4102444800);
+    };
+    await store.credentials(id, { name: "me", refresh });
+    expect(store.getById(id)!.name).toBe("home");
+    expect(((await savedSecret(store, "home")) as OAuthCredentials).accessToken).toBe("new");
+  });
+});
+
 describe("what yian connection says runs use", () => {
   const PROVIDERS = { a: "vllm", b: "vllm", c: "openrouter", d: "openrouter" } as const;
   const VARIABLES = { vllm: "VLLM_API_KEY", openrouter: "OPENROUTER_API_KEY" } as const;
@@ -4573,7 +4670,7 @@ describe("what yian connection says runs use", () => {
     const gone = on(provider) === "none" || on(provider).startsWith("env:");
     if (verb === "remove" && gone) expect(out).toContain(`Runs on ${provider} now `);
     // One or two short lines after what was done, one command among them.
-    const lines = out.trimEnd().split("\n").filter((line) => !/^(Using|Saved|Removed|It replaces|The key or|Default \S+ connection)/.test(line));
+    const lines = out.trimEnd().split("\n").filter((line) => !/^(Using|Saved|Removed|Renamed|It replaces|The key or|Default \S+ connection)/.test(line));
     expect(lines.length).toBeLessThanOrEqual(2);
     if (verb === "add") expect(lines.length).toBeGreaterThan(0);
     expect(lines.join("\n").match(/`/g)?.length ?? 0).toBeLessThanOrEqual(2);
@@ -4614,7 +4711,9 @@ describe("what yian connection says runs use", () => {
               ["remove", name],
               ["default", name],
               ["default", name, "--provider-only"],
-            ][pick(5)]!;
+              // The other name of its provider.
+              ["rename", name, { a: "b", b: "a", c: "d", d: "c" }[name]!],
+            ][pick(6)]!;
             const { code, out } = await connection(argv, fakeIo({ env: c.env }), c.deps);
             // A name that isn't saved.
             if (code !== 0) continue;

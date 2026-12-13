@@ -29,6 +29,7 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
+import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { type listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
@@ -43,13 +44,16 @@ import {
   chatText,
   chatTool,
   namingRequest,
+  responsesText,
   serving,
   textReply,
   withFetch,
 } from "../helpers/run_state_fixtures.ts";
+import { anthropicStream, textBlock, toolUse } from "../helpers/anthropic_stub.ts";
 import { childAlive, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
-import { CTRL_C, ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
+import { type StubProvider, stubProvider } from "../helpers/stub_provider.ts";
+import { CTRL_C, DOWN, ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const TIMEOUT = 20_000;
 
@@ -2066,3 +2070,105 @@ test(
   },
   TIMEOUT,
 );
+
+describe("a connection /provider adds during a chat, its calls over HTTP", () => {
+  let a: StubProvider;
+  let b: StubProvider;
+  afterEach(() => Promise.all([a.close(), b.close()]));
+
+  /**
+   * `yian chat --connection a` on the real model access: `a` is anthropic's, on the stub `a`, and a new
+   * connection's endpoint comes from `variable`, set to `url`.
+   */
+  async function chatOnA(variable: string, url: string) {
+    const environment = (name: string) => (name === variable ? url : homeOnly(name));
+    const store = new ConnectionStore(null, { env: environment });
+    const credentials = new ApiKeyCredentials("key-of-a");
+    await store.add("a", { provider: "anthropic", credentials, model: "claude-opus-5-5", endpoint: a.url });
+    const { io, stdin, stdout, screen } = chatIo({ tty: true, environment });
+    const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, {
+      options: { connection: "a" },
+      deps: { models: undefined },
+    });
+    let seen = 0;
+    /** Type `line` once the screen asks `prompt`, after the one before. */
+    const type = async (prompt: string, line: string) => {
+      await until(() => screen().includes(prompt, seen));
+      seen = screen().length;
+      stdin.write(line);
+    };
+    return { chatting, store, type, stdout };
+  }
+
+  test(
+    "one of a provider that had no login when the chat started serves the next reply",
+    async () => {
+      a = await stubProvider(["claude-opus-5-5"], () => anthropicStream("end_turn", textBlock("from a")));
+      b = await stubProvider(["gpt-5"], () => responsesText("from b").join(""));
+      const { chatting, store, type, stdout } = await chatOnA("OPENAI_BASE_URL", `${b.url}/v1`);
+      await type("You:", `hello${ENTER}`);
+      await until(() => stdout().includes("from a"));
+      await type("You:", `/provider${ENTER}`);
+      await type("Number (Enter for none):", `1${ENTER}`);
+      await type("OpenAI authentication method:", DOWN + ENTER);
+      await type("openai API key:", `key-of-b${ENTER}`);
+      await type("Number (Enter for none):", `1${ENTER}`);
+      const before = a.calls.length;
+      await type("You:", `again${ENTER}`);
+      await until(() => stdout().includes("from b"));
+      await type("You:", `/exit${ENTER}`);
+      const { code, log } = await chatting;
+      expect(code).toBe(0);
+      expect(store.get("openai")).toMatchObject({ provider: "openai", endpoint: `${b.url}/v1`, model: "gpt-5" });
+      expect(a.calls.slice(before)).toEqual([]);
+      expect(b.calls.map(({ path, auth, body }) => [path, auth, body?.["model"]])).toEqual([
+        ["/v1/models", "Bearer key-of-b", undefined],
+        ["/v1/responses", "Bearer key-of-b", "gpt-5"],
+      ]);
+      expect(readFileSync(log, "utf8")).not.toContain("key-of-b");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "another one of the provider of --connection serves the next reply and the flows started after it",
+    async () => {
+      const say = "id: say\nname: say\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n";
+      writeFileSync(join(root, "say.yaml"), say);
+      a = await stubProvider(["claude-opus-5-5"], () => anthropicStream("end_turn", textBlock("from a")));
+      const script = [
+        anthropicStream("tool_use", toolUse("c1", "flows_start", { flow: "say.yaml", inputs: {} })),
+        anthropicStream("tool_use", toolUse("c2", "flows_wait", { run: "r1", seconds: 30 })),
+      ];
+      // The flow's own agent has no tools, nor has the call that names the chat.
+      b = await stubProvider(["claude-opus-5-5", "claude-sonnet-5-5"], ({ body }) =>
+        (body["tools"] === undefined ? undefined : script.shift()) ?? anthropicStream("end_turn", textBlock("from b")),
+      );
+      const { chatting, store, type, stdout } = await chatOnA("ANTHROPIC_BASE_URL", b.url);
+      await type("You:", `/provider${ENTER}`);
+      await type("Number (Enter for none):", `${SUPPORTED_LLM_PROVIDERS.indexOf("anthropic") + 1}${ENTER}`);
+      // `a`, then the choice to add one.
+      await type("Number (Enter for none):", `2${ENTER}`);
+      await type("Name for the new connection", `b${ENTER}`);
+      await type("anthropic API key:", `key-of-b${ENTER}`);
+      await type("Number (Enter for none):", `2${ENTER}`);
+      await type("You:", `run say${ENTER}`);
+      await type("Run say.yaml", ENTER);
+      await until(() => stdout().includes("from b"));
+      await type("You:", `/exit${ENTER}`);
+      expect((await chatting).code).toBe(0);
+      expect(store.get("b")).toMatchObject({ provider: "anthropic", endpoint: b.url, model: "claude-sonnet-5-5" });
+      expect(a.calls).toEqual([]);
+      const [listing, ...replies] = b.calls;
+      expect([listing!.path, listing!.auth]).toEqual(["/v1/models", "key-of-b"]);
+      // The assistant's three steps and the flow's agent; the chat's name may come after.
+      expect(replies.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(replies.map(({ path, auth, body }) => `${path} ${auth} ${body!["model"]}`))).toEqual(
+        new Set(["/v1/messages key-of-b claude-sonnet-5-5"]),
+      );
+      const child = readdirSync(join(home, ".yian", "runs")).find((name) => name.endsWith("-r1"))!;
+      expect(inspectRun(join(home, ".yian", "runs", child, "log.jsonl")).status).toBe("succeeded");
+    },
+    TIMEOUT,
+  );
+});

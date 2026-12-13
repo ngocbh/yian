@@ -1967,6 +1967,7 @@ describe("toolSchemaFault", () => {
         list: { type: "array", prefixItems: [{ type: "string" }], items: false, contains: {}, minContains: 0, maxContains: 2, minItems: 0, maxItems: 9.0, uniqueItems: true, unevaluatedItems: false },
         record: { type: "object", patternProperties: { "^x-": { type: "string" } }, additionalProperties: { type: "integer" }, propertyNames: { maxLength: 3 }, minProperties: 0, maxProperties: 2, required: ["x-a"], dependentRequired: { "x-a": ["x-b"] }, dependentSchemas: { "x-a": {} }, unevaluatedProperties: false },
         either: { anyOf: [{ const: "a" }, { enum: ["b", null, 1] }], oneOf: [true], allOf: [{ not: { type: "null" } }], if: {}, then: {}, else: {}, deprecated: true, readOnly: false, writeOnly: false },
+        depends: { dependencies: { a: ["b", "c"], b: { type: "object", required: ["c"] }, c: true, d: [] }, $vocabulary: { "https://example.com/v": false }, $recursiveRef: "#", $recursiveAnchor: "_A-b.9", $dynamicAnchor: "d" },
         tree: { $ref: "#/$defs/node" },
         named: { $ref: "#leaf" },
         itself: { $ref: "#" },
@@ -1983,8 +1984,8 @@ describe("toolSchemaFault", () => {
     ["a ref to a place no keyword names", holding({ $ref: "#/components/schemas/Pet" }, { components: { schemas: { Pet: { type: "string" } } } })],
     ["a ref to another document, which only its host can read", holding({ $ref: "https://example.com/pet.json#/none" })],
     ["a ref within a schema with an id of its own", holding({ $id: "inner.json", $defs: { x: {} }, items: { $ref: "#/$defs/x" } })],
-    ["a tuple and a bound as an older draft it names writes them", holding({ type: "array", items: [{ type: "string" }], additionalItems: false, minimum: 1, exclusiveMinimum: true }, DRAFT_07)],
-    ["an anchor as an older draft writes it", holding({ $ref: "#leaf" }, { ...DRAFT_07, definitions: { x: { $id: "#leaf" } } })],
+    ["an older draft's name, in the forms 2020-12 shares with it", holding({ type: "array", items: { $ref: "#/definitions/x" }, additionalItems: false }, { ...DRAFT_07, definitions: { x: { exclusiveMinimum: 1, dependencies: { a: ["b"] } } } })],
+    ["an empty fragment as its id, which changes nothing", holding({ $id: "inner.json", $defs: { x: {} }, items: { $id: "#", items: { $ref: "#" } } })],
   ])("takes a schema with %s", (_label, schema) => {
     expect(toolSchemaFault(schema)).toBeNull();
   });
@@ -2027,15 +2028,36 @@ describe("toolSchemaFault", () => {
     ["maxLength", 1.5, "1.5"],
     ["uniqueItems", "true", '"true"'],
     ["$ref", 1, "1"],
+    ["$recursiveRef", true, "true"],
+    ["$anchor", "a b", '"a b"'],
+    ["$anchor", "", '""'],
+    ["$dynamicAnchor", "9a", '"9a"'],
+    ["$recursiveAnchor", true, "true"],
+    ["$id", "x#y", '"x#y"'],
+    ["$vocabulary", { v: 1 }, '{"v":1}'],
+    ["$vocabulary", true, "true"],
+    ["dependencies", ["a"], '["a"]'],
+    ["dependencies", { a: ["b"], c: ["d", "d"] }, '{"a":["b"],"c":["d","d"]}'],
+    ["dependencies", { a: [1] }, '{"a":[1]}'],
   ])("refuses a nested %s of %j", (key, value, shown) => {
     const place = key === "properties" && shown === '"string"' ? "a.properties.b" : key === "prefixItems" ? "a.prefixItems.0" : `a.${key}`;
     expect(toolSchemaFault(holding({ [key]: value }))).toBe(`its input schema isn't valid JSON Schema: properties.${place} is ${shown}`);
   });
 
-  test("refuses the two shapes of an older draft in a schema that names none, or names 2020-12", () => {
-    for (const rest of [{}, { $schema: "https://json-schema.org/draft/2020-12/schema#" }] as JsonObject[]) {
+  test("refuses an older draft's own forms, whichever draft the schema names, as Anthropic does", () => {
+    const named = { definitions: { x: { $id: "#leaf" } } };
+    for (const rest of [{}, DRAFT_07, { $schema: "https://json-schema.org/draft/2020-12/schema#" }] as JsonObject[]) {
       expect(toolSchemaFault(holding({ items: [{}] }, rest))).toContain("properties.a.items is [{}]");
+      expect(toolSchemaFault(holding({ minimum: 1, exclusiveMinimum: true }, rest))).toContain("properties.a.exclusiveMinimum is true");
+      expect(toolSchemaFault(holding({ $ref: "#leaf" }, { ...rest, ...named }))).toContain('definitions.x.$id is "#leaf"');
     }
+  });
+
+  test("reads the schemas among a `dependencies`' lists of names", () => {
+    const dependencies = { a: ["b"], c: { properties: { d: { type: "nope" } } } };
+    expect(toolSchemaFault(holding({ dependencies }))).toContain('properties.a.dependencies.c.properties.d.type is "nope"');
+    expect(toolSchemaFault(holding({ dependencies: { a: ["b"], c: 1 } }))).toContain("properties.a.dependencies.c is 1");
+    expect(toolSchemaFault(holding({ dependencies: { a: { $ref: "#/none" } } }))).toContain("points to nothing");
   });
 
   test.each<[string, JsonObject]>([

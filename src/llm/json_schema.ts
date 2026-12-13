@@ -532,9 +532,13 @@ type KeywordForm =
   | "schema"
   | "schemas"
   | "named schemas"
+  | "named schemas or names"
   | "type"
   | "text"
+  | "id"
+  | "anchor"
   | "flag"
+  | "named flags"
   | "list"
   | "names"
   | "named names"
@@ -543,16 +547,20 @@ type KeywordForm =
   | "count";
 
 /**
- * The keywords of draft 2020-12 by what its meta-schema says they hold. `const` and `default` hold
- * any value; `dependencies`, which 2020-12 split in two, and any other key aren't checked.
+ * The keywords of draft 2020-12 by what its meta-schema says they hold, those it only keeps from
+ * older drafts included. `const` and `default` hold any value, and no other key is checked.
  */
 const KEYWORDS: ReadonlyMap<string, KeywordForm> = new Map(
   Object.entries({
     schema: ["additionalProperties", "contains", "contentSchema", "else", "if", "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties"],
     schemas: ["allOf", "anyOf", "oneOf", "prefixItems"],
     "named schemas": ["$defs", "definitions", "dependentSchemas", "patternProperties", "properties"],
+    "named schemas or names": ["dependencies"],
     type: ["type"],
-    text: ["$anchor", "$comment", "$dynamicAnchor", "$dynamicRef", "$id", "$ref", "$schema", "contentEncoding", "contentMediaType", "description", "format", "pattern", "title"],
+    id: ["$id"],
+    anchor: ["$anchor", "$dynamicAnchor", "$recursiveAnchor"],
+    "named flags": ["$vocabulary"],
+    text: ["$comment", "$dynamicRef", "$recursiveRef", "$ref", "$schema", "contentEncoding", "contentMediaType", "description", "format", "pattern", "title"],
     flag: ["deprecated", "readOnly", "uniqueItems", "writeOnly"],
     list: ["enum", "examples"],
     names: ["required"],
@@ -577,9 +585,13 @@ const HAS_FORM: Readonly<Record<KeywordForm, (value: unknown) => boolean>> = {
   schema: isSchema,
   schemas: (value) => Array.isArray(value) && value.length > 0,
   "named schemas": isPlainObject,
+  "named schemas or names": (value) => isPlainObject(value) && Object.values(value).every((each) => !Array.isArray(each) || isNames(each)),
   type: (value) => TYPE_NAMES.has(value) || (isSetOf(value, (item) => TYPE_NAMES.has(item)) && value.length > 0),
   text: (value) => typeof value === "string",
+  id: (value) => typeof value === "string" && /^[^#]*#?$/.test(value),
+  anchor: (value) => typeof value === "string" && /^[A-Za-z_][-A-Za-z0-9._]*$/.test(value),
   flag: (value) => typeof value === "boolean",
+  "named flags": (value) => isPlainObject(value) && Object.values(value).every((each) => typeof each === "boolean"),
   list: Array.isArray,
   names: isNames,
   "named names": (value) => isPlainObject(value) && Object.values(value).every(isNames),
@@ -594,9 +606,6 @@ const REFUSED_AT_ROOT = ["oneOf", "anyOf", "allOf", "enum", "not"];
 /** The names Anthropic takes for a top-level property of a tool's schema. */
 const PROPERTY_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
-/** How draft 2020-12 is named by a schema's `$schema`. */
-const DRAFT_2020_12 = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/;
-
 /**
  * Return why a provider refuses `schema` as a tool's parameters, or `null` when none is known to:
  * for a schema another program wrote, whose tool would fail every request that offers it. The text
@@ -607,8 +616,8 @@ const DRAFT_2020_12 = /^https?:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/;
  *
  * - the root has no `oneOf`, `anyOf`, `allOf`, `enum` or `not`;
  * - each top-level property's name is 1 to 64 letters, digits, `_`, `.` and `-`;
- * - each keyword holds what draft 2020-12's meta-schema says (`KEYWORDS`). In a schema whose
- *   `$schema` names another draft, `items` may also be a list, and an exclusive bound a flag;
+ * - each keyword holds what draft 2020-12's meta-schema says (`KEYWORDS`), whichever draft the
+ *   schema names, as Anthropic checks it;
  * - a `$ref` within the schema (`#...`) names a schema in it.
  *
  * It is checked by hand, never compiled or run: a validator builds code from a schema, and a
@@ -622,8 +631,6 @@ export function toolSchemaFault(schema: JsonObject): string | null {
   if (named !== undefined) {
     return `its input schema has the property ${shownPart(named)}, whose name isn't 1 to 64 of A-Z a-z 0-9 _ . -`;
   }
-  const draft = schema["$schema"];
-  const older = typeof draft === "string" && !DRAFT_2020_12.test(draft);
   const anchors = new Set<string>();
   const refs: { ref: string; base: JsonObject }[] = [];
   // A subschema with the place it is at, and the nearest schema around it with an id of its own,
@@ -642,14 +649,12 @@ export function toolSchemaFault(schema: JsonObject): string | null {
       const push = (entries: [string, JsonValue][]) => {
         for (const [name, child] of entries.reverse()) stack.push({ node: child, at: `${place}.${name}`, base });
       };
-      if (older && key === "items" && Array.isArray(value)) push(Object.entries(value));
-      else if (older && key.startsWith("exclusive") && typeof value === "boolean") continue;
-      else if (!HAS_FORM[form](value)) return notASchema(place, value);
-      else if (form === "schema") stack.push({ node: value, at: place, base });
+      if (!HAS_FORM[form](value)) return notASchema(place, value);
+      if (form === "schema") stack.push({ node: value, at: place, base });
       else if (form === "schemas" || form === "named schemas") push(Object.entries(value as JsonObject));
+      else if (form === "named schemas or names") push(Object.entries(value as JsonObject).filter(([, each]) => !Array.isArray(each)));
       else if (key === "$ref" && (value as string).startsWith("#")) refs.push({ ref: value as string, base });
       else if (key === "$anchor" || key === "$dynamicAnchor") anchors.add(`#${value as string}`);
-      else if (key === "$id" && (value as string).startsWith("#")) anchors.add(value as string);
     }
   }
   const lost = refs.find(({ ref, base }) => !anchors.has(ref) && !isSchema(pointedTo(ref, base)) && !isSchema(pointedTo(ref, schema)));

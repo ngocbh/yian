@@ -25,7 +25,8 @@
  *   `BackgroundOptions`, `BackgroundEnd` and `YieldInfo` (`tools/background`); `FunctionTool` and
  *   `tool` (`tools/function_tools`); `PermanentToolError`,
  *   `TransientToolError` and `ReportedToolError` (`tools/errors`), and `ToolAttemptsFailed`
- *   (`nodes/tool/node`);
+ *   (`nodes/tool/node`); and `toolGroups`, which builds a tool set to pass as one `tools` entry,
+ *   its `ToolGroups` and `isToolGroups` (`tools/registry`);
  * - the host calls on a run log, `send`, `withdraw` (with `WithdrawOptions`, `Withdrawal` and
  *   `WithdrawnEvent`), `complete`, `release` (with `ReleaseOptions`), `close`, `interrupt` (with
  *   `InterruptOptions`), `cancel` and `pendingCalls`, their `DeliveryOptions`, and their errors
@@ -159,5 +160,6 @@ export type {
   GateDecision,
   ToolSource,
 } from "./tools/gate.ts";
+export { isToolGroups, toolGroups, ToolGroups } from "./tools/registry.ts";
 export { VariablePool } from "./typesys/pool.ts";
 export { InboxRef, MemoryRef } from "./typesys/values.ts";

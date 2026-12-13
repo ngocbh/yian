@@ -332,6 +332,9 @@ server. Each entry grants one of these:
 - A tool in two granted groups is offered once, under the first grant's name.
 - The run fails before it starts when a granted name is missing or held by two groups, a group
   lacks a listed tool, or two granted tools would show one name.
+- It also fails when a node names `search` bare, which is another group's tool, and a node of the
+  same flow names `{search: [query]}`, a server in a [tool set](/embedding/#tool-sets). Name the tool
+  as `{toolbox: [search]}`.
 
 | Where tools come from | How |
 |---|---|
@@ -441,6 +444,8 @@ The file uses the `mcpServers` format other MCP clients use:
   `call: {github: search}`) starts on first use: when an agent that grants it starts, or when a
   TOOL node calls it. A server nothing reaches never starts. The run lists each server's tools
   once, records them in its log and keeps that list.
+- A host program may pass servers in a [tool set](/embedding/#tool-sets). Name each by its own key,
+  as here.
 - A bare tool name, as `call: search` or a grant of `search`, starts the servers before the run,
   in file order, until one lists it, then stops those the flow doesn't use. So name the server
   when one is slow to start or does something when it starts.

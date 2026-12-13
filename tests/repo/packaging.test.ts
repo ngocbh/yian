@@ -185,6 +185,9 @@ const NAMES: Record<string, string[]> = {
     "authoredText",
     "escapeAuthorTags",
     "nodeView",
+    "toolGroups",
+    "ToolGroups",
+    "isToolGroups",
   ],
   "./run": [
     "RunResult",
@@ -239,6 +242,9 @@ const NAMES: Record<string, string[]> = {
   "./tools": [
     "registerTool",
     "registeredTools",
+    "toolGroups",
+    "ToolGroups",
+    "isToolGroups",
     "invokeTool",
     "mcpServer",
     "McpServer",

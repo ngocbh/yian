@@ -325,7 +325,7 @@ test(
     expect(error).toBeInstanceOf(RangeError);
     expect(error.message).toBe(
       "AGENT node 'worker' grants unknown tool or group 'echo'; tool groups in this run: [fake, other]; a bare name never " +
-        "reaches a tool of an MCP server the run opens on first use: name its MCP server, as `{<server>: [echo]}`",
+        "reaches a tool of a set member or of an MCP server the run opens on first use; name its group, as `{<group>: [echo]}`",
     );
     await expectClosed(first);
     await expectClosed(second);

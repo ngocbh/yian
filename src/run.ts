@@ -242,7 +242,7 @@ import {
 } from "./runtime/state.ts";
 import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
-import { isMcpServer, listingId, type McpServer, RunServers } from "./tools/mcp.ts";
+import { isMcpServer, listingId, type McpServer, type MemberServer, NO_LISTINGS, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
 import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
 import type { FunctionTool, RecordedTool } from "./tools/function_tools.ts";
@@ -253,6 +253,7 @@ import {
   type GrantedTool,
   grantName,
   type GrantScope,
+  grantText,
   type NodeScope,
   nodeScope,
   reachedGroups,
@@ -274,9 +275,11 @@ import {
 import {
   type AskRequest,
   type CheckedCall,
+  isToolGroups,
   RESERVED_TOOL_NAMES,
   reservedShownError,
   type ToolEntry,
+  toolGroups,
   type ToolRef,
   ToolSet,
 } from "./tools/registry.ts";
@@ -1145,7 +1148,8 @@ export interface RunFlowOptions {
    * The tools this run sees, keyed by tool id; `null` (the default) uses the registered tools.
    * A record, even an empty one, is the whole set. An `McpServer` that isn't open is opened on
    * first use (an agent that grants it starts, or a TOOL node calls it) and closed when the call
-   * ends; a bare tool name never reaches its tools. One the host opened stays open.
+   * ends; a bare tool name never reaches its tools. One the host opened stays open. A tool set
+   * (`toolGroups`) holds several servers, each named by its own key.
    */
   tools?: Readonly<Record<string, ToolEntry>> | null;
   /** The skills this run can grant, keyed by `Skill.name`. */
@@ -1785,7 +1789,7 @@ async function startRun(
   let logKey: RunLogIdentity | null = null;
   try {
     if (log === null) checkBackgroundLog(flow.compiled);
-    runServers = new RunServers(split.servers, runToken());
+    runServers = new RunServers(split.servers, runToken(), NO_LISTINGS, split.members);
     claimServers(runServers);
     runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal);
     const runTools = runToolSet(split.others, { context, modules: runModules, completesCalls, gate, servers: runServers, perStart: null });
@@ -1992,7 +1996,8 @@ function servedCall(call: HostToolCall, tools: ToolSet): boolean {
 /**
  * Return the groups a resume of `flow` still resolves per agent start: those `recorded` at the run's
  * start, but the ones only TOOL nodes call that the resume passes as a tool, a group or an open
- * server, which the nodes call as any of the run's own tools.
+ * server, which the nodes call as any of the run's own tools. One it passes as a tool set, which no
+ * node calls, counts as left out.
  *
  * @throws RangeError naming the first group passed so that an agent grants: an agent's key keeps its
  *   kind for the run. One the call doesn't pass is fine, as an agent that starts without it is told.
@@ -2005,23 +2010,60 @@ function resumedPerStart(flow: CompiledFlow, recorded: PerStart, { others }: Spl
       const name = grantName(grant);
       if (!passed.has(name)) continue;
       throw new YianRangeError(
-        `resume refused: ${reprText(name)} was given as an MCP server the run opens on first use when the run ` +
-          "started; pass it the same way, or leave it out",
+        `resume refused: ${reprText(name)} was given per agent start when the run started, as an MCP server the run ` +
+          "opens on first use or a tool set's member; pass it the same way, or leave it out",
       );
     }
   }
-  return recorded.groups.filter((group) => !passed.has(group));
+  return recorded.groups.filter((group) => !passed.has(group) || isToolGroups(others![group]));
 }
 
 /**
  * Return what to add to the refusal of a bare `name` no tool of the run answers, when the run has
- * MCP servers it opens on first use: a bare name never reaches their tools.
+ * MCP servers it resolves at each agent start: a bare name never reaches their tools. `name` may be
+ * a tool set's key, which no grant or call names yet.
  */
 function serverHint(name: string, tools: ToolSet, written: (server: string) => string): string {
   const keys = tools.servers?.keys ?? [];
-  if (keys.length === 0) return "";
-  const server = keys.length === 1 ? keys[0]! : "<server>";
-  return `; a bare name never reaches a tool of an MCP server the run opens on first use: name its MCP server, as \`${written(server)}\``;
+  if (keys.length === 0 || tools.isSet(name)) return "";
+  const server = keys.length === 1 ? keys[0]! : "<group>";
+  return (
+    "; a bare name never reaches a tool of a set member or of an MCP server the run opens on first use; " +
+    `name its group, as \`${written(server)}\``
+  );
+}
+
+/**
+ * Refuse a flow where one node's bare name reaches a static group's tool while a grant or a TOOL
+ * node's call names a tool set's member of the same key. An agent that does both would be given the
+ * member's whole listing for its bare name, as the groups it binds answer its grants first. Nor can
+ * two nodes: the run records each group it resolves per agent start by its name alone
+ * (`PerStart`), so at a resume the bare name would name the member too.
+ *
+ * @throws RangeError naming the nodes, the group and the tool.
+ */
+function checkSplitNames(flow: CompiledFlow, tools: ToolSet): void {
+  const uses = staticNodes(flow).flatMap(([nodeId, node]) => {
+    const granted = node.grantedTools().map((grant) => {
+      const [name, who] = [grantName(grant), `AGENT node ${reprText(nodeId)} grants`];
+      return { nodeId, who, name, bare: grant.kind === "name", written: grantText(grant), fix: (group: string) => `grant \`{${group}: [${name}]}\`` };
+    });
+    const call = node.hostToolCall();
+    if (call === null || call.module !== null) return granted;
+    const { group, toolId, site } = call;
+    const [name, who] = [group ?? toolId, `${toolNodeName(nodeId, call)} names`];
+    const fix = (holder: string) => `name \`${writtenTool(holder, toolId, site)}\``;
+    return [...granted, { nodeId, who, name, bare: group === null, written: writtenTool(group, toolId, site), fix }];
+  });
+  for (const { nodeId, who, name, bare, written, fix } of uses) {
+    if (!bare || tools.perStart(name, true) !== null || tools.perStart(name, false) === null) continue;
+    const groups = uses.filter((each) => !each.bare && each.name === name);
+    const other = groups.find((each) => each.nodeId === nodeId) ?? groups[0];
+    if (other === undefined) continue;
+    const group = tools.scope().groupsHolding(name)[0]!;
+    const and = other.nodeId === nodeId ? " and" : `, and ${other.who}`;
+    throw new YianRangeError(`${who} \`${written}\` as \`${group}\`'s tool${and} \`${other.written}\` as a tool group; ${fix(group)}`);
+  }
 }
 
 /**
@@ -2167,8 +2209,8 @@ export interface AdvanceOptions {
    * run, each granted tool's description and parameters must be the recorded ones. An unopened
    * `McpServer` is opened on first use, as `runFlow` opens one, and closed when the resume ends; a
    * finished log opens none. Its tools aren't checked: the run keeps the ones it listed first. A
-   * call may leave out one the run started with, and a later call pass it again; one an AGENT
-   * grants must stay unopened.
+   * call may leave out one the run started with, a later call pass it again, and either pass it at
+   * the top level or in a tool set; one an AGENT grants must stay unopened at the top level.
    */
   tools?: Readonly<Record<string, ToolEntry>> | null;
   /**
@@ -2413,7 +2455,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // passed as something else.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
       const perStart = resumedPerStart(flow.compiled, start.perStart, split);
-      runServers = new RunServers(split.servers, runToken(), state.listings);
+      runServers = new RunServers(split.servers, runToken(), state.listings, split.members);
       claimServers(runServers);
       runModules = await openRunModules(reachedModules(flow), flow.source?.codeRoot ?? null, signal, (identity = { key, runId: opened.runId }));
       const runTools = runToolSet(split.others, {
@@ -4788,7 +4830,7 @@ function* streamedEnvelopes(log: string, maxLineBytes: number | null): Generator
  *   this run lacks, a tool of two groups by its bare name, a tool its group lacks, two tools that
  *   would show one name, a module tool that would show under a built-in's name, or `ask_user` with
  *   no handler; or a TOOL node names a tool or group this run lacks, a tool of two groups by its
- *   bare name, a tool group, or `ask` or `ask_user` with no handler.
+ *   bare name, a tool group, or `ask` or `ask_user` with no handler; or as `checkSplitNames` throws.
  */
 function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
   const memories = memoryInputNames(flow);
@@ -4886,6 +4928,7 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
       throw new YianRangeError(`${toolNodeName(nodeId, call)} names ${reason}`);
     }
   }
+  checkSplitNames(flow, tools);
 }
 
 /** Tool `name` of `group` as a node writes it: `{group: name}`, or `group.name` in a `call(...)`. */
@@ -4996,7 +5039,7 @@ function checkMemoryGrantNames(
     );
     for (const each of grants) {
       const { input, tools: listed } = each;
-      const host = scope.group(input) !== null || tools.servers?.has(input) ? "a tool group" : scope.hasTool(input) ? "a tool" : null;
+      const host = scope.group(input) !== null || tools.servers?.place(input) === null ? "a tool group" : scope.hasTool(input) ? "a tool" : null;
       if (host !== null) {
         throw new YianRangeError(`${where}: \`${input}\` is both a memory input and ${host} of this run; rename one`);
       }
@@ -5034,7 +5077,7 @@ function checkFlowGrantNames(flow: CompiledFlow, tools: ToolSet): void {
       ...node.toolModules().map(({ alias }): [string, string] => [alias, "a tool module it grants"]),
     ];
     for (const [name, what] of names) {
-      const host = scope.group(name) !== null || tools.servers?.has(name) ? "a tool group" : scope.hasTool(name) ? "a tool" : null;
+      const host = scope.group(name) !== null || tools.servers?.place(name) === null ? "a tool group" : scope.hasTool(name) ? "a tool" : null;
       if (host === null) continue;
       throw new YianRangeError(
         `${node.kind.toUpperCase()} node ${reprText(nodeId)}: \`${name}\` is both ${what} and ${host} of this run; rename one`,
@@ -5793,23 +5836,31 @@ function errorMessage(error: unknown): string {
   }
 }
 
-/** Return the error for the server under `key`, which another run has open or is opening (`opened`), or holds (`given`). */
-function otherRunError(key: string, why: "opened" | "given" = "opened"): RangeError {
+/**
+ * Return the error for the server under `key`, at the top level or in the tool set `place`, which
+ * another run has open or is opening (`opened`), or holds (`given`).
+ */
+function otherRunError(key: string, place: string | null, why: "opened" | "given" = "opened"): RangeError {
+  const where = place === null ? `tools[${JSON.stringify(key)}]` : `tools[${JSON.stringify(place)}], member ${JSON.stringify(key)}`;
   return new YianRangeError(
-    `tools[${JSON.stringify(key)}]: this MCP server was ${why === "opened" ? "opened by" : "given to"} another run; ` +
+    `${where}: this MCP server was ${why === "opened" ? "opened by" : "given to"} another run; ` +
       'open it with "await server.open()" to share it between runs',
   );
 }
 
-/** The run's `tools` option, split: the entries the run's `ToolSet` holds, and the unopened MCP servers by key. */
+/**
+ * The run's `tools` option, split: the entries the run's `ToolSet` holds, tool sets included; the
+ * unopened top-level MCP servers by key; and the servers in the tool sets, in `tools` order.
+ */
 interface SplitTools {
   readonly others: Readonly<Record<string, ToolEntry>> | null;
   readonly servers: readonly (readonly [string, McpServer])[];
+  readonly members: readonly MemberServer[];
 }
 
 /**
  * Split the run's tools into the entries that need no opening and the unopened servers, which
- * the run opens on first use.
+ * the run opens on first use, and list the servers its tool sets hold.
  *
  * An unopened server under a key `ToolSet` rejects (empty, or a reserved name: `take`, `sleep`,
  * `ask`, `ask_user`, `load_skill`) stays with the other entries, so `ToolSet` throws its usual error
@@ -5818,26 +5869,38 @@ interface SplitTools {
  * @param tools The `tools` option of `runFlow`. Anything other than a record is returned as is,
  *   for `ToolSet` to reject.
  * @returns `tools` without its unopened `McpServer` entries, and those servers by key, in key
- *   order; one server may sit under several keys.
- * @throws RangeError when a server entry is open because another run in progress opened it.
+ *   order; and each tool set's servers, with whether each is its key's holder: no top-level entry
+ *   and no earlier set's member has its key. One server may sit under several keys.
+ * @throws RangeError when a server is open because another run in progress opened it; or what
+ *   `toolGroups` throws for a set's members.
  */
 function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): SplitTools {
-  if (!isRecord(tools)) return { others: tools, servers: [] };
+  if (!isRecord(tools)) return { others: tools, servers: [], members: [] };
   // No prototype, so a `__proto__` key stays an entry.
   const others: Record<string, ToolEntry> = Object.create(null);
   const servers: [string, McpServer][] = [];
+  const members: MemberServer[] = [];
+  const held = new Set(Object.keys(tools));
   for (const key of Object.keys(tools)) {
     const entry = tools[key]!;
-    if (!isMcpServer(entry) || key === "" || RESERVED_TOOL_NAMES.has(key)) {
+    if (isToolGroups(entry)) {
+      others[key] = entry;
+      // Another copy of yian's set is known by its brand, with members this one hasn't checked.
+      for (const [member, server] of Object.entries(toolGroups(entry.members).members)) {
+        if (server.openedByRun) throw otherRunError(member, key);
+        members.push({ key: member, place: key, server, holder: !held.has(member), hostOpened: server.isOpen });
+        held.add(member);
+      }
+    } else if (!isMcpServer(entry) || key === "" || RESERVED_TOOL_NAMES.has(key)) {
       others[key] = entry;
     } else if (entry.isOpen) {
-      if (entry.openedByRun) throw otherRunError(key);
+      if (entry.openedByRun) throw otherRunError(key, null);
       others[key] = entry;
     } else {
       servers.push([key, entry]);
     }
   }
-  return { others, servers };
+  return { others, servers, members };
 }
 
 /**
@@ -5847,7 +5910,7 @@ function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): Spl
  */
 function claimServers(servers: RunServers): void {
   const taken = servers.claim();
-  if (taken !== null) throw otherRunError(taken.key, taken.why);
+  if (taken !== null) throw otherRunError(taken.key, taken.place, taken.why);
 }
 
 /** A new ownership token, unique to one segment of a run, under which it opens its servers. */

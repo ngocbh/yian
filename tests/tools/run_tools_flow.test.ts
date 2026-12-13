@@ -232,7 +232,7 @@ for (const [name, tools, message] of [
   [
     "a bare function",
     { whoami: () => "x" },
-    'tools["whoami"] must be a FunctionTool, an MCP server, or an array of FunctionTools, got function',
+    'tools["whoami"] must be a FunctionTool, an MCP server, a tool set (toolGroups), or an array of FunctionTools, got function',
   ],
 ] as const) {
   test(`bad tools fail before the log is created: ${name}`, async () => {

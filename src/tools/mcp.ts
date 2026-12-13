@@ -1736,19 +1736,41 @@ function keyedError(error: unknown, names: readonly string[], key: string): unkn
   return copy;
 }
 
+/** @internal An MCP server in a tool set (`toolGroups`) of a run's `tools`, as the run splits it off. */
+export interface MemberServer {
+  readonly key: string;
+  /** The key of its set. */
+  readonly place: string;
+  readonly server: McpServer;
+  /** Whether `key` names it in the call: no top-level entry and no earlier set's member has that key. */
+  readonly holder: boolean;
+  /** Whether the host opened it: the run uses it as it is, and never claims, opens or closes it. */
+  readonly hostOpened: boolean;
+}
+
 /**
- * @internal The MCP servers a host passed one segment of a run unopened, by `tools` key, which
- * the segment opens on first use under the run's token and closes when it ends (`close`); and
- * the run's listings, those its log holds and those the segment's agents record.
+ * @internal The MCP servers one segment of a run resolves at each agent's start: those a host
+ * passed unopened, which the segment opens on first use under the run's token and closes when it
+ * ends (`close`), and those in its tool sets, some of which the host opened; and the run's
+ * listings, those its log holds and those the segment's agents record.
+ *
+ * A key names one server in a call, its holder: a top-level entry, else the member of the first
+ * set that has the key. Every method that takes a key means its holder, so a member that isn't one
+ * is never opened; the run claims it all the same (`claim`), so no other run is given any of these
+ * servers until the segment ends.
  *
  * A server opens once for every use that waits on it. One server under two keys opens once, and
  * each use's error names its own key. A failed open is remembered for the segment only by the
  * uses that ask (`open`'s `remember`: an agent's start and a stand-in's call); any other use, as a
- * TOOL node's attempt, starts the server again. The run claims its servers (`claim`) until the
- * segment ends, so no other run is given them meanwhile.
+ * TOOL node's attempt, starts the server again.
  */
 export class RunServers {
-  readonly #servers: ReadonlyMap<string, McpServer>;
+  /** The server each key names, with its place: `null` at the top level, else its set's key. */
+  readonly #holders: ReadonlyMap<string, { readonly server: McpServer; readonly place: string | null }>;
+  /** Every server passed unopened, a key's holder or not. */
+  readonly #unopened: readonly { readonly key: string; readonly place: string | null; readonly server: McpServer }[];
+  /** The members the host opened. */
+  readonly #hostOpened: ReadonlySet<McpServer>;
   readonly #token: string;
   #listings: RunListings;
   /** The opens in flight, which every use of the server waits on, each with the stop it opens under. */
@@ -1761,46 +1783,60 @@ export class RunServers {
   readonly #closing = new AbortController();
 
   /**
-   * @param servers The unopened servers by `tools` key.
+   * @param servers The unopened top-level servers by `tools` key, each its key's holder.
    * @param token The run's ownership token, which `openForRun` takes.
    * @param listings The listings the run recorded.
+   * @param members The servers in the call's tool sets, in `tools` order.
    */
-  constructor(servers: Iterable<readonly [string, McpServer]>, token: string, listings: RunListings = NO_LISTINGS) {
-    this.#servers = new Map(servers);
+  constructor(
+    servers: Iterable<readonly [string, McpServer]>,
+    token: string,
+    listings: RunListings = NO_LISTINGS,
+    members: readonly MemberServer[] = [],
+  ) {
+    const top = [...servers].map(([key, server]) => ({ key, place: null, server }));
+    const held = [...top, ...members.filter(({ holder }) => holder)];
+    this.#holders = new Map(held.map(({ key, place, server }) => [key, { place, server }]));
+    this.#unopened = [...top, ...members.filter(({ hostOpened }) => !hostOpened)];
+    this.#hostOpened = new Set(members.filter(({ hostOpened }) => hostOpened).map(({ server }) => server));
     this.#token = token;
     this.#listings = listings;
   }
 
   /**
-   * Claim every server for the run, until `close`.
+   * Claim every unopened server for the run, until `close`.
    *
-   * @returns The key of the first server that is open or opening (`opened`) or another run holds
-   *   (`given`), having claimed none; else `null`.
+   * @returns The first server that is open or opening (`opened`) or another run holds (`given`), by
+   *   its key and place, having claimed none; else `null`.
    */
-  claim(): { key: string; why: "opened" | "given" } | null {
-    for (const [key, server] of this.#servers) {
+  claim(): { key: string; place: string | null; why: "opened" | "given" } | null {
+    for (const { key, place, server } of this.#unopened) {
       // `?.`: a server from an older copy of yian can't be claimed.
       const why = server.claimForRun?.(this.#token) ?? null;
       if (why === null) continue;
       this.#release();
-      return { key, why };
+      return { key, place, why };
     }
     return null;
   }
 
   /** Release the run's claims. */
   #release(): void {
-    for (const server of this.#servers.values()) server.releaseClaim?.(this.#token);
+    for (const { server } of this.#unopened) server.releaseClaim?.(this.#token);
   }
 
-  /** Whether `key` names one of these servers. */
-  has(key: string): boolean {
-    return this.#servers.has(key);
+  /**
+   * Where the server `key` names sits in the call's `tools`: `null` for a top-level entry, else its
+   * set's key; `undefined` when `key` names none of these servers, as when a tool or an array
+   * holds it.
+   */
+  place(key: string): string | null | undefined {
+    return this.#holders.get(key)?.place;
   }
 
-  /** The servers' keys, in `tools` order. */
+  /** The keys that name one of these servers, the top-level ones first, in `tools` order. */
   get keys(): readonly string[] {
-    return [...this.#servers.keys()];
+    return [...this.#holders.keys()];
   }
 
   /**
@@ -1808,7 +1844,7 @@ export class RunServers {
    * which an agent's start takes without opening it; `null` before one.
    */
   listing(key: string): { readonly digest: string; readonly tools: readonly RecordedTool[] } | null {
-    if (!this.#servers.has(key)) return null;
+    if (!this.#holders.has(key)) return null;
     const { group, version, allow, deny } = this.reuseKey(key);
     const reuse = reuseId(group, version, { allow, deny });
     if (!Object.hasOwn(this.#listings.reuse, reuse)) return null;
@@ -1818,7 +1854,7 @@ export class RunServers {
 
   /** The key the server under `key` reuses a listing under: `key`, the server's version and its filter. */
   reuseKey(key: string): Pick<ToolListing, "group" | "version" | "allow" | "deny"> {
-    const server = this.#servers.get(key)!;
+    const { server } = this.#holders.get(key)!;
     // `??`: a server from an older copy of yian has no version or filter.
     const { allow, deny } = server.toolFilter ?? { allow: null, deny: null };
     return { group: key, version: server.version ?? null, allow, deny };
@@ -1847,15 +1883,20 @@ export class RunServers {
   }
 
   /**
-   * Open the server under `key`, unless this segment has, and return its tools as it listed them,
-   * as a run records them: for an agent's start, which remembers a failed open (`open`'s
-   * `remember`).
+   * Open the server under `key`, unless it is open, and return its tools as it listed them, as a
+   * run records them: for an agent's start, which remembers a failed open (`open`'s `remember`).
    *
-   * @throws As `open`.
+   * @throws As `open`; `McpServerClosed` naming `key` when its host closed it.
    */
   async list(key: string, signal?: AbortSignal): Promise<RecordedTool[]> {
     const server = await this.open(key, signal, { remember: true });
-    return server.tools.map(({ name, description, parametersJsonSchema }) => ({
+    let tools: readonly FunctionTool[];
+    try {
+      tools = server.tools;
+    } catch (error) {
+      throw this.keyed(key, error);
+    }
+    return tools.map(({ name, description, parametersJsonSchema }) => ({
       name,
       description,
       parameters: parametersJsonSchema,
@@ -1865,8 +1906,8 @@ export class RunServers {
   }
 
   /**
-   * Open the server under `key` for the run, unless this segment has, and return it. Uses that
-   * come while it opens wait on the same open. An error names the server by `key`.
+   * Open the server under `key` for the run, unless this segment or its host has, and return it.
+   * Uses that come while it opens wait on the same open. An error names the server by `key`.
    *
    * @param signal The run's stop, which stops the open.
    * @param options.remember Reject at once with the error of an open of this server that failed in
@@ -1879,9 +1920,9 @@ export class RunServers {
    * @throws The signal's reason once it aborts.
    */
   open(key: string, signal?: AbortSignal, options: { remember?: boolean } = {}): Promise<McpServer> {
-    const server = this.#servers.get(key);
-    if (server === undefined) return Promise.reject(new YianRangeError(`no MCP server ${reprText(key)} opens on first use`));
-    if (this.#opened.has(server)) return Promise.resolve(server);
+    const server = this.#holders.get(key)?.server;
+    if (server === undefined) return Promise.reject(notHeldError(key));
+    if (this.#opened.has(server) || this.#hostOpened.has(server)) return Promise.resolve(server);
     const remember = options.remember === true;
     if (remember && this.#failed.has(server)) return Promise.reject(this.keyed(key, this.#failed.get(server)));
     let opening = this.#opening.get(server);
@@ -1908,7 +1949,7 @@ export class RunServers {
    * returned as is.
    */
   keyed(key: string, error: unknown): unknown {
-    const server = this.#servers.get(key);
+    const server = this.#holders.get(key)?.server;
     if (server === undefined) return error;
     const name = `MCP server '${server.label}'`;
     return keyedError(error, [name, server.scrubbedText(name)], key);
@@ -1936,19 +1977,21 @@ export class RunServers {
    * call sends nothing and throws `McpToolError` naming `key`. Every error names the server by
    * `key`. A stop or an interrupt of the call ends its wait on the open, which goes on for the
    * run's other uses. A failed open throws `hostFault(error)`, which may make a host's setup error
-   * (`McpSdkMissingError`) one the run rejects with. Without a server under `key`, a call fails: the
-   * agent's loop refuses one before it gets here.
+   * (`McpSdkMissingError`) one the run rejects with. Without a server under `key`, or with one at
+   * another place than `place`, where an agent was offered these tools, a call fails and opens
+   * nothing: the agent's loop refuses one before it gets here.
    *
    * @throws {TypeError|RangeError} As `FunctionTool` refuses a spec.
    */
   tools(
     key: string,
     specs: readonly RecordedTool[],
-    signal?: AbortSignal,
-    hostFault: (error: unknown) => unknown = (error) => error,
+    options: { place?: string | null; signal?: AbortSignal; hostFault?: (error: unknown) => unknown } = {},
   ): FunctionTool[] {
+    const { place = this.place(key), signal, hostFault = (error: unknown) => error } = options;
+    const held = this.#holders.has(key) && this.place(key) === place;
     // `??`: a server from an older copy of yian has no `concurrencySafe`.
-    const safe = this.#servers.get(key)?.concurrencySafe ?? false;
+    const safe = (held ? this.#holders.get(key)!.server.concurrencySafe : null) ?? false;
     return specs.map(({ name, description, parameters }) => {
       const marked = safe === true || (safe !== false && safe.includes(name));
       return new FunctionTool({
@@ -1957,6 +2000,7 @@ export class RunServers {
         parametersJsonSchema: parameters,
         isConcurrencySafe: marked ? () => true : null,
         execute: async (args, ctx) => {
+          if (!held) throw notHeldError(key);
           let server: McpServer;
           try {
             server = await untilCut(this.open(key, signal, { remember: true }), ctx, name);
@@ -1987,6 +2031,11 @@ export class RunServers {
     this.#opened.clear();
     this.#release();
   }
+}
+
+/** The error of a use of the server under `key` in a call that passes none there. */
+function notHeldError(key: string): RangeError {
+  return new YianRangeError(`no MCP server ${reprText(key)} opens on first use`);
 }
 
 /** The text of a refused call of the tool `name`, which the server under `key` doesn't offer now. */

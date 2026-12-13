@@ -244,8 +244,76 @@ export interface AskTool {
   required?: readonly string[];
 }
 
+/** The brand every `ToolGroups` carries, checked rather than `instanceof`, as `FUNCTION_TOOL` is. */
+const TOOL_GROUPS = Symbol.for("yian.tool_groups");
+
+/**
+ * A tool set: tool groups passed together as one `tools` entry, each under its own key, for one
+ * `runFlow` or `advance` call. `toolGroups` builds it. Frozen.
+ */
+export class ToolGroups {
+  /** The groups by key, in the order `toolGroups` was given them. */
+  readonly members: Readonly<Record<string, McpServer>>;
+
+  /** Check and copy `members`; build a set with `toolGroups`, not this constructor. */
+  constructor(members: Readonly<Record<string, McpServer>>) {
+    if (!isRecord(members)) {
+      throw new YianTypeError(`toolGroups takes an object of MCP servers by key, got ${jsTypeName(members)}`);
+    }
+    const entries = Object.entries(members);
+    for (const [key, member] of entries as [string, unknown][]) {
+      if (key === "") throw new YianTypeError("toolGroups: a member's key must be a non-empty string");
+      const where = `toolGroups[${JSON.stringify(key)}]`;
+      if (RESERVED_TOOL_NAMES.has(key)) throw reservedKeyError(where, key);
+      if (isToolGroups(member)) throw new YianTypeError(`${where}: a tool set can't hold another set`);
+      if (!isMcpServer(member)) {
+        throw new YianTypeError(`${where}: a tool set's member must be an MCP server, got ${jsTypeName(member)}`);
+      }
+    }
+    // `Object.fromEntries` defines own data properties, so a `__proto__` key stays a member.
+    this.members = Object.freeze(Object.fromEntries(entries));
+    Object.freeze(this);
+  }
+}
+
+Object.defineProperty(ToolGroups.prototype, TOOL_GROUPS, { value: true });
+
+/** Return whether `value` is a `ToolGroups` from any copy of yian; never throws. */
+export function isToolGroups(value: unknown): value is ToolGroups {
+  if (typeof value !== "object" || value === null) return false;
+  try {
+    const set = value as { [TOOL_GROUPS]?: unknown; members?: unknown };
+    return set[TOOL_GROUPS] === true && isRecord(set.members);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Return a tool set of `members`, MCP servers by key, to pass as one `tools` entry. Each keeps its
+ * key: an agent that grants `github` is offered its tools as `github_<tool>`. A server that isn't
+ * open is opened on first use and closed when the call ends, as a top-level one is, so build new
+ * ones for each `runFlow` and `advance`; one the host opened stays open.
+ *
+ * @throws {TypeError} `members` isn't a plain object, a key is empty, or a member isn't an
+ *   `McpServer`.
+ * @throws {RangeError} A key is a name yian reserves, as for a top-level entry.
+ *
+ * @example
+ * const github = mcpServer({ command: "github-mcp", env: { TOKEN: token } });
+ * await runFlow(flow, {}, { tools: { ...registeredTools(), mcp: toolGroups({ github }) } });
+ */
+export function toolGroups(members: Readonly<Record<string, McpServer>>): ToolGroups {
+  return new ToolGroups(members);
+}
+
+/** Return the error for an entry or a member at `where` whose key yian reserves. */
+function reservedKeyError(where: string, key: string): RangeError {
+  return new YianRangeError(`${where}: the name is reserved by yian: ${reservedReason(key)}`);
+}
+
 /** One entry of a host `tools` mapping. */
-export type ToolEntry = FunctionTool | McpServer | readonly FunctionTool[] | AskHandler | AskTool;
+export type ToolEntry = FunctionTool | McpServer | ToolGroups | readonly FunctionTool[] | AskHandler | AskTool;
 
 /**
  * Register a `FunctionTool` under `toolId`.
@@ -516,6 +584,7 @@ function groupTools(group: string, items: readonly unknown[]): FunctionTool[] {
     if (isMcpServer(item)) {
       throw new YianTypeError(`${where} is an MCP server; pass it as its own tools entry, which becomes its group`);
     }
+    if (isToolGroups(item)) throw new YianTypeError(`${where} is a tool set; pass it as its own tools entry`);
     if (!isFunctionTool(item)) throw new YianTypeError(`${where} must be a FunctionTool, got ${jsTypeName(item)}`);
     tools.push(item);
   }
@@ -545,7 +614,9 @@ function serverTools(key: string, server: McpServer): readonly FunctionTool[] {
  * empty one, the run sees only that mapping's entries; there is no fallback to the registry. Two
  * runs with different `ToolSet`s never see each other's entries.
  *
- * An entry whose value is an array of `FunctionTool`s, or an open `McpServer`, is a tool group.
+ * An entry whose value is an array of `FunctionTool`s, or an open `McpServer`, is a tool group. One
+ * that is a `ToolGroups` is a tool set, whose members a run resolves at each agent's start; it is
+ * no group itself.
  * Groups are namespaced: a group's tool is `{group, name}`, and two groups may hold different
  * tools of one name. A bare name finds a top-level tool, else the one group tool by that name. The
  * same tool object may sit in several groups; its record name is `<group>_<tool>` under the first
@@ -564,7 +635,8 @@ function serverTools(key: string, server: McpServer): readonly FunctionTool[] {
  *
  * @param tools The run's tools keyed by tool id. A `FunctionTool` must use its key as its name.
  *   An array is a group keyed by its group name; each item is a `FunctionTool` named by its
- *   `name`. An open `McpServer` is a group of the tools it listed when it opened. The `ask` entry
+ *   `name`. An open `McpServer` is a group of the tools it listed when it opened. A `ToolGroups`
+ *   (`toolGroups`) is a set of groups. The `ask` entry
  *   (or `ask_user`, its old name) is the run's ask slot: an `AskHandler` `(request, ctx)`, or an
  *   `AskTool` `{handler, inputs, required?}` declaring extra inputs a TOOL `ask` may pass. The one
  *   handler serves the agent's `ask_user` tool, whose model surface is `question` and `options`,
@@ -574,11 +646,11 @@ function serverTools(key: string, server: McpServer): readonly FunctionTool[] {
  * @param options `context` is the host's app object, passed to tools as `ToolContext.context`. It
  *   is never recorded.
  * @throws {TypeError} `tools` is not a plain object, `null` or `undefined`; a key is empty; an
- *   entry is not a `FunctionTool`, an `McpServer` or an array of `FunctionTool`s; a group item is
- *   an `McpServer` or not a `FunctionTool`; an `McpServer` entry isn't open; the ask entry is
+ *   entry is not a `FunctionTool`, an `McpServer`, a `ToolGroups` or an array of `FunctionTool`s; a
+ *   group item is not a `FunctionTool`; an `McpServer` entry isn't open; the ask entry is
  *   neither a function nor an `AskTool`; or both `ask` and `ask_user` are given.
- * @throws {RangeError} A key is `take`, `sleep` or `load_skill`; a `FunctionTool` entry's name
- *   differs from its key; an `AskTool` input
+ * @throws {RangeError} A key is `take`, `sleep` or `load_skill`, or a `ToolGroups` entry's is any
+ *   reserved name; a `FunctionTool` entry's name differs from its key; an `AskTool` input
  *   shadows yian's ask surface or a required name isn't an input; a group tool's name is
  *   reserved or is a top-level key; a group holds two different tools of one name; or two
  *   different tools could show one name.
@@ -598,6 +670,8 @@ export class ToolSet {
   private groupMap: ReadonlyMap<string, ReadonlyMap<string, FunctionTool>>;
   // The keys of the groups that are MCP servers.
   private serverKeys: ReadonlySet<string>;
+  // The keys of the tool sets, no groups of this set: its servers (`withServers`) hold their members.
+  private setKeys: ReadonlySet<string>;
   // Each group tool's record name: `<group>_<tool>` under the first group holding the object.
   private recordNames: ReadonlyMap<FunctionTool, string>;
   private boundRunId: string;
@@ -613,7 +687,7 @@ export class ToolSet {
   private hostCompletesCalls: boolean;
   // The host's check before each tool call an agent's model makes (`withGate`), or `null`.
   private gateHook: BeforeToolCall | null;
-  // The MCP servers the run opens on first use (`withServers`), or `null`.
+  // The MCP servers the run resolves at each agent start (`withServers`), or `null`.
   private serverSet: RunServers | null;
   // The groups the run recorded as resolved per agent start (`withServers`); `null` before run start.
   private recordedPerStart: ReadonlySet<string> | null;
@@ -630,6 +704,7 @@ export class ToolSet {
     this.toolMap = null;
     this.groupMap = new Map();
     this.serverKeys = new Set();
+    this.setKeys = new Set();
     this.ownTools = null;
     this.startedModules = new Map();
     this.hostCompletesCalls = false;
@@ -650,11 +725,15 @@ export class ToolSet {
     const built = new Map<string, FunctionTool>();
     const groupItems = new Map<string, readonly FunctionTool[]>();
     const servers = new Set<string>();
+    const sets = new Set<string>();
     const trusted = new Map<string, JsonObject>();
     for (const key of keys) {
       if (key === "") throw new YianTypeError("tool ids in tools must be non-empty strings");
       const entry: unknown = tools[key];
-      if (key === ASK || key === ASK_USER) {
+      if (isToolGroups(entry)) {
+        if (RESERVED_TOOL_NAMES.has(key)) throw reservedKeyError(`tools[${JSON.stringify(key)}]`, key);
+        sets.add(key);
+      } else if (key === ASK || key === ASK_USER) {
         const spec = askToolOf(key, entry);
         const ask = askTool(spec);
         built.set(ASK_USER, askUserTool(spec.handler));
@@ -664,7 +743,7 @@ export class ToolSet {
         const userProperties = { ...(ASK_USER_PARAMETERS.properties as JsonObject), ...ASK_USER_TRUSTED_PROPERTIES };
         trusted.set(ASK_USER, { ...ASK_USER_PARAMETERS, properties: userProperties });
       } else if (RESERVED_TOOL_NAMES.has(key)) {
-        throw new YianRangeError(`tools[${JSON.stringify(key)}]: the name is reserved by yian: ${reservedReason(key)}`);
+        throw reservedKeyError(`tools[${JSON.stringify(key)}]`, key);
       } else if (isFunctionTool(entry)) {
         if (entry.name !== key) {
           throw new YianRangeError(
@@ -679,8 +758,8 @@ export class ToolSet {
         groupItems.set(key, groupTools(key, entry));
       } else {
         throw new YianTypeError(
-          `tools[${JSON.stringify(key)}] must be a FunctionTool, an MCP server, or an array of FunctionTools, ` +
-            `got ${jsTypeName(entry)}`,
+          `tools[${JSON.stringify(key)}] must be a FunctionTool, an MCP server, a tool set (toolGroups), or an ` +
+            `array of FunctionTools, got ${jsTypeName(entry)}`,
         );
       }
     }
@@ -736,6 +815,7 @@ export class ToolSet {
     this.toolMap = built;
     this.groupMap = groups;
     this.serverKeys = servers;
+    this.setKeys = sets;
     this.recordNames = recordNames;
     this.trustedSchemas = trusted;
   }
@@ -888,7 +968,7 @@ export class ToolSet {
         return (this.toolMap ?? TOOL_REGISTRY).has(name);
       },
       groupsHolding: (name) => this.holders(name).map(({ group }) => group),
-      // The MCP servers the run opens on first use are groups too, whose tools aren't listed yet.
+      // The MCP servers the run resolves at each agent start are groups too, not listed yet.
       groupNames: () => [...this.groups, ...(this.serverSet?.keys ?? [])],
       identity: (group, tool) => (group === null ? tool : this.recordName({ group, name: tool })),
     };
@@ -978,10 +1058,10 @@ export class ToolSet {
   }
 
   /**
-   * @internal Return a copy holding the MCP servers the run's segment opens on first use, in place
-   * of any this set held; `null` holds none. They are no groups of this set: an agent that grants
-   * one, or a TOOL node that calls one, puts its tools in its node scope. The copy keeps
-   * everything else.
+   * @internal Return a copy holding the MCP servers the run's segment resolves at each agent start,
+   * those in its tool sets too, in place of any this set held; `null` holds none. They are no
+   * groups of this set: an agent that grants one, or a TOOL node that calls one, puts its tools in
+   * its node scope. The copy keeps everything else.
    *
    * @param recorded The groups the run recorded as resolved per agent start
    *   (`run_started.per_start.groups`), for a resume; `null` at run start, before they are recorded.
@@ -993,26 +1073,30 @@ export class ToolSet {
     return copy;
   }
 
-  /** @internal The MCP servers the run opens on first use (`withServers`), or `null`. */
+  /** @internal The MCP servers the run resolves at each agent start (`withServers`), or `null`. */
   get servers(): RunServers | null {
     return this.serverSet;
   }
 
   /**
    * @internal Whether `name`, which a grant or a TOOL node's call names, is a tool group the run
-   * resolves at each agent start or call: `"passed"` for a server this call passes (`servers`),
-   * `"absent"` for a group it stopped passing, and `null` for any other name, which this set's own
-   * tools answer. At run start it is any server the call passes. After it, a name the run recorded
-   * decides, so none of this set's tools ever answers it; a server passed under a name the run
-   * didn't record takes it only when none of them does.
+   * resolves at each agent start or call: `"passed"` for a server this call passes, top-level or in
+   * a tool set (`servers`), `"absent"` for a group it stopped passing, and `null` for any other
+   * name, which this set's own tools answer.
+   *
+   * At run start, a top-level key comes first; then a bare name of one of this set's group tools;
+   * then a set member's key. After it, a name the run recorded decides, wherever the call passes its
+   * server, so none of this set's tools ever answers it; a server passed under a name the run didn't
+   * record takes it only when none of them does.
    *
    * @param bare Whether the name stands alone, so a tool of one of this set's groups may answer it.
    */
   perStart(name: string, bare: boolean): "passed" | "absent" | null {
-    const passed = this.serverSet?.has(name) === true;
-    if (this.recordedPerStart?.has(name) === true) return passed ? "passed" : "absent";
-    if (!passed || (this.recordedPerStart !== null && bare && this.holders(name).length > 0)) return null;
-    return "passed";
+    const place = this.serverSet?.place(name);
+    if (this.recordedPerStart?.has(name) === true) return place === undefined ? "absent" : "passed";
+    if (place === undefined) return null;
+    const first = place === null && this.recordedPerStart === null;
+    return !first && bare && this.holders(name).length > 0 ? null : "passed";
   }
 
   /** @internal Return the started tool module at real path `path` (`withModules`), or `null`. */
@@ -1050,6 +1134,11 @@ export class ToolSet {
   /** The host's app object passed to tools as `ToolContext.context`. */
   get context(): unknown {
     return this.hostContext;
+  }
+
+  /** @internal Whether `key` is a tool set (`toolGroups`), which is no tool or group itself. */
+  isSet(key: string): boolean {
+    return this.setKeys.has(key);
   }
 
   /** The names of this run's tool groups, in mapping order. */

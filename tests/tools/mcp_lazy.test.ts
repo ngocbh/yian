@@ -1,10 +1,10 @@
 /**
  * A run opens an MCP server passed to it unopened on first use: when an agent that grants it
  * starts, or a TOOL node calls it. A server that doesn't start gives its tools a tool error, and
- * the run carries on. Over the fake server in `tests/fixtures/mcp/`.
+ * the run carries on. One in a tool set (`toolGroups`) is named by its own key. Over the fake server in `tests/fixtures/mcp/`.
  */
 
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,17 +27,19 @@ import {
   type RunFlowOptions,
   send,
 } from "../../src/run.ts";
-import { NodeFailedRecord, NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
+import { NodeFailedRecord, NodeStepRecord, readRunLog, type RunStartedRecord } from "../../src/runtime/log.ts";
 import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { listingDigest, McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
-import type { ToolEntry } from "../../src/tools/registry.ts";
+import { type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { startHttpServer } from "../fixtures/mcp/fake_server.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { gated } from "../helpers/gate.ts";
 import {
+  badForeignSets,
   expectClosed,
+  foreignSet,
   hostEnv,
   killMarkers,
   namedOptions,
@@ -486,7 +488,7 @@ test(
       error = thrown as Error;
     }
     expect(error).toBeInstanceOf(RangeError);
-    expect(error!.message).toContain("name its MCP server, as `{fake: echo}`");
+    expect(error!.message).toContain("name its group, as `{fake: echo}`");
     expect(existsSync(file)).toBe(false);
     await expectClosed(server);
   },
@@ -1339,3 +1341,357 @@ output: \${worker.output}
   SLOW,
 );
 
+
+describe("tool sets", () => {
+  /** An unopened server labelled unlike any key, whose tools, each answering `<name> ran`, are `names`. */
+  const named = (...names: string[]) => mcpServer({ ...namedOptions(...names), label: "SECRET-LABEL" });
+  /** A host tool `name` that answers `static`. */
+  const hostTool = (name: string) =>
+    tool({ name, description: `The host's ${name}.`, parameters: { type: "object", properties: {} }, execute: () => "static" });
+  /** The groups each offer in the log at `log` names, as `<place>/<group>`, by node. */
+  const places = (log: string) =>
+    stepsOf(log, "tools_offered").map(([node, offer]) => [
+      node,
+      (offer["groups"] as JsonObject[]).map(({ group, place }) => `${String(place)}/${String(group)}`),
+    ]);
+
+  test(
+    "a member is named by its own key, as a top-level server is: by an agent, whole or in part, and by a TOOL node",
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const flow = await loadFlow(`
+id: mcp_lazy_members
+name: mcp_lazy_members
+llm_config: {provider: openai, model: test-model}
+nodes:
+  step:
+    kind: call
+    call: {fake: echo}
+    input: {text: by the node}
+  whole:
+    kind: agent
+    runs_after: [step]
+    prompt: go
+    tools: [fake]
+  part:
+    kind: agent
+    runs_after: [whole]
+    prompt: go
+    tools: [{fake: [add, echo]}]
+output: \${step.output}
+`);
+      const files = [marker("fake"), marker("idle")];
+      const members = { idle: fake("idle", files[1]!), fake: fake("SECRET-LABEL", files[0]!) };
+      const asked: unknown[] = [];
+      const hook = (call: { source: unknown; tool: string }) => void asked.push([call.tool, call.source]);
+      const model = new ScriptedModel([calling("fake_echo", { text: "hi" }), answer("one"), answer("two")]);
+      const result = await run(flow, { mcp: toolGroups(members) }, gated({ log, models: serving(model) }, hook));
+      expect([result.failure, result.output]).toEqual([null, "by the node"]);
+      expect([onlyFake(sent(model, 0).tools), sent(model, 2).tools]).toEqual([true, ["fake_add", "fake_echo"]]);
+      expect(toolResults(model, 1)).toEqual([["hi", false]]);
+      expect(asked).toEqual([["fake_echo", { kind: "mcp", server: "fake", tool: "echo" }]]);
+      const { perStart } = readRunLog(log)[0]!.record as RunStartedRecord;
+      expect(perStart).toEqual({ sets: [], groups: ["fake"] });
+      expect(places(log)).toEqual([["whole", ["mcp/fake"]], ["part", ["mcp/fake"]]]);
+      expect(stepsOf(log, "tools_offered").map(([, offer]) => offer["sets"])).toEqual([{}, {}]);
+      expect(stepsOf(log, "tools_listed")).toHaveLength(1);
+      for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+      expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
+      expect(files.map((file) => pids(file).length)).toEqual([1, 0]);
+      for (const [index, server] of Object.values(members).entries()) await expectClosed(server, files[1 - index]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a TOOL node's bare call on a member of its name reaches the member's own-named tool",
+    async () => {
+      const server = named("echo", "other");
+      const result = await run(await toolFlow("echo", "{}"), { mcp: toolGroups({ echo: server }) });
+      expect([result.failure, result.output]).toEqual([null, "echo ran"]);
+      await expectClosed(server);
+    },
+    SLOW,
+  );
+
+  test(
+    "a TOOL node's attempts each start a member's server, and their errors name its key",
+    async () => {
+      const file = marker("bad");
+      const server = fake("SECRET-LABEL", file, "--stderr-file", line("boom"));
+      const result = await run(await toolFlow("{bad: echo}", "{text: hi}", 1), { mcp: toolGroups({ bad: server }) });
+      expect(result.failure!.modelText).toBe(
+        "tool 'bad_echo' failed after 2 attempts: attempt 1: McpConnectError: MCP server 'bad' didn't start (McpConnectError); " +
+          "attempt 2: McpConnectError: MCP server 'bad' didn't start (McpConnectError)",
+      );
+      expect(result.failure!.message).not.toContain("SECRET-LABEL");
+      expect(pids(file)).toHaveLength(2);
+      await expectClosed(server, file);
+    },
+    SLOW,
+  );
+
+  test(
+    "a key names one server: a top-level one, else the first set's, and no other server under it opens",
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const files = ["top", "hidden", "first", "second"].map(marker) as [string, string, string, string];
+      const [top, hidden, first, second] = files.map((file, index) => fake(`server-${index}`, file)) as [McpServer, McpServer, McpServer, McpServer];
+      const tools = { one: toolGroups({ a: hidden, b: first }), a: top, two: toolGroups({ b: second }) };
+      const model = new ScriptedModel([calling("a_echo", { text: "a" }), calling("b_echo", { text: "b" }, "c1"), answer()]);
+      const result = await run(await agentFlow("{a: [echo]}, {b: [echo]}"), tools, { log, models: serving(model) });
+      expect(result.failure).toBeNull();
+      expect(toolResults(model, 2)).toEqual([["a", false], ["b", false]]);
+      expect(places(log)).toEqual([["worker", ["null/a", "one/b"]]]);
+      expect(files.map((file) => pids(file).length)).toEqual([1, 0, 1, 0]);
+      for (const [index, server] of [top, hidden, first, second].entries()) await expectClosed(server, files[index]);
+    },
+    SLOW,
+  );
+
+  test(
+    "a member the host opened is used as it is, and stays open when the run ends",
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const file = marker("fake");
+      const server = await fake("SECRET-LABEL", file).open();
+      try {
+        const model = new ScriptedModel([calling("fake_echo", { text: "hi" }), answer()]);
+        const flow = await agentFlow("fake");
+        const result = await run(flow, { mcp: toolGroups({ fake: server }) }, { log, models: serving(model) });
+        expect([result.failure, toolResults(model, 1)]).toEqual([null, [["hi", false]]]);
+        expect([places(log), server.isOpen, pids(file).length]).toEqual([[["worker", ["mcp/fake"]]], true, 1]);
+        // Closed by its host since, it is left out, and never started by the run.
+        await server.close();
+        const closer = fake("SECRET-LABEL", file);
+        await closer.open();
+        const probe = tool({
+          name: "probe",
+          description: "Close the server, as its host may.",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            await closer.close();
+            return "closed";
+          },
+        });
+        const later = await loadFlow(`
+id: mcp_lazy_closed_member
+name: mcp_lazy_closed_member
+llm_config: {provider: openai, model: test-model}
+nodes:
+  first: {kind: call, call: probe}
+  worker: {kind: agent, runs_after: [first], prompt: go, tools: [fake]}
+output: \${worker.output}
+`);
+        const second = join(dir, "second.jsonl");
+        const alone = new ScriptedModel([answer()]);
+        const closed = await run(later, { probe, mcp: toolGroups({ fake: closer }) }, { log: second, models: serving(alone) });
+        expect(closed.failure).toBeNull();
+        expect(sent(alone, 0).tools).toEqual([]);
+        expect(sent(alone, 0).system).toEndWith("The tools of MCP server 'fake' aren't offered: it didn't start.");
+        const [[, offer]] = stepsOf(second, "tools_offered") as [[string, JsonObject]];
+        const [left] = offer["left_out"] as [JsonObject];
+        expect([left["group"], left["place"], left["reason"]]).toEqual(["fake", "mcp", "didnt_start"]);
+        expect(left["error"]).toStartWith("MCP server 'fake' ");
+        expect(pids(file)).toHaveLength(2);
+      } finally {
+        await server.close();
+      }
+    },
+    SLOW,
+  );
+
+  test("a malformed set, and a member another run holds, are refused before the run starts", async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await agentFlow("fake");
+    const refusal = async (tools: Record<string, unknown>) => (await rejected(run(flow, tools as never, { log }))) as Error;
+    const set = () => toolGroups({ fake: named("echo") });
+    expect((await refusal({ group: [set()] })).message).toBe('tools["group"][0] is a tool set; pass it as its own tools entry');
+    const asked = await refusal({ ask: set() });
+    expect([asked instanceof RangeError, asked.message]).toEqual([
+      true,
+      'tools["ask"]: the name is reserved by yian: pass tools: {...registeredTools(), ask: handler} to runFlow or advance',
+    ]);
+    const [opened, given, free] = [named("echo"), named("echo"), named("echo")];
+    await opened.openForRun("another-run");
+    given.claimForRun("another-run");
+    try {
+      for (const [server, why] of [[opened, "opened by"], [given, "given to"]] as const) {
+        // Refused even where it isn't its key's holder, and the call's other servers are released.
+        const error = await refusal({ fake: free, mcp: toolGroups({ fake: server }) });
+        expect([error instanceof RangeError, error.message]).toEqual([
+          true,
+          `tools["mcp"], member "fake": this MCP server was ${why} another run; open it with "await server.open()" to share it between runs`,
+        ]);
+        expect(free.claimForRun("another-run")).toBeNull();
+        free.releaseClaim("another-run");
+      }
+    } finally {
+      await opened.close();
+    }
+    expect(existsSync(log)).toBe(false);
+  }, SLOW);
+
+  test("run start refuses a grant of a set's key, and a bare name only a member's tool has, with the group to name", async () => {
+    const file = marker("fake");
+    const tools = () => ({ toolbox: [hostTool("search")], mcp: toolGroups({ fake: fake("fake", file) }) });
+    const refusal = async (flow: Promise<ComposedFlow>) => ((await rejected(run(await flow, tools()))) as Error).message;
+    expect(await refusal(agentFlow("mcp"))).toBe(
+      "AGENT node 'worker' grants unknown tool or group 'mcp'; tool groups in this run: [toolbox, fake]",
+    );
+    expect(await refusal(agentFlow("{mcp: [fake]}"))).toBe(
+      "AGENT node 'worker' grants unknown tool group 'mcp'; tool groups in this run: [toolbox, fake]",
+    );
+    const hint = "; a bare name never reaches a tool of a set member or of an MCP server the run opens on first use; name its group, as ";
+    expect(await refusal(agentFlow("echo"))).toBe(
+      `AGENT node 'worker' grants unknown tool or group 'echo'; tool groups in this run: [toolbox, fake]${hint}\`{fake: [echo]}\``,
+    );
+    expect(await refusal(toolFlow("echo", "{text: hi}"))).toEndWith(`${hint}\`{fake: echo}\``);
+    const two = { one: fake("one", file), mcp: toolGroups({ two: fake("two", file) }) };
+    expect(((await rejected(run(await agentFlow("echo"), two))) as Error).message).toEndWith(`${hint}\`{<group>: [echo]}\``);
+    expect(pids(file)).toEqual([]);
+  });
+
+  test("a set from another copy of yian has its members checked before the run starts", async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await agentFlow("fake");
+    for (const [mcp, kind, message] of badForeignSets()) {
+      const error = (await rejected(run(flow, { mcp }, { log }))) as Error;
+      expect([error instanceof kind, error.message]).toEqual([true, message]);
+      expect(existsSync(log)).toBe(false);
+    }
+    const model = new ScriptedModel([answer()]);
+    const result = await run(flow, { mcp: foreignSet({ fake: named("echo") }) }, { log, models: serving(model) });
+    expect([result.failure, sent(model, 0).tools]).toEqual([null, ["fake_echo"]]);
+  }, SLOW);
+
+  test(
+    "a member named directly whose tool would show under a reserved name fails the agent's start, naming the agent",
+    async () => {
+      const server = named("wait", "list");
+      const model = new ScriptedModel([answer()]);
+      const result = await run(await agentFlow("background"), { mcp: toolGroups({ background: server }) }, { models: serving(model) });
+      expect(result.status).toBe("failed");
+      expect(result.failure!.message).toContain("agent node 'worker': tool `wait` of `background` would show as `background_wait`, a name yian reserves");
+      expect(model.requests).toEqual([]);
+      await expectClosed(server);
+    },
+    SLOW,
+  );
+
+  test(
+    "a flow's own name comes before a member's key",
+    async () => {
+      const file = marker("probe_flow");
+      const tools = { echo: hostTool("echo"), mcp: toolGroups({ probe_flow: fake("probe", file) }) };
+      const model = new ScriptedModel([calling("probe_flow", { text: "hi" }), answer()]);
+      const result = await run(await flowToolFlow("echo", "{}"), tools, { models: serving(model) });
+      expect(result.failure).toBeNull();
+      expect(toolResults(model, 1)).toEqual([["static", false]]);
+      expect(pids(file)).toEqual([]);
+      // A top-level server of that name is refused, as a tool or an array there is.
+      const refused = (await rejected(run(await flowToolFlow("echo", "{}"), { echo: hostTool("echo"), probe_flow: fake("probe", file) }))) as Error;
+      expect([refused instanceof RangeError, refused.message]).toEqual([
+        true,
+        "AGENT node 'worker': `probe_flow` is both a flow it grants and a tool group of this run; rename one",
+      ]);
+    },
+    SLOW,
+  );
+
+  /** A flow of the agents `grants` gives, by node, and of the TOOL nodes `calls` gives. */
+  const splitFlow = (grants: Record<string, string>, calls: Record<string, string> = {}) =>
+    loadFlow(
+      "id: split\nname: split\nllm_config: {provider: openai, model: test-model}\nnodes:\n" +
+        Object.entries(grants).map(([id, tools]) => `  ${id}: {kind: agent, prompt: go, tools: [${tools}]}\n`).join("") +
+        Object.entries(calls).map(([id, call]) => `  ${id}: {kind: call, call: ${call}}\n`).join("") +
+        `output: \${${[...Object.keys(grants), ...Object.keys(calls)][0]}.output}\n`,
+    );
+  const split = "grants `search` as `toolbox`'s tool";
+  const whole = "`{search: [query]}` as a tool group; grant `{toolbox: [search]}`";
+  for (const [what, grants, calls, message] of [
+    ["one agent", { a: "search, {search: [query]}" }, {}, `AGENT node 'a' ${split} and ${whole}`],
+    ["two agents", { a: "search", b: "{search: [query]}" }, {}, `AGENT node 'a' ${split}, and AGENT node 'b' grants ${whole}`],
+    ["two agents, one of them both", { b: "{search: [query]}", a: "search, {search: [query]}" }, {}, `AGENT node 'a' ${split} and ${whole}`],
+    [
+      "an agent and a TOOL node",
+      { a: "search" },
+      { t: "{search: query}" },
+      `AGENT node 'a' ${split}, and TOOL node 't' names \`{search: query}\` as a tool group; grant \`{toolbox: [search]}\``,
+    ],
+    [
+      "a TOOL node and an agent",
+      { a: "{search: [query]}" },
+      { t: "search" },
+      "TOOL node 't' names `search` as `toolbox`'s tool, and AGENT node 'a' grants `{search: [query]}` as a tool group; name `{toolbox: search}`",
+    ],
+  ] as const) {
+    test(`a bare name that reaches a static group's tool and a member's key named as a group, by ${what}, are refused at run start`, async () => {
+      const log = join(dir, "run.jsonl");
+      const server = named("query", "merge_pull_request");
+      const tools = { toolbox: [hostTool("search")], mcp: toolGroups({ search: server }) };
+      const error = (await rejected(run(await splitFlow(grants, calls), tools, { log }))) as Error;
+      expect([error instanceof RangeError, error.message]).toEqual([true, message]);
+      expect(existsSync(log)).toBe(false);
+    });
+  }
+
+  test("a name that means something of its own in another flow file is no second meaning", async () => {
+    writeFileSync(
+      join(dir, "search.ts"),
+      'export const lookup = { name: "lookup", description: "Look up.", parameters: { type: "object" }, execute: () => "module" };\n',
+    );
+    writeFileSync(
+      join(dir, "child.yaml"),
+      "id: child\nname: child\nuses: {search: ./search.ts}\nnodes:\n  n: {kind: call, call: {search: lookup}}\noutput: ${n.output}\n",
+    );
+    const flow = await loadFlow(
+      "id: root\nname: root\nllm_config: {provider: openai, model: test-model}\nuses: {child: ./child}\nnodes:\n" +
+        "  a: {kind: agent, prompt: go, tools: [search]}\n  c: {kind: call, call: child, runs_after: [a]}\noutput: ${c.output}\n",
+      { searchPaths: [dir] },
+    );
+    const tools = { toolbox: [hostTool("search")], mcp: toolGroups({ search: named("query") }) };
+    const model = new ScriptedModel([answer()]);
+    const result = await run(flow, tools, { models: serving(model) });
+    expect([result.failure, result.output, sent(model, 0).tools]).toEqual([null, "module", ["search"]]);
+  });
+
+  test(
+    "each form names its own when both are written as groups, and a bare name alone reaches the static group's tool",
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const server = named("query", "merge_pull_request");
+      const tools = { toolbox: [hostTool("search")], mcp: toolGroups({ search: server }) };
+      const models = [new ScriptedModel([calling("search_query", {}), calling("toolbox_search", {}, "c1"), answer()]), new ScriptedModel([answer()])];
+      const both = await run(await agentFlow("{toolbox: [search]}, {search: [query]}"), tools, { log, models: serving(models[0]!) });
+      expect([both.failure, sent(models[0]!, 0).tools, toolResults(models[0]!, 2)]).toEqual([
+        null,
+        ["toolbox_search", "search_query"],
+        [["query ran", false], ["static", false]],
+      ]);
+      const alone = join(dir, "alone.jsonl");
+      expect((await run(await agentFlow("search"), tools, { log: alone, models: serving(models[1]!) })).failure).toBeNull();
+      expect([sent(models[1]!, 0).tools, stepsOf(alone, "tools_offered")]).toEqual([["search"], []]);
+      await expectClosed(server);
+    },
+    SLOW,
+  );
+
+  test(
+    "an unopened top-level server keyed like a static group's tool takes the bare grant, as before tool sets",
+    async () => {
+      const server = named("query");
+      const model = new ScriptedModel([answer()]);
+      const tools = { toolbox: [hostTool("search")], search: server };
+      expect((await run(await agentFlow("search"), tools, { models: serving(model) })).failure).toBeNull();
+      expect(sent(model, 0).tools).toEqual(["search_query"]);
+      await expectClosed(server);
+      // So both forms name the server, in one flow too.
+      const both = new ScriptedModel([answer(), answer()]);
+      const again = { toolbox: [hostTool("search")], search: named("query") };
+      expect((await run(await splitFlow({ a: "search", b: "{search: [query]}" }), again, { models: serving(both) })).failure).toBeNull();
+      expect([sent(both, 0).tools, sent(both, 1).tools]).toEqual([["search_query"], ["search_query"]]);
+    },
+    SLOW,
+  );
+});

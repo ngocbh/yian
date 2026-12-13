@@ -48,6 +48,7 @@ import {
 import { pending, ToolContext } from "../../src/tools/context.ts";
 import { PermanentToolError, ReportedToolError, TransientToolError } from "../../src/tools/errors.ts";
 import { FunctionTool, tool } from "../../src/tools/function_tools.ts";
+import { isToolGroups, ToolGroups, toolGroups } from "../../src/tools/registry.ts";
 import { VariablePool } from "../../src/typesys/pool.ts";
 import { InboxRef, MemoryRef } from "../../src/typesys/values.ts";
 import { assembleText, loadError } from "../helpers/declarations.ts";
@@ -158,7 +159,7 @@ test("only the final log-only runtime and run API remain", () => {
   expect(Object.getOwnPropertyNames(run.RunResult.prototype)).toEqual(["constructor"]);
 });
 
-test("the package root exports exactly its documented root list plus ToolAttemptsFailed, pending, the message names, InboxRef, the host calls, nodeView, the input checks, the memory names and the author label", () => {
+test("the package root exports exactly its documented root list plus ToolAttemptsFailed, pending, the message names, InboxRef, the host calls, nodeView, the input checks, the memory names, the author label and the tool sets", () => {
   const expected: Record<string, unknown> = {
     loadFlow,
     FLOW_TEMPLATE,
@@ -222,6 +223,9 @@ test("the package root exports exactly its documented root list plus ToolAttempt
     isBackgroundCancelled,
     isBackgroundTimedOut,
     isBackgroundDetached,
+    ToolGroups,
+    isToolGroups,
+    toolGroups,
   };
   expect(Object.keys(yian).sort()).toEqual(Object.keys(expected).sort());
   const exported = yian as Record<string, unknown>;

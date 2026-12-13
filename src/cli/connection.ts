@@ -68,14 +68,14 @@ import {
   connectionRecord,
   ConnectionSnapshot,
   connectionSnapshot,
-  connectionView,
   embeddingModel,
   envConnections,
   keyedEndpoint,
   keylessEndpoint,
   type NamedConnection,
+  usedVariable,
 } from "../llm_clients/connection.ts";
-import { defaultEndpoint, prefersResponses } from "../llm_clients/endpoints.ts";
+import { prefersResponses } from "../llm_clients/endpoints.ts";
 import { chatModelFromConfig, warnOnce } from "../llm_clients/factory.ts";
 import { listConnectionModels, listModels, ModelListError } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
@@ -1020,9 +1020,8 @@ function onceDone<T>(done: string, read: () => T): T {
 function usedOn(provider: string, { providerDefaults }: StoreState, env: CliIo["env"]): string | null {
   const saved = providerDefaults[provider];
   if (saved !== undefined) return saved;
-  // An Azure run takes the token before the key, though only a call that names the token's connection gets it.
-  if (provider === "azure" && env(AZURE_AD_TOKEN_ENV)) return `env:${AZURE_AD_TOKEN_ENV}`;
-  return connectionView(false, env).providerDefault(provider);
+  const used = usedVariable(provider, env);
+  return used === null ? null : `env:${used.variable}`;
 }
 
 /**
@@ -1228,9 +1227,7 @@ export async function keyModels(
   if (provider === "azure") return null;
   try {
     const apiKey = io.env(variable) ?? null;
-    // Runs on Google's variable go to its built-in endpoint; only a saved login has another.
-    const baseUrl =
-      provider === "google" ? defaultEndpoint(provider, "api_key") : signInEndpoint(provider, true, io.env);
+    const baseUrl = signInEndpoint(provider, true, io.env);
     const listed = await (deps.listModels ?? listModels)(provider, { apiKey, baseUrl, timeout });
     if (listed === null) return null;
     return provider === "openai" ? textModels(listed) : listed;

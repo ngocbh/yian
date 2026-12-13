@@ -4815,7 +4815,8 @@ describe("a command a message offers works as printed, and puts right what the m
       },
     });
     expect(await refused(() => removed)).toBe(
-      "The saved openai connection this run uses is gone; run `yian connection add openai` and start a new run",
+      "The saved openai connection this run uses is gone; restore it to resume this run, or run " +
+        "`yian connection add openai` and start a new run",
     );
   });
 
@@ -4823,12 +4824,10 @@ describe("a command a message offers works as printed, and puts right what the m
     const { env, vars, follow } = offering();
     const openai = { method: "api_key", endpoint: "https://api.openai.com/v1", store_path: null };
     const missing = { ...openai, source: "missing", credential_id: null };
-    const unset = { ...openai, source: "environment", credential_id: "0".repeat(64) };
     const noAzureKey = (name: string) => (name === "AZURE_OPENAI_API_KEY" ? undefined : vars[name]);
     const azure = { provider: "azure", model: "m1", base_url: "https://r.openai.azure.com" };
     const messages = [
       await refused(() => connectionCredentials(missing, "openai", { env })),
-      await refused(() => connectionCredentials(unset, "openai", { env: () => undefined })),
       await refused(() => chatModelFromConfig(azure, { env: noAzureKey, onWarning: () => {} })),
       await refused(() => ensureEnvKey("xai", { env: new CommandEnv(() => undefined), terminal: null })),
       new ConnectionFault({ code: "provider.connection_missing", connection: "work", provider: "google" }).message,
@@ -5307,24 +5306,23 @@ describe("loginModels", () => {
 
 describe("keyModels", () => {
   const GATEWAY = "https://gateway.example.com";
-  // Where a run on the variable's key goes: Google's host alone isn't read from its variable.
-  test.each<[string, string, string, string | null]>([
-    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", GATEWAY],
-    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL", GATEWAY],
-    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL", GATEWAY],
-    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", defaultEndpoint("google", "api_key")],
-  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, url, endpoint) => {
+  test.each([
+    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL"],
+    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, url) => {
     const c = checks();
     Object.assign(c.env, { [variable]: "private-key", [url]: GATEWAY });
     c.fake.models = ["gpt-m"];
     const { io } = fakeIo({ env: c.env });
     expect(await keyModels(provider, variable, io, c.deps)).toEqual(["gpt-m"]);
-    expect(c.fake.listings).toEqual([[provider, "private-key", endpoint]]);
+    expect(c.fake.listings).toEqual([[provider, "private-key", GATEWAY]]);
 
     const { requests, send } = recorder(refusal(400, "stop"));
     const chat = await realChatModel(send)({ provider, model: "gpt-m" }, { env: io.env });
     const prompt = new Message({ role: "user", parts: [new TextPart("hi")] });
     await expect(collect(chat.stream(new Request({ messages: [prompt] })))).rejects.toThrow();
-    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${endpoint}/`)]);
+    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${GATEWAY}/`)]);
   });
 });

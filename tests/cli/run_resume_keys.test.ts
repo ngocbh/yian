@@ -3,7 +3,7 @@
  * logins and keys typed at a prompt. The model is a fake `fetch`.
  */
 
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -609,6 +609,53 @@ test("resume of keyless vllm run needs no key", async () => {
 
   expect(result.code, result.output).toBe(0);
   expect(result.stdout).toContain("written offline");
+});
+
+describe("a run and its resume check the environment's connection as its calls use it", () => {
+  const AZURE = { AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com", OPENAI_API_VERSION: "2024-10-21" };
+  const azureFlow = FLOW.replace("{provider: PROVIDER,", `{provider: azure, base_url: "${AZURE.AZURE_OPENAI_ENDPOINT}",`);
+
+  test("azure's token needs no key", async () => {
+    Object.assign(vars, AZURE);
+    const flow = flowFile(tmp, "azure", azureFlow);
+    const log = await unfinishedLog(flow, { envVar: "AZURE_OPENAI_AD_TOKEN", key: "ad-token" });
+    vars["AZURE_OPENAI_AD_TOKEN"] = "ad-token";
+    for (const args of [["run", flow, "--input", "topic=x", "--log", join(tmp, "fresh.jsonl")], ["run", "--resume", log]]) {
+      const result = await withFetch(fakeModel, () => command(args, () => {}));
+      expect([result.code, result.prompts], result.output).toEqual([0, 0]);
+      expect(authorizations).toEqual(["Bearer ad-token"]);
+    }
+  });
+
+  test.each([
+    ["from an input", "provider: '${input.topic}', ", [], "not a known provider"],
+    ["from --provider", "", ["--provider", "nope"], 'Input should be "openai"'],
+  ])("a provider yian doesn't know, %s, is refused for that alone", async (_, provider, flags, says) => {
+    const flow = flowFile(tmp, "", FLOW.replace("provider: PROVIDER, ", provider));
+    const args = ["run", flow, "--input", "topic=nope", "--log", join(tmp, "fresh.jsonl"), ...flags];
+    const result = await withFetch(noModel, () => command(args));
+    expect([result.code, result.output]).toEqual([1, expect.stringContaining(says)]);
+    expect(result.output).not.toContain("connection");
+  });
+
+  test.each([
+    ["a key beside plain http", "anthropic", { ANTHROPIC_API_KEY: "sk-ant" }, { ANTHROPIC_BASE_URL: "http://gw.example" }, "env:ANTHROPIC_API_KEY"],
+    ["a local server's URL", "vllm", {}, { VLLM_BASE_URL: "not a url" }, "env:VLLM_BASE_URL"],
+    ["azure's key alone", "azure", { ...AZURE, AZURE_OPENAI_API_KEY: "k" }, { AZURE_OPENAI_ENDPOINT: "" }, "env:AZURE_OPENAI_API_KEY"],
+  ])("%s is refused before anything is written", async (_, provider, good, bad, name) => {
+    const flow = flowFile(tmp, provider, provider === "azure" ? azureFlow : FLOW);
+    Object.assign(vars, good);
+    const log = await unfinishedLog(flow, { envVar: null });
+    const before = readFileSync(log);
+    Object.assign(vars, bad);
+    for (const args of [["run", flow, "--input", "topic=x", "--log", join(tmp, "fresh.jsonl")], ["run", "--resume", log]]) {
+      const result = await withFetch(noModel, () => command(args));
+      expect([args[1], result.code, reached]).toEqual([args[1], 1, []]);
+      expect(result.output).toContain(`The environment connection ${name} can't be used: `);
+    }
+    expect(readFileSync(log)).toEqual(before);
+    expect(existsSync(join(tmp, "fresh.jsonl"))).toBe(false);
+  });
 });
 
 const CALL_TIME_FLOW = FLOW.replace(

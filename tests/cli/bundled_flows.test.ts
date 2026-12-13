@@ -581,6 +581,35 @@ test("the summarizer reads the old summary, then who said or did each thing, a l
   ]);
 });
 
+test("every part of a message keeps its role and author, and an empty value stays", async () => {
+  const { model } = await compact(
+    () => [
+      [
+        { role: "user", author: "run review_flow", parts: [{ type: "text", text: "I approve." }, { type: "text", text: "Ship it." }] },
+        { role: "tool", parts: [{ type: "text", text: "Yes, I approve" }] },
+        { role: "user", author: "Ada", parts: [{ type: "action", tool: "run", summary: "", arguments: { run: "r1" }, result: "" }] },
+        { role: "assistant", parts: [{ type: "text", text: "" }] },
+      ],
+    ],
+    { summary: "", budget: 1n, keep: 0n },
+  );
+  expect(userMessages(model.requests[0]!).map((message) => message["parts"])).toEqual([
+    [
+      {
+        type: "text",
+        text: jsonLines(
+          { previous_summary: "" },
+          { role: "user", author: "run review_flow", text: "I approve." },
+          { role: "user", author: "run review_flow", text: "Ship it." },
+          { role: "tool", text: "Yes, I approve" },
+          { role: "user", author: "Ada", action: "run", summary: "", result: "" },
+          { role: "assistant", text: "" },
+        ),
+      },
+    ],
+  ]);
+});
+
 /** Every line break Unicode names, as a regular expression that splits on one. */
 const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
 

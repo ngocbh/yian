@@ -163,7 +163,7 @@ for (const block of ["{store: false}", null]) {
   });
 }
 
-test("without store the requests and their recorded digests are today's", async () => {
+test("without store the requests and their recorded digests are fixed", async () => {
   const { env, log, bodies } = await run(null);
   const system = JSON.stringify({ type: "message", role: "system", content: DEFAULT_SYSTEM });
   const tools = JSON.stringify(TOOLS);
@@ -174,7 +174,7 @@ test("without store the requests and their recorded digests are today's", async 
   ]);
   expect(modelCalls(log).map((step) => step["request_sha256"])).toEqual([
     "c43df876a62efe4393899a0574e0c56d6fd6c4924dc557d19825236e4a1f1114",
-    "38fdf78e6eaff477a5f1cfb3638792b75aed4db158c12af6c00d6794afc04aea",
+    "c995ec258fd0bb7d7c53900a7fb675169e1256bbce998cb73dfc8eea7afc4dfa",
   ]);
   await expectRebuilt(log, env);
 });

@@ -77,17 +77,9 @@ expect:
     - null
     - effective_llm_by_static_path:
         after:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-test
           provider: anthropic
         reply:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-test
           provider: anthropic
       num_workers: 0
@@ -118,6 +110,14 @@ expect:
     - reply
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - reply
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -135,15 +135,23 @@ expect:
     - value: draft
   - - pool_commit
     - reply
-    - {key: reply.new_messages, steps: [9]}
+    - {key: reply.new_messages, steps: [10]}
   - - node_succeeded
     - reply
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, after]
   - - node_step
     - after
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - after
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -161,17 +169,17 @@ expect:
     - value: final
   - - pool_commit
     - after
-    - {key: after.new_messages, steps: [14]}
+    - {key: after.new_messages, steps: [16]}
   - - node_succeeded
     - after
-    - {commit: 15, messages: 16}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: final
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 21}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -190,13 +198,13 @@ expect:
       node_id: reply
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: claude-test
       node_id: reply
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: reply
       output: draft
@@ -208,13 +216,13 @@ expect:
       node_id: after
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: claude-test
       node_id: after
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: after
       output: final
@@ -233,22 +241,22 @@ expect:
     key: text
     node_id: reply
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: reply
     index: 1
-    n: 1
+    n: 2
   - chunk: final
     final: false
     key: text
     node_id: after
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: after
     index: 1
-    n: 1
+    n: 2

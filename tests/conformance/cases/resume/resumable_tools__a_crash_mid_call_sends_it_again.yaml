@@ -1,6 +1,6 @@
-# `save` is resumable. The crash cuts the agent after its reply's model_call (record 9), once
+# `save` is resumable. The crash cuts the agent after its reply's model_call (record 10), once
 # `save` ran but before its tool_result was written. The resumed agent sends the call again under
-# the same call id (r1/writer/1/0), attempt 2, instead of closing it `crashed`; the stub answers
+# the same call id (r1/writer/2/0), attempt 2, instead of closing it `crashed`; the stub answers
 # the call id it already answered with the same entry, as an idempotent tool would.
 kind: resume
 flow: |
@@ -42,17 +42,17 @@ host:
           role: assistant
           parts:
           - {type: text, text: done}
-  crash_after_record: 9
+  crash_after_record: 10
 expect:
   output: {status: succeeded, output: done}
   tool_calls:
     save:
     - args: {topic: a}
-      call_id: r1/writer/1/0
+      call_id: r1/writer/2/0
       attempt: 1
       node: writer
     - args: {topic: a}
-      call_id: r1/writer/1/0
+      call_id: r1/writer/2/0
       attempt: 2
       node: writer
   trace:
@@ -62,7 +62,6 @@ expect:
         writer:
           model: claude-test
           provider: anthropic
-          _connection: {method: api_key, source: environment, endpoint: null}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -88,6 +87,14 @@ expect:
     - writer
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - writer
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -110,12 +117,21 @@ expect:
   - [node_started, writer]
   - - node_step
     - writer
-    - n: 2
-      step: {call_id: c1, is_error: false, kind: tool_result, output: saved:a}
+    - n: 3
+      step: {kind: llm_config, effective_llm_config: {model: claude-test, provider: anthropic}, layered_llm_config: null}
   - - node_step
     - writer
-    - n: 3
+    - n: 4
       step:
+        kind: tool_result
+        output: saved:a
+        call_id: c1
+        is_error: false
+  - - node_step
+    - writer
+    - n: 5
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -134,14 +150,14 @@ expect:
   - - pool_commit
     - writer
     - key: writer.new_messages
-      steps: [9, 12, 13]
+      steps: [10, 14, 15]
   - - node_succeeded
     - writer
-    - {commit: 14, messages: 15}
+    - {commit: 16, messages: 17}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 20}

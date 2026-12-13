@@ -20,8 +20,8 @@ const CALLS = [
 /**
  * Run `body` with a decoy store at both places the environment's store can be, `$YIAN_AUTH_FILE` and
  * `$HOME/.config/yian/auth.json`, each with a default OpenAI login on `DECOY_KEY`, and expect it to
- * reach neither: a call on a decoy's folder throws and is counted, the folder itself can't be opened,
- * and the environment isn't asked where its store is.
+ * reach neither: a call on a decoy's folder throws and is counted, and the folder itself can't be
+ * opened. A run may ask the environment where its store is, to record that it was given another.
  *
  * `body` gets an environment of the test's `HOME` and `YIAN_AUTH_FILE`, and `vars`.
  */
@@ -34,11 +34,7 @@ export async function besideDecoys<T>(
   const decoys = [process.env["YIAN_AUTH_FILE"], join(home, ".config", "yian", "auth.json")];
   for (const decoy of decoys) await seedLogin(decoy, { provider: "openai", key: DECOY_KEY, model: "decoy-model" });
   const folders = decoys.map((decoy) => dirname(decoy));
-  const asked = new Set<string>();
-  const env: Env = (name) => {
-    asked.add(name);
-    return vars[name] ?? (name === "HOME" || name === "YIAN_AUTH_FILE" ? process.env[name] : undefined);
-  };
+  const env: Env = (name) => vars[name] ?? (name === "HOME" || name === "YIAN_AUTH_FILE" ? process.env[name] : undefined);
   const touched: string[] = [];
   for (const folder of folders) fs.chmodSync(folder, 0o000);
   const spies = CALLS.map((name) => {
@@ -58,6 +54,6 @@ export async function besideDecoys<T>(
     for (const spy of spies) spy.mockRestore();
     for (const folder of folders) fs.chmodSync(folder, 0o700);
   }
-  expect([touched, [...asked].filter((name) => ["YIAN_AUTH_FILE", "XDG_CONFIG_HOME"].includes(name))]).toEqual([[], []]);
+  expect(touched).toEqual([]);
   return result;
 }

@@ -322,8 +322,8 @@ See [Inboxes and waiting](https://yian.readthedocs.io/inboxes/).
 
 Never put a credential in a flow file or an input: the run log records both. Keep it in the
 environment: `yian connection add` saves a provider login, an MCP server's config reads `${VAR}`, and
-a code node or host tool reads the variable itself. `api_key`, `headers`, `organization` and `project` in
-`llm_config:` are load errors, and so is `base_url` outside `provider: azure`.
+a code node or host tool reads the variable itself. `api_key`, `base_url`, `headers`, `organization` and
+`project` in `llm_config:` are load errors.
 
 ## Before you hand the flow over
 

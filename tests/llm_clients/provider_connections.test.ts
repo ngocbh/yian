@@ -36,25 +36,20 @@ import {
   blockProblem,
   callCredentials,
   checkModelConfig,
+  bindConnection,
   type Connection,
   connectionCredentials,
-  connectionSnapshot,
-  ConnectionSnapshot,
+  connectionForm,
+  connectionRecord,
   connectionView,
   defaultEmbedding,
   embeddingModel,
   envConnectionId,
   envConnections,
-  keyIdentity,
-  legacyConnectionConfig,
-  legacyConnectionMap,
   refusedBlock,
   resolveModelConfig,
   resolveRequested,
   splitModelConfig,
-  usedHostKey,
-  validateConnection,
-  withoutHostKey,
 } from "../../src/llm_clients/connection.ts";
 import { defaultEndpoint, OPENAI_COMPATIBLE } from "../../src/llm_clients/endpoints.ts";
 import {
@@ -66,27 +61,21 @@ import { requireConcreteSelection, validateLayer } from "../../src/llm_clients/l
 import type { Send } from "../../src/platform.ts";
 import { type LoginFields, seedLogin } from "../helpers/seed_login.ts";
 
-const STORE: Connection = {
+/** The record of a saved connection of `provider`, with `changes` applied. */
+const saved = (provider: string, endpoint: string, changes: Record<string, unknown> = {}) => ({
+  name: "work",
+  id: `c_${"a".repeat(32)}`,
+  provider,
   method: "api_key",
-  source: "store",
-  credential_id: "abc",
-  endpoint: null,
-  store_path: "/abs/auth.json",
-};
-const ENVIRONMENT: Connection = {
-  method: "api_key",
-  source: "environment",
-  credential_id: null,
-  endpoint: null,
-  store_path: null,
-};
-const OPENAI_STORE: Connection = { ...STORE, endpoint: "https://api.openai.com/v1" };
+  endpoint,
+  organization: null,
+  project: null,
+  header_names: [],
+  ...changes,
+});
+const ANTHROPIC = saved("anthropic", "https://api.anthropic.com");
+const OPENAI = saved("openai", "https://api.openai.com/v1");
 const HEADER_VALUE = "gw-token-3f9a20c1";
-
-/** Return `base` with `changes` applied. */
-function withChanges(base: object, changes: Record<string, unknown>): Record<string, unknown> {
-  return { ...base, ...changes };
-}
 
 /** Return the error `run` throws, failing the test if it throws none. */
 function thrown(run: () => unknown): Error {
@@ -123,27 +112,19 @@ async function faultOf(promise: Promise<unknown>) {
   return { code, connection, provider, recordedId, currentId, message };
 }
 
-/** The message of the fault of a saved `provider` connection that is gone. */
-const gone = (provider: string) =>
-  `The saved ${provider} connection this run uses is gone; restore it to resume this run, or run ` +
-  `\`yian connection add ${provider}\` and start a new run`;
-/** The message of the fault of a saved `provider` connection that changed. */
-const changed = (provider: string) =>
-  `The saved ${provider} connection this run uses changed; restore it to resume this run, or start a new run`;
+/** The message of the fault of the connection requested as `name`, which the run bound, that is gone. */
+const gone = (name: string) => new ConnectionFault({ code: "provider.connection_missing", connection: name }).message;
+/** The message of the fault of the connection requested as `name`, which the run bound, that changed. */
+const changed = (name: string) => new ConnectionFault({ code: "provider.connection_changed", connection: name }).message;
 
-// Each test's environment: conftest's base (a private store in a fresh directory, the default
-// provider and model), changed per test.
+// Each test's environment: conftest's base (a private store in a fresh directory), changed per test.
 let home: string;
 let vars: Map<string, string>;
 const env: Env = (name) => vars.get(name);
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "yian-connections-"));
-  vars = new Map([
-    ["YIAN_AUTH_FILE", join(home, "auth.json")],
-    ["YIAN_DEFAULT_PROVIDER", "openai"],
-    ["YIAN_DEFAULT_MODEL", "gpt-5.5"],
-  ]);
+  vars = new Map([["YIAN_AUTH_FILE", join(home, "auth.json")]]);
 });
 
 afterEach(() => {
@@ -173,200 +154,114 @@ function writeStore(connections: Record<string, Record<string, unknown>>, defaul
   writeFileSync(authStore().path, JSON.stringify(value), { mode: 0o600 });
 }
 
-/** Return the connection a snapshot records for the saved API-key connection `credentialId`. */
-function storeConnection(credentialId: string, endpoint: string | null = null): Connection {
-  return {
-    method: "api_key",
-    source: "store",
-    credential_id: credentialId,
-    endpoint,
-    store_path: authStore().path,
-  };
+/** Change fields of the connection saved as `name` in the store's file, as a hand edit does. */
+function editStore(name: string, fields: Record<string, unknown>): void {
+  const { path } = authStore();
+  const data = JSON.parse(readFileSync(path, "utf8"));
+  Object.assign(data.connections[name], fields);
+  writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
 }
 
-test("connection metadata validation per provider", () => {
-  expect(validateConnection(STORE, "anthropic")).toEqual(STORE);
-  expect(validateConnection(ENVIRONMENT, "anthropic")).toEqual(ENVIRONMENT);
-  const { endpoint: _endpoint, ...withoutEndpoint } = STORE;
-  const rejected = [
-    withChanges(STORE, { method: "subscription" }),
-    withChanges(ENVIRONMENT, { source: "host" }),
-    withChanges(ENVIRONMENT, { source: "missing" }),
-    withChanges(ENVIRONMENT, { source: "legacy_environment" }),
-    withChanges(STORE, { endpoint: "https://api.anthropic.com" }),
-    withChanges(ENVIRONMENT, { credential_id: "abc" }),
-    withChanges(STORE, { store_path: "auth.json" }),
-    withChanges(STORE, { credential_id: "" }),
-    withoutEndpoint,
-  ];
-  for (const value of rejected) rangeError(() => validateConnection(value, "anthropic"));
+/** What a run records of the connection saved as `name`. */
+const record = (name: string): Connection => connectionRecord(authStore().get(name)!);
 
-  const azureStore = withChanges(STORE, { endpoint: "https://r.openai.azure.com/" });
-  expect(validateConnection(azureStore, "azure")).toEqual(azureStore as unknown as Connection);
-  expect(validateConnection(ENVIRONMENT, "azure")).toEqual(ENVIRONMENT);
-  for (const value of [
-    STORE,
-    withChanges(STORE, { endpoint: "http://r.openai.azure.com/" }),
-    withChanges(ENVIRONMENT, { endpoint: "https://r.openai.azure.com/" }),
-  ]) {
-    rangeError(() => validateConnection(value, "azure"));
+/** The message of the `RangeError` a config on `connection` is refused with; `null` when it is taken. */
+function refusal(connection: unknown): string | null {
+  const provider = (connection as { provider?: unknown } | null)?.provider;
+  const config = { provider: SUPPORTED_LLM_PROVIDERS.includes(provider as never) ? provider : "openai", model: "m" };
+  try {
+    expect(splitModelConfig({ ...config, _connection: connection })[1]).toEqual(connection as Connection);
+    return null;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return error.message;
   }
+}
 
-  // A saved connection without a credential, only for a provider that runs without a key.
-  const keyless = withChanges(STORE, { method: "none" });
-  for (const provider of ["ollama", "vllm"]) {
-    expect(validateConnection(keyless, provider)).toEqual(keyless as unknown as Connection);
-    rangeError(() => validateConnection(withChanges(ENVIRONMENT, { method: "none" }), provider));
-  }
-  for (const [value, provider] of [[STORE, "ollama"], [ENVIRONMENT, "ollama"], [keyless, "anthropic"], [keyless, "azure"]]) {
-    expect(rangeError(() => validateConnection(value, provider)).message).toBe(
-      "Invalid internal connection method or source",
-    );
-  }
-  for (const provider of ["unknown-secret", null, ["openai"]]) {
-    expect(rangeError(() => validateConnection(ENVIRONMENT, provider)).message).toMatch(
-      /not used for an unsupported provider$/,
-    );
-  }
-});
+describe("a recorded connection", () => {
+  const ID = "0123456789abcdef".repeat(2);
 
-test("validate connection takes saved login settings", () => {
-  const openai = {
-    ...OPENAI_STORE,
-    organization: "org-a",
-    project: "proj-a",
-    header_names: ["X-Gateway", "X-Trace"],
-  };
-  expect(validateConnection(openai)).toEqual(openai);
-  const anthropic = { ...STORE, header_names: ["X-Gateway"] };
-  expect(validateConnection(anthropic, "anthropic")).toEqual(anthropic);
-  const azure = { ...STORE, endpoint: "https://r.openai.azure.com/", header_names: ["X-Gateway"] };
-  expect(validateConnection(azure, "azure")).toEqual(azure);
-  // Old records carry none of them.
-  expect(validateConnection(OPENAI_STORE)).toEqual(OPENAI_STORE);
-});
-
-describe("validate connection refuses misplaced settings", () => {
-  const rows: [string, Record<string, unknown>, string][] = [
-    [
-      "openai",
-      { ...OPENAI_STORE, source: "environment", credential_id: "a".repeat(64), store_path: null, header_names: ["X-Gateway"] },
-      "saved API-key login",
-    ],
-    [
-      "openai",
-      { ...OPENAI_STORE, source: "host", credential_id: null, store_path: null },
-      "Invalid internal connection method or source",
-    ],
-    [
-      "openai",
-      {
-        ...OPENAI_STORE,
-        method: "subscription",
-        endpoint: "https://chatgpt.com/backend-api/codex",
-        header_names: ["X-Gateway"],
-      },
-      "saved API-key login",
-    ],
-    ["anthropic", { ...ENVIRONMENT, header_names: ["X-Gateway"] }, "saved API-key login"],
-    ["anthropic", { ...STORE, organization: "org-a" }, "organization is only for provider openai"],
-    ["google", { ...STORE, project: "proj-a" }, "project is only for provider openai"],
-    ["openai", { ...OPENAI_STORE, organization: "has space" }, "connection organization"],
-    ["openai", { ...OPENAI_STORE, project: null }, "connection project"],
-    ["openai", { ...OPENAI_STORE, header_names: [] }, "connection header_names"],
-    ["openai", { ...OPENAI_STORE, header_names: ["X-B", "X-A"] }, "connection header_names"],
-    ["openai", { ...OPENAI_STORE, header_names: ["OpenAI-Project"] }, "connection header_names"],
-    ["anthropic", { ...STORE, header_names: ["Authorization"] }, "connection header_names"],
-    ["anthropic", { ...STORE, header_names: "X-Gateway" }, "connection header_names"],
-    ["anthropic", { ...STORE, headers: { "X-Gateway": "v" } }, "metadata fields"],
-  ];
-  test.each(rows)("%s %#", (provider, value, message) => {
-    const error = rangeError(() => validateConnection(value, provider));
-    expect(error.message).toContain(message);
-    expect(error.message).not.toContain("has space");
+  test("holds exactly its eight fields, each of its form, whatever its provider", () => {
+    for (const connection of [
+      ANTHROPIC,
+      saved("openai", "https://api.openai.com/v1", { organization: "org-a", project: "proj-a", header_names: ["X-Gateway", "X-Trace"] }),
+      saved("openai", "https://chatgpt.com/backend-api/codex", { method: "subscription" }),
+      saved("vllm", "http://gpu-box:8000/v1", { method: "none" }),
+      saved("azure", "https://r.openai.azure.com/", { name: "env:AZURE_OPENAI_AD_TOKEN", id: `env_${ID}`, method: "ad_token" }),
+      // A later yian's provider: a log reads the same everywhere.
+      saved("future", "https://api.future.example"),
+    ]) {
+      expect(connectionForm(connection)).toBe(connection as never);
+    }
+    const { endpoint: _, ...without } = ANTHROPIC;
+    for (const value of [null, [], "work", {}, without, { ...ANTHROPIC, model: "m" }, { ...ANTHROPIC, store_path: "/a" }]) {
+      expect(rangeError(() => connectionForm(value)).message).toBe("Invalid recorded connection fields");
+    }
   });
-});
 
-test("an environment key's identity is its SHA-256 hex", () => {
-  expect(keyIdentity("sk-test")).toBe("f3abf2a6cc4f00987743db5f544ba345b4899ae31f326d8ee9c4816de153c9e0");
-});
-
-test("an inherited property name is an unsupported provider", () => {
-  for (const provider of ["__proto__", "constructor", "toString"]) {
-    expect(rangeError(() => validateConnection(ENVIRONMENT, provider)).message).toBe(
-      "Internal connection metadata is not used for an unsupported provider",
-    );
-  }
-});
-
-test("an OpenAI endpoint must be https, or http on loopback, of a host without credentials", () => {
-  const refused = [
-    "https:api.example",
-    "https:///x",
-    "ftp://api.example/v1",
-    "https://u:p@api.example/v1",
-    "http://api.example/v1",
-    "HTTP://api.example/v1",
-  ];
-  for (const endpoint of refused) {
-    expect(rangeError(() => validateConnection({ ...OPENAI_STORE, endpoint })).message).toBe(
-      "Connection endpoint must be an https URL (http only for localhost, 127.0.0.1 and ::1) " +
-        "without credentials, query, or fragment",
-    );
-  }
-  for (const endpoint of ["HTTPS://API.example/v1", "http://localhost:8000/v1", "HTTP://[::1]/v1"]) {
-    const connection = { ...OPENAI_STORE, endpoint };
-    expect(validateConnection(connection)).toEqual(connection);
-  }
-});
-
-test("split and layer accept non-OpenAI metadata", () => {
-  expect(splitModelConfig({ provider: "anthropic", model: "m", _connection: STORE })[1]).toEqual(STORE);
-  rangeError(() => splitModelConfig({ provider: "ollama", model: "m", _connection: STORE }));
-
-  validateLayer({ provider: "anthropic", model: "m", _connection: STORE });
-  rangeError(() => validateLayer({ provider: "ollama", model: "m", _connection: STORE }));
-
-  expect(
-    rangeError(() =>
-      splitModelConfig({
-        provider: "azure",
-        model: "deployment",
-        base_url: "https://r.openai.azure.com/",
-        _connection: withChanges(STORE, { endpoint: "https://other.openai.azure.com/" }),
-      }),
-    ).message,
-  ).toMatch(/another Azure resource/);
-  const [, metadata] = splitModelConfig({
-    provider: "azure",
-    model: "deployment",
-    base_url: "https://r.openai.azure.com",
-    _connection: withChanges(STORE, { endpoint: "https://r.openai.azure.com/openai/v1/" }),
+  test.each<[string, unknown[]]>([
+    ["name", [null, "", "Work", "env:HOME", "sk-DO-NOT-ECHO", 1]],
+    ["id", [null, "", "abc", `c_${ID.slice(1)}`, `C_${ID}`, `env_${ID}`]],
+    ["provider", [null, "", ["openai"]]],
+    ["method", [null, "", "oauth"]],
+    ["endpoint", [null, "", 5]],
+    ["organization", ["", 5]],
+    ["project", ["", 5]],
+    ["header_names", [null, "X-Gateway", [""], [5]]],
+  ])("refuses another %s, naming the field and no value", (field, values) => {
+    for (const value of values) {
+      const { message } = rangeError(() => connectionForm({ ...ANTHROPIC, [field]: value }));
+      expect(message).toBe(`Invalid recorded connection ${field}`);
+    }
   });
-  expect(metadata!.endpoint).toBe("https://r.openai.azure.com/openai/v1/");
-});
 
-test("legacy adds an environment connection, except to a recorded host key's agent and a keyless one", () => {
-  expect(legacyConnectionConfig({ provider: "anthropic", model: "m" })).toEqual({
-    provider: "anthropic",
-    model: "m",
-    _connection: ENVIRONMENT,
+  test("has an id of its name's kind", () => {
+    const named = { name: "env:ANTHROPIC_API_KEY", id: `env_${ID}` };
+    expect(connectionForm({ ...ANTHROPIC, ...named })).toMatchObject(named);
+    for (const other of [{ ...named, id: `c_${ID}` }, { id: `env_${ID}` }]) {
+      expect(rangeError(() => connectionForm({ ...ANTHROPIC, ...other })).message).toBe("Invalid recorded connection id");
+    }
   });
-  expect(
-    Object.hasOwn(
-      legacyConnectionConfig({ provider: "anthropic", model: "m", _host_key: true }),
-      "_connection",
-    ),
-  ).toBe(false);
-  expect(Object.hasOwn(legacyConnectionConfig({ provider: "ollama", model: "m" }), "_connection")).toBe(false);
-  const openai = legacyConnectionConfig({ provider: "openai", model: "m" });
-  expect((openai["_connection"] as Connection).source).toBe("legacy_environment");
-  expect(legacyConnectionConfig({ provider: "anthropic", model: "m", _connection: STORE })["_connection"]).toEqual(
-    STORE,
-  );
-  // An `undefined` value is an absent key.
-  const pinned = legacyConnectionConfig({ provider: "openai", model: "m", _connection: undefined });
-  expect((pinned["_connection"] as Connection).source).toBe("legacy_environment");
+
+  test("is used only as its provider's, at an endpoint that may carry what it sends", () => {
+    const refused: [string, Record<string, unknown>][] = [
+      ["provider", { ...ANTHROPIC, provider: "future" }],
+      ["provider", { ...ANTHROPIC, provider: "constructor" }],
+      ["organization", { ...ANTHROPIC, organization: "org-a" }],
+      ["project", { ...ANTHROPIC, project: "proj-a" }],
+      ["organization", { ...OPENAI, organization: "has space" }],
+      ["header_names", { ...OPENAI, header_names: ["OpenAI-Project"] }],
+      ["header_names", { ...ANTHROPIC, header_names: ["Authorization"] }],
+      ...[
+        "https:api.example",
+        "https:///x",
+        "ftp://api.example/v1",
+        "https://u:p@api.example/v1",
+        "https://api.example/v1?key=x",
+        "http://api.example/v1",
+        "HTTP://api.example/v1",
+      ].map((endpoint): [string, Record<string, unknown>] => ["endpoint", { ...OPENAI, endpoint }]),
+    ];
+    for (const [field, connection] of refused) {
+      expect([connection, refusal(connection)]).toEqual([connection, `Invalid recorded connection ${field}`]);
+    }
+    for (const endpoint of ["HTTPS://API.example/v1", "http://localhost:8000/v1", "HTTP://[::1]/v1"]) {
+      expect(refusal({ ...OPENAI, endpoint })).toBeNull();
+    }
+    // No secret goes there.
+    expect(refusal(saved("vllm", "http://gpu-box:8000/v1", { method: "none" }))).toBeNull();
+    expect(refusal(saved("vllm", "http://gpu-box:8000/v1"))).toBe("Invalid recorded connection endpoint");
+  });
+
+  test("is refused beside another provider", () => {
+    const config = { provider: "ollama", model: "m", _connection: ANTHROPIC };
+    expect(rangeError(() => splitModelConfig(config)).message).toBe(
+      "connection 'work' is a connection of provider anthropic, not ollama",
+    );
+    // No layer holds one.
+    const layer = { provider: "anthropic", model: "m", _connection: ANTHROPIC };
+    expect(rangeError(() => validateLayer(layer)).message).toContain('unknown field(s) ["_connection"]');
+  });
 });
 
 test("azure resource endpoint", () => {
@@ -377,25 +272,6 @@ test("azure resource endpoint", () => {
   ]) {
     expect(azureResourceEndpoint(url)).toBe("https://r.openai.azure.com");
   }
-});
-
-test("an agent recorded with its host's key is known by the marker, and reads without the host's settings", () => {
-  const config = { provider: "openai", model: "m", openai: { temperature: 0.2 } };
-  const recorded = {
-    ...config,
-    _host_key: true,
-    base_url: "https://gateway.example/v1",
-    organization: "org-abc",
-    project: "proj-abc",
-    _header_names: ["X-Gateway"],
-  };
-  expect(usedHostKey(recorded)).toBe(true);
-  expect(withoutHostKey(recorded)).toEqual(config);
-  expect(usedHostKey(config)).toBe(false);
-  expect(withoutHostKey(config)).toBe(config);
-  // An Azure endpoint isn't the host key's, so an agent without the marker keeps it.
-  const azure = { provider: "azure", model: "dep", base_url: "https://r.openai.azure.com/" };
-  expect(withoutHostKey(azure)).toBe(azure);
 });
 
 test("no config takes a credential field or the old record's keys", () => {
@@ -419,23 +295,6 @@ test("no config takes a credential field or the old record's keys", () => {
   }
 });
 
-test("snapshot connections are frozen copies", () => {
-  const snapshot = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: { anthropic: ENVIRONMENT } });
-  expect(() => {
-    (snapshot.connections["anthropic"] as Connection).source = "store";
-  }).toThrow(TypeError);
-  expect(snapshot.connections["anthropic"]!.source).toBe("environment");
-  expect(ENVIRONMENT.source).toBe("environment");
-});
-
-test("a legacy connection map pins each agent and leaves its input alone", () => {
-  const effective = { o: { provider: "openai", model: "m" }, a: { provider: "anthropic", model: "m" } };
-  const pinned = legacyConnectionMap(effective);
-  expect((pinned["o"]!["_connection"] as Connection).source).toBe("legacy_environment");
-  expect(pinned["a"]!["_connection"]).toEqual(ENVIRONMENT);
-  expect(effective).toEqual({ o: { provider: "openai", model: "m" }, a: { provider: "anthropic", model: "m" } });
-});
-
 describe("edge cases", () => {
   test("blockProblem moves one leading key path and keeps the rest whole", () => {
     const extra = "Extra inputs are not permitted";
@@ -455,7 +314,7 @@ describe("edge cases", () => {
     model: "m",
     openai: { temperature: 0.2 },
     _connection: {
-      ...OPENAI_STORE,
+      ...OPENAI,
       method: "subscription",
       endpoint: "https://chatgpt.com/backend-api/codex",
     },
@@ -473,7 +332,7 @@ describe("edge cases", () => {
         "Chat Completions.",
     );
     expect(refusedBlock(routed)).toBe(".openrouter");
-    const azure = { provider: "azure", model: "prod-codex", base_url: "https://r.openai.azure.com", azure: { seed: 1n } };
+    const azure = { provider: "azure", model: "prod-codex", azure: { seed: 1n } };
     expect(rangeError(() => checkModelConfig(azure)).message).toContain("model 'prod-codex' is routed to the Responses API");
     // No block, a model on Chat Completions, and OpenAI (always the Responses API) are fine.
     checkModelConfig({ provider: "openrouter", model: "openai/gpt-5-codex" });
@@ -519,28 +378,10 @@ describe("edge cases", () => {
 });
 
 test("resolve model config names stray default model", () => {
-  vars.delete("YIAN_DEFAULT_PROVIDER");
   vars.set("YIAN_DEFAULT_MODEL", "m");
   expect(rangeError(() => resolveModelConfig({}, { env })).message).toContain(
     "YIAN_DEFAULT_MODEL is set but names no provider",
   );
-});
-
-test("snapshot connections per provider", async () => {
-  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
-
-  const { connections } = connectionSnapshot({ env });
-
-  expect(connections["anthropic"]).toEqual(storeConnection(saved));
-  expect(connections["google"]).toEqual(ENVIRONMENT);
-  expect(Object.hasOwn(connections, "ollama")).toBe(false);
-  expect(connections["openai"]).toEqual({
-    method: "api_key",
-    source: "missing",
-    credential_id: null,
-    endpoint: "https://api.openai.com/v1",
-    store_path: null,
-  });
 });
 
 describe("the default embedding model", () => {
@@ -614,259 +455,232 @@ describe("a provider's saved connection this yian can't use is refused, never re
   test.each(rows)("%s %s %#", async (provider, method, credentials, endpoint) => {
     writeStore({ [provider]: { provider, method, credentials, endpoint } });
     for (const { variable } of ENV_CONNECTION_VARIABLES) if (!variable.endsWith("_URL")) vars.set(variable, "env-key");
-    const message = `The saved ${provider} connection '${provider}' can't be used; run \`yian connection add ${provider} --provider ${provider}\` again`;
-    expect(rangeError(() => connectionSnapshot({ env })).message).toBe(message);
     const { requests, send } = recorder();
-    const error = await rejected(ask({ provider, model: "m", ...(provider === "azure" && { base_url: azure }) }, send));
-    expect([error.message, requests]).toEqual([message, []]);
-  });
-
-  test("one saved under another provider's default is refused", async () => {
-    const store = authStore();
-    await store.add("mine", { provider: "openai", credentials: new ApiKeyCredentials("sk-openai"), model: "m" });
-    // The store's parser refuses such a default, so only another reader of it could give one.
-    const state = { ...store.read(), providerDefaults: { anthropic: "mine" } };
-    const reads = spyOn(store, "read").mockReturnValue(state);
-    try {
-      expect(rangeError(() => connectionSnapshot({ env, store })).message).toBe(
-        "The saved anthropic connection 'mine' can't be used; run `yian connection add mine --provider anthropic` again",
-      );
-    } finally {
-      reads.mockRestore();
+    for (const layers of [{ provider, model: "m" }, { connection: provider }, {}]) {
+      expect(await faultOf(ask(layers, send))).toMatchObject({
+        code: "provider.connection_missing",
+        connection: provider,
+        currentId: null,
+      });
     }
+    expect(requests).toEqual([]);
   });
 });
 
-test("the snapshot records keyless connections and skips unsupported providers", async () => {
-  const vllm = await seedLogin(env, { provider: "vllm", model: "v", endpoint: "http://gpu-box:8000/v1" });
-  const ollama = await seedLogin(env, { provider: "ollama", model: "l", makeDefault: false });
-  const snapshot = connectionSnapshot({ env });
-  expect([snapshot.providerModels["ollama"], snapshot.providerModels["vllm"]]).toEqual(["l", "v"]);
-  // Like another provider's, the record leaves the endpoint to the call's read of the store.
-  expect(snapshot.connections["vllm"]).toEqual({ ...storeConnection(vllm), method: "none" });
-  expect(snapshot.connections["ollama"]).toEqual({ ...storeConnection(ollama), method: "none" });
-
-  const claude = { provider: "claude", method: "api_key", endpoint: "https://api.example", credentials: { api_key: "k" } };
-  const xai = { provider: "xai", method: "api_key", endpoint: "https://api.x.ai/v1", credentials: { api_key: "k" } };
-  writeStore({ xai, claude });
-  const { connections, providerModels } = connectionSnapshot({ env });
-  expect([Object.hasOwn(providerModels, "claude"), Object.hasOwn(connections, "claude")]).toEqual([false, false]);
-
-  writeStore({ xai, claude }, "claude");
-  connectionSnapshot({ env });
-  // An empty value counts as unset.
-  for (const value of [undefined, ""]) {
-    if (value === undefined) vars.delete("YIAN_DEFAULT_PROVIDER");
-    else vars.set("YIAN_DEFAULT_PROVIDER", value);
-    expect(connectionSnapshot({ env }).defaultError).toBe(
-      "The default connection 'claude' is missing, or this yian can't use it; choose another with " +
-        "`yian connection default <name>`",
-    );
-  }
-});
-
-describe("the default connection", () => {
-  beforeEach(() => {
-    vars.delete("YIAN_DEFAULT_PROVIDER");
-    vars.delete("YIAN_DEFAULT_MODEL");
-  });
-
-  /** Save `name`, a connection of `provider` whose key and model are `name`'s. */
-  const add = async (name: string, provider: string, options: { makeDefault?: boolean } = {}) =>
-    (await authStore().add(name, { provider, credentials: new ApiKeyCredentials(`sk-${name}`), model: `m-${name}` }, options))
-      .connection;
-
-  test("is the first one saved, even without makeDefault, and then only one saved or set with it", async () => {
-    await seedLogin(env, { provider: "anthropic", key: "sk-a", model: "first", makeDefault: false });
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "first" });
-    await seedLogin(env, { provider: "google", key: "g", model: "second", makeDefault: false });
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "first" });
-    await seedLogin(env, { provider: "xai", key: "x", model: "third" });
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "xai", model: "third" });
-    await authStore().setDefault("google");
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "google", model: "second" });
-    // Removing it promotes no other, though each provider keeps its own default.
-    await authStore().remove("google");
-    const left = connectionSnapshot({ env });
-    expect([left.defaults, left.providerModels]).toEqual([{}, { anthropic: "first", xai: "third" }]);
-  });
-
-  test("a connection of any name is used by its provider's default", async () => {
-    const work = await add("work", "anthropic");
-    const other = await add("other", "anthropic");
-    expect(connectionSnapshot({ env }).connections["anthropic"]).toEqual(storeConnection(work.id));
-    await authStore().setDefault("other");
-    const snapshot = connectionSnapshot({ env });
-    expect([snapshot.connections["anthropic"], snapshot.defaults]).toEqual([
-      storeConnection(other.id),
-      { provider: "anthropic", model: "m-other" },
-    ]);
-  });
-
-  test("YIAN_DEFAULT_CONNECTION outranks the store's, and YIAN_DEFAULT_PROVIDER outranks both", async () => {
-    await add("work", "anthropic");
-    await add("lab", "google");
-    vars.set("YIAN_DEFAULT_CONNECTION", "lab");
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "google", model: "m-lab" });
-    vars.set("YIAN_DEFAULT_PROVIDER", "Anthropic");
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "m-work" });
-  });
-
-  /** What `resolveModelConfig` says when nothing sets a provider. */
-  const refusal = () => rangeError(() => resolveModelConfig({ model: "m" }, { env })).message;
-
-  test("one that isn't its provider's default is refused, as a run records one connection per provider", async () => {
-    await add("work", "anthropic");
-    await add("other", "anthropic");
-    await authStore().setDefault("other", { providerOnly: true });
-    expect(refusal()).toBe(
-      "The default connection 'work' isn't the default of its provider anthropic, 'other'; make one connection " +
-        "both with `yian connection default <name>`",
-    );
-    // Whatever sets a provider needs no default.
-    expect(resolveModelConfig({ provider: "anthropic" }, { env })["model"]).toBe("m-other");
-    vars.set("YIAN_DEFAULT_CONNECTION", "other");
-    expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "m-other" });
-  });
-
-  const MISSING = "is missing, or this yian can't use it; set it to a connection `yian connection list` lists, or unset it";
-  const NOT_DEFAULT = "isn't the default of its provider anthropic, 'other'";
-  test.each<[string, string]>([
-    ["gone", `YIAN_DEFAULT_CONNECTION='gone' ${MISSING}`],
-    ["env:XAI_API_KEY", `YIAN_DEFAULT_CONNECTION='env:XAI_API_KEY' ${MISSING}`],
-    ["work", `YIAN_DEFAULT_CONNECTION='work' ${NOT_DEFAULT}; set it to a provider's default, or unset it`],
-    [
-      "env:ANTHROPIC_API_KEY",
-      `YIAN_DEFAULT_CONNECTION='env:ANTHROPIC_API_KEY' ${NOT_DEFAULT}; set it to a provider's default, or unset it`,
-    ],
-    [
-      "env:GOOGLE_API_KEY",
-      "Invalid YIAN_DEFAULT_CONNECTION: The environment connection env:GOOGLE_API_KEY can't be used: " +
-        "GOOGLE_GEMINI_BASE_URL must use https; http is allowed only for localhost, 127.0.0.1, and ::1",
-    ],
-    ["env:HOME", "Invalid YIAN_DEFAULT_CONNECTION: "],
-    ["sk-DO-NOT-ECHO", "Invalid YIAN_DEFAULT_CONNECTION: "],
-  ])("YIAN_DEFAULT_CONNECTION=%s fails what needs a default, naming the variable, and nothing else", async (name, problem) => {
-    await add("work", "anthropic");
-    await add("other", "anthropic");
-    await authStore().setDefault("other", { providerOnly: true });
-    vars.set("ANTHROPIC_API_KEY", "sk-env").set("GOOGLE_API_KEY", "g-env");
-    vars.set("GOOGLE_GEMINI_BASE_URL", "http://gw.example").set("YIAN_DEFAULT_MODEL", "m");
-    vars.set("YIAN_DEFAULT_CONNECTION", name);
-    const message = refusal();
-    if (problem.endsWith(": ")) expect(message).toStartWith(problem);
-    else expect(message).toBe(problem);
-    expect(message).not.toMatch(/DO-NOT-ECHO|HOME/);
-    expect(resolveModelConfig({ provider: "anthropic" }, { env })["model"]).toBe("m-other");
-    // YIAN_DEFAULT_PROVIDER outranks it, so then nothing reads it.
-    vars.set("YIAN_DEFAULT_PROVIDER", "anthropic");
-    expect(connectionSnapshot({ env })).toMatchObject({ defaults: { provider: "anthropic" }, defaultError: null });
-  });
-});
-
-test("bind records store and environment connections", async () => {
-  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
-  const snapshot = connectionSnapshot({ env });
-  const effective = {
-    a: { provider: "anthropic", model: "m" },
-    g: { provider: "google", model: "g" },
-    o: { provider: "ollama", model: "l" },
+describe("binding a start's connection", () => {
+  const NONE: ReadonlyMap<string, Connection> = new Map();
+  /** Bind `config` to the connections there are now, over what the run has bound. */
+  const bind = (config: AgentConfig, table = NONE) => bindConnection(connectionView(authStore(), env), table, config);
+  /** The table of a run that bound `name` to the connection saved as `as` now. */
+  const bound = (name: string, as = name) => new Map([[name, record(as)]]);
+  /** Save `name`, an Anthropic connection unless `fields` says otherwise. */
+  const add = (name: string, fields: Partial<LoginFields> = {}) => {
+    const { key = `sk-${name}`, headers = {}, provider = "anthropic", model = `m-${name}`, endpoint } = fields;
+    return authStore().add(name, { provider, credentials: new ApiKeyCredentials(key, headers), model, endpoint });
+  };
+  /** The fields of the `ConnectionFault` `run` throws. */
+  const fault = (run: () => unknown) => {
+    const error = thrown(run);
+    expect(error).toBeInstanceOf(ConnectionFault);
+    const { code, connection, recordedId, currentId, message } = error as ConnectionFault;
+    return { code, connection, recordedId, currentId, message };
   };
 
-  const bound = snapshot.bind(effective);
-
-  expect(bound["a"]!["_connection"]).toEqual(storeConnection(saved));
-  expect(bound["g"]!["_connection"]).toEqual(ENVIRONMENT);
-  expect(Object.hasOwn(bound["o"]!, "_connection")).toBe(false);
-  expect(Object.hasOwn(effective.a, "_connection")).toBe(false);
-});
-
-test("bind azure endpoint rules", async () => {
-  const effective = { z: { provider: "azure", model: "dep" } };
-
-  let bound = connectionSnapshot({ env }).bind(effective)["z"]!;
-  expect(Object.hasOwn(bound, "base_url")).toBe(false);
-  expect(bound["_connection"]).toEqual(ENVIRONMENT);
-
-  const saved = await seedLogin(env, {
-    provider: "azure",
-    key: "saved-secret",
-    model: "dep",
-    endpoint: "https://r.openai.azure.com/",
+  test("gives what each kind of request leaves out, and records its identity without a secret", async () => {
+    await add("work", { headers: { "X-Trace": "t-value", "X-Gateway": "g-value" } });
+    vars.set("OPENAI_API_KEY", "sk-env-secret").set("YIAN_DEFAULT_MODEL", "fallback");
+    const work = record("work");
+    expect(work.header_names).toEqual(["X-Gateway", "X-Trace"]);
+    const onWork = { provider: "anthropic", model: "m-work", connection: "work", _connection: work };
+    expect(bind({})).toEqual(onWork);
+    expect(bind({ provider: "anthropic" })).toEqual(onWork);
+    expect(bind({ connection: "work" })).toEqual(onWork);
+    expect(bind({ model: "other", anthropic: { max_tokens: 5n } })).toEqual({ ...onWork, model: "other", anthropic: { max_tokens: 5n } });
+    const openai = bind({ provider: "openai" });
+    expect(openai).toMatchObject({ model: "fallback", connection: "env:OPENAI_API_KEY" });
+    expect(openai["_connection"]).toEqual(connectionRecord(envConnections(env).connections.get("env:OPENAI_API_KEY")!));
+    expect(JSON.stringify([bind({}), openai], (_, value) => (typeof value === "bigint" ? String(value) : value))).not.toMatch(
+      /secret|sk-|-value/,
+    );
+    // The caller compares the two, naming the field at fault.
+    expect(bind({ connection: "work", provider: "openai", model: "m" })).toMatchObject({ provider: "openai", _connection: work });
   });
-  const snapshot = connectionSnapshot({ env });
-  const store = storeConnection(saved, "https://r.openai.azure.com/");
 
-  bound = snapshot.bind(effective)["z"]!;
-  expect(bound["base_url"]).toBe("https://r.openai.azure.com/");
-  expect(bound["_connection"]).toEqual(store);
+  test("a name the run bound stays on that connection, under any name it has by now", async () => {
+    await add("work");
+    const table = bound("work");
+    await authStore().rename("work", "renamed");
+    // Another connection has the name now.
+    await add("work");
+    expect(bind({ connection: "work" }, table)).toMatchObject({
+      connection: "work",
+      _connection: { ...table.get("work")!, name: "renamed" },
+    });
+    expect(bind({ connection: "work" })["_connection"]).toEqual(record("work"));
+  });
 
-  for (const base_url of ["https://r.openai.azure.com/openai/v1/", "https://R.openai.azure.com:443"]) {
-    const same = { provider: "azure", model: "dep", base_url };
-    bound = snapshot.bind({ z: same })["z"]!;
-    expect(bound["base_url"]).toBe(base_url);
-    expect(bound["_connection"]).toEqual(store);
-    expect(splitModelConfig(bound)[1]).toEqual(store as unknown as Connection);
-  }
+  test("a rotated key, another model or another spelling of the endpoint is the same connection", async () => {
+    await add("work", { endpoint: "https://gw.example/v1" });
+    const table = bound("work");
+    await add("work", { key: "sk-new", model: "m2", endpoint: "https://gw.example/v1" });
+    expect(bind({ connection: "work" }, table)).toMatchObject({ model: "m2", _connection: table.get("work")! });
+    editStore("work", { endpoint: "https://GW.example:443/v1/" });
+    // As first bound, so every record of the name is the same.
+    expect(bind({ connection: "work" }, table)["_connection"]).toEqual(table.get("work")!);
+  });
 
-  const other = { provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" };
-  bound = snapshot.bind({ z: other })["z"]!;
-  expect(bound["base_url"]).toBe("https://other.openai.azure.com/");
-  expect(bound["_connection"]).toEqual(ENVIRONMENT);
+  test.each<[string, string, Record<string, unknown>]>([
+    ...SUPPORTED_LLM_PROVIDERS.map((provider): [string, string, Record<string, unknown>] => [
+      provider,
+      provider === "azure" ? "https://r.openai.azure.com" : "https://old.example/v1",
+      { endpoint: provider === "azure" ? "https://other.openai.azure.com" : "https://new.example/v1" },
+    ]),
+    ["openai", "https://old.example/v1", { organization: "org-b" }],
+    ["openai", "https://old.example/v1", { project: "proj-b" }],
+    ["vllm", "https://old.example/v1", { method: "none", credentials: null }],
+  ])("a %s connection at %s edited by hand under its id has changed: %j", async (provider, endpoint, edit) => {
+    const key = provider === "ollama" ? {} : { key: "sk-saved" };
+    const id = await seedLogin(env, { provider, ...key, model: "m", endpoint });
+    const table = bound(provider);
+    const { requests, send } = recorder();
+    const config = bind({ connection: provider }, table);
+    editStore(provider, edit);
+    const expected = { code: "provider.connection_changed", connection: provider, recordedId: id, currentId: id };
+    expect(fault(() => bind({ connection: provider }, table))).toMatchObject(expected);
+    // Nor does a call it was bound for go out.
+    expect(await faultOf(ask(config, send))).toMatchObject(expected);
+    expect(requests).toEqual([]);
+  });
+
+  test("its header names are part of it, and their values aren't", async () => {
+    await add("work", { headers: { "X-Gateway": "a" } });
+    const table = bound("work");
+    await add("work", { headers: { "X-Gateway": "b" } });
+    expect(bind({ connection: "work" }, table)["_connection"]).toEqual(table.get("work")!);
+    editStore("work", { credentials: { api_key: "k", headers: { "X-Other": "a" } } });
+    expect(fault(() => bind({ connection: "work" }, table)).code).toBe("provider.connection_changed");
+  });
+
+  test("one removed is missing; one added again under its name is another", async () => {
+    await add("work");
+    const table = bound("work");
+    const recordedId = table.get("work")!.id;
+    await authStore().remove("work");
+    expect(fault(() => bind({ connection: "work" }, table))).toEqual({
+      code: "provider.connection_missing",
+      connection: "work",
+      recordedId,
+      currentId: null,
+      message: gone("work"),
+    });
+    const { connection } = await add("work");
+    expect(fault(() => bind({ connection: "work" }, table))).toEqual({
+      code: "provider.connection_changed",
+      connection: "work",
+      recordedId,
+      currentId: connection.id,
+      message: changed("work"),
+    });
+  });
+
+  test("an environment connection is the one it was while its variable, endpoint and secret are", () => {
+    vars.set("XAI_API_KEY", "sk-1").set("YIAN_DEFAULT_MODEL", "m");
+    const { _connection } = bind({ provider: "xai" }) as { _connection: Connection };
+    const table = new Map([["env:XAI_API_KEY", _connection]]);
+    expect(bind({ provider: "xai" }, table)["_connection"]).toEqual(_connection);
+    vars.set("XAI_API_KEY", "sk-2");
+    expect(fault(() => bind({ provider: "xai" }, table))).toMatchObject({
+      code: "provider.connection_changed",
+      message: changed("env:XAI_API_KEY"),
+    });
+    vars.delete("XAI_API_KEY");
+    expect(fault(() => bind({ connection: "env:XAI_API_KEY" }, table))).toMatchObject({
+      code: "provider.connection_missing",
+      currentId: null,
+      message: gone("env:XAI_API_KEY"),
+    });
+  });
+
+  test("a provider with none asks for its key, and one whose variables are refused says why", () => {
+    expect(fault(() => bind({ provider: "xai", model: "m" }))).toEqual({
+      code: "provider.connection_missing",
+      connection: "env:XAI_API_KEY",
+      recordedId: null,
+      currentId: null,
+      message:
+        "API key for provider 'xai' is not set. Please set the XAI_API_KEY environment variable (e.g. add " +
+        "XAI_API_KEY=your_key to your .env file), or run `yian connection add NAME --provider xai`.",
+    });
+    expect(fault(() => bind({ provider: "azure", model: "m" })).message).toBe(
+      "provider azure has no credential; run `yian connection add NAME --provider azure`, set AZURE_OPENAI_API_KEY, or " +
+        "set AZURE_OPENAI_AD_TOKEN and name it as the connection env:AZURE_OPENAI_AD_TOKEN",
+    );
+    vars.set("XAI_API_KEY", "sk-secret").set("ANTHROPIC_API_KEY", "sk-secret").set("ANTHROPIC_BASE_URL", "http://u:pw@gw.example");
+    const refused = fault(() => bind({ provider: "anthropic", model: "m" }));
+    expect(refused).toMatchObject({ code: "provider.connection_missing", connection: "env:ANTHROPIC_API_KEY" });
+    expect(refused.message).toStartWith("The environment connection env:ANTHROPIC_API_KEY can't be used: ANTHROPIC_BASE_URL");
+    expect(refused.message).not.toMatch(/secret|pw|gw\.example/);
+  });
+
+  test("a config that names nothing, or has no model, is no fault", () => {
+    expect(rangeError(() => bind({})).message).toStartWith("No model is set; ");
+    vars.set("XAI_API_KEY", "sk-1");
+    expect(rangeError(() => bind({ provider: "xai" })).message).toStartWith("No model is set for provider 'xai'; ");
+  });
 });
 
-test("resolve model config attaches without rereading on replay", async () => {
-  // Any read of the environment, the snapshot's first step, fails the test.
+test("resolve model config keeps the connection a config is bound to, reading nothing", async () => {
+  // Any read of the environment fails the test.
   const unread: Env = (name) => {
     throw new Error(`read ${name}`);
   };
-  // A run's Ollama config without a connection stays the environment's; only a fresh one reads.
-  const ollama = { provider: "ollama", model: "l" };
-  expect(resolveModelConfig(ollama, { env: unread, recorded: true })).toEqual(ollama);
-  const local = await seedLogin(env, { provider: "ollama", model: "x", endpoint: "http://gpu-box:11434" });
-  expect(resolveModelConfig(ollama, { env, recorded: true })).toEqual(ollama);
-  expect(resolveModelConfig(ollama, { env })["_connection"]).toEqual({ ...storeConnection(local), method: "none" });
-  const pinned = { provider: "anthropic", model: "m", _connection: STORE };
+  const pinned = { provider: "anthropic", model: "m", connection: "work", _connection: ANTHROPIC };
   expect(resolveModelConfig(pinned, { env: unread })).toEqual(pinned);
-
-  expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })["_connection"]).toEqual(ENVIRONMENT);
-  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
-  expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })["_connection"]).toEqual(
-    storeConnection(saved),
+  expect(rangeError(() => resolveModelConfig({ ...pinned, model: null }, { env: unread })).message).toStartWith(
+    "No model is set for provider 'anthropic'",
   );
-  const azure = await seedLogin(env, {
-    provider: "azure",
-    key: "saved-secret",
-    model: "dep",
-    endpoint: "https://r.openai.azure.com/",
+
+  await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
+  expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })).toEqual({
+    provider: "anthropic",
+    model: "m",
+    connection: "anthropic",
+    _connection: record("anthropic"),
   });
-  const resolved = resolveModelConfig({ provider: "azure", model: "dep" }, { env });
-  expect(resolved["base_url"]).toBe("https://r.openai.azure.com/");
-  expect(resolved["_connection"]).toEqual(storeConnection(azure, "https://r.openai.azure.com/"));
+  expect(rangeError(() => resolveModelConfig({ connection: "anthropic", provider: "openai", model: "m" }, { env })).message).toBe(
+    "connection 'anthropic' is a connection of provider anthropic, not openai",
+  );
+  // Without a store, only the environment's.
+  expect(thrown(() => resolveModelConfig({ provider: "anthropic", model: "m" }, { env, store: false }))).toBeInstanceOf(
+    ConnectionFault,
+  );
 });
 
 test("connection credentials per provider", async () => {
-  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-anth-key", model: "m" });
-  const pinned = storeConnection(saved);
-  const read = (connection: unknown) => connectionCredentials(connection, "anthropic", { env });
-  const keyOf = async (connection: unknown) => ((await read(connection)).credentials as ApiKeyCredentials).apiKey;
+  const id = await seedLogin(env, { provider: "anthropic", key: "saved-anth-key", model: "m" });
+  const pinned = record("anthropic");
+  const read = (connection: Connection) => connectionCredentials(connection, { env });
+  const keyOf = async (connection: Connection) => ((await read(connection)).credentials as ApiKeyCredentials).apiKey;
 
   expect((await read(pinned)).endpoint).toBe("https://api.anthropic.com");
   expect(await keyOf(pinned)).toBe("saved-anth-key");
 
   // A rotated key keeps the id, so a run on it goes on with the new key.
-  expect(await seedLogin(env, { provider: "anthropic", key: "rotated-key", model: "m2" })).toBe(saved);
+  expect(await seedLogin(env, { provider: "anthropic", key: "rotated-key", model: "m2" })).toBe(id);
   expect(await keyOf(pinned)).toBe("rotated-key");
 
   // Another endpoint is another connection, even under the same name.
   await seedLogin(env, { provider: "anthropic", key: "other-key", model: "m", endpoint: "https://gw.example" });
-  const names = { connection: "anthropic", provider: "anthropic", recordedId: saved };
+  const names = { connection: "anthropic", provider: "anthropic", recordedId: id };
   expect(await faultOf(read(pinned))).toEqual({
     ...names,
     code: "provider.connection_changed",
     message: changed("anthropic"),
     currentId: authStore().read().connections[0]!.id,
   });
+  // A fault says the name the run requests it by, which nothing has here.
+  const asked = await faultOf(connectionCredentials(pinned, { env, name: "lead" }));
+  expect([asked.connection, asked.message]).toEqual(["lead", gone("lead")]);
   await authStore().remove("anthropic");
   expect(await faultOf(read(pinned))).toEqual({
     ...names,
@@ -878,15 +692,14 @@ test("connection credentials per provider", async () => {
 
 describe("an environment connection's key goes to the endpoint set beside it", () => {
   const KEY = "env-key-5d20";
-  /** What a call of `provider` sends, and where: its access with each secret shown. */
-  const read = async (provider: string, connection: unknown = provider === "ollama" ? null : ENVIRONMENT) => {
-    const { credentials, ...access } = await connectionCredentials(connection, provider, { env });
+  /** What a call on the environment connection `name`, bound as it is now, sends, and where: its access with its secret shown. */
+  const read = async (name: string, bound = connectionRecord(envConnections(env).connections.get(name)!)) => {
+    const { credentials, ...access } = await connectionCredentials(bound, { env });
     return { ...access, key: credentials === null ? null : (credentials as ApiKeyCredentials).apiKey };
   };
 
   test("each variable's, as its env: connection names it", async () => {
     for (const { variable, provider, method } of ENV_CONNECTION_VARIABLES) {
-      if (provider === "openai") continue;
       for (const url of [null, "https://env-host.example/base"]) {
         vars = new Map([["YIAN_AUTH_FILE", join(home, "auth.json")]]);
         if (method !== "none") vars.set(variable, KEY);
@@ -894,11 +707,10 @@ describe("an environment connection's key goes to the endpoint set beside it", (
         if (url !== null && base !== undefined) vars.set(base, url);
         if (provider === "azure" && url === null) continue;
         const { endpoint } = envConnections(env).connections.get(`env:${variable}`)!;
-        const adToken = method === "ad_token" ? { adToken: true } : {};
-        expect([variable, url, await read(provider)]).toEqual([
+        expect([variable, url, await read(`env:${variable}`)]).toEqual([
           variable,
           url,
-          { endpoint, key: method === "none" ? null : KEY, ...adToken },
+          { endpoint, key: method === "none" ? null : KEY },
         ]);
         if (url !== null && base !== undefined) expect(endpoint).toBe(url);
       }
@@ -907,33 +719,36 @@ describe("an environment connection's key goes to the endpoint set beside it", (
 
   test("Ollama's user name and password are its URL's, which goes without them", async () => {
     vars.set("OLLAMA_BASE_URL", "http://user:p%40ss@localhost:11434/v1");
-    expect(await read("ollama")).toEqual({ endpoint: "http://localhost:11434", key: null, basic: ["user", "p@ss"] });
+    expect(await read("env:OLLAMA_BASE_URL")).toEqual({ endpoint: "http://localhost:11434", key: null, basic: ["user", "p@ss"] });
   });
 
-  test("one unset, or whose URL can't carry a key, is a fault that names variables only", async () => {
-    const names = { provider: "xai", connection: "env:XAI_API_KEY", recordedId: null, currentId: null };
-    const missing = "provider.connection_missing";
-    expect(await faultOf(read("xai"))).toEqual({
-      ...names,
-      code: missing,
-      message:
-        "API key for provider 'xai' is not set. Please set the XAI_API_KEY environment variable (e.g. add " +
-        "XAI_API_KEY=your_key to your .env file).",
-    });
+  test("one changed, unset or refused since it was bound is a fault that names variables only", async () => {
     vars.set("ANTHROPIC_API_KEY", KEY);
+    const name = "env:ANTHROPIC_API_KEY";
+    const bound = connectionRecord(envConnections(env).connections.get(name)!);
+    const names = { provider: "anthropic", connection: name, recordedId: bound.id };
+    vars.set("ANTHROPIC_BASE_URL", "https://gw.example");
+    expect(await faultOf(read(name, bound))).toEqual({
+      ...names,
+      code: "provider.connection_changed",
+      message: changed(name),
+      currentId: envConnections(env).connections.get(name)!.id,
+    });
     vars.set("ANTHROPIC_BASE_URL", "http://user:pw-3c11@gw.example");
-    const refused = await faultOf(read("anthropic"));
-    expect(refused).toMatchObject({ code: missing, connection: "env:ANTHROPIC_API_KEY" });
-    expect(refused.message).toStartWith(
-      "The environment connection env:ANTHROPIC_API_KEY can't be used: ANTHROPIC_BASE_URL must be",
-    );
+    const missing = { ...names, code: "provider.connection_missing", currentId: null } as const;
+    const refused = await faultOf(read(name, bound));
+    expect(refused).toMatchObject(missing);
+    expect(refused.message).toStartWith(`The environment connection ${name} can't be used: ANTHROPIC_BASE_URL must be`);
     for (const value of ["pw-3c11", "gw.example", KEY]) expect(refused.message).not.toContain(value);
-    // Nor is a value that can't go in a header.
+    vars.delete("ANTHROPIC_API_KEY");
+    expect(await faultOf(read(name, bound))).toEqual({
+      ...missing,
+      message: gone(name),
+    });
+    // Nor does a value that can't go in a header.
     vars.delete("ANTHROPIC_BASE_URL");
     vars.set("ANTHROPIC_API_KEY", `${KEY}\nX-Other: 1`);
-    expect((await faultOf(read("anthropic"))).message).toBe(
-      "The environment connection env:ANTHROPIC_API_KEY can't be used: Invalid API key credential",
-    );
+    expect((await faultOf(read(name))).message).toBe(`The environment connection ${name} can't be used: Invalid API key credential`);
   });
 });
 
@@ -946,125 +761,62 @@ test("a recorded connection that isn't what the store says is refused, so no fie
     organization: "org-a",
     endpoint: "https://gw.example/v1",
   });
-  const recorded = resolveModelConfig({ provider: "openai", model: "gpt-x" }, { env })["_connection"] as Connection;
-  expect(recorded).toEqual({
-    ...storeConnection(id, "https://gw.example/v1"),
-    organization: "org-a",
-    header_names: ["X-Gateway"],
-  });
-  await connectionCredentials(recorded, "openai", { env });
-  const { header_names: _names, ...withoutNames } = recorded;
-  for (const record of [
-    { ...recorded, endpoint: "https://evil.example/v1" },
-    { ...recorded, organization: "org-b" },
-    { ...recorded, project: "proj" },
-    { ...recorded, header_names: ["X-Other"] },
-    withoutNames,
+  const recorded = record("openai");
+  await connectionCredentials(recorded, { env });
+  for (const change of [
+    { endpoint: "https://evil.example/v1" },
+    { organization: "org-b" },
+    { project: "proj" },
+    { header_names: ["X-Other"] },
+    { header_names: [] },
+    { provider: "anthropic" },
+    { method: "none" as const },
   ]) {
-    expect(await faultOf(connectionCredentials(record, "openai", { env }))).toEqual({
+    expect(await faultOf(connectionCredentials({ ...recorded, ...change }, { env }))).toEqual({
       code: "provider.connection_changed",
       message: changed("openai"),
       connection: "openai",
-      provider: "openai",
+      provider: change.provider ?? "openai",
       recordedId: id,
       currentId: id,
     });
   }
-  // Nor is an id another provider's record names.
-  const other = await faultOf(connectionCredentials(storeConnection(id), "anthropic", { env }));
-  expect([other.code, other.message]).toEqual(["provider.connection_changed", changed("anthropic")]);
+  // Its name is only what it was saved as then.
+  await authStore().rename("openai", "other");
+  expect((await connectionCredentials(recorded, { env })).endpoint).toBe("https://gw.example/v1");
 });
 
-test("a pinned connection is read from the store given, never from the file its record names", async () => {
+test("a pinned connection is read from the store given", async () => {
   const login = { provider: "anthropic", model: "m" };
-  const id = await seedLogin(env, { ...login, key: "sk-recorded" });
-  const recorded = connectionSnapshot({ env }).connections["anthropic"]!;
-  expect(recorded).toEqual(storeConnection(id));
-  // It says what a resume needs, without the path.
-  const elsewhere =
-    "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or `connections`; " +
-    "if its login is gone, start a new run";
+  await seedLogin(env, { ...login, key: "sk-recorded" });
+  const recorded = record("anthropic");
 
-  // The same store at another path: the id finds its connection, whatever path was recorded.
+  // The same store at another path: the id finds its connection.
   mkdirSync(join(home, "moved"), { mode: 0o700 });
   const moved = new ConnectionStore(join(home, "moved", "auth.json"));
   copyFileSync(authStore().path, moved.path);
-  const { credentials } = await connectionCredentials(recorded, "anthropic", { env, store: moved });
+  const { credentials } = await connectionCredentials(recorded, { env, store: moved });
   expect((credentials as ApiKeyCredentials).apiKey).toBe("sk-recorded");
 
-  // Another store doesn't have it, so nothing opens the recorded file.
+  // Another store doesn't have it, and nothing opens the one that does.
   const empty = new ConnectionStore(join(home, "moved", "other.json"));
   const another = new ConnectionStore(join(home, "moved", "another.json"));
   await seedLogin(another.path, { ...login, key: "sk-another" });
   for (const [store, code] of [[empty, "missing"], [another, "changed"], [false, "missing"]] as const) {
-    const fault = await faultOf(connectionCredentials(recorded, "anthropic", { env, store }));
-    expect([fault.code, fault.message]).toEqual([`provider.connection_${code}`, elsewhere]);
+    const fault = await faultOf(connectionCredentials(recorded, { env, store }));
+    expect([fault.code, fault.message]).toEqual([
+      `provider.connection_${code}`,
+      code === "missing" ? gone("anthropic") : changed("anthropic"),
+    ]);
   }
   vars.set("YIAN_AUTH_FILE", empty.path);
-  expect((await rejected(connectionCredentials(recorded, "anthropic", { env }))).message).toBe(elsewhere);
+  expect((await rejected(connectionCredentials(recorded, { env }))).message).toBe(gone("anthropic"));
 });
 
-test("a pinned connection its own store lost is gone, through a linked folder too", async () => {
-  const id = await seedLogin(env, { provider: "anthropic", model: "m", key: "sk-recorded" });
-  await authStore().remove("anthropic");
-  // Above the store's own folder, which can't be a link.
-  symlinkSync(dirname(home), join(home, "link"));
-  const linked = new ConnectionStore(join(home, "link", relative(dirname(home), authStore().path)));
-  for (const store of [authStore(), linked]) {
-    const fault = await faultOf(connectionCredentials(storeConnection(id), "anthropic", { env, store }));
-    expect(fault.message).toBe(gone("anthropic"));
-  }
-});
-
-test("a snapshot without a store gives the environment's connections alone", async () => {
-  await seedLogin(env, { provider: "anthropic", key: "sk-saved", model: "saved-model" });
-  vars.delete("YIAN_DEFAULT_PROVIDER");
-  vars.delete("YIAN_DEFAULT_MODEL");
-  vars.set("OPENAI_API_KEY", "sk-environment");
-  const saved = connectionSnapshot({ env });
-  expect([saved.defaults, saved.connections["anthropic"]!.source]).toEqual([
-    { provider: "anthropic", model: "saved-model" },
-    "store",
-  ]);
-  const none = connectionSnapshot({ env, store: false });
-  expect([none.defaults, none.providerModels, none.connections["anthropic"]]).toEqual([{}, {}, ENVIRONMENT]);
-  expect(none.connections["openai"]!.source).toBe("environment");
-
+test("without a store, there is no saved default embedding model", async () => {
   await authStore().setDefaultEmbedding("openai/saved-embedding");
   expect(defaultEmbedding({ env })).toEqual({ provider: "openai", model: "saved-embedding" });
   expect(defaultEmbedding({ env, store: false })).toBeNull();
-});
-
-test("snapshot records saved settings without values", async () => {
-  const savedHeader = "saved-gw-7c2e91";
-  const openai = await seedLogin(env, {
-    provider: "openai",
-    key: "sk-saved-4b1f",
-    headers: { "X-Gateway": savedHeader },
-    model: "gpt-x",
-    organization: "org-saved",
-    project: "proj-saved",
-  });
-  const anthropic = await seedLogin(env, {
-    provider: "anthropic",
-    key: "sk-ant-saved",
-    headers: { "X-Trace": "t", "X-Gateway": "g" },
-    model: "m",
-    makeDefault: false,
-  });
-  const plain = await seedLogin(env, { provider: "google", key: "g-saved", model: "g", makeDefault: false });
-
-  const { connections } = connectionSnapshot({ env });
-
-  expect(connections["openai"]).toEqual({
-    ...storeConnection(openai, "https://api.openai.com/v1"),
-    organization: "org-saved",
-    project: "proj-saved",
-    header_names: ["X-Gateway"],
-  });
-  expect(connections["anthropic"]).toEqual({ ...storeConnection(anthropic), header_names: ["X-Gateway", "X-Trace"] });
-  expect(connections["google"]).toEqual(storeConnection(plain));
-  expect(JSON.stringify(connections)).not.toContain(savedHeader);
 });
 
 /** One request a `recorder` received. */
@@ -1125,7 +877,7 @@ function saveOpenAIWithSettings(options: { makeDefault?: boolean } = {}): Promis
 test("non-OpenAI connection adds no OpenAI route", async () => {
   vars.set("ANTHROPIC_API_KEY", "env-key");
   const { requests, send } = recorder();
-  await ask({ provider: "anthropic", model: "m", _connection: ENVIRONMENT }, send);
+  await ask(resolveModelConfig({ provider: "anthropic", model: "m" }, { env }), send);
   expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([[ANTHROPIC_URL, "env-key"]]);
 });
 
@@ -1165,8 +917,8 @@ describe("a saved connection's calls go to its endpoint with its credential, nev
     expectOwn(requests[0]!, endpoint);
     if (key !== undefined) expect(JSON.stringify([...requests[0]!.headers])).toContain(key);
     // As a run binds it, too, and as an embedding model's client.
-    const bound = connectionSnapshot({ env }).bindOne({ provider, model: "m" });
-    const model = await chatModelFromConfig(bound, { env, send, recorded: true, onWarning: () => {} });
+    const bound = resolveModelConfig({ provider, model: "m" }, { env });
+    const model = await chatModelFromConfig(bound, { env, send, onWarning: () => {} });
     await collect(model.stream(HI)).catch(() => null);
     expectOwn(requests[1]!, endpoint);
     if (!OPENAI_COMPATIBLE.includes(provider)) return;
@@ -1178,7 +930,7 @@ describe("a saved connection's calls go to its endpoint with its credential, nev
   test("no variable is read for a route but Azure's API version", async () => {
     for (const [provider, key, endpoint] of rows) {
       await seedLogin(env, { provider, ...(key !== undefined && { key }), model: "m", endpoint });
-      const bound = connectionSnapshot({ env }).bindOne({ provider, model: "m" });
+      const bound = resolveModelConfig({ provider, model: "m" }, { env });
       setEnvironment();
       const read = new Set<string>();
       const recording: Env = (name) => {
@@ -1189,7 +941,6 @@ describe("a saved connection's calls go to its endpoint with its credential, nev
       const model = await chatModelFromConfig(bound, {
         env: recording,
         connections,
-        recorded: true,
         onWarning: () => {},
       });
       expect(model).toBeDefined();
@@ -1270,7 +1021,8 @@ test("an environment key's calls go to its provider's endpoint, whatever another
     const keyless = variable === base;
     if (!keyless) vars.set(variable, "env-key-5d20");
     const { requests, send } = recorder();
-    await ask({ provider, model: "m", ...(provider === "azure" && { base_url: vars.get(base!) }) }, send);
+    // Azure's AD token is no default, so it is named.
+    await ask({ provider, model: "m", connection: `env:${variable}` }, send);
     expect(requests).toHaveLength(1);
     const { origin } = new URL(requests[0]!.url);
     expect([variable, origin]).toEqual([
@@ -1310,23 +1062,16 @@ test("azure saved login reaches client", async () => {
     makeDefault: false,
   });
   vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
-  // A config base_url on another resource reads the environment key instead of the saved one, whose resource it is.
   vars.set("AZURE_OPENAI_API_KEY", "az-env-key");
   vars.set("AZURE_OPENAI_ENDPOINT", "https://other.openai.azure.com");
   const { requests, send } = recorder();
   await ask({ provider: "azure" }, send);
-  await ask({ provider: "azure", model: "dep", base_url: "https://R.openai.azure.com:443/openai/v1" }, send);
-  await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
+  await ask({ connection: "env:AZURE_OPENAI_API_KEY", model: "dep" }, send);
   const path = "openai/deployments/dep/chat/completions?api-version=2025-03-01-preview";
   expect(requests.map(({ url, headers }) => [url, headers.get("api-key")])).toEqual([
     [`https://r.openai.azure.com/${path}`, "az-key"],
-    [`https://r.openai.azure.com/${path}`, "az-key"],
     [`https://other.openai.azure.com/${path}`, "az-env-key"],
   ]);
-  // Neither key goes to a third one.
-  const third = ask({ provider: "azure", model: "dep", base_url: "https://third.openai.azure.com/" }, send);
-  expect((await faultOf(third)).message).toStartWith("llm_config.base_url names another Azure resource");
-  expect(requests).toHaveLength(3);
 });
 
 test("saved OpenAI settings reach the client", async () => {
@@ -1394,13 +1139,13 @@ describe("one read of the key per model", () => {
     }
   });
 
-  test("an Ollama config a run bound without a connection stays the environment's", async () => {
+  test("a config bound to the environment's server stays there, whatever is saved since", async () => {
     vars.set("OLLAMA_BASE_URL", "http://127.0.0.1:9");
-    const config = connectionSnapshot({ env }).bindOne({ provider: "ollama", model: "l" });
+    const config = resolveModelConfig({ provider: "ollama", model: "l" }, { env });
     await seedLogin(env, { provider: "ollama", model: "l", endpoint: "http://gpu-box:11434" });
     const model = (await defaultModelAccess(env).createModel(config, BUILD)) as RouteModel;
     expect(model.route.baseUrl).toBe("http://127.0.0.1:9");
-    const fresh = await chatModelFromConfig(config, { env });
+    const fresh = await chatModelFromConfig({ provider: "ollama", model: "l" }, { env });
     expect(fresh.route.baseUrl).toBe("http://gpu-box:11434");
   });
 });
@@ -1453,8 +1198,7 @@ test("environment keys never get saved settings", async () => {
   vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
   const { requests, send } = recorder();
   await ask({ provider: "google", model: "g" }, send);
-  // An Azure base_url on another resource reads the environment key.
-  await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
+  await ask({ connection: "env:AZURE_OPENAI_API_KEY", model: "dep" }, send);
   expect(requests).toHaveLength(2);
   for (const { headers } of requests) {
     expect(picked(headers, SETTING_HEADERS)).toEqual({
@@ -1480,12 +1224,11 @@ test("resaving the login with another key fails the build; resaving it unchanged
 });
 
 describe("saved headers must match the recorded names", () => {
-  test.each([[["X-Other"]], [["X-Gateway", "X-Trace"]], [null]])("%p", async (names) => {
+  test.each([[["X-Other"]], [["X-Gateway", "X-Trace"]], [[]]])("%p", async (names) => {
     noProviderKeys();
     await seedLogin(env, { provider: "anthropic", key: "sk-ant", headers: { "X-Gateway": SAVED_HEADER }, model: "m" });
     const recorded = resolveModelConfig({ provider: "anthropic", model: "m" }, { env });
-    const { header_names: _, ...connection } = recorded["_connection"] as Connection;
-    const other = { ...recorded, _connection: names === null ? connection : { ...connection, header_names: names } };
+    const other = { ...recorded, _connection: { ...(recorded["_connection"] as Connection), header_names: names } };
     const { requests, send } = recorder();
     const error = await rejected(chatModelFromConfig(other, { env, send, onWarning: () => {} }));
     expect(error).toBeInstanceOf(ConnectionFault);
@@ -1583,7 +1326,7 @@ describe("environment connections", () => {
     const plain = "must use https; http is allowed only for localhost, 127.0.0.1, and ::1";
     expect([...refused]).toEqual([
       ["env:GOOGLE_API_KEY", `The environment connection env:GOOGLE_API_KEY can't be used: GOOGLE_GEMINI_BASE_URL ${plain}`],
-      ["env:VLLM_API_KEY", `The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL ${plain}. If the server takes no key, unset VLLM_API_KEY instead`],
+      ["env:VLLM_API_KEY", `The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL ${plain}. If the server takes no key, unset VLLM_API_KEY and use the connection env:VLLM_BASE_URL`],
     ]);
     // A key's endpoint never carries credentials, a query or a fragment, and the refusal never echoes it.
     const hidden = ["https://user:do-not-echo@gw.example/v1", "https://gw.example/v1?do-not-echo", "https://gw.example/#do-not-echo"];
@@ -1591,6 +1334,27 @@ describe("environment connections", () => {
       const reason = envConnections(envOf({ OPENAI_API_KEY: "sk", OPENAI_BASE_URL: url })).refused.get("env:OPENAI_API_KEY");
       expect(reason).toStartWith("The environment connection env:OPENAI_API_KEY can't be used: OPENAI_BASE_URL ");
       expect(reason).not.toContain("do-not-echo");
+    }
+  });
+
+  test.each(Object.entries(PROVIDER_BASE_URL_ENV))("%s: a URL that holds a key, as a gateway's path may, is refused", (provider, url) => {
+    const KEY = "planted-key-1";
+    const own = ENV_CONNECTION_VARIABLES.filter((each) => each.provider === provider);
+    // Its own key, or for a keyless server another provider's.
+    for (const { variable, method } of own) {
+      const key = method === "none" ? "OPENAI_API_KEY" : variable;
+      const at = (path: string, value = KEY) => envConnections(envOf({ [key]: value, [url]: `https://gw.example/${path}` }));
+      const name = `env:${variable}`;
+      expect(at("v1").connections.has(name)).toBe(true);
+      for (const shown of [KEY, KEY.replaceAll("-", "%2D"), `%70${KEY.slice(1)}`]) {
+        const { connections, refused } = at(`v1/x-${shown}/y`);
+        expect(connections.has(name)).toBe(false);
+        expect(refused.get(name)).toBe(
+          `The environment connection ${name} can't be used: ${url} holds an API key, which run logs would show; leave the key out of it`,
+        );
+      }
+      // A dummy key is part of many URLs.
+      expect(at("local/v1", "local").connections.has(name)).toBe(true);
     }
   });
 
@@ -1827,7 +1591,7 @@ describe("connection views", () => {
     const error = rangeError(() => resolveRequested(view, { provider: "vllm" }));
     expect(error.message).toBe(
       "The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL must use https; http is allowed only " +
-        "for localhost, 127.0.0.1, and ::1. If the server takes no key, unset VLLM_API_KEY instead",
+        "for localhost, 127.0.0.1, and ::1. If the server takes no key, unset VLLM_API_KEY and use the connection env:VLLM_BASE_URL",
     );
     // A URL a server without a key couldn't have either gets its reason alone.
     const broken = envConnections(envOf({ VLLM_API_KEY: "v", VLLM_BASE_URL: "http://u:p@lan-box:8000/v1" })).refused;
@@ -1935,10 +1699,9 @@ describe("environment table", () => {
     };
     for (const name of NEVER_READ) vars.set(name, "never-read");
 
-    /** Snapshot, resolve, list and resolve credentials for `provider`'s configs, then build and call each. */
+    /** Resolve, list and resolve credentials for `provider`'s configs, then build and call each. */
     const drive = async (provider: string) => {
-      const base: AgentConfig = provider === "azure" ? { provider, model: "m", base_url: AZURE } : { provider, model: "m" };
-      connectionSnapshot({ env: recording });
+      const base: AgentConfig = { provider, model: "m" };
       // The environment's connections; a refused one (a key beside plain http) still reads its variables.
       const view = connectionView(false, recording);
       for (const layers of [{ provider }, {}]) {
@@ -1949,19 +1712,22 @@ describe("environment table", () => {
         }
       }
       callCredentials(base, { env: recording });
-      const configs = [
-        resolveModelConfig(base, { env: recording }),
-        legacyConnectionConfig(base),
-      ];
-      for (const config of configs) {
-        callCredentials(config, { env: recording });
-        if (config["_connection"] !== undefined) {
-          // Only the reads count.
-          await connectionCredentials(config["_connection"], provider, { env: recording }).catch(() => null);
+      for (const { variable } of ENV_CONNECTION_VARIABLES.filter((each) => each.provider === provider)) {
+        for (const layers of [base, { ...base, connection: `env:${variable}` }]) {
+          let config: AgentConfig;
+          try {
+            config = resolveModelConfig(layers, { env: recording });
+          } catch (error) {
+            // It has no connection there.
+            if (!(error instanceof ConnectionFault)) throw error;
+            continue;
+          }
+          callCredentials(config, { env: recording });
+          await connectionCredentials(config["_connection"] as Connection, { env: recording });
+          await chatModelFromConfig(config, { env: recording, send: fake, onWarning: () => {} })
+            .then((model) => collect(model.stream(REQUEST)))
+            .catch(() => null);
         }
-        await chatModelFromConfig(config, { env: recording, send: fake, onWarning: () => {} })
-          .then((model) => collect(model.stream(REQUEST)))
-          .catch(() => null);
       }
     };
 

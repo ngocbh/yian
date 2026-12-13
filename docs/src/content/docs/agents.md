@@ -237,13 +237,12 @@ say so), so there each call and its result go as text, the result quoted:
 ### Thinking in a history
 
 A reply in a history can hold the model's thinking, in `reasoning` parts. yian sends it back only to
-the provider it came from, and only:
+the [connection](/models/#connections) it came from, and only:
 
 | Provider | What goes back |
 |---|---|
-| Anthropic | Any Claude model's thinking, with the same API key |
-| OpenAI, and any call to the Responses API | The same model's, with the same API key or account |
-| DeepSeek, Ollama | The same model's |
+| Anthropic | Any Claude model's thinking |
+| OpenAI, DeepSeek, Ollama, and any call to the Responses API | The same model's |
 | Gemini | The same model's, as the signatures on its text and tool calls, not the words |
 | Any other | None |
 

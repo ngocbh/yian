@@ -43,7 +43,7 @@ host:
 expect:
   output: {status: succeeded, output: done}
   trace:
-    - [run_started, null, {effective_llm_by_static_path: {writer: {model: claude-test, provider: anthropic, _connection: {method: api_key, source: environment, endpoint: null}}}, num_workers: 0}]
+    - [run_started, null, {effective_llm_by_static_path: {writer: {model: claude-test, provider: anthropic}}, num_workers: 0}]
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -52,12 +52,13 @@ expect:
     - [pool_commit, __start__, {value: {}}]
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, writer]
-    - [node_step, writer, {n: 1, step: {finish: null, kind: model_call, model: claude-test, output: {format: yian.message.v1, parts: [{arguments: {topic: x}, id: call-x, name: lookup, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 987d1b022a6cc1e1143ec13d000eb0a9b95aa885fbf1ac0ede3384aa68a12422, response_id: null, usage: null}}]
-    - [node_step, writer, {n: 2, step: {call_id: call-x, is_error: false, kind: tool_result, output: found:x}}]
-    - [node_step, writer, {n: 3, step: {finish: null, kind: model_call, model: claude-test, output: {format: yian.message.v1, parts: [{text: done, type: text}], role: assistant}, purpose: chat, request_sha256: e635a991e460e1b691ff75235384cc6f48a372e7cac95d1d5fe9750a0dc7b096, response_id: null, usage: null}}]
+    - [node_step, writer, {n: 1, step: {kind: llm_config, effective_llm_config: {model: claude-test, provider: anthropic}, layered_llm_config: null}}]
+    - [node_step, writer, {n: 2, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {topic: x}, id: call-x, name: lookup, type: tool_call}], role: assistant}, connection: null, finish: null, model: claude-test, purpose: chat, request_sha256: 987d1b022a6cc1e1143ec13d000eb0a9b95aa885fbf1ac0ede3384aa68a12422, response_id: null, usage: null}}]
+    - [node_step, writer, {n: 3, step: {kind: tool_result, output: found:x, call_id: call-x, is_error: false}}]
+    - [node_step, writer, {n: 4, step: {connection: null, finish: null, kind: model_call, model: claude-test, output: {format: yian.message.v1, parts: [{text: done, type: text}], role: assistant}, purpose: chat, request_sha256: e635a991e460e1b691ff75235384cc6f48a372e7cac95d1d5fe9750a0dc7b096, response_id: null, usage: null}}]
     - [pool_commit, writer, {value: done}]
-    - [pool_commit, writer, {key: writer.new_messages, steps: [9, 10, 11]}]
-    - [node_succeeded, writer, {commit: 12, messages: 13}]
+    - [pool_commit, writer, {key: writer.new_messages, steps: [10, 11, 12]}]
+    - [node_succeeded, writer, {commit: 13, messages: 14}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: done}]
-    - [node_succeeded, __end__, {commit: 16}]
+    - [node_succeeded, __end__, {commit: 17}]

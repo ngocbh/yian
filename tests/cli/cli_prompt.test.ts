@@ -34,8 +34,12 @@ const libBoom = caseText("run-map-call/seed_e25_external_raise", { file: "lib_bo
 writeFileSync(join(dir, "lib_boom.yaml"), libBoom);
 linkConformanceFixtures(dir);
 
-/** The env the AGENT seeds run under: a default model, since `hostEnv` drops the shell's. */
-const AGENT_ENV = hostEnv(dir, { YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-5.5" });
+/** The env the AGENT seeds run under: a default connection and model, since `hostEnv` drops the shell's. */
+const AGENT_ENV = hostEnv(dir, {
+  OPENAI_API_KEY: "sk-test",
+  YIAN_DEFAULT_CONNECTION: "env:OPENAI_API_KEY",
+  YIAN_DEFAULT_MODEL: "gpt-5.5",
+});
 
 /** Load conformance case `id`'s flow labelled `label`, with this file's directory on the search path. */
 function loadSeed(id: string, label: string, runEnv = env): Promise<ComposedFlow> {

@@ -34,7 +34,6 @@ expect:
         writer:
           model: claude-test
           provider: anthropic
-          _connection: {method: api_key, source: environment, endpoint: null}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -56,6 +55,13 @@ expect:
     - __start__
     - commit: 6
   - [node_started, writer]
+  - - node_step
+    - writer
+    - n: 1
+      step:
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        kind: llm_config
+        layered_llm_config: null
   - - node_failed
     - writer
     - failure:

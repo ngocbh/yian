@@ -1,5 +1,5 @@
 # One reply calls the resumable `save`, then the plain `note`; they run one at a time. The crash
-# cuts the agent after the reply's model_call (record 9), once `save` ran but before its result
+# cuts the agent after the reply's model_call (record 10), once `save` ran but before its result
 # was written, so `note` never ran. The resume sends `save` again (attempt 2) and closes `note`
 # `crashed`, in call order: `note` isn't resumable, so the resume can't know whether it ran. The
 # next model call reads save's answer and note's closer.
@@ -54,17 +54,17 @@ host:
           role: assistant
           parts:
           - {type: text, text: done}
-  crash_after_record: 9
+  crash_after_record: 10
 expect:
   output: {status: succeeded, output: done}
   tool_calls:
     save:
     - args: {topic: a}
-      call_id: r1/writer/1/0
+      call_id: r1/writer/2/0
       attempt: 1
       node: writer
     - args: {topic: a}
-      call_id: r1/writer/1/0
+      call_id: r1/writer/2/0
       attempt: 2
       node: writer
   trace:
@@ -74,7 +74,6 @@ expect:
         writer:
           model: claude-test
           provider: anthropic
-          _connection: {method: api_key, source: environment, endpoint: null}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -100,6 +99,14 @@ expect:
     - writer
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - writer
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -126,16 +133,26 @@ expect:
   - [node_started, writer]
   - - node_step
     - writer
-    - n: 2
-      step: {call_id: c1, is_error: false, kind: tool_result, output: saved:a}
-  - - node_step
-    - writer
     - n: 3
-      step: {call_id: c2, closed: crashed, is_error: true, kind: tool_result, output: The tool call was interrupted; its outcome is unknown. Check its effect before retrying.}
+      step: {kind: llm_config, effective_llm_config: {model: claude-test, provider: anthropic}, layered_llm_config: null}
   - - node_step
     - writer
     - n: 4
+      step: {call_id: c1, is_error: false, kind: tool_result, output: saved:a}
+  - - node_step
+    - writer
+    - n: 5
       step:
+        kind: tool_result
+        output: The tool call was interrupted; its outcome is unknown. Check its effect before retrying.
+        call_id: c2
+        closed: crashed
+        is_error: true
+  - - node_step
+    - writer
+    - n: 6
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -154,14 +171,14 @@ expect:
   - - pool_commit
     - writer
     - key: writer.new_messages
-      steps: [9, 12, 13, 14]
+      steps: [10, 14, 15, 16]
   - - node_succeeded
     - writer
-    - {commit: 15, messages: 16}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 21}

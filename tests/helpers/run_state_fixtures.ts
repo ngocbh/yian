@@ -53,6 +53,7 @@ import { NodeStarted, type RunEvent, type RunFailed, type RunSucceeded, StreamCh
 import { type ChatModel, EventStream } from "../../src/llm/events.ts";
 import { Message, type Request, Response, TextPart, ToolCallPart } from "../../src/llm/messages.ts";
 import { ScriptedModel, type ScriptedReply } from "../../src/llm/testing.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
 import {
@@ -559,7 +560,7 @@ export function inOrder(...replies: Reply[]): Replier {
 }
 
 /**
- * Return a model access over `env` whose `createModel` builds through the real
+ * Return a model access over `env`, with the saved connections it names, whose `createModel` builds through the real
  * `chatModelFromConfig` with a recording `send` that answers `reply` (see `recorder`): `configs`
  * holds the config given to each build and `requests` each request sent, in order.
  */
@@ -574,9 +575,10 @@ export function recording(
     requests,
     send,
     env,
+    connections: new ConnectionStore(null, { env }),
     createModel: (config, { signal, onReplayDegraded }) => {
       configs.push(config);
-      return chatModelFromConfig(config, { env, send, signal, recorded: true, onReplayDegraded, onWarning: () => {} });
+      return chatModelFromConfig(config, { env, send, signal, onReplayDegraded, onWarning: () => {} });
     },
   };
 }
@@ -1785,14 +1787,15 @@ export function interruptible(): { steerInbox: SteerInbox; interrupt: (by?: numb
 }
 
 /**
- * `serving(model, env)` for a `yian chat` run, whose `configs` leave out the models built for the
- * call that names the chat (its AGENT `naming`), so they hold the replies' and compactions'.
+ * `serving(model, env)` for a `yian chat` run, with the connections of `env`, whose default the chat
+ * uses. Its `configs` leave out the models built for the call that names the chat (its AGENT
+ * `naming`), so they hold the replies' and compactions'.
  */
 export function chatServing(
   model: ChatModel,
   env: Env = NO_ENV,
 ): ModelAccess & { built: number; configs: Readonly<Record<string, unknown>>[] } {
-  const access = serving(model, env);
+  const access = Object.assign(serving(model, env), { connections: new ConnectionStore(null, { env }) });
   const build = access.createModel;
   access.createModel = (...args: Parameters<typeof build>) => {
     const built = build(...args);

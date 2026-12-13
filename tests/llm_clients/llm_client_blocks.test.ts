@@ -40,7 +40,7 @@ const BLOCK_CASES: Record<string, Case> = {
 const AZURE_ENDPOINT = "https://res.openai.azure.com/";
 
 /** A client with its own API: the endpoint path it calls. */
-const DIRECT_CASES: Record<string, Case & { baseUrl?: string; path: string }> = {
+const DIRECT_CASES: Record<string, Case & { path: string }> = {
   openai: {
     model: "gpt-5.5",
     block: { reasoning: { effort: "high" }, text: { verbosity: "low" } },
@@ -49,7 +49,6 @@ const DIRECT_CASES: Record<string, Case & { baseUrl?: string; path: string }> = 
   azure: {
     model: "my-deployment",
     block: { max_tokens: 100, reasoning_effort: "low" },
-    baseUrl: AZURE_ENDPOINT,
     path: "/openai/deployments/my-deployment/chat/completions",
   },
 };
@@ -118,8 +117,8 @@ async function ask(llmConfig: Record<string, unknown>): Promise<Sent[]> {
 }
 
 test.each(Object.keys(DIRECT_CASES).sort())("direct block reaches the body unchanged (%s)", async (provider) => {
-  const { model, block, baseUrl, path } = DIRECT_CASES[provider]!;
-  const [request] = await ask(config(provider, model, block, baseUrl ? { base_url: baseUrl } : {}));
+  const { model, block, path } = DIRECT_CASES[provider]!;
+  const [request] = await ask(config(provider, model, block));
   expect(request!.url.pathname).toBe(path);
   for (const [key, value] of Object.entries(block)) expect(request!.body[key]).toEqual(value);
 });
@@ -134,7 +133,7 @@ test.each(Object.keys(BLOCK_CASES).sort())("openai compatible block reaches the 
 test("azure responses deployment rejects a chat block", async () => {
   const { requests, send } = recorder();
   const error = await chatModelFromConfig(
-    config("azure", "gpt-5-codex", { max_tokens: 100 }, { base_url: AZURE_ENDPOINT }),
+    config("azure", "gpt-5-codex", { max_tokens: 100 }),
     { env, send, onWarning: () => {} },
   ).catch((thrown: Error) => thrown);
   expect(error).toBeInstanceOf(RangeError);
@@ -145,17 +144,16 @@ test("azure responses deployment rejects a chat block", async () => {
 });
 
 test("azure responses deployment without a block still runs", async () => {
-  const [request] = await ask(config("azure", "gpt-5-codex", undefined, { base_url: AZURE_ENDPOINT }));
+  const [request] = await ask(config("azure", "gpt-5-codex"));
   expect(request!.url.pathname).toBe("/openai/responses");
 });
 
 test("every supported provider has a request body case", async () => {
-  const cases: Record<string, Case & { baseUrl?: string }> = { ...BLOCK_CASES, ...DIRECT_CASES, ...OTHER_CASES };
+  const cases: Record<string, Case> = { ...BLOCK_CASES, ...DIRECT_CASES, ...OTHER_CASES };
   expect(new Set(Object.keys(cases))).toEqual(new Set<string>(SUPPORTED_LLM_PROVIDERS));
-  for (const [provider, { model, block, baseUrl }] of Object.entries(cases)) {
-    const fields = baseUrl ? { base_url: baseUrl } : {};
+  for (const [provider, { model, block }] of Object.entries(cases)) {
     // Ollama sends no key, so its config takes none.
-    const llmConfig = provider === "ollama" ? { provider, model, ollama: block } : config(provider, model, block, fields);
+    const llmConfig = provider === "ollama" ? { provider, model, ollama: block } : config(provider, model, block);
     expect([provider, (await ask(llmConfig)).length]).toEqual([provider, 1]);
   }
 });

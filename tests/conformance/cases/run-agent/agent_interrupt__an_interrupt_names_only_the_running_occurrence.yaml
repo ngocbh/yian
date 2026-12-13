@@ -81,10 +81,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         loop/reply:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -122,13 +118,20 @@ expect:
     - loop#0/__start__
     - commit: 9
   - [node_started, loop#0/reply]
+  - - node_step
+    - loop#0/reply
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - interrupted
     - null
     - inbox: notes
       nodes: [loop#0/reply]
   - - node_step
     - loop#0/reply
-    - n: 1
+    - n: 2
       step:
         finish: null
         kind: model_call
@@ -146,33 +149,34 @@ expect:
         request_sha256: 22ffe4d7807bc8158dca50305f13c5e7ad570292f7069ca396abbcd409aa2363
         response_id: null
         usage: null
-  - - node_step
-    - loop#0/reply
-    - n: 2
-      step: {call_id: p-1, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
+        connection: null
   - - node_step
     - loop#0/reply
     - n: 3
-      step: {by: 14, kind: interrupted}
+      step: {call_id: p-1, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
+  - - node_step
+    - loop#0/reply
+    - n: 4
+      step: {by: 15, kind: interrupted}
   - - pool_commit
     - loop#0/reply
   - - pool_commit
     - loop#0/reply
-    - {key: loop#0/reply.new_messages, steps: [15, 16, 17]}
+    - {key: loop#0/reply.new_messages, steps: [16, 17, 18]}
   - - node_succeeded
     - loop#0/reply
-    - {commit: 18, messages: 19}
+    - {commit: 19, messages: 20}
   - [node_started, loop#0/__end__]
   - - pool_commit
     - loop#0/__end__
-    - from: {loop#0/__start__: 9, loop#0/reply: 18}
+    - from: {loop#0/__start__: 9, loop#0/reply: 19}
   - - node_succeeded
     - loop#0/__end__
-    - {commit: 22}
+    - {commit: 23}
   - [node_started, loop~1]
   - - pool_commit
     - loop~1
-    - from: {loop#0/__end__: 22}
+    - from: {loop#0/__end__: 23}
       key: loop#1/__start__
   - - node_expanded
     - loop~1
@@ -180,12 +184,20 @@ expect:
   - [node_started, loop#1/__start__]
   - - node_succeeded
     - loop#1/__start__
-    - commit: 25
+    - commit: 26
   - [node_started, loop#1/reply]
   - - node_step
     - loop#1/reply
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - loop#1/reply
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -204,32 +216,32 @@ expect:
   - - pool_commit
     - loop#1/reply
     - key: loop#1/reply.new_messages
-      steps: [30]
+      steps: [32]
   - - node_succeeded
     - loop#1/reply
-    - {commit: 31, messages: 32}
+    - {commit: 33, messages: 34}
   - [node_started, loop#1/__end__]
   - - pool_commit
     - loop#1/__end__
-    - from: {loop#1/__start__: 25, loop#1/reply: 31}
+    - from: {loop#1/__start__: 26, loop#1/reply: 33}
   - - node_succeeded
     - loop#1/__end__
-    - {commit: 35}
+    - {commit: 37}
   - [node_started, loop~2]
   - - pool_commit
     - loop~2
     - key: loop
-      from: {loop#1/__end__: 35}
+      from: {loop#1/__end__: 37}
   - - node_succeeded
     - loop~2
-    - {commit: 38}
+    - {commit: 40}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: s|-|went on
   - - node_succeeded
     - __end__
-    - {commit: 41}
+    - {commit: 43}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -265,7 +277,7 @@ expect:
       node_id: loop#0/reply
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - Interrupted
     - inbox: notes
       nodes: [loop#0/reply]
@@ -275,21 +287,21 @@ expect:
       node_id: loop#0/reply
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments: {}
       call_index: 0
       name: ping
       node_id: loop#0/reply
       tool_call_id: p-1
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 0
       error: interrupted
       name: ping
       node_id: loop#0/reply
       tool_call_id: p-1
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: loop#0/reply
       interrupted: true
@@ -322,13 +334,13 @@ expect:
     - node_id: loop#1/reply
   - - ModelCallStarted
     - node_id: loop#1/reply
-      n: 1
+      n: 2
       purpose: chat
       provider: openai
       model: gpt-5.5
   - - ModelCallFinished
     - node_id: loop#1/reply
-      n: 1
+      n: 2
       purpose: chat
       provider: openai
       model: gpt-5.5
@@ -362,13 +374,13 @@ expect:
     final: false
     key: text
     node_id: loop#0/reply
-    n: 1
+    n: 2
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: loop#0/reply
-    n: 1
+    n: 2
     index: 1
-  - {node_id: loop#1/reply, key: text, chunk: went on, final: false, n: 1, index: 0}
-  - {node_id: loop#1/reply, key: text, chunk: '', final: true, n: 1, index: 1}
+  - {node_id: loop#1/reply, key: text, chunk: went on, final: false, n: 2, index: 0}
+  - {node_id: loop#1/reply, key: text, chunk: '', final: true, n: 2, index: 1}

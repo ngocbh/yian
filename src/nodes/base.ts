@@ -35,6 +35,7 @@ import { ExpressionError, parseCondition, promptRefs, Verbatim } from "../expr/i
 import { type DeclaredTypes, evaluateWhenRecord, localDeclared } from "../expr/expressions.ts";
 import { ConnectionFault } from "../llm_clients/auth/common.ts";
 import { isStorageError } from "../llm_clients/auth/store.ts";
+import type { Connection } from "../llm_clients/connection.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import type { Request, ToolSpec } from "../llm/messages.ts";
 import type { MemorySession } from "../memory/base.ts";
@@ -946,6 +947,11 @@ export interface NodeCaps {
   readonly openSteerInbox?: (inbox: string) => SteerInbox;
   /** The run's environment and model builder; supplied to a node that declares `needsModels`. */
   readonly models?: ModelAccess;
+  /**
+   * The connections the run has bound by now, by the name an agent asked for each by; supplied beside
+   * `models` in a run. It is the run's own map, so a start reads what another bound since.
+   */
+  readonly boundConnections?: ReadonlyMap<string, Connection>;
   /**
    * What the node's calls in background mode reach this process through; supplied to a node
    * declaring `readsSteerInbox` in a run that has it.

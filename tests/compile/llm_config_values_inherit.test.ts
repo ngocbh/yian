@@ -118,18 +118,29 @@ function rangeError(run: () => unknown): string {
   throw new Error("expected a RangeError");
 }
 
-const CASCADE_DEFAULTS = { provider: "openai", model: "gpt-x" };
+const HOST_LAYER = { provider: "openai", model: "gpt-x" };
 
 test("the cascade check names a composer by its gate", async () => {
   const flow = (await loadFlow(COMPOSER_IN_CHILD.replace("'${pick.output}'", "m1"))).compiled;
   flow.flowLlmConfig = new ValueTemplate({ model: "${pick.output}" });
-  const message = rangeError(() => resolveRunLlm(flow, {}, { defaults: CASCADE_DEFAULTS }));
+  const message = rangeError(() => resolveRunLlm(flow, HOST_LAYER, { view: null }));
   expect(message).toStartWith("node 'ask' adaptive_questions.llm_config in 'c' would inherit llm_config.model ");
   expect(message).not.toContain("__compose");
 });
 
 test("a child agent that sets the field loads", async () => {
   await loadFlow(defCall({ childLlm: "        llm_config: {model: m1}\n" }));
+});
+
+test("a child agent that sets a connection loads under a run-time provider or model", async () => {
+  const child = "        llm_config: {connection: work}\n";
+  await loadFlow(defCall({ childLlm: child }));
+  await loadFlow(defCall({ childLlm: child }).replace("{model: '${pick.output}'}", "{provider: '${pick.output}'}").replace("{model: m0}", "{model: m0, inherit: false}"));
+});
+
+test("a run-time provider reaches a child agent that sets its own, as it decides what of the host's layer stays", async () => {
+  const text = defCall({ childLlm: "        llm_config: {provider: openai, model: m1}\n" }).replace("{model: '${pick.output}'}", "{provider: '${pick.output}'}").replace("{model: m0}", "{model: m0, inherit: false}");
+  expect((await error(text)).diagnostic.message).toStartWith("flow llm_config.provider: ");
 });
 
 test("a child agent that does not inherit loads", async () => {
@@ -284,16 +295,16 @@ output: \${repeat.output}
 test("a flow built around compose hits the cascade check", async () => {
   const flow = (await loadFlow(defCall({ rootModel: "m0" }))).compiled;
   flow.flowLlmConfig = new ValueTemplate({ model: "${pick.output}" });
-  const message = rangeError(() => resolveRunLlm(flow, {}, { defaults: CASCADE_DEFAULTS }));
+  const message = rangeError(() => resolveRunLlm(flow, HOST_LAYER, { view: null }));
   expect(message).toMatch(/node 'c\/a' would inherit llm_config\.model/);
   expect(message).toContain(FIX);
 });
 
 test("a root input value or a literal passes the cascade check", async () => {
   const flow = (await loadFlow(defCall({ rootModel: "m0" }))).compiled;
-  expect(resolveRunLlm(flow, {}, { defaults: CASCADE_DEFAULTS }).effective["c/a"]!["model"]).toBe("m0");
+  expect(resolveRunLlm(flow, HOST_LAYER, { view: null }).effective["c/a"]!["model"]).toBe("m0");
   flow.flowLlmConfig = new ValueTemplate({ model: "${input.m}" });
-  const run = resolveRunLlm(flow, {}, { defaults: CASCADE_DEFAULTS, runInputs: { m: "gpt-y" } });
+  const run = resolveRunLlm(flow, HOST_LAYER, { view: null, runInputs: { m: "gpt-y" } });
   expect(run.effective["c/a"]!["model"]).toBe("gpt-y");
 });
 

@@ -93,10 +93,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         worker:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: test-model
           provider: openai
       num_workers: 0
@@ -124,29 +120,26 @@ expect:
     - worker
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: test-model
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {path: a.txt}
-            id: c0
-            name: read_file
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: 30f869a441bc0c613f8ed3397486487dcbbf31cd7f50c74a8d8032f5e68bc6ba
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: test-model, provider: openai}
+        layered_llm_config: null
   - - node_step
     - worker
     - n: 2
-      step: {call_id: c0, is_error: true, kind: tool_result, output: ReportedToolError}
+      step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {path: a.txt}, id: c0, name: read_file, type: tool_call}], role: assistant}, connection: null, finish: null, model: test-model, purpose: chat, request_sha256: 30f869a441bc0c613f8ed3397486487dcbbf31cd7f50c74a8d8032f5e68bc6ba, response_id: null, usage: null}
   - - node_step
     - worker
     - n: 3
       step:
+        kind: tool_result
+        output: ReportedToolError
+        call_id: c0
+        is_error: true
+  - - node_step
+    - worker
+    - n: 4
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: test-model
@@ -164,17 +157,17 @@ expect:
     - value: the file is missing
   - - pool_commit
     - worker
-    - {key: worker.new_messages, steps: [9, 10, 11]}
+    - {key: worker.new_messages, steps: [10, 11, 12]}
   - - node_succeeded
     - worker
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: the file is missing
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 17}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -190,13 +183,13 @@ expect:
       node_id: worker
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: test-model
       node_id: worker
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         path: a.txt
@@ -204,26 +197,26 @@ expect:
       name: read_file
       node_id: worker
       tool_call_id: c0
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 0
       error: ReportedToolError
       name: read_file
       node_id: worker
       tool_call_id: c0
-      n: 1
+      n: 2
   - - ModelCallStarted
     - model: test-model
       node_id: worker
       provider: openai
       purpose: chat
-      n: 3
+      n: 4
   - - ModelCallFinished
     - model: test-model
       node_id: worker
       provider: openai
       purpose: chat
-      n: 3
+      n: 4
   - - NodeSucceeded
     - node_id: worker
       output: the file is missing
@@ -241,24 +234,24 @@ expect:
     final: true
     key: text
     node_id: worker
-    n: 1
+    n: 2
     index: 0
   - chunk: the file is missing
     final: false
     key: text
     node_id: worker
-    n: 3
+    n: 4
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: worker
-    n: 3
+    n: 4
     index: 1
   tool_calls:
     read_file:
     - args:
         path: a.txt
       attempt: 1
-      call_id: r1/worker/1/0
+      call_id: r1/worker/2/0
       node: worker

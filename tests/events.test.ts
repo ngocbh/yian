@@ -152,6 +152,7 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
       purpose: "chat",
       provider: null,
       model: null,
+      connection: null,
       started_at: "2026-10-20T14:02:11.123Z",
     },
   },
@@ -162,6 +163,7 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
       purpose: "structured_native",
       provider: "anthropic",
       model: "m",
+      connection: { name: "work", id: "conn_1" },
       usage: USAGE,
     }),
     data: {
@@ -170,6 +172,7 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
       purpose: "structured_native",
       provider: "anthropic",
       model: "m",
+      connection: { name: "work", id: "conn_1" },
       usage: {
         input_tokens: 3,
         output_tokens: 2,
@@ -194,6 +197,7 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
       purpose: "chat",
       provider: null,
       model: null,
+      connection: null,
       usage: null,
       error: "TimeoutError",
     },
@@ -213,6 +217,7 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
       purpose: "structured_fallback",
       provider: "openai",
       model: "m",
+      connection: null,
       started_at: "2026-10-20T14:02:11.123Z",
     },
   },
@@ -230,6 +235,7 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
       purpose: "structured_native",
       provider: null,
       model: null,
+      connection: null,
       usage: {
         input_tokens: 0,
         output_tokens: 0,
@@ -596,6 +602,7 @@ describe("events schema", () => {
     purpose: "chat",
     provider: null,
     model: null,
+    connection: null,
     usage: null,
     error: null,
   };
@@ -657,6 +664,7 @@ describe("events schema", () => {
     expect([...names].sort()).toEqual(EVENT_CLASS_NAMES);
     expect(new Set(names).size).toBe(names.length);
     expect(defs.filter((name) => !/^[A-Z]/.test(name)).sort()).toEqual([
+      "called_connection",
       "failure",
       "grow",
       "token_usage",
@@ -672,7 +680,7 @@ describe("events schema", () => {
     const trace = (def("failure").properties as Record<string, Schema>).trace!;
     const defs = Object.values(SCHEMA.$defs as Record<string, Schema>);
     const objects = [...defs.filter((schema) => "properties" in schema), trace.items as Schema];
-    expect(objects).toHaveLength(EVENT_CLASS_NAMES.length + 4);
+    expect(objects).toHaveLength(EVENT_CLASS_NAMES.length + 5);
     const succeeded = def("NodeSucceeded");
     for (const schema of objects) {
       expect(schema.type).toBe("object");

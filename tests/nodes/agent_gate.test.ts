@@ -148,8 +148,13 @@ const direct = (model: ScriptedModel, toolset: ToolSet, tools: string[], extra: 
   });
 
 /** The steps node `node` recorded in the log at `log`. */
-const stepsOf = (log: string, node = "reply") =>
+const allSteps = (log: string, node = "reply") =>
   readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === node ? [record.step] : []));
+/** `allSteps` without the config step that begins each start. */
+const stepsOf = (log: string, node = "reply") => allSteps(log, node).filter((step) => step["kind"] !== "llm_config");
+/** The numbers of the node's `model_call` steps, as its call ids hold them. */
+const replies = (log: string, node = "reply") =>
+  allSteps(log, node).flatMap((step, index) => (step["kind"] === "model_call" ? [index + 1] : []));
 
 /** Each step's kind, a result as its `closed` word when it has one. */
 const shape = (log: string, node = "reply") =>
@@ -186,7 +191,7 @@ test("the hook decides a whole group before any call starts; a refusal is record
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(ranAtDecision).toEqual([]);
   expect(ran).toEqual(["lookup"]);
-  const n = shape(log).indexOf("model_call") + 1;
+  const n = replies(log)[0]!;
   expect(asked).toEqual([
     { callId: `r/reply/${n}/0`, node: "reply", tool: "lookup", source: { kind: "host", group: null, tool: "lookup" }, arguments: { q: "x" }, target: null, scopes: [], attempt: 1 },
     { callId: `r/reply/${n}/1`, node: "reply", tool: "team_a", source: { kind: "host", group: "team", tool: "a" }, arguments: { q: "y" }, target: null, scopes: [], attempt: 1 },
@@ -202,7 +207,7 @@ test("the hook decides a whole group before any call starts; a refusal is record
   ]);
   // The note is for audit: a request rebuilt from the steps matches the one sent, and the
   // messages the agent leaves hold no note.
-  const view = await agentCall(log, { nodeId: "reply", n: shape(log).lastIndexOf("model_call") + 1 }, { env });
+  const view = await agentCall(log, { nodeId: "reply", n: replies(log).at(-1)! }, { env });
   expect(view.digestMismatch).toBe(false);
   const left = JSON.stringify(rebuildMessages(stepsOf(log), null).toObject());
   expect([left.includes("No team tools."), left.includes("rule 7")]).toEqual([true, false]);
@@ -571,7 +576,7 @@ test.each<[string, string, JsonObject, ToolSource]>([
   const model = new ScriptedModel([callReply([name, args, "c1"], ["lookup", { q: "x" }, "c2"]), textReply("done")], CONFIG);
   const { result, log, ran, applied, quotes } = await ownRun(model, hook);
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const n = shape(log).indexOf("model_call") + 1;
+  const n = replies(log)[0]!;
   expect(asked).toEqual([
     { callId: `r/reply/${n}/0`, node: "reply", tool: name, source, arguments: args, target: null, scopes: [], attempt: 1 },
     { callId: `r/reply/${n}/1`, node: "reply", tool: "lookup", source: { kind: "host", group: null, tool: "lookup" }, arguments: { q: "x" }, target: null, scopes: [], attempt: 1 },
@@ -758,8 +763,8 @@ const nestedReplies = () => [
 ];
 
 /** The flow calls enclosing `NESTED_FLOW`'s agents `mid` (`outer`) and `leaf` (both). */
-const outer = { scope: "top/outer#0", callId: "r/top/1/0" };
-const inner = { scope: "top/outer#0/mid/inner#0", callId: "r/top/outer#0/mid/1/0" };
+const outer = { scope: "top/outer#0", callId: "r/top/2/0" };
+const inner = { scope: "top/outer#0/mid/inner#0", callId: "r/top/outer#0/mid/2/0" };
 
 test("an agent inside a granted flow is asked with the flow calls enclosing it, outermost first; an authored call adds none", async () => {
   const flow = await loadFlow(NESTED_FLOW);
@@ -787,7 +792,9 @@ test("a crash inside a flow call's scope asks the child again on resume, with th
   const uncut = freshLog();
   await runFlow(flow, {}, run(uncut, () => undefined, nestedReplies()));
   // Cut after `leaf`'s reply, before its call's result.
-  const cut = readRunLog(uncut).findIndex(({ record }) => record instanceof NodeStepRecord && record.nodeId === leaf) + 1;
+  const cut = readRunLog(uncut).findIndex(
+    ({ record }) => record instanceof NodeStepRecord && record.nodeId === leaf && record.step["kind"] === "model_call",
+  ) + 1;
   const log = freshLog();
   const first = asking();
   await crashAfter(cut, () => runFlow(flow, {}, run(log, first.hook, nestedReplies())));
@@ -805,7 +812,7 @@ test("an agent inside a granted uses: flow is asked about its module tool, with 
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(asked.map(({ node, source, scopes }) => [node, source, scopes])).toEqual([
     ["reply", { kind: "flow", flow: "kid", library: null }, []],
-    ["reply/kid#0/leaf", { kind: "module", alias: "price", ref: "./quote.ts:quote", export: "quote" }, [{ scope: "reply/kid#0", callId: "r/reply/1/0" }]],
+    ["reply/kid#0/leaf", { kind: "module", alias: "price", ref: "./quote.ts:quote", export: "quote" }, [{ scope: "reply/kid#0", callId: "r/reply/2/0" }]],
   ]);
   expect(quotes).toBe("kid ");
 });
@@ -1023,7 +1030,7 @@ const heldReplies = () => [
 ];
 
 /** The call id of `heldReplies`' call `index`, of the reply step 1. */
-const heldId = (index: number) => `r/reply/1/${index}`;
+const heldId = (index: number) => `r/reply/2/${index}`;
 
 /** A hook holding each call whose `q` is one of `held` and running the others, keeping each call it is asked about. */
 const holding = (...held: string[]) => asking((call) => (held.includes(String(call.arguments["q"])) ? pending() : undefined));
@@ -1066,7 +1073,7 @@ test("a held call never runs: the calls before it and in its group run, and the 
   expect(first.status, first.failure?.message).toBe("waiting");
   expect([ran, asked.map((call) => call.arguments["q"])]).toEqual([["later:0", "lookup:1", "a:3"], ["0", "1", "2", "3"]]);
   expect(stepsOf(log)[2]).toEqual({
-    kind: "pending", call_id: heldId(2), tool: "team_a", tool_call_id: "c2", reply: 1n, index: 2n, held: true,
+    kind: "pending", call_id: heldId(2), tool: "team_a", tool_call_id: "c2", reply: 2n, index: 2n, held: true,
     source: { kind: "host", group: "team", tool: "a" }, group_end: 3n,
   });
   // Published once its hold is durable; a hold has no brackets until it runs.
@@ -1965,8 +1972,8 @@ test("the hook sees what a call acts on as its tool's target, never the model's 
   expect(stepsOf(log)[2]).toMatchObject({ call_id: "c2", output: "Never rm.", closed: "refused" });
   // The hold records it, so a host rebuilds its card from the log after a restart.
   expect(stepsOf(log)[3]).toMatchObject({ held: true, target: targets[2] });
-  expect(pendingCalls(log).map((call) => [call.callId, call.target])).toEqual([["r/reply/1/2", targets[2]!]]);
-  await release(log, "r/reply/1/2", { env });
+  expect(pendingCalls(log).map((call) => [call.callId, call.target])).toEqual([["r/reply/2/2", targets[2]!]]);
+  await release(log, "r/reply/2/2", { env });
   const model = new ScriptedModel(replies().slice(1), CONFIG);
   const done = await advance(gated(approveOptions(log, approve, model), hook));
   expect(done.status, done.failure?.message).toBe("succeeded");
@@ -2105,7 +2112,7 @@ test("a tool that refuses to run ungated answers a call in a run without the hoo
   const gatedModel = new ScriptedModel(replies(), CONFIG);
   const withHook = await runFlow(await flowOf("approve"), {}, gated(approveOptions(freshLog(), approve, gatedModel), hook));
   expect(withHook.status, withHook.failure?.message).toBe("succeeded");
-  expect([ran, asked.map((call) => call.callId)]).toEqual([["approve:h3"], ["r/reply/1/1"]]);
+  expect([ran, asked.map((call) => call.callId)]).toEqual([["approve:h3"], ["r/reply/2/1"]]);
   expect(read(gatedModel, 1)[1]).toEqual(["c2", "approved", false]);
 });
 

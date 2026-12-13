@@ -25,14 +25,17 @@ flow: |
   output: ${sub.output}
 inputs:
   proj: x
+env:
+  AZURE_OPENAI_API_KEY: <key:1>
 run:
   num_workers: 0
 # A run with an ask needs the ask handler; run start fails before the ask asks.
 host:
   human: {}
+  connections: {}
 expect:
   raises:
     class: RangeError
-    message: 'node ''ask'' adaptive_questions.llm_config in ''sub'': set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)'
+    message: 'node ''ask'' adaptive_questions.llm_config in ''sub'': The environment connection env:AZURE_OPENAI_API_KEY can''t be used: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)'
   trace: []
   events: []

@@ -1,5 +1,5 @@
 /**
- * Checks for connection settings: an OpenAI organization or project id and extra headers.
+ * Checks for a connection's name and settings: an OpenAI organization or project id and extra headers.
  *
  * The settings travel with a provider key, so every caller that accepts them (the auth store,
  * `yian connection add`, `listModels`) checks them here. This module imports nothing from `auth/`, so each
@@ -11,6 +11,7 @@ import { current } from "../defaults.ts";
 import { headerValueProblem } from "../llm/auth.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { isRecord } from "../typesys/index.ts";
+import { ENV_CONNECTION_VARIABLES } from "./api_key_env.ts";
 
 const CREDENTIAL = "yian sends the credential itself";
 const TRANSPORT = "yian's client sets it";
@@ -150,4 +151,79 @@ export function openaiIdHeaders(organization: unknown, project: unknown): Record
     headers["OpenAI-Project"] = validateOrganization(project, "project");
   }
   return headers;
+}
+
+// A saved connection's name; `env:` names are the environment's key connections.
+const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+
+// What a pasted key that fits a name holds: an `sk-` prefix, or a run of hex digits, as Azure's 32.
+const KEY_SHAPED = /^sk-|[0-9a-f]{16}/;
+
+// The fewest characters of a key that is a secret. A shorter one, such as a local server's dummy one, is part of
+// many names and URLs.
+const SHORTEST_KEY = 8;
+
+/** Whether `text` is or holds one of `keys`, those under 8 characters aside. */
+export function holdsKey(text: string, keys: readonly string[]): boolean {
+  return keys.some((key) => key.length >= SHORTEST_KEY && text.includes(key));
+}
+
+/** Return the refusal of a connection name that looks like an API key, or is or holds a secret yian has. */
+export function keyNameError(): YianRangeError {
+  return new YianRangeError(
+    "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short " +
+      "name of your own",
+  );
+}
+
+/** The refusal of an endpoint that holds an API key (`urlHoldsKey`). */
+export const KEY_IN_ENDPOINT = "The endpoint contains an API key, which run logs would show; leave the key out of it";
+
+/**
+ * Return `name` if it can name a new connection or be requested: the name of a saved one
+ * (`checkSavedName`), and not shaped like an API key, since names show in logs. Throws `RangeError`
+ * otherwise, never echoing the name.
+ */
+export function checkConnectionName(name: unknown): string {
+  if (KEY_SHAPED.test(checkSavedName(name))) throw keyNameError();
+  return name as string;
+}
+
+/** Say why no run uses `subject`, a saved connection whose name `checkConnectionName` refuses, and what helps. */
+export function renameText(subject: string): string {
+  return `${subject}'s name looks like an API key, and run logs show names; give it another with \`yian connection rename\``;
+}
+
+/**
+ * Return `name` if a saved connection can have it: 1 to 32 lowercase letters, digits and hyphens,
+ * starting and ending with a letter or digit. An earlier yian also saved names shaped like an API key,
+ * so those can still be read, listed, renamed and removed. Throws `RangeError` otherwise, never echoing
+ * the name; one starting with `env:`, the environment's key connections, gets its own message.
+ */
+export function checkSavedName(name: unknown): string {
+  if (typeof name === "string" && CONNECTION_NAME.test(name)) return name;
+  if (typeof name === "string" && name.startsWith("env:")) {
+    throw new YianRangeError("Connection names starting with env: are reserved for environment keys");
+  }
+  throw new YianRangeError(
+    "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit",
+  );
+}
+
+// The variables an `env:` connection can name.
+const ENV_VARIABLES: ReadonlySet<string> = new Set(ENV_CONNECTION_VARIABLES.map((each) => each.variable));
+
+/**
+ * Return `name` if a run can request a connection by it: a saved connection's name
+ * (`checkConnectionName`), or `env:` and a variable an environment connection is read from
+ * (`ENV_CONNECTION_VARIABLES`). Throws `RangeError` otherwise, never echoing the name.
+ */
+export function checkRequestedName(name: unknown): string {
+  if (typeof name === "string" && name.startsWith("env:")) {
+    if (ENV_VARIABLES.has(name.slice("env:".length))) return name;
+    throw new YianRangeError(
+      "An env: connection names a provider key variable, AZURE_OPENAI_AD_TOKEN, OLLAMA_BASE_URL or VLLM_BASE_URL",
+    );
+  }
+  return checkConnectionName(name);
 }

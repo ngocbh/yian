@@ -1181,7 +1181,7 @@ describe("run", () => {
   const CALL = "call_id: r1/n, attempt: 1, node: n";
 
   test("a resumable stub answers a call id it answered with the same answer, taking no entry", async () => {
-    // The crash cuts the agent after its reply's model_call (record 9), once `save` took its one
+    // The crash cuts the agent after its reply's model_call (record 10), once `save` took its one
     // entry; the resume sends the call again, and the stub answers it from what it gave first.
     const text =
       "kind: resume\nflow: |\n  id: f\n  name: f\n  nodes:\n    research:\n      kind: agent\n" +
@@ -1192,10 +1192,10 @@ describe("run", () => {
       "  models:\n    research:\n      agent:\n" +
       "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: tool_call, id: c1, name: save, arguments: {q: x}}]}\n" +
       "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: saved}]}\n" +
-      "  crash_after_record: 9\n" +
+      "  crash_after_record: 10\n" +
       "expect:\n  output: {status: succeeded, output: saved}\n  tool_calls:\n    save:\n" +
-      "      - {args: {q: x}, attempt: 1, call_id: r1/research/1/0, node: research}\n" +
-      "      - {args: {q: x}, attempt: 2, call_id: r1/research/1/0, node: research}\n";
+      "      - {args: {q: x}, attempt: 1, call_id: r1/research/2/0, node: research}\n" +
+      "      - {args: {q: x}, attempt: 2, call_id: r1/research/2/0, node: research}\n";
     const case_ = prepare(checkCase(readCase(text)));
     const ctx = setUp(case_, join(tmpdir(), "none"));
     made.push(ctx.dir);
@@ -1217,7 +1217,7 @@ describe("run", () => {
       "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: done}]}\n" +
       `  crash_after_record: 5\nresume: {sets: {one: {a: ${stub("{return: one}")}}}}\n` +
       "expect:\n  output: {status: succeeded, output: done}\n  tool_calls:\n" +
-      "    a_read: [{args: {}, attempt: 1, call_id: r1/n/4/0, node: n}]\n    b_read: [{args: {}, attempt: 1, call_id: r1/n/4/1, node: n}]\n";
+      "    a_read: [{args: {}, attempt: 1, call_id: r1/n/5/0, node: n}]\n    b_read: [{args: {}, attempt: 1, call_id: r1/n/5/1, node: n}]\n";
     const case_ = prepare(checkCase(readCase(text)));
     const ctx = setUp(case_, join(tmpdir(), "none"));
     made.push(ctx.dir);
@@ -1272,14 +1272,14 @@ describe("run", () => {
     `  sends: ${sends}\nexpect: {output: {status: succeeded, output: ${output}}}\n`;
 
   test("a `pending: true` host tool waits; a `{complete}` item answers it, with an output or an error", async () => {
-    await runCase(PENDING_CASE("[{complete: r1/agent/1/0, output: ok}]", "done"));
-    await runCase(PENDING_CASE("[{complete: r1/agent/1/0, error: no}]", "done"));
+    await runCase(PENDING_CASE("[{complete: r1/agent/2/0, output: ok}]", "done"));
+    await runCase(PENDING_CASE("[{complete: r1/agent/2/0, error: no}]", "done"));
     const waiting = runCase(PENDING_CASE("[]", "done"));
     await expect(waiting).rejects.toThrow("the run is still waiting after host.sends ran out");
   });
 
   /**
-   * A gated `run` case: agent `agent` calls the stub `save` once (call r1/agent/1/0), then answers
+   * A gated `run` case: agent `agent` calls the stub `save` once (call r1/agent/2/0), then answers
    * `done`; its host has the gate scripts `gate` and the items `sends`, and its `expect` adds `more`.
    */
   const GATE_CASE = (gate: string, sends: string, more = "") =>
@@ -1293,7 +1293,7 @@ describe("run", () => {
     "      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: done}]}\n" +
     `expect:\n  output: {status: succeeded, output: done}\n${more}`;
   const ASKED =
-    "{tool: save, call_id: r1/agent/1/0, node: agent, source: {kind: host, group: null, tool: save}, arguments: {}, scopes: []";
+    "{tool: save, call_id: r1/agent/2/0, node: agent, source: {kind: host, group: null, tool: save}, arguments: {}, scopes: []";
 
   test("`host.gate` decides each call the hook is asked about, and `gate_calls` lists each ask", async () => {
     await runCase(GATE_CASE("{save: [{run: true, note: ok}]}", "[]", `  gate_calls: [${ASKED}, attempt: 1}]\n`));
@@ -1302,13 +1302,13 @@ describe("run", () => {
   });
 
   test("a held call waits until a `{release}` item runs it, the note on its `released` step", async () => {
-    await runCase(GATE_CASE("{save: [{hold: true}]}", "[{release: r1/agent/1/0, note: approved}]"));
+    await runCase(GATE_CASE("{save: [{hold: true}]}", "[{release: r1/agent/2/0, note: approved}]"));
     const steps = readFileSync(join(made.at(-1)!, "run.jsonl"), "utf8")
       .split("\n")
       .filter((line) => line !== "")
       .map((line) => decodeRecord(line).record)
       .flatMap((record) => (record instanceof NodeStepRecord ? [record.step] : []));
-    expect(steps.find((step) => step["kind"] === "released")).toEqual({ kind: "released", call_id: "r1/agent/1/0", note: "approved" });
+    expect(steps.find((step) => step["kind"] === "released")).toEqual({ kind: "released", call_id: "r1/agent/2/0", note: "approved" });
   });
 
   test("a gate entry left unused, or a check past its script, fails the case", async () => {
@@ -1338,12 +1338,12 @@ describe("run", () => {
   });
 
   test("a stub call of a held call that comes before its `released` step fails the case", async () => {
-    await runCase(GATE_CASE("{save: [{hold: true}]}", "[{release: r1/agent/1/0}]"));
+    await runCase(GATE_CASE("{save: [{hold: true}]}", "[{release: r1/agent/2/0}]"));
     const log = join(made.at(-1)!, "run.jsonl");
     const released = readRunLog(log).find(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "released")!;
-    checkReleasedFirst(log, [{ callId: "r1/agent/1/0", sequence: released.seq + 1 }]);
-    expect(() => checkReleasedFirst(log, [{ callId: "r1/agent/1/0", sequence: released.seq }], " (here)")).toThrow(
-      "held call r1/agent/1/0 ran before a `released` step for it (here)",
+    checkReleasedFirst(log, [{ callId: "r1/agent/2/0", sequence: released.seq + 1 }]);
+    expect(() => checkReleasedFirst(log, [{ callId: "r1/agent/2/0", sequence: released.seq }], " (here)")).toThrow(
+      "held call r1/agent/2/0 ran before a `released` step for it (here)",
     );
   });
 
@@ -1980,7 +1980,7 @@ describe("main", () => {
 
   test("--write-expect writes a whole number in an event or chunk without a fraction", async () => {
     const cut = readFileSync(join(CASES, "run-agent", "model_stream_cut.yaml"), "utf8");
-    const wrong = cut.replace("chunk: lo, final: false, n: 1, index: 1}", "chunk: lo, final: false, n: 7, index: 1}");
+    const wrong = cut.replace("chunk: lo, final: false, n: 2, index: 1}", "chunk: lo, final: false, n: 7, index: 1}");
     expect(wrong).not.toBe(cut);
     const root = caseRoot();
     const written = await run(["--write-expect"], { "a/cut.yaml": wrong }, {}, { run: RUNNERS.run! }, root);
@@ -2640,18 +2640,18 @@ describe("`host.connections` and `resume.connections`", () => {
   const HOME = "{id: 2, provider: anthropic, model: claude-opus-4-8, key: <key:2>, default: true}";
 
   /**
-   * A case of one AGENT `chat` that names no provider or model and replies `reply` (null: makes no
-   * call), on the saved connections `connections`, with `more` after its `host`'s other keys.
+   * A case of one AGENT `chat` that names no provider or model and gives `replies`, one a call, on the
+   * saved connections `connections`, with `more` after its `host`'s other keys.
    */
-  const caseText = (connections: string, more: string, kind = "run", reply: string | null = "done") =>
+  const caseText = (connections: string, more: string, kind = "run", replies = ["done"]) =>
     `kind: ${kind}\nflow: |\n  id: f\n  name: f\n  nodes:\n    chat: {kind: agent, prompt: Go.}\n  output: \${chat.output}\n` +
     "run: {run_id: r1, num_workers: 0}\n" +
     `host:\n  connections: ${connections}\n` +
-    (reply === null ? "" : `  models: {chat: {agent: [{reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ${reply}}]}}]}}\n`) + more;
+    `  models: {chat: {agent: [${replies.map((text) => `{reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ${text}}]}}`).join(", ")}]}}\n` + more;
   const DONE = "expect: {output: {status: succeeded, output: done}}\n";
-  /** The resume of a run cut as `chat` started, on the connections `connections`. */
-  const resumed = (connections: string, expected = DONE, reply: string | null = "done") =>
-    caseText(`{work: ${WORK}}`, `  crash_after_record: 7\nresume: {connections: ${connections}}\n${expected}`, "resume", reply);
+  /** The resume of a run cut once `chat` bound its connection, its first reply lost, on `connections`. */
+  const resumed = (connections: string, expected = DONE, replies = ["lost", "done"]) =>
+    caseText(`{work: ${WORK}}`, `  crash_after_record: 9\nresume: {connections: ${connections}}\n${expected}`, "resume", replies);
   const FAULT = "expect: {raises: {class: ConnectionFault, message: x}}\n";
 
   /** Run the case `text` beside stores it must not reach; return its folder. */
@@ -2676,10 +2676,10 @@ describe("`host.connections` and `resume.connections`", () => {
       ["work", "c_00000000000000000000000000000001"],
     ]);
     expect([named, { ...providerDefaults }]).toEqual(["home", { openai: "work", anthropic: "home" }]);
-    const started = readRunLog(join(dir, "run.jsonl"))[0]!.record as RunStartedRecord;
-    expect(started.effectiveLlmByStaticPath["chat"]).toMatchObject({
-      provider: "anthropic", model: "claude-opus-4-8",
-      _connection: { source: "store", credential_id: "c_00000000000000000000000000000002", store_path: path },
+    const step = readRunLog(join(dir, "run.jsonl")).map(({ record }) => record).find((record) => record instanceof NodeStepRecord)!;
+    expect(step.step["effective_llm_config"]).toMatchObject({
+      provider: "anthropic", model: "claude-opus-4-8", connection: "home",
+      _connection: { name: "home", id: "c_00000000000000000000000000000002" },
     });
   });
 
@@ -2707,10 +2707,10 @@ describe("`host.connections` and `resume.connections`", () => {
     await runCase(resumed("{}").replace("resume: {connections: {}}\n", ""));
     // A key's rotation and a new name keep the connection.
     await runCase(resumed("{other: {id: 1, provider: openai, model: gpt-5.5, key: <key:3>}}"));
-    const gone = "The saved openai connection this run uses is gone";
-    await expect(runCase(resumed("{}", FAULT, null))).rejects.toThrow(gone);
-    const another = "{openai: {id: 2, provider: openai, model: gpt-5.5, key: <key:1>}}";
-    await expect(runCase(resumed(another, FAULT, null))).rejects.toThrow("The saved openai connection this run uses changed");
+    const gone = "connection 'work' this run uses is gone";
+    await expect(runCase(resumed("{}", FAULT, ["lost"]))).rejects.toThrow(gone);
+    const another = "{work: {id: 2, provider: openai, model: gpt-5.5, key: <key:1>}}";
+    await expect(runCase(resumed(another, FAULT, ["lost"]))).rejects.toThrow("connection 'work' this run uses changed since the run bound it");
   });
 
   test("a key of either in the log fails the case", async () => {

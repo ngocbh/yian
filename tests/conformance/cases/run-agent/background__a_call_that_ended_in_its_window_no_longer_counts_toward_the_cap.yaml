@@ -70,7 +70,7 @@ expect:
   output: {status: succeeded, output: it built}
   trace:
     [
-      [run_started, null, {defaults: {BACKGROUND_MAX_OPEN: 1}, effective_llm_by_static_path: {loop/chat: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}}}, num_workers: 0}],
+      [run_started, null, {defaults: {BACKGROUND_MAX_OPEN: 1}, effective_llm_by_static_path: {loop/chat: {model: gpt-5.5, provider: openai}}, num_workers: 0}],
       [pool_commit, __start__, {key: system.now}],
       [pool_commit, __start__, {key: system.run_id, value: r1}],
       [pool_commit, __start__, {key: system.today}],
@@ -91,22 +91,23 @@ expect:
       [pool_commit, loop#0/heard, {closed: false, events: [16], inbox: m}],
       [node_succeeded, loop#0/heard, {commit: 18}],
       [node_started, loop#0/chat],
-      [node_step, loop#0/chat, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {}, id: c1, name: quick, type: tool_call}, {arguments: {}, id: c2, name: slow, type: tool_call}, {arguments: {}, id: c3, name: slow, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 1b1ff050ac33f682a23d54b1b5ff25e81f0feb7b2098ed792621ad315e2d7fe6, response_id: null, usage: null}}],
-      [node_step, loop#0/chat, {n: 2, step: {call_id: c1, is_error: false, kind: tool_result, output: found}}],
-      [node_step, loop#0/chat, {n: 3, step: {background: {cancelled: false, handle: r1/loop#0/chat/1/1, inbox: m, label: slow 1, moved: at_once, owner: o1, tool: slow, attempt: 1}, call_id: c2, is_error: false, kind: tool_result, output: "Still running in the background as `slow 1` (handle `r1/loop#0/chat/1/1`, 0 s so far). You'll be told when it ends; don't poll it."}}],
-      [node_step, loop#0/chat, {n: 4, step: {call_id: c3, closed: refused, is_error: true, kind: tool_result, output: '1 background call is open: wait on one with background_wait, or stop one with background_cancel.'}}],
-      [node_step, loop#0/chat, {n: 5, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: started, type: text}], role: assistant}, purpose: chat, request_sha256: f677a4544d305310c4b7b907353d55fb458a7c81685d52820ae97b1ea2a75464, response_id: null, usage: null}}],
+      [node_step, loop#0/chat, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}],
+      [node_step, loop#0/chat, {n: 2, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {}, id: c1, name: quick, type: tool_call}, {arguments: {}, id: c2, name: slow, type: tool_call}, {arguments: {}, id: c3, name: slow, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 1b1ff050ac33f682a23d54b1b5ff25e81f0feb7b2098ed792621ad315e2d7fe6, response_id: null, usage: null}}],
+      [node_step, loop#0/chat, {n: 3, step: {call_id: c1, is_error: false, kind: tool_result, output: found}}],
+      [node_step, loop#0/chat, {n: 4, step: {call_id: c2, is_error: false, kind: tool_result, output: "Still running in the background as `slow 1` (handle `r1/loop#0/chat/2/1`, 0 s so far). You'll be told when it ends; don't poll it.", background: {attempt: 1, cancelled: false, handle: r1/loop#0/chat/2/1, inbox: m, label: slow 1, moved: at_once, owner: o1, tool: slow}}}],
+      [node_step, loop#0/chat, {n: 5, step: {kind: tool_result, output: '1 background call is open: wait on one with background_wait, or stop one with background_cancel.', call_id: c3, closed: refused, is_error: true}}],
+      [node_step, loop#0/chat, {n: 6, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: started, type: text}], role: assistant}, purpose: chat, request_sha256: af00e5caefb3f8a910bf34a60c74726f2d687b98497be7dd0ade9f1a4bde194a, response_id: null, usage: null}}],
       [pool_commit, loop#0/chat, {value: started}],
-      [pool_commit, loop#0/chat, {key: loop#0/chat.new_messages, steps: [21, 22, 23, 24, 25]}],
-      [node_succeeded, loop#0/chat, {commit: 26, messages: 27}],
+      [pool_commit, loop#0/chat, {key: loop#0/chat.new_messages, steps: [22, 23, 24, 25, 26]}],
+      [node_succeeded, loop#0/chat, {commit: 27, messages: 28}],
       [node_started, loop#0/__end__],
-      [pool_commit, loop#0/__end__, {from: {loop#0/chat: 26}}],
-      [node_succeeded, loop#0/__end__, {commit: 30}],
+      [pool_commit, loop#0/__end__, {from: {loop#0/chat: 27}}],
+      [node_succeeded, loop#0/__end__, {commit: 31}],
       [node_started, loop~1],
-      [pool_commit, loop~1, {from: {loop#0/__end__: 30}, key: loop#1/__start__}],
+      [pool_commit, loop~1, {from: {loop#0/__end__: 31}, key: loop#1/__start__}],
       [node_expanded, loop~1, {prune_ids: [loop#0/__end__, loop#0/__start__, loop#0/chat, loop#0/heard, loop~1]}],
       [node_started, loop#1/__start__],
-      [node_succeeded, loop#1/__start__, {commit: 33}],
+      [node_succeeded, loop#1/__start__, {commit: 34}],
       [node_started, loop#1/heard],
       [node_waiting, loop#1/heard, {call_ids: [r1/loop#1/heard], waits: [{call_id: r1/loop#1/heard, inbox: m, mode: all, tool: take}]}],
       [run_waiting, null, {node_ids: [loop#1/heard]}],
@@ -114,7 +115,7 @@ expect:
           pool_commit,
           __start__,
           {
-              background: {handle: r1/loop#0/chat/1/1, outcome: done, result: built},
+              background: {handle: r1/loop#0/chat/2/1, outcome: done, result: built},
               by: {kind: tool, name: slow, node: loop#0/chat, run: r1},
               key: __start__.m,
               value:
@@ -123,7 +124,7 @@ expect:
                   parts:
                     [
                       {
-                          text: 'slow 1 (handle `r1/loop#0/chat/1/1`) ended after 0 s: done.
+                          text: 'slow 1 (handle `r1/loop#0/chat/2/1`) ended after 0 s: done.
 
 
                             built',
@@ -135,21 +136,22 @@ expect:
             }
         ],
       [node_woken, loop#1/heard],
-      [pool_commit, loop#1/heard, {closed: false, events: [40], inbox: m}],
-      [node_succeeded, loop#1/heard, {commit: 42}],
+      [pool_commit, loop#1/heard, {closed: false, events: [41], inbox: m}],
+      [node_succeeded, loop#1/heard, {commit: 43}],
       [node_started, loop#1/chat],
-      [node_step, loop#1/chat, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: it built, type: text}], role: assistant}, purpose: chat, request_sha256: ab5e4394d605a35a7cf43be7a1a2122a2a88f9ab44b8d72a719f8c86b84b9551, response_id: null, usage: null}}],
+      [node_step, loop#1/chat, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}],
+      [node_step, loop#1/chat, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: it built, type: text}], role: assistant}, purpose: chat, request_sha256: 0e2a9ba0bd58e6a114afb6c251b2b13d68952cd1f06052eab6391710c87c1c67, response_id: null, usage: null}}],
       [pool_commit, loop#1/chat, {value: it built}],
-      [pool_commit, loop#1/chat, {key: loop#1/chat.new_messages, steps: [45]}],
-      [node_succeeded, loop#1/chat, {commit: 46, messages: 47}],
+      [pool_commit, loop#1/chat, {key: loop#1/chat.new_messages, steps: [47]}],
+      [node_succeeded, loop#1/chat, {commit: 48, messages: 49}],
       [node_started, loop#1/__end__],
-      [pool_commit, loop#1/__end__, {from: {loop#1/chat: 46}}],
-      [node_succeeded, loop#1/__end__, {commit: 50}],
+      [pool_commit, loop#1/__end__, {from: {loop#1/chat: 48}}],
+      [node_succeeded, loop#1/__end__, {commit: 52}],
       [node_started, loop~2],
-      [pool_commit, loop~2, {from: {loop#1/__end__: 50}, key: loop}],
-      [node_succeeded, loop~2, {commit: 53}],
+      [pool_commit, loop~2, {from: {loop#1/__end__: 52}, key: loop}],
+      [node_succeeded, loop~2, {commit: 55}],
       [node_started, __end__],
       [pool_commit, __end__, {value: it built}],
-      [node_succeeded, __end__, {commit: 56}]
+      [node_succeeded, __end__, {commit: 58}]
     ]
-  tool_calls: {quick: [{args: {}, call_id: r1/loop#0/chat/1/0, attempt: 1, node: loop#0/chat}], slow: [{args: {}, call_id: r1/loop#0/chat/1/1, attempt: 1, node: loop#0/chat}]}
+  tool_calls: {quick: [{args: {}, call_id: r1/loop#0/chat/2/0, attempt: 1, node: loop#0/chat}], slow: [{args: {}, call_id: r1/loop#0/chat/2/1, attempt: 1, node: loop#0/chat}]}

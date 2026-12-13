@@ -56,10 +56,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         worker:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: test-model
           provider: openai
       num_workers: 0
@@ -87,6 +83,14 @@ expect:
     - worker
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: test-model, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - worker
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: test-model
@@ -126,13 +130,13 @@ expect:
       node_id: worker
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: test-model
       node_id: worker
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         path: a.txt
@@ -140,14 +144,14 @@ expect:
       name: read_file
       node_id: worker
       tool_call_id: c0
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 0
       error: RuntimeError
       name: read_file
       node_id: worker
       tool_call_id: c0
-      n: 1
+      n: 2
   - - NodeFailed
     - failure:
         code: node.execute
@@ -169,12 +173,12 @@ expect:
     final: true
     key: text
     node_id: worker
-    n: 1
+    n: 2
     index: 0
   tool_calls:
     read_file:
     - args:
         path: a.txt
       attempt: 1
-      call_id: r1/worker/1/0
+      call_id: r1/worker/2/0
       node: worker

@@ -1,6 +1,6 @@
-# An interrupt delivered once model call 1 has finished (record 9) skips both of the reply's tool
-# calls (records 11 and 12); the agent then writes `interrupted {by: 9}` (record 13).
-# A crash right after the agent's `interrupted {by}` step (record 13) cuts the run before its
+# An interrupt delivered once model call 1 has finished (record 10) skips both of the reply's tool
+# calls (records 12 and 13); the agent then writes `interrupted {by: 10}` (record 14).
+# A crash right after the agent's `interrupted {by}` step (record 14) cuts the run before its
 # commit. The resumed agent replays the reply, the two skipped results and the honor step, and
 # succeeds null as the interrupt did, calling neither the model nor the tool.
 kind: resume
@@ -40,7 +40,7 @@ host:
               - {type: text, text: Checking both.}
               - {type: tool_call, id: call-1, name: lookup, arguments: {topic: a}}
               - {type: tool_call, id: call-2, name: lookup, arguments: {topic: b}}
-  crash_after_record: 13
+  crash_after_record: 14
 expect:
   output: {status: succeeded, output: null}
   tool_calls: {}
@@ -51,7 +51,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -74,13 +73,20 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - interrupted
     - null
     - inbox: notes
       nodes: [chat]
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: null
         kind: model_call
@@ -102,34 +108,42 @@ expect:
         request_sha256: ebacc62e132cd9941c4d717b278e46345cfc404ffd94dc5d4cd6237f0393e1ca
         response_id: null
         usage: null
-  - - node_step
-    - chat
-    - n: 2
-      step: {call_id: call-1, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
+        connection: null
   - - node_step
     - chat
     - n: 3
-      step: {call_id: call-2, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
+      step: {call_id: call-1, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
   - - node_step
     - chat
     - n: 4
-      step: {by: 9, kind: interrupted}
+      step: {call_id: call-2, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
+  - - node_step
+    - chat
+    - n: 5
+      step: {by: 10, kind: interrupted}
   - - run_resumed
     - null
     - num_workers: 0
       retry_node_ids: [chat]
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 6
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - [pool_commit, chat]
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [10, 11, 12, 13]
+      steps: [11, 12, 13, 14]
   - - node_succeeded
     - chat
-    - {commit: 16, messages: 17}
+    - {commit: 18, messages: 19}
   - [node_started, __end__]
   - [pool_commit, __end__]
   - - node_succeeded
     - __end__
-    - {commit: 20}
+    - {commit: 22}
   stream: []

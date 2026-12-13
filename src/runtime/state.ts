@@ -15,6 +15,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { localTypes } from "../compile/declared_types.ts";
 import { expansionDigest } from "../compile/manifest.ts";
@@ -46,6 +47,8 @@ import {
 } from "../events.ts";
 import { ExpressionError } from "../expr/expressions.ts";
 import { exprRefsOf } from "../expr/template.ts";
+import { type Connection, connectionForm, sameConnection } from "../llm_clients/connection.ts";
+import { checkRequestedName } from "../llm_clients/connection_settings.ts";
 import { type CompleteResult, ELSE_HANDLE, Grow, isActionMessage, Node, NodeKind, Output } from "../nodes/base.ts";
 import { BindingError, copyValue } from "../nodes/binding.ts";
 import { ToolNode } from "../nodes/tool/node.ts";
@@ -57,6 +60,7 @@ import {
   isExactly,
   iterSourceStrings,
   LEFT_OUT_REASONS,
+  LLM_CONFIG_STEP,
   type OutputContract,
   outputContractFieldError,
   outputContractFileType,
@@ -140,6 +144,7 @@ import {
   RunStartedRecord,
   type RunStopReason,
   RunStoppedRecord,
+  type StoppedConnection,
   RunWaitingRecord,
   requireRecordTime,
   SCHEMA_VERSION,
@@ -391,6 +396,8 @@ export class RunState {
   crashedAttempts = new Map<string, number>();
   /** The sequence of the last `RunStopped` since the last `RunResumed`, or `null` when none. */
   lastStopSequence: number | null = null;
+  /** That `RunStopped`, or `null` when none. */
+  lastStop: RunStoppedRecord | null = null;
   /** The sequence of each `RunResumed`, in log order. */
   readonly resumeSequences: number[] = [];
   /** The derived terminal result, or `null` while the run is live. */
@@ -497,10 +504,18 @@ export class RunState {
   /** Run-resolved agent configuration by stable static node path. */
   effectiveLlmByStaticPath: Record<string, JsonObject> = {};
   /**
-   * The recorded agents whose configuration resolves only when they run, with the selection they
-   * bind from (`RunStartedRecord.callTimeLlm`); `null` when there are none.
+   * The recorded agents whose configuration resolves only when they run, each with the layers below
+   * its own (`RunStartedRecord.callTimeLlm`); `null` when there are none.
    */
   callTimeLlm: JsonObject | null = null;
+  /**
+   * The connections the run bound, by the name agents requested them by: the first start of a name
+   * adds it (its `llm_config` step), and only a resume that rebinds it changes it. Kept for the whole
+   * run, so every later start of the name binds the same connection.
+   */
+  readonly connections = new Map<string, Connection>();
+  /** Whether the run's host gave it the saved connections it binds (`RunStartedRecord.ownConnections`). */
+  ownConnections = false;
   /** The skills `RunStarted` recorded, by name, which the request rebuild renders prompts with. */
   recordedSkills: Readonly<Record<string, RecordedSkill>> = {};
   /** The tool specs `RunStarted` recorded, by name, which the request rebuild sends. */
@@ -822,6 +837,8 @@ export interface RunStartData {
   gated?: boolean;
   /** What the flow resolved per agent start when the run began; defaults to none. */
   perStart?: PerStart;
+  /** Whether the host gives the run the saved connections it binds; defaults to `false`. */
+  ownConnections?: boolean;
 }
 
 /**
@@ -856,6 +873,7 @@ interface RunResumedDelta {
   readonly numWorkers: number;
   readonly closedCalls: readonly string[];
   readonly gated: boolean;
+  readonly rebound: Readonly<Record<string, Connection>>;
 }
 
 /**
@@ -869,7 +887,7 @@ interface NodeStepDelta {
   readonly closedCalls: readonly string[];
 }
 
-/** Recording a stop over the in-flight nodes; it changes nothing but the sequence. */
+/** Recording a stop over the in-flight nodes; the state keeps the record until a resume. */
 interface RunStoppedDelta {
   readonly kind: "stopped";
   readonly nodeIds: readonly string[];
@@ -1271,6 +1289,7 @@ export function prepareRunStarted(state: RunState, data: RunStartData): Prepared
     yianVersion: data.yianVersion,
     gated: data.gated ?? false,
     ...(data.perStart === undefined ? {} : { perStart: data.perStart }),
+    ownConnections: data.ownConnections ?? false,
   });
   const { envelopeJson, envelope, canonical } = canonicalEnvelope(state, candidate, [RunStartedRecord], "run-start", data.runId);
   const plan: RunStartedPlan = Object.freeze({ kind: "runStarted", ...planAnchors(state, envelopeJson) });
@@ -2594,37 +2613,51 @@ function retireScope(state: RunState, scope: string): void {
  * @param options.numWorkers The exact non-negative worker count; zero selects serial execution.
  * @param options.gated Whether the segment's host checks each agent tool call before it runs
  *   (default `false`); a gated run's resume must say so.
+ * @param options.rebound The connections that replace those the run bound, by requested name
+ *   (default none).
  * @returns The canonical `RunResumedRecord`, whose retries keep dispatch order, and its observers:
  *   `RunResumed`, then a `CallClosed` for each closed call.
  * @throws TypeError when `state` has the wrong type or the worker count isn't a safe integer.
- * @throws RangeError when the worker count is negative, the state is uninitialized or terminal, or
- *   the run is gated and `gated` isn't `true`.
+ * @throws RangeError when the worker count is negative, the state is uninitialized or terminal, the
+ *   run is gated and `gated` isn't `true`, or `rebound` is refused (`RunResumedRecord`).
  */
-export function prepareRunResumed(state: RunState, options: { numWorkers: number; gated?: boolean }): PreparedTransition {
+export function prepareRunResumed(
+  state: RunState,
+  options: { numWorkers: number; gated?: boolean; rebound?: Readonly<Record<string, Connection>> },
+): PreparedTransition {
   if (!isExactly(state, RunState)) throw new YianTypeError("prepareRunResumed expects a RunState");
-  const { numWorkers, gated = false } = options;
+  const { numWorkers, gated = false, rebound = {} } = options;
   requireWorkerCount(numWorkers);
   requireInitializedNonterminal(state);
-  return prepareRecord(state, new RunResumedRecord([...state.inFlight], numWorkers, retriedAgentCalls(state), { gated }));
+  const closed = retriedAgentCalls(state);
+  return prepareRecord(state, new RunResumedRecord([...state.inFlight], numWorkers, closed, { gated, rebound }));
 }
 
 /**
- * Prepare recording that the host stopped the run, naming the in-flight nodes in dispatch order.
+ * Prepare recording that the run stopped, naming the in-flight nodes in dispatch order.
  *
- * The record isn't terminal and changes nothing but the sequence: steps may still follow it, and
- * a later `RunResumed` retries the nodes it names.
+ * The record isn't terminal: steps may still follow it, and a later `RunResumed` retries the nodes it
+ * names.
  *
  * @param state An initialized nonterminal state.
  * @param reason Why the run stopped.
  * @param message The reason's text, such as the callback's error message.
+ * @param connection The fault of a `connection` stop, whose node is in flight; `null` (the default)
+ *   for any other reason.
  * @returns The canonical `RunStoppedRecord` and its plan, with no observers.
  * @throws TypeError when `state` has the wrong type or `reason` or `message` isn't a string.
- * @throws RangeError when the state is uninitialized or terminal, or `reason` is unknown.
+ * @throws RangeError when the state is uninitialized or terminal, or `reason` or `connection` is
+ *   refused (`RunStoppedRecord`).
  */
-export function prepareRunStopped(state: RunState, reason: RunStopReason, message: string): PreparedTransition {
+export function prepareRunStopped(
+  state: RunState,
+  reason: RunStopReason,
+  message: string,
+  connection: StoppedConnection | null = null,
+): PreparedTransition {
   if (!isExactly(state, RunState)) throw new YianTypeError("prepareRunStopped expects a RunState");
   requireInitializedNonterminal(state);
-  return prepareRecord(state, new RunStoppedRecord(reason, message, [...state.inFlight]));
+  return prepareRecord(state, new RunStoppedRecord(reason, message, [...state.inFlight], connection));
 }
 
 /**
@@ -2794,6 +2827,7 @@ export function prepareRecord(
       numWorkers: canonical.numWorkers,
       closedCalls: canonical.closedCalls,
       gated: canonical.gated,
+      rebound: canonical.rebound,
     };
   } else if (isExactly(canonical, NodeStepRecord)) {
     validateNodeStep(state, canonical);
@@ -3709,6 +3743,7 @@ export function replayRecords(
     yianVersion: start.yianVersion,
     gated: start.gated,
     perStart: start.perStart,
+    ownConnections: start.ownConnections,
   });
   commitPrepared(cursor, state, prepared);
 
@@ -3894,6 +3929,7 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       for (const nodeId of state.inFlight) state.touched.add(nodeId);
       addCrashedAttempts(state.crashedAttempts, state.acceptedStarts, state.lastStopSequence);
       state.lastStopSequence = null;
+      state.lastStop = null;
       state.resumeSequences.push(prepared.expectedSequence);
       // Steps and start counts outlive the segment: a retried node reads them back. One `unshift`
       // per id, last first, puts the retries ahead in order without spreading a wide list.
@@ -3912,6 +3948,7 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       state.pendingMessages.clear();
       state.numWorkers = delta.numWorkers;
       if (delta.gated) state.gated = true;
+      for (const [name, connection] of Object.entries(delta.rebound)) state.connections.set(name, connection);
       break;
     case "step":
       state.touched.add(delta.nodeId);
@@ -3920,10 +3957,15 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       appendTo(state.nodeStepSeqs, delta.nodeId, prepared.expectedSequence);
       if (delta.step["kind"] === TOOLS_LISTED_STEP) {
         state.listings = withListing(state.listings, delta.step as unknown as ToolListing);
+      } else if (delta.step["kind"] === LLM_CONFIG_STEP) {
+        const bound = boundConnection(delta.step);
+        // A name keeps what it bound first: a later start may find it under another name in the store.
+        if (bound !== null && !state.connections.has(bound.name)) state.connections.set(bound.name, bound.connection);
       }
       break;
     case "stopped":
       state.lastStopSequence = prepared.expectedSequence;
+      state.lastStop = record as RunStoppedRecord;
       break;
     case "waiting":
       // The waits fold moves it to the waiting set; its start count, steps and calls stay.
@@ -4289,6 +4331,7 @@ function hasReducerContainers(state: RunState): boolean {
     isExactly(state.nodeStarts, Map) &&
     isExactly(state.nodeStartSeqs, Map) &&
     isExactly(state.nodeWakeSeqs, Map) &&
+    isExactly(state.connections, Map) &&
     isExactly(state.nodeSteps, Map) &&
     isExactly(state.nodeStepSeqs, Map) &&
     isExactly(state.pendingCommits, Map) &&
@@ -4831,8 +4874,8 @@ function validateRunWaiting(state: RunState, record: RunWaitingRecord): void {
  * by a resume (`retried`), and be its next step. A `pending` step registers a host call; a
  * `tool_result` for a registered call answers it. A node that isn't running records only a host's
  * `tool_result` answering one of its open calls, or a `released` step naming one of its holds. An
- * agent records no `model_call` or honor while one of its calls is released. Only a step a host
- * call writes holds `by` (`hostWritten`).
+ * agent records no `model_call` or honor while one of its calls is released, and a `model_call` names
+ * no connection its start didn't bind. Only a step a host call writes holds `by` (`hostWritten`).
  */
 function validateNodeStep(state: RunState, record: NodeStepRecord): void {
   const nodeId: unknown = record.nodeId;
@@ -4861,6 +4904,7 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
   } else if (step["kind"] === "model_call") {
     // The agent settles every call the host released before it moves on or honors an interrupt.
     requireNoReleased(state, nodeId, "a model_call step");
+    validateCalledConnection(state, nodeId, step);
   } else if (step["kind"] === "interrupted") {
     requireNoReleased(state, nodeId, "an interrupted step");
     validateInterruptedStep(state, nodeId, step);
@@ -4868,6 +4912,8 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
     validatePendingStep(state, nodeId, step);
   } else if (step["kind"] === "steer") {
     validateSteerStep(state, nodeId, step);
+  } else if (step["kind"] === LLM_CONFIG_STEP) {
+    validateConfigStep(state, nodeId, step);
   } else if (step["kind"] === TOOLS_LISTED_STEP) {
     validateListingStep(state, nodeId, step);
   } else if (step["kind"] === TOOLS_OFFERED_STEP) {
@@ -4927,6 +4973,9 @@ function bornClosedCalls(state: RunState, record: NodeStepRecord): string[] {
   return [step["call_id"]];
 }
 
+/** The keys an `llm_config` step holds. */
+const CONFIG_KEYS = ["kind", "effective_llm_config", "layered_llm_config"] as const;
+
 /** The keys a `tools_listed` step holds. */
 const LISTED_KEYS = ["kind", "group", "source", "version", "allow", "deny", "digest", "tools"] as const;
 
@@ -4953,6 +5002,63 @@ const isSource = (value: unknown): value is ListingSource => value === "mcp" || 
 function requireAgentStep(state: RunState, nodeId: string, kind: string): void {
   if (state.flow.nodes.get(nodeId)!.kind !== NodeKind.AGENT) {
     throw new YianRangeError(`a ${kind} step on node ${reprText(nodeId)}, which isn't an agent`);
+  }
+}
+
+/**
+ * Require an agent's `llm_config` step to hold exactly its keys, and its config the connection it bound
+ * with the name it was requested by, or `null` for models that bind none. A name the run bound before
+ * must bind the same connection, whatever the store calls it now: only a resume that rebinds the name
+ * changes it, so two starts at once can't bind it to two.
+ */
+function validateConfigStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  requireAgentStep(state, nodeId, LLM_CONFIG_STEP);
+  const what = "an llm_config step";
+  if (!holdsExactly(step, CONFIG_KEYS)) {
+    throw new YianRangeError(`${what} holds only kind, effective_llm_config and layered_llm_config`);
+  }
+  const { effective_llm_config: config, layered_llm_config: layered } = step;
+  if (!isRecord(config) || !Object.hasOwn(config, "_connection")) {
+    throw new YianRangeError(`${what}'s effective_llm_config must be an object with _connection`);
+  }
+  if (layered !== null && !isRecord(layered)) throw new YianRangeError(`${what}'s layered_llm_config must be an object or null`);
+  const bound = boundConnection(step);
+  if (bound === null) return;
+  const { name, connection } = bound;
+  connectionForm(connection);
+  checkRequestedName(name);
+  const first = state.connections.get(name);
+  if (first !== undefined && !sameConnection(first, connection)) {
+    throw new YianRangeError(`${what} binds ${reprText(name)} to another connection than the run bound it to`);
+  }
+}
+
+/** The connection a checked `llm_config` step bound, with the name it was requested by; `null` for none. */
+function boundConnection(step: Readonly<JsonObject>): { name: string; connection: Connection } | null {
+  const { _connection: connection, connection: name } = step["effective_llm_config"] as JsonObject;
+  return connection === null ? null : { name: name as string, connection: connection as unknown as Connection };
+}
+
+/**
+ * Require a `model_call` step that says which connection it used to name the one its start bound: the
+ * name the node's latest `llm_config` step requested, and that connection's id.
+ */
+function validateCalledConnection(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  const called = step["connection"] ?? null;
+  if (called === null) return;
+  // An earlier call of the start was checked, so a long start isn't walked again for each call.
+  const prior = (state.nodeSteps.get(nodeId) ?? []).findLast(
+    (each) => each["kind"] === LLM_CONFIG_STEP || (each["kind"] === "model_call" && (each["connection"] ?? null) !== null),
+  );
+  let used: unknown = null;
+  if (prior?.["kind"] === LLM_CONFIG_STEP) {
+    const bound = boundConnection(prior);
+    used = bound && { name: bound.name, id: bound.connection.id };
+  } else if (prior !== undefined) {
+    used = prior["connection"];
+  }
+  if (!isDeepStrictEqual(called, used)) {
+    throw new YianRangeError(`a model_call step of node ${reprText(nodeId)} holds another connection than its start bound`);
   }
 }
 
@@ -7587,6 +7693,7 @@ function requirePristine(state: RunState): void {
     state.inputsCommitted === false &&
     state.crashedAttempts.size === 0 &&
     state.lastStopSequence === null &&
+    state.lastStop === null &&
     state.resumeSequences.length === 0 &&
     state.gated === false &&
     state.result === null &&
@@ -7618,6 +7725,8 @@ function requirePristine(state: RunState): void {
     Object.keys(state.input).length === 0 &&
     Object.keys(state.effectiveLlmByStaticPath).length === 0 &&
     state.callTimeLlm === null &&
+    state.connections.size === 0 &&
+    state.ownConnections === false &&
     sameIds(state.initialStaticIds, flow.nodes.keys());
   if (!pristine) throw new YianRangeError("RunStarted requires a pristine RunState at sequence 0");
 }
@@ -7668,6 +7777,7 @@ interface RunStartedApply {
   recordedToolModules: Readonly<Record<string, readonly RecordedTool[]>>;
   runDefaults: Defaults;
   gated: boolean;
+  ownConnections: boolean;
   observers: readonly RunEvent[];
 }
 
@@ -7714,6 +7824,7 @@ function materializeRunStarted(state: RunState, prepared: PreparedTransition, pl
     recordedToolModules: record.toolModules,
     runDefaults: fromRecorded(record.defaults),
     gated: record.gated,
+    ownConnections: record.ownConnections,
     observers: [new RunStarted()],
   };
 }
@@ -7743,6 +7854,7 @@ function applyRunStarted(state: RunState, apply: RunStartedApply): void {
   state.recordedToolModules = apply.recordedToolModules;
   state.runDefaults = apply.runDefaults;
   state.gated = apply.gated;
+  state.ownConnections = apply.ownConnections;
   state.nextSequence = apply.nextSequence;
 }
 

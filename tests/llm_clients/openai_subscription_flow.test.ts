@@ -186,8 +186,8 @@ describe("partial stream fails before composer executes tool", () => {
       expect(models.requests).toHaveLength(attempts);
       const started = events.filter((event) => event instanceof ModelCallStarted);
       const finished = events.filter((event) => event instanceof ModelCallFinished);
-      // Each attempt is its own model_call step.
-      expect(started.map((event) => event.n)).toEqual(Array.from({ length: attempts }, (_, index) => index + 1));
+      // Each attempt is its own model_call step, after the config's.
+      expect(started.map((event) => event.n)).toEqual(Array.from({ length: attempts }, (_, index) => index + 2));
       expect(finished.map((event) => [event.n, event.error !== null])).toEqual(started.map((event) => [event.n, true]));
       expect(calls).toEqual([]);
       expect(server.closed[0]).toBe(true);

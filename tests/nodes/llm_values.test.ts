@@ -7,6 +7,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
@@ -14,10 +15,11 @@ import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
-import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
-import { connectionSnapshot } from "../../src/llm_clients/connection.ts";
+import { mergeLlmConfig, SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
+import { defaultsView } from "../../src/llm_clients/connection.ts";
 import {
   agentLabel,
+  bindStart,
   CallTimeLLM,
   callTimeConfig,
   checkResolvedLayer,
@@ -165,6 +167,14 @@ test("a literal shields a lower value", () => {
   const kept = keep(lower, { model: "gpt-4" });
 
   expect(valueLeaves(kept)).toEqual([[["provider"], "${input.p}"]]);
+});
+
+test("a lower provider counts under a higher one, and only a higher connection shields it and the model", () => {
+  const lower = new ValueTemplate({ connection: "${input.c}", model: "${input.m}", provider: "${input.p}" });
+
+  expect(keep(lower, { provider: "openai" })).toBe(lower);
+  expect(valueLeaves(keep(lower, { connection: "work" }))).toEqual([]);
+  expect(keep(lower, new ValueTemplate({ connection: typed("${ask.output}", OPT_STR) }))).toBe(lower);
 });
 
 test("a null literal does not shield", () => {
@@ -348,6 +358,52 @@ test("splitLayers leaves out a flow layer the node wholly overrides", () => {
   expect(carriedTree(splitLayers(node, {}, true, contractNullable))).toEqual({ node: node.value });
 });
 
+test("a value gives what the same literal gives, for every mix of connection, provider and model", () => {
+  /** A field left out, or its value, written out, `${...}` from a value that can't be null, or from one that is null. */
+  type Field = readonly [value: string | null, how: "literal" | "value" | "null"] | null;
+  const literal = (value: string): Field => [value, "literal"];
+  const value = (text: string): Field => [text, "value"];
+  const unset: Field = [null, "null"];
+  const mixes = (connections: Field[], providers: Field[], models: Field[]): Record<string, Field>[] =>
+    connections.flatMap((connection) => providers.flatMap((provider) => models.map((model) => ({ connection, model, provider }))));
+  /** The layer `fields` writes, the same one in literals, and what its values read, under `prefix`. */
+  const layer = (fields: Record<string, Field>, prefix: string) => {
+    const set = Object.entries(fields).flatMap(([key, field]) => (field === null ? [] : [[key, ...field] as const]));
+    const written = set.map(([key, text, how]) => [key, how === "literal" ? text : typed(`\${${prefix}_${key}.output}`, how === "null" ? OPT_STR : STR)]);
+    return {
+      written: new ValueTemplate(Object.fromEntries(written)),
+      literal: Object.fromEntries(set.map(([key, text]) => [key, text])),
+      values: Object.fromEntries(set.filter(([, , how]) => how !== "literal").map(([key, text]) => [`${prefix}_${key}`, text])),
+      fixed: Object.fromEntries(set.filter(([, , how]) => how === "literal").map(([key, text]) => [key, text])),
+    };
+  };
+  const nodes = mixes(
+    [null, literal("n"), value("n"), unset],
+    [null, literal("openai"), value("openai"), unset],
+    [null, literal("m-n"), value("m-n"), unset],
+  ).map((fields) => layer(fields, "n"));
+  const flows = mixes(
+    [null, literal("f"), value("f")],
+    [null, literal("openai"), literal("xai"), value("openai"), value("xai")],
+    [null, literal("m-f"), value("m-f")],
+  ).map((fields) => layer(fields, "f"));
+  const hosts = [{}, { connection: "h" }, { provider: "openai", model: "m-h" }, { provider: "xai", connection: "h", model: "m-h" }];
+  const wrong: unknown[] = [];
+  for (const node of nodes) {
+    for (const flow of flows) {
+      const carried = splitLayers(node.written, flow.written, true, contractNullable);
+      // With no value that counts, the layers' literals are the agent's whole config.
+      const [own, outer] = carried === null ? [node.fixed, flow.fixed] : resolveLayers(carried, pool({}, { ...node.values, ...flow.values }), WHERE);
+      for (const host of hosts) {
+        const got = mergeLlmConfig(own, mergeLlmConfig(outer, host));
+        const want = mergeLlmConfig(node.literal, mergeLlmConfig(flow.literal, host));
+        if (!isDeepStrictEqual(got, want)) wrong.push([node.written.value, flow.written.value, host, got, want]);
+      }
+    }
+  }
+  expect(wrong.slice(0, 3)).toEqual([]);
+});
+
 test("splitLayers carries a whole record", () => {
   const node = new Binding("${input.cfg}", { origin: new OriginRef("node/cfg") });
 
@@ -464,23 +520,13 @@ test("a call-time flow whole record may not set a credential field", () => {
   expect(message).toBe(`flow llm_config.api_key: ${CREDENTIAL}`);
 });
 
-test("a credential field value is refused even beside a literal azure provider", () => {
-  const layer = new ValueTemplate({ provider: "azure", base_url: "${input.url}" });
+test("a credential field is refused as a value, and as literal text an authored layer can't hold", () => {
   const resolved = { provider: "azure", base_url: "https://elsewhere.example" };
 
-  expect(refused(layer, resolved)).toBe(`${SUBJECT}.base_url: ${CREDENTIAL}`);
-});
-
-test("a literal base_url passes only beside a literal azure provider", () => {
-  const url = "https://res.openai.azure.com";
-  const resolved = { provider: "azure", base_url: url };
-  const literal = new ValueTemplate({ provider: "azure", base_url: url });
-  const fromValue = new ValueTemplate({ provider: "${input.p}", base_url: url });
-  const tagged = new ValueTemplate({ provider: new Binding("azure"), base_url: url });
-
-  expect(refused(literal, resolved)).toBeNull();
-  expect(refused(tagged, resolved)).toBeNull();
-  expect(refused(fromValue, resolved)!.startsWith(`${SUBJECT}: llm_config.base_url `)).toBe(true);
+  expect(refused(new ValueTemplate({ provider: "azure", base_url: "${input.url}" }), resolved)).toBe(
+    `${SUBJECT}.base_url: ${CREDENTIAL}`,
+  );
+  expect(refused(new ValueTemplate(resolved), resolved)).toStartWith(`${SUBJECT}: \`base_url\` was removed`);
 });
 
 test("a layer resolved from values may not set a recorded connection", () => {
@@ -637,7 +683,7 @@ describe("callTimeConfig", () => {
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "yian-llm-values-"));
     vars = new Map([
-      ["YIAN_DEFAULT_PROVIDER", "openai"],
+      ["YIAN_DEFAULT_CONNECTION", "env:OPENAI_API_KEY"],
       ["YIAN_DEFAULT_MODEL", "gpt-default"],
       ["OPENAI_API_KEY", "sk-env-secret"],
     ]);
@@ -652,28 +698,19 @@ describe("callTimeConfig", () => {
     return new ConnectionStore(join(home, "auth.json"), { env });
   }
 
-  /** Return what run start fixes for the agent `chat`. */
-  function callTime(base: Record<string, unknown> = {}): CallTimeLLM {
-    return new CallTimeLLM({ path: "chat", base, selection: connectionSnapshot({ env, store: store() }) });
-  }
-
-  /** Resolve `chat`'s config from its node and flow layers against `pick`'s output. */
-  function config(
-    node: unknown,
-    flow: unknown,
-    pick: unknown,
-    at: CallTimeLLM = callTime(),
-  ): Record<string, unknown> {
+  /** Resolve `chat`'s config from its node and flow layers against `pick`'s output, over the recorded `base`, and bind it. */
+  function config(node: unknown, flow: unknown, pick: unknown, base: Record<string, unknown> = {}): Record<string, unknown> {
     const template = splitLayers(node, flow, true, contractNullable)!;
-    return callTimeConfig(template, pool({}, { pick }), at, { label: null });
+    const callTime = new CallTimeLLM({ path: "chat", base, template });
+    const layered = callTimeConfig(template, pool({}, { pick }), callTime, { label: null });
+    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime });
   }
 
-  test("a resolved config is canonical, with the run's connection", () => {
-    const canonical = config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x", callTime({ provider: "openai" }));
+  test("a resolved config is canonical, with its connection", () => {
+    const canonical = config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x", { provider: "openai" });
 
-    expect(canonical["provider"]).toBe("openai");
-    expect(canonical["model"]).toBe("gpt-x");
-    expect(canonical["_connection"]).toMatchObject({ method: "api_key", source: "environment" });
+    expect(canonical).toMatchObject({ provider: "openai", model: "gpt-x", connection: "env:OPENAI_API_KEY" });
+    expect(canonical["_connection"]).toMatchObject({ name: "env:OPENAI_API_KEY", method: "api_key" });
     expect(JSON.stringify(canonical, (_key, value) => (typeof value === "bigint" ? String(value) : value))).not.toContain(
       "sk-env-secret",
     );

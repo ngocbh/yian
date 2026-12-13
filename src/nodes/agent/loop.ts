@@ -118,6 +118,7 @@ import {
   AgentLoopError,
   type AgentRunContext,
   AgentSteps,
+  calledConnection,
   checkStopped,
   type HoldFields,
   interruptRequested,
@@ -245,6 +246,7 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
       return scrubCallCredentials(error, ctx.llmConfig, { ...connectionsOption(connections), env, sent: sentCredentials(ctx) });
     },
     ctx.nodeId,
+    calledConnection(ctx.llmConfig),
   );
   const retry = { scheduler: ctx.scheduler, random: ctx.random };
   const messages = [system, ...ctx.messages];
@@ -425,7 +427,7 @@ function queuedSteer(steps: AgentSteps, inbox: SteerInbox | undefined): boolean 
  * @throws CapabilityFault carrying a RangeError when no interrupt is pending: the loop was cut by
  *   a signal no `interrupted` record backs.
  */
-function honor(ctx: AgentRunContext, steps: AgentSteps): Interrupted {
+function honor(ctx: InterruptedStart, steps: AgentSteps): Interrupted {
   checkStopped(ctx);
   const recorded = steps.honored();
   const by = recorded ?? ctx.steerInbox?.interruptedBy() ?? null;
@@ -434,6 +436,25 @@ function honor(ctx: AgentRunContext, steps: AgentSteps): Interrupted {
   }
   if (recorded === null) steps.interrupted(by);
   return new Interrupted(by);
+}
+
+/** What ending a start on a host interrupt reads of it. */
+type InterruptedStart = Pick<AgentRunContext, "nodeId" | "signal" | "steerInbox" | "steps">;
+
+/**
+ * Honor the host interrupt a start holds before it does anything else, and return whether it did:
+ * before it binds a connection or reads a credential, so an interrupt can end a start whose
+ * connection is gone. Queued steers stay queued. A start whose earlier ones recorded a model call
+ * replays it first, and `runAgent` honors the interrupt.
+ *
+ * @throws As `honor`.
+ */
+export function honorUnstarted(start: InterruptedStart): boolean {
+  if (start.steps === undefined) return false;
+  const steps = new AgentSteps(start.steps, () => realScheduler.now(), null, (error) => error, start.nodeId);
+  if (!interruptRequested(start.steerInbox?.interrupt, steps)) return false;
+  honor(start, steps);
+  return true;
 }
 
 /**

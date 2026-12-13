@@ -72,7 +72,7 @@ async function runIn(cwd: string, flow: string) {
   const vars: Record<string, string> = {
     HOME: home,
     XAI_API_KEY: "test-xai-key",
-    YIAN_DEFAULT_PROVIDER: "xai",
+    YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY",
     YIAN_DEFAULT_MODEL: "grok-4.3",
   };
   const io: CliIo = {

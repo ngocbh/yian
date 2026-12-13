@@ -128,7 +128,8 @@ test("an interrupt while streaming records the partial text; an Optional(str) ag
     [" big", false],
     ["", true],
   ]);
-  const cut = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord ? [record.step] : []));
+  const [config, ...cut] = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord ? [record.step] : []));
+  expect(config!["kind"]).toBe("llm_config");
   expect(cut.map((step) => [step["kind"], step["finish"] ?? null])).toEqual([
     ["model_call", "interrupted"],
     ["interrupted", null],

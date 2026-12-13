@@ -314,10 +314,10 @@ output: \${chat.output}
 /** `NO_ENV` with `YIAN_AGENT_MAX_TOOL_ITERATIONS` set to `cap`. */
 const capped = (cap: number) => (name: string) => (name === "YIAN_AGENT_MAX_TOOL_ITERATIONS" ? String(cap) : NO_ENV(name));
 
-/** Each node step of the log at `log`: a steer as its body, any other as its kind. */
+/** Each node step of the log at `log` but its config's: a steer as its body, any other as its kind. */
 const steps = (log: string) =>
   readRunLog(log).flatMap(({ record }) =>
-    record instanceof NodeStepRecord ? [record.step["kind"] === "steer" ? record.step : String(record.step["kind"])] : [],
+    record instanceof NodeStepRecord && record.step["kind"] !== "llm_config" ? [record.step["kind"] === "steer" ? record.step : String(record.step["kind"])] : [],
   );
 
 /** The seqs of the sends to `notes` in the log at `log`. */

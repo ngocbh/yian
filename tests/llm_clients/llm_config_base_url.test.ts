@@ -1,6 +1,5 @@
 /**
- * `LLMConfig`'s `base_url` (Azure's resource endpoint) and the fields it refuses, `splitOllamaBaseUrl`,
- * and where the clients send the key when an endpoint variable is set: to a fake `send`, which
+ * `validateBaseUrl`, the credential fields an `LLMConfig` refuses, `splitOllamaBaseUrl`, and where the clients send the key when an endpoint variable is set: to a fake `send`, which
  * answers 400, so a test checks the request, not a reply. `safeFetch` refuses every 3xx, so one
  * redirect test runs through the factory, over two loopback servers with the default transport.
  */
@@ -17,18 +16,14 @@ import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
+import { calledEndpoint } from "../../src/llm_clients/auth/store.ts";
 import {
   azureResourceEndpoint,
   credentialFieldError,
   LLMConfig,
   splitOllamaBaseUrl,
+  validateBaseUrl,
 } from "../../src/llm_clients/config.ts";
-import {
-  checkModelConfig,
-  otherAzureResource,
-  resolveModelConfig,
-  splitModelConfig,
-} from "../../src/llm_clients/connection.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import { type Send, virtualScheduler } from "../../src/platform.ts";
@@ -73,13 +68,6 @@ function thrown(data: Record<string, unknown>): ValidationError {
   throw new Error("expected a ValidationError");
 }
 
-test("a set base_url dumps and an unset one adds nothing", () => {
-  const config = new LLMConfig({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
-  expect(config.dump()).toEqual({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
-  // Recorded snapshots compare full dumps, so an unset base_url must add nothing.
-  expect(Object.hasOwn(new LLMConfig({ provider: "azure", model: "gpt-4o" }).dump(), "base_url")).toBe(false);
-});
-
 test.each([
   AZURE_V1,
   "https://gateway.example.com",
@@ -95,7 +83,7 @@ test.each([
   "https://my_gateway:8443/v1",
   GATEWAY + "a".repeat(2048 - GATEWAY.length),
 ])("https and local http url %# is accepted", (url) => {
-  expect(new LLMConfig({ provider: "azure", base_url: url }).baseUrl).toBe(url);
+  expect(validateBaseUrl(url)).toBe(url);
 });
 
 test.each([
@@ -155,7 +143,7 @@ test.each([
   "https://" + "a".repeat(100_000) + ".example.com/v1",
   GATEWAY + "a".repeat(2049 - GATEWAY.length),
 ])("other url %# is rejected without echoing it", (url) => {
-  const message = thrown({ provider: "azure", base_url: url }).message;
+  const { message } = caught(() => validateBaseUrl(url));
   expect(message).toContain("base_url");
   // The shape message contains "https://", so the bare "https://" value can't be checked for an echo.
   if (url !== "https://") expect(message).not.toContain(url);
@@ -173,7 +161,7 @@ test.each([
   "http://[::1]:8000/v1#f",
   "http://[::1]?x=1",
 ])("a url with a query or fragment %# is rejected as a query or fragment", (url) => {
-  const message = thrown({ provider: "azure", base_url: url }).message;
+  const { message } = caught(() => validateBaseUrl(url));
   expect(message).toContain("without credentials, query, or fragment");
   expect(message).not.toContain("ASCII URL characters");
   expect(message).not.toContain(url);
@@ -182,7 +170,7 @@ test.each([
 
 test("a url with whitespace and a query gets the character message", () => {
   const url = "https://res.openai azure.com/openai/v1/?x=1";
-  const message = thrown({ provider: "azure", base_url: url }).message;
+  const { message } = caught(() => validateBaseUrl(url));
   expect(message).toContain("ASCII URL characters");
   expect(message).not.toContain(url);
 });
@@ -190,7 +178,7 @@ test("a url with whitespace and a query gets the character message", () => {
 // One row per field, with what its message must say.
 const CREDENTIALS: [string, unknown, string][] = [
   ["api_key", KEY, "save the key with `yian connection add NAME`, or set the provider's key variable"],
-  ["base_url", AZURE_V1, "accepted only beside provider: azure"],
+  ["base_url", AZURE_V1, "an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)"],
   ["organization", "org-1", "save it with the key by `yian connection add NAME --organization ID`"],
   ["project", "proj-1", "save it with the key by `yian connection add NAME --project ID`"],
   ["headers", { "X-Team": KEY }, "save them with the key by `yian connection add NAME --header HEADER=VARIABLE`"],
@@ -198,44 +186,20 @@ const CREDENTIALS: [string, unknown, string][] = [
 
 test.each(CREDENTIALS)("an LLMConfig refuses %s whatever its value", (field, value, says) => {
   for (const given of [value, null, undefined, ""]) {
-    for (const layer of [{ [field]: given }, { provider: "openai", [field]: given }]) {
+    for (const layer of [{ [field]: given }, { provider: "openai", [field]: given }, { provider: "azure", [field]: given }]) {
       const error = thrown(layer);
       expect(error.issues.map(({ loc, type }) => [loc, type])).toEqual([[[field], "value_error"]]);
-      expect(error.message).toContain(`llm_config.${field} is `);
+      expect(error.message).toContain(field === "base_url" ? "`base_url` was removed" : `llm_config.${field} is `);
       expect(error.message).toContain(says);
       expect(error.message).not.toContain(KEY);
     }
   }
 });
 
-test("only azure takes a base_url, and nothing else that says where a key goes", () => {
-  expect(credentialFieldError({ provider: "azure", base_url: AZURE_RESOURCE })).toBeNull();
-  expect(credentialFieldError({ provider: "azure", base_url: null })).toBeNull();
-  for (const provider of ["openai", "ollama", "Azure", null]) {
-    expect(credentialFieldError({ provider, base_url: AZURE_RESOURCE })?.[0]).toBe("base_url");
-  }
-  // An inherited provider is another layer's: it can't let a base_url through.
-  expect(credentialFieldError(Object.assign(Object.create({ provider: "azure" }), { base_url: AZURE_RESOURCE }))?.[0]).toBe("base_url");
+test("the first credential field in their fixed order is the one named", () => {
   expect(credentialFieldError({ provider: "azure", base_url: AZURE_RESOURCE, api_key: KEY })?.[0]).toBe("api_key");
-  // The first field in their fixed order is the one named.
   expect(credentialFieldError({ headers: {}, project: "p" })?.[0]).toBe("project");
   for (const other of [["api_key"], null, "api_key", { model: "m" }]) expect(credentialFieldError(other)).toBeNull();
-});
-
-test("an azure config may leave base_url to its connection", () => {
-  expect(checkModelConfig({ provider: "azure", model: "gpt-4o" })[0].baseUrl).toBeNull();
-  const [validated] = checkModelConfig({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
-  expect(validated.baseUrl).toBe(AZURE_RESOURCE);
-});
-
-test("a recorded openai config with a base_url is refused, even its connection's endpoint", async () => {
-  vars.set("OPENAI_API_KEY", KEY);
-  vars.set("OPENAI_BASE_URL", AZURE_V1);
-  const config = { ...resolveModelConfig({ provider: "openai", model: "gpt-5.4" }, { env }), base_url: AZURE_V1 };
-  expect(caught(() => splitModelConfig(config)).message).toContain("only beside provider: azure");
-  const built = await chatModelFromConfig(config, { env, onWarning: () => {} }).catch((thrown: Error) => thrown);
-  expect(built).toBeInstanceOf(RangeError);
-  expect((built as Error).message).toContain("only beside provider: azure");
 });
 
 // --- clients send the key to the endpoint variable's URL --- //
@@ -443,14 +407,16 @@ describe("edge cases", () => {
   });
 });
 
-describe("an Azure base_url and the resource the environment's key belongs to", () => {
+describe("two endpoints of Azure calls", () => {
+  const called = (endpoint: string) => calledEndpoint({ provider: "azure", endpoint });
+
   test.each([
     ["a missing slash", "https://r.openai.azure.com/", "https://r.openai.azure.com"],
     ["Azure's suffix", "https://r.openai.azure.com/", "https://r.openai.azure.com/openai/v1"],
     ["the host's case", "https://r.openai.azure.com/", "HTTPS://R.OpenAI.Azure.com/"],
     ["the scheme's own port", "https://r.openai.azure.com/", "https://r.openai.azure.com:443/"],
   ])("are one when they differ only in %s", (_, one, other) => {
-    expect([otherAzureResource(one, other), otherAzureResource(other, one)]).toEqual([null, null]);
+    expect(called(one)).toBe(called(other));
   });
 
   test.each([
@@ -463,8 +429,6 @@ describe("an Azure base_url and the resource the environment's key belongs to", 
     ["longer host", "https://r.openai.azure.com", "https://r.openai.azure.com.evil.example"],
     ["host before it", "https://r.openai.azure.com", "https://evil-r.openai.azure.com"],
   ])("are two when one has another %s", (_, one, other) => {
-    const refused = "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT";
-    expect(otherAzureResource(one, other)).toStartWith(refused);
-    expect(otherAzureResource(other, one)).toStartWith(refused);
+    expect(called(one)).not.toBe(called(other));
   });
 });

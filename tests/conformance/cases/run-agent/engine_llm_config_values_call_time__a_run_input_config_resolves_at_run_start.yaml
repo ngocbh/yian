@@ -44,10 +44,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-x
           provider: openai
       num_workers: 0
@@ -76,6 +72,14 @@ expect:
     - chat
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-x, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-x
@@ -93,17 +97,17 @@ expect:
     - value: ok
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [9]}
+    - {key: chat.new_messages, steps: [10]}
   - - node_succeeded
     - chat
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: ok
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 15}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -120,13 +124,13 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-x
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: chat
       output: ok
@@ -145,10 +149,10 @@ expect:
     key: text
     node_id: chat
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: chat
     index: 1
-    n: 1
+    n: 2

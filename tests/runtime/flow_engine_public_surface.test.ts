@@ -257,7 +257,7 @@ test("direct agent uses the run's model factory", async () => {
   const reply = new Response({ message, finishReason: "stop" });
   const model = new ScriptedModel([reply], { provider: "openai", model: "fake-direct" });
   const flow = (await loadFlow(AGENT_FLOW)).compiled;
-  const effective = resolveRunLlm(flow, {}, { defaults: { provider: "openai", model: "fake-direct" } }).effective;
+  const effective = resolveRunLlm(flow, { provider: "openai", model: "fake-direct" }, { view: null }).effective;
   const models = {
     env: NO_ENV,
     createModel: (config: Readonly<Record<string, unknown>>) => {
@@ -267,7 +267,7 @@ test("direct agent uses the run's model factory", async () => {
   };
   const events = await engine(flow, { effectiveLlmByStaticPath: effective, growBuilder: buildGrow, models }).run();
 
-  expect(configs).toEqual([{ provider: "openai", model: "fake-direct" }]);
+  expect(configs).toEqual([{ provider: "openai", model: "fake-direct", _connection: null }]);
   expect(model.requests[0]!.messages).toHaveLength(2);
   expect(events.at(-1)).toEqual(new RunSucceeded({ output: "direct answer" }));
 });

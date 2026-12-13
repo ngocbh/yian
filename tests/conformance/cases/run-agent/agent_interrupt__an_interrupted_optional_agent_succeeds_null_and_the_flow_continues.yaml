@@ -80,17 +80,9 @@ expect:
     - null
     - effective_llm_by_static_path:
         after:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -114,33 +106,48 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - interrupted
     - null
     - inbox: notes
       nodes: [chat]
   - - node_step
     - chat
-    - {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Checking., type: text}, {arguments: {topic: a}, id: call-1, name: lookup, type: tool_call}], role: assistant}, purpose: chat, request_sha256: b7d9caa4b04860d9400ab6dbcf24314a6f33bc70850cb5d4333791714d0c2ca6, response_id: null, usage: null}}
+    - {n: 2, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Checking., type: text}, {arguments: {topic: a}, id: call-1, name: lookup, type: tool_call}], role: assistant}, purpose: chat, request_sha256: b7d9caa4b04860d9400ab6dbcf24314a6f33bc70850cb5d4333791714d0c2ca6, response_id: null, usage: null, connection: null}}
   - - node_step
     - chat
-    - {n: 2, step: {call_id: call-1, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}}
+    - {n: 3, step: {call_id: call-1, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}}
   - - node_step
     - chat
-    - n: 3
-      step: {by: 9, kind: interrupted}
+    - n: 4
+      step: {by: 10, kind: interrupted}
   - [pool_commit, chat]
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [10, 11, 12]
+      steps: [11, 12, 13]
   - - node_succeeded
     - chat
-    - {commit: 13, messages: 14}
+    - {commit: 14, messages: 15}
   - [node_started, after]
   - - node_step
     - after
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - after
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -158,17 +165,17 @@ expect:
     - value: summary
   - - pool_commit
     - after
-    - {key: after.new_messages, steps: [17]}
+    - {key: after.new_messages, steps: [19]}
   - - node_succeeded
     - after
-    - {commit: 18, messages: 19}
+    - {commit: 20, messages: 21}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: summary
   - - node_succeeded
     - __end__
-    - {commit: 22}
+    - {commit: 24}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -181,7 +188,7 @@ expect:
     - node_id: chat
   - - ModelCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       purpose: chat
       provider: openai
       model: gpt-5.5
@@ -190,16 +197,16 @@ expect:
       nodes: [chat]
       scopes: []
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ToolCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       call_index: 0
       tool_call_id: call-1
       name: lookup
       arguments: {topic: a}
   - - ToolCallFinished
-    - {node_id: chat, n: 1, call_index: 0, tool_call_id: call-1, name: lookup, error: interrupted}
+    - {node_id: chat, n: 2, call_index: 0, tool_call_id: call-1, name: lookup, error: interrupted}
   - - NodeSucceeded
     - {node_id: chat, interrupted: true}
   - - NodeStarted
@@ -209,13 +216,13 @@ expect:
       node_id: after
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-5.5
       node_id: after
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: after
       output: summary
@@ -229,17 +236,17 @@ expect:
   - - RunSucceeded
     - output: summary
   stream:
-  - {node_id: chat, key: text, chunk: Checking., final: false, n: 1, index: 0}
-  - {node_id: chat, key: text, chunk: '', final: true, n: 1, index: 1}
+  - {node_id: chat, key: text, chunk: Checking., final: false, n: 2, index: 0}
+  - {node_id: chat, key: text, chunk: '', final: true, n: 2, index: 1}
   - chunk: summary
     final: false
     key: text
     node_id: after
-    n: 1
+    n: 2
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: after
-    n: 1
+    n: 2
     index: 1

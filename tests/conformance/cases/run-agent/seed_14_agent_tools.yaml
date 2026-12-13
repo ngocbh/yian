@@ -88,9 +88,6 @@ expect:
             provider: anthropic
             model: claude-opus-4-8
             anthropic: {temperature: 0.3}
-            # For a provider other than OpenAI, the connection is recorded as `source: environment` and
-            # `endpoint: null`; `docs/` doesn't give these fields.
-            _connection: {method: api_key, source: environment, endpoint: null}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -99,11 +96,12 @@ expect:
     - [pool_commit, __start__, {value: {topic: rates}}]
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, reviewer]
-    - [node_step, reviewer, {n: 1, step: {finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: Rates held steady this quarter., type: text}], role: assistant}, purpose: chat, request_sha256: 209abd3e6780e0065de282f1c3ca24307e9afe4120e9f9bf98606981a0edb58c, response_id: null, usage: null}}]
-    - [node_step, reviewer, {n: 2, step: {finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: '{"claim": "Rates held steady.", "confidence": 0.7}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 94671ec52d36a14a194a2ce599ae579ebe0e493c29366384adf7aca2dbcabc1f, response_id: null, usage: null}}]
+    - [node_step, reviewer, {n: 1, step: {kind: llm_config, effective_llm_config: {anthropic: {temperature: 0.3}, model: claude-opus-4-8, provider: anthropic}, layered_llm_config: null}}]
+    - [node_step, reviewer, {n: 2, step: {finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: Rates held steady this quarter., type: text}], role: assistant}, purpose: chat, request_sha256: 209abd3e6780e0065de282f1c3ca24307e9afe4120e9f9bf98606981a0edb58c, response_id: null, usage: null, connection: null}}]
+    - [node_step, reviewer, {n: 3, step: {connection: null, finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: '{"claim": "Rates held steady.", "confidence": 0.7}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 94671ec52d36a14a194a2ce599ae579ebe0e493c29366384adf7aca2dbcabc1f, response_id: null, usage: null}}]
     - [pool_commit, reviewer, {value: {claim: Rates held steady., confidence: 0.7}}]
-    - [pool_commit, reviewer, {key: reviewer.new_messages, steps: [9, 10]}]
-    - [node_succeeded, reviewer, {commit: 11, messages: 12}]
+    - [pool_commit, reviewer, {key: reviewer.new_messages, steps: [10, 11]}]
+    - [node_succeeded, reviewer, {commit: 12, messages: 13}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: {claim: Rates held steady., confidence: 0.7}}]
-    - [node_succeeded, __end__, {commit: 15}]
+    - [node_succeeded, __end__, {commit: 16}]

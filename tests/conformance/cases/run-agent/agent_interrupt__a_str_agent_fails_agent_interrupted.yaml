@@ -44,7 +44,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -67,13 +66,20 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - interrupted
     - null
     - inbox: notes
       nodes: [chat]
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: interrupted
         kind: model_call
@@ -87,10 +93,11 @@ expect:
         request_sha256: 7de94d825befe72ccf8ab4b0b2607e0d8e52aeda6c2004860876ee65a05e3882
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - chat
-    - n: 2
-      step: {by: 9, kind: interrupted}
+    - n: 3
+      step: {by: 10, kind: interrupted}
   - - node_failed
     - chat
     - failure:
@@ -112,13 +119,13 @@ expect:
   - - NodeStarted
     - {node_id: chat}
   - - ModelCallStarted
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - Interrupted
     - inbox: notes
       nodes: [chat]
       scopes: []
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeFailed
     - failure:
         code: agent.interrupted
@@ -135,4 +142,4 @@ expect:
         - label: flow.yaml
           range: [7, 3, 7, 7]
         node: chat
-  stream: [{node_id: chat, key: text, chunk: hello, final: false, n: 1, index: 0}, {node_id: chat, key: text, chunk: '', final: true, n: 1, index: 1}]
+  stream: [{node_id: chat, key: text, chunk: hello, final: false, n: 2, index: 0}, {node_id: chat, key: text, chunk: '', final: true, n: 2, index: 1}]

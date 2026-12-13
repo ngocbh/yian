@@ -96,19 +96,15 @@ expect:
           classify:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           pro_note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           con_note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           choppy_note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -117,17 +113,19 @@ expect:
     - [pool_commit, __start__, {value: {topic: ACME}}]
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, classify]
-    - [node_step, classify, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: con, type: text}], role: assistant}, purpose: chat, request_sha256: 3819c32e3964dd187db5ab6c9c85791ce72fd8f70394ca81825b2ec22cc85764, response_id: null, usage: null}}]
+    - [node_step, classify, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, classify, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: con, type: text}], role: assistant}, purpose: chat, request_sha256: 3819c32e3964dd187db5ab6c9c85791ce72fd8f70394ca81825b2ec22cc85764, response_id: null, usage: null}}]
     - [pool_commit, classify, {value: con}]
-    - [pool_commit, classify, {key: classify.new_messages, steps: [9]}]
-    - [node_succeeded, classify, {commit: 10, messages: 11}]
+    - [pool_commit, classify, {key: classify.new_messages, steps: [10]}]
+    - [node_succeeded, classify, {commit: 11, messages: 12}]
     - [node_started, route]
     - [node_routed, route, {handle: con_note}]
     - [node_started, con_note]
-    - [node_step, con_note, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: ACME trades lower. Volumes are thin., type: text}], role: assistant}, purpose: chat, request_sha256: 645c3707c7253bf04b408360694ab10990a0ec8a4ee5c10d0241d8cc72073a32, response_id: null, usage: null}}]
+    - [node_step, con_note, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, con_note, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: ACME trades lower. Volumes are thin., type: text}], role: assistant}, purpose: chat, request_sha256: 645c3707c7253bf04b408360694ab10990a0ec8a4ee5c10d0241d8cc72073a32, response_id: null, usage: null}}]
     - [pool_commit, con_note, {value: ACME trades lower. Volumes are thin.}]
-    - [pool_commit, con_note, {key: con_note.new_messages, steps: [16]}]
-    - [node_succeeded, con_note, {commit: 17, messages: 18}]
+    - [pool_commit, con_note, {key: con_note.new_messages, steps: [18]}]
+    - [node_succeeded, con_note, {commit: 19, messages: 20}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: {category: con, note: ACME trades lower. Volumes are thin.}}]
-    - [node_succeeded, __end__, {commit: 21}]
+    - [node_succeeded, __end__, {commit: 23}]

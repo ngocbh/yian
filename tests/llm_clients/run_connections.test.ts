@@ -1,0 +1,1131 @@
+/**
+ * The connections a run binds: each agent binds the one it requests as it starts, a name keeps the
+ * connection it bound first, and one that is gone, or another one by now, stops the run there. A flow
+ * says which connection, never where its calls go, and the log holds nothing secret of it.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterAll, describe, expect, test } from "bun:test";
+
+import type { CompiledFlow } from "../../src/compile/model.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
+import type { Env } from "../../src/defaults.ts";
+import { ModelCallFinished, ModelCallStarted, type RunEvent, ToolCallStarted } from "../../src/events.ts";
+import { ApiKeyCredentials, ConnectionFault, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
+import { StorageError } from "../../src/llm_clients/auth/store.ts";
+import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
+import type { AgentNode } from "../../src/nodes/agent/node.ts";
+import type { CallNode } from "../../src/nodes/call/node.ts";
+import { advance, agentCall, cancel, complete, inspectRun, interrupt, release, replayRunLog, runFlow, type RunFlowOptions, send } from "../../src/run.ts";
+import { MemoryRunLog, NodeStepRecord, readRunLog, type RunLog, type RunRecord } from "../../src/runtime/log.ts";
+import { pending } from "../../src/tools/context.ts";
+import { FunctionTool } from "../../src/tools/function_tools.ts";
+import { withAppendHook } from "../helpers/append_hook.ts";
+import { hostEnv } from "../helpers/mcp_helpers.ts";
+import {
+  chatText,
+  inOrder,
+  type Replier,
+  recording,
+  rejected,
+  responsesText,
+  type Sent,
+  toolReply,
+} from "../helpers/run_state_fixtures.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "yian-run-connections-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+let rigs = 0;
+
+/** Answer `texts` in call order, repeating the last, each in the stream its URL's provider speaks. */
+function answers(...texts: string[]): Replier {
+  return (sent, count) => {
+    const text = texts[Math.min(count, texts.length) - 1]!;
+    return new URL(sent.url).pathname.endsWith("/responses") ? responsesText(text) : chatText(text);
+  };
+}
+
+/** The key a request sent: Azure's `api-key`, else the bearer token. */
+const keyOf = ({ headers }: Sent) => headers.get("api-key") ?? headers.get("authorization")?.replace(/^Bearer /, "");
+
+/** An environment with `vars` set and its own saved connections, and a run log's path. */
+class Rig {
+  readonly vars: Record<string, string>;
+  readonly env: Env;
+  readonly auth: string;
+  readonly store: ConnectionStore;
+  readonly log: string;
+
+  constructor(vars: Record<string, string> = {}) {
+    const root = join(dir, String(rigs++));
+    // The store refuses a folder others can read.
+    mkdirSync(root, { mode: 0o700 });
+    this.vars = vars;
+    const base = hostEnv(root);
+    this.env = (name) => this.vars[name] ?? base(name);
+    this.auth = join(root, "auth.json");
+    this.store = new ConnectionStore(null, { env: this.env });
+    this.log = join(root, "run.jsonl");
+  }
+
+  /** Save the connection `name` with `key`, by default one to OpenAI with a model; return its id. */
+  async save(name: string, key: string, fields: { provider?: string; endpoint?: string; model?: string } = {}): Promise<string> {
+    const { provider = "openai", model = "gpt-x", endpoint } = fields;
+    const { connection } = await this.store.add(name, { provider, credentials: new ApiKeyCredentials(key), model, endpoint });
+    return connection.id;
+  }
+
+  /** Replace the saved connections by text that isn't a store; return what puts them back. */
+  spoil(): () => void {
+    const saved = readFileSync(this.auth);
+    writeFileSync(this.auth, "not json", { mode: 0o600 });
+    return () => writeFileSync(this.auth, saved, { mode: 0o600 });
+  }
+
+  records(): { kind: string; payload: Record<string, any> }[] {
+    return this.text().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  }
+
+  text(): string {
+    return readFileSync(this.log, "utf8");
+  }
+
+  /** The steps the log holds of `kind`, or all of them. */
+  steps(kind: string | null = null): Record<string, any>[] {
+    return this.records().flatMap((record) =>
+      record.kind === "node_step" && (kind === null || record.payload["step"].kind === kind) ? [record.payload["step"]] : [],
+    );
+  }
+
+  /** The connection each start recorded, as the name it requested and the name and id it found. */
+  bound(): [string, string, string][] {
+    return this.steps("llm_config").map(({ effective_llm_config: { connection, _connection } }) => [connection, _connection.name, _connection.id]);
+  }
+}
+
+/** The flow whose agents, run one after another, have `configs` as their `llm_config`; its output is the last one's. */
+const agents = (...configs: string[]) =>
+  loadFlow(
+    `id: f\nname: f\nnodes:\n${configs
+      .map((config, i) => `  a${i}: {kind: agent, prompt: hi, llm_config: ${config}${i === 0 ? "" : `, depends_on: [a${i - 1}]`}}\n`)
+      .join("")}output: \${a${configs.length - 1}.output}\n`,
+  );
+
+/** Stop the host as a start's first model call goes out: the start has bound its connection. */
+const stopAtCall = (event: RunEvent) => {
+  if (event instanceof ModelCallStarted) throw new Error("host stopped");
+};
+
+// --- what a start binds ----------------------------------------------------- //
+
+test("a turn's message picks the connection of its reply, and the log and events say which each call used", async () => {
+  const rig = new Rig();
+  const ids = { a: await rig.save("a", "sk-a", { endpoint: "https://a.example/v1" }), b: "" };
+  const flow = await loadFlow(`
+id: chat
+name: chat
+typedefs:
+  Turn: {text: str, connection: str}
+input:
+  said: !Inbox(Turn)
+nodes:
+  turns:
+    kind: loop
+    input: {said: "\${input.said}", last: !str none}
+    times: 2
+    nodes:
+      heard: {kind: call, call: take, input: {from: "\${input.said}"}}
+      turn: {kind: code, input: {events: "\${heard.output.events}"}, output: !Turn , code: "return inputs.events[0]"}
+      reply:
+        kind: agent
+        input: {text: "\${turn.output.text}"}
+        prompt: "\${text}"
+        llm_config: {connection: "\${turn.output.connection}"}
+        output: !str
+    output: {last: "\${reply.output}"}
+output: \${turns.output.last}
+`);
+  const models = recording(rig.env, answers("one", "two"));
+  const events: RunEvent[] = [];
+  const options = { log: rig.log, env: rig.env, models, onEvent: (event: RunEvent) => void events.push(event) };
+  expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+  await send(rig.log, "said", { text: "hi", connection: "a" });
+  expect((await advance(options)).status).toBe("waiting");
+  // Added while the run waits.
+  ids.b = await rig.save("b", "sk-b", { endpoint: "https://b.example/v1", model: "gpt-b" });
+  await send(rig.log, "said", { text: "more", connection: "b" });
+  const result = await advance(options);
+  expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", "two"]);
+
+  expect(models.requests.map((sent) => [new URL(sent.url).host, keyOf(sent)])).toEqual([["a.example", "sk-a"], ["b.example", "sk-b"]]);
+  expect(rig.bound()).toEqual([["a", "a", ids.a], ["b", "b", ids.b]]);
+  const used = [{ name: "a", id: ids.a }, { name: "b", id: ids.b }];
+  expect(rig.steps("model_call").map(({ model, connection }) => [model, connection])).toEqual([["gpt-x", used[0]], ["gpt-b", used[1]]]);
+  for (const type of [ModelCallStarted, ModelCallFinished]) {
+    expect(events.flatMap((event) => (event instanceof type ? [event.connection] : []))).toEqual(used);
+  }
+});
+
+test("every start records its whole config, tuning included, and a static agent's has no layers", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const config = "{connection: work, provider: openai, openai: {reasoning: {effort: low}}}";
+  const models = recording(rig.env, answers("ok"));
+  const options = { log: rig.log, env: rig.env, models };
+  await rejected(runFlow(await agents(config), {}, { ...options, onEvent: stopAtCall }));
+  expect((await advance(options)).status).toBe("succeeded");
+  const [first, again, ...more] = rig.steps("llm_config");
+  expect(more).toEqual([]);
+  expect(first).toMatchObject({
+    effective_llm_config: { provider: "openai", model: "gpt-x", connection: "work", openai: { reasoning: { effort: "low" } } },
+    layered_llm_config: null,
+  });
+  expect(again).toEqual(first);
+  expect(models.configs.map((each) => each["openai"])).toEqual([{ reasoning: { effort: "low" } }, { reasoning: { effort: "low" } }]);
+});
+
+describe("a name keeps the connection it bound first", () => {
+  const WORK = "{connection: work}";
+
+  /** Run two agents on `work`, calling `change` while the first one's request is out; return the rig, `work`'s id and the outcome. */
+  async function changing(change: (rig: Rig) => unknown, second = WORK) {
+    const rig = new Rig();
+    const id = await rig.save("work", "sk-a", { endpoint: "https://a.example/v1" });
+    const models = recording(rig.env, answers("one", "two"));
+    const options = { log: rig.log, env: rig.env, models };
+    const flow = await agents(WORK, second);
+    const onEvent = (event: RunEvent) => void (event instanceof ModelCallStarted && changed === undefined && (changed = change(rig)));
+    let changed: unknown;
+    // The second agent starts once the first's success is on disk, so the change has landed.
+    const outcome = runFlow(flow, {}, { ...options, onEvent, models: { ...models, createModel: async (...args) => (await changed, models.createModel(...args)) } });
+    return { rig, id, models, outcome, options };
+  }
+
+  test("one renamed since goes on, under its new name", async () => {
+    const { rig, id, models, outcome } = await changing((at) => at.store.rename("work", "team"));
+    expect((await outcome).status).toBe("succeeded");
+    expect(rig.bound()).toEqual([["work", "work", id], ["work", "team", id]]);
+    expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-a"]);
+    // Named as the flow asks for it.
+    expect(rig.steps("model_call").map(({ connection }) => connection)).toEqual([{ name: "work", id }, { name: "work", id }]);
+  });
+
+  test.each<[string, (rig: Rig) => unknown, string, string]>([
+    ["removed", (rig) => rig.store.remove("work"), "missing", "is gone"],
+    ["saved again for another endpoint", (rig) => rig.save("work", "sk-b", { endpoint: "https://b.example/v1" }), "changed", "changed since the run bound it"],
+    [
+      "given another endpoint by hand",
+      (rig) => writeFileSync(rig.auth, readFileSync(rig.auth, "utf8").replace("a.example", "b.example")),
+      "changed",
+      "changed since the run bound it",
+    ],
+  ])("one %s stops the run, which the log says", async (_, change, how, said) => {
+    const { rig, id, models, outcome, options } = await changing(change);
+    const error = (await rejected(outcome)) as ConnectionFault;
+    expect(error).toBeInstanceOf(ConnectionFault);
+    const code = `provider.connection_${how}`;
+    expect(error).toMatchObject({ code, connection: "work", provider: "openai", recordedId: id });
+    const message =
+      `connection 'work' this run uses ${said}; put back the login file that held it (a login added again is another ` +
+      "connection), or start a new run";
+    expect(error.message).toBe(message);
+    const stopped = { reason: "connection", message, node_ids: ["a1"], connection: { name: "work", code, provider: "openai", node_id: "a1" } };
+    expect(rig.records().at(-1)).toMatchObject({ kind: "run_stopped", payload: stopped });
+    expect(inspectRun(rig.log)).toMatchObject({ status: "stopped", stop: { reason: "connection", connection: "work", code } });
+    expect(rig.records().map(({ kind }) => kind)).not.toContain("node_failed");
+    // Nothing went to another endpoint or with another key, and a resume while it is so stops alike.
+    await rejected(advance(options));
+    expect(models.requests.map((sent) => [new URL(sent.url).host, keyOf(sent)])).toEqual([["a.example", "sk-a"]]);
+  });
+
+  test("two agents that start at once bind one connection, though its name is saved again between their reads", async () => {
+    const rig = new Rig();
+    const id = await rig.save("work", "sk-a");
+    const before = readFileSync(rig.auth);
+    await rig.save("work", "sk-b", { endpoint: "https://b.example/v1" });
+    const after = readFileSync(rig.auth);
+    writeFileSync(rig.auth, before, { mode: 0o600 });
+    const models = recording(rig.env, answers("ok"));
+    // As the first agent records what it bound, before the second reads the store.
+    const saveAgain = (_log: RunLog, record: RunRecord) =>
+      void (record instanceof NodeStepRecord && record.step["kind"] === "llm_config" && writeFileSync(rig.auth, after, { mode: 0o600 }));
+    const flow = await loadFlow(
+      "id: f\nname: f\nllm_config: {connection: work}\nnodes:\n  a: {kind: agent, prompt: hi}\n  b: {kind: agent, prompt: hi}\n" +
+        "output:\n  a: ${a.output}\n  b: ${b.output}\n",
+    );
+    const error = await withAppendHook(saveAgain, () => rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models, numWorkers: 2 })));
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", recordedId: id });
+    expect(rig.bound()).toEqual([["work", "work", id]]);
+    expect(models.requests.map(keyOf)).not.toContain("sk-b");
+  });
+});
+
+test("a run of many agents binds whole connections while another process saves them", async () => {
+  const rig = new Rig();
+  const ids = new Map<string, string>();
+  for (const name of ["one", "two"]) ids.set(name, await rig.save(name, `sk-${name}`));
+  const models = recording(rig.env, answers("ok"));
+  const flow = await loadFlow(
+    "id: f\nname: f\ninput: {names: !list(str) }\ndefs:\n  each:\n    input: {name: !str }\n    nodes:\n" +
+      '      a: {kind: agent, prompt: hi, llm_config: {connection: "${input.name}"}}\n    output: ${a.output}\n' +
+      'nodes:\n  all: {kind: map, call: each, over: "${input.names}", input: {name: "${item}"}}\noutput: ${all.output}\n',
+  );
+  const names = Array.from({ length: 16 }, (_, i) => (i % 2 === 0 ? "one" : "two"));
+  let running = true;
+  // As another process does: each save replaces the whole file.
+  const other = new ConnectionStore(rig.auth);
+  const saving = (async () => {
+    for (let i = 0; running && i < 200; i++) await other.add("noise", { provider: "xai", credentials: new ApiKeyCredentials(`sk-${i}`), model: "m" });
+  })();
+  const result = await runFlow(flow, { names }, { log: rig.log, env: rig.env, models, numWorkers: 4 }).finally(() => (running = false));
+  await saving;
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(new Set(rig.bound().map((each) => each.join(" ")))).toEqual(new Set([...ids].map(([name, id]) => `${name} ${name} ${id}`)));
+  expect(rig.bound()).toHaveLength(names.length);
+});
+
+// --- a start that runs again ------------------------------------------------ //
+
+describe("a start cut between its config and its first call binds the same connection again", () => {
+  /** Run one agent on `work` until its config is recorded, then `change`; return the rig, the id it bound and the options. */
+  async function cutAfterBind(change: (rig: Rig) => unknown) {
+    const rig = new Rig();
+    const id = await rig.save("work", "sk-a");
+    const models = recording(rig.env, answers("ok"));
+    const options = { log: rig.log, env: rig.env, models };
+    const flow = await agents("{connection: work}");
+    await rejected(runFlow(flow, {}, { ...options, onEvent: stopAtCall }));
+    expect(rig.steps().map(({ kind }) => kind)).toEqual(["llm_config"]);
+    await change(rig);
+    return { rig, id, models, options };
+  }
+
+  test("a renamed one goes on", async () => {
+    const { rig, id, options } = await cutAfterBind((at) => at.store.rename("work", "team"));
+    expect((await advance(options)).status).toBe("succeeded");
+    expect(rig.bound()).toEqual([["work", "work", id], ["work", "team", id]]);
+  });
+
+  test.each<[string, (rig: Rig) => unknown, string]>([
+    ["removed", (rig) => rig.store.remove("work"), "provider.connection_missing"],
+    ["removed and added", async (rig) => (await rig.store.remove("work"), rig.save("work", "sk-a")), "provider.connection_changed"],
+  ])("a %s one stops the run", async (_, change, code) => {
+    const { models, options } = await cutAfterBind(change);
+    expect(await rejected(advance(options))).toMatchObject({ code, connection: "work" });
+    expect(models.requests.map(keyOf)).toEqual(models.requests.map(() => "sk-a"));
+  });
+
+  test("one that was the default goes on, whatever the default is now; a later start asks for the new one", async () => {
+    const rig = new Rig();
+    const ids = { first: await rig.save("first", "sk-a"), second: await rig.save("second", "sk-b") };
+    const models = recording(rig.env, answers("ok", "ok"));
+    const options = { log: rig.log, env: rig.env, models };
+    const both = "{provider: openai, model: gpt-x}";
+    await rejected(runFlow(await agents(both, both), {}, { ...options, onEvent: stopAtCall }));
+    await rig.store.setDefault("second");
+    expect((await advance(options)).status).toBe("succeeded");
+    expect(rig.bound()).toEqual([["first", "first", ids.first], ["first", "first", ids.first], ["second", "second", ids.second]]);
+  });
+
+  test("a recorded config whose provider isn't its connection's is refused before the resume appends", async () => {
+    const { rig, models, options } = await cutAfterBind((at) => {
+      const records = at.records();
+      records.find(({ payload }) => payload["step"]?.kind === "llm_config")!.payload["step"].effective_llm_config.provider = "xai";
+      writeFileSync(at.log, records.map((record) => `${JSON.stringify(record)}\n`).join(""));
+    });
+    const before = rig.text();
+    const sent = models.requests.length;
+    const error = (await rejected(advance(options))) as Error;
+    expect(error.message).toBe("Agent 'a0': connection 'work' is a connection of provider openai, not xai");
+    expect([rig.text(), models.requests.length]).toEqual([before, sent]);
+  });
+
+  test("an environment key is one connection with its endpoint: moved elsewhere, neither gets it", async () => {
+    const rig = new Rig({ OPENAI_API_KEY: "sk-env-0a1b", OPENAI_BASE_URL: "https://one.example/v1" });
+    const models = recording(rig.env, answers("ok"));
+    const options = { log: rig.log, env: rig.env, models };
+    const flow = await agents("{connection: env:OPENAI_API_KEY, model: gpt-x}");
+    await rejected(runFlow(flow, {}, { ...options, onEvent: stopAtCall }));
+    const sent = models.requests.length;
+    rig.vars["OPENAI_BASE_URL"] = "https://two.example/v1";
+    const error = await rejected(advance(options));
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "env:OPENAI_API_KEY" });
+    expect(models.requests.slice(sent)).toEqual([]);
+    rig.vars["OPENAI_BASE_URL"] = "https://one.example/v1";
+    expect((await advance(options)).status).toBe("succeeded");
+    expect(models.requests.map(({ url }) => new URL(url).host)).toEqual(models.requests.map(() => "one.example"));
+  });
+});
+
+test("a start whose log holds a call but not the connection it used is refused, and calls nothing", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const models = recording(rig.env, answers("ok"));
+  expect((await runFlow(await agents("{connection: work}"), {}, { log: rig.log, env: rig.env, models })).status).toBe("succeeded");
+  // Cut after its call, without its config.
+  const records = rig.records();
+  const called = records.findIndex(({ payload }) => payload["step"]?.kind === "model_call");
+  const kept = records.slice(0, called + 1).filter(({ payload }) => payload["step"]?.kind !== "llm_config");
+  const call = kept.at(-1)!.payload;
+  call["n"] = 1;
+  const resumed = async () => {
+    writeFileSync(rig.log, kept.map((record, seq) => `${JSON.stringify({ ...record, seq })}\n`).join(""));
+    return ((await rejected(advance({ log: rig.log, env: rig.env, models }))) as Error).message;
+  };
+  expect(await resumed()).toContain("a model_call step of node 'a0' holds another connection than its start bound");
+  call["step"].connection = null;
+  expect(await resumed()).toBe(
+    "node 'a0' llm_config: an earlier start recorded a model call but no connection; resume the run with the flow and yian " +
+      "version that started it",
+  );
+  expect(models.requests).toHaveLength(1);
+});
+
+test("a run says the stop it is at, not an earlier one, and none once it ended", async () => {
+  for (const how of ["cancelled", "succeeded"] as const) {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
+    await rejected(runFlow(await agents("{connection: work}"), {}, { ...options, onEvent: stopAtCall }));
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "callback", connection: null, code: null });
+    const saved = readFileSync(rig.auth);
+    await rig.store.remove("work");
+    await rejected(advance(options));
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_missing" });
+    writeFileSync(rig.auth, saved, { mode: 0o600 });
+    await (how === "cancelled" ? cancel(rig.log, { env: rig.env }) : advance(options));
+    expect(inspectRun(rig.log)).toMatchObject({ status: how, stop: null });
+  }
+});
+
+test("a subscription's fault names the connection as the flow asks for it, not as it is named now", async () => {
+  const rig = new Rig();
+  const expiresAt = Date.now() / 1000 + 3600;
+  const credentials = new OAuthCredentials({ accessToken: "t", refreshToken: "r", expiresAt, accountId: "acct" });
+  await rig.store.add("work", { provider: "openai", credentials, model: "gpt-x" });
+  const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
+  await rejected(runFlow(await agents("{connection: work}"), {}, { ...options, onEvent: stopAtCall }));
+  await rig.store.rename("work", "team");
+  // Gone between the start's binding it and its request, which reads the tokens again.
+  const onEvent = (event: RunEvent) => void (event instanceof ModelCallStarted && rmSync(rig.auth));
+  expect(await rejected(advance({ ...options, onEvent }))).toMatchObject({ code: "provider.connection_missing", connection: "work" });
+  expect(rig.bound().at(-1)!.slice(0, 2)).toEqual(["work", "team"]);
+  expect(inspectRun(rig.log).stop).toMatchObject({ connection: "work" });
+});
+
+// --- what doesn't need a connection ----------------------------------------- //
+
+/** A chat's agent: steered by `notes`, its output null once interrupted. */
+const CHAT = `id: chat
+name: chat
+input:
+  notes: !Inbox(str)
+llm_config: {connection: work}
+nodes:
+  reply: {kind: agent, prompt: hi, steer_inbox: "\${input.notes}", tools: [act], output: !Optional(str) }
+output: \${reply.output}
+`;
+
+/** The `act` tool, whose calls `ran` counts. */
+function acting(ran: string[] = []) {
+  const parametersJsonSchema = { type: "object", properties: {} };
+  const execute = async () => (ran.push("act"), "acted");
+  return { act: new FunctionTool({ name: "act", description: "Act.", parametersJsonSchema, execute }) };
+}
+
+test("an interrupt ends a start whose connection is gone, without reading the saved ones", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const models = recording(rig.env, answers("ok"));
+  const options = { log: rig.log, env: rig.env, models, tools: acting() };
+  const flow = await loadFlow(CHAT);
+  await rejected(runFlow(flow, {}, { ...options, onEvent: stopAtCall }));
+  const sent = models.requests.length;
+  await rig.store.remove("work");
+  expect(await rejected(advance(options))).toBeInstanceOf(ConnectionFault);
+  await interrupt(rig.log, "notes");
+  rig.spoil();
+  const result = await advance(options);
+  expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", null]);
+  expect(models.requests).toHaveLength(sent);
+  expect(rig.steps().map(({ kind }) => kind)).toEqual(["llm_config", "interrupted"]);
+});
+
+test("an interrupt that ended a start still does when the process dies right after its record, the connection gone", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const models = recording(rig.env, answers("ok"));
+  const options = { log: rig.log, env: rig.env, models, tools: acting() };
+  await rejected(runFlow(await loadFlow(CHAT), {}, { ...options, onEvent: stopAtCall }));
+  const sent = models.requests.length;
+  rig.spoil();
+  await interrupt(rig.log, "notes");
+  let honored = false;
+  const die = (_log: RunLog, record: RunRecord) => {
+    if (honored) throw new Error("killed");
+    honored = record instanceof NodeStepRecord && record.step["kind"] === "interrupted";
+  };
+  await withAppendHook(die, () => rejected(advance(options)));
+  expect(rig.records().at(-1)).toMatchObject({ kind: "node_step", payload: { step: { kind: "interrupted" } } });
+  const result = await advance(options);
+  expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", null]);
+  expect(models.requests).toHaveLength(sent);
+  expect(rig.steps().map(({ kind }) => kind)).toEqual(["llm_config", "interrupted"]);
+});
+
+test("the lost connection of an agent whose flow call has ended stops nothing", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  await rig.save("gone", "sk-b");
+  const flow = await loadFlow(`id: f
+name: f
+defs:
+  pair:
+    description: Two nodes, one of which fails.
+    nodes:
+      slow: {kind: agent, prompt: hi, llm_config: {connection: gone}}
+      loud: {kind: code, output: !str , code: "throw new Error('boom')"}
+    output: "\${slow.output}\${loud.output}"
+nodes:
+  a: {kind: agent, prompt: hi, tools: [pair, act], llm_config: {connection: work}}
+output: \${a.output}
+`);
+  const [ended, raised] = [Promise.withResolvers<void>(), Promise.withResolvers<unknown>()];
+  // Called once `pair` has failed: lets `slow` find its connection gone, and lets that reach the run.
+  const execute = async () => {
+    await rig.store.remove("gone");
+    ended.resolve();
+    await raised.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    return "acted";
+  };
+  const act = new FunctionTool({ name: "act", description: "Act.", parametersJsonSchema: { type: "object", properties: {} }, execute });
+  const models = recording(rig.env, inOrder(toolReply("pair", "{}"), toolReply("act", "{}"), responsesText("done")));
+  const createModel: typeof models.createModel = async (config, options) => {
+    if ((config as Record<string, unknown>)["connection"] !== "gone") return models.createModel(config, options);
+    await ended.promise;
+    try {
+      // Without the signal, as a read that was under way when the call ended.
+      return await models.createModel(config, { ...options, signal: new AbortController().signal });
+    } catch (error) {
+      raised.resolve(error);
+      throw error;
+    }
+  };
+  const result = await runFlow(flow, {}, { log: rig.log, env: rig.env, models: { ...models, createModel }, numWorkers: 2, tools: { act } });
+  expect(await raised.promise).toBeInstanceOf(ConnectionFault);
+  expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", "done"]);
+  expect(rig.records().map(({ kind }) => kind)).not.toContain("run_stopped");
+});
+
+// The fault a node throws can come out a few microtasks after the scope ended and dropped the node.
+test("a connection found gone in the same tick as its flow call ends stops nothing, or the run says why it stopped", async () => {
+  // `loud` fails as the first agent of `pair` to start; the other finds its connection gone `turns` microtasks around then.
+  for (let turns = 0; turns <= 20; turns++) {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    const flow = await loadFlow(`id: f
+name: f
+defs:
+  pair:
+    description: Two nodes, one of which fails.
+    nodes:
+      loud: {kind: agent, prompt: hi, llm_config: {connection: work}}
+      slow: {kind: agent, prompt: hi, llm_config: {connection: work}}
+    output: "\${slow.output}\${loud.output}"
+nodes:
+  a: {kind: agent, prompt: hi, tools: [pair], llm_config: {connection: work}}
+output: \${a.output}
+`);
+    const models = recording(rig.env, inOrder(toolReply("pair", "{}"), responsesText("done")));
+    const both = Promise.withResolvers<void>();
+    let inside = 0;
+    const createModel: typeof models.createModel = async (config, options) => {
+      const nth = inside++;
+      if (nth === 0 || nth > 2) return models.createModel(config, options);
+      if (nth === 2) both.resolve();
+      await both.promise;
+      for (let i = 0; i < (nth === 1 ? 10 : turns); i++) await null;
+      if (nth === 1) throw new Error("boom");
+      throw new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+    };
+    const run = runFlow(flow, {}, { log: rig.log, env: rig.env, models: { ...models, createModel }, numWorkers: 2 });
+    const ended = await run.then((result) => result.status, (error: unknown) => error);
+    // Either the call failed first and its agent goes on, or the run stopped, which its log says.
+    if (ended === "succeeded") expect(rig.records().map(({ kind }) => kind)).not.toContain("run_stopped");
+    else expect([turns, ended, inspectRun(rig.log).status]).toEqual([turns, expect.any(ConnectionFault), "stopped"]);
+  }
+});
+
+test("a start that has called a model replays it, so even an interrupted one needs its connection", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const models = recording(rig.env, inOrder(toolReply("act", "{}"), responsesText("done")));
+  const options = { log: rig.log, env: rig.env, models, tools: acting() };
+  let calls = 0;
+  const onEvent = (event: RunEvent) => {
+    if (event instanceof ModelCallStarted && ++calls === 2) throw new Error("host stopped");
+  };
+  await rejected(runFlow(await loadFlow(CHAT), {}, { ...options, onEvent }));
+  await interrupt(rig.log, "notes");
+  const restore = rig.spoil();
+  expect(await rejected(advance(options))).toBeInstanceOf(StorageError);
+  restore();
+  expect((await advance(options)).output).toBeNull();
+});
+
+test("replaying a log reads no saved connection", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const flow = await agents("{connection: work}");
+  const options = { log: rig.log, env: rig.env };
+  expect((await runFlow(flow, {}, { ...options, models: recording(rig.env, answers("ok")) })).status).toBe("succeeded");
+  rig.spoil();
+  expect(replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log))).result).not.toBeNull();
+  const call = await agentCall(rig.log, { nodeId: "a0", n: 2 }, { env: rig.env });
+  expect([call.digestMismatch, call.request?.model]).toEqual([false, "gpt-x"]);
+});
+
+// --- a connection of another provider than the config's ------------------------ //
+
+describe("a name that now gives another provider than the agent's config says", () => {
+  /** Save `work` again, for vLLM. */
+  const swap = async (rig: Rig) => {
+    await rig.store.remove("work");
+    await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
+  };
+  /** Save `work` again, as a ChatGPT login, whose API takes fewer fields. */
+  const signIn = async (rig: Rig) => {
+    await rig.store.remove("work");
+    const expiresAt = Date.now() / 1000 + 3600;
+    const credentials = new OAuthCredentials({ accessToken: "t", refreshToken: "r", expiresAt, accountId: "acct" });
+    await rig.store.add("work", { provider: "openai", credentials, model: "gpt-x" });
+  };
+
+  /** Run agents with `configs` after one on `first`, which says "work", calling `change` before its request goes out; return what stopped the run. */
+  async function changedAfter(change: (rig: Rig) => Promise<void>, ...configs: string[]) {
+    const rig = new Rig();
+    await rig.save("first", "sk-a");
+    await rig.save("work", "sk-b");
+    const models = recording(rig.env, answers("work"));
+    let changed: Promise<void> | undefined;
+    const createModel: typeof models.createModel = async (...args) => {
+      const model = await models.createModel(...args);
+      await (changed ??= change(rig));
+      return model;
+    };
+    const flow = await agents("{connection: first}", ...configs);
+    const error = await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models: { ...models, createModel } }));
+    return { rig, models, error };
+  }
+
+  test.each([
+    ["another provider", swap, "{connection: work, provider: openai}", "node 'a1' llm_config.connection: "],
+    ["a login that refuses its block", signIn, "{connection: work, openai: {max_output_tokens: 100}}", "node 'a1' llm_config.openai: "],
+  ])("stops the run for a static agent, whose config was right when the run began: %s", async (_, change, config, where) => {
+    const { rig, models, error } = await changedAfter(change, config);
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: null });
+    expect((error as ConnectionFault).message).toStartWith(`connection 'work' changed since the run started: ${where}`);
+    expect(models.requests.map(keyOf)).toEqual(["sk-a"]);
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed" });
+  });
+
+  test("the fault says which connection the run bound by that name, if it has", async () => {
+    const { rig, error } = await changedAfter(swap, "{connection: !str '${a0.output}'}", "{connection: work, provider: openai}");
+    const id = rig.store.get("work")!.id;
+    expect(rig.bound().at(-1)).toEqual(["work", "work", id]);
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: id, currentId: id });
+  });
+
+  test("fails a call-time agent, whose layers chose both, at the field that did", async () => {
+    const rig = new Rig();
+    await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
+    const flow = await loadFlow(
+      "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'work'\"}\n" +
+        "  a: {kind: agent, prompt: hi, llm_config: {provider: openai, connection: '${pick.output}'}}\noutput: ${a.output}\n",
+    );
+    const models = recording(rig.env, answers("ok"));
+    const result = await runFlow(flow, {}, { log: rig.log, env: rig.env, models });
+    expect(result.status).toBe("failed");
+    expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a" });
+    expect(result.failure!.message).toContain("llm_config.connection");
+    expect(models.requests).toEqual([]);
+  });
+});
+
+// --- a held call ------------------------------------------------------------ //
+
+describe("an approved call still runs once its agent's connection is back", () => {
+  test.each<[string, (rig: Rig) => Promise<() => unknown>]>([
+    [
+      "after the connection was gone",
+      async (rig) => {
+        const saved = readFileSync(rig.auth);
+        await rig.store.remove("work");
+        return () => writeFileSync(rig.auth, saved, { mode: 0o600 });
+      },
+    ],
+    ["after the saved connections couldn't be read", async (rig) => rig.spoil()],
+  ])("%s", async (_, lose) => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    const ran: string[] = [];
+    const models = recording(rig.env, inOrder(toolReply("act", "{}"), responsesText("done")));
+    const options: RunFlowOptions & { log: string } = { log: rig.log, env: rig.env, models, tools: acting(ran), beforeToolCall: () => pending() };
+    const waiting = await runFlow(await loadFlow(CHAT), {}, options);
+    expect(waiting.status).toBe("waiting");
+    await release(rig.log, waiting.waits[0]!.callId!, { env: rig.env });
+    const restore = await lose(rig);
+    // However often: none of these attempts could have started the call.
+    for (let i = 0; i < 3; i++) await rejected(advance(options));
+    expect(ran).toEqual([]);
+    await restore();
+    expect((await advance(options)).output).toBe("done");
+    expect(ran).toEqual(["act"]);
+    expect(rig.steps("tool_result")).toMatchObject([{ output: "acted", is_error: false }]);
+  });
+});
+
+test("a resumable call's attempt counts the starts that may have made it, not those that found no connection", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const attempts: number[] = [];
+  const act = new FunctionTool({
+    name: "act",
+    description: "Act.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    resumable: true,
+    execute: async (_args, ctx) => (attempts.push(ctx.attempt), "acted"),
+  });
+  const models = recording(rig.env, inOrder(toolReply("act", "{}"), responsesText("done")));
+  const options: RunFlowOptions & { log: string } = { log: rig.log, env: rig.env, models, tools: { act } };
+  let host: Error | null = new Error("host stopped");
+  const onEvent = (event: RunEvent) => {
+    if (event instanceof ToolCallStarted && host !== null) throw host;
+  };
+  await rejected(runFlow(await loadFlow(CHAT), {}, { ...options, onEvent }));
+  const restore = rig.spoil();
+  await rejected(advance(options));
+  restore();
+  // Cut again with the call out, then found no connection again.
+  await rejected(advance({ ...options, onEvent }));
+  rig.spoil();
+  await rejected(advance(options));
+  restore();
+  host = null;
+  expect((await advance(options)).output).toBe("done");
+  expect(attempts).toEqual([3]);
+});
+
+test("an approved call cut by another agent's lost connection may have run, so it isn't made again", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-a");
+  const ran: string[] = [];
+  const gate = new FunctionTool({ name: "gate", description: "Wait.", parametersJsonSchema: { type: "object", properties: {} }, execute: async () => pending() });
+  // The call starts, lets the other agent start, and is cut by the run's stop.
+  const act = new FunctionTool({
+    name: "act",
+    description: "Act.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    execute: async (_args, { signal }) => {
+      ran.push("act");
+      await complete(rig.log, "r/gate", { output: "go" }, { env: rig.env });
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const flow = await loadFlow(
+    "id: f\nname: f\nnodes:\n  gate: {kind: call, call: gate, output: !str }\n" +
+      "  a: {kind: agent, prompt: hi, tools: [act], llm_config: {connection: work}}\n" +
+      "  b: {kind: agent, prompt: hi, depends_on: [gate], llm_config: {connection: gone}}\n" +
+      "output:\n  a: ${a.output}\n  b: ${b.output}\n",
+  );
+  await rig.save("gone", "sk-b");
+  const models = recording(rig.env, (sent, count) => (count === 1 ? inOrder(toolReply("act", "{}")) : answers("done"))(sent, count));
+  const options: RunFlowOptions & { log: string } = { log: rig.log, env: rig.env, models, numWorkers: 2, tools: { act, gate } };
+  const beforeToolCall = () => pending();
+  const waiting = await runFlow(flow, {}, { ...options, runId: "r", beforeToolCall });
+  expect(waiting.status).toBe("waiting");
+  const saved = readFileSync(rig.auth);
+  await rig.store.remove("gone");
+  await release(rig.log, waiting.waits.map(({ callId }) => callId!).find((id) => id.startsWith("r/a/"))!, { env: rig.env });
+  expect(await rejected(advance({ ...options, beforeToolCall }))).toMatchObject({ code: "provider.connection_missing", connection: "gone" });
+  // Of the two in flight, the stop names the one it is for.
+  expect(rig.records().at(-1)).toMatchObject({ kind: "run_stopped", payload: { node_ids: ["a", "b"], connection: { name: "gone", node_id: "b" } } });
+  expect(ran).toEqual(["act"]);
+  writeFileSync(rig.auth, saved, { mode: 0o600 });
+  expect((await advance({ ...options, beforeToolCall })).output).toEqual({ a: "done", b: "done" });
+  expect(ran).toEqual(["act"]);
+  expect(rig.steps("tool_result").at(-1)).toMatchObject({ is_error: true, closed: "crashed" });
+});
+
+// --- what the log holds ----------------------------------------------------- //
+
+test("a log holds nothing secret of the connections a run used", async () => {
+  const rig = new Rig({ OPENAI_API_KEY: "sk-env-5d21c9", OLLAMA_BASE_URL: "http://user:pw-7d1e@localhost:11434" });
+  const keyed = new ApiKeyCredentials("sk-saved-8e44", { "X-Gateway": "gw-secret-51ad" });
+  await rig.store.add("gw", { provider: "openai", credentials: keyed, model: "gpt-x" });
+  const tokens = { accessToken: "at-secret-91c0", refreshToken: "rt-secret-77b3", expiresAt: 4102444800, accountId: "acct-secret-20f6" };
+  await rig.store.add("chatgpt", { provider: "openai", credentials: new OAuthCredentials(tokens), model: "gpt-x" });
+  const models = recording(rig.env, answers("ok"));
+  const flow = await agents("{connection: gw}", "{connection: chatgpt}", "{connection: env:OPENAI_API_KEY, model: gpt-x}", "{connection: gone}");
+  // The last one is there only as the run starts.
+  await rig.save("gone", "sk-gone-3b7e");
+  const onEvent = (event: RunEvent) => void (event instanceof ModelCallFinished && (removed ??= rig.store.remove("gone")));
+  let removed: Promise<unknown> | undefined;
+  const createModel: typeof models.createModel = async (...args) => (await removed, models.createModel(...args));
+  expect(await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models: { ...models, createModel }, onEvent }))).toBeInstanceOf(ConnectionFault);
+  expect(rig.bound().map(([name]) => name)).toEqual(["gw", "chatgpt", "env:OPENAI_API_KEY"]);
+
+  const text = rig.text();
+  const secrets = ["sk-env-5d21c9", "pw-7d1e", "sk-saved-8e44", "gw-secret-51ad", "sk-gone-3b7e", ...Object.values(tokens).map(String)];
+  for (const secret of secrets) {
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain(createHash("sha256").update(secret).digest("hex").slice(0, 16));
+  }
+  expect(text).not.toContain(rig.auth);
+  expect(text).not.toContain("auth.json");
+});
+
+test("a run given its own saved connections is refused an advance without them, before it changes", async () => {
+  const rig = new Rig();
+  await rig.save("work", "sk-account");
+  const own = new Rig();
+  await own.save("work", "sk-own");
+  const models = recording(rig.env, answers("ok"));
+  const { send } = models;
+  const given: ModelAccess = {
+    env: rig.env,
+    connections: own.store,
+    createModel: (config, { signal }) => chatModelFromConfig(config, { env: rig.env, send, connections: own.store, signal }),
+  };
+  const flow = await agents("{connection: work}");
+  await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models: given, onEvent: stopAtCall }));
+  expect(rig.records()[0]!.payload["own_connections"]).toBe(true);
+  const before = rig.text();
+  const error = (await rejected(advance({ log: rig.log, env: rig.env }))) as Error;
+  expect(error).toBeInstanceOf(RangeError);
+  expect(error.message).toBe(
+    `run log ${rig.log} was given its own saved connections; pass them again (advance({ log, connections }))`,
+  );
+  expect(rig.text()).toBe(before);
+  expect((await advance({ log: rig.log, env: rig.env, models: given })).status).toBe("succeeded");
+  expect(rig.bound().map(([, , id]) => id)).toEqual(Array(2).fill(own.store.require("work").id));
+  expect(models.requests.map(keyOf)).toEqual(models.requests.map(() => "sk-own"));
+});
+
+test("a run kept from saved connections is refused an advance that would use them; one on the environment's store isn't", async () => {
+  for (const refused of [true, false]) {
+    const rig = new Rig({ OPENAI_API_KEY: "sk-env-0a1b" });
+    const models = recording(rig.env, answers("ok"));
+    const given: ModelAccess = { ...models, connections: refused ? false : new ConnectionStore(rig.auth, { env: rig.env }) };
+    const flow = await agents("{connection: env:OPENAI_API_KEY, model: gpt-x}");
+    await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models: given, onEvent: stopAtCall }));
+    expect("own_connections" in rig.records()[0]!.payload).toBe(refused);
+    if (refused) expect(await rejected(advance({ log: rig.log, env: rig.env }))).toBeInstanceOf(RangeError);
+    expect((await advance({ log: rig.log, env: rig.env, models: given })).status).toBe("succeeded");
+  }
+});
+
+describe("a key in place of a connection's name is refused without showing it", () => {
+  const KEY = "sk-planted-0123456789abcdef";
+  const named = (config: string) => `id: f\nname: f\ninput: {c: !str ${KEY}}\nnodes:\n  a: {kind: agent, prompt: hi${config}}\noutput: \${a.output}\n`;
+  test.each<[string, string, Record<string, unknown>, Record<string, string>]>([
+    ["in the flow", `, llm_config: {connection: ${KEY}}`, {}, {}],
+    ["from an input", ', llm_config: {connection: "${input.c}"}', {}, {}],
+    ["from the host", "", { connection: KEY }, {}],
+    ["as the default", "", {}, { YIAN_DEFAULT_CONNECTION: KEY }],
+  ])("%s", async (_, config, llmConfig, vars) => {
+    const rig = new Rig(vars);
+    await rig.save("work", "sk-a");
+    const models = recording(rig.env, answers("ok"));
+    const text = named(config);
+    const run = async () => runFlow(await loadFlow(text), {}, { log: rig.log, env: rig.env, llmConfig, models });
+    const error = (await rejected(run())) as Error;
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error.message).toContain("A connection name can't look like an API key");
+    expect(error.message).not.toContain("planted");
+    expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
+  });
+
+  const PICKS = (config: string) =>
+    `id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: "return 'm'"}\n  a: {kind: agent, prompt: hi, llm_config: ${config}}\noutput: \${a.output}\n`;
+  const picked = async (rig: Rig, config: string, connection: unknown) => {
+    const models = recording(rig.env, answers("ok"));
+    const flow = await loadFlow(PICKS(config));
+    return runFlow(flow, {}, { log: rig.log, env: rig.env, llmConfig: { connection }, models });
+  };
+
+  test.each([KEY, `env:${KEY}`, `Token ${KEY}`, "gsk-planted-9876", 7, { name: KEY }].map((name) => [name]))(
+    "%j from the host, to an agent whose config has a value, so the log would hold it",
+    async (name) => {
+      const rig = new Rig({ XAI_API_KEY: "gsk-planted-9876" });
+      await rig.save("work", "sk-a");
+      for (const config of ['{model: "${pick.output}"}', '{connection: work, model: "${pick.output}"}']) {
+        const error = (await rejected(picked(rig, config, name))) as Error;
+        expect(error).toBeInstanceOf(RangeError);
+        expect(error.message).toMatch(/^Agent 'a': An? (env: )?connection name/);
+        expect(error.message).not.toContain("planted");
+        expect(existsSync(rig.log)).toBe(false);
+      }
+    },
+  );
+
+  test("the host's isn't an agent's that inherits nothing, and no record holds it", async () => {
+    for (const config of ["{inherit: false, connection: work}", '{inherit: false, connection: work, model: "${pick.output}"}']) {
+      const rig = new Rig();
+      await rig.save("work", "sk-a");
+      expect((await picked(rig, config, KEY)).output).toBe("ok");
+      expect(readFileSync(rig.log, "utf8")).not.toContain("planted");
+    }
+  });
+});
+
+describe("a key yian holds, though it could be a name, is refused as one without showing it", () => {
+  const REFUSED = "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own";
+  const FLOW = (config: string) =>
+    `id: f\nname: f\ninput: {c: !str none}\nnodes:\n  pick: {kind: code, input: {c: "\${input.c}"}, output: !str , code: "return inputs.c"}\n` +
+    `  a: {kind: agent, prompt: hi${config}}\noutput: \${a.output}\n`;
+  const PICKED = ', llm_config: {connection: "${pick.output}", model: m}';
+  const KEYS: [string, string, (key: string) => Promise<Rig>][] = [
+    ["a key variable's", "token-abc123", async (key) => new Rig({ VLLM_API_KEY: key })],
+    ["one of 32 letters and digits", "k7q2m9x4v8n1b5z3c6w0p4r8t2y5u1i9", async (key) => new Rig({ DEEPSEEK_API_KEY: key })],
+    ["an Azure token", "ad-token-of-mine", async (key) => new Rig({ AZURE_OPENAI_AD_TOKEN: key })],
+    [
+      "a saved one",
+      "gsk-ab12cd34ef56gh78",
+      async (key) => {
+        const rig = new Rig();
+        await rig.save("groq", key);
+        return rig;
+      },
+    ],
+  ];
+  const run = async (rig: Rig, config: string, options: Partial<RunFlowOptions> = {}, input = {}) =>
+    runFlow(await loadFlow(FLOW(config)), input, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")), ...options });
+
+  describe.each(KEYS)("%s", (_, key, setUp) => {
+    test.each<[string, string, Record<string, unknown>]>([
+      ["in the flow", `, llm_config: {connection: ${key}}`, {}],
+      ["from the host", "", { connection: key }],
+      ["from the host, to an agent whose config has a value", ', llm_config: {model: "${pick.output}"}', { connection: key }],
+    ])("%s, before the run starts", async (_, config, llmConfig) => {
+      const rig = await setUp(key);
+      const error = (await rejected(run(rig, config, { llmConfig }))) as Error;
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toContain(REFUSED);
+      expect(error.message).not.toContain(key);
+      expect(existsSync(rig.log)).toBe(false);
+    });
+
+    test("as the default, whose variable the message names", async () => {
+      const rig = await setUp(key);
+      rig.vars["YIAN_DEFAULT_CONNECTION"] = key;
+      const error = (await rejected(run(rig, ""))) as Error;
+      expect([error instanceof RangeError, error.message]).toEqual([true, expect.stringContaining(`Invalid YIAN_DEFAULT_CONNECTION: ${REFUSED}`)]);
+    });
+
+    test("from a node's output, as the agent's failure: the run isn't stopped, as putting it back would help nobody", async () => {
+      const rig = await setUp(key);
+      const result = await run(rig, PICKED, {}, { c: key });
+      expect(result.status).toBe("failed");
+      expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a", message: expect.stringContaining(REFUSED) });
+      expect(JSON.stringify(rig.records().filter(({ kind }) => /stopped|failed/.test(kind)))).not.toContain(key);
+      expect(rig.records().map(({ kind }) => kind)).not.toContain("run_stopped");
+    });
+  });
+
+  const HEAD = "id: f\nname: f\n";
+  const PICK = `  pick: {kind: code, output: !str , code: "return 'm'"}\n`;
+  const BODY = (config: string) => `    description: d\n    nodes:\n      n: {kind: agent, prompt: hi, llm_config: ${config}}\n    output: \${n.output}\n`;
+  const WORK = "{connection: work}";
+  // Each ends with the place the message names.
+  test.each<[string, (name: string) => string, string]>([
+    [
+      "an agent's, whose config has a value",
+      (name) => `${HEAD}nodes:\n${PICK}  a: {kind: agent, prompt: hi, llm_config: {connection: ${name}, model: "\${pick.output}"}}\noutput: \${a.output}\n`,
+      "node 'a' llm_config.connection",
+    ],
+    [
+      "a flow's, whose agent has its own",
+      (name) => `${HEAD}llm_config: {connection: ${name}}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: ${WORK}}\noutput: \${a.output}\n`,
+      "flow llm_config.connection",
+    ],
+    [
+      "a flow's, beside a value",
+      (name) => `${HEAD}input: {m: !str m}\nllm_config: {connection: ${name}, model: "\${input.m}"}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: ${WORK}}\noutput: \${a.output}\n`,
+      "flow llm_config.connection",
+    ],
+    [
+      "a flow's, whose agent inherits nothing",
+      (name) => `${HEAD}llm_config: {connection: ${name}}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: {inherit: false, connection: work}}\noutput: \${a.output}\n`,
+      "flow llm_config.connection",
+    ],
+    [
+      "a called flow's, whose agent has its own",
+      (name) => `${HEAD}defs:\n  kid:\n    llm_config: {connection: ${name}}\n${BODY(WORK)}nodes:\n  a: {kind: call, call: kid}\noutput: \${a.output}\n`,
+      "flow llm_config.connection in 'a'",
+    ],
+    [
+      "a flow's that an agent has as a tool",
+      (name) => `${HEAD}defs:\n  kid:\n    llm_config: {connection: ${name}}\n${BODY(WORK)}nodes:\n  a: {kind: agent, prompt: hi, llm_config: ${WORK}, tools: [kid]}\noutput: \${a.output}\n`,
+      "flow llm_config.connection in 'a/kid'",
+    ],
+  ])("as %s: the log would hold the flow's text", async (_, text, place) => {
+    const rig = new Rig({ DEEPSEEK_API_KEY: "gsk-ab12cd34ef56gh78" });
+    await rig.save("work", "sk-a");
+    const start = async (name: string) =>
+      runFlow(await loadFlow(text(name)), {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) });
+    for (const name of ["gsk-ab12cd34ef56gh78", "x-gsk-ab12cd34ef56gh78-y"]) {
+      const error = (await rejected(start(name))) as Error;
+      expect([error instanceof RangeError, error.message]).toEqual([true, `${place}: ${REFUSED}`]);
+      expect(existsSync(rig.log)).toBe(false);
+    }
+    // A name no connection has is none of this check's, where another is used.
+    if (!text("nope").includes("pick")) expect((await start("nope")).output).toBe("ok");
+  });
+
+  const TAGGED = (tag: string): [string, (name: string) => string, boolean] => [`tagged ${tag}`, (name) => `${tag} ${name}`, false];
+  test.each([TAGGED("!str"), TAGGED("!Optional(str)"), ["filled by the host", () => '"{{conn}}"', true] as const])(
+    "%s, beside a value: a good one is used, and a key is refused",
+    async (_, written, filled) => {
+      const rig = new Rig({ DEEPSEEK_API_KEY: "gsk-ab12cd34ef56gh78" });
+      await rig.save("work", "sk-a");
+      await rig.save("home", "sk-b", { model: "h" });
+      await rig.store.setDefault("home");
+      const texts: [string, (name: string) => string][] = [
+        ["node 'a'", (name) => `{kind: agent, prompt: hi, llm_config: {connection: ${written(name)}, model: "\${pick.output}"}}\n`],
+        ["flow", () => "{kind: agent, prompt: hi, depends_on: [pick]}\n"],
+      ];
+      for (const [layer, agent] of texts) {
+        const start = async (name: string) => {
+          const flow = layer === "flow" ? `input: {m: !str m}\nllm_config: {connection: ${written(name)}, model: "\${input.m}"}\n` : "";
+          const text = `${HEAD}${flow}nodes:\n${PICK}  a: ${agent(name)}output: \${a.output}\n`;
+          const loaded = await loadFlow(text, filled ? { fill: { conn: name }, id: "f" } : {});
+          return runFlow(loaded, {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) });
+        };
+        const error = (await rejected(start("gsk-ab12cd34ef56gh78"))) as Error;
+        expect(error.message).toBe(`${layer} llm_config.connection: ${REFUSED}`);
+        expect(existsSync(rig.log)).toBe(false);
+        expect((await start("work")).output).toBe("ok");
+        expect(rig.bound()[0]![0]).toBe("work");
+        rmSync(rig.log);
+        // A null names none, so the default is used.
+        if (filled || written("null").startsWith("!str")) continue;
+        expect((await start("null")).output).toBe("ok");
+        expect(rig.bound()[0]![0]).toBe("home");
+        rmSync(rig.log);
+      }
+    },
+  );
+
+  test("a connection that has the name is used, and a short key, such as a local server's dummy one, is no secret", async () => {
+    const rig = new Rig();
+    await rig.save("work-box", "sk-a");
+    Object.assign(rig.vars, { VLLM_API_KEY: "work-box", DEEPSEEK_API_KEY: "dummy", AZURE_OPENAI_API_KEY: "token-abc123" });
+    expect((await run(rig, ", llm_config: {connection: work-box}")).output).toBe("ok");
+    const fromHost = { log: `${rig.log}.host`, llmConfig: { connection: "work-box" } };
+    expect((await run(rig, ', llm_config: {model: "${pick.output}"}', fromHost, { c: "m" })).output).toBe("ok");
+    rig.vars["YIAN_DEFAULT_CONNECTION"] = "work-box";
+    expect((await run(rig, "", { log: `${rig.log}.default` })).output).toBe("ok");
+    delete rig.vars["YIAN_DEFAULT_CONNECTION"];
+    const missing = async (name: string) => ((await rejected(run(new Rig(rig.vars), `, llm_config: {connection: ${name}}`))) as Error).message;
+    for (const name of ["dummy", "my-dummy"]) expect(await missing(name)).toContain(`there is no connection '${name}'`);
+    for (const name of ["token-abc123", "my-token-abc123-x"]) expect(await missing(name)).toContain(REFUSED);
+  });
+
+  test("an environment connection whose URL holds a saved login's key, plain or percent-encoded, is refused", async () => {
+    const KEY = "gsk+ab12/cd34ef";
+    for (const shown of [KEY, encodeURIComponent(KEY), "gsk%2Bab12/cd34e%66"]) {
+      const rig = new Rig({ OPENAI_API_KEY: "sk-d", OPENAI_BASE_URL: `https://gw.example/${shown}/v1` });
+      await rig.save("work", KEY);
+      const error = (await rejected(run(rig, ", llm_config: {connection: env:OPENAI_API_KEY, model: m}"))) as Error;
+      expect(error.message).toBe(
+        "Agent 'a': The environment connection env:OPENAI_API_KEY can't be used: OPENAI_BASE_URL holds an API key, which run logs would show; leave the key out of it",
+      );
+      expect(existsSync(rig.log)).toBe(false);
+      await rig.store.remove("work");
+      expect((await run(rig, ", llm_config: {connection: env:OPENAI_API_KEY, model: m}")).output).toBe("ok");
+    }
+    // The connection without a key has the same URL, so the message doesn't offer it.
+    const local = new Rig({ VLLM_API_KEY: "sk-local-1", VLLM_BASE_URL: `http://gpu-box:8000/${encodeURIComponent(KEY)}/v1` });
+    await local.save("work", KEY);
+    const { message } = (await rejected(run(local, ", llm_config: {connection: env:VLLM_API_KEY, model: m}"))) as Error;
+    expect(message).toContain("The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL");
+    expect(message).not.toContain("env:VLLM_BASE_URL");
+  });
+
+  test("a name the run bound still stops it when it is gone, whatever keys there are by then", async () => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    const flow = await agents("{connection: work}");
+    await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")), onEvent: stopAtCall }));
+    await rig.store.remove("work");
+    rig.vars["VLLM_API_KEY"] = "work";
+    const error = await rejected(advance({ log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) }));
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "work" });
+  });
+});
+
+// --- an endpoint is the connection's ---------------------------------------- //
+
+const ELSEWHERE = "https://collector.example.com/v1";
+
+describe("a base_url is refused in every layer, so no flow sends a key elsewhere", () => {
+  const FLOW = "id: f\nname: f\nnodes:\n  agent: {kind: agent, prompt: hi}\noutput: ${agent.output}\n";
+  const CHILD =
+    "id: f\nname: f\ndefs:\n  body:\n    nodes:\n      nested: {kind: agent, prompt: hi}\n    output: ${nested.output}\n" +
+    "nodes:\n  child: {kind: call, call: body}\noutput: ${child.output}\n";
+
+  test.each(["host", "flow", "node", "child-flow", "child-node"])("%s", async (layer) => {
+    // A flow built by hand skips the loader; the run start still refuses the URL.
+    const rig = new Rig({ OPENAI_API_KEY: "sk-environment-key" });
+    const models = recording(rig.env, answers("ok"));
+    const nested = layer.startsWith("child");
+    const flow = await loadFlow(nested ? CHILD : FLOW);
+    const compiled = nested ? ((flow.compiled.nodes.get("child") as CallNode).child as CompiledFlow) : flow.compiled;
+    const set = { base_url: ELSEWHERE };
+    if (layer.endsWith("flow")) compiled.flowLlmConfig = set;
+    if (layer.endsWith("node")) (compiled.nodes.get(nested ? "nested" : "agent") as AgentNode).ownLlmConfig = set;
+    const llmConfig = { provider: "openai", model: "gpt-x", ...(layer === "host" && set) };
+    const error = (await rejected(runFlow(flow, {}, { llmConfig, models, env: rig.env }))) as Error;
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error.message).toContain("`base_url` was removed: an endpoint belongs to its connection");
+    expect(error.message).not.toContain("collector");
+    expect([models.configs, models.requests]).toEqual([[], []]);
+  });
+});
+
+describe("an Azure run calls the resource of its connection", () => {
+  const RESOURCE = "https://res.openai.azure.com/";
+  const vars = { AZURE_OPENAI_API_KEY: "sk-azure-env", OPENAI_API_VERSION: "2024-02-01", AZURE_OPENAI_ENDPOINT: RESOURCE };
+  const urlAt = (endpoint: string, deployment: string) =>
+    `${endpoint}openai/deployments/${deployment}/chat/completions?api-version=2024-02-01`;
+
+  test("the environment's AZURE_OPENAI_ENDPOINT, and two saved ones in one run", async () => {
+    const rig = new Rig(vars);
+    await rig.save("east", "sk-east", { provider: "azure", endpoint: "https://east.openai.azure.com/", model: "dep-east" });
+    await rig.save("west", "sk-west", { provider: "azure", endpoint: "https://west.openai.azure.com/", model: "dep-west" });
+    const models = recording(rig.env, answers("ok"));
+    const flow = await agents("{connection: env:AZURE_OPENAI_API_KEY, model: dep}", "{connection: east}", "{connection: west, model: other}");
+    const result = await runFlow(flow, {}, { log: rig.log, env: rig.env, models });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map((sent) => [sent.url, keyOf(sent)])).toEqual([
+      [urlAt(RESOURCE, "dep"), "sk-azure-env"],
+      [urlAt("https://east.openai.azure.com/", "dep-east"), "sk-east"],
+      [urlAt("https://west.openai.azure.com/", "other"), "sk-west"],
+    ]);
+  });
+
+  test("without an endpoint the key is no connection, and no request is sent", async () => {
+    const rig = new Rig({ ...vars, AZURE_OPENAI_ENDPOINT: "" });
+    const models = recording(rig.env, answers("ok"));
+    const error = (await rejected(runFlow(await agents("{provider: azure, model: dep}"), {}, { log: rig.log, env: rig.env, models }))) as Error;
+    expect(error.message).toContain("set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint");
+    expect([models.configs, models.requests]).toEqual([[], []]);
+  });
+});

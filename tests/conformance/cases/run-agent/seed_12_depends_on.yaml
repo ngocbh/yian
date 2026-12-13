@@ -71,7 +71,6 @@ expect:
           note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -90,10 +89,11 @@ expect:
           values: [100, 101.5, 99.75, 102.25]
     - [node_succeeded, fetch, {commit: 12}]
     - [node_started, note]
-    - [node_step, note, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Rates closed between 99.75 and 102.25., type: text}], role: assistant}, purpose: chat, request_sha256: 6b000b064064803a2ad817123053af251d31619d1be540ae41d22b91947453e5, response_id: null, usage: null}}]
+    - [node_step, note, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, note, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Rates closed between 99.75 and 102.25., type: text}], role: assistant}, purpose: chat, request_sha256: 6b000b064064803a2ad817123053af251d31619d1be540ae41d22b91947453e5, response_id: null, usage: null}}]
     - [pool_commit, note, {value: Rates closed between 99.75 and 102.25.}]
-    - [pool_commit, note, {key: note.new_messages, steps: [15]}]
-    - [node_succeeded, note, {commit: 16, messages: 17}]
+    - [pool_commit, note, {key: note.new_messages, steps: [16]}]
+    - [node_succeeded, note, {commit: 17, messages: 18}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: Rates closed between 99.75 and 102.25.}]
-    - [node_succeeded, __end__, {commit: 20}]
+    - [node_succeeded, __end__, {commit: 21}]

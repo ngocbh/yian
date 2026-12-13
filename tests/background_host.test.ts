@@ -11,9 +11,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { loadFlow } from "../src/compose/loader.ts";
-import { ToolCallStarted } from "../src/events.ts";
+import { NodeSucceeded, type RunEvent, ToolCallStarted } from "../src/events.ts";
 import type { ChatModel } from "../src/llm/events.ts";
 import { type ScriptedReply, ScriptedModel } from "../src/llm/testing.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../src/llm_clients/auth/index.ts";
 import { toolLimitText } from "../src/nodes/agent/results.ts";
 import { isLocked, lockFile, virtualScheduler, withWarnings } from "../src/platform.ts";
 import { isActionMessage } from "../src/nodes/base.ts";
@@ -90,6 +91,7 @@ import {
   resultText,
   toolResultText,
   until,
+  withChat,
   yieldOf,
 } from "./helpers/background_flows.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
@@ -878,9 +880,9 @@ output: \${chat.output}
   const result = await runFlow(flow, {}, { env, log, runId: "r", tools: { build: build.tool }, models: serving(model), scheduler });
   expect(result.status).toBe("waiting");
   build.finish("exit 0");
-  await until(() => settled(log, "r/chat/1/0"));
+  await until(() => settled(log, "r/chat/2/0"));
   expect(sendsOf(log).at(-1)).toMatchObject({ by: { kind: "tool", name: "build", run: "r", node: "chat" } });
-  expect(sendsOf(log).at(-1)!.value).toMatchObject({ parts: [{ text: "build 1 (handle `r/chat/1/0`) ended after 0 s: done.\n\nexi\n… cut at 3 characters; background_wait with its handle returns all of it" }] });
+  expect(sendsOf(log).at(-1)!.value).toMatchObject({ parts: [{ text: "build 1 (handle `r/chat/2/0`) ended after 0 s: done.\n\nexi\n… cut at 3 characters; background_wait with its handle returns all of it" }] });
 });
 
 test.each(["a new listener", "null"] as const)("an advance that can't move the run still takes its onNote (%s)", async (second) => {
@@ -1029,7 +1031,7 @@ test("the cap counts another reply's calls as they stood at the reply, so a resu
   await advance({ env: runEnv, log: copy, tools: { build: again.tool }, models: serving(new ScriptedModel([textReply("one more")], CONFIG)) });
   expect(resultText(stepsOf(copy, "loop#1/chat"), "c2")).toBe(refusal);
   // Only the moved call, which no process runs at the copy, re-attaches: the refused one isn't sent.
-  expect(again.calls.map(({ ctx }) => [ctx.callId?.endsWith("/loop#1/chat/1/0"), ctx.attempt])).toEqual([[true, 2]]);
+  expect(again.calls.map(({ ctx }) => [ctx.callId?.endsWith("/loop#1/chat/2/0"), ctx.attempt])).toEqual([[true, 2]]);
 });
 
 // --- notes ---------------------------------------------------------------------- //
@@ -1384,7 +1386,7 @@ test("a claimed end is shown in the claimer's result, which settles the call sho
       return `read: ${text}`;
     },
   });
-  const handle = "r/loop#0/chat/1/0";
+  const handle = "r/loop#0/chat/2/0";
   const replies = [callReply(["build", {}, "c1"]), callReply(["read", {}, "c2"]), callReply(["background_wait", { handles: [handle] }, "c3"])];
   const model = new ScriptedModel([...replies, textReply("done")], CONFIG);
   const flow = chatLoop({ times: 2, tools: ["build", "read"] });
@@ -1403,7 +1405,7 @@ test("a claimed end is shown in the claimer's result, which settles the call sho
 
 test("background_wait reads an end note's whole result from the run log", async () => {
   const build = slowTool({ wait: 0 });
-  const handle = "r/loop#0/chat/1/0";
+  const handle = "r/loop#0/chat/2/0";
   const model = new ScriptedModel(
     [callReply(["build", {}, "c1"]), textReply("started"), callReply(["background_wait", { handles: [handle] }, "w1"]), textReply("read it")],
     CONFIG,
@@ -1670,7 +1672,7 @@ test("a crash between background_cancel's record and its result: the resend find
   const log = freshLog();
   const env = hostEnv(dirname(log));
   const build = slowTool({ wait: 0 });
-  const handle = "r/loop#0/chat/1/0";
+  const handle = "r/loop#0/chat/2/0";
   const replies = [callReply(["build", {}, "c1"]), callReply(["background_cancel", { handle }, "x1"])];
   const first = { env, log, tools: { build: build.tool }, models: serving(new ScriptedModel(replies, CONFIG)) };
   // The cancel's result is refused, as a crash right after its record would leave it.
@@ -1765,7 +1767,7 @@ test("two agents on one steer inbox wait on one call: the second reads that anot
   await until(() => stepsOf(log, "b").some((step) => step["call_id"] === "w2"));
   build.finish("built");
   await running;
-  const handle = "r/a/1/0";
+  const handle = "r/a/2/0";
   expect(resultText(stepsOf(log, "b"), "w2")).toBe(
     `Still running after 1 s: build 1.\nbuild 1 (handle \`${handle}\`) is still running; another call is waiting on it.`,
   );
@@ -1775,7 +1777,7 @@ test("two agents on one steer inbox wait on one call: the second reads that anot
 
 test("a cut end note says background_wait with the call's handle returns all of it; a wait with none finds nothing open", async () => {
   const build = slowTool({ wait: 0 });
-  const handle = "r/loop#0/chat/1/0";
+  const handle = "r/loop#0/chat/2/0";
   const replies = [callReply(["build", {}, "c1"]), textReply("started"), callReply(["background_wait", {}, "w1"]), textReply("read it")];
   const env = hostEnv(dir, { YIAN_BACKGROUND_NOTE_CHARS: "5" });
   const { log, drive } = await chat(chatLoop({ times: 2 }), { runId: "r", tools: { build: build.tool }, models: serving(new ScriptedModel(replies, CONFIG)), env }, "go");
@@ -2614,4 +2616,25 @@ test("background_attached is in the log before the re-attached tool starts", asy
   });
   await advance({ ...drive, tools: { build: again.tool } });
   expect(seen).toBe(true);
+});
+
+test("a run stopped at an agent whose connection is gone leaves its background call open, and goes on with it", async () => {
+  const store = new ConnectionStore(join(dir, "connections", "auth.json"));
+  for (const name of ["openai", "later"]) await store.add(name, { ...CONFIG, credentials: new ApiKeyCredentials("sk-fake") });
+  const saved = readFileSync(store.path);
+  const after = "  after: {kind: agent, prompt: go on, depends_on: [chat], output: !str, llm_config: {connection: later}}\n";
+  const flow = await loadFlow(withChat("stops", "", after, "${after.output}"));
+  const build = slowTool({ wait: 0 }, {}, { resumable: true });
+  const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started it"), textReply("done")], CONFIG);
+  const log = freshLog();
+  const options = { env: hostEnv(dirname(log)), log, tools: { build: build.tool }, models: { ...serving(model), connections: store } };
+  const onEvent = (event: RunEvent) => void (event instanceof NodeSucceeded && event.nodeId === "chat" && rmSync(store.path));
+  const error = await rejected(runFlow(flow, {}, { ...options, onEvent, runId: "r" }));
+  expect(error).toMatchObject({ code: "provider.connection_missing", connection: "later" });
+  expect(inspectRun(log).stop).toMatchObject({ reason: "connection", connection: "later" });
+  expect(backgroundOfLog(log).map(({ handle, state }) => [handle, state])).toEqual([["r/chat/2/0", "open"]]);
+
+  writeFileSync(store.path, saved, { mode: 0o600 });
+  const result = await advance(options);
+  expect([result.status, result.output]).toEqual(["succeeded", "done"]);
 });

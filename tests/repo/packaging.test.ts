@@ -283,6 +283,7 @@ const NAMES: Record<string, string[]> = {
     "ConnectionStore",
     "OpenAIAuth",
     "AuthError",
+    "ConnectionFault",
     "HttpResponse",
     "OAuthCredentials",
     "ApiKeyCredentials",

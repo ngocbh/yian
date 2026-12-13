@@ -35,7 +35,7 @@ let logs = 0;
 const freshLog = () => join(dir, `run-${++logs}.jsonl`);
 const START = Date.UTC(2026, 9, 24, 10, 0, 0, 0);
 const MINUTE = 60_000;
-const CALL = "r/agent/1/0";
+const CALL = "r/agent/2/0";
 const CONFIG = { provider: "openai", model: "test-model" };
 
 const FLOW = `
@@ -253,7 +253,7 @@ test("two pended calls and a crash before node_waiting: both close, in call orde
 
   expect(result.status, result.failure?.message).toBe("succeeded");
   const resumed = records(log).find(({ kind }) => kind === "run_resumed")!;
-  expect((resumed.record as RunResumedRecord).closedCalls).toEqual([CALL, "r/agent/1/1"]);
+  expect((resumed.record as RunResumedRecord).closedCalls).toEqual([CALL, "r/agent/2/1"]);
   expect(closers(log)).toEqual(["crashed", "crashed"]);
   expect(sentResults(m, 0)).toEqual([
     ["c1", TOOL_OUTCOME_UNKNOWN, true],
@@ -404,7 +404,7 @@ test("an answer completed before the deadline wins", async () => {
   expect(sentResults(m, 0)).toEqual([["c1", "yes", false]]);
 });
 
-const HOLD_CALL = "r/agent/1/1";
+const HOLD_CALL = "r/agent/2/1";
 
 /** A `hold` host tool whose handler always pends. */
 const holdTool = () => ({ hold: hostTool("hold", () => pending()) });
@@ -420,7 +420,7 @@ test("an ask timing out beside an open call closes at its deadline; the agent wa
   expect(wakes(log)).toEqual([[CALL]]);
   expect(closedEvents(events)).toEqual([[CALL, "timed_out"]]);
   // The closer, then a new wait on the rest: no model call.
-  expect(kinds(log).slice(-5)).toEqual(["run_waiting", "node_woken", "tool_result", "node_waiting", "run_waiting"]);
+  expect(kinds(log).slice(-6)).toEqual(["run_waiting", "node_woken", "llm_config", "tool_result", "node_waiting", "run_waiting"]);
   expect(quiet.requests).toHaveLength(0);
   expect(rewait.waits.map((w) => w.callId)).toEqual([HOLD_CALL]);
   expect(pendingCalls(log).map((call) => call.callId)).toEqual([HOLD_CALL]);
@@ -635,6 +635,6 @@ output: \${agent.output}
   );
   expect(answers).toEqual([["c2", "timed out: no answer"], ["c1", "thought"]]);
   const waits = events.flatMap((event) => (event instanceof NodeWaiting && event.nodeId === "agent" ? [event.callIds] : []));
-  expect(waits).toEqual(interrupted ? [[CALL, "r/agent/1/1"]] : [[CALL, "r/agent/1/1"], [CALL]]);
+  expect(waits).toEqual(interrupted ? [[CALL, "r/agent/2/1"]] : [[CALL, "r/agent/2/1"], [CALL]]);
   if (!interrupted) expect(sentResults(m, 2)).toEqual([["c1", "thought", false], ["c2", "timed out: no answer", true]]);
 });

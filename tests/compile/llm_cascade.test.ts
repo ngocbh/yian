@@ -1,9 +1,6 @@
 /** Cascade resolution and replay over stable paths in the static call tree. */
 
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { applyEffectiveLlmMap, resolveRunLlm } from "../../src/compile/llm_cascade.ts";
 import { type CompiledFlow, copyGraph } from "../../src/compile/model.ts";
@@ -17,13 +14,14 @@ import { runFlow } from "../../src/run.ts";
 
 import { loadConformanceFlow } from "../helpers/declarations.ts";
 import { textReply } from "../helpers/run_state_fixtures.ts";
+import { savedView } from "../helpers/views.ts";
 
-const DEFAULTS = { provider: "anthropic", model: "default-model" };
-const PROVIDER_MODELS = { openai: "openai-default", google: "google-default" };
+/** The saved connections of the tests, each named after its provider, and their default models. */
+const SAVED = savedView({ anthropic: "default-model", openai: "openai-default", google: "google-default" });
 
-/** Resolve `flow` under the host layer `host` with the test defaults and saved models. */
+/** Resolve `flow` under the host layer `host` with the test connections. */
 function cascade(flow: CompiledFlow, host: Record<string, unknown> = {}): Record<string, Record<string, unknown>> {
-  return resolveRunLlm(flow, host, { defaults: DEFAULTS, providerModels: PROVIDER_MODELS }).effective;
+  return resolveRunLlm(flow, host, { view: SAVED }).effective;
 }
 
 /** Return the compiled flow `text` loads to. */
@@ -111,7 +109,7 @@ nodes:
 output: \${a.output}
 `);
   const effective = cascade(flow);
-  expect(effective["a"]).toEqual({ provider: "openai", model: "openai-default" });
+  expect(effective["a"]).toEqual({ provider: "openai", model: "openai-default", connection: "openai" });
   expect(effective["b"]).toEqual({ provider: "anthropic", model: "claude-sonnet-4-5" });
   const cli = await compiled(`
 id: f
@@ -124,6 +122,7 @@ output: \${a.output}
   expect(cascade(cli, { provider: "anthropic", model: "claude-opus-4-8" })["a"]).toEqual({
     provider: "google",
     model: "google-default",
+    connection: "google",
   });
 });
 
@@ -171,7 +170,12 @@ output: \${a.output}
 
   const effective = cascade(flow);
 
-  expect(effective["a"]).toEqual({ provider: "anthropic", model: "default-model", anthropic: { temperature: 0.7 } });
+  expect(effective["a"]).toEqual({
+    provider: "anthropic",
+    model: "default-model",
+    connection: "anthropic",
+    anthropic: { temperature: 0.7 },
+  });
   expect(a.llmConfig).toEqual(effective["a"]!);
 });
 
@@ -185,7 +189,7 @@ nodes:
 output: \${a.output}
 `);
   cascade(flow, { anthropic: { temperature: 0.1 } });
-  expect(agentAt(flow, "a").llmConfig).toEqual({ model: "m", provider: "anthropic" });
+  expect(agentAt(flow, "a").llmConfig).toEqual({ model: "m", provider: "anthropic", connection: "anthropic" });
 });
 
 test("resolution is idempotent from the node's own layer", async () => {
@@ -278,7 +282,7 @@ output: \${c.output}
   cascade(flow, { provider: "openai", model: "x" });
   cascade(flow, { provider: "google" });
   // The second run dropped `model` (not in the new CLI layer); it did not keep it from run 1.
-  expect(agentAt(flow, "c/inner").llmConfig).toEqual({ provider: "google", model: "google-default" });
+  expect(agentAt(flow, "c/inner").llmConfig).toEqual({ provider: "google", model: "google-default", connection: "google" });
 });
 
 test("the cascade reaches loop body agents", async () => {
@@ -343,7 +347,7 @@ test("the effective map round trips static paths", async () => {
 
   expect(effective).toEqual({
     outer: { provider: "openai", model: "outer-model" },
-    "invoke/inner": { provider: "openai", model: "openai-default" },
+    "invoke/inner": { provider: "openai", model: "openai-default", connection: "openai" },
   });
   expect(effective["outer"]).not.toBe(agentAt(resolved, "outer").llmConfig!);
   expect(effective["outer"]).not.toBe(effective["invoke/inner"]!);
@@ -366,7 +370,7 @@ test("the effective map rejects missing or extra paths", async () => {
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toMatch(/missing.*invoke\/inner/);
 
-  const extra = { ...structuredClone(effective), ghost: { ...DEFAULTS } };
+  const extra = { ...structuredClone(effective), ghost: { provider: "openai", model: "m" } };
   flow = await compiled(PATH_FLOW);
   error = thrown(() => applyEffectiveLlmMap(flow, extra));
   expect(error).toBeInstanceOf(RangeError);
@@ -412,54 +416,58 @@ test("a shared child is de-aliased per parent provider", async () => {
   expect((right.nodes.get("agent") as AgentNode).llmConfig!["provider"]).toBe("anthropic");
 });
 
-test("the effective map resolves environment defaults once", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "yian-cascade-"));
-  try {
-    // The run reads YIAN_DEFAULT_MODEL once, from its one snapshot; any later read sees a new value.
-    let modelReads = 0;
-    const env: Env = (name) => {
-      if (name === "YIAN_AUTH_FILE") return join(dir, "auth.json");
-      if (name === "YIAN_DEFAULT_PROVIDER") return "ANTHROPIC";
-      if (name !== "YIAN_DEFAULT_MODEL") return undefined;
-      return ++modelReads === 1 ? "environment-model" : "later-model";
-    };
-    const seen: Record<string, unknown>[] = [];
-    const models: ModelAccess = {
-      env,
-      createModel: (config) => {
-        seen.push({ provider: config["provider"], model: config["model"] });
-        return new ScriptedModel([textReply("ok")]);
-      },
-    };
-    const loaded = await loadFlow(
-      "id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: {inherit: false}}\noutput: ${a.output}\n",
-    );
-    const result = await runFlow(loaded, {}, { env, models });
-    expect(result.status).toBe("succeeded");
-    expect(modelReads).toBe(1);
-    expect(seen).toEqual([{ provider: "anthropic", model: "environment-model" }]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("the environment's defaults are read at the run's start, for every agent", async () => {
+  // Any read after the first sees another model.
+  let modelReads = 0;
+  const vars: Record<string, string> = {
+    ANTHROPIC_API_KEY: "sk-test",
+    OPENAI_API_KEY: "sk-test",
+    YIAN_DEFAULT_CONNECTION: "env:ANTHROPIC_API_KEY",
+  };
+  const env: Env = (name) => {
+    if (name !== "YIAN_DEFAULT_MODEL") return vars[name];
+    return ++modelReads === 1 ? "environment-model" : "later-model";
+  };
+  const seen: Record<string, unknown>[] = [];
+  const models: ModelAccess = {
+    env,
+    connections: false,
+    createModel: ({ provider, model, connection }) => {
+      seen.push({ provider, model, connection });
+      vars["YIAN_DEFAULT_CONNECTION"] = "env:OPENAI_API_KEY";
+      return new ScriptedModel([textReply("ok")]);
+    },
+  };
+  const loaded = await loadFlow(`
+id: f
+name: f
+nodes:
+  a: {kind: agent, prompt: hi, llm_config: {inherit: false}}
+  b: {kind: agent, input: {a: "\${a.output}"}, prompt: "\${a}"}
+output: \${b.output}
+`);
+  expect((await runFlow(loaded, {}, { env, models })).status).toBe("succeeded");
+  const used = { provider: "anthropic", model: "environment-model", connection: "env:ANTHROPIC_API_KEY" };
+  expect(seen).toEqual([used, used]);
 });
 
 test("a replay uses the logged map after the environment changes", async () => {
   const recorded = resolveRunLlm(
     await compiled(SHARED_LEAF_FLOW),
     {},
-    { defaults: { provider: "openai", model: "recorded-model" }, providerModels: { anthropic: "recorded-anthropic" } },
+    { view: savedView({ openai: "recorded-model", anthropic: "recorded-anthropic" }) },
   ).effective;
   const replayed = await compiled(SHARED_LEAF_FLOW);
   expect(childOf(childOf(replayed, "left"), "leaf_call")).toBe(childOf(childOf(replayed, "right"), "leaf_call"));
 
-  const saved = { provider: process.env["YIAN_DEFAULT_PROVIDER"], model: process.env["YIAN_DEFAULT_MODEL"] };
-  process.env["YIAN_DEFAULT_PROVIDER"] = "anthropic";
+  const saved = { connection: process.env["YIAN_DEFAULT_CONNECTION"], model: process.env["YIAN_DEFAULT_MODEL"] };
+  process.env["YIAN_DEFAULT_CONNECTION"] = "changed";
   process.env["YIAN_DEFAULT_MODEL"] = "changed-model";
   try {
     applyEffectiveLlmMap(replayed, recorded);
   } finally {
     for (const [name, value] of [
-      ["YIAN_DEFAULT_PROVIDER", saved.provider],
+      ["YIAN_DEFAULT_CONNECTION", saved.connection],
       ["YIAN_DEFAULT_MODEL", saved.model],
     ] as const) {
       if (value === undefined) delete process.env[name];
@@ -544,7 +552,7 @@ nodes:
     llm_config: {provider: openai, model: m, openai: {temperature: '\${input.t}'}}
 output: \${chat.output}
 `);
-  const error = thrown(() => resolveRunLlm(flow, {}, { defaults: {}, runInputs: { t: Number.NaN } }));
+  const error = thrown(() => resolveRunLlm(flow, {}, { view: null, runInputs: { t: Number.NaN } }));
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toBe("node 'chat' llm_config.openai.temperature: input 't': NaN is not a yian value");
 });
@@ -597,7 +605,7 @@ nodes:
   helper: {kind: agent, prompt: go, tools: [sub], llm_config: {provider: anthropic, model: "\${pick.output}"}}
 output: \${helper.output}
 `);
-  const { effective, callTime } = resolveRunLlm(flow, {}, { defaults: DEFAULTS, providerModels: PROVIDER_MODELS });
+  const { effective, callTime } = resolveRunLlm(flow, {}, { view: SAVED });
   expect(Object.keys(callTime)).toEqual(["helper"]);
   expect(effective["helper/sub/inner"]).toEqual({ provider: "anthropic", model: "inner-model" });
 });

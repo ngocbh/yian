@@ -2,7 +2,7 @@ kind: run
 flow: |
   id: az
   name: az
-  llm_config: {provider: azure, base_url: "https://res.openai.azure.com/"}
+  llm_config: {provider: azure}
   nodes:
     agent: {kind: agent, prompt: hi, llm_config: {model: deploy-a}}
   output: ${agent.output}
@@ -17,6 +17,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: 'llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another provider''s endpoint variable (such as OPENAI_BASE_URL) in the run''s environment'
+    message: '`base_url` was removed: an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)'
   trace: []
   events: []

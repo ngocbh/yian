@@ -57,21 +57,22 @@ lists every flag.
 
 The `-cn` providers are the China-region services; their keys don't work on the international
 ones. For Google, runs, `yian run` and `yian connection add` read `GEMINI_API_KEY` when `GOOGLE_API_KEY` is
-unset, and ask for `GOOGLE_API_KEY` when neither is set. An agent's key comes from its
-provider's default saved login, else from the key variable. `yian run` asks for a missing key before the
-run starts when it can prompt, and fails early when it can't.
+unset, and ask for `GOOGLE_API_KEY` when neither is set. An agent that names no
+[connection](#connections) uses its provider's default saved login, else the key variable. `yian run`
+asks for a missing key before the run starts when it can prompt, and fails early when it can't.
 
-## Choosing a provider and model
+## Choosing a connection and model
 
-Each agent picks its provider, model and request settings field by field. A field takes the
-first value set in this order:
+Each agent picks its connection, provider, model and request settings field by field. A field takes
+the first value set in this order:
 
 1. the agent's own `llm_config:`;
 2. the enclosing flow's top-level `llm_config:`, then each parent flow's, outward;
 3. `yian run --provider/--model`, or the `llm_config` a host passes to the run;
-4. the provider: `YIAN_DEFAULT_PROVIDER`, else that of the login `YIAN_DEFAULT_CONNECTION` names, else
-   the saved default;
-5. the model: `YIAN_DEFAULT_MODEL` for the default provider only, else the provider's saved model.
+4. the connection: that of the provider (its default saved login, else its key variable), and with no
+   provider either, the one `YIAN_DEFAULT_CONNECTION` names, else the saved default;
+5. the provider: its connection's;
+6. the model: its connection's, else `YIAN_DEFAULT_MODEL`.
 
 <!-- yian-test {"replies": ["Ship it.", "Approved."]} -->
 
@@ -110,10 +111,10 @@ Approved.
   skip the flow, parent flows and CLI layers; only its own config and the defaults apply.
   `inherit:` goes only in an agent's `llm_config:`, written as `true` or `false`.
 - `--provider` and `--model` fill gaps only. They never override a value the flow sets.
-- Each field resolves on its own, except that an agent (or flow) that sets `provider:` but no
-  `model:` drops a model an outer layer chose for another provider. A model from outer layers
-  that name no provider, such as `--model` alone, is kept. With no model left, it gets its
-  provider's saved model.
+- Each field resolves on its own, except that a layer that sets `connection:` drops the provider and
+  model of the layers outside it, and one that sets another `provider:` drops their connection and
+  model. A model from outer layers that name no provider, such as `--model` alone, is kept beside a
+  `provider:`.
 - An agent that ends up with no provider or model fails the run before any node runs:
 
 ```text
@@ -123,8 +124,9 @@ Agent 'draft' has no provider or model; set llm_config.provider/model, pass --pr
 A field may also come from a value, such as `model: ${input.model}`; a value that resolves to
 null leaves the field unset. A value in a flow's `llm_config:` that an agent in a child flow
 would inherit must read the root flow's input, or the load fails; pass it to the child as an
-input instead. Every `llm_config:` is checked at load: an unknown key, an unknown
-provider or a bad setting fails there.
+input instead. A `provider:` value reaches even an agent that sets its own, since it decides which
+connection and model that agent inherits; give an agent the value comes from `inherit: false`. Every
+`llm_config:` is checked at load: an unknown key, an unknown provider or a bad setting fails there.
 
 ## Request settings
 
@@ -179,9 +181,40 @@ llm_config:
 
 ## Connections
 
-A connection is where requests go and the credentials sent with them. None of it goes in an
-`llm_config`, a flow's or a [host's](/embedding/#runflow-options): `api_key`, `organization`,
-`project` and `headers` are refused, and so is `base_url` outside Azure.
+A connection is where requests go and the credentials sent with them. `yian connection list` shows
+each one and its name: a saved login's is the one you gave it, and a key variable's is `env:` and the
+variable. An agent asks for one by its name:
+
+```yaml check=fragment
+llm_config:
+  connection: work
+```
+
+- The connection gives the provider, and its saved model unless a `model:` is set. A `provider:` beside
+  it must be its own.
+- The name may be a value, such as `connection: ${input.choice}`. A chat whose next message says which
+  one to use switches from one turn to the next, between providers too.
+- A name a flow or a run's start sets must be there as the run starts. For an agent whose `llm_config:`
+  also has a value the run gives, such as a node's output, `yian run` checks the name then, and
+  a [host's](/embedding/) run as the agent starts.
+- An agent that sets a provider and a model but no connection asks for its provider's default as it
+  first starts, not as the run does.
+- A name stands for one connection during a run: the one its first agent found. Renaming that one, or
+  giving it a new key or model, changes nothing for the run. If it is gone by a later agent's start or a
+  resume, or the name is another connection's by then, the run stops, as a
+  [host fault](/reference/#host-faults). It goes on once the connection is back.
+- The run log records each connection an agent used: its name, id, provider, endpoint, organization,
+  project and header names, never a secret.
+- Messages and the log show names, so one that looks like an API key, or is or holds a key or a header value
+  yian has, saved or in a key variable, is refused without being shown. One under 8 characters, such as a
+  local server's dummy key, is no secret. The log holds the flow's text too, so each `connection` a flow
+  writes is checked before the run starts, also where another is used. One in a def that nothing calls
+  isn't, nor is a name written inside an expression, as in `"${'work' if input.x else 'home'}"`, and a key
+  yian doesn't have can look like any other name. So never put a key where a name goes.
+
+None of a connection's settings go in an `llm_config`, a flow's or a
+[host's](/embedding/#runflow-options): `api_key`, `base_url`, `organization`, `project` and `headers`
+are refused.
 
 | Setting | How to set it |
 |---|---|
@@ -191,10 +224,12 @@ A connection is where requests go and the credentials sent with them. None of it
 
 A key goes only to its own connection's endpoint. A saved login is sent to the endpoint it was saved
 with, whatever the environment says when a flow runs (see [yian connection](/cli/#yian-connection)).
-A key from the environment is sent to its provider's endpoint variable, read when the flow runs, else
-to the provider's own endpoint. Beside a key, or the user name and password of an Ollama URL, the URL
+A key from the environment is sent to its provider's endpoint variable, read when the agent starts, else
+to the provider's own endpoint. Key and endpoint are one connection: if either changes during a run,
+the run stops. Beside a key, or the user name and password of an Ollama URL, the URL
 must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never
-crosses the network in cleartext.
+crosses the network in cleartext. A URL that holds a key yian has, as written or percent-encoded, is
+refused, as run logs show it.
 
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so
@@ -215,44 +250,48 @@ await runFlow(flow, inputs, { log, env, connections: false, llmConfig });
 
 A host that saves logins passes [a store of its own](/embedding/#pass-your-own-connections) instead.
 
-A variable that still comes from `process.env` can change which key is sent, or where.
-`AZURE_OPENAI_AD_TOKEN` wins over `AZURE_OPENAI_API_KEY` and `GOOGLE_API_KEY` over
-`GEMINI_API_KEY`, and `OPENAI_BASE_URL` and the other endpoint variables say where such a key goes.
-To hide one, set it to `""` in `own`.
+A variable that still comes from `process.env` can change which key is sent, or where:
+`GOOGLE_API_KEY` wins over `GEMINI_API_KEY`, and `OPENAI_BASE_URL` and the other endpoint variables say
+where such a key goes. To hide one, set it to `""` in `own`.
 
 Pass the same `env` and `connections` to `advance`, since the key is never recorded. Without the
-key, or with another OpenAI key or endpoint, the run stops as a
-[host fault](/reference/#host-faults) and goes on once `env` is right. For other providers another
-key or endpoint isn't noticed: the key is sent to the endpoint beside it.
+key, or with another key or endpoint, the run stops as a [host fault](/reference/#host-faults) and goes
+on once `env` is right.
+
+The log tells one key from another by an id made from it, so a short password you chose could be guessed
+from the log. Use a long random key.
 
 ### Azure and local models
 
-**Azure.** `model` is the deployment name. `base_url`, which you may leave out, says which resource
-it is on. Both may go in a flow. A deployment's name is yours, so set `api: responses` for one
-served only through the Responses API, such as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API
-version, for runs and for `yian connection add azure`:
+**Azure.** `model` is the deployment name, and the connection says which resource it is on. A
+deployment's name is yours, so set `api: responses` for one served only through the Responses API, such
+as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API version, for runs and for
+`yian connection add`. Save a connection for each resource, and name it in the flow:
+
+```sh
+yian connection add east --provider azure --endpoint https://my-east.openai.azure.com/ --model my-deployment
+```
 
 ```yaml check=fragment
 llm_config:
-  provider: azure
-  model: my-deployment
-  base_url: https://my-resource.openai.azure.com/
+  connection: east
+  model: my-other-deployment
 ```
 
-`yian connection add azure --endpoint URL --model DEPLOYMENT` saves both, and fills them for Azure
-agents that leave them unset. It checks the deployment where a run with no `api` sends it. If Chat
+`yian connection add` checks the deployment where a run with no `api` sends it. If Chat
 Completions refuses it with HTTP 400 and the Responses API answers, the login is saved, and it says
 to set `api: responses`.
 
-Without a saved login, a run sends `AZURE_OPENAI_AD_TOKEN` (a bearer token), else
-`AZURE_OPENAI_API_KEY`, to the resource in `AZURE_OPENAI_ENDPOINT`, which must be set. A `base_url`
-that names another resource is refused, so a flow can't send your key elsewhere.
+Without a saved login, a run sends `AZURE_OPENAI_API_KEY` to the resource in `AZURE_OPENAI_ENDPOINT`,
+which must be set. `AZURE_OPENAI_AD_TOKEN`, a bearer token, is sent there only for an agent that names
+it, as `connection: env:AZURE_OPENAI_AD_TOKEN`.
 
 **Local models.** Ollama takes no key and is called at `OLLAMA_BASE_URL` (default
 `http://localhost:11434`). vLLM is called at `VLLM_BASE_URL` (default `http://localhost:8000/v1`)
 and needs `VLLM_API_KEY` only when its server was started with a key. Beside that key, `VLLM_BASE_URL`
-must use `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. For a server that takes no key,
-leave the key unset. A saved login keeps the address it was saved with.
+must use `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. A server that takes no key is the
+connection `env:VLLM_BASE_URL`, which a run uses when `VLLM_API_KEY` is unset. A saved login keeps the
+address it was saved with.
 
 Some models served by vLLM, such as Mistral's and Gemma's, refuse two user messages in a row, so
 yian sends vLLM user messages in a row as one, with a blank line between them. They also refuse a

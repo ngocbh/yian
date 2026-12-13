@@ -182,6 +182,7 @@ export {
   type RunStartTool,
   runStartTools,
   type RunStatus,
+  type RunStop,
   send,
   type SendOptions,
   skillGrants,

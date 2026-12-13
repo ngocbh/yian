@@ -109,11 +109,9 @@ expect:
           triage:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           reply:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -124,7 +122,8 @@ expect:
       - value: {message: I was charged twice this month. Please refund the extra charge.}
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, triage]
-    - [node_step, triage, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"category": "billing", "priority": "high", "summary": "The customer was charged twice.", "sentiment": "negative"}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 300f6d2cd4545b65e48fb8329ab6fe99a8862f5cc101c37af719c10da7325311, response_id: null, usage: null}}]
+    - [node_step, triage, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, triage, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"category": "billing", "priority": "high", "summary": "The customer was charged twice.", "sentiment": "negative"}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 300f6d2cd4545b65e48fb8329ab6fe99a8862f5cc101c37af719c10da7325311, response_id: null, usage: null}}]
     - - pool_commit
       - triage
       - value:
@@ -132,13 +131,14 @@ expect:
           priority: high
           summary: The customer was charged twice.
           sentiment: negative
-    - [pool_commit, triage, {key: triage.new_messages, steps: [9]}]
-    - [node_succeeded, triage, {commit: 10, messages: 11}]
+    - [pool_commit, triage, {key: triage.new_messages, steps: [10]}]
+    - [node_succeeded, triage, {commit: 11, messages: 12}]
     - [node_started, reply]
-    - [node_step, reply, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Sorry about the double charge; we are refunding it now., type: text}], role: assistant}, purpose: chat, request_sha256: 8c90d9ed620e539a661efead6c09141d83fb8e8f09c71fd548cec8d9af31739b, response_id: null, usage: null}}]
+    - [node_step, reply, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, reply, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Sorry about the double charge; we are refunding it now., type: text}], role: assistant}, purpose: chat, request_sha256: 8c90d9ed620e539a661efead6c09141d83fb8e8f09c71fd548cec8d9af31739b, response_id: null, usage: null}}]
     - [pool_commit, reply, {value: Sorry about the double charge; we are refunding it now.}]
-    - [pool_commit, reply, {key: reply.new_messages, steps: [14]}]
-    - [node_succeeded, reply, {commit: 15, messages: 16}]
+    - [pool_commit, reply, {key: reply.new_messages, steps: [16]}]
+    - [node_succeeded, reply, {commit: 17, messages: 18}]
     - [node_started, __end__]
     - - pool_commit
       - __end__
@@ -149,4 +149,4 @@ expect:
             summary: The customer was charged twice.
             sentiment: negative
           draft_reply: Sorry about the double charge; we are refunding it now.
-    - [node_succeeded, __end__, {commit: 19}]
+    - [node_succeeded, __end__, {commit: 21}]

@@ -138,8 +138,8 @@ function hostTools(log: string, starts: Start[]) {
 }
 
 /** The call id of the first reply's call `index`. */
-// With the MCP server granted, the listing of its tools and the agent's offer are its first two steps.
-const heldId = (index: number, mcp = false) => `r/reply/${mcp ? 3 : 1}/${index}`;
+// The start's config comes first and, with the MCP server granted, the listing of its tools and the agent's offer.
+const heldId = (index: number, mcp = false) => `r/reply/${mcp ? 4 : 2}/${index}`;
 
 /** The steps node `reply` recorded in the log at `log`; none before the log exists. */
 const stepsOf = (log: string) =>
@@ -408,9 +408,9 @@ test("a release and an interrupt in flight skip the call; across a crash at its 
     const uncut = await life([[name, "h"]], { when: "flight", interruptAt: "hold" });
     const skipAt = recordWhere(uncut.log, (step) => step?.["closed"] === "skipped");
     expect(readRunLog(uncut.log)[skipAt - 1]!.kind, name).toBe("interrupted");
-    // The resume writes run_resumed and node_started, then its own skip, cut too: the next start
+    // The resume writes run_resumed, node_started and its config, then its own skip, cut too: the next start
     // finds every evaluation after the release began with the interrupt pending.
-    for (const cuts of [[], [skipAt], [skipAt, skipAt + 2]]) {
+    for (const cuts of [[], [skipAt], [skipAt, skipAt + 3]]) {
       const cut = await life([[name, "h"]], { when: "flight", interruptAt: "hold", cuts });
       expect(cut.starts, `${name}, cut at ${cuts}`).toEqual([]);
       expect(stepsOf(cut.log).filter((step) => step["kind"] === "tool_result").map((step) => step["closed"]), `${name}, cut at ${cuts}`).toEqual(["skipped"]);
@@ -432,7 +432,7 @@ test.each(["keep", "once"])(
       const starts: Start[] = [];
       const options = (replies: Response[]) =>
         gated({ env, log, runId: "r", tools: hostTools(log, starts), models: serving(new ScriptedModel(replies, CONFIG)) }, () => pending());
-      await crashAfter(11, () => runFlow(flow, {}, options([callReply([name, { q: "h" }, "c0"])])));
+      await crashAfter(12, () => runFlow(flow, {}, options([callReply([name, { q: "h" }, "c0"])])));
       expect((readRunLog(log).at(-1)!.record as NodeStepRecord).step["held"]).toBe(true);
       if (order === "release first") await release(log, heldId(0), { env });
       // The interrupt names the agent a crash left in flight and closes its hold, as a live one does.
@@ -445,20 +445,24 @@ test.each(["keep", "once"])(
     };
     for (const order of ["release first", "interrupt first"] as const) {
       const whole = await down(order, []);
-      // The resume writes run_resumed, node_started, then the call's closer at `skip` (skipped once
-      // released, else the hold the interrupt closed) and the honor. The cuts after the honor are an
+      // The resume writes run_resumed, node_started, its config, then the call's closer at `skip` (skipped
+      // once released, else the hold the interrupt closed) and the honor. The cuts after the honor are an
       // honored interrupt's, which the interrupt tests sweep.
       const closed = order === "release first" ? "skipped" : "interrupted";
       const records = readRunLog(whole.log);
       const skip = records.findIndex(({ record }) => record instanceof NodeStepRecord && record.step["closed"] === closed);
-      expect([records[skip - 1]!.kind, (records[skip + 1]!.record as NodeStepRecord).step["kind"]], order).toEqual(["node_started", "interrupted"]);
+      expect([records[skip - 2]!.kind, (records[skip + 1]!.record as NodeStepRecord).step["kind"]], order).toEqual(["node_started", "interrupted"]);
       const lives = [
         ...Array.from({ length: skip + 3 - whole.delivered }, (_, at) => [whole.delivered + at]),
-        // A cut at the start, then at the next resume's start, or its skip.
+        // A cut at the start, then at the next resume's start, its config or its skip.
+        [skip - 2, skip],
+        [skip - 2, skip + 1],
+        [skip - 2, skip + 2],
+        // A cut at the config, then at the next resume's, or its skip.
         [skip - 1, skip + 1],
         [skip - 1, skip + 2],
         // A cut at the skip, then at the next resume's.
-        [skip, skip + 2],
+        [skip, skip + 3],
       ];
       for (const cuts of lives) {
         const { log, starts } = await down(order, cuts);
@@ -566,19 +570,20 @@ test.each(["a crash", "a stop"])(
   "two holds of a group released at different times: %s before the first runs, then a crash at its closer, never loses the second",
   async (how) => {
     // [once h1, once h2], held together. h1 is released, and its first evaluation is cut by a crash
-    // as it ran, or stopped before it started; h2 is released meanwhile. The next start closes h1
+    // as it ran, or stopped once it had its model, before it started; h2 is released meanwhile. The next start closes h1
     // crashed and runs h2 fresh, and a crash lands on h1's closer.
     const log = freshLog();
     const starts: Start[] = [];
     const replies = [callReply(["once", { q: "h1" }, "c0"], ["once", { q: "h2" }, "c1"]), textReply("done")];
     const stop = new AbortController();
-    const onEvent = (event: RunEvent) => void (how === "a stop" && event instanceof NodeWoken && stop.abort(new Error("office shutting down")));
+    const shutDown = (_log: RunLog, record: RunRecord) =>
+      void (record instanceof NodeStepRecord && record.step["kind"] === "llm_config" && stop.abort(new Error("office shutting down")));
     const options = (extra = {}) =>
       gated({ env, log, runId: "r", tools: hostTools(log, starts), models: serving(new ScriptedModel(replies.slice(modelCalls(log)), CONFIG)), ...extra }, () => pending());
     expect((await runFlow(await flowOf(), {}, options())).status).toBe("waiting");
     await release(log, heldId(0), { env });
     if (how === "a crash") await cutAtResult("c0", () => advance(options()));
-    else expect(await rejected(advance(options({ signal: stop.signal, onEvent })))).toBe(stop.signal.reason);
+    else expect(await withAppendHook(shutDown, () => rejected(advance(options({ signal: stop.signal }))))).toBe(stop.signal.reason);
     await release(log, heldId(1), { env });
     await cutAtResult("c0", () => advance(options()));
     expect((await advance(options())).status).toBe("succeeded");

@@ -226,7 +226,7 @@ export const UNREACHABLE = withChat(
 );
 
 /** The handle of the one call of `chat`'s first reply, in `ranToEnd`'s run. */
-export const CALL = "r/chat/1/0";
+export const CALL = "r/chat/2/0";
 
 /** When `ranToEnd`'s runs start: 2026-10-20 at 14:00 UTC. */
 const RAN_AT = Date.UTC(2026, 9, 20, 14, 0);

@@ -227,8 +227,9 @@ await runFlow(flow, { cases }, { log, env, connections });
 - `null` and `undefined` are a `TypeError`, so a host that looks up a store and finds none doesn't
   run on the user's. To use the user's, leave `connections` out.
 - A path with no file is an empty store: a mistyped one runs on the keys in `env`.
-- The log doesn't hold your store, so pass it to `advance` again. The run finds its logins there by
-  their ids, wherever the file is now.
+- The log doesn't hold your store, only that you gave one, so pass it to `advance` again: without it,
+  an unfinished run is refused with a `RangeError` and its log is left as it was. The run finds its logins
+  there by their ids, wherever the file is now.
 - Pass it to `defaultEmbed(env, { connections })` too. A run given `connections` refuses a memory
   whose `defaultEmbed` was made without them. An embed function of your own isn't checked.
 - [`ChildFlows`](#child-flows) requires `connections`, for every child. For the user's store, pass
@@ -417,8 +418,8 @@ such as which run started which, are your host's to keep.
 model settings. Pass again what the log doesn't hold: `tools`, `skills`, `context`,
 `completesCalls`, `beforeToolCall`, the memories (`memory: { lessons: instance }`, for any
 unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` and `connections` its keys and
-logins come from: without the one an agent uses, the run can fail for good (see
-[Keys from a host](/models/#keys-from-a-host)).
+logins come from: without the one an agent uses, the run stops until you pass it (see
+[Host faults](/reference/#host-faults)).
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one
@@ -460,7 +461,7 @@ await runFlow(flow, { qty: 3, price: 2.5 }, { tools: { quote }, onEvent });
 | `Interrupted` | An `interrupt` stops agents |
 | `InboxSent` | A `send` reached the run: `inbox`, `seq` and `by` |
 | `NodeAttemptResumed` | A resume runs a crashed node again |
-| `ModelCallStarted`, `ModelCallFinished`, `ToolCallStarted`, `ToolCallFinished`, `ReplayDegraded` | Inside an agent; not in the log |
+| `ModelCallStarted`, `ModelCallFinished`, `ToolCallStarted`, `ToolCallFinished`, `ReplayDegraded` | Inside an agent; not in the log. The model calls' `connection` is the `{name, id}` of the [connection](/models/#connections) used, or `null` for your own models |
 
 An agent's [flow call](/agents/#flows-as-tools) runs the flow's nodes under its scope, as
 `helper/shout#0/loud`. Its `NodeExpanded` names the agent, which keeps running, the call
@@ -1629,7 +1630,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 
 | Call | Gives |
 |---|---|
-| `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
+| `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `stop` (why a `stopped` run stopped: its `reason`, and the `connection` and `code` of a [connection's fault](/reference/#host-faults), else `null`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
 | `backgroundCalls(log)` | The run's background calls a host must still mind, and whether each owner's lease is held (see [Background calls' lifetime](#background-calls-lifetime)) |
 | `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them |
 | `loadRecordedFlow(log)` | The flow the log recorded |
@@ -1675,8 +1676,8 @@ yian records all that `skill`, `tool`, `offer` and `steps` need, so a log withou
 damaged. More reasons may come, so show one you don't know as it is.
 
 `request` is the request before yian writes it for the provider, so the model may have read less than
-it lists. `reasoning` parts go only to a provider
-[that takes them back](/agents/#thinking-in-a-history), and an image may have gone as a
+it lists. `reasoning` parts go only to the connection they came from, and
+[not to every provider](/agents/#thinking-in-a-history), and an image may have gone as a
 [short note](/agents/#a-list-prompt). The view marks neither.
 
 `nodeView(log, nodeId, attempt, { env, codeRoot })` reads one attempt of a node of any kind,

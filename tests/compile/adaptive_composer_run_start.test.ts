@@ -46,11 +46,11 @@ nodes:
 output: \${w.output}
 `;
 
-/** Replay `text`'s resolved map with a base_url added at `path`; return the error message. */
-async function replayWithBaseUrl(text: string, path: string): Promise<string> {
+/** Replay `text`'s resolved map without the model at `path`; return the error message. */
+async function replayWithoutModel(text: string, path: string): Promise<string> {
   const flow = (await loadFlow(text)).compiled;
-  const effective = resolveRunLlm(copyGraph(flow), {}, { defaults: { provider: "openai", model: "m" } }).effective;
-  effective[path]!["base_url"] = "https://x.example.com/v1";
+  const effective = resolveRunLlm(copyGraph(flow), { provider: "openai", model: "m" }, { view: null }).effective;
+  delete effective[path]!["model"];
   try {
     applyEffectiveLlmMap(copyGraph(flow), effective);
   } catch (error) {
@@ -61,10 +61,10 @@ async function replayWithBaseUrl(text: string, path: string): Promise<string> {
 }
 
 test("a replayed map error names the gate", async () => {
-  const gate = await replayWithBaseUrl(GATE_FLOW, "ask__compose");
-  expect(gate).toStartWith(`effective LLM config for ${LLM_SITE} has a base_url; only provider azure takes one`);
-  const agent = await replayWithBaseUrl(AGENT_FLOW, "w");
-  expect(agent).toStartWith("effective LLM config for 'w' has a base_url");
+  const gate = await replayWithoutModel(GATE_FLOW, "ask__compose");
+  expect(gate).toStartWith(`effective LLM config for ${LLM_SITE} lacks concrete fields`);
+  const agent = await replayWithoutModel(AGENT_FLOW, "w");
+  expect(agent).toStartWith("effective LLM config for 'w' lacks concrete fields");
 });
 
 test("a resumed record names the gate by its static label", async () => {
@@ -102,20 +102,26 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 /** The run's ask handler, declaring the gate's context input `proj`; never reached. */
 const ASK_TOOL = { handler: () => "unused", inputs: { proj: { type: "string" } } };
 
+// A key, and no endpoint to send it to.
+const env = hostEnv(dir, { AZURE_OPENAI_API_KEY: "private-key" });
+
 /** The message of the `RangeError` running `text` on `inputs` rejects with. */
 async function runStartError(text: string, inputs: Record<string, unknown>): Promise<string> {
-  const error = await rejected(runFlow(await loadFlow(text), inputs, { env: hostEnv(dir), tools: { ask: ASK_TOOL } }));
+  const error = await rejected(runFlow(await loadFlow(text), inputs, { env, tools: { ask: ASK_TOOL } }));
   expect(error).toBeInstanceOf(RangeError);
   return (error as RangeError).message;
 }
 
+const REFUSED =
+  "The environment connection env:AZURE_OPENAI_API_KEY can't be used: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint";
+
 test("a run start error names the gate", async () => {
   const message = await runStartError(GATE_FLOW.replace(OPENAI, AZURE), { proj: "x" });
-  expect(message).toStartWith(`${LLM_SITE}: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint`);
+  expect(message).toStartWith(`${LLM_SITE}: ${REFUSED}`);
   expect(message).not.toContain("ask__compose");
 });
 
 test("a plain agent run start error is unchanged", async () => {
   const message = await runStartError(AGENT_FLOW.replace(OPENAI, AZURE), {});
-  expect(message).toStartWith("Agent 'w': set AZURE_OPENAI_ENDPOINT");
+  expect(message).toStartWith(`Agent 'w': ${REFUSED}`);
 });

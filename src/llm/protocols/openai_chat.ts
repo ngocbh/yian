@@ -177,6 +177,8 @@ export interface OpenAIChatOptions {
   model: string;
   /** The route's provider name, for error messages and replay records. */
   provider: string;
+  /** A non-secret account id, for replay records. */
+  account?: string | null;
   /** The route's request rules; defaults to `chatOptions(provider, model)`. */
   options?: ChatOptions;
   /** The provider block, merged into every body after yian's fields; copied. */
@@ -197,6 +199,8 @@ export class OpenAIChat implements SseProtocol {
   readonly model: string;
   /** The route's provider name. */
   readonly provider: string;
+  /** The account id for replay records, or `null`. */
+  readonly account: string | null;
   /** The route's request rules. */
   readonly options: ChatOptions;
   // Copied so later changes to the caller's block cannot change future bodies.
@@ -207,9 +211,10 @@ export class OpenAIChat implements SseProtocol {
   constructor(options: OpenAIChatOptions) {
     this.model = options.model;
     this.provider = options.provider;
+    this.account = options.account ?? null;
     this.options = options.options ?? chatOptions(this.provider, this.model);
     this.#block = options.block ? copyJson(options.block) : null;
-    this.#key = { protocol: PROTOCOL, provider: this.provider, model: this.model };
+    this.#key = { protocol: PROTOCOL, provider: this.provider, model: this.model, account: this.account };
     this.#onReplayDegraded = options.onReplayDegraded ?? null;
   }
 

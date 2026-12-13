@@ -4,9 +4,15 @@ import { current } from "../../defaults.ts";
 import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
-import { ENV_CONNECTION_VARIABLES, OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
-import { isProvider, SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
-import { validateHeaderName, validateHeaders, validateOrganization } from "../connection_settings.ts";
+import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
+import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
+import {
+  checkRequestedName,
+  checkSavedName,
+  validateHeaderName,
+  validateHeaders,
+  validateOrganization,
+} from "../connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
 
 /**
@@ -268,62 +274,28 @@ function checkSettings(
   }
 }
 
-// A saved connection's name; `env:` names are the environment's key connections.
-const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 // A saved connection's id: random, minted when it is added.
 const CONNECTION_ID = /^c_[0-9a-f]{32}$/;
 
-/**
- * Return `name` if it can name a saved connection: 1 to 32 lowercase letters, digits and hyphens,
- * starting and ending with a letter or digit. Throws `RangeError` otherwise, never echoing the
- * name; one starting with `env:`, the environment's key connections, gets its own message.
- */
-export function checkConnectionName(name: unknown): string {
-  if (typeof name === "string" && CONNECTION_NAME.test(name)) return name;
-  if (typeof name === "string" && name.startsWith("env:")) {
-    throw new YianRangeError("Connection names starting with env: are reserved for environment keys");
-  }
-  throw new YianRangeError(
-    "A connection name has 1 to 32 lowercase letters, digits and hyphens, and starts and ends with a letter or digit",
-  );
-}
+/** The codes of a connection fault: the connection a run uses is gone, or is another one now. */
+export const CONNECTION_FAULT_CODES = Object.freeze([
+  "provider.connection_missing",
+  "provider.connection_changed",
+] as const);
 
-// The variables an `env:` connection can name.
-const ENV_VARIABLES: ReadonlySet<string> = new Set(ENV_CONNECTION_VARIABLES.map((each) => each.variable));
+/** One of `CONNECTION_FAULT_CODES`. */
+export type ConnectionFaultCode = (typeof CONNECTION_FAULT_CODES)[number];
 
-/**
- * Return `name` if a run can request a connection by it: a saved connection's name
- * (`checkConnectionName`), or `env:` and a variable an environment connection is read from
- * (`ENV_CONNECTION_VARIABLES`). Throws `RangeError` otherwise, never echoing the name.
- */
-export function checkRequestedName(name: unknown): string {
-  if (typeof name === "string" && name.startsWith("env:")) {
-    if (ENV_VARIABLES.has(name.slice("env:".length))) return name;
-    throw new YianRangeError(
-      "An env: connection names a provider key variable, AZURE_OPENAI_AD_TOKEN, OLLAMA_BASE_URL or VLLM_BASE_URL",
-    );
-  }
-  return checkConnectionName(name);
-}
-
-/** The code of a connection fault: the connection a run uses is gone, or is another one now. */
-export type ConnectionFaultCode = "provider.connection_missing" | "provider.connection_changed";
-
-/**
- * The message of a fault of `code` on the requested name `connection`, of `provider` when known: what
- * happened, and the two fixes.
- */
-function faultMessage(code: ConnectionFaultCode, connection: string, provider: string | null): string {
-  // Written as the object key a host would type.
-  const key = /^[a-z_$][a-z0-9_$]*$/.test(connection) ? connection : JSON.stringify(connection);
-  const rebind = `rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
-  if (code === "provider.connection_changed") {
-    return `connection '${connection}' this run uses changed since the run bound it; restore it, or ${rebind}`;
-  }
-  const restore = connection.startsWith("env:")
-    ? `set ${connection.slice("env:".length)} again`
-    : `add it back with \`yian connection add ${connection} --provider ${isProvider(provider) ? provider : "<provider>"}\``;
-  return `connection '${connection}' this run uses is gone; ${restore}, or ${rebind}`;
+/** The message of a fault of `code` on the name `connection` that a run bound: what happened, and what helps. */
+function faultMessage(code: ConnectionFaultCode, connection: string): string {
+  const what = code === "provider.connection_changed" ? "changed since the run bound it" : "is gone";
+  const variable = connection.startsWith("env:") ? connection.slice("env:".length) : null;
+  // A keyless server's variable is its endpoint.
+  const values = variable?.endsWith("_BASE_URL") ? "as it was" : "and its endpoint as they were";
+  const fix = variable !== null
+    ? `set ${variable} ${values}`
+    : "put back the login file that held it (a login added again is another connection)";
+  return `connection '${connection}' this run uses ${what}; ${fix}, or start a new run`;
 }
 
 /**
@@ -331,10 +303,10 @@ function faultMessage(code: ConnectionFaultCode, connection: string, provider: s
  * out.
  *
  * It is a host fault, not a failure: the run stays resumable, and goes on once the host restores
- * the connection, or rebinds the run's name for it to another one. `connection` is the name the
- * run requested it by; `provider` the faulted start's provider, when known; `recordedId` the id
- * the run bound, if any; `currentId` the id the name has now, if any. `message` defaults to one that
- * names the connection and both fixes; like any given, it never holds a path or a secret. Throws
+ * the connection. `connection` is the name the run requested it by; `provider` the faulted start's
+ * provider, when known; `recordedId` the id the run bound, if any; `currentId` the id the name has
+ * now, if any. `message` defaults to one for a name the run bound, which says what puts that connection
+ * back; like any given, it never holds a path or a secret. Throws
  * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
  * (`checkRequestedName`), so a value pasted by mistake never shows.
  */
@@ -355,13 +327,11 @@ export class ConnectionFault extends AuthError {
     message?: string;
   }) {
     const { code, connection, provider = null, recordedId = null, currentId = null } = fields;
-    if (code !== "provider.connection_missing" && code !== "provider.connection_changed") {
-      throw new YianRangeError(
-        "A connection fault's code is provider.connection_missing or provider.connection_changed",
-      );
+    if (!(CONNECTION_FAULT_CODES as readonly string[]).includes(code)) {
+      throw new YianRangeError(`A connection fault's code is ${CONNECTION_FAULT_CODES.join(" or ")}`);
     }
     checkRequestedName(connection);
-    super(fields.message ?? faultMessage(code, connection, provider));
+    super(fields.message ?? faultMessage(code, connection));
     this.code = code;
     this.connection = connection;
     this.provider = provider;
@@ -416,7 +386,7 @@ export class SavedConnection {
       throw new AuthError("Invalid connection");
     }
     try {
-      this.name = checkConnectionName(fields.name);
+      this.name = checkSavedName(fields.name);
       // The endpoint shows in `read()` and the log, so it carries no userinfo, query or fragment.
       this.endpoint = validateEndpoint(endpoint, { plainHttp: method === "none" });
       // A subscription's tokens are ChatGPT's, so they never go anywhere else.

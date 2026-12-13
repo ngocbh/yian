@@ -31,10 +31,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-x
           provider: openai
       num_workers: 0

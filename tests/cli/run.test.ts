@@ -2131,6 +2131,26 @@ describe("status", () => {
     );
   });
 
+  test("a stopped run says why: a signal, or the connection that is gone", async () => {
+    const log = await crashedLog();
+    const records = readFileSync(log, "utf8");
+    const last = JSON.parse(records.trimEnd().split("\n").at(-1)!);
+    const fault = { name: "team", code: "provider.connection_missing", provider: "openai", node_id: "echo" };
+    for (const [reason, connection, said, stop] of [
+      ["signal", null, "signal", { reason: "signal", connection: null, code: null }],
+      ["connection", fault, "connection team (provider.connection_missing)", { reason: "connection", connection: "team", code: fault.code }],
+    ] as const) {
+      const payload = { reason, message: "m", node_ids: ["echo"], ...(connection !== null && { connection }) };
+      writeFileSync(log, `${records}${JSON.stringify({ ...last, seq: last.seq + 1, kind: "run_stopped", payload })}\n`);
+      const text = testIo();
+      expect([await main(["status", log], text.io), text.stderr()]).toEqual([0, ""]);
+      expect(text.stdout()).toStartWith(`status: stopped\nstopped by: ${said}\nin flight: echo\n`);
+      const json = testIo();
+      expect(await main(["status", "--json", log], json.io)).toBe(0);
+      expect(JSON.parse(json.stdout())).toMatchObject({ status: "stopped", stop });
+    }
+  });
+
   test("yian run indexes only its own run; the next status reads the rest", async () => {
     const runs = join(tmp, "home", ".yian", "runs");
     const damaged = join(runs, "damaged");
@@ -2237,7 +2257,7 @@ describe("status", () => {
     const { io, stdout, stderr } = testIo();
     expect(await main(["status", log, "--json"], io)).toBe(0);
     expect(stdout()).toBe(
-      '{"format":"yian.cli.v1","crashed_attempts":{},"in_flight":[],"ready":false,"status":"succeeded","unread":[],"wake_at":null}\n',
+      '{"format":"yian.cli.v1","crashed_attempts":{},"in_flight":[],"ready":false,"status":"succeeded","stop":null,"unread":[],"wake_at":null}\n',
     );
     expect(stderr()).toBe("");
   });
@@ -2248,7 +2268,7 @@ describe("status", () => {
     const { io, stdout } = testIo();
     expect(await main(["status", log, "--json"], io)).toBe(0);
     expect(stdout()).toBe(
-      '{"format":"yian.cli.v1","crashed_attempts":{"echo":1},"in_flight":["echo"],"ready":false,"status":"crashed","unread":[],"wake_at":null}\n',
+      '{"format":"yian.cli.v1","crashed_attempts":{"echo":1},"in_flight":["echo"],"ready":false,"status":"crashed","stop":null,"unread":[],"wake_at":null}\n',
     );
     // It never appends.
     expect(readFileSync(log, "utf8")).toBe(before);
@@ -2312,7 +2332,7 @@ describe("status", () => {
     const json = testIo();
     expect(await main(["status", log, "--json"], json.io)).toBe(0);
     expect(json.stdout()).toBe(
-      '{"format":"yian.cli.v1","crashed_attempts":{},"in_flight":[],"ready":false,"status":"unstarted","unread":[],"wake_at":null}\n',
+      '{"format":"yian.cli.v1","crashed_attempts":{},"in_flight":[],"ready":false,"status":"unstarted","stop":null,"unread":[],"wake_at":null}\n',
     );
     const schema = JSON.parse(readFileSync(fileURLToPath(new URL("../conformance/schema/cli.schema.json", import.meta.url)), "utf8")) as Schema;
     const statusDocument = (schema["$defs"] as Record<string, Schema>)["status_document"]!;
@@ -2356,6 +2376,7 @@ describe("status", () => {
         crashed_attempts: {},
         ready: false,
         wake_at: null,
+        stop: null,
         unread: [],
       });
     } finally {

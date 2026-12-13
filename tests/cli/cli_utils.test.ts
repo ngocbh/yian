@@ -196,15 +196,15 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
   const helloAgent = () =>
     loadFlow(caseText("load-core/seed_00_hello_agent").text, { env: base });
 
-  /** Each distinct agent connection as `[provider, source]`. */
-  async function connectionSources(cliCfg: Record<string, string>): Promise<[string, unknown][]> {
+  /** Each connection the agent requests as `[provider, the name requested, whether it is there]`. */
+  async function connectionsOf(cliCfg: Record<string, string>): Promise<[string, string | null, boolean][]> {
     const connections = agentConnections(await helloAgent(), cliCfg, { env: base });
-    return connections.map(([provider, connection]) => [provider, connection?.source]);
+    return connections.map(({ provider, name, connection }) => [provider, name, connection !== null]);
   }
 
-  /** Set a default provider and model. */
+  /** Set a default connection and model. */
   function conftestDefaults(): void {
-    vars.set("YIAN_DEFAULT_PROVIDER", "openai");
+    vars.set("YIAN_DEFAULT_CONNECTION", "env:OPENAI_API_KEY");
     vars.set("YIAN_DEFAULT_MODEL", "gpt-5.5");
   }
 
@@ -215,21 +215,48 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
     expect(error.message).toMatch(/^Agent 'note' has no provider or model; .*--provider\/--model/);
   });
 
-  test("use the environment then the saved provider", async () => {
-    vars.set("YIAN_DEFAULT_PROVIDER", "anthropic");
+  test("use the environment then the saved default", async () => {
+    vars.set("YIAN_DEFAULT_CONNECTION", "env:ANTHROPIC_API_KEY");
     vars.set("YIAN_DEFAULT_MODEL", "env-model");
-    expect(await connectionSources({})).toEqual([["anthropic", "environment"]]);
-    vars.delete("YIAN_DEFAULT_PROVIDER");
+    vars.set("ANTHROPIC_API_KEY", "sk-present");
+    expect(await connectionsOf({})).toEqual([["anthropic", "env:ANTHROPIC_API_KEY", true]]);
+    vars.delete("YIAN_DEFAULT_CONNECTION");
     vars.delete("YIAN_DEFAULT_MODEL");
     await seedLogin(base, { provider: "xai", key: "key", model: "saved-model" });
-    expect(await connectionSources({})).toEqual([["xai", "store"]]);
+    expect(await connectionsOf({})).toEqual([["xai", "xai", true]]);
   });
 
   test("the CLI layer fills the gap", async () => {
-    conftestDefaults();
+    vars.set("YIAN_DEFAULT_MODEL", "gpt-5.5");
     vars.set("OPENAI_API_KEY", "sk-present");
     // The agent sets no provider, so the CLI layer fills it.
-    expect(await connectionSources({ provider: "openai" })).toEqual([["openai", "environment"]]);
+    expect(await connectionsOf({ provider: "openai" })).toEqual([["openai", "env:OPENAI_API_KEY", true]]);
+    // A provider with no connection at all requests none yet: its key is asked for.
+    expect(await connectionsOf({ provider: "xai", model: "m" })).toEqual([["xai", null, false]]);
+  });
+
+  /** An agent whose model is known only when it runs, so a run's start leaves its connection to it. */
+  const lateAgent = () =>
+    loadFlow(
+      "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'm'\"}\n" +
+        "  a: {kind: agent, prompt: hi, llm_config: {model: '${pick.output}'}}\noutput: ${a.output}\n",
+      { env: base },
+    );
+
+  test("a default connection that is missing is said to be the default", async () => {
+    vars.set("YIAN_DEFAULT_CONNECTION", "team");
+    const flow = await lateAgent();
+    const error = thrown(() => agentConnections(flow, {}, { env: base }));
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "team" });
+    expect(error.message).toStartWith("the default connection 'team' is missing");
+  });
+
+  test("no key is asked for an agent whose provider isn't known before it runs", async () => {
+    const flow = await lateAgent();
+    expect(agentConnections(flow, {}, { env: base })).toEqual([]);
+    const terminal = fakeTerminal("typed");
+    await ensureProviderKeys(flow, {}, {}, { env: new CommandEnv(base), terminal });
+    expect(terminal.prompts).toEqual([]);
   });
 
   test("ensureProviderKeys passes when the key is present", async () => {
@@ -239,10 +266,9 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
   });
 
   test("ensureProviderKeys throws when the key is missing", async () => {
-    conftestDefaults();
     const flow = await helloAgent();
     const context = { env: new CommandEnv(base), terminal: null };
-    const error = await rejection(ensureProviderKeys(flow, {}, {}, context));
+    const error = await rejection(ensureProviderKeys(flow, { provider: "openai", model: "gpt-5.5" }, {}, context));
     expect(error).toBeInstanceOf(MissingKeyError);
     expect(error.message).toContain("OPENAI_API_KEY");
   });

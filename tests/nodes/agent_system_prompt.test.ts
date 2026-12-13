@@ -199,10 +199,10 @@ output: \${after.output}
 `;
 const INPUTS = { name: "Ada", title: "CTO", message: "How are we doing?" };
 // The records before `reply`'s output and before `after`'s: the run start (RunStarted and four
-// commits), START's start, commit and success, then each agent's start (and `reply`'s commit and
-// success before `after`'s start).
-const BEFORE_REPLY_SUCCESS = 9;
-const BEFORE_AFTER_SUCCESS = 12;
+// commits), START's start, commit and success, then each agent's start and config (and `reply`'s
+// commit and success before `after`'s start).
+const BEFORE_REPLY_SUCCESS = 10;
+const BEFORE_AFTER_SUCCESS = 14;
 
 /** Load the chat flow with `template` as `reply`'s system prompt. */
 function chatFlow(template: string = TEMPLATE) {

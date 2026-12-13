@@ -51,7 +51,7 @@ test("a stop during a failing model call stops the node", async () => {
 
 test("a stop during a failing structured call stops the node", async () => {
   const stop = new AbortController();
-  const node = new AgentNode("writer", { prompt: "hi", llmConfig: PROMPTED, retries: 2 });
+  const node = new AgentNode("writer", { prompt: "hi", llmConfig: { provider: "vllm", model: "m" }, retries: 2 });
   node.outputContract = new ValueContract(Type.scalar(ValueKind.INTEGER));
   const model = failing(new Error("provider boom"), () => stop.abort(new Error("stopped")), PROMPTED);
   expect(await rejected(evaluate(model, { node, signal: stop.signal }))).toBe(stop.signal.reason);

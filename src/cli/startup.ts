@@ -12,7 +12,7 @@ import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync } from "node
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { knownCallTimeBaseUrls, knownCallTimeProviders } from "../compile/llm_cascade.ts";
+import { knownCallTimeRequests } from "../compile/llm_cascade.ts";
 import { copyGraph } from "../compile/model.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
@@ -21,9 +21,15 @@ import { hostFills } from "../compose/host_layer.ts";
 import { isPlainId, PLAIN_ID_RULE } from "../compose/template.ts";
 import { current, type Env, withEnv } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
-import { AuthError, type ConnectionStore } from "../llm_clients/auth/index.ts";
-import { isProvider } from "../llm_clients/config.ts";
-import { type Connection, connectionCredentials, connectionSnapshot, usedVariable } from "../llm_clients/connection.ts";
+import { AuthError, ConnectionFault, ConnectionStore } from "../llm_clients/auth/index.ts";
+import {
+  absentConnection,
+  type Connection,
+  connectionCredentials,
+  connectionRecord,
+  defaultsView,
+  resolveRequested,
+} from "../llm_clients/connection.ts";
 import { coerceInputs } from "../nodes/binding.ts";
 import {
   homeDir,
@@ -379,53 +385,60 @@ export function defaultRunsDir(env: Env): string {
 }
 
 /**
- * @internal Return the distinct provider and connection of every agent in `flow`, as a fresh run
- * would bind them.
+ * The connection an agent requests (`agentConnections`): its name and what it is, both `null` when its
+ * provider has none at all.
+ */
+export interface AgentConnection {
+  readonly provider: string;
+  readonly name: string | null;
+  readonly connection: Connection | null;
+}
+
+/**
+ * @internal Return the distinct connections the agents of `flow` request, as a run started now resolves them.
  *
- * Snapshots the provider and model defaults and the connections once, resolves the `llm_config`
- * cascade as a fresh run would (`cliCfg` its outermost gap-fill layer, values read from `inputs`)
- * on a throwaway copy of the compiled flow, and binds each agent's connection as a fresh run would.
- * An agent whose config resolves only when it runs counts when its provider is already known, an
- * Azure one with the `base_url` its layers set; otherwise its key is checked at its model call.
+ * Takes one view of the connections and the defaults, and resolves the `llm_config` cascade as a run's
+ * start does (`cliCfg` its outermost gap-fill layer, values read from `inputs`) on a throwaway copy of the
+ * compiled flow. An agent whose config resolves only when it runs counts when no value can change what it
+ * requests (`knownCallTimeRequests`); another's key is checked at its model call.
  *
  * @param cliCfg The `--provider`/`--model` layer, possibly empty.
  * @param options.inputs The run's supplied inputs, before coercion; absent supplies none.
- * @param options.store The run's saved connections, as `connectionSnapshot`'s.
- * @returns The distinct `[provider, connection]` pairs in first-seen order, the connection `null`
- *   for a provider without one (`ollama`).
+ * @param options.store The run's saved connections; absent, those of the store `env` names.
+ * @returns Them, in first-seen order.
  * @throws {RangeError} If no layer gives an agent a provider and model, a supplied input can't be
- *   coerced, an input or a value the `llm_config` reads is invalid, or the saved logins or the
- *   default-provider environment are invalid.
+ *   coerced, an input or a value the `llm_config` reads is invalid, or a requested connection is refused or
+ *   another provider's.
+ * @throws {AuthError} If the saved logins can't be read, or a requested connection is missing.
  * @throws {TypeError} As `hostInputs` and `coerceInputs` do.
  */
 export function agentConnections(
   flow: ComposedFlow,
   cliCfg: Readonly<Record<string, string>>,
   options: { inputs?: Readonly<Record<string, unknown>>; env: Env; store?: ConnectionStore | false },
-): [string, Connection | null][] {
-  const { inputs = {}, env, store } = options;
+): AgentConnection[] {
+  const { inputs = {}, env } = options;
   const probe = copyGraph(flow.compiled);
-  const snapshot = connectionSnapshot({ env, store });
+  const view = defaultsView(options.store ?? new ConnectionStore(null, { env }), env)!;
   // Coerced as `runFlow` coerces, so an input selects the provider the run will use.
   const coerced = coerceInputs(flow.input, hostInputs(flow.input, inputs));
-  const runLlm = runStartLlm(probe, coerced, { ...cliCfg }, snapshot);
-  // A call-time agent whose provider no value can change needs its key as surely as a static
-  // agent; finding out at its model call would waste the nodes before it.
-  const known = knownCallTimeProviders(probe, runLlm.callTime, snapshot.defaults);
-  const baseUrls = knownCallTimeBaseUrls(probe, runLlm.callTime);
-  const effective: Record<string, Record<string, unknown>> = { ...runLlm.effective };
-  for (const [path, provider] of known) {
-    if (!provider) continue;
-    effective[path] = { provider };
-    // A saved Azure key covers only its own resource, so the endpoint picks the key.
-    const baseUrl = baseUrls.get(path);
-    if (provider === "azure" && baseUrl !== undefined) effective[path]["base_url"] = baseUrl;
-  }
-  const seen: [string, Connection | null][] = [];
-  for (const config of Object.values(snapshot.bind(effective))) {
-    const connection = (config["_connection"] as Connection | undefined) ?? null;
-    const pair: [string, Connection | null] = [config["provider"] as string, connection];
-    if (!seen.some((other) => isDeepStrictEqual(other, pair))) seen.push(pair);
+  const { effective, callTime } = runStartLlm(probe, coerced, { ...cliCfg }, view);
+  const seen: AgentConnection[] = [];
+  // A call-time agent whose request no value can change needs its key as surely as a static agent;
+  // finding out at its model call would waste the nodes before it.
+  const known = { ...effective, ...knownCallTimeRequests(probe, callTime) };
+  for (const config of Object.values(known) as Partial<Record<string, string | null>>[]) {
+    const requested = resolveRequested(view, config);
+    const provider = requested?.provider ?? config["provider"] ?? null;
+    if (requested !== null && requested.connection === null) {
+      const message = absentConnection(requested.name, { provider, isDefault: (config["connection"] ?? null) === null });
+      throw new ConnectionFault({ code: "provider.connection_missing", connection: requested.name, provider, message });
+    }
+    // A call-time agent with no provider yet: its model call says what it lacks.
+    if (provider === null) continue;
+    const { name = null, connection = null } = requested ?? {};
+    const each = { provider, name, connection: connection && connectionRecord(connection) };
+    if (!seen.some((other) => isDeepStrictEqual(other, each))) seen.push(each);
   }
   return seen;
 }
@@ -434,18 +447,16 @@ export function agentConnections(
  * @internal Check every key `flow`'s agents will need before the run starts, prompting at
  * `context.terminal` if one is missing.
  *
- * Each distinct agent connection (`agentConnections`) is checked once, by resolving what its calls
- * send (`connectionCredentials`): a saved login without a prompt, and the environment's once
- * `ensureEnvKey` asked for the key variable of a provider that has nothing set (`usedVariable`). An
- * Azure agent whose `base_url` names another resource than the saved login is on the environment's.
- * A prompted key is `set` in `context.env`.
+ * The key variable of each provider with no connection at all is asked for (`ensureEnvKey`), and a prompted
+ * key is `set` in `context.env`. Each distinct connection the agents then request (`agentConnections`)
+ * resolves what its calls send (`connectionCredentials`).
  *
  * @param cliCfg The `--provider`/`--model` layer, possibly empty.
  * @param supplied The run's supplied inputs, which `llm_config` values may read to select a
  *   provider.
  * @throws {MissingKeyError} As `ensureEnvKey` does, for a required key that is missing.
- * @throws {AuthError} If a connection can't be resolved, such as a key beside a URL it can't go to.
- * @throws {RangeError} As `agentConnections` and `connectionCredentials` do.
+ * @throws {AuthError} As `agentConnections` does, or if a connection can't be resolved.
+ * @throws {RangeError} As `agentConnections` does, such as for a key beside a URL it can't go to.
  * @throws {TypeError} As `agentConnections` does, for inputs that can't be coerced.
  * @throws {Error} A system error when a saved login can't be read.
  * @throws `context.signal`'s reason once it aborted a wait for a saved login.
@@ -457,11 +468,10 @@ export async function ensureProviderKeys(
   context: KeyCheckContext,
 ): Promise<void> {
   const [env, store, signal] = [context.env.read, context.connections, context.signal];
-  for (const [provider, connection] of agentConnections(flow, cliCfg, { inputs: supplied, env, store })) {
-    // The run refuses a provider yian doesn't know.
-    if (!isProvider(provider)) continue;
-    const saved = connection?.source === "store";
-    if (!saved && usedVariable(provider, env) === null) await ensureEnvKey(provider, context);
-    await connectionCredentials(saved ? connection : null, provider, { env, store, signal });
+  const requested = () => agentConnections(flow, cliCfg, { inputs: supplied, env, store });
+  for (const { provider, name } of requested()) if (name === null) await ensureEnvKey(provider, context);
+  for (const { name, connection } of requested()) {
+    // Without one, the run refuses a provider yian doesn't know.
+    if (name !== null && connection !== null) await connectionCredentials(connection, { name, env, store, signal });
   }
 }

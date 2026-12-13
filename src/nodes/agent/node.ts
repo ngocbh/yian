@@ -22,7 +22,7 @@ import {
   resolveInRecord,
 } from "../../expr/expressions.ts";
 import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../../expr/template.ts";
-import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
+import { connectionsOption, connectionView, scrubCallCredentials } from "../../llm_clients/connection.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
 import { structuredTarget } from "../../llm/structured.ts";
@@ -59,6 +59,7 @@ import {
   CapabilityFault,
   checkNamedPrompt,
   type CompleteResult,
+  credentialFault,
   type FlowGrants,
   MEMORY_KEY_PREFIX,
   memoryKey,
@@ -81,6 +82,7 @@ import {
   type CallView,
   isExactly,
   iterOriginCarrier,
+  LLM_CONFIG_STEP,
   type NodeSteps,
   type OriginMapper,
   outputContractType,
@@ -96,13 +98,14 @@ import { checkedFlowTools, type FlowTool, flowResultText, flowToolFunction, flow
 import { Interrupted } from "./interrupts.ts";
 import { modelFailureCode } from "./live.ts";
 import {
+  bindStart,
   type CallTimeLLM,
   callTimeConfig,
   LLM_CONFIG_KEY,
   type Nullable,
   typesNullable,
 } from "./llm_values.ts";
-import { rebuildStepRequests, runAgent } from "./loop.ts";
+import { honorUnstarted, rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
 import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, withBoundGroups } from "./servers.ts";
 import {
@@ -121,10 +124,13 @@ import { OutputInvalidError, OutputTruncatedError } from "./structured.ts";
 /** The reserved wiring key an agent's `steer_inbox:` rides; it binds to the inbox's name. */
 export const STEER_INBOX_KEY = "__steer_inbox";
 
-/** The step key under which a call-time agent records the config it resolved. */
-const CONFIG_STEP = "effective_llm_config";
-/** The `kind` of the step a call-time agent records its config in. */
-const CONFIG_STEP_KIND = "llm_config";
+/** Return the last `llm_config` step among `steps` that holds a config, or `null`. */
+function lastConfigStep(steps: readonly unknown[]): Readonly<Record<string, unknown>> | null {
+  const found = steps.findLast(
+    (step) => isRecord(step) && step["kind"] === LLM_CONFIG_STEP && isRecord(step["effective_llm_config"]),
+  );
+  return (found as Readonly<Record<string, unknown>> | undefined) ?? null;
+}
 
 /**
  * Open the steer inbox named `inbox` through `caps.openSteerInbox`.
@@ -589,9 +595,9 @@ export class AgentNode extends Node {
    *
    * The steer inbox binding (`__steer_inbox`) resolves through `options.bind` (else against
    * `pool` with `options.declared`) to the inbox's name. The node and own-flow `llm_config` layers
-   * resolve against `pool` with `options.declared`, merge over the base run start recorded, and
-   * are checked as run start checks a static agent's config (`callTimeConfig`). Nothing is
-   * rendered or sent to a model first.
+   * resolve against `pool` with `options.declared` and merge over the base run start recorded, each
+   * checked as an authored layer is (`callTimeConfig`). `forward` then binds the result to its
+   * connection. Nothing is rendered or sent to a model first.
    * `options.bind` is unused for the config: the bound value is the resolved config, not the values
    * it was read from.
    *
@@ -599,12 +605,12 @@ export class AgentNode extends Node {
    * or `null` for an Optional memory left out.
    *
    * @returns `{__steer_inbox: <name>}` for an agent with a steer inbox, `{__memory_<input>:
-   *   <memory>}` per granted memory, and `{__llm_config: <config>}`, the resolved config, the shape
-   *   of a `RunStarted` map entry, for a call-time agent; `{}` for none.
+   *   <memory>}` per granted memory, and `{__llm_config: <config>}`, the merged layers, which may
+   *   leave fields for the connection to give, for a call-time agent; `{}` for none.
    * @throws Error when the wiring lacks a reserved binding the agent has.
    * @throws BindingError when the steer inbox binding isn't an inbox, a memory binding isn't a
-   *   memory, a value breaks its tag (`binding.type`) or fails to resolve, or the resolved config
-   *   is refused (`contract.input`); the message names the field.
+   *   memory, a value breaks its tag (`binding.type`) or fails to resolve, or a resolved layer is
+   *   refused (`contract.input`); the message names the field.
    */
   override bindReserved(
     nodeWiring: ReadonlyMap<string, unknown>,
@@ -673,20 +679,15 @@ export class AgentNode extends Node {
   }
 
   /**
-   * Return the config an earlier start of this agent recorded in its steps, if any.
+   * Return the config the last start of this agent that bound one recorded in its steps, if any.
    *
    * @param steps The node's recorded steps, in order.
-   * @returns A copy of the `effective_llm_config` of the last `llm_config` step, with no key or
-   *   header value; `null` when no step records one.
+   * @returns A copy of the `effective_llm_config` of the last `llm_config` step, with the connection
+   *   it bound, never a key or header value; `null` when no step records one.
    */
   recordedLlmConfig(steps: readonly unknown[]): Record<string, unknown> | null {
-    for (let index = steps.length - 1; index >= 0; index -= 1) {
-      const step = steps[index];
-      if (isRecord(step) && step["kind"] === CONFIG_STEP_KIND && isRecord(step[CONFIG_STEP])) {
-        return copyValue(step[CONFIG_STEP]) as Record<string, unknown>;
-      }
-    }
-    return null;
+    const step = lastConfigStep(steps);
+    return step === null ? null : (copyValue(step["effective_llm_config"] as ValueRecord) as Record<string, unknown>);
   }
 
   /** Return the declared inputs, never the reserved `__llm_config` or `__steer_inbox`. */
@@ -1117,6 +1118,8 @@ export class AgentNode extends Node {
     if (error instanceof AgentInterruptedError) return "agent.interrupted";
     if (error instanceof OutputInvalidError) return "agent.output_invalid";
     if (error instanceof OutputTruncatedError) return "agent.output_truncated";
+    // A call-time config its connection refuses (`bindConfig`).
+    if (error instanceof BindingError && error.failureCode === "contract.input") return error.failureCode;
     return modelFailureCode(error) ?? super.exceptionCode(error);
   }
 
@@ -1124,11 +1127,10 @@ export class AgentNode extends Node {
    * Render the prompt once (`renderPrompt`) and run the loop. No invocation state is stored on the
    * node.
    *
-   * A call-time agent's model config is its bound `__llm_config`; any other agent uses its run's
-   * `llmConfig`. Before anything renders, a call-time agent checks the bound config against the
-   * one an earlier start recorded in its steps, then records it as a step,
-   * `{kind: "llm_config", effective_llm_config: <config>}`.
-   * Each model call is recorded as a `model_call` step and each tool result as a `tool_result`
+   * First it binds its model config to a connection and records it (`bindConfig`); every call of the
+   * start uses that connection. An interrupt it holds before it recorded a model call ends it even
+   * before that (`honorUnstarted`), so a start whose connection is gone can be ended. Each model
+   * call is recorded as a `model_call` step and each tool result as a `tool_result`
    * step (`runAgent`); a later start replays them before calling the model again.
    *
    * The model is built through `caps.models`, which the run supplies. Every error from the
@@ -1146,26 +1148,24 @@ export class AgentNode extends Node {
    *   prompt renders no message, ends in one that isn't the user's, or isn't a conversation a model
    *   route can send.
    * @throws SkillError when the node grants skills the host did not supply.
-   * @throws CapabilityFault when the bound config differs from the one an earlier start recorded,
-   *   or a recorded model call doesn't match the rebuilt request; the evaluator rethrows its
-   *   original host error.
+   * @throws CapabilityFault as `bindConfig` does, or when a recorded model call doesn't match the
+   *   rebuilt request; the evaluator rethrows its original host error.
+   * @throws BindingError when a call-time agent's config is refused by the connection it names
+   *   (`contract.input`).
    * @throws AgentInterruptedError after a host interrupt when the declared output doesn't allow
    *   null (no `output:` means `str`).
    * @throws The signal's reason once the host stopped the node.
    */
   override async forward(inputs: Record<string, unknown>, caps: NodeCaps): Promise<Output | Pending> {
-    if (caps.steps !== undefined && this.callTime !== null) {
-      this.recordConfig(inputs[LLM_CONFIG_KEY] as Record<string, unknown>, caps.steps);
-    }
-    // Opened before anything renders, so a replaying agent already reads its inbox.
+    // Opened before anything binds or renders, so a replaying agent already reads its inbox.
     const steerInbox = this.steerInbox ? openSteerInbox(caps, inputs[STEER_INBOX_KEY] as string) : undefined;
-    const { signal, localTypes } = caps;
-    const rendered = this.renderPrompt(inputs, caps.skills ?? null, { signal, localTypes });
-    const config = this.callConfig(inputs);
-    const { models } = caps;
+    const { signal, localTypes, models } = caps;
+    if (honorUnstarted({ nodeId: this.id, signal, steerInbox, steps: caps.steps })) return this.interruptedOutput();
     // No default: the environment's logins may not be the run's.
     if (models === undefined) throw new Error(`agent node ${reprText(this.id)} needs the run's model access`);
     const env = models.env;
+    const config = this.bindConfig(inputs, models, caps);
+    const rendered = this.renderPrompt(inputs, caps.skills ?? null, { signal, localTypes });
     checkStopped(caps);
     const { tools, memories } = this.memoryPlan(inputs);
     const run = caps.tools ?? new ToolSet();
@@ -1193,9 +1193,16 @@ export class AgentNode extends Node {
       // Providers may echo any credential the call sent; the failure record must not carry it.
       throw scrubCallCredentials(error, config, { ...connectionsOption(models.connections), env, sent: sentCredentials(ctx) });
     }
-    if (!(result instanceof Interrupted)) return result;
-    // An interrupted reply has no answer: null, which only an output that allows it takes. No
-    // `output:` means `str`.
+    return result instanceof Interrupted ? this.interruptedOutput() : result;
+  }
+
+  /**
+   * Return the output of an interrupted start, which has no answer: null.
+   *
+   * @throws AgentInterruptedError when the declared output doesn't allow it (no `output:` means
+   *   `str`).
+   */
+  private interruptedOutput(): Output {
     const typ = outputContractType(this.outputContract);
     if (typ !== null && acceptsNull(typ)) return new Output(null);
     throw new AgentInterruptedError(
@@ -1205,34 +1212,64 @@ export class AgentNode extends Node {
   }
 
   /**
-   * Check `config` against the config an earlier start recorded, then record it.
+   * Bind this start's model config to its connection, record it as an `llm_config` step
+   * (`LLM_CONFIG_STEP`) and return it: what each of the start's model calls uses.
    *
-   * @param config The bound config.
-   * @param steps This start's steps.
-   * @throws CapabilityFault carrying a RangeError when an earlier start recorded another config:
-   *   the code that resolves it has changed since then, which is the host's to fix, not a failure
-   *   of this node.
+   * A static agent binds the config run start gave it, and a call-time one its layers as they just
+   * resolved. A start that runs again binds the connection name, provider and model its last step
+   * asked for, whatever the defaults are now. `bindStart` then finds the connection among those there
+   * are now, and checks it is the one the run bound that name to before. There is no `await`, so no
+   * other start binds in between.
+   *
+   * @param inputs The delivered inputs; a call-time agent's `__llm_config` holds its merged layers.
+   * @param models The run's model access, whose saved connections and environment the start reads.
+   *   Without `connections` it binds none.
+   * @param caps.steps This start's steps; without them nothing is recorded.
+   * @param caps.boundConnections The connections the run has bound so far, by requested name.
+   * @throws CapabilityFault, which is the host's to fix and leaves the run resumable: carrying a
+   *   ConnectionFault when the connection is gone or changed, a StorageError when the saved
+   *   connections can't be read, or a RangeError when an earlier start resolved other layers, or
+   *   recorded a model call but no connection.
+   * @throws BindingError as `bindStart` does.
    */
-  private recordConfig(config: Readonly<Record<string, unknown>>, steps: NodeSteps): void {
-    const recorded = this.recordedLlmConfig(steps.prior);
-    // By value: a recorded config comes back from the run log as a new record.
-    if (recorded !== null && logJson(recorded) !== logJson(config)) {
-      throw new CapabilityFault(
+  private bindConfig(
+    inputs: Readonly<Record<string, unknown>>,
+    models: ModelAccess,
+    { steps, boundConnections = new Map() }: Pick<NodeCaps, "steps" | "boundConnections">,
+  ): Readonly<Record<string, unknown>> {
+    const { callTime } = this;
+    const path = callTime?.path ?? staticPathOf(this.id);
+    const layered = callTime === null ? null : (inputs[LLM_CONFIG_KEY] as Record<string, unknown>);
+    const prior = steps?.prior ?? [];
+    const last = lastConfigStep(prior);
+    const refuse = (what: string) =>
+      new CapabilityFault(
         new YianRangeError(
-          `node ${reprText(this.callTime!.path)} llm_config: recorded config differs from the ` +
-            "recomputed one; resume the run with the flow and yian version that started it",
+          `node ${reprText(path)} llm_config: ${what}; resume the run with the flow and yian version that started it`,
         ),
       );
+    if (last === null && prior.some((step) => step["kind"] === "model_call")) {
+      throw refuse("an earlier start recorded a model call but no connection");
     }
-    steps.record({ kind: CONFIG_STEP_KIND, [CONFIG_STEP]: copyValue(config as ValueRecord) });
-  }
-
-  /**
-   * Return the config this invocation's model call uses: a call-time agent's resolved
-   * `__llm_config` in `inputs`, the delivered inputs; otherwise the run's `llmConfig`.
-   */
-  private callConfig(inputs: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> | null {
-    return this.callTime === null ? this.llmConfig : (inputs[LLM_CONFIG_KEY] as Record<string, unknown>);
+    // By value: a recorded config comes back from the run log as a new record.
+    if (last !== null && logJson(last["layered_llm_config"] ?? null) !== logJson(layered)) {
+      throw refuse("recorded config differs from the recomputed one");
+    }
+    const asked = { ...(this.recordedLlmConfig(prior) ?? layered ?? this.llmConfig) };
+    delete asked["_connection"];
+    let config: Record<string, unknown>;
+    try {
+      const view = models.connections === undefined ? null : connectionView(models.connections, models.env);
+      config = bindStart(asked, view, boundConnections, { path, label: this.llmConfigLabel, callTime });
+    } catch (error) {
+      throw credentialFault(error);
+    }
+    steps?.record({
+      kind: LLM_CONFIG_STEP,
+      effective_llm_config: copyValue(config as ValueRecord),
+      layered_llm_config: copyValue(layered as ValueRecord | null),
+    });
+    return config;
   }
 
   /**
@@ -1360,7 +1397,8 @@ export class AgentNode extends Node {
       const models = caps.models;
       if (!isExactly(contract, ValueContract) || models === null) return null;
       try {
-        const config = this.callConfig(inputs) ?? {};
+        // What the calls used; every start that called a model recorded it.
+        const config = this.recordedLlmConfig(steps) ?? {};
         // Read off the config when the access can, so no credential is needed.
         const target =
           models.structuredTarget?.(config) ??

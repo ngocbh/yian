@@ -27,7 +27,7 @@ host:
       parameters: {type: object, properties: {}}
       pending: true
   sends:
-  - {complete: r1/answer/1/0, output: approved}
+  - {complete: r1/answer/2/0, output: approved}
   models:
     answer:
       agent:

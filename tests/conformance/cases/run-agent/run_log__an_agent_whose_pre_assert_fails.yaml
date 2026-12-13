@@ -33,7 +33,6 @@ expect:
         writer:
           model: claude-test
           provider: anthropic
-          _connection: {method: api_key, source: environment, endpoint: null}
       num_workers: 0
   - - pool_commit
     - __start__

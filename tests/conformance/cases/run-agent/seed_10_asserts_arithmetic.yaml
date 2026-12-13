@@ -96,15 +96,12 @@ expect:
           score:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           take:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           skip:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -113,17 +110,19 @@ expect:
     - [pool_commit, __start__, {value: {topic: ACME, window: 30, weight: 0.02, style: relevance}}]
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, score]
-    - [node_step, score, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"value": 0.4}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 8ff3d71f538d0ec7f512215cd49cc58a4d47e3b3ff7e734ccc310a1271cb4ba9, response_id: null, usage: null}}]
+    - [node_step, score, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, score, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"value": 0.4}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 8ff3d71f538d0ec7f512215cd49cc58a4d47e3b3ff7e734ccc310a1271cb4ba9, response_id: null, usage: null}}]
     - [pool_commit, score, {value: 0.4}]
-    - [pool_commit, score, {key: score.new_messages, steps: [9]}]
-    - [node_succeeded, score, {commit: 10, messages: 11}]
+    - [pool_commit, score, {key: score.new_messages, steps: [10]}]
+    - [node_succeeded, score, {commit: 11, messages: 12}]
     - [node_started, size]
     - [node_routed, size, {handle: take}]
     - [node_started, take]
-    - [node_step, take, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: ACME scores above zero. The weight is small., type: text}], role: assistant}, purpose: chat, request_sha256: 0555ec01231b956c0272459d33c9d70091624d70718e2dd199075304011d1927, response_id: null, usage: null}}]
+    - [node_step, take, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, take, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: ACME scores above zero. The weight is small., type: text}], role: assistant}, purpose: chat, request_sha256: 0555ec01231b956c0272459d33c9d70091624d70718e2dd199075304011d1927, response_id: null, usage: null}}]
     - [pool_commit, take, {value: ACME scores above zero. The weight is small.}]
-    - [pool_commit, take, {key: take.new_messages, steps: [16]}]
-    - [node_succeeded, take, {commit: 17, messages: 18}]
+    - [pool_commit, take, {key: take.new_messages, steps: [18]}]
+    - [node_succeeded, take, {commit: 19, messages: 20}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: {decision: ACME scores above zero. The weight is small.}}]
-    - [node_succeeded, __end__, {commit: 21}]
+    - [node_succeeded, __end__, {commit: 23}]

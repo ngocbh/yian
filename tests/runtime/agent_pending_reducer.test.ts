@@ -381,8 +381,8 @@ describe("a flow call beside an ask_user the wake timed out", () => {
     expect(result.status, result.failure?.message).toBe("waiting");
     const log = MemoryRunLog.fromRecords(readRunLog(path));
     const state = replayRunLog(flow, log);
-    commitPrepared(log, state, prepareNodeWoken(state, "a", ["r/a/1/1"]));
-    return { state, flowCall: "r/a/1/0" };
+    commitPrepared(log, state, prepareNodeWoken(state, "a", ["r/a/2/1"]));
+    return { state, flowCall: "r/a/2/0" };
   }
 
   test("one its scope answered before the wake can't be waited on after it", async () => {

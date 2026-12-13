@@ -67,4 +67,4 @@ expect:
   # An AGENT tool call id is <run>/<node>/<n>/<index>, n the reply's model_call step.
   tool_calls:
     lookup:
-      - {args: {q: x}, call_id: r1/research/1/0, attempt: 1, node: research}
+      - {args: {q: x}, call_id: r1/research/2/0, attempt: 1, node: research}

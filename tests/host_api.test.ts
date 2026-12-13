@@ -52,6 +52,7 @@ import {
   complete,
   DeliveryRefused,
   type DeliveryRefusal,
+  inspectRun,
   interrupt,
   type PendingCall,
   pendingCalls,
@@ -847,8 +848,7 @@ describe("a host can't pass a key or connection settings", () => {
       "llm_config.api_key is not accepted: save the key with `yian connection add NAME`, or set the provider's key variable " +
       "(such as OPENAI_API_KEY) in the run's environment",
     base_url:
-      "llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another " +
-      "provider's endpoint variable (such as OPENAI_BASE_URL) in the run's environment",
+      "`base_url` was removed: an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)",
     organization: "llm_config.organization is not accepted: save it with the key by `yian connection add NAME --organization ID`",
     project: "llm_config.project is not accepted: save it with the key by `yian connection add NAME --project ID`",
     headers: "llm_config.headers is not accepted: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`",
@@ -866,13 +866,6 @@ describe("a host can't pass a key or connection settings", () => {
       }
     });
   }
-
-  test("runFlow refuses a key beside an Azure endpoint, and takes the endpoint alone", async () => {
-    const llmConfig = { provider: "azure", base_url: "https://res.openai.azure.com/" };
-    const error = await rejected(runFlow(chatFlow(), {}, { env, llmConfig: { ...llmConfig, api_key: SECRET } }));
-    expect((error as Error).message).toBe(FIELDS["api_key"]!);
-    expect((await runFlow(chatFlow(), {}, { log: freshLog(), env, llmConfig })).status).toBe("waiting");
-  });
 
   const OPTIONS: Record<string, string> = {
     apiKey:
@@ -1732,30 +1725,27 @@ output: \${b.output}
     expect(requests.map(keyOf)).toEqual(["sk-environment"]);
   });
 
-  test("`false` fails an agent whose key the environment doesn't have, and a resume with it stops until the store is given", async () => {
+  test("`false` stops a run at an agent whose key the environment doesn't have, and a resume with it until the store is given", async () => {
     const own = ownPath();
     await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
-    const [fresh, requests] = await besideDecoys({}, (runEnv) =>
+    const requests = await besideDecoys({}, (runEnv) =>
       withFetch(answer, async (sent) => {
         const flow = await loadFlow(PLAIN, { env: runEnv });
-        const fresh = await runFlow(flow, {}, { env: runEnv, connections: false });
+        const missing = { code: "provider.connection_missing", connection: "env:OPENAI_API_KEY" };
+        expect(await rejected(runFlow(flow, {}, { env: runEnv, connections: false }))).toMatchObject(missing);
         const log = freshLog();
         const stop = (event: RunEvent) => {
           if (event instanceof NodeStarted && event.nodeId === "a") throw new Error("host stopped");
         };
         await rejected(runFlow(flow, {}, { log, env: runEnv, connections: own, onEvent: stop }));
-        const error = (await rejected(advance({ log, env: runEnv, connections: false }))) as Error;
-        expect(error.message).toContain("This run started with another auth file");
+        expect(await rejected(advance({ log, env: runEnv, connections: false }))).toMatchObject(missing);
+        expect(inspectRun(log)).toMatchObject({ status: "stopped", stop: { reason: "connection", connection: missing.connection } });
         expect(sent).toEqual([]);
         const resumed = await advance({ log, env: runEnv, connections: own });
         expect(resumed.status, resumed.failure?.message).toBe("succeeded");
-        return [fresh, sent];
+        return sent;
       }),
     );
-    expect([fresh.status, fresh.failure!.message]).toEqual([
-      "failed",
-      expect.stringContaining("No OpenAI connection was selected"),
-    ]);
     expect(requests.map(keyOf)).toEqual([OWN_KEY]);
   });
 

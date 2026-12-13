@@ -1,0 +1,24 @@
+# An AGENT whose provider has no saved connection and no key stops the run as it starts, and the stop
+# names the connection it asked for. The one before it, on a saved connection, has run.
+kind: run
+flow: |
+  id: missing
+  name: missing
+  nodes:
+    first: {kind: agent, prompt: hi, llm_config: {connection: work}}
+    second: {kind: agent, prompt: go on, depends_on: [first], llm_config: {provider: anthropic, model: claude-opus-4-8}}
+  output: ${second.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    work: {id: 1, provider: openai, model: gpt-5.5, key: <key:1>}
+  models:
+    first:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ok}]}
+expect:
+  raises:
+    class: ConnectionFault
+    message: "API key for provider 'anthropic' is not set. Please set the ANTHROPIC_API_KEY environment variable (e.g. add ANTHROPIC_API_KEY=your_key to your .env file), or run `yian connection add NAME --provider anthropic`."
+  trace: [[run_started, null, {effective_llm_by_static_path: {first: {connection: work, model: gpt-5.5, provider: openai}, second: {model: claude-opus-4-8, provider: anthropic}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: r1}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {}}], [node_started, __start__], [pool_commit, __start__, {value: {}}], [node_succeeded, __start__, {commit: 6}], [node_started, first], [node_step, first, {n: 1, step: {effective_llm_config: {_connection: {endpoint: https://api.openai.com/v1, header_names: [], id: c_00000000000000000000000000000001, method: api_key, name: work, organization: null, project: null, provider: openai}, connection: work, model: gpt-5.5, provider: openai}, kind: llm_config, layered_llm_config: null}}], [node_step, first, {n: 2, step: {connection: {id: c_00000000000000000000000000000001, name: work}, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: ok, type: text}], role: assistant}, purpose: chat, request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06, response_id: null, usage: null}}], [pool_commit, first, {value: ok}], [pool_commit, first, {key: first.new_messages, steps: [10]}], [node_succeeded, first, {commit: 11, messages: 12}], [node_started, second], [run_stopped, null, {connection: {code: provider.connection_missing, name: env:ANTHROPIC_API_KEY, node_id: second, provider: anthropic}, node_ids: [second], reason: connection}]]
+  events: [[RunStarted], [NodeStarted, {node_id: __start__}], [NodeSucceeded, {node_id: __start__, output: {}, interrupted: false}], [NodeStarted, {node_id: first}], [ModelCallStarted, {node_id: first, n: 2, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: work, id: c_00000000000000000000000000000001}}], [ModelCallFinished, {node_id: first, n: 2, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: work, id: c_00000000000000000000000000000001}}], [NodeSucceeded, {node_id: first, output: ok, interrupted: false}], [NodeStarted, {node_id: second}]]

@@ -17,7 +17,6 @@ import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { BUILTIN, type Env } from "../../src/defaults.ts";
 import { NodeAttemptResumed, type RunEvent, RunResumed } from "../../src/events.ts";
-import { legacyConnectionConfig } from "../../src/llm_clients/connection.ts";
 import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { Grow } from "../../src/nodes/base.ts";
 import { CodeNode } from "../../src/nodes/code/node.ts";
@@ -131,7 +130,7 @@ test("a replayed RunStarted keeps the recorded defaults and call-time LLM config
   const data = {
     ...startData(),
     defaults: { MAX_TOTAL_NODES: 5000n },
-    callTimeLlm: { selection: {}, agents: { chat: {} } },
+    callTimeLlm: { chat: {} },
   };
   commitPrepared(log, live, prepareRunStarted(live, data));
   expect(live.runDefaults).not.toEqual(BUILTIN);
@@ -388,8 +387,8 @@ async function agentGrowthHistory(): Promise<{
   const privateFlow = copyGraph(loaded.compiled);
   const effective = resolveRunLlm(
     privateFlow,
-    { openai: { temperature: 0.25 } },
-    { defaults: { provider: "openai", model: "recorded-model" } },
+    { provider: "openai", model: "recorded-model", openai: { temperature: 0.25 } },
+    { view: null },
   ).effective;
   const log = new MemoryRunLog(RECOVERY_RUN_ID);
   const state = startedRun(loaded, log, { effective, privateFlow });
@@ -450,7 +449,7 @@ test("replay applies logged llm map before rebuilding growth", async () => {
   expect(recovered.effectiveLlmByStaticPath).toEqual(effective as never);
   const leaf = recovered.flow.nodes.get("gate/leaf");
   expect(leaf).toBeInstanceOf(AgentNode);
-  expect((leaf as AgentNode).llmConfig).toEqual(legacyConnectionConfig(effective["gate/leaf"]!));
+  expect((leaf as AgentNode).llmConfig).toEqual(effective["gate/leaf"]!);
   expect(source.appendCalls).toBe(0);
   expect(source.closeCalls).toBe(0);
   expect(flowManifest(loaded.compiled)).toEqual(originalManifest);
@@ -459,7 +458,7 @@ test("replay applies logged llm map before rebuilding growth", async () => {
 test("test_recorded_public_resume_keeps_completed_code_and_wire[6]", async () => {
   const dir = mkdtempSync(join(tmpdir(), "yian-recovery-prefixes-"));
   const env: Env = (name) => {
-    if (name === "YIAN_DEFAULT_PROVIDER" || name === "YIAN_AUTH_FILE") throw new Error("read current defaults");
+    if (/^YIAN_(DEFAULT_|AUTH_FILE)/.test(name)) throw new Error("read current defaults");
     return undefined;
   };
   try {

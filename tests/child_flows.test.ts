@@ -467,6 +467,26 @@ output: \${write.output}
   TIMEOUT,
 );
 
+test("a child isn't started with a key in place of a connection's name, and no log holds it", async () => {
+  const PICKS =
+    "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'm'\"}\n" +
+    '  a: {kind: agent, prompt: hi, llm_config: {model: "${pick.output}"}}\noutput: ${a.output}\n';
+  const children = childRuns({ llmConfig: { connection: "sk-planted-0123456789" } });
+  const refused = async () => {
+    const error = await chat(children).start(await flow(PICKS), {}).then(() => null, (thrown: unknown) => thrown as Error);
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error!.message).toStartWith("Agent 'a': A connection name can't look like an API key");
+    expect(error!.message).not.toContain("planted");
+  };
+  await refused();
+  children.setLlmConfig({ connection: "env:sk-planted-0123456789" });
+  await expect(refused()).rejects.toThrow("An env: connection names a provider key variable");
+  const logs = join(root, "runs");
+  for (const name of existsSync(logs) ? readdirSync(logs) : []) {
+    expect(readFileSync(join(logs, name), "utf8")).not.toContain("planted");
+  }
+});
+
 test(
   "a child started after setLlmConfig runs on the layer it set",
   async () => {
@@ -499,7 +519,7 @@ test("a layer with a credential field is refused however it is given, and never 
     for (const llmConfig of layers) {
       for (const give of [() => childRuns({ llmConfig }), () => children.setLlmConfig(llmConfig)]) {
         expect(give).toThrow(RangeError);
-        expect(give).toThrow(`llm_config.${field} is `);
+        expect(give).toThrow(field === "base_url" ? "`base_url` was removed: " : `llm_config.${field} is `);
         expect(give).not.toThrow(SECRET);
       }
     }
@@ -2279,7 +2299,7 @@ describe("approve", () => {
     "a held call that is itself an approve shows the owner's hook the call it would release",
     async () => {
       const MID = "id: mid\nname: mid\nnodes:\n  work: {kind: agent, tools: [spawn, flows], prompt: Mid work., output: !str}\n";
-      const deep = `${CHAT}-r1-r2/say/1/0`;
+      const deep = `${CHAT}-r1-r2/say/2/0`;
       const scripts: Record<string, ScriptedModel> = {
         "Shout hi.": new ScriptedModel([callReply(["shout", { text: "rm -rf /" }, "t1"]), textReply("done")], XAI),
         "Mid work.": new ScriptedModel(

@@ -13,13 +13,14 @@ import { readFile, realpath } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 
 import { reprText } from "../../diagnostics.ts";
-import type { ModelCallPurpose } from "../../events.ts";
+import type { CalledConnection, ModelCallPurpose } from "../../events.ts";
 import { oneLineJson } from "../../llm/body.ts";
 import { modelProfile } from "../../llm/capabilities.ts";
 import { ProviderError } from "../../llm/errors.ts";
 import type { ChatModel } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
 import { MediaPart, Message, NamedTool, type Part, Request, Response, TextPart, Usage } from "../../llm/messages.ts";
+import type { Connection } from "../../llm_clients/connection.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { isSystemError, type Scheduler, syncFolder, warn } from "../../platform.ts";
 import type { Skill } from "../../skills/catalog.ts";
@@ -316,6 +317,8 @@ export class AgentSteps {
   readonly #steers: Map<number, readonly NumberedStep[]>;
   /** The `by` of a recorded `interrupted` step: the interrupt an earlier start honored, else `null`. */
   readonly #honored: number | null;
+  /** The connection this start's calls use (`calledConnection`). */
+  readonly #connection: CalledConnection | null;
 
   /**
    * @param steps This start's engine steps, or `undefined` to record nothing.
@@ -323,6 +326,7 @@ export class AgentSteps {
    * @param runDir The run's folder, or `null`.
    * @param scrub Returns an error with every credential the call may have sent redacted.
    * @param nodeId The node, which a replay mismatch names.
+   * @param connection The connection this start's calls use (`calledConnection`).
    */
   constructor(
     steps: NodeSteps | undefined,
@@ -330,8 +334,10 @@ export class AgentSteps {
     runDir: string | null,
     scrub: (error: unknown) => unknown,
     nodeId: string,
+    connection: CalledConnection | null = null,
   ) {
     this.#steps = steps;
+    this.#connection = connection;
     this.#clock = clock;
     this.runDir = runDir;
     this.#scrub = scrub;
@@ -526,7 +532,7 @@ export class AgentSteps {
   }
 
   /**
-   * Write a call whose reply arrived as a `model_call` step: `purpose`, `model`,
+   * Write a call whose reply arrived as a `model_call` step: `purpose`, `model`, `connection`,
    * `request_sha256`, `started_at`, `first_token_at`, `output` (`yian.message.v1`), `response_id`,
    * `finish` and `usage`.
    *
@@ -732,6 +738,7 @@ export class AgentSteps {
       kind: "model_call",
       purpose: call.purpose,
       model: call.model,
+      connection: this.#connection === null ? null : { ...this.#connection },
       request_sha256: call.requestSha256,
       started_at: recordTime(call.startedAt),
       first_token_at: call.firstTokenAt === null ? null : recordTime(call.firstTokenAt),
@@ -747,6 +754,12 @@ export class AgentSteps {
   lastWritten(): number | null {
     return this.#lastWritten;
   }
+}
+
+/** Return the connection an agent start's bound `config` calls through (`bindStart`), or `null` for none. */
+export function calledConnection(config: Readonly<Record<string, unknown>> | null): CalledConnection | null {
+  const bound = config?.["_connection"] as Connection | null | undefined;
+  return bound == null ? null : { name: config!["connection"] as string, id: bound.id };
 }
 
 /** Return epoch milliseconds `ms` as a record time, such as `2026-10-20T14:02:11.123Z`. */

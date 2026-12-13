@@ -85,10 +85,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection:
-            method: api_key
-            source: missing
-            endpoint: https://api.openai.com/v1
       num_workers: 0
   - - pool_commit
     - __start__
@@ -115,6 +111,13 @@ expect:
     - commit: 6
   - - node_started
     - chat
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - pool_commit
     - __start__
     - key: __start__.notes
@@ -134,7 +137,7 @@ expect:
         role: user
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: null
         kind: model_call
@@ -149,18 +152,19 @@ expect:
         request_sha256: 7de94d825befe72ccf8ab4b0b2607e0d8e52aeda6c2004860876ee65a05e3882
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - chat
-    - n: 2
+    - n: 3
       step:
         from:
-        - 9
         - 10
+        - 11
         inbox: notes
         kind: steer
   - - node_step
     - chat
-    - n: 3
+    - n: 4
       step:
         finish: null
         kind: model_call
@@ -175,6 +179,7 @@ expect:
         request_sha256: 9d3708894bbdabd23dfcb7d1c290fe8ab5c6ce2ecdc544ad0628d8b7d94cbc2b
         response_id: null
         usage: null
+        connection: null
   - - pool_commit
     - chat
     - value: final, with sources
@@ -182,13 +187,13 @@ expect:
     - chat
     - key: chat.new_messages
       steps:
-      - 11
       - 12
       - 13
+      - 14
   - - node_succeeded
     - chat
-    - commit: 14
-      messages: 15
+    - commit: 15
+      messages: 16
   - - node_started
     - __end__
   - - pool_commit
@@ -196,7 +201,7 @@ expect:
     - value: final, with sources
   - - node_succeeded
     - __end__
-    - commit: 18
+    - commit: 19
   events:
   - - RunStarted
   - - NodeStarted
@@ -211,34 +216,30 @@ expect:
     - node_id: chat
   - - ModelCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       purpose: chat
       provider: openai
       model: gpt-5.5
   - - InboxSent
     - inbox: notes
-      seq: 9
+      seq: 10
   - - InboxSent
     - inbox: notes
-      seq: 10
+      seq: 11
   - - ModelCallFinished
     - node_id: chat
-      n: 1
+      n: 2
       purpose: chat
       provider: openai
       model: gpt-5.5
   - - ModelCallStarted
     - node_id: chat
-      n: 3
+      n: 4
       purpose: chat
       provider: openai
       model: gpt-5.5
   - - ModelCallFinished
-    - node_id: chat
-      n: 3
-      purpose: chat
-      provider: openai
-      model: gpt-5.5
+    - {node_id: chat, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - node_id: chat
       output: final, with sources

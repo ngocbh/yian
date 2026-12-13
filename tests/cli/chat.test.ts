@@ -74,7 +74,7 @@ function env(name: string): string | undefined {
   const values: Record<string, string> = {
     HOME: home,
     XAI_API_KEY: "test-xai-key",
-    YIAN_DEFAULT_PROVIDER: "xai",
+    YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY",
     YIAN_DEFAULT_MODEL: "grok-4.3",
   };
   return values[name];
@@ -580,10 +580,18 @@ test(
 );
 
 test.each([
-  ["provider yian doesn't know", "YIAN_DEFAULT_PROVIDER", "is not a supported provider"],
-  ["connection that isn't saved", "YIAN_DEFAULT_CONNECTION", "is missing, or this yian can't use it"],
+  [
+    "the removed provider variable",
+    "YIAN_DEFAULT_PROVIDER",
+    "YIAN_DEFAULT_PROVIDER was removed: set YIAN_DEFAULT_CONNECTION to a connection name",
+  ],
+  [
+    "a connection that isn't saved",
+    "YIAN_DEFAULT_CONNECTION",
+    "the default connection 'nope' is missing, or this yian can't use it",
+  ],
 ])(
-  "a default %s fails the chat with its message",
+  "a default that is %s fails the chat with its message",
   async (_, variable, problem) => {
     const { io, stdin, stderr } = chatIo({
       environment: (name) => ({ HOME: home, [variable]: "nope", YIAN_DEFAULT_MODEL: "x" })[name],
@@ -591,7 +599,7 @@ test.each([
     stdin.end();
     const { code } = await runChat(io, new AnsweringModel(() => textReply("hello")));
     expect(code).toBe(1);
-    expect(stderr()).toContain(`chat failed: ${variable}='nope' ${problem}`);
+    expect(stderr()).toContain(`chat failed: ${problem}`);
   },
   TIMEOUT,
 );
@@ -798,6 +806,23 @@ test(
     stdin.write(`/exit${ENTER}`);
     expect((await chatting).code).toBe(0);
     expect(screen()).toMatch(/openai\/gpt-5\.5.* \(API key\)/);
+  },
+  TIMEOUT,
+);
+
+test(
+  "the banner on a terminal shows the login of the provider --provider names, not the default one's",
+  async () => {
+    // The environment's default is an xai key.
+    const tokens = { accessToken: "at", refreshToken: "rt", expiresAt: 4_000_000_000, accountId: "account" };
+    await seedLogin(env, { provider: "openai", tokens, model: "gpt-5.5", makeDefault: false });
+    const { io, stdin, screen } = chatIo({ tty: true });
+    io.stdout = { ...io.stdout, isTTY: true };
+    const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, { options: { provider: "openai" } });
+    await until(() => screen().includes("yian chat"));
+    stdin.write(`/exit${ENTER}`);
+    expect((await chatting).code).toBe(0);
+    expect(screen()).toMatch(/openai\/gpt-5\.5.* \(ChatGPT login\)/);
   },
   TIMEOUT,
 );
@@ -1409,7 +1434,7 @@ async function homeChat(
   model: ChatModel,
   options: Partial<ChatOptions> = {},
 ): Promise<{ code: number; access: ReturnType<typeof serving> }> {
-  const access = chatServing(model, env);
+  const access = chatServing(model, io.env);
   const code = await chat(undefined, { engineTrace: false, ...options }, io, {
     root,
     models: access,

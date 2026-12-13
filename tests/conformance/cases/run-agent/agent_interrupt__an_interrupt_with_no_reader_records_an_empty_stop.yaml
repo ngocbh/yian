@@ -60,10 +60,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -87,6 +83,13 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - pool_commit
     - __start__
     - {key: __start__.notes, value: for the take}
@@ -96,7 +99,7 @@ expect:
       nodes: []
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: null
         kind: model_call
@@ -110,24 +113,25 @@ expect:
         request_sha256: 7de94d825befe72ccf8ab4b0b2607e0d8e52aeda6c2004860876ee65a05e3882
         response_id: null
         usage: null
+        connection: null
   - - pool_commit
     - chat
     - value: done
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [11]}
+    - {key: chat.new_messages, steps: [12]}
   - - node_succeeded
     - chat
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, heard]
   - - pool_commit
     - heard
     - closed: false
-      events: [9]
+      events: [10]
       inbox: notes
   - - node_succeeded
     - heard
-    - {commit: 16}
+    - {commit: 17}
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -136,7 +140,7 @@ expect:
         heard: [for the take]
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 20}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -152,9 +156,9 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - InboxSent
-    - {inbox: notes, seq: 9}
+    - {inbox: notes, seq: 10}
   - - Interrupted
     - inbox: notes
       nodes: []
@@ -164,7 +168,7 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: chat
       output: done
@@ -194,11 +198,11 @@ expect:
     final: false
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 1

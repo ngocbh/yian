@@ -33,25 +33,7 @@ function expectError(fn: () => unknown, cls: new (...args: never[]) => Error, me
   return caught as Error;
 }
 
-const CALL_TIME = {
-  selection: {
-    defaults: { provider: "openai", model: "gpt-saved" },
-    provider_models: { openai: "gpt-saved" },
-    connections: {
-      openai: {
-        method: "api_key",
-        source: "missing",
-        credential_id: null,
-        endpoint: "https://api.openai.com/v1",
-        store_path: null,
-      },
-    },
-    api_endpoint: "https://api.openai.com/v1",
-    stray_model: false,
-    host: null,
-  },
-  agents: { chat: { provider: "openai" }, "c/a": {} },
-};
+const CALL_TIME = { chat: { provider: "openai" }, "c/a": {} };
 
 /** Return a run-start record with the given call-time LLM record. */
 function record(callTimeLlm?: unknown): RunStartedRecord {
@@ -103,57 +85,29 @@ test("a run without call-time agents writes the same bytes", () => {
 test("the record keeps its own copy", () => {
   const given = structuredClone(CALL_TIME);
   const kept = record(given);
-  given.agents.chat.provider = "anthropic";
+  given.chat.provider = "anthropic";
   expect(kept.callTimeLlm).toEqual(CALL_TIME);
   expect(() => {
-    (kept.callTimeLlm!["agents"] as { chat: { provider: string } }).chat.provider = "anthropic";
+    (kept.callTimeLlm as { chat: { provider: string } }).chat.provider = "anthropic";
   }).toThrow(TypeError);
 });
 
 test("the record holds a canonical copy, and null when omitted", () => {
-  const kept = record({ selection: {}, agents: { chat: { top: Infinity, temperature: -0 } } });
-  expect(Object.keys(kept.callTimeLlm!)).toEqual(["agents", "selection"]);
-  const chat = (kept.callTimeLlm!["agents"] as Record<string, Record<string, number>>)["chat"]!;
+  const kept = record({ chat: { top: Infinity, temperature: -0 }, "c/a": {} });
+  expect(Object.keys(kept.callTimeLlm!)).toEqual(["c/a", "chat"]);
+  const chat = (kept.callTimeLlm as Record<string, Record<string, number>>)["chat"]!;
   expect(Object.keys(chat)).toEqual(["temperature", "top"]);
   expect(Object.is(chat["temperature"], 0)).toBe(true);
   expect(chat["top"]).toBe(Infinity);
   expect(record().callTimeLlm).toBeNull();
 });
 
-const NOT_EXACTLY = "RunStarted call_time_llm must have exactly selection and agents";
-
 const MALFORMED: [string, unknown, new (...args: never[]) => Error, string][] = [
   ["an array", [], TypeError, "RunStarted call_time_llm must be a dict"],
-  ["an empty object", {}, RangeError, NOT_EXACTLY],
-  ["no selection", { agents: CALL_TIME.agents }, RangeError, NOT_EXACTLY],
-  ["no agents", { selection: CALL_TIME.selection }, RangeError, NOT_EXACTLY],
-  ["an extra field", { ...CALL_TIME, extra: 1n }, RangeError, NOT_EXACTLY],
-  ["no agent", { ...CALL_TIME, agents: {} }, RangeError, "RunStarted call_time_llm agents must not be empty"],
-  [
-    "a base that isn't an object",
-    { ...CALL_TIME, agents: { chat: "openai" } },
-    TypeError,
-    "RunStarted call_time_llm base for 'chat' must be a dict",
-  ],
-  [
-    "an empty agent path",
-    { ...CALL_TIME, agents: { "": {} } },
-    RangeError,
-    "RunStarted call_time_llm agent paths must be non-empty strings",
-  ],
-  ["agents in an array", { ...CALL_TIME, agents: [] }, TypeError, "RunStarted call_time_llm agents must be a dict"],
-  [
-    "a text selection",
-    { ...CALL_TIME, selection: "x" },
-    TypeError,
-    "RunStarted call_time_llm selection must be a dict",
-  ],
-  [
-    "a NaN",
-    { ...CALL_TIME, agents: { chat: { temperature: NaN } } },
-    RangeError,
-    "RunStarted call_time_llm: NaN is not a yian value",
-  ],
+  ["an empty object", {}, RangeError, "RunStarted call_time_llm must not be empty"],
+  ["a base that isn't an object", { chat: "openai" }, TypeError, "RunStarted call_time_llm base for 'chat' must be a dict"],
+  ["an empty agent path", { "": {} }, RangeError, "RunStarted call_time_llm agent paths must be non-empty strings"],
+  ["a NaN", { chat: { temperature: NaN } }, RangeError, "RunStarted call_time_llm: NaN is not a yian value"],
 ];
 
 test.each(MALFORMED)("a malformed record is rejected: %s", (_name, value, cls, message) => {
@@ -171,7 +125,7 @@ test.each(MALFORMED_WIRE)("a malformed payload is rejected: %s", (_name, value, 
 
 test("a NaN in the record keeps the value layer's error as its cause", () => {
   const caught = expectError(
-    () => record({ ...CALL_TIME, agents: { chat: { temperature: NaN } } }),
+    () => record({ chat: { temperature: NaN } }),
     RangeError,
     "RunStarted call_time_llm: NaN is not a yian value",
   );

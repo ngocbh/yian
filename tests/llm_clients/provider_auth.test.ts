@@ -22,8 +22,6 @@ import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../../src/llm_
 import {
   ApiKeyCredentials,
   AuthError,
-  checkConnectionName,
-  checkRequestedName,
   ConnectionFault,
   type Credentials,
   HttpResponse,
@@ -45,6 +43,8 @@ import {
   type RefreshWait,
   waitForRefreshes,
 } from "../../src/llm_clients/auth/store.ts";
+import { resolveModelConfig } from "../../src/llm_clients/connection.ts";
+import { checkConnectionName, checkRequestedName } from "../../src/llm_clients/connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { type FileLock, lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
@@ -378,7 +378,7 @@ describe("the test preload", () => {
     expect(home.startsWith(tmpdir())).toBe(true);
     expect(fs.readdirSync(home)).toEqual([]);
     expect(process.env.XDG_CONFIG_HOME).toBeUndefined();
-    const cleared = [...ENTRIES.map((each) => each.variable), "YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_MODEL"];
+    const cleared = [...ENTRIES.map((each) => each.variable), "YIAN_DEFAULT_CONNECTION", "YIAN_DEFAULT_MODEL"];
     expect(cleared.filter((name) => process.env[name] !== undefined)).toEqual([]);
     expect(process.env.YIAN_PRELOAD_LEAK).toBeUndefined();
     for (const before of seen) {
@@ -422,11 +422,11 @@ function oauthFor(accessToken: string, accountId = "acct"): OAuthCredentials {
 
 describe("connection names", () => {
   test("connection names follow the pattern", () => {
-    for (const name of ["a", "0", "work", "qwen-cn", "a--b", "a".repeat(32)]) {
+    for (const name of ["a", "0", "work", "qwen-cn", "a--b", "w".repeat(32), "task-sk-1"]) {
       expect(checkConnectionName(name)).toBe(name);
     }
     const refused: unknown[] = [
-      "a".repeat(33),
+      "w".repeat(33),
       "-a",
       "a-",
       "-",
@@ -449,6 +449,18 @@ describe("connection names", () => {
       expect(error).toBeInstanceOf(RangeError);
       // The name is never echoed, so no control character reaches a terminal or a log.
       expect(error.message).toBe(typeof name === "string" && name.startsWith("env:") ? RESERVED : NAME_RULE);
+    }
+  });
+
+  test.each([
+    ["an sk- key", "sk-ant-api03-lower"],
+    ["an Azure key, 32 hex digits", "0123456789abcdef0123456789abcdef"],
+    ["a key with a prefix", "my-0123456789abcdef0123"],
+  ])("a name shaped like %s is refused without showing it", (_, name) => {
+    for (const check of [checkConnectionName, checkRequestedName]) {
+      const error = thrown(() => check(name));
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toBe("A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own");
     }
   });
 });
@@ -479,8 +491,8 @@ describe("ConnectionFault", () => {
     expect([missing.name, missing.code, missing.connection, missing.provider, missing.recordedId, missing.currentId])
       .toEqual(["ConnectionFault", "provider.connection_missing", "work", "openai", ID_A, null]);
     expect(missing.message).toBe(
-      "connection 'work' this run uses is gone; add it back with `yian connection add work --provider openai`, or rebind it: " +
-        'advance({ rebind: { work: "<connection>" } })',
+      "connection 'work' this run uses is gone; put back the login file that held it (a login added again is another " +
+        "connection), or start a new run",
     );
     const changed = new ConnectionFault({
       code: "provider.connection_changed",
@@ -490,14 +502,16 @@ describe("ConnectionFault", () => {
     });
     expect([changed.provider, changed.recordedId, changed.currentId]).toEqual([null, ID_A, ID_B]);
     expect(changed.message).toBe(
-      "connection 'work-2' this run uses changed since the run bound it; restore it, or rebind it: " +
-        'advance({ rebind: { "work-2": "<connection>" } })',
+      "connection 'work-2' this run uses changed since the run bound it; put back the login file that held it (a login " +
+        "added again is another connection), or start a new run",
     );
     const environment = new ConnectionFault({ code: "provider.connection_missing", connection: "env:OPENAI_API_KEY" });
     expect(environment.message).toBe(
-      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY again, or rebind it: " +
-        'advance({ rebind: { "env:OPENAI_API_KEY": "<connection>" } })',
+      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY and its endpoint as they were, or start " +
+        "a new run",
     );
+    const server = new ConnectionFault({ code: "provider.connection_missing", connection: "env:VLLM_BASE_URL" });
+    expect(server.message).toBe("connection 'env:VLLM_BASE_URL' this run uses is gone; set VLLM_BASE_URL as it was, or start a new run");
   });
 
   test("refuses a name that isn't a connection's and an unknown code, echoing neither", () => {
@@ -1013,6 +1027,160 @@ describe("ConnectionStore", () => {
       expect(error.message).toBe(message);
     }
     expect(store.get("team")).toEqual(renamed);
+  });
+
+  test("a name that is or holds the connection's own key is refused, in add and rename, without showing it", async () => {
+    const store = new ConnectionStore(file);
+    const keyed = (key: string) => ({ provider: "vllm", credentials: new ApiKeyCredentials(key), model: "m" });
+    const HOLDS = "A connection's name can't hold its API key; pick another name";
+    await store.add("gpu", keyed("rig-pass-7"));
+    const refusals = [
+      () => store.add("rig-pass-7", keyed("rig-pass-7")),
+      () => store.add("my-rig-pass-7", keyed("rig-pass-7")),
+      () => store.add("local", keyed("local")),
+      () => store.rename("gpu", "rig-pass-7"),
+      () => store.rename("gpu", "lab-rig-pass-7"),
+    ];
+    for (const refused of refusals) {
+      const error = await rejected(refused());
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe(HOLDS);
+    }
+    expect(store.list().map(({ name }) => name)).toEqual(["gpu"]);
+    // A key of a few letters, such as a local server's dummy one, is part of many names.
+    expect((await store.add("local-vllm", keyed("local"))).connection.name).toBe("local-vllm");
+  });
+
+  test("a name that is or holds a key yian holds is refused, in every command, without showing it", async () => {
+    const env = (name: string) => (name === "VLLM_API_KEY" ? "token-abc123" : undefined);
+    const store = new ConnectionStore(file, { env });
+    const keyed = (key: string, headers?: Record<string, string>) => ({
+      provider: "vllm",
+      credentials: new ApiKeyCredentials(key, headers),
+      model: "m",
+    });
+    await store.add("gpu", keyed("gsk-ab12cd34ef", { "x-team": "lab", "x-pass": "open-sesame" }));
+    const names = ["token-abc123", "my-token-abc123", "gsk-ab12cd34ef", "the-gsk-ab12cd34ef", "open-sesame"];
+    const commands: ((name: string) => unknown)[] = [
+      (name) => store.add(name, keyed("sk-other")),
+      (name) => store.rename("gpu", name),
+      (name) => store.rename(name, "gpu-2"),
+      (name) => store.remove(name),
+      (name) => store.setDefault(name),
+      (name) => store.require(name),
+      (name) => new ConnectionStore(`${file}-2`).addFrom(store, name),
+    ];
+    for (const name of names) {
+      for (const command of commands) {
+        const error = await rejected((async () => command(name))());
+        expect([error instanceof AuthError, error.message]).toEqual([
+          true,
+          name.includes("gsk-") && command === commands[1]
+            ? "A connection's name can't hold its API key; pick another name"
+            : "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own",
+        ]);
+      }
+    }
+    // A short header value or key, such as a local server's dummy one, is part of many names.
+    const dummy = new ConnectionStore(file, { env: (name) => (name === "OPENAI_API_KEY" ? "ollama1" : undefined) });
+    await store.add("gpu-b", keyed("none"));
+    for (const name of ["lab", "ollama1", "none"]) expect((await dummy.add(name, keyed("sk-other"))).replaced).toBeNull();
+    expect((await rejected((async () => store.require("gpu-9"))())).message).toContain("There is no connection 'gpu-9'");
+  });
+
+  test("an endpoint that holds a key yian has, plain or percent-encoded, is refused, as run logs record endpoints", async () => {
+    const vars: Record<string, string> = { VLLM_API_KEY: "token+abc/123", OPENAI_API_KEY: "local" };
+    const store = new ConnectionStore(file, { env: (name) => vars[name] });
+    const at = (endpoint: string, key = "sk-other") =>
+      store.add("gw", { provider: "vllm", credentials: new ApiKeyCredentials(key, { "x-team": "research-team" }), model: "m", endpoint });
+    await store.add("gpu", { provider: "vllm", credentials: new ApiKeyCredentials("gsk-ab12cd34ef"), model: "m", endpoint: "https://gpu.example/v1" });
+    const saved = store.list();
+    // The last key has an escape of its own.
+    for (const shown of ["x-gsk-ab12cd34ef-y", "gsk%2Dab12cd34ef", "token+abc/123", "token%2Babc%2f123", "my%20own%2Dkey-1", "k%41y-12345"]) {
+      const own = { "my%20own%2Dkey-1": "own-key-1", "k%41y-12345": "k%41y-12345" }[shown];
+      const error = await rejected(at(`https://gw.example/${shown}/v1`, own));
+      expect([error instanceof AuthError, error.message]).toEqual([
+        true,
+        "The endpoint contains an API key, which run logs would show; leave the key out of it",
+      ]);
+    }
+    expect(store.list()).toEqual(saved);
+    // Neither a short key nor a header's value is looked for, as either is part of many URLs.
+    expect((await at("https://localhost/research-team/%zz")).connection.endpoint).toBe("https://localhost/research-team/%zz");
+  });
+
+  test("a key that another connection's name or endpoint shows is refused, as a log or a list would show it", async () => {
+    const store = new ConnectionStore(file);
+    const SHOWN = "Another connection's name or endpoint is or holds this API key, and run logs show both; change that one first";
+    const keyed = (key: string) => ({ provider: "vllm", credentials: new ApiKeyCredentials(key), model: "m" });
+    await store.add("work-gateway", keyed("sk-1"));
+    const error = await rejected(store.add("b", keyed("work-gateway")));
+    expect([error instanceof AuthError, error.message]).toEqual([
+      true,
+      SHOWN,
+    ]);
+    await store.add("gw", { ...keyed("sk-2"), endpoint: "https://gw.example/team%2Dkey-77/v1" });
+    const before = store.list();
+    for (const key of ["team-key-77", "team%2Dkey-77"]) {
+      expect((await rejected(store.add("c", keyed(key)))).message).toBe(SHOWN);
+      expect(store.list()).toEqual(before);
+    }
+    // Its own endpoint, replaced with it, and a short key count for nothing.
+    for (const [name, key] of [["gw", "team-key-77"], ["c", "example"]] as const) {
+      await store.add(name, { ...keyed(key), endpoint: "https://gw.example/v1" });
+    }
+    // A connection saved before its name was also a key keeps it, and can be saved again.
+    const own = new ConnectionStore(file, { env: (name) => (name === "VLLM_API_KEY" ? "work-gateway" : undefined) });
+    expect((await own.add("work-gateway", keyed("sk-2"))).keyChanged).toBe(true);
+  });
+
+  /** Write a store whose only connection is `name`, saved with `key`, as an earlier yian let `add` save it. */
+  function saveAs(name: string, key: string): void {
+    const entry = { id: ID_A, provider: "openai", method: "api_key", endpoint: "https://api.openai.com/v1", model: "m" };
+    const connections = { [name]: { ...entry, credentials: { api_key: key } } };
+    fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const text = JSON.stringify({ version: 2, connections, default: name, provider_defaults: { openai: name } });
+    fs.writeFileSync(file, text, { mode: 0o600 });
+  }
+
+  test("a connection saved under a name like a key can be listed, checked and renamed, but no run uses it", async () => {
+    saveAs("sk-team", "private-key");
+    const store = new ConnectionStore(file);
+    expect(store.read()).toMatchObject({ default: "sk-team", connections: [{ name: "sk-team", id: ID_A }] });
+    expect(store.require("sk-team").id).toBe(ID_A);
+    expect((await store.credentials(ID_A, { name: "sk-team" })).credentials).toEqual(new ApiKeyCredentials("private-key"));
+    expect((await store.setDefault("sk-team", { providerOnly: true })).name).toBe("sk-team");
+    for (const layers of [{}, { provider: "openai" }]) {
+      const error = thrown(() => resolveModelConfig(layers, { store, env: () => undefined }));
+      expect([error instanceof RangeError, error.message]).toEqual([
+        true,
+        "The default connection's name looks like an API key, and run logs show names; give it another with `yian " +
+          "connection rename`",
+      ]);
+    }
+    // No name like it can be given now, a copy's neither.
+    const copy = new ConnectionStore(join(tmp, "copy", "auth.json"));
+    for (const giving of [store.add("sk-other", openaiKey()), store.rename("sk-team", "sk-other"), copy.addFrom(store, "sk-team")]) {
+      expect((await rejected(giving)).message).toBe("A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own");
+    }
+    expect((await copy.addFrom(store, "sk-team", { as: "team" })).connection.name).toBe("team");
+    expect(await store.rename("sk-team", "team")).toMatchObject({ name: "team", id: ID_A });
+    expect(resolveModelConfig({}, { store, env: () => undefined })).toMatchObject({ connection: "team" });
+    saveAs("sk-team", "private-key");
+    expect((await store.remove("sk-team")).connection.id).toBe(ID_A);
+  });
+
+  test("a name that is or holds a saved key makes the file unreadable, as every list would show the key", () => {
+    for (const name of ["private-key", "my-private-key"]) {
+      saveAs(name, "private-key");
+      const error = thrown(() => new ConnectionStore(file).read());
+      expect(error).toBeInstanceOf(StorageError);
+      expect(error.message).toStartWith(`Credential storage at ${file} has a login whose name is or holds an API key saved there`);
+      expect(error.message).not.toContain("private-key");
+    }
+    // A local server's dummy key is part of many names.
+    saveAs("local", "local");
+    expect(new ConnectionStore(file).list().map(({ name }) => name)).toEqual(["local"]);
   });
 
   test("setDefault sets the provider's default, and the store's unless providerOnly", async () => {

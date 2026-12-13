@@ -79,7 +79,7 @@ import { ScriptedModel, type ScriptedReply } from "../../src/llm/testing.ts";
 import { type Author, MemoryBase, type MemoryContract, type MemorySession } from "../../src/memory/base.ts";
 import { FileMemory } from "../../src/memory/file.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
-import { checkModelConfig, resolveModelConfig } from "../../src/llm_clients/connection.ts";
+import { checkModelConfig } from "../../src/llm_clients/connection.ts";
 import { ApiKeyCredentials, type ConnectionFields, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { defaultModelAccess, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import {
@@ -1253,15 +1253,18 @@ export function decode(value: Value): Value {
   return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, decode(item)]));
 }
 
-/** Return `value` with each `<key:N>` in its text replaced by `sk-conformance-N`. */
-function fillSecrets(value: Value): Value {
-  if (typeof value === "string") return value.replace(SECRET, "sk-conformance-$1");
-  if (Array.isArray(value)) return value.map(fillSecrets);
+/** Return `value` with `change` applied to each text in it. */
+function withTexts(value: Value, change: (text: string) => string): Value {
+  if (typeof value === "string") return change(value);
+  if (Array.isArray(value)) return value.map((item) => withTexts(item, change));
   if (isMapping(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, fillSecrets(item)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withTexts(item, change)]));
   }
   return value;
 }
+
+/** Return `value` with each `<key:N>` in its text replaced by `sk-conformance-N`. */
+const fillSecrets = (value: Value) => withTexts(value, (text) => text.replace(SECRET, "sk-conformance-$1"));
 
 /** Return the case as the TS runner runs it: values decoded and secrets filled in. */
 export function prepare(case_: Case): Case {
@@ -2089,15 +2092,21 @@ function closedCrashed(request: Value, calls: ReadonlySet<string> | undefined): 
   return { ...(request as Case), messages };
 }
 
+/** The yian ids of a run's AGENT calls in a text, as the run a resume is compared with gave them and as it does. */
+interface CallIds {
+  uncut: (text: string) => string;
+  resumed: (text: string) => string;
+}
+
 /**
  * Return a builder of chat models that serve each call the next `host.models` entry of its node
  * and consumer, taken through `take` when the call is made: the call's own consumer
  * (`consumerOf`). A call's request that
  * differs from its entry's `request` is added to `problems`, naming the entry by its index,
  * `taken` entries of its script before it; for a node with calls in `crashed`, the entry's request
- * reads each such call's result as the `crashed` closer (`closedCrashed`). A call `take` refuses fails at its
- * stream's first read, as a provider's failure does. An `agent` call reaches its `inbox` points
- * (`reaching`).
+ * reads each such call's result as the `crashed` closer (`closedCrashed`). The entries name calls by
+ * `ids.uncut`. A call `take` refuses fails at its stream's first read, as a provider's failure does. An
+ * `agent` call reaches its `inbox` points (`reaching`).
  */
 function scriptedModels(
   take: (label: string, what: string) => Value,
@@ -2105,6 +2114,7 @@ function scriptedModels(
   inbox: Inbox,
   taken: (label: string) => number,
   crashed: ReadonlyMap<string, ReadonlySet<string>>,
+  ids: CallIds,
 ): (provider: string, model: string, nodeId: string, structuredOutput: StructuredOutput) => ChatModel {
   return (provider, model, nodeId, structuredOutput) => ({
     provider,
@@ -2129,10 +2139,10 @@ function scriptedModels(
         const what = `\`${label}[${index}].request\``;
         // By value: TS holds a JSON number as a JS `number` whether it is written `1` or `1.0`.
         const expected = closedCrashed(entry["request"]!, crashed.get(nodeId));
-        const text = difference(what, v1Request(request), expected, { byValue: true });
+        const text = difference(what, withTexts(v1Request(request), ids.uncut), expected, { byValue: true });
         if (text) problems.push({ text });
       }
-      const scriptedModel = new ScriptedModel([scriptedReply(entry)], { provider, model });
+      const scriptedModel = new ScriptedModel([scriptedReply(withTexts(entry, ids.resumed) as Case)], { provider, model });
       const events = scriptedModel.stream(request, options);
       const number = consumer === "agent" ? inbox.count(nodeId, "model_call") : null;
       if (number === null) return events;
@@ -2461,6 +2471,8 @@ interface Host {
   putBack: (last: number) => void;
   /** By node, the AGENT calls a resume closes `crashed`, whose results its model requests read as the closer. */
   crashed: Map<string, ReadonlySet<string>>;
+  /** How a resume names the calls of the case; `calls` and `gateCalls` hold the case's names (`renumbered`). */
+  ids: CallIds;
   /**
    * Throw a `CaseFailure` when a script ran out or was missing or a model call's request differed
    * from its entry's; return a message per script with entries left and per `host.stop` or
@@ -2518,8 +2530,8 @@ function onStore(access: ModelAccess, store: ConnectionStore): ModelAccess {
  * each ask (a TOOL `ask` or an agent's `ask_user`) takes the next `host.human` answer of its node,
  * recorded under the name it was called by, and each backoff the next
  * `host.jitter` draw and each model call the next `host.models` entry of its node and consumer.
- * Every model the run builds is the scripted one, after its config is resolved and checked with
- * `env`. Each stub call reaches its run points once it takes its entry. `log` is the
+ * Every model the run builds is the scripted one, after its config is checked. Each stub call reaches
+ * its run points once it takes its entry. `log` is the
  * run's log file. The ask slot declares, as extras, every input the `flow`'s TOOL `ask` nodes pass
  * beyond yian's ask surface, such as an `adaptive_questions:` brief's context. At a `host.memory`
  * entry's `held` point, the lock of its memory, in its folder in `memories`, is taken and held
@@ -2536,6 +2548,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
   // What each resumable stub answered, by `<where> <call id>`, with the log's `nextSequence` then.
   const answered = new Map<string, { entry: Value; sequence: number }>();
   const crashed: Host["crashed"] = new Map();
+  const ids: CallIds = { uncut: (text) => text, resumed: (text) => text };
   // The pending calls of `ends: waiting` entries, and the notes that landed.
   const ended = new Set<{ readonly callId: string; readonly end: () => void }>();
   // The calls of `ends: never` entries whose owner ends them at their time limit.
@@ -2603,7 +2616,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
 
   /** Record a call to `name`; take its script's next entry, or `null` with no `label` (a pending tool). */
   const call = (name: string, label: string | null, ctx: ToolContext, args: Case): Value => {
-    const record = { args, call_id: ctx.callId, attempt: BigInt(ctx.attempt), node: ctx.node };
+    const record = { args, call_id: ctx.callId && ids.uncut(ctx.callId), attempt: BigInt(ctx.attempt), node: ctx.node };
     if (ctx.callId !== undefined) runs.push({ callId: ctx.callId, sequence: nextSequence(log) });
     let list = calls.get(name);
     if (list === undefined) calls.set(name, (list = []));
@@ -2767,8 +2780,8 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     }
     return (call) => {
       const { tool: name, callId, node, source, attempt } = call;
-      const scopes = call.scopes.map(({ scope, callId: id }) => ({ scope, call_id: id }));
-      gateCalls.push({ tool: name, call_id: callId, node, source: { ...source }, arguments: call.arguments as Case, attempt: BigInt(attempt), scopes });
+      const scopes = call.scopes.map(({ scope, callId: id }) => ({ scope, call_id: ids.uncut(id) }));
+      gateCalls.push({ tool: name, call_id: ids.uncut(callId), node, source: { ...source }, arguments: call.arguments as Case, attempt: BigInt(attempt), scopes });
       // The run's ask handler and its skill loader are never checked.
       if (source.kind === "host" && source.group === null && ["ask_user", "load_skill"].includes(name)) {
         problems.push({ text: `the hook was asked about \`${name}\`, which is never checked` });
@@ -2790,15 +2803,14 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
   const gate = scriptedGate("host.gate", spec["gate"]);
   const resumeGate = scriptedGate("resume.gate", (get(case_, "resume", {}) as Case)["gate"]);
   const count = (label: string) => taken.filter((item) => item.label === label).length;
-  const scripted = scriptedModels(take, problems, inbox, count, crashed);
+  const scripted = scriptedModels(take, problems, inbox, count, crashed, ids);
   // Installed even without `host.models`, so an unscripted model call never reaches a provider.
   const scriptedAccess: ModelAccess = {
     env,
     createModel: (config, { nodeId }) => {
-      // The script replaces only the provider: the config is resolved and checked as yian's own
-      // factory does, so its errors stay yian's. No credential is read.
-      const values = fromHost(config, "llm_config") as Record<string, unknown>;
-      const [validated] = checkModelConfig(resolveModelConfig(values, { env }));
+      // The script replaces only the provider: the bound config is checked as yian's own factory does,
+      // so its errors stay yian's. No credential is read.
+      const [validated] = checkModelConfig(fromHost(config, "llm_config") as Record<string, unknown>);
       return scripted(validated.provider!, validated.model!, nodeId, validated.structuredOutput ?? "native");
     },
   };
@@ -2870,7 +2882,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     return running ? until(() => landings > before, () => "the note after a touch") : Promise.resolve();
   };
   return {
-    tools: Object.fromEntries(tools), resumeTools: Object.fromEntries([...tools, ...resumed]), random, models, inbox, stop, calls, runs, gate, resumeGate, gateCalls, taken, putBack, crashed,
+    tools: Object.fromEntries(tools), resumeTools: Object.fromEntries([...tools, ...resumed]), random, models, inbox, stop, calls, runs, gate, resumeGate, gateCalls, taken, putBack, crashed, ids,
     check, sent, release: releaseLocks, background, endWaiting, abandon: () => (ended.clear(), timing.clear(), (cutWith = null)), notes, nextNote, clock,
     cut: (error) => {
       cutWith ??= { error };
@@ -2947,7 +2959,7 @@ const TRACE: ReadonlyMap<string, TraceRow> = new Map<string, TraceRow>([
     [null, ["num_workers", "defaults", "effective_llm_by_static_path", "call_time_llm", "gated"]],
   ],
   ["run_resumed", [null, ["retry_node_ids", "num_workers", "closed_calls", "gated"]]],
-  ["run_stopped", [null, ["reason", "node_ids"]]],
+  ["run_stopped", [null, ["reason", "node_ids", "connection"]]],
   ["node_waiting", ["node_id", ["call_ids", "waits", "steer_inbox"]]],
   ["node_woken", ["node_id", ["timed_out"]]],
   ["run_waiting", [null, ["node_ids"]]],
@@ -2988,23 +3000,6 @@ function deadlineHolders(kind: string, payload: Case): Case[] {
   if (kind === "node_waiting") return payload["waits"] as Case[];
   const step = kind === "node_step" ? (payload["step"] as Case) : null;
   return step !== null && step["kind"] === "pending" ? [step] : [];
-}
-
-/** Return a connection record with only its `method`, `source` and `endpoint`. */
-function cut(connection: Case): Case {
-  const names = ["method", "source", "endpoint"].filter((name) => Object.hasOwn(connection, name));
-  return Object.fromEntries(names.map((name) => [name, connection[name]!]));
-}
-
-/**
- * Return an agent's LLM config projected to the trace: its `llm_config` fields (keys not
- * starting with `_`) stay, and its `_connection` is cut; any other `_` key is dropped.
- */
-function llm(config: Case): Case {
-  const kept = Object.fromEntries(Object.entries(config).filter(([key]) => !key.startsWith("_")));
-  const connection = get(config, "_connection") ?? null;
-  if (connection !== null) kept["_connection"] = cut(connection as Case);
-  return kept;
 }
 
 /**
@@ -3058,22 +3053,6 @@ export function trace(lines: readonly string[], flow: ComposedFlow): Value[][] {
     const [nodeField, kept] = row;
     let node = nodeField === null ? null : (payload[nodeField] ?? null);
     if (kind === "node_failed") node = (node as Case)["node_id"] ?? null;
-    if (kind === "run_started") {
-      const effective = payload["effective_llm_by_static_path"] as Case;
-      payload["effective_llm_by_static_path"] = Object.fromEntries(
-        Object.entries(effective).map(([path, config]) => [path, llm(config as Case)]),
-      );
-      const callTime = get(payload, "call_time_llm") ?? null;
-      if (callTime !== null) {
-        // `selection` is internal; its effect is each agent's `effective_llm_config` step.
-        const agents = (callTime as Case)["agents"] as Case;
-        payload["call_time_llm"] = {
-          agents: Object.fromEntries(
-            Object.entries(agents).map(([path, config]) => [path, llm(config as Case)]),
-          ),
-        };
-      }
-    }
     if (kind === "pool_commit") {
       if (payload["key"] === node) delete payload["key"];
       // The run start's clock values are times.
@@ -3091,9 +3070,8 @@ export function trace(lines: readonly string[], flow: ComposedFlow): Value[][] {
       // Step times are times.
       for (const time of STEP_TIMES) delete step[time];
       nameOwner(step, owners);
-      if ((get(step, "effective_llm_config") ?? null) !== null) {
-        step["effective_llm_config"] = llm(step["effective_llm_config"] as Case);
-      }
+      const config = get(step, "effective_llm_config") as Case | undefined;
+      if (config?.["_connection"] === null) delete config["_connection"];
     }
     if (kind === "background_attached") nameOwner(payload, owners, true);
     const projected = Object.fromEntries(
@@ -3806,8 +3784,11 @@ async function checkInvariants(
   if (status === "crashed" || status === "stopped") addCrashedAttempts(counts, state.acceptedStarts, state.lastStopSequence);
   const first = envelopes[0]!;
   const started = first.record as RunStartedRecord;
+  const lastStop = envelopes.findLast(({ kind }) => kind === "run_stopped")?.payload;
+  const fault = lastStop?.["connection"] as Case | undefined;
   const expected = {
     status,
+    stop: status === "stopped" ? { reason: lastStop!["reason"], connection: fault?.["name"] ?? null, code: fault?.["code"] ?? null } : null,
     inFlight: finished === null ? [...state.acceptedStarts.keys()] : [],
     crashedAttempts: Object.fromEntries(counts),
     runId: first.runId,
@@ -3964,6 +3945,35 @@ function againRead(entries: readonly Value[][], entry: Value[] | undefined): Val
   return [entry![0]!, entry![1]!, { ...(entry![2] as Case), background: { ...background, again: `${String(named?.[0])} ${String(named?.[1])}` } }];
 }
 
+/**
+ * Return how the resume of a cut after record `k` of `records`, run `runId`'s, names the calls the uncut run
+ * made after it. An agent cut off after its start's `llm_config` step records another as it starts again, so
+ * each of its later steps is one higher, and a call id holds its reply's step.
+ */
+function renumbered(records: readonly RecordEnvelope[], k: number, runId: string): CallIds {
+  // Each running agent's last step, once this start of it recorded its config.
+  const running = new Map<string, number | null>();
+  for (const { record, kind, payload } of records.slice(0, k + 1)) {
+    const node = (kind === "node_failed" ? (payload["failure"] as Case)["node_id"] : payload["node_id"]) as string;
+    if (kind === "node_started" || kind === "node_woken") running.set(node, null);
+    if (["node_waiting", "node_succeeded", "node_routed", "node_failed"].includes(kind)) running.delete(node);
+    if (!(record instanceof NodeStepRecord) || !running.has(node)) continue;
+    if (record.step["kind"] === "llm_config" || running.get(node) !== null) running.set(node, record.n);
+  }
+  const moved = (by: 1 | -1) => (text: string) => {
+    let renamed = text;
+    for (const [node, last] of running) {
+      if (last === null) continue;
+      const before = `${runId}/${node}/`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      renamed = renamed.replace(new RegExp(`(?<![\\w/])(${before})(\\d+)(?=/\\d)`, "g"), (id, prefix: string, n: string) =>
+        Number(n) > last ? `${prefix}${Number(n) + by}` : id,
+      );
+    }
+    return renamed;
+  };
+  return { uncut: moved(-1), resumed: moved(1) };
+}
+
 /** An AGENT tool call a cut cut off: its tool's name, its yian call id, and whether the cut log holds its hold. */
 interface CutCall {
   readonly name: string;
@@ -3984,6 +3994,7 @@ interface CutCall {
  * Holds narrow it, as the log shows: a held call starts only in an evaluation after its release
  * that no interrupt preceded, and a call behind a hold of its reply (a later group's) only once
  * every such hold has its record, in an evaluation after the last of their answers and releases.
+ * An evaluation cut before its `llm_config` step started nothing, so it counts for neither.
  */
 function cutCalls(
   records: readonly RecordEnvelope[],
@@ -3998,6 +4009,7 @@ function cutCalls(
   const holds = new Map<string, { node: string; n: number; groupEnd: number; seq: number }>();
   const released = new Map<string, number>();
   const recorded = new Map<string, number>();
+  const began = new Map<string, number>();
   const evaluations = new Map<string, number[]>();
   const interrupts = new Map<string, number[]>();
   const registered = new Map<string, number>();
@@ -4006,13 +4018,14 @@ function cutCalls(
   for (const { record, kind, payload, seq } of records.slice(0, k + 1)) {
     const node = (kind === "node_failed" ? (payload["failure"] as Case)["node_id"] : payload["node_id"]) as string;
     if (kind === "node_started" || kind === "node_woken") {
-      note(evaluations, node, seq);
+      began.set(node, seq);
       running.add(node);
     }
     if (["node_waiting", "node_succeeded", "node_routed", "node_failed"].includes(kind)) running.delete(node);
     if (kind === "interrupted") for (const each of payload["nodes"] as string[]) note(interrupts, each, seq);
     if (!(record instanceof NodeStepRecord)) continue;
     const { step, nodeId, n } = record;
+    if (step["kind"] === "llm_config") note(evaluations, nodeId, began.get(nodeId)!);
     if (step["kind"] === "tool_result") {
       const callId = replies.get(nodeId)?.get(step["call_id"] as string);
       if (callId !== undefined) recorded.set(callId, seq);
@@ -4265,6 +4278,8 @@ export const SWEEP_COUNTS = { open: 0, owed: 0, attached: 0, lost: 0 };
  * run took before the end note still count, and each such call must settle or run again, and owe
  * nothing more (unless a hold stands or the run ended). The results the resume writes of a reply the cut cut through, but a closed call's
  * or a built-in's, are the uncut run's.
+ * A resume may number its calls one higher (`renumbered`): the case's ids are translated for it, and its
+ * ids back to the uncut run's before they are compared.
  */
 export async function crashSweep(
   case_: Case,
@@ -4362,7 +4377,7 @@ export async function crashSweep(
     hostless.has(callId) || resumableTools.has(name) || BACKGROUND_TOOL_NAMES.has(name) || stubCalled(spec, name)?.stub["resumable"] === true;
   // Every AGENT call of the uncut run with its tool's name, the seq of each reply, each call's
   // `pending` steps (registrations and holds) and release, the seq of each hold, and each released
-  // call it ran with the seq of its node's first start or wake after the release.
+  // call it ran with the seq of its node's first `llm_config` step after the release.
   const agentCalls = new Map<string, string>();
   const replySeqs = new Map<string, number>();
   const pendings = new Map<string, number[]>();
@@ -4389,8 +4404,8 @@ export async function crashSweep(
     if (step["kind"] !== "released") continue;
     releases.set(callId, seq);
     if (!ran.has(callId)) continue;
-    const wake = uncutRecords.find((each) => each.seq > seq && ["node_started", "node_woken"].includes(each.kind) && each.payload["node_id"] === nodeId);
-    if (wake !== undefined) releasedWakes.set(callId, wake.seq);
+    const config = uncutRecords.find(({ seq: at, record: each }) => at > seq && each instanceof NodeStepRecord && each.nodeId === nodeId && each.step["kind"] === "llm_config");
+    if (config !== undefined) releasedWakes.set(callId, config.seq);
   }
   // A call that waited behind a hold was planned, though never checked: a log cut before the
   // hold's step shows it as a call that may have run. An exempt call, or one refused before its
@@ -4452,7 +4467,8 @@ export async function crashSweep(
     const hooks = runHooks(log, env, scripted, start);
     // The module calls of the cut run and the resume, by call id with their attempts.
     const moduleCalls: [string, number][] = [];
-    const onModule = ({ callId, attempt }: ToolContext) => void (callId !== undefined && moduleCalls.push([callId, attempt]));
+    const onModule = ({ callId, attempt }: ToolContext) =>
+      void (callId !== undefined && moduleCalls.push([scripted.ids.uncut(callId), attempt]));
     // The uncut run's id, so the runs agree on it when the case gives none.
     const cut = () => runFlow(flow, { ...inputs, ...memories.bind() }, { ...args, ...hooks, runId: uncut.runId });
     await withModuleCalls(onModule, () => cutAt(log, scripted, k, () => drive(log, scripted, hooks, memories, cut, [...items]), at));
@@ -4485,6 +4501,8 @@ export async function crashSweep(
     const reopen = { env, tools: scripted.tools, models: scripted.models };
     await checkInvariants(flow, log, reopen, null, at);
     beforeResume(log, memories.roots);
+    Object.assign(scripted.ids, renumbered(uncutRecords, k, uncut.runId));
+    const { uncut: uncutIds, resumed: resumedIds } = scripted.ids;
     const open = cutCalls(uncutRecords, k, uncut.runId, made);
     // Each call the cut cut off, resumable or not: the resume closes it or sends it again.
     const cutOff = [...open].flatMap(([node, calls]) => [...calls].map(([id, call]) => ({ node, id, ...call })));
@@ -4530,7 +4548,7 @@ export async function crashSweep(
       const waits = items[items.length - rest.length - 1]?.["hold"] === true;
       const skips = (item: Case) => closing.has((item["complete"] ?? item["release"]) as string);
       const put = async (item: Case) => {
-        if (!skips(item)) await deliver(log, item, env);
+        if (!skips(item)) await deliver(log, withTexts(item, resumedIds) as Case, env);
       };
       untouch(spec, log);
       resumed = (await withModuleCalls(onModule, async () => moveOn(waits ? null : await step(), rest, put, step, scripted)))!;
@@ -4638,7 +4656,7 @@ export async function crashSweep(
       const results = agentResults(records, uncut.runId);
       for (const [name, list] of uncutHost.calls) {
         for (const { call_id: callId, node } of list) {
-          const result = results.get(callId as string);
+          const result = results.get(resumedIds(callId as string));
           if (result === undefined || result["closed"] === "skipped") allow(scriptLabel(spec, node as string, name));
         }
       }
@@ -4678,12 +4696,12 @@ export async function crashSweep(
     // Past its script's end, an allowed model overrun fails its model call, and so the run.
     const overran = [...overruns].some((label) => resumed.failure?.message === `\`${label}\` is used up`);
     if (strong && !changed) {
-      compare(`output${at}`, output(resumed, flow), output(uncut, flow), { byValue: true });
+      compare(`output${at}`, withTexts(output(resumed, flow), uncutIds), output(uncut, flow), { byValue: true });
       // An end a hold held, written again at the reconcile, gives no time: when it ended is unknown
       // there. A cancel note the reconcile sends is timed by its cancel's record, on the log's clock.
       const untimed = (value: unknown) =>
         owedAt.length === 0 ? value : JSON.parse(JSON.stringify(value).replace(/\) (ended|was cancelled) after \d+ s: /g, ") $1: "));
-      compare(`node outcomes${at}`, untimed(outcomes(log)), untimed(expected));
+      compare(`node outcomes${at}`, untimed(withTexts(outcomes(log), uncutIds)), untimed(expected));
     } else if (resumed.status !== uncut.status && !(changed && overran) && !((lostMove || lostAt.length > 0) && waitsForNotes(resumed))) {
       // Without the strong oracle, a resume still ends as the uncut run did.
       throw new CaseFailure(`the resume ${resumed.status}, the uncut run ${uncut.status}${at}`);

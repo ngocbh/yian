@@ -151,14 +151,20 @@ test("a saved login's settings go with its key to its provider's agents only", a
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
 
-  const { agent, "child/nested": nested, other } = JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload[
-    "effective_llm_by_static_path"
-  ];
-  const connection = { source: "store", organization: "org-abc", project: "proj-abc", header_names: ["X-Gateway", "x-trace"] };
+  // The config each agent's start recorded, by node id.
+  const { agent, "child/nested": nested, other } = Object.fromEntries(
+    readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.includes('"kind":"llm_config"'))
+      .map((line) => JSON.parse(line).payload)
+      .map(({ node_id, step }) => [node_id, step["effective_llm_config"]]),
+  );
+  const connection = { name: "openai", organization: "org-abc", project: "proj-abc", header_names: ["X-Gateway", "x-trace"] };
   expect(agent).toMatchObject({ provider: "openai", model: "gpt-5.4", _connection: connection });
   expect(nested).toMatchObject({ provider: "openai", model: "nested-model", _connection: connection });
   // Another provider's agent gets none of the login's settings.
-  expect(Object.keys(other["_connection"]).sort()).toEqual(["credential_id", "endpoint", "method", "source", "store_path"]);
+  const none = { name: "env:ANTHROPIC_API_KEY", organization: null, project: null, header_names: [] };
+  expect(other["_connection"]).toMatchObject(none);
   expectHidden(path, [result], [HEADER_VALUE, OTHER_VALUE, SENTINEL]);
 
   const names = ["authorization", "x-api-key", "openai-organization", "openai-project", "x-gateway", "x-trace"];

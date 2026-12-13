@@ -4,8 +4,8 @@
  * The compile-time cascade (`compile/llm_cascade.ts`) merges each agent's authored layers over the
  * static call tree and calls `resolveAgentConfig` per agent; `validateLayer` checks every layer
  * before it is merged and `requireConcreteSelection` checks a complete or recorded config before a
- * run uses it. Nothing here reads the environment or saved settings: the host passes its defaults
- * and saved models in. Every function takes yian values (integers as `bigint`); a key whose value
+ * run uses it. Nothing here reads the environment or saved settings: the host passes a view of its
+ * connections in. Every function takes yian values (integers as `bigint`); a key whose value
  * is `undefined` is absent, while `null` counts as written.
  */
 
@@ -21,12 +21,15 @@ import {
   removedFormError,
   RETIRED_LLM_CONFIG_KEYS,
   SUPPORTED_LLM_PROVIDERS,
-  validateBaseUrl,
 } from "./config.ts";
 import {
+  absentConnection,
   type AgentConfig,
+  type ConnectionView,
   missingModelMessage,
-  validateConnection,
+  otherProvider,
+  type RequestedConnection,
+  resolveRequested,
 } from "./connection.ts";
 import { blockSchema, checkObject, type Issue, ValidationError } from "./provider_blocks.ts";
 
@@ -36,54 +39,62 @@ const REQUIRED_SELECTION_FIELDS: readonly string[] = ["provider", "model"];
  * Return one agent's complete effective configuration from its merged authored layers.
  *
  * `authored` is the agent's node layer already merged over its flow, enclosing and host layers (or
- * over nothing under `inherit: false`); it is not mutated. `defaults` other than `model` (the
- * lowest-precedence host defaults, possibly empty) fill the gaps under it. An unset model comes
- * from `providerModels` (saved models by provider) for the resolved provider, or from `defaults`
- * when that provider is the default one; a list or record provider has no model. The
- * result is then checked as a concrete selection. `strayModel` says `YIAN_DEFAULT_MODEL` was set
- * without a default provider, and `defaultError` why the default connection can't be used. Every
- * message names `path`, the agent's static path, unless `label`, the authored site of a synthesized
- * agent's `llm_config`, is given.
+ * over nothing under `inherit: false`); it is not mutated. `view` is the run start's: where a layer
+ * sets no provider or no model, the connection the layers request in it gives them (their own, else
+ * their provider's default, else the overall default), and its name is the result's `connection`, so
+ * a default changed later doesn't move the agent. Layers that set both and no connection request
+ * one at each start. With `view` `null`, for models that bind no connection, nothing is filled. The
+ * result is then checked as a concrete selection. Every message names `path`, the agent's static
+ * path, unless `label`, the authored site of a synthesized agent's `llm_config`, is given.
  *
- * Returns a new configuration that shares no value with the inputs. Throws `RangeError` if the
- * agent has no provider or no model, or the result is not a concrete, valid selection.
+ * Returns a new configuration that shares no value with the input. Throws `RangeError` if the agent
+ * has no provider or no model, its connection is missing, refused or another provider's, or the
+ * result is not a concrete, valid selection.
  */
 export function resolveAgentConfig(
   authored: Readonly<AgentConfig>,
-  options: {
-    defaults: Readonly<AgentConfig>;
-    providerModels: Readonly<Record<string, string>>;
-    strayModel: boolean;
-    defaultError?: string | null;
-    path: string;
-    label: string | null;
-  },
+  options: { view: ConnectionView | null; path: string; label: string | null },
 ): AgentConfig {
-  const { defaults, providerModels, strayModel, defaultError = null, path, label } = options;
-  const written = structuredClone(authored) as AgentConfig;
-  const fill = Object.fromEntries(Object.entries(structuredClone(defaults)).filter(([key]) => key !== "model"));
-  const config = mergeLlmConfig(written, fill);
-  const provider = own(config, "provider");
-  if (!truthy(provider)) {
-    throw new YianRangeError(missingModelMessage(path, null, { strayModel, defaultError, label }));
+  const { view, path, label } = options;
+  const config = mergeLlmConfig(structuredClone(authored) as AgentConfig, {});
+  const lacks = (field: string) => !truthy(own(config, field));
+  if (view !== null && (has(config, "connection") || lacks("provider") || lacks("model"))) {
+    fillFromConnection(config, view, label ?? `Agent ${reprText(path)}`);
   }
-  if (!truthy(own(written, "model"))) {
-    // Keyed by value: a primitive default provider matches its clone, a list or record one never
-    // does.
-    const models = new Map<unknown, unknown>(Object.entries(providerModels));
-    const defaultProvider = own(defaults, "provider");
-    const defaultModel = own(defaults, "model");
-    if (truthy(defaultProvider) && truthy(defaultModel) && !models.has(defaultProvider)) {
-      models.set(defaultProvider, defaultModel);
-    }
-    const model = models.get(provider);
-    if (!truthy(model)) {
-      throw new YianRangeError(missingModelMessage(path, provider, { strayModel, label }));
-    }
-    config["model"] = model;
+  if (lacks("provider") || lacks("model")) {
+    const provider = own(config, "provider") ?? null;
+    const strayModel = provider === null && (view?.defaultModel ?? null) !== null;
+    throw new YianRangeError(missingModelMessage(path, provider, { strayModel, label }));
   }
   requireConcreteSelection(config, { path, label });
   return config;
+}
+
+/**
+ * Set on `config` the provider, the model and the name of the connection it requests in `view`, what there
+ * is of them. Messages name `subject`.
+ */
+function fillFromConnection(config: AgentConfig, view: ConnectionView, subject: string): void {
+  const refused = (message: string, cause?: unknown) => new YianRangeError(`${subject}: ${message}`, { cause });
+  const { connection: named = null, provider = null, model = null } = config as Partial<Record<string, string | null>>;
+  let requested: RequestedConnection | null;
+  try {
+    requested = resolveRequested(view, { connection: named, provider, model });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    throw refused(error.message, error);
+  }
+  if (requested !== null) {
+    const { name, connection } = requested;
+    if (connection === null) throw refused(absentConnection(name, { provider, isDefault: named === null }));
+    if (provider !== null && provider !== connection.provider) {
+      throw refused(otherProvider(name, connection.provider, provider));
+    }
+    config["connection"] = name;
+    config["provider"] = connection.provider;
+  }
+  const used = requested === null ? (model ?? view.defaultModel) : requested.model;
+  if (used !== null) config["model"] = used;
 }
 
 /**
@@ -93,23 +104,13 @@ export function resolveAgentConfig(
  * agent's static path, unless `label`, the authored site of a synthesized agent's `llm_config`, is
  * given.
  *
- * Throws `RangeError` if the config has an invalid base_url, a bad field, or no concrete
- * provider/model.
+ * Throws `RangeError` if the config has a bad field, or no concrete provider/model.
  */
 export function requireConcreteSelection(
   config: Readonly<AgentConfig>,
   options: { path: string; label?: string | null },
 ): void {
   const subject = options.label || reprText(options.path);
-  if (has(config, "base_url")) {
-    if (own(config, "provider") !== "azure") {
-      throw new YianRangeError(
-        `effective LLM config for ${subject} has a base_url; only provider azure takes one, as its resource endpoint`,
-      );
-    }
-    // A recorded map is replayed on resume; check its URL before any node runs.
-    prefixed(subject, () => validateBaseUrl(config["base_url"]));
-  }
   // A retired key can only come from a map recorded before it retired; such a finished run still
   // replays, and resuming an unfinished one refuses it per agent.
   validateLayer(Object.fromEntries(Object.entries(config).filter(([key]) => !RETIRED_LLM_CONFIG_KEYS.has(key))));
@@ -123,11 +124,11 @@ export function requireConcreteSelection(
 }
 
 /**
- * Reject credentials, unknown fields, retired options, malformed connection metadata and over-deep
- * provider blocks before composition.
+ * Reject credentials, unknown fields, retired options and over-deep provider blocks before
+ * composition.
  *
  * `config` is one authored, host, or defaults layer, of yian values. Throws `RangeError` if the
- * layer sets a credential field, a retired or unknown key, or a malformed connection;
+ * layer sets a credential field, or a retired or unknown key;
  * `ValidationError` (a `RangeError`) if a provider block's free-form field nests deeper than
  * `current().maxValueNesting` levels, located as `LLMConfig` locates it.
  */
@@ -141,7 +142,7 @@ export function validateLayer(config: Readonly<AgentConfig>): void {
   // checked against the effective config before the run starts (`checkModelConfig`) and when the
   // model client is built.
   const unknown = Object.keys(config)
-    .filter((key) => has(config, key) && !LLM_CONFIG_KEYS.has(key) && key !== "_connection")
+    .filter((key) => has(config, key) && !LLM_CONFIG_KEYS.has(key))
     .sort(compareCodeUnits);
   if (unknown.length > 0) {
     throw new YianRangeError(
@@ -149,8 +150,6 @@ export function validateLayer(config: Readonly<AgentConfig>): void {
         `(allowed: ${[...LLM_CONFIG_KEYS].sort(compareCodeUnits).join(", ")})`,
     );
   }
-  // `null`, not `undefined`, so a layer without a provider isn't checked as an openai one.
-  if (has(config, "_connection")) validateConnection(config["_connection"], own(config, "provider") ?? null);
   rejectDeepBlocks(config);
 }
 
@@ -167,16 +166,6 @@ function rejectDeepBlocks(config: Readonly<AgentConfig>): void {
     }
   }
   if (issues.length > 0) throw new ValidationError("LLMConfig", issues);
-}
-
-/** Run `check`, prefixing the message of a `RangeError` it throws with the config's subject. */
-function prefixed(subject: string, check: () => unknown): void {
-  try {
-    check();
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
-    throw new YianRangeError(`effective LLM config for ${subject}: ${error.message}`);
-  }
 }
 
 /** Whether the yian value `value` counts as set: empty strings, lists and records don't. */

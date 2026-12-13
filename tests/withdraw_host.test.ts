@@ -150,7 +150,7 @@ test("live: a steer queued during the reply's final answer comes back, and no la
   expect(done.output).toBe(chunks.join(""));
   expect(taken).toEqual([{ seq: sent, value: "more", by: null }]);
   const steps = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === "reply" ? [record.step["kind"]] : []));
-  expect(steps).toEqual(["model_call"]);
+  expect(steps).toEqual(["llm_config", "model_call"]);
 });
 
 test("two hosts racing: two live withdraws in one tick give the sends once and []", async () => {

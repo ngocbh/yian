@@ -104,11 +104,11 @@ test("one call pends, its sibling's result is written, the agent waits; complete
   const { log, options, result } = await start(model, tools);
 
   expect(result.status, result.failure?.message).toBe("waiting");
-  expect(result.waits.map((w) => [w.node, w.callId, w.tool, w.settled])).toEqual([["agent", "r/agent/1/0", "ask_user", false]]);
+  expect(result.waits.map((w) => [w.node, w.callId, w.tool, w.settled])).toEqual([["agent", "r/agent/2/0", "ask_user", false]]);
   expect(kinds(log).slice(-5)).toEqual(["model_call", "pending", "tool_result", "node_waiting", "run_waiting"]);
-  expect(pendingCalls(log).map((c) => [c.callId, c.tool, c.arguments])).toEqual([["r/agent/1/0", "ask_user", { question: "Ship?" }]]);
+  expect(pendingCalls(log).map((c) => [c.callId, c.tool, c.arguments])).toEqual([["r/agent/2/0", "ask_user", { question: "Ship?" }]]);
 
-  expect(await complete(log, "r/agent/1/0", { output: "yes" })).toBeNumber();
+  expect(await complete(log, "r/agent/2/0", { output: "yes" })).toBeNumber();
   const resumed = await advance(options);
 
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
@@ -134,7 +134,7 @@ test("an agent with a steer inbox waits with it; a steer sent while it waits joi
   expect(waiting.steerInbox).toBe("notes");
 
   await send(log, "notes", "only the 2024 rows");
-  await complete(log, "r/agent/1/0", { output: "yes" });
+  await complete(log, "r/agent/2/0", { output: "yes" });
   const resumed = await advance(options);
 
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
@@ -152,7 +152,7 @@ test("a complete landing while a sibling still runs is accepted, and the node wa
   const model = new ScriptedModel([callReply(["ask_user", { question: "Ship?" }, "c1"], ["gate", {}, "c2"]), textReply("done")], CONFIG);
   const { gate, log, running } = await startGated(model);
   await gate.entered;
-  expect(await complete(log, "r/agent/1/0", { output: "yes" })).toBeNumber();
+  expect(await complete(log, "r/agent/2/0", { output: "yes" })).toBeNumber();
   gate.release("opened");
   const result = await running;
 
@@ -179,15 +179,15 @@ test("two calls pend: node_waiting names both, in call order; answers go back in
   const { log, options, result } = await start(model, { ask_user: () => pending(), lookup: lookup(() => pending()) });
 
   expect(result.status, result.failure?.message).toBe("waiting");
-  expect(result.waits.map((w) => w.callId)).toEqual(["r/agent/1/0", "r/agent/1/1"]);
+  expect(result.waits.map((w) => w.callId)).toEqual(["r/agent/2/0", "r/agent/2/1"]);
   expect(pendingCalls(log).map((c) => [c.callId, c.tool, c.arguments])).toEqual([
-    ["r/agent/1/0", "ask_user", { question: "Ship?" }],
-    ["r/agent/1/1", "lookup", {}],
+    ["r/agent/2/0", "ask_user", { question: "Ship?" }],
+    ["r/agent/2/1", "lookup", {}],
   ]);
-  await complete(log, "r/agent/1/1", { output: "found" });
+  await complete(log, "r/agent/2/1", { output: "found" });
   // One answer of two: the agent still waits.
   expect((await advance(options)).status).toBe("waiting");
-  await complete(log, "r/agent/1/0", { output: "yes" });
+  await complete(log, "r/agent/2/0", { output: "yes" });
   const resumed = await advance(options);
 
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
@@ -200,7 +200,7 @@ test("two calls pend: node_waiting names both, in call order; answers go back in
 test("a completed error reads as an error result", async () => {
   const model = new ScriptedModel([callReply(["ask_user", { question: "Ship?" }, "c1"]), textReply("done")], CONFIG);
   const { log, options } = await start(model, { ask_user: () => pending() }, "ask_user");
-  await complete(log, "r/agent/1/0", { error: "denied" });
+  await complete(log, "r/agent/2/0", { error: "denied" });
   const resumed = await advance(options);
 
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
@@ -210,7 +210,7 @@ test("a completed error reads as an error result", async () => {
 test("cancel names a waiting agent's call with its reply's arguments", async () => {
   const model = new ScriptedModel([callReply(["ask_user", { question: "Ship?" }, "c1"])], CONFIG);
   const { log } = await start(model, { ask_user: () => pending() }, "ask_user");
-  expect((await cancel(log)).map((c) => [c.callId, c.tool, c.arguments])).toEqual([["r/agent/1/0", "ask_user", { question: "Ship?" }]]);
+  expect((await cancel(log)).map((c) => [c.callId, c.tool, c.arguments])).toEqual([["r/agent/2/0", "ask_user", { question: "Ship?" }]]);
   expect(pendingCalls(log)).toEqual([]);
 });
 
@@ -223,10 +223,10 @@ test("a call after an unparsed one keeps its place among the reply's calls: its 
 
   expect(result.status, result.failure?.message).toBe("waiting");
   const step = steps(log).find((each) => each["kind"] === "pending")!;
-  expect([step["call_id"], step["index"]]).toEqual(["r/agent/1/1", 1n]);
-  expect(pendingCalls(log).map((c) => [c.callId, c.arguments])).toEqual([["r/agent/1/1", { question: "Ship?" }]]);
+  expect([step["call_id"], step["index"]]).toEqual(["r/agent/2/1", 1n]);
+  expect(pendingCalls(log).map((c) => [c.callId, c.arguments])).toEqual([["r/agent/2/1", { question: "Ship?" }]]);
 
-  await complete(log, "r/agent/1/1", { output: "yes" });
+  await complete(log, "r/agent/2/1", { output: "yes" });
   const resumed = await advance(options);
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
   expect(sentResults(model, 1)).toEqual([
@@ -256,9 +256,9 @@ test("an action sent while the agent waits on ask_user leaves the ask open; it j
   const still = await advance(options);
   expect(still.status, still.failure?.message).toBe("waiting");
   expect(model.requests).toHaveLength(1);
-  expect(pendingCalls(log).map((call) => [call.callId, call.tool])).toEqual([["r/agent/1/0", "ask_user"]]);
+  expect(pendingCalls(log).map((call) => [call.callId, call.tool])).toEqual([["r/agent/2/0", "ask_user"]]);
 
-  await complete(log, "r/agent/1/0", { output: "yes" });
+  await complete(log, "r/agent/2/0", { output: "yes" });
   const resumed = await advance(options);
   expect(resumed.output).toBe("done");
   expect(sentResults(model, 1)).toEqual([["c1", "yes", false]]);
@@ -271,7 +271,7 @@ test("an agent with a steer inbox whose tool returns pending() waits", async () 
   const { log, result } = await start(model, { ask_user: () => pending() }, "ask_user", { steerInbox: true });
 
   expect(result.status, result.failure?.message).toBe("waiting");
-  expect(pendingCalls(log).map((call) => call.callId)).toEqual(["r/agent/1/0"]);
+  expect(pendingCalls(log).map((call) => call.callId)).toEqual(["r/agent/2/0"]);
 });
 
 test("pending() outside a durable run fails the agent", async () => {
@@ -396,7 +396,7 @@ test("with one worker, a woken agent waits for the running node's slot", async (
     runId: "r",
   });
   await gate.entered; // the agent pended and waits; slow holds the one slot
-  await complete(log, "r/agent/1/0", { output: "yes" });
+  await complete(log, "r/agent/2/0", { output: "yes" });
   await new Promise((resolve) => setTimeout(resolve, 5));
   expect(kinds(log)).not.toContain("node_woken");
   gate.release();
@@ -445,7 +445,7 @@ output: \${agent.output}
     runId: "r",
   });
   await gate.entered; // agent and lead wait; slow holds the one slot
-  await complete(log, "r/agent/1/0", { output: "yes" });
+  await complete(log, "r/agent/2/0", { output: "yes" });
   clock.set(START + 120_000);
   // A macrotask: a dispatcher spinning on microtasks would starve it, and the run would never end.
   setTimeout(() => gate.release(), 20);

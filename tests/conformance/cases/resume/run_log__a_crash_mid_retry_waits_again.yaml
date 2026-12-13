@@ -1,7 +1,7 @@
 # The agent's first attempt fails with a 503 (YIAN_MODEL_RETRIES=1, a draw of 0: a 0.5 s wait)
-# and is written as a failed model_call (record 9); the crash cuts the run in the wait, losing
+# and is written as a failed model_call (record 10); the crash cuts the run in the wait, losing
 # the second attempt's reply. The resumed agent waits the recorded 0.5 s again and makes the
-# call as attempt 2, the retry the first start had left: its reply is step 2.
+# call as attempt 2, the retry the first start had left: its reply is step 4.
 kind: resume
 flow: |
   id: replay-mid-retry
@@ -31,7 +31,7 @@ host:
             role: assistant
             parts: [{type: text, text: A line.}]
   jitter: [0.0]
-  crash_after_record: 9
+  crash_after_record: 10
 expect:
   output: {status: succeeded, output: A line.}
   trace:
@@ -40,10 +40,6 @@ expect:
       - defaults: {MODEL_RETRIES: 1}
         effective_llm_by_static_path:
           write:
-            _connection:
-              endpoint: https://api.openai.com/v1
-              method: api_key
-              source: environment
             model: gpt-5.5
             provider: openai
         num_workers: 0
@@ -59,50 +55,36 @@ expect:
       - write
       - n: 1
         step:
-          error:
-            kind: server
-            message: The server is temporarily unavailable
-          kind: model_call
-          model: gpt-5.5
-          output: null
-          purpose: chat
-          request_sha256: 61d71014ca3090c0a6f8753602c207b5143734596ea410b26a367279a943b9f2
-          retry_in: 0.5
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, write, {n: 2, step: {connection: null, error: {kind: server, message: The server is temporarily unavailable}, kind: model_call, model: gpt-5.5, output: null, purpose: chat, request_sha256: 61d71014ca3090c0a6f8753602c207b5143734596ea410b26a367279a943b9f2, retry_in: 0.5, usage: null}}]
     - [run_resumed, null, {num_workers: 0, retry_node_ids: [write]}]
     - [node_started, write]
     - - node_step
       - write
-      - n: 2
+      - n: 3
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: A line., type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: 61d71014ca3090c0a6f8753602c207b5143734596ea410b26a367279a943b9f2
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, write, {n: 4, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: A line., type: text}], role: assistant}, purpose: chat, request_sha256: 61d71014ca3090c0a6f8753602c207b5143734596ea410b26a367279a943b9f2, response_id: null, usage: null}}]
     - [pool_commit, write, {value: A line.}]
-    - [pool_commit, write, {key: write.new_messages, steps: [12]}]
-    - [node_succeeded, write, {commit: 13, messages: 14}]
+    - [pool_commit, write, {key: write.new_messages, steps: [14]}]
+    - [node_succeeded, write, {commit: 15, messages: 16}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: A line.}]
-    - [node_succeeded, __end__, {commit: 17}]
+    - [node_succeeded, __end__, {commit: 19}]
   events:
     - [RunResumed]
     - [NodeAttemptResumed, {crashed: 1, node_id: write}]
     - [NodeStarted, {node_id: write}]
-    - [ModelCallStarted, {model: gpt-5.5, node_id: write, provider: openai, purpose: chat, n: 2}]
-    - [ModelCallFinished, {model: gpt-5.5, node_id: write, provider: openai, purpose: chat, n: 2}]
+    - [ModelCallStarted, {model: gpt-5.5, node_id: write, provider: openai, purpose: chat, n: 4}]
+    - [ModelCallFinished, {model: gpt-5.5, node_id: write, provider: openai, purpose: chat, n: 4}]
     - [NodeSucceeded, {node_id: write, output: A line., interrupted: false}]
     - [NodeStarted, {node_id: __end__}]
     - [NodeSucceeded, {node_id: __end__, output: A line., interrupted: false}]
     - [RunSucceeded, {output: A line.}]
   stream:
-    - {chunk: A line., final: false, key: text, node_id: write, n: 2, index: 0}
-    - {chunk: '', final: true, key: text, node_id: write, n: 2, index: 1}
+    - {chunk: A line., final: false, key: text, node_id: write, n: 4, index: 0}
+    - {chunk: '', final: true, key: text, node_id: write, n: 4, index: 1}

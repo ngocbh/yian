@@ -406,7 +406,7 @@ for (const numWorkers of [0, 2]) {
     });
     // A `gpt-4` deployment sends structured output as a forced tool call, after the open-schema
     // check walks the schema; a `gpt-4o` one would send a strict `json_schema` instead.
-    const [text, reply] = deepAgentFlow(levels, "provider: azure\nmodel: gpt-4\nbase_url: https://x.openai.azure.com/");
+    const [text, reply] = deepAgentFlow(levels, "provider: azure\nmodel: gpt-4");
     const server = toolCallServer({ value: reply });
 
     const flow = await loadConformanceFlow(text, { env });

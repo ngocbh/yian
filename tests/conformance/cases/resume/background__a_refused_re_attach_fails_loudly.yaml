@@ -53,7 +53,7 @@ host:
           role: assistant
           parts:
           - {type: text, text: the host refused}
-  crash_after_record: 15
+  crash_after_record: 16
   gate:
     build: [{run: true}]
 resume:
@@ -61,11 +61,11 @@ resume:
     build: [{refuse: not after a restart}]
 expect:
   output: {status: succeeded, output: the host refused}
-  tool_calls: {build: [{args: {target: app}, call_id: r1/chat/1/0, attempt: 1, node: chat}]}
-  gate_calls: [{tool: build, call_id: r1/chat/1/0, node: chat, source: {kind: host, group: null, tool: build}, arguments: {target: app}, attempt: 1, scopes: []}, {tool: build, call_id: r1/chat/1/0, node: chat, source: {kind: host, group: null, tool: build}, arguments: {target: app}, attempt: 2, scopes: []}]
+  tool_calls: {build: [{args: {target: app}, call_id: r1/chat/2/0, attempt: 1, node: chat}]}
+  gate_calls: [{tool: build, call_id: r1/chat/2/0, node: chat, source: {kind: host, group: null, tool: build}, arguments: {target: app}, attempt: 1, scopes: []}, {tool: build, call_id: r1/chat/2/0, node: chat, source: {kind: host, group: null, tool: build}, arguments: {target: app}, attempt: 2, scopes: []}]
   trace:
     [
-      [run_started, null, {effective_llm_by_static_path: {chat: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}}, report: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}}}, gated: true, num_workers: 0}],
+      [run_started, null, {effective_llm_by_static_path: {chat: {model: gpt-5.5, provider: openai}, report: {model: gpt-5.5, provider: openai}}, gated: true, num_workers: 0}],
       [pool_commit, __start__, {key: system.now}],
       [pool_commit, __start__, {key: system.run_id, value: r1}],
       [pool_commit, __start__, {key: system.today}],
@@ -74,18 +74,19 @@ expect:
       [pool_commit, __start__, {value: {m: {inbox: m}}}],
       [node_succeeded, __start__, {commit: 6}],
       [node_started, chat],
-      [node_step, chat, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {target: app}, id: c1, name: build, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 95bee174f31d6acf71b3e6bb02e220b54488301da7d85800d9382584a39c52c3, response_id: null, usage: null}}],
-      [node_step, chat, {n: 2, step: {background: {cancelled: false, handle: r1/chat/1/0, inbox: m, label: build 1, moved: at_once, owner: o1, tool: build, attempt: 1}, call_id: c1, is_error: false, kind: tool_result, output: "Still running in the background as `build 1` (handle `r1/chat/1/0`, 0 s so far). You'll be told when it ends; don't poll it."}}],
-      [node_step, chat, {n: 3, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: started, type: text}], role: assistant}, purpose: chat, request_sha256: 6d497f6dbf54466516fc3ca5054ec22e04a2fadd744272606f88bbdafdbd84b6, response_id: null, usage: null}}],
+      [node_step, chat, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}],
+      [node_step, chat, {n: 2, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {target: app}, id: c1, name: build, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 95bee174f31d6acf71b3e6bb02e220b54488301da7d85800d9382584a39c52c3, response_id: null, usage: null}}],
+      [node_step, chat, {n: 3, step: {kind: tool_result, output: "Still running in the background as `build 1` (handle `r1/chat/2/0`, 0 s so far). You'll be told when it ends; don't poll it.", background: {attempt: 1, cancelled: false, handle: r1/chat/2/0, inbox: m, label: build 1, moved: at_once, owner: o1, tool: build}, call_id: c1, is_error: false}}],
+      [node_step, chat, {n: 4, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: started, type: text}], role: assistant}, purpose: chat, request_sha256: 95df01bcfac5728b5871a3a6b648c0548182ba9abe143e2e9be1f99d0885fe7a, response_id: null, usage: null}}],
       [pool_commit, chat, {value: started}],
-      [pool_commit, chat, {key: chat.new_messages, steps: [9, 10, 11]}],
-      [node_succeeded, chat, {commit: 12, messages: 13}],
+      [pool_commit, chat, {key: chat.new_messages, steps: [10, 11, 12]}],
+      [node_succeeded, chat, {commit: 13, messages: 14}],
       [node_started, heard],
       [
           pool_commit,
           __start__,
           {
-              background: {handle: r1/chat/1/0, outcome: failed, result: 'The host refused to resume it after a restart: not after a restart. How its first run ended is unknown; check before retrying.'},
+              background: {handle: r1/chat/2/0, outcome: failed, result: 'The host refused to resume it after a restart: not after a restart. How its first run ended is unknown; check before retrying.'},
               by: {kind: tool, name: build, node: chat, run: r1},
               key: __start__.m,
               value:
@@ -94,7 +95,7 @@ expect:
                   parts:
                     [
                       {
-                          text: 'build 1 (handle `r1/chat/1/0`) ended: failed.
+                          text: 'build 1 (handle `r1/chat/2/0`) ended: failed.
 
 
                             The host refused to resume it after a restart: not after a restart. How its first run ended is unknown; check before retrying.',
@@ -107,14 +108,15 @@ expect:
         ],
       [run_resumed, null, {gated: true, num_workers: 0, retry_node_ids: [heard]}],
       [node_started, heard],
-      [pool_commit, heard, {closed: false, events: [16], inbox: m}],
-      [node_succeeded, heard, {commit: 19}],
+      [pool_commit, heard, {closed: false, events: [17], inbox: m}],
+      [node_succeeded, heard, {commit: 20}],
       [node_started, report],
-      [node_step, report, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: the host refused, type: text}], role: assistant}, purpose: chat, request_sha256: 3b409e016895b23952490413b7129dd2db0d62b912b8c7c7e921fa596edb689a, response_id: null, usage: null}}],
+      [node_step, report, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}],
+      [node_step, report, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: the host refused, type: text}], role: assistant}, purpose: chat, request_sha256: 7a51f6db22c8d42a886fc4fa6a97695c1321f001adce97a51b552836b14b5eb2, response_id: null, usage: null}}],
       [pool_commit, report, {value: the host refused}],
-      [pool_commit, report, {key: report.new_messages, steps: [22]}],
-      [node_succeeded, report, {commit: 23, messages: 24}],
+      [pool_commit, report, {key: report.new_messages, steps: [24]}],
+      [node_succeeded, report, {commit: 25, messages: 26}],
       [node_started, __end__],
       [pool_commit, __end__, {value: the host refused}],
-      [node_succeeded, __end__, {commit: 27}]
+      [node_succeeded, __end__, {commit: 29}]
     ]

@@ -158,9 +158,8 @@ yian reads these variables:
 | Variable | What it does |
 |---|---|
 | `YIAN_<NAME>` | Changes one default or limit; there is one per row of the [table above](#all-defaults-and-limits) |
-| `YIAN_DEFAULT_PROVIDER` | The provider for agents that set none, ahead of the saved default login |
-| `YIAN_DEFAULT_CONNECTION` | The login for agents that set no provider, ahead of the saved default: a saved login's name, or `env:<VAR>` for a key variable, `OLLAMA_BASE_URL` or `VLLM_BASE_URL`, such as `env:ANTHROPIC_API_KEY`. It must be the one its provider's agents use: the provider's default login, or the variable when no login is saved. `YIAN_DEFAULT_PROVIDER` wins over it |
-| `YIAN_DEFAULT_MODEL` | The model for agents that set none, ahead of the saved login's model. Ignored unless a default provider is set |
+| `YIAN_DEFAULT_CONNECTION` | The [connection](/models/#connections) for agents that set no connection or provider, ahead of the saved default: a saved login's name, or `env:<VAR>` for a key variable, `OLLAMA_BASE_URL` or `VLLM_BASE_URL`, such as `env:ANTHROPIC_API_KEY`. `YIAN_DEFAULT_PROVIDER`, which named a provider, was removed: a run refuses to start with it set |
+| `YIAN_DEFAULT_MODEL` | The model for agents that set none and whose connection has none saved |
 | `YIAN_DEFAULT_EMBEDDING` | The embedding model, as `provider/model`, a new VectorDB memory is made with when `yian run` gets no `--embedding`, ahead of the one `yian config embedding` saved |
 | `YIAN_AUTH_FILE` | The saved-logins file to use (see [Files and folders](#files-and-folders)) |
 | `HOME` | Your home folder, for `~/.yian`, `~/.config` and the skill folders. When unset or empty, yian asks the system |
@@ -229,15 +228,18 @@ code, and a `times:` loop never raises it.
 ## Host faults
 
 A fault only you can put right doesn't fail the run. `runFlow` or `advance` rejects with it,
-`yian run` prints it and exits 1, and the log records nothing of it: the run reads `crashed`. Once you
-put it right, resume the run; the nodes it cut run again and reuse their recorded steps. A TOOL node
-whose tool was running beside the fault calls it again at the next `advance`,
-[as after a crash](/how-it-works/#crash-recovery).
+and `yian run` prints it and exits 1. Once you put it right, resume the run; the nodes it cut run again
+and reuse their recorded steps. A TOOL node whose tool was running beside the fault calls it again at the
+next `advance`, [as after a crash](/how-it-works/#crash-recovery).
+
+A connection's fault is recorded as a `run_stopped` whose `reason` is `connection`, and the run reads
+`stopped`. The stop is the whole run's: an agent on a healthy connection is cut too, mid-call or
+mid-tool. Background calls go on. Of any other fault the log records nothing, and the run reads `crashed`.
 
 | Error | When | What to do |
 |---|---|---|
-| An `AuthError` with `code` `provider.connection_missing` | A connection an agent uses is gone: its saved login was removed, its key variable isn't set, or its endpoint variable can't be used | Put back the login's file, or fix the variable |
-| An `AuthError` with `code` `provider.connection_changed` | The connection is another one: a login saved with another endpoint, organization, project, account or header names, another `OPENAI_API_KEY` or `OPENAI_BASE_URL`, or an `AZURE_OPENAI_ENDPOINT` that isn't the agent's `base_url` | Put back the login's file or the variable, or start a new run |
+| A `ConnectionFault` with `code` `provider.connection_missing` | The connection an agent asks for isn't there: its saved login was removed, its key variable isn't set, or its endpoint variable can't be used | Put back the login's file, or fix the variable. Before any agent used that name, adding a login under it works too |
+| A `ConnectionFault` with `code` `provider.connection_changed` | The name an agent asks for is another [connection](/models/#connections) than the run bound it to: a login removed and added again, or saved with another provider, endpoint, organization, project, account or header names; or another value of a key variable or its endpoint variable | Put back the login's file or the variable, or start a new run |
 | An error `isStorageError` recognizes | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
 
 An agent meets them as it starts, or, on a ChatGPT subscription, at any model call.
@@ -271,12 +273,12 @@ A run log is a JSON Lines file: one record per line, appended and never rewritte
 compact JSON with its keys sorted:
 
 ```json
-{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":45,"seq":8}
+{"at":"2026-10-27T08:47:40.404Z","kind":"node_started","payload":{"node_id":"greet"},"run_id":"31fc75ac4c0640de867d47f59f928ea3","schema":46,"seq":8}
 ```
 
 | Key | What it holds |
 |---|---|
-| `schema` | The record format, `45`. yian reads only this one. A log of schema 10 to 44 reads as `run log schema N predates schema 45 and is not supported`, any other as `unsupported run-record schema: N` |
+| `schema` | The record format, `46`. yian reads only this one. A log of schema 10 to 45 reads as `run log schema N predates schema 46 and is not supported`, any other as `unsupported run-record schema: N` |
 | `run_id` | The run's id |
 | `seq` | The record's place in the log, from 0 |
 | `at` | When the record was appended, in UTC with milliseconds. Use `seq`, not `at`, for order |
@@ -285,14 +287,14 @@ compact JSON with its keys sorted:
 
 | Kind | What it records |
 |---|---|
-| `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs. `per_start` names the tool sets agents grant (`sets`), and the MCP servers the run opens on first use and the groups in a tool set that agents grant or TOOL nodes call (`groups`), when there are any |
+| `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs. `per_start` names the tool sets agents grant (`sets`), and the MCP servers the run opens on first use and the groups in a tool set that agents grant or TOOL nodes call (`groups`), when there are any. `own_connections: true` when the host gave the run its [own connections](/embedding/#pass-your-own-connections) |
 | `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is |
-| `run_stopped` | The host stopped the run while nodes were running. The run can be resumed |
+| `run_stopped` | The run stopped while nodes were running, and can be resumed. `reason` is `signal`, `callback` (a host's callback threw) or `connection`. For the last, `connection` holds the `name` an agent asked for, the [fault's](#host-faults) `code`, the `provider`, when known, and the agent's `node_id` |
 | `run_waiting` | Every unfinished node waits, and the run holds no worker |
 | `run_cancelled` | The host cancelled the run. It is over |
 | `run_failed` | The run failed: nodes still wait, but nothing can reach its output |
 | `node_started` | A node starts |
-| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back. An agent's `tools_listed` step records a listing of a group it binds at its start, an MCP server's or a tool set's array's: the group's key and `source` (`mcp` or `host`), a server's `version` and `tools` filter, and the digest of its tools, with the tools the first time the run lists them. Its `tools_offered` step records what the invocation was offered: each group by its `place` (its tool set's key, or `null` at the top level) and its listing's digest, the groups each tool set it grants gave it (`sets`), and each one left out with its `place`, a `reason` (`didnt_start`; `not_passed` when the resume leaves it out, its `place` then `null`; or, for a set's member, `name_clash`, `reserved_name`, `bad_name` or `refused_label` when [its names can't be used](/embedding/#tool-sets)) and, for one that didn't start, an `error` only the host reads. A `tool_result`'s `detail` keeps the full message of an error whose model read a shorter text |
+| `node_step` | One step a running node recorded, such as a model call, which a retry of the node reads back. An agent's first step at each start is `llm_config`: its whole config (`effective_llm_config`) with the `connection` it asked for and, as `_connection`, the one it got, or `null` for a host's own models; and, for an agent whose config comes from values, the layers as they resolved (`layered_llm_config`). Each `model_call` step's `connection` holds that `name` and `id`. An agent's `tools_listed` step records a listing of a group it binds at its start, an MCP server's or a tool set's array's: the group's key and `source` (`mcp` or `host`), a server's `version` and `tools` filter, and the digest of its tools, with the tools the first time the run lists them. Its `tools_offered` step records what the invocation was offered: each group by its `place` (its tool set's key, or `null` at the top level) and its listing's digest, the groups each tool set it grants gave it (`sets`), and each one left out with its `place`, a `reason` (`didnt_start`; `not_passed` when the resume leaves it out, its `place` then `null`; or, for a set's member, `name_clash`, `reserved_name`, `bad_name` or `refused_label` when [its names can't be used](/embedding/#tool-sets)) and, for one that didn't start, an `error` only the host reads. A `tool_result`'s `detail` keeps the full message of an error whose model read a shorter text |
 | `node_waiting` | A node waits on calls: host calls, a take or a sleep |
 | `node_woken` | A waiting node runs again, naming the calls that timed out |
 | `pool_commit` | A value written to the run: an input, a node's output, or a message an inbox received |

@@ -33,7 +33,7 @@ import {
   OPTIONAL_API_KEY_PROVIDERS,
   PROVIDER_API_KEY_ENV,
 } from "../llm_clients/api_key_env.ts";
-import { checkConnectionName, isUsableConnection } from "../llm_clients/auth/common.ts";
+import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import {
   type AddedConnection,
   ApiKeyCredentials,
@@ -55,10 +55,16 @@ import {
   responsesBlockError,
   splitOllamaBaseUrl,
   SUPPORTED_LLM_PROVIDERS,
+  urlHoldsKey,
   validateBaseUrl,
   validateEndpoint,
 } from "../llm_clients/config.ts";
 import {
+  checkConnectionName,
+  holdsKey,
+  KEY_IN_ENDPOINT,
+  keyNameError,
+  renameText,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -66,14 +72,14 @@ import {
 import {
   checkedUrl,
   connectionRecord,
-  ConnectionSnapshot,
-  connectionSnapshot,
+  type ConnectionView,
+  defaultsView,
   embeddingModel,
+  isRequestedName,
   envConnections,
   keyedEndpoint,
   keylessEndpoint,
   type NamedConnection,
-  usedVariable,
 } from "../llm_clients/connection.ts";
 import { prefersResponses } from "../llm_clients/endpoints.ts";
 import { chatModelFromConfig, warnOnce } from "../llm_clients/factory.ts";
@@ -388,22 +394,18 @@ async function headers(
 /**
  * Throw if `endpoint`, `--organization`, `--project` or a `--header` contains `key`, pasted there by mistake:
  * run logs hold a connection's endpoint, organization, project and headers' names. Messages never say where in
- * the text. A key under 8 characters is no secret, as in `secretFormsOf`, and may well be part of an address:
- * `local`, of `localhost`.
+ * the text. A short key may well be part of one (`holdsKey`): `local`, of `localhost`.
  */
 function checkKeyApart(
   key: string,
   endpoint: string,
   { organization, project, header }: Pick<LoginOptions, "organization" | "project" | "header">,
 ): void {
-  if (key.length < 8) return;
-  if (endpoint.includes(key)) {
-    throw new AuthError("The endpoint contains the API key, which run logs would show; leave the key out of it");
-  }
+  if (urlHoldsKey(endpoint, [key])) throw new AuthError(KEY_IN_ENDPOINT);
   for (const [option, value] of [["--organization", organization], ["--project", project]] as const) {
-    if (value?.includes(key)) throw new AuthError(`${option} contains the API key, which run logs would show; give the id`);
+    if (value !== undefined && holdsKey(value, [key])) throw new AuthError(`${option} contains the API key, which run logs would show; give the id`);
   }
-  if (header.some((spec) => spec.includes(key))) {
+  if (header.some((spec) => holdsKey(spec, [key]))) {
     throw new AuthError(
       "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
         "prompt or in a variable",
@@ -516,7 +518,7 @@ function shownSettings({ model, endpoint, organization, project, headerNames }: 
 
 /** The variables set in `env` that override the store's default connection or its model. */
 function overrides(env: CliIo["env"]): string[] {
-  return ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION", "YIAN_DEFAULT_MODEL"].filter((name) => env(name));
+  return ["YIAN_DEFAULT_CONNECTION", "YIAN_DEFAULT_MODEL"].filter((name) => env(name));
 }
 
 /** The line that says which `overrides` are set; empty for none. */
@@ -528,7 +530,7 @@ function overrideNote(env: CliIo["env"]): string {
 }
 
 /**
- * Refuse an Azure endpoint that a config's `base_url` could not name.
+ * Refuse an Azure endpoint no key may be sent to.
  *
  * @throws {AuthError} The endpoint is invalid.
  */
@@ -774,8 +776,7 @@ export async function modelAnswers(
 ): Promise<string | null> {
   const { id, provider, model } = connection;
   const secrets = store.secrets(id);
-  const connections = { [provider]: connectionRecord(connection, store.path) };
-  const snapshot = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections });
+  const _connection = connectionRecord(connection);
   const seconds = current().modelCheckTimeoutSeconds;
   const timedOut = new TimeoutError(`The model didn't reply within ${seconds} seconds`);
   let responsesOnly = false;
@@ -784,9 +785,8 @@ export async function modelAnswers(
       try {
         const signal = AbortSignal.any([stop, deadline]);
         const ask = async (sent: Record<string, unknown>) => {
-          const chat = await (deps.chatModel ?? chatModelFromConfig)(sent, {
+          const chat = await (deps.chatModel ?? chatModelFromConfig)({ ...sent, _connection }, {
             env: io.env,
-            snapshot,
             connections: store,
             signal,
             onWarning: (message) => {
@@ -1027,41 +1027,45 @@ function onceDone<T>(done: string, read: () => T): T {
 }
 
 /**
- * Return the name of the connection a run on `provider` uses: its saved default, else the
- * environment's, `env:` and a variable; null for none.
+ * Return the connections and defaults a run started now takes from `store` and `env` (`defaultsView`), or the
+ * line that says why none can start, such as a variable that was removed.
  */
-function usedOn(provider: string, { providerDefaults }: StoreState, env: CliIo["env"]): string | null {
-  const saved = providerDefaults[provider];
-  if (saved !== undefined) return saved;
-  const used = usedVariable(provider, env);
-  return used === null ? null : `env:${used.variable}`;
-}
-
-/**
- * Return what a run started now takes from `store` and `env`, or the line that says why none can start, such
- * as a wrong `YIAN_DEFAULT_PROVIDER`.
- */
-function runStart(store: ConnectionStore, env: CliIo["env"]): ConnectionSnapshot | string {
+function runStart(store: ConnectionStore, env: CliIo["env"]): ConnectionView | string {
   try {
-    return connectionSnapshot({ store, env });
+    return defaultsView(store, env)!;
   } catch (error) {
     if (error instanceof RangeError) return `No run can start: ${error.message}\n`;
     throw error;
   }
 }
 
-/** `usedOn` for a run started now, null too when it would fail: its variables are refused, or no run can start. */
+/**
+ * Return the name of the connection a run on `provider` started now uses; null for none, or when the run
+ * would fail: its variables are refused, or no run can start.
+ */
 function canUseOn(provider: string, store: ConnectionStore, env: CliIo["env"]): string | null {
-  if (typeof runStart(store, env) === "string") return null;
-  const used = usedOn(provider, store.read(), env);
-  return used !== null && envConnections(env).refused.has(used) ? null : used;
+  const view = runStart(store, env);
+  if (typeof view === "string") return null;
+  const used = view.providerDefault(provider);
+  return used !== null && envConnections(env, store).refused.has(used) ? null : used;
 }
 
-/** What to say of runs that use the connection `name` (`usedOn`), such as "use 'work'". */
-function usePhrase(name: string | null, env: CliIo["env"]): string {
+/** The default of `view` that a run naming no provider requests, null for none, and whether it can use it. */
+function unnamedDefault(view: ConnectionView): { name: string | null; usable: boolean } {
+  try {
+    const name = view.overallDefault();
+    return { name, usable: name === null || view.byName(name) !== null };
+  } catch (error) {
+    if (error instanceof RangeError) return { name: null, usable: false };
+    throw error;
+  }
+}
+
+/** What to say of runs that use the connection `name`, null for none, such as "use 'work'". */
+function usePhrase(name: string | null, env: CliIo["env"], store: ConnectionStore): string {
   if (name === null) return "have no connection";
   if (!name.startsWith("env:")) return `use '${name}'`;
-  const { connections, refused } = envConnections(env);
+  const { connections, refused } = envConnections(env, store);
   const found = connections.get(name);
   if (found?.method === "none") return `use '${name}', the server at ${found.endpoint}`;
   const what = name === `env:${AZURE_AD_TOKEN_ENV}` ? "token" : "key";
@@ -1094,46 +1098,36 @@ function runsNow(
   const state = now.read();
   const { connections, default: saved } = state;
   const usable = connections.filter(isUsableConnection);
-  const snapshot = runStart(now, env);
-  if (typeof snapshot === "string") return snapshot;
-  const used = usedOn(provider, state, env);
+  const view = runStart(now, env);
+  if (typeof view === "string") return view;
+  const used = view.providerDefault(provider);
   const unused = !removed && !renamed && used !== name;
   // Told that `name` isn't used, the user needs no default that works.
   const shown = showDefault && !unused;
-  const variable = ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION"].find((each) => env(each));
-  const unnamed = snapshot.defaults.provider;
+  // It outranks the saved default.
+  const variable = env("YIAN_DEFAULT_CONNECTION") ? "YIAN_DEFAULT_CONNECTION" : null;
+  const unnamed = unnamedDefault(view);
 
   let said = "";
   // Whether `said` offers the command, which then puts right the line before it too.
   let fixes = false;
-  if (snapshot.defaultError !== null && variable !== undefined) {
+  if (!unnamed.usable && variable !== null) {
     said = `${variable} names a connection runs can't use now, so runs that name no provider fail; change or unset it\n`;
-  } else if (snapshot.defaultError !== null) {
-    const failing = connections.find((each) => each.name === saved)!;
-    const owner = failing.provider;
-    let why = `the default connection '${saved}' isn't ${owner}'s default`;
-    let fix = commands.setDefault(unused ? name : (state.providerDefaults[owner] ?? failing.name));
-    if (!isUsableConnection(failing)) {
-      why = `this yian can't use the default connection '${saved}'`;
-      fix = commands.setDefault(usable.some((each) => each.name === name) ? name : "<name>");
-      if (usable.length === 0) fix = commands.add("NAME --default");
-    }
-    said = `Runs that name no provider fail, as ${why}; fix it with ${fix}\n`;
+  } else if (!unnamed.usable) {
+    let fix = commands.setDefault(usable.some((each) => each.name === name) ? name : "<name>");
+    if (usable.length === 0) fix = commands.add("NAME --default");
+    said = `Runs that name no provider fail, as this yian can't use the default connection '${saved}'; fix it with ${fix}\n`;
     fixes = true;
-  } else if (unnamed === undefined) {
+  } else if (unnamed.name === null) {
     said = offerDefault(commands, connections);
     fixes = true;
-  } else {
-    const named = usedOn(unnamed, state, env);
-    if (variable !== undefined && (named === null || named !== saved)) {
-      const why = saved === null ? "is set" : `overrides the saved default '${saved}'`;
-      const what = named === null ? `go to ${unnamed}, which has no connection` : usePhrase(named, env);
-      if (named === null || shown) said = `${variable} ${why}, so runs that name no provider ${what}\n`;
-    } else if (shown) {
-      // No command outranks the variable.
-      const change = named === name || variable !== undefined ? "" : ` (switch with ${commands.setDefault(name)})`;
-      said = `Default connection: ${named}${change}\n`;
-    }
+  } else if (variable !== null && unnamed.name !== saved) {
+    const why = saved === null ? "is set" : `overrides the saved default '${saved}'`;
+    if (shown) said = `${variable} ${why}, so runs that name no provider ${usePhrase(unnamed.name, env, now)}\n`;
+  } else if (shown) {
+    // No command outranks the variable.
+    const change = unnamed.name === name || variable !== null ? "" : ` (switch with ${commands.setDefault(name)})`;
+    said = `Default connection: ${unnamed.name}${change}\n`;
   }
 
   if (unused) {
@@ -1146,7 +1140,7 @@ function runsNow(
   if (removed && (used === null || used.startsWith("env:"))) {
     const choose = !fixes && usable.some((each) => each.provider === provider);
     const fix = choose ? `; choose a saved one with ${commands.setProviderDefault("<name>")}` : "";
-    return `Runs on ${provider} now ${usePhrase(used, env)}${fix}\n${said}`;
+    return `Runs on ${provider} now ${usePhrase(used, env, now)}${fix}\n${said}`;
   }
   return said;
 }
@@ -1470,6 +1464,9 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     const options = withAzureVariable(provider, addOptions(provider, loginOptions(o), io.env), io.env);
     const sources = checkLogin(provider, options, ctx);
     const store = commandStore(o, ctx);
+    // Before a key is asked for or a sign-in starts, as `add` would refuse the name after it.
+    if (store.showsKey(name)) throw new AuthError(keyNameError().message);
+    if (options.endpoint !== undefined && store.endpointShowsKey(options.endpoint)) throw new AuthError(KEY_IN_ENDPOINT);
     const makeDefault = o["default"] === true;
     const document = (added: AddedConnection) => ({
       connection: connectionDocument(added.connection),
@@ -1495,8 +1492,9 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
   const o = command.options;
   const json = o["json"] === true;
   return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
-    const state = commandStore(o, ctx).read();
-    const environment = envConnections(io.env);
+    const store = commandStore(o, ctx);
+    const state = store.read();
+    const environment = envConnections(io.env, store);
     const found = [...environment.connections.values()];
     if (json) {
       const unusable = Array.from(environment.refused, ([name, message]) => ({ name, message }));
@@ -1633,6 +1631,7 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
   return guarded(io, deps, guard, async ({ signal, ...ctx }) => {
     const store = commandStore(o, { signal, ...ctx });
     const connection = store.require(name);
+    if (!isRequestedName(name)) throw new AuthError(renameText("This connection"));
     const { id, provider } = connection;
     const model = (o["model"] as string | undefined) ?? connection.model;
     if (model === "") throw new AuthError("--model needs a model name");

@@ -65,7 +65,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -88,12 +87,19 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - pool_commit
     - __start__
     - {key: __start__.notes, value: and cite your sources}
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: null
         kind: model_call
@@ -110,13 +116,14 @@ expect:
         request_sha256: a424ee3c6a7b08bcaba7b2bcfa0ad0b2f55338a73459567c5eeb4c27c2a438f0
         response_id: null
         usage: null
-  - - node_step
-    - chat
-    - n: 2
-      step: {call_id: call-1, is_error: true, kind: tool_result, output: Tool-call limit reached (1 turn). No more tool calls will run; give your final answer now.}
+        connection: null
   - - node_step
     - chat
     - n: 3
+      step: {call_id: call-1, is_error: true, kind: tool_result, output: Tool-call limit reached (1 turn). No more tool calls will run; give your final answer now.}
+  - - node_step
+    - chat
+    - n: 4
       step:
         finish: null
         kind: model_call
@@ -130,23 +137,24 @@ expect:
         request_sha256: 0dd313d29d3e40fd6e6284c3a2ea08109e85b4758e8b4320db96b066f78769be
         response_id: null
         usage: null
+        connection: null
   - - pool_commit
     - chat
     - {value: final}
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [10, 11, 12]
+      steps: [11, 12, 13]
   - - node_succeeded
     - chat
-    - {commit: 13, messages: 14}
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: final}
   - - node_succeeded
     - __end__
-    - {commit: 17}
+    - {commit: 18}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -159,24 +167,24 @@ expect:
   - - NodeStarted
     - {node_id: chat}
   - - ModelCallStarted
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - InboxSent
-    - {inbox: notes, seq: 9}
+    - {inbox: notes, seq: 10}
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ToolCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       call_index: 0
       tool_call_id: call-1
       name: lookup
       arguments: {topic: x}
   - - ToolCallFinished
-    - {node_id: chat, n: 1, call_index: 0, tool_call_id: call-1, name: lookup, error: tool_limit}
+    - {node_id: chat, n: 2, call_index: 0, tool_call_id: call-1, name: lookup, error: tool_limit}
   - - ModelCallStarted
-    - {node_id: chat, n: 3, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: chat, n: 3, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - {node_id: chat, output: final, interrupted: false}
   - - NodeStarted

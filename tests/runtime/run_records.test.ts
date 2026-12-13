@@ -638,7 +638,7 @@ test("the encoder refuses a record of a class that isn't a run-record kind", () 
 
 test("a run-stopped record keeps its reason, message and in-flight node ids", () => {
   const record = new RunStoppedRecord("callback", "the host callback threw", ["b", "a"]);
-  expect(RUN_STOP_REASONS).toEqual(["signal", "callback"]);
+  expect(RUN_STOP_REASONS).toEqual(["signal", "callback", "connection"]);
   expect([record.reason, record.message, record.nodeIds]).toEqual(["callback", "the host callback threw", ["b", "a"]]);
   expect(new RunStoppedRecord("signal", "", []).nodeIds).toEqual([]);
   expect(new RecordEnvelope(SCHEMA_VERSION, "run", 3, record).kind).toBe("run_stopped");
@@ -649,7 +649,7 @@ test.each<[string, () => unknown, new (...args: never[]) => Error, string]>([
     "an unknown reason",
     () => new RunStoppedRecord("timeout" as never, "stop", []),
     RangeError,
-    `reason must be one of ["signal","callback"], got 'timeout'`,
+    `reason must be one of ["signal","callback","connection"], got 'timeout'`,
   ],
   [
     "an empty node id",
@@ -1786,7 +1786,7 @@ test.each<[string, unknown, new (...args: never[]) => Error, string]>([
     "an unknown reason",
     { reason: "timeout", message: "stop", node_ids: [] },
     RangeError,
-    `reason must be one of ["signal","callback"], got 'timeout'`,
+    `reason must be one of ["signal","callback","connection"], got 'timeout'`,
   ],
   [
     "an extra field",

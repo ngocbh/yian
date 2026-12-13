@@ -4,12 +4,14 @@
  * The single source of truth for which environment variables hold the API key for each supported
  * LLM provider, and in which order they are read; which variable sets where a provider's
  * environment connections call; and so which variables an `env:` connection can name. It holds
- * names only and reads no environment; the clients and the CLI read the variables. A saved login
- * takes precedence over these variables when the client is built.
+ * names, and only `envKeys` reads an environment; the clients and the CLI read the variables. A saved
+ * login takes precedence over these variables when the client is built.
  *
  * When adding a new provider, register its variable here so the CLI asks for it instead of the
  * first API call failing.
  */
+
+import type { Env } from "../defaults.ts";
 
 /** Provider name to the variable that holds its API key; `null` for a provider that takes none. */
 export const PROVIDER_API_KEY_ENV: Readonly<Record<string, string | null>> = Object.freeze(
@@ -122,3 +124,8 @@ export const ENV_CONNECTION_VARIABLES: readonly EnvConnectionVariable[] = Object
     return variables.map((each) => Object.freeze(each));
   }),
 );
+
+/** Return the API keys and tokens `env` sets in the variables of `ENV_CONNECTION_VARIABLES`. */
+export function envKeys(env: Env): string[] {
+  return ENV_CONNECTION_VARIABLES.flatMap(({ variable, method }) => (method === "none" ? [] : env(variable) || []));
+}

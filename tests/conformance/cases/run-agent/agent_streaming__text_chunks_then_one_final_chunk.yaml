@@ -37,10 +37,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         writer:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-test
           provider: anthropic
       num_workers: 0
@@ -68,6 +64,14 @@ expect:
     - writer
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - writer
+    - n: 2
+      step:
+        connection: null
         finish: stop
         kind: model_call
         model: claude-test
@@ -85,17 +89,17 @@ expect:
     - value: hello big world
   - - pool_commit
     - writer
-    - {key: writer.new_messages, steps: [9]}
+    - {key: writer.new_messages, steps: [10]}
   - - node_succeeded
     - writer
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: hello big world
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 15}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -111,7 +115,7 @@ expect:
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: claude-test
       node_id: writer
@@ -124,7 +128,7 @@ expect:
         output_tokens: 3
         reasoning_tokens: null
         total_tokens: 8
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: writer
       output: hello big world
@@ -142,23 +146,23 @@ expect:
     final: false
     key: text
     node_id: writer
-    n: 1
+    n: 2
     index: 0
   - chunk: ' big'
     final: false
     key: text
     node_id: writer
-    n: 1
+    n: 2
     index: 1
   - chunk: ' world'
     final: false
     key: text
     node_id: writer
-    n: 1
+    n: 2
     index: 2
   - chunk: ''
     final: true
     key: text
     node_id: writer
-    n: 1
+    n: 2
     index: 3

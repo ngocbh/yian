@@ -55,7 +55,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -82,36 +81,24 @@ expect:
     - chat
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: gpt-5.5
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {}
-            id: call-1
-            name: hold
-            type: tool_call
-          - arguments: {}
-            id: call-2
-            name: lookup
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: 04ab7aaf1f9e4b92b4c64754ac310d96cb5c69c5c04b1217bffd93f76ebc3385
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
   - - node_step
     - chat
     - n: 2
-      step: {call_id: r1/chat/1/0, index: 0, kind: pending, reply: 1, tool: hold, tool_call_id: call-1}
+      step: {kind: model_call, connection: null, finish: null, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {}, id: call-1, name: hold, type: tool_call}, {arguments: {}, id: call-2, name: lookup, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 04ab7aaf1f9e4b92b4c64754ac310d96cb5c69c5c04b1217bffd93f76ebc3385, response_id: null, usage: null}
   - - node_step
     - chat
     - n: 3
+      step: {call_id: r1/chat/2/0, kind: pending, index: 0, reply: 2, tool: hold, tool_call_id: call-1}
+  - - node_step
+    - chat
+    - n: 4
       step: {call_id: call-2, is_error: false, kind: tool_result, output: found}
   - - node_waiting
     - chat
-    - call_ids: [r1/chat/1/0]
+    - call_ids: [r1/chat/2/0]
       steer_inbox: notes
   - - run_waiting
     - null
@@ -123,25 +110,29 @@ expect:
   - [node_woken, chat]
   - - node_step
     - chat
-    - n: 4
-      step: {call_id: call-1, closed: interrupted, is_error: true, kind: tool_result, output: The user interrupted this tool call; its outcome is unknown. Check its effect before retrying.}
+    - n: 5
+      step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}
   - - node_step
     - chat
-    - n: 5
-      step: {by: 14, kind: interrupted}
+    - n: 6
+      step: {kind: tool_result, call_id: call-1, closed: interrupted, is_error: true, output: The user interrupted this tool call; its outcome is unknown. Check its effect before retrying.}
+  - - node_step
+    - chat
+    - n: 7
+      step: {by: 15, kind: interrupted}
   - [pool_commit, chat]
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [9, 11, 16, 17]
+      steps: [10, 12, 18, 19]
   - - node_succeeded
     - chat
-    - {commit: 18, messages: 19}
+    - {commit: 20, messages: 21}
   - [node_started, __end__]
   - [pool_commit, __end__]
   - - node_succeeded
     - __end__
-    - {commit: 22}
+    - {commit: 24}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -154,28 +145,28 @@ expect:
   - - NodeStarted
     - {node_id: chat}
   - - ModelCallStarted
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ToolCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       call_index: 0
       tool_call_id: call-1
       name: hold
       arguments: {}
   - - ToolCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       call_index: 1
       tool_call_id: call-2
       name: lookup
       arguments: {}
   - - ToolCallFinished
-    - {node_id: chat, n: 1, call_index: 1, tool_call_id: call-2, name: lookup, result: found}
+    - {node_id: chat, n: 2, call_index: 1, tool_call_id: call-2, name: lookup, result: found}
   - - NodeWaiting
     - node_id: chat
-      call_ids: [r1/chat/1/0]
+      call_ids: [r1/chat/2/0]
   - - RunWaiting
     - node_ids: [chat]
   - - NodeWoken
@@ -188,4 +179,4 @@ expect:
   - - NodeSucceeded
     - {node_id: __end__, interrupted: false}
   - [RunSucceeded]
-  stream: [{node_id: chat, key: text, chunk: '', final: true, n: 1, index: 0}]
+  stream: [{node_id: chat, key: text, chunk: '', final: true, n: 2, index: 0}]

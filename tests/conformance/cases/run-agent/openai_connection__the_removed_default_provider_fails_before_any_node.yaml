@@ -28,9 +28,11 @@ inputs:
   topic: x
 run:
   num_workers: 0
+host:
+  connections: {}
 expect:
   raises:
     class: RangeError
-    message: 'YIAN_DEFAULT_PROVIDER=''claude'' is not a supported provider; set it to one of: openai, xai, deepseek, qwen, qwen-cn, glm, glm-cn, minimax, minimax-cn, openrouter, vllm, ollama, anthropic, google, azure'
+    message: 'YIAN_DEFAULT_PROVIDER was removed: set YIAN_DEFAULT_CONNECTION to a connection name'
   trace: []
   events: []

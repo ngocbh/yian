@@ -13,7 +13,7 @@ flow: |
   # structure can't. There is no `edges:` block: the graph is inferred from `${...}`.
   #
   # All four AGENT nodes use the default provider and model: the one saved by
-  # `yian connection add <provider>`, or YIAN_DEFAULT_PROVIDER/YIAN_DEFAULT_MODEL.
+  # `yian connection add <provider>`, or YIAN_DEFAULT_CONNECTION/YIAN_DEFAULT_MODEL.
   #
   # Run it with:
   #   yian connection add openai   # or any provider, e.g. yian connection add anthropic --model ...

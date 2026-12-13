@@ -65,7 +65,7 @@ async function runWith(args: readonly string[], vars: Record<string, string>) {
 }
 
 const CONFTEST = {
-  YIAN_DEFAULT_PROVIDER: "openai",
+  YIAN_DEFAULT_CONNECTION: "env:OPENAI_API_KEY",
   YIAN_DEFAULT_MODEL: "gpt-5.5",
   OPENAI_API_KEY: "sk-test",
 };
@@ -77,7 +77,7 @@ test("the CLI flags build the LLM config", async () => {
 });
 
 test("with no CLI flags the defaults decide", async () => {
-  const defaults = { YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+  const defaults = { YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
   const { code, provider, model } = await runWith([], defaults);
   expect(code).toBe(0);
   // No CLI layer: the defaults decide.
@@ -85,7 +85,7 @@ test("with no CLI flags the defaults decide", async () => {
 });
 
 test("a lone --model keeps the default provider", async () => {
-  const defaults = { YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-old" };
+  const defaults = { YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-old" };
   const { code, provider, model } = await runWith(["--model", "grok-4.3"], defaults);
   expect(code).toBe(0);
   expect({ provider, model }).toEqual({ provider: "xai", model: "grok-4.3" });

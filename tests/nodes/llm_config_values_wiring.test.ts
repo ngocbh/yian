@@ -357,7 +357,7 @@ test("a layer of only tagged literals is wired as a literal layer", () => {
   expect(flow.wiring.get("chat")!.has(LLM_CONFIG_KEY)).toBe(false);
   expect(flow.nodes.get("chat")!.reservedWiringKeys()).toEqual(new Set());
   expect(flow.flowLlmConfig).toEqual({ provider: "openai" });
-  const effective = resolveRunLlm(flow, {}, { defaults: {} }).effective;
+  const effective = resolveRunLlm(flow, {}, { view: null }).effective;
   expect(effective["chat"]!["provider"]).toBe("openai");
   expect(effective["chat"]!["model"]).toBe("gpt-x");
 });

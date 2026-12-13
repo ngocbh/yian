@@ -450,7 +450,7 @@ class CapturingLog extends MemoryRunLog {
 /** Create one private explicitly configured run of `loaded` through its first record. */
 function newStartedRun(loaded: ComposedFlow, numWorkers: number): { state: RunState; log: CapturingLog } {
   const privateFlow = copyGraph(loaded.compiled);
-  const { effective } = resolveRunLlm(privateFlow, {}, { defaults: { provider: "openai", model: "offline-test" } });
+  const { effective } = resolveRunLlm(privateFlow, { provider: "openai", model: "offline-test" }, { view: null });
   const log = new CapturingLog(RUN_ID);
   return { state: startedRun(loaded, log, { numWorkers, effective, privateFlow }), log };
 }

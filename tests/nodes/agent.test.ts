@@ -18,9 +18,6 @@ import { ExpressionError } from "../../src/expr/expressions.ts";
 import { AuthError } from "../../src/llm_clients/auth/common.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
-import {
-  connectionSnapshot,
-} from "../../src/llm_clients/connection.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { withAuthorWrapper } from "../../src/llm/body.ts";
 import { kindForStatus, ProviderError } from "../../src/llm/errors.ts";
@@ -266,7 +263,7 @@ test("an LLMConfig given as llmConfig is refused", () => {
 const HOME = mkdtempSync(join(tmpdir(), "yian-agent-"));
 afterAll(() => rmSync(HOME, { recursive: true, force: true }));
 const ENV_VARS = new Map([
-  ["YIAN_DEFAULT_PROVIDER", "openai"],
+  ["YIAN_DEFAULT_CONNECTION", "env:OPENAI_API_KEY"],
   ["YIAN_DEFAULT_MODEL", "gpt-default"],
   ["OPENAI_API_KEY", "sk-env-secret"],
 ]);
@@ -275,8 +272,7 @@ const STR = Type.scalar(ValueKind.STRING);
 
 /** Return what run start fixes for the agent `chat`. */
 function callTime(base: Record<string, unknown> = {}): CallTimeLLM {
-  const selection = connectionSnapshot({ env, store: new ConnectionStore(join(HOME, "auth.json"), { env }) });
-  return new CallTimeLLM({ path: "chat", base, selection });
+  return new CallTimeLLM({ path: "chat", base, template: splitLayers({}, {}, true, contractNullable)! });
 }
 
 /** Return a pool in which node `pick` produced `value`. */
@@ -364,10 +360,8 @@ test("bindReserved resolves a call-time agent's config", () => {
   node.callTime = callTime({ provider: "openai" });
   const bound = node.bindReserved(llmWiring(new ValueTemplate({ model: "${pick.output}" })), pickPool("gpt-x"));
   expect(Object.keys(bound)).toEqual([LLM_CONFIG_KEY]);
-  const config = bound[LLM_CONFIG_KEY] as Record<string, unknown>;
-  expect(config["provider"]).toBe("openai");
-  expect(config["model"]).toBe("gpt-x");
-  expect(JSON.stringify(config)).not.toContain("sk-env-secret");
+  // Its connection is bound once the agent starts.
+  expect(bound[LLM_CONFIG_KEY]).toEqual({ provider: "openai", model: "gpt-x" });
 });
 
 test("bindReserved names a field by llmConfigLabel", () => {
@@ -452,7 +446,9 @@ describe("forward", () => {
 
   /** An AGENT `n` with prompt `hi` over `config`. */
   function agent(config: Record<string, unknown> = NATIVE, options: { retries?: number } = {}): AgentNode {
-    return new AgentNode("n", { prompt: "hi", llmConfig: config, ...options });
+    // What the scripted model makes of structured output is no field of a config.
+    const { structuredOutput: _, ...llmConfig } = config;
+    return new AgentNode("n", { prompt: "hi", llmConfig, ...options });
   }
 
   /** An AGENT with an integer `output:` and no tools, over `config`. */
@@ -1017,29 +1013,33 @@ describe("forward", () => {
     return node;
   }
 
-  const BOUND = { provider: "openai", model: "gpt-5.5" };
+  // What its layers ask for, and what a model access without saved connections binds.
+  const ASKED = { provider: "openai", model: "gpt-5.5" };
+  const BOUND = { ...ASKED, _connection: null };
+  const CONFIG_STEP = { kind: "llm_config", effective_llm_config: BOUND, layered_llm_config: ASKED };
 
-  test("a call-time agent records a copy of its bound config and calls with it", async () => {
+  test("a call-time agent records its merged layers and a copy of its bound config, and calls with it", async () => {
     const recorded: unknown[] = [];
     const steps = new NodeSteps(1, [], (step) => recorded.push(step));
     const models = access(new ScriptedModel([reply("ok")], NATIVE));
-    const bound = structuredClone(BOUND);
-    const result = await callTimeAgent().run({ [LLM_CONFIG_KEY]: bound }, { steps, models });
+    const layered = { ...ASKED };
+    const result = await callTimeAgent().run({ [LLM_CONFIG_KEY]: layered }, { steps, models });
     expect((result as Output).value).toBe("ok");
     // The config step, then the model call's.
-    expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: BOUND });
+    expect(recorded[0]).toEqual(CONFIG_STEP);
     expect((recorded[1] as Record<string, unknown>)["kind"]).toBe("model_call");
     expect(recorded).toHaveLength(2);
-    expect((recorded[0] as Record<string, unknown>)["effective_llm_config"]).not.toBe(bound);
+    expect((recorded[0] as Record<string, unknown>)["layered_llm_config"]).not.toBe(layered);
     expect(models.configs).toEqual([BOUND]);
   });
 
   test("a call-time agent's config differing from the recorded one is a host fault before any model is built", async () => {
     const recorded: unknown[] = [];
-    const prior = [{ kind: "llm_config", effective_llm_config: { ...BOUND, model: "gpt-older" } }];
+    const older = { ...ASKED, model: "gpt-older" };
+    const prior = [{ ...CONFIG_STEP, effective_llm_config: { ...older, _connection: null }, layered_llm_config: older }];
     const steps = new NodeSteps(2, prior, (step) => recorded.push(step));
     const models = access(new ScriptedModel([reply("ok")], NATIVE));
-    const error = await rejected(callTimeAgent().run({ [LLM_CONFIG_KEY]: { ...BOUND } }, { steps, models }));
+    const error = await rejected(callTimeAgent().run({ [LLM_CONFIG_KEY]: { ...ASKED } }, { steps, models }));
     expect(error).toBeInstanceOf(CapabilityFault);
     expect((error as CapabilityFault).original).toEqual(
       new YianRangeError(
@@ -1052,7 +1052,7 @@ describe("forward", () => {
     // An equal config, even one with its keys in another order, records again.
     const same = { model: "gpt-older", provider: "openai" };
     await callTimeAgent().run({ [LLM_CONFIG_KEY]: same }, { steps, models });
-    expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: same });
+    expect(recorded[0]).toEqual(prior[0]);
     expect((recorded[1] as Record<string, unknown>)["kind"]).toBe("model_call");
   });
 });
@@ -1107,13 +1107,14 @@ describe("model_call steps through the engine", () => {
     expect((await built.run()).at(-1)).toEqual(new RunSucceeded({ output: "ok" }));
     expect(chatRecords(built)).toEqual([
       "NodeStartedRecord",
-      "model_call 1",
+      "llm_config 1",
       "model_call 2",
+      "model_call 3",
       "PoolCommitRecord",
       "PoolCommitRecord",
       "NodeSucceededRecord",
     ]);
-    const [failed, succeeded] = chatSteps(built);
+    const [, failed, succeeded] = chatSteps(built);
     expect(failed).toMatchObject(FAILED);
     expect(succeeded).toMatchObject({ finish: "stop", output: textReply("ok").message.toJSON() });
     expect(failed!["request_sha256"]).toBe(succeeded!["request_sha256"]);
@@ -1125,7 +1126,8 @@ describe("model_call steps through the engine", () => {
     const agent = new AgentNode("chat", { prompt: "hi" });
     agent.callTime = callTime();
     agent.wiresLlmConfig = true;
-    const models = serving(new ScriptedModel([failure(), textReply("lost"), textReply("done")], NATIVE));
+    const connections = new ConnectionStore(join(HOME, "auth.json"), { env });
+    const models = { ...serving(new ScriptedModel([failure(), textReply("lost"), textReply("done")], NATIVE), env), connections };
     // The first start's retried attempt streams, and the host's stream sink crashes the run.
     const first = agentEngine(agent, models, {
       onStream: () => {
@@ -1135,7 +1137,7 @@ describe("model_call steps through the engine", () => {
     expect(await rejected(first.run())).toBe(CRASH);
     expect(chatRecords(first)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2"]);
     const [config, failed] = chatSteps(first) as [Record<string, Record<string, unknown>>, Record<string, unknown>];
-    expect(config["effective_llm_config"]).toMatchObject({ model: "gpt-5.5", _connection: { source: "environment" } });
+    expect(config["effective_llm_config"]).toMatchObject({ model: "gpt-5.5", _connection: { name: "env:OPENAI_API_KEY" } });
     expect(failed).toMatchObject(FAILED);
 
     const state = replayRecords(new RunState(copyGraph(first.state.flow)), first.log.records(), { growBuilder: noGrowth });

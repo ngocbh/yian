@@ -115,12 +115,14 @@ output: \${ask.output}
 `;
 
 // The run resolves the AGENT's provider and model before the node binds its inputs.
-const agentEnv = hostEnv(dir, { YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-5.5" });
+const agentEnv = hostEnv(dir);
+const llmConfig = { provider: "openai", model: "gpt-5.5" };
 
 test("tagged agent input renders a matching value", async () => {
   const model = new ScriptedModel([textReply("ok")]);
   const result = await runFlow(await loadFlow(agentFlow("3"), { env: agentEnv }), {}, {
     env: agentEnv,
+    llmConfig,
     models: serving(model, agentEnv),
   });
 
@@ -132,7 +134,7 @@ test("tagged agent input renders a matching value", async () => {
 
 test("tagged agent input fails before the model call", async () => {
   const models = serving(new ScriptedModel([]), agentEnv);
-  const result = await runFlow(await loadFlow(agentFlow("'three'"), { env: agentEnv }), {}, { env: agentEnv, models });
+  const result = await runFlow(await loadFlow(agentFlow("'three'"), { env: agentEnv }), {}, { env: agentEnv, llmConfig, models });
 
   expectTypeFailure(result, "ask");
   expect(models.built).toBe(0);

@@ -28,8 +28,10 @@ const CHAT = { model: "gpt-5.5", provider: "openai" };
 const TUNE = { model: "gpt-5.5-mini", provider: "openai" };
 const moved = (handle: string) => `Still running as \`build 1\` (handle \`${handle}\`).`;
 
+/** A request's digest. */
+const digest = (start: string) => start.padEnd(64, "0");
 const step = (node: string, n: number, fields: Json): Line => ["node_step", { n, node_id: node, step: fields }];
-const reply = (text: string, more: Json = {}) => ({ kind: "model_call", model: "gpt-5.5", output: text, request_sha256: "5d41", ...more });
+const reply = (text: string, more: Json = {}) => ({ kind: "model_call", model: "gpt-5.5", output: text, request_sha256: digest("5d41"), ...more });
 const bound = (config: Json, layered: Json | null) => ({
   kind: "llm_config", effective_llm_config: { ...config, _connection: WORK, connection: "work" }, layered_llm_config: layered,
 });
@@ -39,7 +41,7 @@ const bound = (config: Json, layered: Json | null) => ({
  * of a call-time one, `tune`, which waits for a call.
  */
 const OLD: Line[] = [
-  ["run_started", { call_time_llm: { agents: { tune: {} } }, effective_llm_by_static_path: { chat: { ...CHAT, _connection: SAVED } }, num_workers: 0 }], // 0
+  ["run_started", { call_time_llm: { agents: { tune: {} }, selection: { defaults: {} } }, effective_llm_by_static_path: { chat: { ...CHAT, _connection: SAVED } }, num_workers: 0 }], // 0
   ["pool_commit", { key: "__start__", node_id: "__start__", value: { q: "x" } }], // 1
   ["node_started", { node_id: "chat" }], // 2
   step("chat", 1, reply("calls build")), // 3
@@ -67,7 +69,7 @@ const OLD: Line[] = [
 ];
 
 const NEW: Line[] = [
-  ["run_started", { call_time_llm: { agents: { tune: {} } }, effective_llm_by_static_path: { chat: { ...CHAT, connection: "work" } }, num_workers: 0 }], // 0
+  ["run_started", { call_time_llm: { tune: {} }, effective_llm_by_static_path: { chat: { ...CHAT, connection: "work" } }, num_workers: 0 }], // 0
   ["pool_commit", { key: "__start__", node_id: "__start__", value: { q: "x" } }], // 1
   ["node_started", { node_id: "chat" }], // 2
   step("chat", 1, bound(CHAT, null)), // 3
@@ -223,7 +225,11 @@ describe("a golden log", () => {
     // Any other field.
     ["the run start's model", (lines) => (((lines[0]![1]["effective_llm_by_static_path"] as Json)["chat"] as Json)["model"] = "gpt-5.5-pro"), '["model"] = "gpt-5.5-pro"'],
     ["a reply", (lines) => (stepOf(lines[4]!)["output"] = "calls deploy"), '["output"] = "calls deploy"'],
-    ["a request's digest", (lines) => (stepOf(lines[11]!)["request_sha256"] = "aaaa"), '["request_sha256"] = "aaaa"'],
+    ["a digest no changed call id comes before", (lines) => (stepOf(lines[4]!)["request_sha256"] = digest("aaaa")), `["request_sha256"] = "${digest("aaaa")}"`],
+    ["a digest that isn't one", (lines) => (stepOf(lines[11]!)["request_sha256"] = "aaaa"), '["request_sha256"] = "aaaa"'],
+    ["a call without its digest", (lines) => delete stepOf(lines[11]!)["request_sha256"], '["request_sha256"] is missing'],
+    ["the call-time agents in their old form", (lines) => (lines[0]![1]["call_time_llm"] = { agents: { tune: {} } }), '["call_time_llm"]["tune"]'],
+    ["a call-time agent's base", (lines) => (lines[0]![1]["call_time_llm"] = { tune: { model: "x" } }), '["call_time_llm"]["tune"]["model"] = "x"'],
     ["a value's kind", (lines) => (lines[0]![1]["num_workers"] = 0.5), '["num_workers"] = 0.5'],
     ["a value", (lines) => (lines[12]![1]["value"] = "gone"), '["value"] = "gone"'],
     // Numbers.
@@ -253,6 +259,41 @@ describe("a golden log", () => {
       "[0].payload.effective_llm_by_static_path.chat.connection taken out",
       "[16].payload.step.layered_llm_config.model taken out",
     ]);
+  });
+
+  test("may change a request's digest after a call id whose number changed, where its text can reach", () => {
+    const other = (at: number) => planted((lines) => (stepOf(lines[at]!)["request_sha256"] = digest("7d79")));
+    // The agent's own handle, then a commit that may carry it to another agent.
+    expect(other(11)).toBeNull();
+    expect(other(17)).toBeNull();
+
+    // Two agents run side by side, and only one of them starts a background call.
+    const beside = (inserted: boolean, sha: string): Line[] => {
+      const bind = (node: string): Line[] => (inserted ? [step(node, 1, { kind: "llm_config", effective_llm_config: { ...CHAT, _connection: null }, layered_llm_config: null })] : []);
+      const by = inserted ? 1 : 0;
+      const more = inserted ? { connection: null } : {};
+      return [
+        ["run_started", { effective_llm_by_static_path: { chat: CHAT, side: CHAT }, num_workers: 0 }],
+        ["node_started", { node_id: "chat" }], ...bind("chat"),
+        ["node_started", { node_id: "side" }], ...bind("side"),
+        step("chat", 1 + by, reply("calls build", more)),
+        step("chat", 2 + by, { kind: "tool_result", call_id: "c1", output: moved(`r1/chat/${1 + by}/0`) }),
+        step("side", 1 + by, reply("ok", { ...more, request_sha256: sha })),
+      ];
+    };
+    const verdict = (sha: string) =>
+      difference(LOG, log(beside(false, digest("5d41")), SCHEMA_VERSION - 1), log(beside(true, sha), SCHEMA_VERSION));
+    expect(verdict(digest("5d41"))).toBeNull();
+    expect(verdict(digest("7d79"))).toContain(`["request_sha256"] = "${digest("7d79")}"`);
+  });
+
+  test("records each call-time agent's base, and no selection", () => {
+    const none = (agents: unknown): Line[] => [["run_started", { call_time_llm: agents, effective_llm_by_static_path: {} }]];
+    const verdict = (old: unknown, now: unknown) => difference(LOG, log(none(old), SCHEMA_VERSION - 1), log(none(now), SCHEMA_VERSION));
+    expect(verdict(null, null)).toBeNull();
+    expect(verdict({ agents: { tune: {} }, selection: {} }, { tune: {} })).toBeNull();
+    expect(verdict(null, { tune: {} })).not.toBeNull();
+    expect(verdict({ agents: { tune: {} }, selection: {}, extra: 1 }, { tune: {} })).not.toBeNull();
   });
 
   describe("at a start", () => {
@@ -411,11 +452,11 @@ expect:
           provider: openai
       num_workers: 0
   - [node_started, chat]
-  - [node_step, chat, {n: 1, step: {kind: model_call, model: gpt-5.5, request_sha256: 5d41}}]
+  - [node_step, chat, {n: 1, step: {kind: model_call, model: gpt-5.5, request_sha256: ${digest("5d41")}}}]
   - [node_step, chat, {n: 2, step: {kind: tool_result, output: "Still running (handle \`r1/chat/1/0\`)."}}]
   - [run_resumed, null, {retry_node_ids: [chat]}]
   - [node_started, chat]
-  - [node_step, chat, {n: 3, step: {kind: model_call, model: gpt-5.5, request_sha256: 7d79}}]
+  - [node_step, chat, {n: 3, step: {kind: model_call, model: gpt-5.5, request_sha256: ${digest("7d79")}}}]
   - [pool_commit, chat, {value: ok}]
   - [pool_commit, chat, {key: chat.new_messages, steps: [2, 3, 6]}]
   - [node_succeeded, chat, {commit: 7, messages: 8}]
@@ -462,12 +503,12 @@ expect:
       num_workers: 0
   - [node_started, chat]
   - [node_step, chat, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
-  - [node_step, chat, {n: 2, step: {kind: model_call, model: gpt-5.5, connection: null, request_sha256: 5d41}}]
+  - [node_step, chat, {n: 2, step: {kind: model_call, model: gpt-5.5, connection: null, request_sha256: ${digest("5d41")}}}]
   - [node_step, chat, {n: 3, step: {kind: tool_result, output: "Still running (handle \`r1/chat/2/0\`)."}}]
   - [run_resumed, null, {retry_node_ids: [chat]}]
   - [node_started, chat]
   - [node_step, chat, {n: 4, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
-  - [node_step, chat, {n: 5, step: {kind: model_call, model: gpt-5.5, connection: null, request_sha256: 7d79}}]
+  - [node_step, chat, {n: 5, step: {kind: model_call, model: gpt-5.5, connection: null, request_sha256: ${digest("7d79")}}}]
   - [pool_commit, chat, {value: ok}]
   - [pool_commit, chat, {key: chat.new_messages, steps: [3, 4, 8]}]
   - [node_succeeded, chat, {commit: 9, messages: 10}]
@@ -496,7 +537,7 @@ describe("a case", () => {
     ["a request's message", "messages: [\"Still", "messages: [\"Also", '["request"]["messages"][0] = "Also running'],
     ["a request it adds", "      - reply: first\n", "      - reply: first\n        request: {messages: []}\n", '[0]["request"]["messages"] = []'],
     ["a request it lacks", "request: {messages: [\"Still running (handle `r1/chat/2/0`).\"]}\n        ", "", '[1]["reply"]'],
-    ["a request's digest", "request_sha256: 7d79", "request_sha256: 7d80", '["request_sha256"] = "7d80"'],
+    ["the first request's digest", digest("5d41"), digest("5d42"), `["request_sha256"] = "${digest("5d42")}"`],
     ["a release of the old number", "release: r1/chat/2/0", "release: r1/chat/1/0", '["release"]'],
     ["a cut one record later", "crash_after_record: 4", "crash_after_record: 5", '["crash_after_record"] = 4'],
     ["a cut one record earlier", "crash_after_record: 4", "crash_after_record: 3", '["crash_after_record"] = 2'],
@@ -526,6 +567,10 @@ describe("a case", () => {
   ])("with %s changed isn't", (_, from, to, at) => {
     expect(newCase.split(from).length).toBeGreaterThan(1);
     expect(difference(CASE, oldCase, newCase.replace(from, to))).toContain(at);
+  });
+
+  test("may change the digest of a request that holds a changed call id", () => {
+    expect(difference(CASE, oldCase, newCase.replace(digest("7d79"), digest("7d80")))).toBeNull();
   });
 
   test("may cut the run before or after a start's inserted step", () => {

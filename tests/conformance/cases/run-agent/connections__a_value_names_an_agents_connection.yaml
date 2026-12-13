@@ -1,0 +1,28 @@
+# One AGENT names its connection, and another takes the name from a value: each is on its own, with that
+# one's provider and model.
+kind: run
+flow: |
+  id: named
+  name: named
+  input: {choice: !str }
+  nodes:
+    draft: {kind: agent, prompt: hi, llm_config: {connection: work}}
+    check: {kind: agent, prompt: go on, depends_on: [draft], llm_config: {connection: "${input.choice}"}}
+  output: ${check.output}
+inputs: {choice: home}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    work: {id: 1, provider: openai, model: gpt-5.5, key: <key:1>}
+    home: {id: 2, provider: anthropic, model: claude-opus-4-8, key: <key:2>}
+  models:
+    draft:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ok}]}
+    check:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: fine}]}
+expect:
+  output: {status: succeeded, output: fine}
+  trace: [[run_started, null, {effective_llm_by_static_path: {check: {connection: home, model: claude-opus-4-8, provider: anthropic}, draft: {connection: work, model: gpt-5.5, provider: openai}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: r1}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {choice: home}}], [node_started, __start__], [pool_commit, __start__, {value: {choice: home}}], [node_succeeded, __start__, {commit: 6}], [node_started, draft], [node_step, draft, {n: 1, step: {effective_llm_config: {_connection: {endpoint: https://api.openai.com/v1, header_names: [], id: c_00000000000000000000000000000001, method: api_key, name: work, organization: null, project: null, provider: openai}, connection: work, model: gpt-5.5, provider: openai}, kind: llm_config, layered_llm_config: null}}], [node_step, draft, {n: 2, step: {connection: {id: c_00000000000000000000000000000001, name: work}, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: ok, type: text}], role: assistant}, purpose: chat, request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06, response_id: null, usage: null}}], [pool_commit, draft, {value: ok}], [pool_commit, draft, {key: draft.new_messages, steps: [10]}], [node_succeeded, draft, {commit: 11, messages: 12}], [node_started, check], [node_step, check, {n: 1, step: {effective_llm_config: {_connection: {endpoint: https://api.anthropic.com, header_names: [], id: c_00000000000000000000000000000002, method: api_key, name: home, organization: null, project: null, provider: anthropic}, connection: home, model: claude-opus-4-8, provider: anthropic}, kind: llm_config, layered_llm_config: null}}], [node_step, check, {n: 2, step: {connection: {id: c_00000000000000000000000000000002, name: home}, finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: fine, type: text}], role: assistant}, purpose: chat, request_sha256: 0aeb5f4300964a2c3df10142369b087da7589d69708c5cdb89d0e5425819b26c, response_id: null, usage: null}}], [pool_commit, check, {value: fine}], [pool_commit, check, {key: check.new_messages, steps: [16]}], [node_succeeded, check, {commit: 17, messages: 18}], [node_started, __end__], [pool_commit, __end__, {value: fine}], [node_succeeded, __end__, {commit: 21}]]
+  events: [[RunStarted], [NodeStarted, {node_id: __start__}], [NodeSucceeded, {node_id: __start__, output: {choice: home}, interrupted: false}], [NodeStarted, {node_id: draft}], [ModelCallStarted, {node_id: draft, n: 2, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: work, id: c_00000000000000000000000000000001}}], [ModelCallFinished, {node_id: draft, n: 2, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: work, id: c_00000000000000000000000000000001}}], [NodeSucceeded, {node_id: draft, output: ok, interrupted: false}], [NodeStarted, {node_id: check}], [ModelCallStarted, {node_id: check, n: 2, purpose: chat, provider: anthropic, model: claude-opus-4-8, connection: {name: home, id: c_00000000000000000000000000000002}}], [ModelCallFinished, {node_id: check, n: 2, purpose: chat, provider: anthropic, model: claude-opus-4-8, connection: {name: home, id: c_00000000000000000000000000000002}}], [NodeSucceeded, {node_id: check, output: fine, interrupted: false}], [NodeStarted, {node_id: __end__}], [NodeSucceeded, {node_id: __end__, output: fine, interrupted: false}], [RunSucceeded, {output: fine}]]

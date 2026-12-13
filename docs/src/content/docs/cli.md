@@ -152,12 +152,11 @@ matches the run's flow id.
 - A finished run prints its recorded result again and runs nothing.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
-- Before it appends anything, the resume checks each provider key or saved login the run
-  recorded. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
-  to or that names another Azure resource than an agent's `base_url`, a login that was removed or now
-  has another account or endpoint, or a key that came from a host stops the resume with exit 1 and
-  leaves the log as it was. So does a login from another auth file: resume with the `YIAN_AUTH_FILE`
-  the run started with.
+- Before it appends anything, the resume checks the [connection](/models/#connections) of each agent that
+  had started. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
+  to, or a login that was removed or now has another account or endpoint stops the resume with exit 1 and
+  leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
+  with.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.
@@ -618,14 +617,18 @@ unread: notes 14 from user Ada, notes 15
 | `running` | A process is writing the log now |
 | `succeeded`, `failed`, `cancelled` | The run ended |
 | `waiting` | Every unfinished node waits on a take, a sleep or a host call |
-| `stopped` | A signal or the host stopped the run; `--resume` continues it |
+| `stopped` | A signal or the host stopped the run, or an agent's [connection](/models/#connections) was gone; `--resume` continues it, once the connection is back |
 | `crashed` | The process ended mid-run; `--resume` continues it |
 | `unstarted` | The process ended before the run's inputs were recorded; `--resume` refuses it, so delete the log and start the run again |
 
 `unread` lists the messages no take or agent has read yet, which `withdraw` would take back: each
 one's inbox, seq and who sent it, when its send said. An ended run has none.
 
-With `--json`, the document has `unread` as `[{inbox, seq, by}]`, and also `ready` and `wake_at`.
+For a `stopped` run, `stopped by` says what stopped it: `signal`, `callback` (a host's own code), or
+the connection and how it failed, such as `connection work (provider.connection_missing)`.
+
+With `--json`, the document has `unread` as `[{inbox, seq, by}]`, `stop` as
+`{reason, connection, code}` (`null` for a run that isn't stopped), and also `ready` and `wake_at`.
 `ready` is `true` when a waiting node can wake now: every call it waits on is settled, a call a
 host's [`beforeToolCall`](/embedding/#gate-tool-calls) held is answered, closed or released, or an
 interrupt stops it. `wake_at` is the earliest deadline a waiting node waits on, or `null`. Once
@@ -714,7 +717,8 @@ Saved connection work: openai, api_key, model gpt-5.5, endpoint https://api.open
 Default connection: work
 ```
 
-A name is 1 to 32 lowercase letters, digits and hyphens. A provider's name needs no `--provider`:
+A name is 1 to 32 lowercase letters, digits and hyphens. One that looks like an API key, or is or holds
+a [key or a header value yian has](/models/#connections), is refused, as run logs show names. A provider's name needs no `--provider`:
 `yian connection add anthropic`. Off a terminal, give every value the command would ask for.
 
 | Flag | Value | What it does |
@@ -766,14 +770,14 @@ minute. A second Ctrl-C doesn't end it sooner. `check` takes `--auth-file` and `
 ### The default connection
 
 The first connection you add is the default, and each provider's first is that provider's default.
-A run that names a provider uses its default, and a run that names none uses the default.
+An agent that names a provider uses its default, and one that names neither a
+[connection](/models/#connections) nor a provider uses the default.
 
 `yian connection default NAME` makes `NAME` both. With `--provider-only` it becomes its provider's
-default alone. If that leaves the default connection another of the same provider, a run that names
-no provider fails until one connection is both.
+default alone.
 
 `add`, `default`, `rename` and `remove` each say which connection runs use now. They count your environment:
-`YIAN_DEFAULT_PROVIDER` and `YIAN_DEFAULT_CONNECTION` override the saved default.
+`YIAN_DEFAULT_CONNECTION` overrides the saved default.
 
 ### List, rename and remove
 
@@ -898,7 +902,7 @@ command's keys).
 |---|---|
 | `yian run` | `status`, then `output` (succeeded), `failure` (failed), or `waits` and `wake_at` (waiting) |
 | `yian check` | `flows` |
-| `yian status LOG` | `status`, `in_flight`, `crashed_attempts`, `ready`, `wake_at`, `unread` |
+| `yian status LOG` | `status`, `in_flight`, `crashed_attempts`, `ready`, `wake_at`, `stop`, `unread` |
 | `yian status` | `runs` |
 | `yian memory list` | `memories` |
 | `yian memory show` | `identity`, `type`, `location`, `version`, `recall`, then `characters` and `files`, or a store's `count`, `retired` and, with `--all`, `items` |

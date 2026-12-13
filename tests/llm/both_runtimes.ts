@@ -535,7 +535,7 @@ const ROUTE_CASES: RouteCase[] = [
   },
   {
     name: "azure",
-    config: { provider: "azure", model: "my-deploy", base_url: "https://res.openai.azure.com/" },
+    config: { provider: "azure", model: "my-deploy" },
     env: {
       AZURE_OPENAI_API_KEY: "test-azure-key",
       AZURE_OPENAI_ENDPOINT: "https://res.openai.azure.com",

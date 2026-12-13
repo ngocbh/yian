@@ -354,6 +354,7 @@ describe("TS-only", () => {
       nodeId: "agent",
       provider: null,
       model: null,
+      connection: null,
       emitEvent: (event) => {
         if (event instanceof ModelCallFinished) stop.abort(new Error("stopped"));
       },
@@ -371,6 +372,7 @@ describe("TS-only", () => {
       nodeId: "agent",
       provider: null,
       model: null,
+      connection: null,
       emitEvent: (event) => {
         if (event instanceof ModelCallFinished) stop.abort(new Error("stopped"));
       },

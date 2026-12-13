@@ -1097,6 +1097,13 @@ const NODE_STEPS_READERS = [
 ] as const satisfies readonly (keyof NodeStepsReaders)[];
 
 /**
+ * The AGENT step each start records once it bound its connection, before it calls a model: its config as
+ * its calls use it (`effective_llm_config`, with the connection as `_connection`), and a call-time
+ * agent's layers as they resolved before that (`layered_llm_config`, `null` for a static agent).
+ */
+export const LLM_CONFIG_STEP = "llm_config";
+
+/**
  * The AGENT step that records one listing of a tool group it binds when it starts: its tools, the
  * first time the run lists them, under the group, the listing's source and its digest.
  */
@@ -1213,8 +1220,8 @@ export class NodeSteps {
   readonly durable: boolean;
   /**
    * How many times, since the start that recorded step `n`, a crash or a stop cut this node off
-   * and a resume started it again; a start that ended waiting and was woken isn't counted. Outside
-   * a run it is 0.
+   * and a resume started it again; a start that ended waiting and was woken isn't counted, nor one cut
+   * off before it recorded its config, which called nothing. Outside a run it is 0.
    *
    * @throws RangeError in a run, when `n` isn't one of the node's recorded steps.
    */
@@ -1230,16 +1237,16 @@ export class NodeSteps {
    * How many of the node's evaluations began after step `n` was recorded: its `node_started` and
    * `node_woken` records after the step's, this evaluation's own included. So 0 when the step
    * landed after this evaluation began (the node's own, or a host's answer in flight), 1 when this
-   * is the first evaluation after it, and more when an earlier one after it may have acted on it.
-   * Outside a run it is 1.
+   * is the first evaluation after it, and more when an earlier one after it may have acted on it: one
+   * cut off before it recorded its config called nothing, and isn't counted. Outside a run it is 1.
    *
    * @throws RangeError in a run, when `n` isn't one of the node's recorded steps.
    */
   readonly evaluationsSince: (n: number) => number;
   /**
    * How many of the node's evaluations began after the run-log record at `seq`: its
-   * `node_started` and `node_woken` records after it, this evaluation's own included. Outside a run
-   * it is 1.
+   * `node_started` and `node_woken` records after it, this evaluation's own included, counted as
+   * `evaluationsSince` counts them. Outside a run it is 1.
    */
   readonly evaluationsAfter: (seq: number) => number;
   /** The `n` after the last step recorded through this object, or after `prior` before any. */

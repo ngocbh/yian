@@ -49,7 +49,7 @@ expect:
     status: succeeded
     output: ok
   trace:
-  - [run_started, null, {call_time_llm: {agents: {chat: {}}}, num_workers: 0}]
+  - [run_started, null, {call_time_llm: {chat: {}}, num_workers: 0}]
   - - pool_commit
     - __start__
     - {key: system.now}
@@ -86,10 +86,10 @@ expect:
     - n: 1
       step:
         effective_llm_config:
-          _connection: {endpoint: https://api.openai.com/v1, method: api_key, source: missing}
           model: model-big
           provider: openai
         kind: llm_config
+        layered_llm_config: {model: model-big, provider: openai}
   - - node_step
     - chat
     - n: 2
@@ -106,6 +106,7 @@ expect:
         request_sha256: 7ab958c0188bf3acf07b5575f5269d33d88bda758a5461de755905f02f23cab6
         response_id: null
         usage: null
+        connection: null
   - - pool_commit
     - chat
     - {value: ok}

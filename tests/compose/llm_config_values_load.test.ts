@@ -371,44 +371,52 @@ test("a whole record type declaring api_key fails", () => {
   expect(lineOf(error)).toBe(lineHolding(text, "llm_config:"));
 });
 
-test("a whole record type declaring base_url beside provider azure names the value rule", () => {
+const BASE_URL_REMOVED =
+  "`base_url` was removed: an endpoint belongs to its connection (`yian connection add NAME --endpoint URL`)";
+
+test("a whole record type declaring base_url fails", () => {
   const typedefs = "typedefs:\n  Cfg:\n    provider: Literal(azure)\n    model: str\n    base_url: str\n";
   const error = loadFails(flow("    llm_config: !Cfg ${input.cfg}\n", { typedefs }));
-  expect(error.diagnostic.message).toBe(
-    "node 'a': llm_config: its type declares `base_url`; llm_config.base_url can't come from a value: it " +
-      "decides where the key is sent; write the Azure resource endpoint as literal text",
-  );
+  expect(error.diagnostic.message).toBe(`node 'a': llm_config: its type declares \`base_url\`; ${BASE_URL_REMOVED}`);
 });
 
-test("base url from a value fails", () => {
-  const text = flow("    llm_config:\n      provider: openai\n      base_url: ${input.u}\n");
+test.each([
+  ["a value", "azure", "${input.u}"],
+  ["literal text", "azure", "https://x.openai.azure.com"],
+  ["literal text beside a provider value", "${input.p}", "https://x.openai.azure.com"],
+])("base_url is removed, as %s", (_label, provider, url) => {
+  const text = flow(`    llm_config:\n      provider: ${provider}\n      base_url: ${url}\n`);
   const error = loadFails(text);
-  expect(error.message).toContain("node 'a': llm_config.base_url is accepted only beside provider: azure");
+  expect(error.diagnostic.message).toBe(`node 'a': llm_config: ${BASE_URL_REMOVED}`);
   expect(lineOf(error)).toBe(lineHolding(text, "base_url:"));
 });
 
-test("base url from a value fails beside azure", () => {
-  const text = flow("    llm_config:\n      provider: azure\n      model: m\n      base_url: ${input.u}\n");
-  const error = loadFails(text);
-  expect(error.message).toContain("node 'a': llm_config.base_url can't come from a value");
-  expect(error.message).toContain("Azure resource endpoint");
-  expect(lineOf(error)).toBe(lineHolding(text, "base_url:"));
-});
+test.each(["work", "a", "env:ANTHROPIC_API_KEY", "env:AZURE_OPENAI_AD_TOKEN", "${input.p}"])(
+  "a connection is a name or a value: %s",
+  (name) => {
+    for (const model of ["m", "${input.m}"]) {
+      const agent = agentOf(flow(`    llm_config:\n      connection: ${name}\n      model: ${model}\n`));
+      const written = agent.ownLlmConfig;
+      const layer = (written instanceof ValueTemplate ? written.value : written) as Record<string, unknown>;
+      expect(layer["connection"]).toBe(name);
+    }
+  },
+);
 
-test("a literal base url beside a provider value fails", () => {
-  const text = flow("    llm_config:\n      provider: ${input.p}\n      base_url: https://x.openai.azure.com\n");
-  const error = loadFails(text);
-  expect(error.message).toContain("node 'a': llm_config.base_url is accepted only beside provider: azure");
-  expect(lineOf(error)).toBe(lineHolding(text, "base_url:"));
-});
-
-test("a literal base url beside literal azure still loads", () => {
-  const agent = agentOf(
-    flow("    llm_config:\n      provider: azure\n      model: ${input.m}\n      base_url: https://x.openai.azure.com\n"),
-  );
-  expect(((agent.ownLlmConfig as ValueTemplate).value as Record<string, unknown>)["base_url"]).toBe(
-    "https://x.openai.azure.com",
-  );
+test.each([
+  ["Work", "A connection name has 1 to 32 lowercase letters, digits and hyphens"],
+  ["env:HOME", "An env: connection names a provider key variable"],
+  ['""', "A connection name has 1 to 32 lowercase letters, digits and hyphens"],
+  ["sk-proj-SENTINEL0123", "A connection name has 1 to 32 lowercase letters, digits and hyphens"],
+  ["3", "`connection:` must be text"],
+])("a connection that can't be a name is refused at its field: %s", (name, says) => {
+  for (const model of ["m", "${input.m}"]) {
+    const text = flow(`    llm_config:\n      connection: ${name}\n      model: ${model}\n`);
+    const error = loadFails(text);
+    expect(error.message).toContain(says);
+    expect(error.diagnostic.message).not.toContain("SENTINEL");
+    expect(lineOf(error)).toBe(lineHolding(text, "connection:"));
+  }
 });
 
 test("an unknown top level key beside a value fails", () => {
@@ -485,15 +493,6 @@ test.each(["", "        temperature: ${input.t}\n"])("a tagged literal block fie
   const message = loadFails(text).message;
   expect(message).toStartWith("node 'a': llm_config:");
   expect(message).toContain("greater than or equal to 1024");
-});
-
-test("a tagged literal azure allows a literal base url", () => {
-  const agent = agentOf(
-    flow("    llm_config:\n      provider: !str azure\n      model: ${input.m}\n      base_url: https://x.openai.azure.com\n"),
-  );
-  expect(((agent.ownLlmConfig as ValueTemplate).value as Record<string, unknown>)["base_url"]).toBe(
-    "https://x.openai.azure.com",
-  );
 });
 
 test.each(["m", "${input.m}"])("a tagged literal inherit is accepted: %p", (model) => {
@@ -649,5 +648,4 @@ test.each<CaseRow>([
 test.each<CaseRow>([
   { id: "load-agent/compose_llm_config_values_load__a_field_value_loads_as_a_template", call: assembled },
   { id: "load-agent/compose_llm_config_values_load__a_whole_record_value_loads_as_a_binding", call: assembled },
-  { id: "load-agent/compose_llm_config_values_load__literal_base_url_beside_literal_azure_loads", call: assembled },
 ])("assembles: $id", runCase);

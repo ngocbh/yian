@@ -120,31 +120,15 @@ expect:
     - null
     - effective_llm_by_static_path:
         child/nested:
-          _connection:
-            endpoint: https://res.openai.azure.com/openai/v1/
-            method: api_key
-            source: environment
           model: nested-model
           provider: openai
         inherits:
-          _connection:
-            endpoint: https://res.openai.azure.com/openai/v1/
-            method: api_key
-            source: environment
           model: gpt-5.4
           provider: openai
         optout:
-          _connection:
-            endpoint: https://res.openai.azure.com/openai/v1/
-            method: api_key
-            source: environment
           model: other-deployment
           provider: openai
         other:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-sonnet-4-5
           provider: anthropic
       num_workers: 0
@@ -172,6 +156,14 @@ expect:
     - inherits
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.4, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - inherits
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.4
@@ -189,10 +181,10 @@ expect:
     - value: ok
   - - pool_commit
     - inherits
-    - {key: inherits.new_messages, steps: [9]}
+    - {key: inherits.new_messages, steps: [10]}
   - - node_succeeded
     - inherits
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, child]
   - - pool_commit
     - child
@@ -206,6 +198,14 @@ expect:
     - other
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-sonnet-4-5, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - other
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-sonnet-4-5
@@ -223,19 +223,27 @@ expect:
     - value: ok
   - - pool_commit
     - other
-    - {key: other.new_messages, steps: [17]}
+    - {key: other.new_messages, steps: [19]}
   - - node_succeeded
     - other
-    - {commit: 18, messages: 19}
+    - {commit: 20, messages: 21}
   - [node_started, child/__start__]
   - - node_succeeded
     - child/__start__
-    - commit: 14
+    - commit: 15
   - [node_started, optout]
   - - node_step
     - optout
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: other-deployment, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - optout
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: other-deployment
@@ -253,15 +261,23 @@ expect:
     - value: ok
   - - pool_commit
     - optout
-    - {key: optout.new_messages, steps: [24]}
+    - {key: optout.new_messages, steps: [27]}
   - - node_succeeded
     - optout
-    - {commit: 25, messages: 26}
+    - {commit: 28, messages: 29}
   - [node_started, child/nested]
   - - node_step
     - child/nested
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: nested-model, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - child/nested
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: nested-model
@@ -279,25 +295,25 @@ expect:
     - value: ok
   - - pool_commit
     - child/nested
-    - {key: child/nested.new_messages, steps: [29]}
+    - {key: child/nested.new_messages, steps: [33]}
   - - node_succeeded
     - child/nested
-    - {commit: 30, messages: 31}
+    - {commit: 34, messages: 35}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: ok
   - - node_succeeded
     - __end__
-    - {commit: 34}
+    - {commit: 38}
   - [node_started, child/__end__]
   - - pool_commit
     - child/__end__
     - key: child
-      from: {child/nested: 30}
+      from: {child/nested: 34}
   - - node_succeeded
     - child/__end__
-    - {commit: 37}
+    - {commit: 41}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -313,13 +329,13 @@ expect:
       node_id: inherits
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-5.4
       node_id: inherits
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: inherits
       output: ok
@@ -338,13 +354,13 @@ expect:
       node_id: other
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: claude-sonnet-4-5
       node_id: other
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: other
       output: ok
@@ -362,13 +378,13 @@ expect:
       node_id: optout
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: other-deployment
       node_id: optout
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: optout
       output: ok
@@ -380,13 +396,13 @@ expect:
       node_id: child/nested
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: nested-model
       node_id: child/nested
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: child/nested
       output: ok
@@ -412,46 +428,46 @@ expect:
     key: text
     node_id: inherits
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: inherits
     index: 1
-    n: 1
+    n: 2
   - chunk: ok
     final: false
     key: text
     node_id: other
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: other
     index: 1
-    n: 1
+    n: 2
   - chunk: ok
     final: false
     key: text
     node_id: optout
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: optout
     index: 1
-    n: 1
+    n: 2
   - chunk: ok
     final: false
     key: text
     node_id: child/nested
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: child/nested
     index: 1
-    n: 1
+    n: 2

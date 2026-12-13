@@ -769,7 +769,7 @@ test("a yield is checked against the run's own inbox, whatever type a def's inpu
   expect(warned).toHaveLength(1);
   expect(result.status).toBe("succeeded");
   expect(inboxHoldsMessages(replayLog(log, flow), "m")).toBe(false);
-  yieldIntoLog(log, "r/step/chat/1/0", { inbox: "m", label: "build 1" });
+  yieldIntoLog(log, "r/step/chat/2/0", { inbox: "m", label: "build 1" });
   expect(() => replayLog(log, flow)).toThrow("a yield's inbox 'm' can't hold a Message");
 });
 

@@ -8,7 +8,8 @@
  * reducer, so the same validated carriers can back memory and JSONL logs without creating an
  * authority cycle.
  *
- * Knows about: diagnostics, memory/base (`Author`), nodes/base, nodes/contracts, platform,
+ * Knows about: diagnostics, llm_clients (a recorded connection and its faults' codes), memory/base
+ * (`Author`), nodes/base, nodes/contracts, platform,
  * tools/background (`RecordedBackground` and its seconds check), typesys.
  */
 
@@ -17,6 +18,9 @@ import os from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { compareCodeUnits, Failure, OriginRef, reprText } from "../diagnostics.ts";
+import { CONNECTION_FAULT_CODES, type ConnectionFaultCode } from "../llm_clients/auth/common.ts";
+import { type Connection, connectionForm } from "../llm_clients/connection.ts";
+import { checkRequestedName } from "../llm_clients/connection_settings.ts";
 import { AUTHOR_KINDS, type Author, isAuthorKind } from "../memory/base.ts";
 import { retainFailure } from "../nodes/base.ts";
 import { type FileLock, FileLockError, isLocked, lockFile, syncFolder, VERSION } from "../platform.ts";
@@ -44,12 +48,12 @@ import { formatRecordTime as recordTimeText, RECORD_TIME } from "../typesys/temp
 import { isList, isRecord, jsonPart, requireFields, valueRepr, writeAsText } from "../typesys/values.ts";
 
 /** The only run-record schema that this version writes and reads. */
-export const SCHEMA_VERSION = 45;
+export const SCHEMA_VERSION = 46;
 
 /** Older TS schemas, which this version names instead of reporting as unknown. */
 const RETIRED_SCHEMAS: ReadonlySet<number> = new Set([
   10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-  35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+  35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
 ]);
 
 /** A typed value's wire object `{kind, value}`. */
@@ -116,9 +120,10 @@ function freshCanonical<T extends JsonObject>(value: T): T | null {
 
 /**
  * Why a run stopped before it finished: `signal` when the host's abort signal fired (the CLI's
- * SIGINT, SIGTERM and SIGHUP included), `callback` when a host callback threw or rejected.
+ * SIGINT, SIGTERM and SIGHUP included), `callback` when a host callback threw or rejected,
+ * `connection` when an agent's connection was gone or another one (`ConnectionFault`).
  */
-export const RUN_STOP_REASONS = Object.freeze(["signal", "callback"] as const);
+export const RUN_STOP_REASONS = Object.freeze(["signal", "callback", "connection"] as const);
 
 /** One of `RUN_STOP_REASONS`. */
 export type RunStopReason = (typeof RUN_STOP_REASONS)[number];
@@ -185,9 +190,8 @@ export interface RunStartedFields {
   /** The `yian.defaults` values that differ from the built-in ones, by entry name; defaults to `{}`. */
   defaults?: Readonly<Record<string, bigint>>;
   /**
-   * The agents whose configuration resolves only when they run, `{selection, agents}`: `agents`
-   * maps each one's static path to its base layer, and `selection` holds the connection selection
-   * they bind from. `null` (the default) when the run has no such agent.
+   * The agents whose configuration resolves only when they run: each one's static path with the layers
+   * below its own. `null` (the default) when the run has no such agent.
    */
   callTimeLlm?: Readonly<Record<string, unknown>> | null;
   /** The flow files the run compiled; `null` (the default) for a flow built in code. */
@@ -215,6 +219,8 @@ export interface RunStartedFields {
   gated?: boolean;
   /** What the flow resolved per agent start when the run began; defaults to none. */
   perStart?: PerStart;
+  /** Whether the host gives the run the saved connections it binds; defaults to `false`. */
+  ownConnections?: boolean;
 }
 
 /**
@@ -245,7 +251,10 @@ export class RunStartedRecord {
   readonly numWorkers: number;
   /** The non-built-in `yian.defaults` values by entry name; empty means all built-in values. */
   readonly defaults: Readonly<Record<string, bigint>>;
-  /** The deep-frozen canonical call-time agents `{selection, agents}`, or `null` when there are none. */
+  /**
+   * The deep-frozen canonical layers below each call-time agent's own, by static path; `null` when
+   * there are none.
+   */
   readonly callTimeLlm: Readonly<JsonObject> | null;
   /** The deep-frozen flow files the run compiled, or `null` for a flow built in code. */
   readonly flow: FlowSource | null;
@@ -266,6 +275,8 @@ export class RunStartedRecord {
   readonly gated: boolean;
   /** The frozen names the flow resolved per agent start when the run began. */
   readonly perStart: PerStart;
+  /** Whether its host gave the run the saved connections it binds; every later segment needs them too. */
+  readonly ownConnections: boolean;
 
   /**
    * JSON fields keep `±Infinity` and read `-0` back as `0`.
@@ -274,10 +285,11 @@ export class RunStartedRecord {
    *   configuration or one agent's configuration isn't a JSON object, `numWorkers` isn't a safe
    *   integer, `defaults` isn't a plain object of `bigint`s, `callTimeLlm` or one of its parts
    *   isn't a plain object, a part of `flow`, `skills`, `tools`, `toolModules` or `yianVersion` has
-   *   the wrong type, `gated` isn't a boolean, or `perStart` or one of its lists has the wrong type.
+   *   the wrong type, `gated` or `ownConnections` isn't a boolean, or `perStart` or one of its lists
+   *   has the wrong type.
    * @throws RangeError when the fingerprint isn't 64 lowercase hex digits, `numWorkers` is
-   *   negative, a defaults name is empty, `callTimeLlm` has
-   *   missing or extra fields, no agent, an empty agent path or a non-JSON value, `flow.files`
+   *   negative, a defaults name is empty, `callTimeLlm` has no agent, an empty agent path or a
+   *   non-JSON value, `flow.files`
    *   lacks `flow.root` or a file its refs name, a name, the flow's root or folder or the version
    *   is empty, a tool's parameters aren't JSON, a tool group names a tool `tools` lacks, a tool
    *   module lists a tool twice, or `perStart` has another key or names one twice or an empty one.
@@ -296,6 +308,7 @@ export class RunStartedRecord {
       yianVersion = VERSION,
       gated = false,
       perStart = NO_PER_START,
+      ownConnections = false,
     } = fields;
     this.flowFingerprint = requireSha256(fields.flowFingerprint, "flow_fingerprint");
     const wiring = canonicalCopy(jsonPart(fields.startWiringOverride, [], "mapping"));
@@ -323,6 +336,7 @@ export class RunStartedRecord {
     this.yianVersion = requireName(yianVersion, "RunStarted yian_version");
     this.gated = wireBool(gated, "RunStarted gated");
     this.perStart = validatedPerStart(perStart);
+    this.ownConnections = wireBool(ownConnections, "RunStarted own_connections");
     Object.freeze(this);
   }
 }
@@ -550,24 +564,16 @@ function validatedEntries<T>(
 
 /**
  * Return a deep-frozen canonical copy of a `RunStarted.callTimeLlm` value after checking its
- * shape: `{selection: {...}, agents: {path: {...}, ...}}` with at least one agent. The contents
- * are checked when the run applies them.
+ * shape: `{path: {...}, ...}` with at least one agent. Each base is checked when the run applies it.
  *
- * @throws TypeError when the value or one of its parts isn't a plain object.
- * @throws RangeError when a field is missing or extra, `agents` is empty or has an empty path,
- *   or a value isn't JSON (NaN, a `FileRef`, ...).
+ * @throws TypeError when the value or a base isn't a plain object.
+ * @throws RangeError when it is empty or has an empty path, or a value isn't JSON (NaN, a `FileRef`,
+ *   ...).
  */
 function validatedCallTimeLlm(value: unknown): Readonly<JsonObject> {
   if (!isRecord(value)) throw new YianTypeError("RunStarted call_time_llm must be a dict");
-  const keys = Object.keys(value);
-  if (keys.length !== 2 || !Object.hasOwn(value, "selection") || !Object.hasOwn(value, "agents")) {
-    throw new YianRangeError("RunStarted call_time_llm must have exactly selection and agents");
-  }
-  if (!isRecord(value["selection"])) throw new YianTypeError("RunStarted call_time_llm selection must be a dict");
-  const agents = value["agents"];
-  if (!isRecord(agents)) throw new YianTypeError("RunStarted call_time_llm agents must be a dict");
-  if (Object.keys(agents).length === 0) throw new YianRangeError("RunStarted call_time_llm agents must not be empty");
-  for (const [path, base] of Object.entries(agents)) {
+  if (Object.keys(value).length === 0) throw new YianRangeError("RunStarted call_time_llm must not be empty");
+  for (const [path, base] of Object.entries(value)) {
     if (!path) throw new YianRangeError("RunStarted call_time_llm agent paths must be non-empty strings");
     if (!isRecord(base)) throw new YianTypeError(`RunStarted call_time_llm base for ${reprText(path)} must be a dict`);
   }
@@ -615,28 +621,75 @@ export class RunResumedRecord {
    * run is gated, every later one is.
    */
   readonly gated: boolean;
+  /** The frozen connections the host put in place of those the run bound, by requested name; possibly none. */
+  readonly rebound: Readonly<Record<string, Connection>>;
 
   /**
    * @param options.gated Whether the segment's host checks each agent tool call (default `false`).
+   * @param options.rebound The connections that replace the run's, by requested name (default none).
    * @throws RangeError when `retryNodeIds` or `closedCalls` isn't an array of unique non-empty
-   *   strings, or `numWorkers` is negative.
-   * @throws TypeError when `numWorkers` isn't a safe integer, or `gated` isn't a boolean.
+   *   strings, `numWorkers` is negative, or `rebound` has a name no run can request or a value that
+   *   isn't a recorded connection (`connectionForm`).
+   * @throws TypeError when `numWorkers` isn't a safe integer, `gated` isn't a boolean, or `rebound`
+   *   isn't a plain object.
    */
   constructor(
     retryNodeIds: readonly string[],
     numWorkers: number,
     closedCalls: readonly string[] = [],
-    options: { gated?: boolean } = {},
+    options: { gated?: boolean; rebound?: Readonly<Record<string, Connection>> } = {},
   ) {
     this.retryNodeIds = validatedIdArray(retryNodeIds, "retry_node_ids");
     this.numWorkers = validatedCount(numWorkers, "num_workers");
     this.closedCalls = validatedIdArray(closedCalls, "closed_calls");
     this.gated = wireBool(options.gated ?? false, "RunResumed gated");
+    this.rebound = validatedRebound(options.rebound ?? {});
     Object.freeze(this);
   }
 }
 
-/** Record that the host stopped the run while nodes were in flight. Not terminal. Frozen. */
+/** Return a frozen copy of `rebound`, checked as `RunResumedRecord` documents. */
+function validatedRebound(rebound: unknown): Readonly<Record<string, Connection>> {
+  if (!isRecord(rebound)) throw new YianTypeError("RunResumed rebound must be an object");
+  const entries = Object.entries(rebound).map(([name, connection]) => [
+    checkRequestedName(name),
+    freezeParsed(canonicalCopy(connectionForm(connection)) as JsonObject),
+  ]);
+  return Object.freeze(Object.fromEntries(entries));
+}
+
+/** The connection fault a run stopped for: the name a node requested it by, and that node. */
+export interface StoppedConnection {
+  readonly name: string;
+  readonly code: ConnectionFaultCode;
+  /** The provider the start asked for, when known. */
+  readonly provider: string | null;
+  /** The node whose start or model call needed it; one of the record's `nodeIds`. */
+  readonly nodeId: string;
+}
+
+/**
+ * Return a frozen copy of `connection`, the fault of a stop of the in-flight `nodeIds`.
+ *
+ * @throws TypeError when a part has the wrong type.
+ * @throws RangeError when the name is none a run can request (never echoed), the code or a key is
+ *   unknown, or the node isn't one of `nodeIds`.
+ */
+function validatedStopConnection(connection: StoppedConnection, nodeIds: readonly string[]): StoppedConnection {
+  const label = "RunStopped connection";
+  if (!isRecord(connection)) throw new YianTypeError(`${label} must be an object`);
+  const { name, code, provider, nodeId } = connection;
+  if (!(CONNECTION_FAULT_CODES as readonly unknown[]).includes(code)) throw new YianRangeError(`${label} code is unknown`);
+  if (!nodeIds.includes(nodeId)) throw new YianRangeError(`${label} node_id must be one of node_ids`);
+  return Object.freeze({
+    name: checkRequestedName(name),
+    code,
+    provider: provider === null ? null : requireName(provider, `${label} provider`),
+    nodeId,
+  });
+}
+
+/** Record that the run stopped while nodes were in flight. Not terminal. Frozen. */
 export class RunStoppedRecord {
   /** Why the run stopped. */
   readonly reason: RunStopReason;
@@ -644,13 +697,21 @@ export class RunStoppedRecord {
   readonly message: string;
   /** The in-flight node ids in dispatcher order; unique and non-empty, possibly none. */
   readonly nodeIds: readonly string[];
+  /** The fault of a `connection` stop; `null` for any other reason. */
+  readonly connection: StoppedConnection | null;
 
   /**
-   * @throws TypeError when `reason` or `message` isn't a string.
-   * @throws RangeError for an unknown reason, or node ids that aren't an array of unique
-   *   non-empty strings.
+   * @throws TypeError when `reason` or `message` isn't a string, or a part of `connection` has the
+   *   wrong type.
+   * @throws RangeError for an unknown reason, node ids that aren't an array of unique non-empty
+   *   strings, or a `connection` that is invalid, or given or left out against the reason.
    */
-  constructor(reason: RunStopReason, message: string, nodeIds: readonly string[]) {
+  constructor(
+    reason: RunStopReason,
+    message: string,
+    nodeIds: readonly string[],
+    connection: StoppedConnection | null = null,
+  ) {
     if (typeof reason !== "string") throw new YianTypeError("reason must be a string");
     if (!(RUN_STOP_REASONS as readonly string[]).includes(reason)) {
       throw new YianRangeError(`reason must be one of ${writeAsText([...RUN_STOP_REASONS])}, got ${reprText(reason)}`);
@@ -660,6 +721,10 @@ export class RunStoppedRecord {
     // The text often comes from a host's error, which may hold a lone surrogate the log can't write.
     this.message = message.toWellFormed();
     this.nodeIds = validatedIdArray(nodeIds, "node_ids");
+    if ((connection !== null) !== (reason === "connection")) {
+      throw new YianRangeError("a RunStopped holds connection for the reason connection, and only then");
+    }
+    this.connection = connection === null ? null : validatedStopConnection(connection, this.nodeIds);
     Object.freeze(this);
   }
 }
@@ -3483,8 +3548,9 @@ function gatedFromPayload(payload: JsonObject, label: string): boolean {
 
 /**
  * The fields of a `run_started` payload; every `run_started` payload holds each one, `tool_modules`
- * too when the run's agents grant a tool module, `gated` when a host checks its tool calls, and
- * `per_start` when the flow resolves a set or a group per agent start.
+ * too when the run's agents grant a tool module, `gated` when a host checks its tool calls,
+ * `per_start` when the flow resolves a set or a group per agent start, and `own_connections` when its
+ * host gave it the saved connections it binds.
  */
 const RUN_STARTED_FIELDS = [
   "flow_fingerprint",
@@ -3567,10 +3633,13 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       ...(noPerStart(record.perStart)
         ? {}
         : { per_start: { sets: [...record.perStart.sets], groups: [...record.perStart.groups] } }),
+      // Left out for the connections of the environment's store, like gated.
+      ...(record.ownConnections ? { own_connections: true } : {}),
     }),
     decode: (payload, label) => {
       const modules = Object.hasOwn(payload, "tool_modules");
-      requireFields(payload, presentFields(payload, RUN_STARTED_FIELDS, ["tool_modules", "gated", "per_start"]), label);
+      const optional = ["tool_modules", "gated", "per_start", "own_connections"];
+      requireFields(payload, presentFields(payload, RUN_STARTED_FIELDS, optional), label);
       // The record's constructor checks the fields cast here (the pool, the agents' configs, the
       // defaults and the call-time agents), so a bad value is named by its entry.
       return new RunStartedRecord({
@@ -3591,6 +3660,7 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         yianVersion: requireText(payload["yian_version"], `${label} yian_version`),
         gated: gatedFromPayload(payload, label),
         perStart: perStartFromPayload(payload, label),
+        ownConnections: flagFromPayload(payload, "own_connections", label, "a run on the environment's saved connections"),
       });
     },
   }),
@@ -3602,27 +3672,51 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       num_workers: BigInt(record.numWorkers),
       closed_calls: [...record.closedCalls],
       ...(record.gated ? { gated: true } : {}),
+      ...(Object.keys(record.rebound).length === 0 ? {} : { rebound: record.rebound as unknown as JsonObject }),
     }),
     decode: (payload, label) => {
-      requireFields(payload, presentFields(payload, ["retry_node_ids", "num_workers", "closed_calls"], ["gated"]), label);
+      const fields = ["retry_node_ids", "num_workers", "closed_calls"];
+      requireFields(payload, presentFields(payload, fields, ["gated", "rebound"]), label);
+      const rebound = Object.hasOwn(payload, "rebound") ? wireObject(payload["rebound"], `${label} rebound`) : null;
+      if (rebound !== null && Object.keys(rebound).length === 0) {
+        throw new YianRangeError(`${label} rebound must name a connection; a resume that rebinds none leaves it out`);
+      }
       return new RunResumedRecord(
         wireTextArray(payload["retry_node_ids"], `${label} retry_node_ids`),
         wireInt(payload["num_workers"], `${label} num_workers`),
         wireTextArray(payload["closed_calls"], `${label} closed_calls`),
-        { gated: gatedFromPayload(payload, label) },
+        { gated: gatedFromPayload(payload, label), rebound: (rebound ?? {}) as unknown as Record<string, Connection> },
       );
     },
   }),
   recordCodec({
     cls: RunStoppedRecord,
     kind: "run_stopped",
-    encode: (record) => ({ reason: record.reason, message: record.message, node_ids: [...record.nodeIds] }),
+    encode: ({ reason, message, nodeIds, connection }) => ({
+      reason,
+      message,
+      node_ids: [...nodeIds],
+      ...(connection === null
+        ? {}
+        : { connection: { name: connection.name, code: connection.code, provider: connection.provider, node_id: connection.nodeId } }),
+    }),
     decode: (payload, label) => {
-      requireFields(payload, ["reason", "message", "node_ids"], label);
+      requireFields(payload, presentFields(payload, ["reason", "message", "node_ids"], ["connection"]), label);
+      const fault = Object.hasOwn(payload, "connection")
+        ? wireObject(payload["connection"], `${label} connection`, ["name", "code", "provider", "node_id"])
+        : null;
       return new RunStoppedRecord(
         requireText(payload["reason"], `${label} reason`) as RunStopReason,
         requireText(payload["message"], `${label} message`),
         wireTextArray(payload["node_ids"], `${label} node_ids`),
+        fault === null
+          ? null
+          : {
+              name: fault["name"] as string,
+              code: fault["code"] as ConnectionFaultCode,
+              provider: fault["provider"] as string | null,
+              nodeId: requireName(fault["node_id"], `${label} connection node_id`),
+            },
       );
     },
   }),

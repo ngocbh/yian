@@ -1,6 +1,6 @@
 # A run whose agent authenticates with the environment's key resumes with that key; the key appears in no
 # record, event or result.
-# Record 8 is agent's node_started: its first model call runs, its result is refused.
+# Record 9 is agent's llm_config step: its first model call runs, its result is refused.
 # Events left out: a resume also publishes NodeAttemptResumed for each
 # restarted node (decision 20); the trace still pins the resume.
 kind: resume
@@ -34,7 +34,7 @@ host:
           parts:
           - type: text
             text: ok
-  crash_after_record: 8
+  crash_after_record: 9
 expect:
   output:
     status: succeeded
@@ -44,10 +44,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         agent:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: served-model
           provider: vllm
       num_workers: 0
@@ -71,6 +67,13 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, agent]
+  - - node_step
+    - agent
+    - n: 1
+      step:
+        effective_llm_config: {model: served-model, provider: vllm}
+        kind: llm_config
+        layered_llm_config: null
   - - run_resumed
     - null
     - num_workers: 0
@@ -78,8 +81,16 @@ expect:
   - [node_started, agent]
   - - node_step
     - agent
-    - n: 1
+    - n: 2
       step:
+        kind: llm_config
+        effective_llm_config: {model: served-model, provider: vllm}
+        layered_llm_config: null
+  - - node_step
+    - agent
+    - n: 3
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: served-model
@@ -97,28 +108,28 @@ expect:
     - value: ok
   - - pool_commit
     - agent
-    - {key: agent.new_messages, steps: [11]}
+    - {key: agent.new_messages, steps: [13]}
   - - node_succeeded
     - agent
-    - {commit: 12, messages: 13}
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: ok
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 18}
   stream:
   - chunk: ok
     final: false
     key: text
     node_id: agent
-    n: 1
+    n: 3
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: agent
-    n: 1
+    n: 3
     index: 1
 resume: {}

@@ -453,6 +453,12 @@ export class TokenUsage {
   }
 }
 
+/** The connection a model call used: the name its agent requested, and the id the run bound it to. */
+export interface CalledConnection {
+  readonly name: string;
+  readonly id: string;
+}
+
 /** Why an AGENT node calls its model. */
 export type ModelCallPurpose = "chat" | "structured_native" | "structured_fallback";
 
@@ -461,8 +467,9 @@ export type ModelCallPurpose = "chat" | "structured_native" | "structured_fallba
  *
  * `nodeId` + `n` name the `model_call` step the call becomes (each attempt is its own step).
  * `purpose` is `"chat"`, `"structured_native"` or `"structured_fallback"`. `provider` and `model`
- * echo the effective config. `startedAt` is when the attempt started, in epoch milliseconds; its
- * data form is a UTC RFC 3339 time with milliseconds, as a step's `started_at`.
+ * echo the effective config. `connection` is the connection it uses, `null` for models that bind none.
+ * `startedAt` is when the attempt started, in epoch milliseconds; its data form is a UTC RFC 3339 time
+ * with milliseconds, as a step's `started_at`.
  */
 export class ModelCallStarted {
   readonly type = "ModelCallStarted" as const;
@@ -471,6 +478,7 @@ export class ModelCallStarted {
   readonly purpose: ModelCallPurpose;
   readonly provider: string | null;
   readonly model: string | null;
+  readonly connection: CalledConnection | null;
   readonly startedAt: number;
 
   constructor(options: {
@@ -479,6 +487,7 @@ export class ModelCallStarted {
     purpose: ModelCallPurpose;
     provider?: string | null;
     model?: string | null;
+    connection?: CalledConnection | null;
     startedAt: number;
   }) {
     this.nodeId = options.nodeId;
@@ -486,6 +495,7 @@ export class ModelCallStarted {
     this.purpose = options.purpose;
     this.provider = options.provider ?? null;
     this.model = options.model ?? null;
+    this.connection = options.connection ?? null;
     this.startedAt = options.startedAt;
   }
 
@@ -497,6 +507,7 @@ export class ModelCallStarted {
       purpose: this.purpose,
       provider: this.provider,
       model: this.model,
+      connection: this.connection,
       started_at: new Date(this.startedAt).toISOString(),
     };
   }
@@ -507,9 +518,9 @@ export class ModelCallStarted {
  *
  * `nodeId` + `n` name its `model_call` step, as on its `ModelCallStarted`. `usage` is the
  * provider's own count, or `null` when it reported none. A call that raised has no `usage` unless
- * the provider replied first (a native structured reply that failed to parse). A streamed reply cut
- * by a host interrupt has no `error` and the usage of the chunks already received. `error` is the
- * error's type name only, never provider text.
+ * the provider replied first (a native structured reply that failed to parse). `connection` is as on
+ * its `ModelCallStarted`. A streamed reply cut by a host interrupt has no `error` and the usage of the
+ * chunks already received. `error` is the error's type name only, never provider text.
  */
 export class ModelCallFinished {
   readonly type = "ModelCallFinished" as const;
@@ -518,6 +529,7 @@ export class ModelCallFinished {
   readonly purpose: ModelCallPurpose;
   readonly provider: string | null;
   readonly model: string | null;
+  readonly connection: CalledConnection | null;
   readonly usage: TokenUsage | null;
   readonly error: string | null;
 
@@ -527,6 +539,7 @@ export class ModelCallFinished {
     purpose: ModelCallPurpose;
     provider?: string | null;
     model?: string | null;
+    connection?: CalledConnection | null;
     usage?: TokenUsage | null;
     error?: string | null;
   }) {
@@ -535,6 +548,7 @@ export class ModelCallFinished {
     this.purpose = options.purpose;
     this.provider = options.provider ?? null;
     this.model = options.model ?? null;
+    this.connection = options.connection ?? null;
     this.usage = options.usage ?? null;
     this.error = options.error ?? null;
   }
@@ -547,6 +561,7 @@ export class ModelCallFinished {
       purpose: this.purpose,
       provider: this.provider,
       model: this.model,
+      connection: this.connection,
       usage: this.usage === null ? null : this.usage.toJSON(),
       error: this.error,
     };

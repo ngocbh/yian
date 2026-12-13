@@ -61,7 +61,7 @@ expect:
         purpose: structured_native
         provider: openai
         model: gpt-5.5
-        n: 1
+        n: 2
     - - ModelCallFinished
       - node_id: score
         purpose: structured_native
@@ -74,7 +74,7 @@ expect:
           cache_read_tokens: null
           cache_creation_tokens: null
           reasoning_tokens: null
-        n: 1
+        n: 2
     - [NodeSucceeded, {node_id: score, output: {name: Ada, score: 3}, interrupted: false}]
     - [NodeStarted, {node_id: __end__}]
     - [NodeSucceeded, {node_id: __end__, output: {name: Ada, score: 3}, interrupted: false}]

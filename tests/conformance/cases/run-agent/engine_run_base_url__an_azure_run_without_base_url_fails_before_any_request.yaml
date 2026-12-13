@@ -10,9 +10,11 @@ env:
   OPENAI_API_VERSION: 2024-02-01
 run:
   num_workers: 0
+host:
+  connections: {}
 expect:
   raises:
     class: RangeError
-    message: 'Agent ''agent'': set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)'
+    message: 'Agent ''agent'': The environment connection env:AZURE_OPENAI_API_KEY can''t be used: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)'
   trace: []
   events: []

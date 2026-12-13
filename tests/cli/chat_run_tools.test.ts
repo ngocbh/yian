@@ -202,6 +202,7 @@ output: done
       llmConfig: {},
       scheduler,
       skillsFor: () => null,
+      connections: false,
       ...(children.embed === undefined ? {} : { embed: children.embed }),
     });
     const requests: ApproveRequest[] = [];
@@ -1413,7 +1414,7 @@ describe("ChatRuns", () => {
     runs = null;
   });
 
-  /** The chat's runs over the temporary root, its logs under `<root>/runs`, on a held clock. */
+  /** The chat's runs over the temporary root, its logs under `<root>/runs`, on a held clock, with no saved connections. */
   function childRuns(options: Partial<ChatRunsOptions> = {}): ChatRuns {
     runs = new ChatRuns({
       root,
@@ -1423,8 +1424,9 @@ describe("ChatRuns", () => {
       llmConfig: {},
       scheduler: heldScheduler().scheduler,
       skillsFor: () => null,
+      ...(options.models === undefined ? { connections: false } : {}),
       ...options,
-    });
+    } as ChatRunsOptions);
     return runs;
   }
 

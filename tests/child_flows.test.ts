@@ -14,6 +14,7 @@ import {
   type ChildFlowOwnerOptions,
   ChildFlows,
   type ChildFlowsOptions,
+  type ChildFlowsSettings,
   type ChildFlowStart,
   type ChildReport,
   type ChildStatus,
@@ -46,7 +47,7 @@ import type { ChatModel } from "../src/llm/events.ts";
 import { withAuthorWrapper } from "../src/llm/body.ts";
 import { type Response, ToolResultPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
-import { ConnectionStore, defaultEmbed } from "../src/llm_clients/index.ts";
+import { type Connections, ConnectionStore, defaultEmbed, type ModelAccess } from "../src/llm_clients/index.ts";
 import { FileMemory } from "../src/memory/file.ts";
 import { VectorDBMemory } from "../src/memory/vectordb.ts";
 import { lockFile, withWarnings } from "../src/platform.ts";
@@ -103,11 +104,14 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** The options a test gives its `ChildFlows`. */
+type Given = Partial<ChildFlowsSettings & { connections: Connections; models: ModelAccess }>;
+
 /**
  * `ChildFlows` over the temporary root, its logs under `<root>/runs`, on a held clock: its preflight
- * passes, it binds no memories, and it reports errors as they are.
+ * passes, it binds no memories and has no saved connections, and it reports errors as they are.
  */
-function childRuns(options: Partial<ChildFlowsOptions> = {}): ChildFlows {
+function childRuns(options: Given = {}): ChildFlows {
   runs = new ChildFlows({
     codeRoot: root,
     logDir: join(root, "runs"),
@@ -117,8 +121,9 @@ function childRuns(options: Partial<ChildFlowsOptions> = {}): ChildFlows {
     skillsFor: () => null,
     preflight: () => {},
     memories: { bind: () => ({}), drift: (drift) => `drift ${drift.input}`, scrub: (error) => error },
+    ...(options.models === undefined ? { connections: false } : {}),
     ...options,
-  });
+  } as ChildFlowsOptions);
   return runs;
 }
 
@@ -232,6 +237,7 @@ test(
         },
       },
       onConsole: ({ text }) => void calls.push(`console ${text}`),
+      connections: false,
     });
     runs = children;
     await chat(children).start(await flow(CHATTY), {}, { project: "p" });
@@ -313,13 +319,37 @@ output: \${said.output}
   TIMEOUT,
 );
 
-test("the driver refuses connections that are null or undefined, and connections beside models", () => {
+test("the driver needs connections or models, and refuses both", () => {
+  const options = {
+    codeRoot: root,
+    logDir: join(root, "runs"),
+    env: NO_ENV,
+    llmConfig: {},
+    scheduler: heldScheduler().scheduler,
+    skillsFor: () => null,
+    preflight: () => {},
+    memories: { bind: () => ({}), drift: () => "", scrub: (error: unknown) => error },
+  };
+  const needed =
+    "ChildFlows needs `connections`, the ones its parent's run got: a store's path, a ConnectionStore or false; " +
+    "pass new ConnectionStore(null, { env }) for the environment's store";
+  // @ts-expect-error: the type asks for one of them too.
+  expect(() => new ChildFlows(options)).toThrow(new TypeError(needed));
   for (const none of [null, undefined]) {
     const connections = none as unknown as false;
-    expect(() => childRuns({ connections })).toThrow("omit `connections` for the environment's store, or pass `false`");
+    expect(() => new ChildFlows({ ...options, connections })).toThrow(new TypeError(needed));
+    // @ts-expect-error: no model access is neither.
+    expect(() => new ChildFlows({ ...options, models: none })).toThrow(new TypeError(needed));
   }
+  expect(() => new ChildFlows({ ...options, connections: "" })).toThrow("connections must be a store's path");
   const models = serving(new ScriptedModel([]));
-  expect(() => childRuns({ connections: false, models })).toThrow("models and connections can't be given together");
+  // @ts-expect-error: one of them, not both.
+  expect(() => new ChildFlows({ ...options, connections: false, models })).toThrow(
+    "models and connections can't be given together",
+  );
+  for (const given of [{ models }, { connections: false }, { connections: join(root, "auth.json") }] as const) {
+    expect(new ChildFlows({ ...options, ...given })).toBeInstanceOf(ChildFlows);
+  }
 });
 
 test(
@@ -2428,7 +2458,7 @@ describe("interrupt", () => {
    * The driver over `model` and `options`, with `STEERED` started as `r1` (its agent granted `hold`,
    * or `shout` with `shout: true`) and settled at its first take.
    */
-  async function steered(model: ScriptedModel, options: Partial<ChildFlowsOptions> & { shout?: boolean } = {}) {
+  async function steered(model: ScriptedModel, options: Given & { shout?: boolean } = {}) {
     const { shout = false, ...given } = options;
     const children = childRuns({ env, llmConfig: LLM, models: serving(model, env), ...given });
     const owner = chat(children);
@@ -5368,7 +5398,7 @@ describe("background calls", () => {
       log?: string | null;
       replies?: Response[];
       more?: Partial<ChildFlowOwnerOptions>;
-      driver?: Partial<ChildFlowsOptions>;
+      driver?: Given;
     } = {},
   ) {
     const { text = BUILDS, builds = 1, log = null, replies = [textReply("got it")], more = {}, driver = {} } = options;

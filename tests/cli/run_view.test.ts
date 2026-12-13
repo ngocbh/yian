@@ -931,7 +931,7 @@ describe("a run's view over a child of the assistant's", () => {
       logDir: join(tmp, "runs"),
       env,
       llmConfig: XAI,
-      models: model === undefined ? null : serving(model, env),
+      ...(model === undefined ? { connections: false } : { models: serving(model, env) }),
       scheduler: heldScheduler().scheduler,
       skillsFor: () => null,
       preflight: () => {},

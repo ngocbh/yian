@@ -23,7 +23,8 @@ import {
   ChildFlows,
   childFlows,
   type ChildFlowStart,
-  type ChildFlowsOptions,
+  type ChildFlowsModels,
+  type ChildFlowsSettings,
   type ChildFlowTarget,
   type ChildStatus,
   cutStatusText,
@@ -118,7 +119,10 @@ export interface ChatRunToolsOptions {
 }
 
 /** What the chat's child runs need from the chat (`ChatRuns`). */
-export interface ChatRunsOptions extends Omit<ChildFlowsOptions, "codeRoot" | "memories" | "preflight" | "onConsole"> {
+export type ChatRunsOptions = ChatRunsSettings & ChildFlowsModels;
+
+/** What the chat's child runs need beside their connections. */
+interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memories" | "preflight" | "onConsole"> {
   /** The folder the chat's flows are confined to: their CODE files must resolve inside it. */
   root: string;
   /** The home folder whose `~/.yian/memory` holds the children's default memories. */
@@ -163,7 +167,6 @@ export class ChatRuns extends ChildFlows {
     const store = givenConnections(options, env);
     super({
       ...options,
-      ...connectionsOption(store),
       codeRoot: root,
       preflight: (flow, llmConfig, inputs) =>
         ensureProviderKeys(flow, llmConfig, inputs, {

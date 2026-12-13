@@ -303,7 +303,28 @@ export interface MemoryHooks {
 }
 
 /** What a `ChildFlows` needs from its host. */
-export interface ChildFlowsOptions {
+export type ChildFlowsOptions = ChildFlowsSettings & ChildFlowsModels;
+
+/** The connections the children's models use: one of the two, never both. */
+export type ChildFlowsModels =
+  | {
+      /**
+       * The saved connections every child may use, as `runFlow`'s: the ones their parent's run got.
+       * The `defaultEmbed` of the memories `memories.bind` makes gets them too. There is no default,
+       * since a host that forgot them would run the children on the user's own logins: for the store
+       * `env` names, pass `new ConnectionStore(null, { env })`.
+       */
+      connections: Connections;
+      models?: undefined;
+    }
+  | {
+      /** For tests: the model builder AGENT nodes use, which has its own connections. */
+      models: ModelAccess;
+      connections?: undefined;
+    };
+
+/** What a `ChildFlows` needs beside its connections. */
+export interface ChildFlowsSettings {
   /**
    * The folder a child's CODE files must resolve inside, when its flow was loaded confined to
    * one: each delivery to it passes this as `codeRoot`.
@@ -314,14 +335,6 @@ export interface ChildFlowsOptions {
   env: Env;
   /** The `--provider`/`--model` layer, possibly empty; `setLlmConfig` replaces it and checks both. */
   llmConfig: Readonly<Record<string, string>>;
-  /**
-   * The saved connections every child may use, as `runFlow`'s: without it, the store `env` names. Give
-   * the children what their parent's run got, the `defaultEmbed` of the memories `memories.bind` makes
-   * included.
-   */
-  connections?: Connections;
-  /** For tests: the model builder AGENT nodes use; refused beside `connections`, as `runFlow` refuses it. */
-  models?: ModelAccess | null;
   /** The clock the children's records and waits, and the group's `wait`, run on. */
   scheduler: Scheduler;
   /** How the children's memory inputs are bound. */
@@ -1091,7 +1104,7 @@ function relaySender(person: string, owner: Owned): ChildSender {
  */
 export class ChildFlows {
   readonly #options: ChildFlowsOptions;
-  /** `ChildFlowsOptions.connections`, a path resolved once. */
+  /** `ChildFlowsOptions.connections`, a path resolved once; `undefined` with `models`. */
   readonly #connections: ConnectionStore | false | undefined;
   /** The provider and model layer the children started from now on get. */
   #llmConfig: Readonly<Record<string, string>> = {};
@@ -1120,9 +1133,15 @@ export class ChildFlows {
   /**
    * @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does, or
    *   both `models` and `connections` are given.
-   * @throws {TypeError} When `options.connections` is a value `runFlow` refuses.
+   * @throws {TypeError} When neither is given, or `options.connections` is a value `runFlow` refuses.
    */
   constructor(options: ChildFlowsOptions) {
+    if ((options.connections ?? options.models ?? null) === null) {
+      throw new YianTypeError(
+        "ChildFlows needs `connections`, the ones its parent's run got: a store's path, a ConnectionStore or false; " +
+          "pass new ConnectionStore(null, { env }) for the environment's store",
+      );
+    }
     this.#options = options;
     this.#connections = givenConnections(options, options.env);
     this.setLlmConfig(options.llmConfig);

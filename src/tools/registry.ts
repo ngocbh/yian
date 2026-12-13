@@ -687,7 +687,7 @@ export class ToolSet {
   private hostCompletesCalls: boolean;
   // The host's check before each tool call an agent's model makes (`withGate`), or `null`.
   private gateHook: BeforeToolCall | null;
-  // The MCP servers the run opens on first use (`withServers`), or `null`.
+  // The MCP servers the run resolves at each agent start (`withServers`), or `null`.
   private serverSet: RunServers | null;
   // The groups the run recorded as resolved per agent start (`withServers`); `null` before run start.
   private recordedPerStart: ReadonlySet<string> | null;
@@ -968,7 +968,7 @@ export class ToolSet {
         return (this.toolMap ?? TOOL_REGISTRY).has(name);
       },
       groupsHolding: (name) => this.holders(name).map(({ group }) => group),
-      // The MCP servers the run opens on first use are groups too, whose tools aren't listed yet.
+      // The MCP servers the run resolves at each agent start are groups too, not listed yet.
       groupNames: () => [...this.groups, ...(this.serverSet?.keys ?? [])],
       identity: (group, tool) => (group === null ? tool : this.recordName({ group, name: tool })),
     };
@@ -1058,10 +1058,10 @@ export class ToolSet {
   }
 
   /**
-   * @internal Return a copy holding the MCP servers the run's segment opens on first use, in place
-   * of any this set held; `null` holds none. They are no groups of this set: an agent that grants
-   * one, or a TOOL node that calls one, puts its tools in its node scope. The copy keeps
-   * everything else.
+   * @internal Return a copy holding the MCP servers the run's segment resolves at each agent start,
+   * those in its tool sets too, in place of any this set held; `null` holds none. They are no
+   * groups of this set: an agent that grants one, or a TOOL node that calls one, puts its tools in
+   * its node scope. The copy keeps everything else.
    *
    * @param recorded The groups the run recorded as resolved per agent start
    *   (`run_started.per_start.groups`), for a resume; `null` at run start, before they are recorded.
@@ -1073,26 +1073,30 @@ export class ToolSet {
     return copy;
   }
 
-  /** @internal The MCP servers the run opens on first use (`withServers`), or `null`. */
+  /** @internal The MCP servers the run resolves at each agent start (`withServers`), or `null`. */
   get servers(): RunServers | null {
     return this.serverSet;
   }
 
   /**
    * @internal Whether `name`, which a grant or a TOOL node's call names, is a tool group the run
-   * resolves at each agent start or call: `"passed"` for a server this call passes (`servers`),
-   * `"absent"` for a group it stopped passing, and `null` for any other name, which this set's own
-   * tools answer. At run start it is any server the call passes. After it, a name the run recorded
-   * decides, so none of this set's tools ever answers it; a server passed under a name the run
-   * didn't record takes it only when none of them does.
+   * resolves at each agent start or call: `"passed"` for a server this call passes, top-level or in
+   * a tool set (`servers`), `"absent"` for a group it stopped passing, and `null` for any other
+   * name, which this set's own tools answer.
+   *
+   * At run start, a top-level key comes first; then a bare name of one of this set's group tools;
+   * then a set member's key. After it, a name the run recorded decides, wherever the call passes its
+   * server, so none of this set's tools ever answers it; a server passed under a name the run didn't
+   * record takes it only when none of them does.
    *
    * @param bare Whether the name stands alone, so a tool of one of this set's groups may answer it.
    */
   perStart(name: string, bare: boolean): "passed" | "absent" | null {
-    const passed = this.serverSet?.has(name) === true;
-    if (this.recordedPerStart?.has(name) === true) return passed ? "passed" : "absent";
-    if (!passed || (this.recordedPerStart !== null && bare && this.holders(name).length > 0)) return null;
-    return "passed";
+    const place = this.serverSet?.place(name);
+    if (this.recordedPerStart?.has(name) === true) return place === undefined ? "absent" : "passed";
+    if (place === undefined) return null;
+    const first = place === null && this.recordedPerStart === null;
+    return !first && bare && this.holders(name).length > 0 ? null : "passed";
   }
 
   /** @internal Return the started tool module at real path `path` (`withModules`), or `null`. */

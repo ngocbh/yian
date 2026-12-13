@@ -1188,7 +1188,8 @@ export class AgentNode extends Node {
     if (models === undefined) throw new Error(`agent node ${reprText(this.id)} needs the run's model access`);
     const env = models.env;
     checkStopped(caps);
-    const bound = await bindToolGroups(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps, {
+    // Without this node's own names, which come before a tool set's member of the same key.
+    const bound = await bindToolGroups(this.grantedTools(), caps.tools ?? null, caps.steps, {
       nodeId: this.id,
       interrupt: steerInbox?.interrupt,
     });
@@ -1335,7 +1336,8 @@ export class AgentNode extends Node {
     // no group, so a grant of one is unknown and its requests can't be rebuilt.
     const { tools: grants, memories } = this.memoryPlan(inputs);
     const offer = recordedOffer(steps);
-    const bound = { leftOut: offer?.left_out ?? [], unlisted: new Set<string>() };
+    const offered = new Set(offer?.groups.map(({ group }) => group));
+    const bound = { groups: offered, leftOut: offer?.left_out ?? [], unlisted: new Set<string>() };
     const system = new ModelMessage({
       role: "system",
       parts: [new TextPart(offerNotes(rendered.systemPrompt, bound.leftOut))],

@@ -2,7 +2,8 @@
  * `RunServers`, the MCP servers one segment of a run opens on first use: an interrupt or a stop
  * ends a call's wait on its server's open, and the open goes on for the run's other uses; every
  * error names the server's key, never its label; and an agent start or a stand-in's call that
- * finds a failed open reads that failure again for the rest of the segment. Over the fake server
+ * finds a failed open reads that failure again for the rest of the segment. A server in a tool
+ * set is claimed as a top-level one is, and opens only as its key's holder. Over the fake server
  * in `tests/fixtures/mcp/`.
  */
 
@@ -17,11 +18,13 @@ import {
   McpCallInterrupted,
   McpConnectError,
   McpInvalidRequestError,
+  type McpServer,
   McpServerClosed,
   mcpServer,
   McpToolError,
   canonicalListing,
   listingDigest,
+  type MemberServer,
   NO_LISTINGS,
   RunServers,
   withListing,
@@ -370,3 +373,87 @@ test(
   },
   SLOW,
 );
+
+/** A member of the set `place` under `key`, its key's holder and not the host's, unless `rest` says otherwise. */
+function member(place: string, key: string, server: McpServer, rest: Partial<MemberServer> = {}): MemberServer {
+  return { key, place, server, holder: true, hostOpened: false, ...rest };
+}
+
+test(
+  "every unopened server the call passes is claimed, and only a key's holder opens, at its place",
+  async () => {
+    const passed = (label: string) => {
+      const file = marker();
+      return { file, server: mcpServer({ ...stdioOptions("--marker", file), label }) };
+    };
+    const [top, first, second, lone] = [passed("top"), passed("first"), passed("second"), passed("lone")];
+    const members = [
+      member("mcp", "gh", first.server, { holder: false }),
+      member("mcp", "lone", lone.server),
+      member("other", "lone", second.server, { holder: false }),
+    ];
+    const servers = new RunServers([["gh", top.server]], "run-test", NO_LISTINGS, members);
+    try {
+      expect(servers.claim()).toBeNull();
+      for (const { server } of [top, first, second, lone]) expect(server.claimForRun("another-run")).toBe("given");
+      expect([servers.keys, servers.place("gh"), servers.place("lone"), servers.place("mcp")]).toEqual([["gh", "lone"], null, "mcp", undefined]);
+      expect((await servers.list("gh")).length).toBeGreaterThan(20);
+      expect((await servers.open("lone")).label).toBe("lone");
+      expect([top, first, second, lone].map(({ file }) => pids(file).length)).toEqual([1, 0, 0, 1]);
+    } finally {
+      await servers.close();
+    }
+    for (const { server, file } of [top, first, second, lone]) {
+      await expectClosed(server, file);
+      expect(server.claimForRun("another-run")).toBeNull();
+    }
+  },
+  SLOW,
+);
+
+test("a claim another run holds releases the rest, and names the member's set", () => {
+  const [mine, theirs] = [mcpServer({ command: "/x/mine" }), mcpServer({ command: "/x/theirs" })];
+  theirs.claimForRun("another-run");
+  const servers = new RunServers([["mine", mine]], "run-test", NO_LISTINGS, [member("mcp", "theirs", theirs, { holder: false })]);
+  expect(servers.claim()).toEqual({ key: "theirs", place: "mcp", why: "given" });
+  expect(mine.claimForRun("another-run")).toBeNull();
+});
+
+test(
+  "a member the host opened is used as it is: never claimed, opened or closed, and its errors name its key",
+  async () => {
+    const file = marker();
+    const server = await mcpServer({ ...stdioOptions("--marker", file), label: "LABEL_MARKER" }).open();
+    try {
+      const servers = new RunServers([], "run-test", NO_LISTINGS, [member("mcp", "gh", server, { hostOpened: true })]);
+      expect(servers.claim()).toBeNull();
+      const specs = await servers.list("gh");
+      expect(specs.map(({ name }) => name).slice(0, 2)).toEqual(["echo", "add"]);
+      const tools = new ToolSet({ gh: servers.tools("gh", [ECHO, bare("bad_request")]) });
+      expect(await tools.invoke("echo", { text: "hi" })).toBe("hi");
+      expect((await rejection(tools.invoke("bad_request", {}))).message).toBe("MCP server 'gh' tool 'bad_request': bad params (code -32602)");
+      await servers.close();
+      expect([server.isOpen, pids(file).length]).toEqual([true, 1]);
+      // Closed by its host, it lists nothing, and is never started again.
+      await server.close();
+      const closed = await rejection(servers.list("gh"));
+      expect(closed).toBeInstanceOf(McpServerClosed);
+      expect(closed.message).toStartWith("MCP server 'gh' ");
+      expect(pids(file)).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  },
+  SLOW,
+);
+
+test("stand-ins for a place their key's holder isn't at never reach it", async () => {
+  const server = mcpServer({ command: "/never/started", concurrencySafe: true });
+  const servers = new RunServers([], "run-test", NO_LISTINGS, [member("other", "gh", server)]);
+  for (const [place, safe] of [["other", true], ["mcp", false], [null, false]] as const) {
+    const [echo] = servers.tools("gh", [ECHO], { place });
+    expect(echo!.isConcurrencySafe !== null).toBe(safe);
+    if (safe) continue;
+    expect((await rejection(new ToolSet({ gh: [echo!] }).invoke("echo", { text: "x" }))).message).toBe("no MCP server 'gh' opens on first use");
+  }
+});

@@ -63,7 +63,7 @@ import {
   usedVariable,
 } from "../llm_clients/connection.ts";
 import { checkInputNames } from "../nodes/binding.ts";
-import type { Parameter } from "../nodes/contracts.ts";
+import { type Parameter, TOOLS_OFFERED_STEP, type ToolOffer } from "../nodes/contracts.ts";
 import {
   FileLockError,
   homeDir,
@@ -92,15 +92,23 @@ import {
   staticNodes,
   updateRunIndex,
 } from "../run.ts";
-import { iterRunRecords, type RunStartedRecord } from "../runtime/log.ts";
+import { iterRunRecords, type NodeStepRecord, type RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
 import { grantName } from "../tools/grants.ts";
-import { McpConnectError, McpSdkMissingError, type McpServer, openTogether } from "../tools/mcp.ts";
-import { registeredTools, type ToolEntry } from "../tools/registry.ts";
+import { McpSdkMissingError } from "../tools/mcp.ts";
+import { registeredTools, type ToolEntry, toolGroups } from "../tools/registry.ts";
 import { confinedPath, inspectConfined, loadConfinedText, type RootFills } from "./confined_load.ts";
-import { loadMcpConfig, McpConfigError, userMcpConfig } from "./mcp_config.ts";
+import {
+  checkMcpSetName,
+  configWarning,
+  loadMcpConfig,
+  MCP_SET,
+  McpConfigError,
+  type NewServers,
+  userMcpConfig,
+} from "./mcp_config.ts";
 import {
   accountHome,
   bindMemories,
@@ -764,9 +772,8 @@ export interface RunOptions {
 /**
  * @internal Whether `error` is a host failure `run` reports as `run failed:` (`resume failed:`) rather than
  * with its stack: a bad value yian refused (`YianTypeError`, `YianRangeError`: a damaged or empty
- * log or a defaults mismatch included), an unreadable file, a run log another writer holds, an MCP
- * server that didn't start, the missing MCP SDK. Any other error, a built-in `TypeError` or
- * `RangeError` among them, is a bug.
+ * log or a defaults mismatch included), an unreadable file, a run log another writer holds, the
+ * missing MCP SDK. Any other error, a built-in `TypeError` or `RangeError` among them, is a bug.
  */
 export function isSetupError(error: unknown): error is Error {
   return (
@@ -774,7 +781,6 @@ export function isSetupError(error: unknown): error is Error {
     error instanceof YianTypeError ||
     error instanceof YianRangeError ||
     error instanceof AuthError ||
-    error instanceof McpConnectError ||
     // A lock file that is unsafe, not private or changed; a locked log's error is over the lock's.
     error instanceof FileLockError ||
     (error instanceof Error && error.cause instanceof FileLockError) ||
@@ -784,53 +790,20 @@ export function isSetupError(error: unknown): error is Error {
 }
 
 /**
- * The lines `openMcpServers` adds below a server failure it throws: the ids no started server
- * supplies and the other servers that failed. Kept apart from the error's `notes`, which a cleanup
- * failure also writes to.
- */
-const selectionNotes = new WeakMap<Error, readonly string[]>();
-
-/**
- * Return the bare tool ids `flow`'s static TOOL nodes call, which name single tools, and the names
- * its static nodes grant, which name tools or tool groups: an AGENT's grants (a group grant's
- * group) and the group of a TOOL node's `{group: tool}`. A TOOL node calling a tool module's tool
- * names neither.
- */
-function mcpNeededNames(flow: ComposedFlow): [Set<string>, Set<string>] {
-  const toolIds = new Set<string>();
-  const grants = new Set<string>();
-  for (const [, node] of staticNodes(flow.compiled)) {
-    const call = node.hostToolCall();
-    if (call !== null && call.module === null) {
-      // A group names its server, as an AGENT's group grant does.
-      if (call.group !== null) grants.add(call.group);
-      else toolIds.add(call.toolId);
-    }
-    for (const grant of node.grantedTools()) grants.add(grantName(grant));
-  }
-  return [toolIds, grants];
-}
-
-/** Return the tool ids a run supplies without MCP: the registered, built-in and skill tools. */
-function knownToolIds(): Set<string> {
-  return new Set([...Object.keys(registeredTools()), ...BUILTIN_TOOL_IDS, ASK_USER, LOAD_SKILL]);
-}
-
-/** Whether some id in `toolIds` or `grants` isn't in `known`. */
-function namesUnknown(toolIds: ReadonlySet<string>, grants: ReadonlySet<string>, known: ReadonlySet<string>): boolean {
-  return [...toolIds, ...grants].some((id) => !known.has(id));
-}
-
-/**
- * @internal Whether a static TOOL node or AGENT grant of `flow` names a tool the run doesn't
- * supply without MCP, so `run` reads the MCP configs.
+ * @internal Whether a static node of `flow` names a tool or tool group neither yian nor the registry
+ * has, so one of an MCP server. A TOOL node calling a tool module's tool names none.
  */
 export function needsMcp(flow: ComposedFlow): boolean {
-  const [toolIds, grants] = mcpNeededNames(flow);
-  return namesUnknown(toolIds, grants, knownToolIds());
+  const known = new Set([...Object.keys(registeredTools()), ...BUILTIN_TOOL_IDS, ASK_USER, LOAD_SKILL]);
+  return staticNodes(flow.compiled).some(([, node]) => {
+    const call = node.hostToolCall();
+    const names = node.grantedTools().map(grantName);
+    if (call !== null && call.module === null) names.push(call.group ?? call.toolId);
+    return names.some((name) => !known.has(name));
+  });
 }
 
-/** Return the MCP servers the run in `log` was started with and opens on first use, by name. */
+/** Return the MCP servers the run in `log` was started with that its flow names, and not only through `mcp`. */
 function startedServers(log: string): readonly string[] {
   for (const { envelope } of iterRunRecords(log, { kinds: ["run_started"] })) {
     return (envelope.record as RunStartedRecord).perStart.groups;
@@ -854,112 +827,66 @@ function missingServers(missing: readonly string[]): YianRangeError {
 }
 
 /**
- * @internal Run `body` with the configured MCP servers `flow` needs, and close every server in
- * `servers` when it settles.
- *
- * A server a flow grants by name (an AGENT's tool group, or the group of a TOOL node's
- * `{group: tool}`) is selected unopened, so the run starts it after its own checks and closes it.
- * A TOOL node's bare id names one tool, never a group, so it counts as unresolved unless it is in
- * `known`; so does a grant that is neither in `known` nor a server name. When some id is
- * unresolved, the granted servers open here instead, together, and if their tools don't supply
- * every unresolved id, the other servers open in turn to show their tools until every id is
- * supplied; those that list a still-unresolved id stay open and the rest are left out of the run,
- * so an unused server's tool names can't collide with another's. Their closes run while the next
- * server opens, and every server closes together when `body` settles. A server opened only to show its tools that
- * fails to start is skipped with a `warn` call, unless the flow still lacks a needed id
- * afterwards. Once `signal` aborts, no further server opens, and only the servers already open are
- * selected. Nothing is selected when the flow needs no tools.
- *
- * @param servers The configured servers by name, none of them open.
- * @param toolIds The bare tool ids the flow's static TOOL nodes call.
- * @param grants The tool and tool-group names the flow's static nodes grant.
- * @param known The tool ids the run supplies without MCP.
- * @param options.signal The run's stop.
- * @param options.warn Called with `<error>; skipped, the flow doesn't need it` for each unneeded
- *   server that failed to start.
- * @param body Called with the selected servers by name, as tool groups for the run.
- * @returns What `body` resolves to.
- * @throws {McpConnectError} A server the flow names doesn't start or lists bad tools; or a needed
- *   id is still missing and some server failed to start: the first failure, with lines naming the
- *   missing ids and each other failure that `run` prints below it.
- * @throws {Error} A server must open here and the MCP SDK is not installed.
- * @throws The signal's reason, when it aborts while a server opens.
+ * Return the MCP servers agents of the run in `log` were offered outside a tool set, as a program or
+ * an earlier yian passed them.
  */
-export async function openMcpServers<T>(
-  servers: Readonly<Record<string, McpServer>>,
-  toolIds: ReadonlySet<string>,
-  grants: ReadonlySet<string>,
-  known: ReadonlySet<string>,
-  { signal, warn }: { signal: AbortSignal; warn: (message: string) => void },
-  body: (selected: Record<string, McpServer>) => Promise<T>,
-): Promise<T> {
-  const toolNames = (selected: Record<string, McpServer>) =>
-    new Set(Object.values(selected).flatMap((server) => server.tools.map((tool) => tool.name)));
-  // Closes of probes the flow doesn't need, which run while the next probe opens.
-  const closing: Promise<void>[] = [];
-  try {
-    let selected: Record<string, McpServer> = {};
-    const named = Object.entries(servers).filter(([name]) => grants.has(name));
-    const unresolved = new Set([
-      ...[...toolIds].filter((id) => !known.has(id)),
-      ...[...grants].filter((id) => !known.has(id) && !Object.hasOwn(servers, id)),
-    ]);
-    if (unresolved.size === 0) {
-      selected = Object.fromEntries(named);
-    } else {
-      if (!signal.aborted) {
-        const outcomes = await openTogether(
-          named.map(([, server]) => server),
-          signal,
-          (server, stop) => server.open({ signal: stop }),
-        );
-        const failure = outcomes.find((outcome) => outcome.status === "rejected");
-        if (failure !== undefined) throw failure.reason;
-        selected = Object.fromEntries(named);
-      }
-      // No other server needs to start for an id a granted server supplies.
-      for (const name of toolNames(selected)) unresolved.delete(name);
-      const failed: McpConnectError[] = [];
-      for (const [name, server] of Object.entries(servers)) {
-        if (unresolved.size === 0 || Object.hasOwn(selected, name) || signal.aborted) continue;
-        try {
-          await server.open({ signal });
-        } catch (error) {
-          if (!(error instanceof McpConnectError)) throw error;
-          failed.push(error);
-          continue;
-        }
-        if (server.tools.some((tool) => unresolved.has(tool.name))) {
-          selected[name] = server;
-          // A later server that lists the same id would collide with this one.
-          for (const tool of server.tools) unresolved.delete(tool.name);
-        } else {
-          closing.push(server.close());
-        }
-      }
-      if (signal.aborted) {
-        // The run throws the stop; only what is already open goes to it.
-        selected = Object.fromEntries(Object.entries(selected).filter(([, server]) => server.isOpen));
-      } else {
-        const missing = [...unresolved].sort(compareCodeUnits);
-        if (missing.length > 0 && failed.length > 0) {
-          // A server that failed to start may be the one that supplies them.
-          const [error, ...others] = failed as [McpConnectError, ...McpConnectError[]];
-          selectionNotes.set(error, [
-            `the flow needs ${writeAsText(missing)}, which no started server supplies`,
-            ...others.map((other) => other.message),
-          ]);
-          throw error;
-        }
-      }
-      for (const error of failed) warn(`${error.message}; skipped, the flow doesn't need it`);
-    }
-    return await body(selected);
-  } finally {
-    // Closing a server that never opened, or that its run already closed, does nothing; this
-    // also covers one stopped between opening and being recorded.
-    await Promise.all([...closing, ...Object.values(servers).map((server) => server.close())]);
+function offeredAlone(log: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const { envelope } of iterRunRecords(log, { kinds: ["node_step"] })) {
+    const { step } = envelope.record as NodeStepRecord;
+    if (step["kind"] !== TOOLS_OFFERED_STEP) continue;
+    for (const { group, place } of (step as unknown as ToolOffer).groups) if (place === null) names.add(group);
   }
+  return names;
+}
+
+/** The MCP servers `yian run` passes a run (`runServers`). */
+interface RunServers {
+  /**
+   * Return the entries of the run's `tools` that hold the servers, new ones for one `runFlow` or
+   * `advance`: the tool set `mcp`. One an agent of the resumed run was offered outside a set goes
+   * there too, as an agent in progress keeps a server only in the place it had.
+   */
+  entries(): Record<string, ToolEntry>;
+  /** Throw unless each server the flow names that the resumed run was started with is configured. */
+  check(): void;
+}
+
+/**
+ * Read the MCP servers a run of `flow` gets: those `~/.yian/mcp.json` (when it is a file) and then
+ * `files` enable, with each warning printed on `io.stderr`. They are read only when the flow needs
+ * one (`needsMcp`), so a broken config file can't block flows that never use MCP. `resumed` is the
+ * log of the run to resume, if any.
+ *
+ * @throws {UsageError} For a registered tool named `mcp`.
+ * @throws {McpConfigError} For a bad config.
+ */
+function runServers(
+  flow: ComposedFlow,
+  files: readonly string[],
+  env: Env,
+  io: CliIo,
+  resumed: string | undefined,
+): RunServers {
+  checkMcpSetName();
+  let servers: NewServers = () => ({});
+  if (needsMcp(flow)) {
+    const user = userMcpConfig(env);
+    const paths = [...(statOrNull(user)?.isFile() ? [user] : []), ...files];
+    servers = loadMcpConfig(paths, env, { reserved: Object.keys(registeredTools()), warn: configWarning(io), userConfig: user });
+  }
+  const names = new Set(Object.keys(servers()));
+  const missing = resumed === undefined ? [] : startedServers(resumed).filter((name) => !names.has(name));
+  const alone = resumed === undefined || names.size === 0 ? new Set() : offeredAlone(resumed);
+  return {
+    entries: () => {
+      const built = servers();
+      return { ...Object.fromEntries(Object.entries(built).filter(([name]) => alone.has(name))), [MCP_SET]: toolGroups(built) };
+    },
+    check: () => {
+      if (missing.length > 0) throw missingServers(missing);
+    },
+  };
 }
 
 /**
@@ -1118,9 +1045,8 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * 1. When an AGENT grants skills, the Claude Code and Codex skill folders are read, each invalid
  * skill a `warning:` line on stderr. When a static TOOL node or AGENT grant names a tool yian
  * lacks, `~/.yian/mcp.json` (when it is a file) and the `mcpConfig` files are read, a bad config
- * printed and exiting 1; just before the run, `openMcpServers` selects the servers the flow needs,
- * each unneeded server that failed to start a `warning:` line on stderr, and closes them all when
- * the run ends. Unless `quiet`, the flow's banner and per-node progress go to stderr; the log path
+ * printed and exiting 1. Every server they enable goes to the run in the tool set `mcp`, empty when
+ * none was read; the run starts one on first use and stops it when it ends. Unless `quiet`, the flow's banner and per-node progress go to stderr; the log path
  * always does. A warning raised during the run prints as a `warning:` line on stderr, above the
  * spinners. On a TTY stdin, each input not supplied is prompted for on stderr, and a cancelled
  * prompt prints `run cancelled` and exits 1. Off a terminal (stdin or stderr isn't a TTY), each
@@ -1132,10 +1058,9 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * stderr and exits 1. A run that ends waiting prints `run waiting: <node> (<tool>), ...` and the
  * `yian run --resume <log>` that continues it, with the same `--mcp-config` files, on stderr and
  * exits 0; a cancelled one prints `run cancelled` and exits 1 (`run.cancelled`). An inbox input is
- * never asked for or supplied. A host failure (a bad option value, a log that can't be created, an
- * MCP server that doesn't start, the missing MCP SDK) prints `run failed: <message>` on stderr, and
- * when no started server supplies a needed tool the missing ids and the other failed servers on the
- * lines below, and exits 1. A `--log` another process created after it was checked is the usage
+ * never asked for or supplied. A host failure (a bad option value, a log that can't be created, a
+ * tool the run doesn't have, the missing MCP SDK) prints `run failed: <message>` on stderr and exits
+ * 1. A `--log` another process created after it was checked is the usage
  * error of one that was there before.
  *
  * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`),
@@ -1149,8 +1074,8 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * that no longer resolves prints its message and exits 1 (`run.setup`). A host failure, an empty,
  * damaged or locked log included, prints `resume failed: <message>`. A finished log prints its
  * recorded outcome and appends nothing. A run with work left is refused, before anything is
- * appended, when the configs read don't enable every MCP server it was started with and opens on
- * first use: `advance` would go on without one.
+ * appended, when the configs read don't enable every MCP server its flow names that it was started
+ * with: `advance` would go on without one. The servers only the set `mcp` grants may differ.
  *
  * Under `json`, stdout holds one
  * document: the output (`status: "succeeded"`), the failure (`status: "failed"`), the waits and
@@ -1162,7 +1087,8 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * run prints `run cancelled` and exits 1 (`run.cancelled`). The first stop wins.
  *
  * @throws {UsageError} As `validateRunLogOptions` and `mergeInputs` do; for an input the flow
- *   doesn't declare (or an inbox); off a TTY, for missing required inputs.
+ *   doesn't declare (or an inbox); off a TTY, for missing required inputs; for a registered tool
+ *   named `mcp`, as the tool set of MCP servers is.
  */
 export async function run(flowPath: string | undefined, options: RunOptions, io: CliIo): Promise<number> {
   const controller = new AbortController();
@@ -1271,15 +1197,11 @@ async function startRun(
     void io.stderr.write(`${line}\n`).catch(() => {});
   };
   const action = options.resume === undefined ? "run" : "resume";
-  // Only the MCP selection's lines follow the message; the error's own notes, such as a cleanup
-  // failure's, stay out of it.
   const setupFailed = async (error: Error) => {
-    const notes = selectionNotes.get(error) ?? [];
     const label = paint(`${action} failed: `, "red bold", io.stderr, io.env);
-    const text = [error.message, ...notes].map((line) => paint(forTerminal(line, io.stderr), "red", io.stderr, io.env));
-    await io.stderr.write(`${label}${text.join("\n")}\n`);
+    await io.stderr.write(`${label}${paint(forTerminal(error.message, io.stderr), "red", io.stderr, io.env)}\n`);
     await writeStack(error);
-    return fail(new Diagnostic({ code: "run.setup", message: error.message, notes }));
+    return fail(new Diagnostic({ code: "run.setup", message: error.message }));
   };
   let flow: ComposedFlow;
   if (options.resume !== undefined) {
@@ -1316,14 +1238,6 @@ async function startRun(
   }
 
   const commandEnv = new CommandEnv(io.env);
-  const warned: string[] = [];
-  const warn = (message: string) => void warned.push(message);
-  const writeWarnings = async () => {
-    for (const message of warned.splice(0)) {
-      await printStyled(io, `warning: ${message}`, "yellow");
-    }
-  };
-
   let outcome: RunResult | number;
   try {
     outcome = await (async () => {
@@ -1331,58 +1245,34 @@ async function startRun(
       // One store for the whole command: its key check, its memories and the run.
       const connections = new ConnectionStore(null, { env: commandEnv.read });
 
-      // MCP configs are read only when the flow needs a tool yian doesn't already have, so a
-      // broken config file can't block flows that never use MCP. The servers stay unopened here;
-      // `openMcpServers` selects the ones the flow needs just before the run.
-      const known = knownToolIds();
-      const [toolIds, grants] = mcpNeededNames(flow);
-      let servers: Record<string, McpServer> = {};
-      if (namesUnknown(toolIds, grants, known)) {
-        const user = userMcpConfig(commandEnv.read);
-        const paths = [...(statOrNull(user)?.isFile() ? [user] : []), ...options.mcpConfig];
-        try {
-          servers = loadMcpConfig(paths, commandEnv.read, { reserved: known, warn, userConfig: user });
-        } catch (error) {
-          if (!(error instanceof McpConfigError)) throw error;
-          await writeWarnings();
-          return refused(error.message);
-        }
-        await writeWarnings();
+      let servers: RunServers;
+      try {
+        servers = runServers(flow, options.mcpConfig, commandEnv.read, io, options.resume);
+      } catch (error) {
+        if (!(error instanceof McpConfigError)) throw error;
+        return refused(error.message);
       }
-      // A resume goes on only with every server its run was started with. Without one it is refused
-      // or has no work left, so none of the others opens, even to look for a bare name's tool.
-      const started = options.resume === undefined ? [] : startedServers(options.resume);
-      const missing = started.filter((name) => !Object.hasOwn(servers, name));
-      if (missing.length > 0) servers = {};
+      const tools = { ...registeredTools(), ...servers.entries(), ask: terminal.askUser };
       if (!quiet) {
         const banner = flowBanner(flow, io.stderr, io.env);
         if (banner !== null) await io.stderr.write(banner);
       }
       const onEvent = reporter === null ? null : (event: RunEvent) => reporter.handle(event);
-      const selection = { signal: controller.signal, warn };
-      type Start = (tools: Record<string, ToolEntry>) => Promise<RunResult>;
       /**
-       * Print `log`, then start the run with `start`, given the run's tools and MCP servers. With
-       * `runDir`, the run folder this command made for `log`, the folder is removed when the
-       * command ends before the run created the log in it.
+       * Print `log`, then start the run with `start`. With `runDir`, the run folder this command made
+       * for `log`, the folder is removed when the command ends before the run created the log in it.
        */
-      const startLogged = async (log: string, start: Start, runDir: string | null = null) => {
+      const startLogged = async (log: string, start: () => Promise<RunResult>, runDir: string | null = null) => {
         try {
           // Not after the log path is printed: a stopped run creates no log.
           controller.signal.throwIfAborted();
           await reportRunLog(log, io.stderr, io.env);
           host.started.value = true;
           try {
-            return await openMcpServers(servers, toolIds, grants, known, selection, async (selected) => {
-              await writeWarnings();
-              try {
-                return await start({ ...registeredTools(), ...selected, ask: terminal.askUser });
-              } finally {
-                // Before anything else is printed: on a TTY, stopping erases the spinner lines on screen.
-                reporter?.stop();
-              }
-            });
+            return await start();
           } finally {
+            // Before anything else is printed: on a TTY, stopping erases the spinner lines on screen.
+            reporter?.stop();
             await indexRun(log, io);
           }
         } finally {
@@ -1409,10 +1299,10 @@ async function startRun(
         // `advance` calls it before it appends, and only for a run that has work left: one that has
         // finished, or still waits, needs no server and prints where it stands.
         const checkLlmConfigs: LlmConfigsCheck = (configs) => {
-          if (missing.length > 0) throw missingServers(missing);
+          servers.check();
           return checkKeys(configs);
         };
-        return startLogged(log, (tools) =>
+        return startLogged(log, () =>
           advance({
             log,
             numWorkers: options.numWorkers ?? null,
@@ -1461,7 +1351,7 @@ async function startRun(
       const { runId, path: log, runDir } = freshLog(options.log, io.env);
       return startLogged(
         log,
-        (tools) =>
+        () =>
           runFlow(flow, { ...supplied, ...memories }, {
             log,
             runId,

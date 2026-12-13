@@ -90,6 +90,7 @@ import {
   DefaultsError,
   DefaultsMismatchError,
   type Env,
+  fromRecorded,
   nonDefaults,
   processEnv,
   withEnv,
@@ -129,6 +130,7 @@ import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
 import {
+  checkMessage as messageValue,
   type FoldedSteps,
   foldSteps,
   fromModelMessage,
@@ -177,7 +179,8 @@ import {
   type NoteHold,
   type NoteListener,
 } from "./runtime/background_owner.ts";
-import type { LooseCall, PickUp } from "./runtime/background_reconcile.ts";
+import type { NoteLimits } from "./runtime/background_notes.ts";
+import { type LooseCall, owedNote, type PickUp } from "./runtime/background_reconcile.ts";
 import { type DeliveryOp, FlowEngine, prepareDelivery, resumedAttemptEvents } from "./runtime/engine.ts";
 import { LiveChannel } from "./runtime/live.ts";
 import { type MemoryBinding, memoryBindings, type MemoryDrift, RunMemories } from "./runtime/memories.ts";
@@ -218,7 +221,7 @@ import {
   validatedRunId,
   validatedTool,
 } from "./runtime/log.ts";
-import { backgroundOf, emptyRunScan, foldRunScan, scanStatus, unfinishedStatus } from "./runtime/run_index.ts";
+import { backgroundOf, emptyRunScan, foldRunScan, type RunScan, scanStatus, unfinishedStatus } from "./runtime/run_index.ts";
 import {
   applyWaitsRecord,
   type Call,
@@ -759,9 +762,8 @@ function segmentBackground(
   segment: { log: string; delivery: DeliveryOptions; scheduler: Scheduler; options: BackgroundRunOptions | null },
 ): SegmentBackground | null {
   if (!staticNodes(state.flow).some(([, node]) => node.allowsBackgroundTools())) return null;
-  const { backgroundNoteChars: noteChars, maxEventBytes, backgroundMaxNotes: maxNotes } = state.runDefaults;
   const { log, delivery, scheduler, options } = segment;
-  const limits = { noteChars, maxEventBytes, maxNotes };
+  const limits = noteLimits(state.runDefaults);
   const runId = requiredStateRunId(state);
   const watchSeconds = state.runDefaults.backgroundWatchSeconds;
   const owner = BACKGROUND.forLog(key, { runId, log, delivery, scheduler, limits, watchSeconds, onNote: options?.onNote });
@@ -839,9 +841,12 @@ function appendOp(appender: RunLog, state: RunState): (op: DeliveryOp) => number
  * `key` (its real path), through `append` (`BackgroundOwners.sendCancelNotes`).
  */
 function sendCancelNotes(key: string, state: RunState, seq: number, append: (op: DeliveryOp) => number | null): void {
-  const { backgroundNoteChars: noteChars, maxEventBytes, backgroundMaxNotes: maxNotes } = state.runDefaults;
-  const limits = { noteChars, maxEventBytes, maxNotes };
-  BACKGROUND.sendCancelNotes(key, state.background, seq, { runId: requiredStateRunId(state), limits, append });
+  BACKGROUND.sendCancelNotes(key, state.background, seq, { runId: requiredStateRunId(state), limits: noteLimits(state.runDefaults), append });
+}
+
+/** The limits on a background call's notes in a run that recorded `defaults`. */
+function noteLimits({ backgroundNoteChars: noteChars, maxEventBytes, backgroundMaxNotes: maxNotes }: Defaults): NoteLimits {
+  return { noteChars, maxEventBytes, maxNotes };
 }
 
 /**
@@ -3896,12 +3901,74 @@ export function inspectRun(
  * @throws Error (code `ENOENT`) when `log` doesn't exist, and `iterRunRecords`' errors.
  */
 export function backgroundCalls(log: string, options: { maxLineBytes?: number | null } = {}): readonly BackgroundCallInfo[] {
-  const scan = emptyRunScan();
-  for (const envelope of streamedEnvelopes(log, options.maxLineBytes ?? null)) foldRunScan(scan, envelope);
-  const status = scanStatus(scan);
-  if (status === "succeeded" || status === "failed" || status === "cancelled") return [];
+  const scan = unendedScan(log, options.maxLineBytes ?? null);
+  if (scan === null) return [];
   const minded = ["open", "owed", "withdrawn"];
   return callInfos(backgroundOf(scan), realpathSync(resolve(log)), false).filter((call) => minded.includes(call.state));
+}
+
+/** Return the scan of the run at `log`, read without its lock; `null` once the run ended. */
+function unendedScan(log: string, maxLineBytes: number | null): RunScan | null {
+  const scan = emptyRunScan();
+  for (const envelope of streamedEnvelopes(log, maxLineBytes)) foldRunScan(scan, envelope);
+  const status = scanStatus(scan);
+  return status === "succeeded" || status === "failed" || status === "cancelled" ? null : scan;
+}
+
+/** A note a run's background call owes its agent, as `owedNotes` gives it. */
+export interface OwedNote {
+  /** The call's handle and label, as `BackgroundCallInfo` gives them. */
+  readonly handle: string;
+  readonly label: string;
+  /**
+   * `end` when it says how the call ended, `cancel` when it says that the host, an interrupt or a stop
+   * cancelled it, `note` for one the call sent while it ran.
+   */
+  readonly kind: "end" | "cancel" | "note";
+  /** The inbox it goes to. */
+  readonly inbox: string;
+  /**
+   * Its place among the run's records: its send's when `withdrawn`, else the one that settled the call. It
+   * sorts with `UnreadSend.seq`.
+   */
+  readonly seq: number;
+  /** The key its send would carry. */
+  readonly key: string;
+  /** Whether its send would be quiet: an action, which the agent reads only with its next turn. */
+  readonly quiet: boolean;
+  /** Whether the log holds it as a send, at `seq`, that a hold took back; a note held twice was sent twice, the last at `seq`. */
+  readonly withdrawn: boolean;
+  /** The user message its send would carry, signed by the label and cut to the run's recorded limits. */
+  readonly message: MessageValue;
+}
+
+/**
+ * List the notes the background calls of the run at `log` owe, as a resume would send them and in that
+ * order: call by call, in yield order, each call's oldest first; their `seq`s give the run's order. For a
+ * host that replaces a run instead of resuming it. An open call may owe notes it sent while it ran, never
+ * an end: how it ended isn't known here. A call whose inbox is closed, which takes no note, gives none, as
+ * does a run that ended. Reads the log without its lock and writes nothing, as `backgroundCalls` does.
+ *
+ * The end of a call that ended while held reads as a resume writes it, without how long the call ran; the
+ * process that holds it still says so when the hold is released.
+ *
+ * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it.
+ * @throws Error (code `ENOENT`) when `log` doesn't exist, and `iterRunRecords`' errors.
+ */
+export function owedNotes(log: string, options: { maxLineBytes?: number | null } = {}): readonly OwedNote[] {
+  const maxLineBytes = options.maxLineBytes ?? null;
+  const scan = unendedScan(log, maxLineBytes);
+  if (scan === null) return [];
+  const calls = backgroundOf(scan).filter((call) => call.owed.length > 0 && scan.waits.inboxes.get(call.inbox)?.closed !== true);
+  if (calls.length === 0) return [];
+  const limits = noteLimits(fromRecorded(readStart(log, maxLineBytes).defaults));
+  return calls.flatMap((call) =>
+    call.owed.map((seq): OwedNote => {
+      const { event, end, key, quiet, withdrawn } = owedNote(log, call, seq, limits);
+      const kind = !end ? "note" : call.outcome === "cancelled" ? "cancel" : "end";
+      return { handle: call.handle, label: call.label, kind, inbox: call.inbox, seq, key, quiet, withdrawn, message: messageValue(event) };
+    }),
+  );
 }
 
 /** The inboxes of `waits` that are closed, by name. */

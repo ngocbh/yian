@@ -12,7 +12,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | Import | What it's for |
 |---|---|
 | `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
-| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `nodeView`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
+| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `nodeView`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
@@ -657,6 +657,24 @@ const calls = backgroundCalls(log); // [{ handle, state: "open", live: false, ..
 - `backgroundCalls(log)` lists the calls a host must still mind, in yield order: those `open`,
   `owed` or `withdrawn`, and none once the run ended. It reads the log only and writes nothing.
   `inspectRun(log).background` gives every call of the run.
+- `owedNotes(log)` lists the notes those calls owe, as a [resume](#after-a-restart) would send them
+  and in that order. It is for a host that replaces a run instead of resuming it: give them to the
+  new run's agent. Each is `{handle, label, kind, inbox, seq, key, quiet, withdrawn, message}`:
+  `kind` is `end` for how the call ended, `cancel` for a cancel note, or `note` for one the call
+  sent while it ran. `message` is the `Message` its send would carry, cut to the run's limits,
+  `inbox` and `key` are that send's, and `quiet` says whether the agent reads it only with its next
+  turn.
+  - `seq` is the note's place in the log: sort by it to place the notes among
+    `inspectRun(log).unread`.
+  - `withdrawn` marks a note the log already holds as a send, at that `seq`, that a hold took back.
+    If your host also carries withdrawn sends, leave out those of background calls, whose
+    `pool_commit` has `background`: a note held twice was sent twice, and this list has it once.
+  - It can't say how an `open` call ended, since yian doesn't know: a resume would run it again or
+    call it lost. Tell the new agent of the open calls yourself, from `backgroundCalls`.
+  - A call whose inbox is closed gives none, nor does a run that ended.
+  - The end of a call that ended while held leaves out how long the call ran, as a resume's does.
+    The process that holds it says so when the hold is released.
+  - It reads the log only and writes nothing.
 
 #### After a restart
 
@@ -1584,6 +1602,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 |---|---|
 | `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
 | `backgroundCalls(log)` | The run's background calls a host must still mind, and whether each owner's lease is held (see [Background calls' lifetime](#background-calls-lifetime)) |
+| `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them |
 | `loadRecordedFlow(log)` | The flow the log recorded |
 | `iterRunRecords(log)` | The log's records, one by one, while another process may still be writing |
 | `iterRunRecordsBackwards(log)` | The same records newest first, read from the end, so a long run's latest records show without reading it all |

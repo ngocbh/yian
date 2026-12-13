@@ -30,6 +30,8 @@ import {
   interrupt,
   loadRecordedFlow,
   type NoteEvent,
+  type OwedNote,
+  owedNotes,
   pendingCalls,
   release,
   replayRunLog,
@@ -1890,6 +1892,147 @@ test("backgroundCalls lists open and owed calls, and whether each owner's lease 
   expect(readdirSync(dirname(log)).filter((name) => name.includes(".bg-"))).toEqual([]); // nothing left behind
 });
 
+/** The background sends of the run log at `log`, as `[key, background]`. */
+const backgroundSends = (log: string) => sendsOf(log).flatMap((sent) => (sent.key?.startsWith("background:") ? [[sent.key, sent.background]] : []));
+
+/** The sends of the run log at `log` that send an owed note again, in order, each as `owedNotes` lists its note. */
+const sentAgain = (log: string): unknown[] =>
+  sendsOf(log).flatMap(({ background, inbox, key, value }) =>
+    background !== null && "again" in background ? [{ seq: background.again, inbox, key, quiet: isActionMessage(value), message: value }] : [],
+  );
+
+/** What `sentAgain` compares of the notes `owedNotes` listed. */
+const asSent = (owed: readonly OwedNote[]): unknown[] => owed.map(({ seq, inbox, key, quiet, message }) => ({ seq, inbox, key, quiet, message }));
+
+/** The seqs of the sends of the run log at `log` that a withdraw took back. */
+const takenBack = (log: string): number[] => readRunLog(log).flatMap(({ record }) => (record instanceof InboxWithdrawnRecord ? record.events : []));
+
+/** Advance the run at `drive.log` as a process started afresh does, this one's calls and holds gone. */
+async function afterRestart(drive: { log: string }, hold: { release(): Promise<void> }) {
+  await disposeBackground(drive.log);
+  await hold.release();
+  return advance(drive as Parameters<typeof advance>[0]);
+}
+
+test("owedNotes gives the notes a resume sends first, message for message: an open call's notes, an end and a cancel, and none that was read", async () => {
+  const [build, check, lint] = ["build", "check", "lint"].map((name) => slowTool({ wait: 0 }, {}, { name }));
+  const started = callReply(["build", {}, "c1"], ["check", {}, "c2"], ["lint", {}, "c3"]);
+  const model = new ScriptedModel([started, textReply("started"), textReply("heard"), textReply("heard")], CONFIG);
+  const tools = { build: build!.tool, check: check!.tool, lint: lint!.tool };
+  const notes: NoteEvent[] = [];
+  const background = { onNote: (note: NoteEvent) => void notes.push(note) };
+  const { log, env, drive } = await chat(chatLoop({ tools: Object.keys(tools), times: 4 }), { tools, models: serving(model), background }, "go");
+  const [open, ended, cancelled] = ["c1", "c2", "c3"].map((id) => handleOf(log, id)) as [string, string, string];
+  const { note } = build!.calls[0]!.ctx.background!;
+  await note("10%");
+  await advance(drive); // a turn reads it
+  await note("20%"); // unread, so the hold takes it back
+  const hold = await holdNotes(log);
+  await note("30%", { quiet: true });
+  check!.finish("all green");
+  await until(() => settled(log, ended));
+  await cancelBackground(log, "m", { env, handles: [cancelled] });
+
+  const before = readFileSync(log, "utf8");
+  const owed = owedNotes(log);
+  expect(owed.map(({ handle, label, kind }) => [handle, label, kind])).toEqual([
+    [open, "build 1", "note"],
+    [open, "build 1", "note"],
+    [ended, "check 1", "end"],
+    [cancelled, "lint 1", "cancel"],
+  ]);
+  expect(owed.map(({ message }) => message.author)).toEqual(["build 1", "build 1", "check 1", "lint 1"]);
+  expect(owed[2]!.message.parts).toEqual([{ type: "text", text: `check 1 (handle \`${ended}\`) ended: done.\n\nall green` }]);
+  // The hold took back the one note it found unread; the log holds no send of the others.
+  expect(owed.map(({ withdrawn }) => withdrawn)).toEqual([true, true, false, false]);
+  expect(owed.filter(({ withdrawn }) => withdrawn).map(({ seq }) => seq)).toEqual(takenBack(log));
+  expect(owed.map(({ quiet }) => quiet)).toEqual([false, true, false, true]);
+  expect(readFileSync(log, "utf8")).toBe(before);
+
+  await afterRestart(drive, hold);
+  expect(sentAgain(log)).toEqual(asSent(owed));
+  // The host hears of each as loud or quiet, as the list said.
+  const heard = new Map(notes.map(({ seq, quiet }) => [seq, quiet]));
+  expect(sendsOf(log).flatMap(({ background, seq }) => (background !== null && "again" in background ? [heard.get(seq)] : []))).toEqual([false, true, false, true]);
+  // The resume takes the calls up one by one: the open one, whose tool isn't resumable, got its lost note in between.
+  const kinds = backgroundSends(log).slice(-5).map(([key]) => String(key).replace(/:\d+$/, ""));
+  expect(kinds).toEqual([`background:${open}:end:again`, `background:${open}:end:again`, `background:${open}:lost`, `background:${ended}:end:again`, `background:${cancelled}:end:again`]);
+  expect(owedNotes(log)).toEqual([]);
+});
+
+test("owedNotes cuts a note to the run's recorded limits, as a resume does", async () => {
+  const build = slowTool({ wait: 0 });
+  const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started"), textReply("heard")], CONFIG);
+  const home = hostEnv(mkdtempSync(join(dir, "limits-")));
+  const options = { tools: { build: build.tool }, models: serving(model), env: (name: string) => (name === "YIAN_BACKGROUND_NOTE_CHARS" ? "20" : home(name)) };
+  const { log, drive } = await chat(chatLoop(), options, "go");
+  const H = handleOf(log, "c1");
+  const hold = await holdNotes(log);
+  build.finish("x".repeat(500));
+  await until(() => settled(log, H));
+  const [note] = owedNotes(log);
+  const text = `build 1 (handle \`${H}\`) ended: done.\n\n${"x".repeat(20)}\n… cut at 20 characters; background_wait with its handle returns all of it`;
+  expect(note!.message.parts).toEqual([{ type: "text", text }]);
+  await afterRestart(drive, hold);
+  expect(sentAgain(log)).toEqual(asSent([note!]));
+});
+
+test("owedNotes gives a note held twice once, at the seq of its last send", async () => {
+  const { log, drive, build, H } = await movedCallWithNotes(3);
+  await build.calls[0]!.ctx.background!.note("10%");
+  const first = await holdNotes(log);
+  const [note] = owedNotes(log);
+  expect(owedNotes(log)).toHaveLength(1);
+  await first.release(); // it goes again, unread
+  expect(sentAgain(log)).toEqual(asSent([note!]));
+  expect(owedNotes(log)).toEqual([]);
+  const second = await holdNotes(log);
+  const again = owedNotes(log);
+  expect(takenBack(log)).toEqual([note!.seq, again[0]!.seq]);
+  expect(again).toEqual([{ ...note!, seq: again[0]!.seq, key: `background:${H}:end:again:${again[0]!.seq}` }]);
+  await afterRestart(drive, second);
+  expect(sentAgain(log)).toEqual(asSent([note!, ...again]));
+});
+
+test("a call lost, or refused its re-attach, while notes are held owes that note", async () => {
+  const { log, drive, handles } = await movedResumable({ ids: ["c1", "c2"], gate: true });
+  await disposeBackground(log);
+  const hold = await holdNotes(log);
+  await advance({ ...drive, beforeToolCall: (call: GatedCall) => (call.callId === handles[0] ? { refuse: "not now" } : pending()) });
+  const owed = owedNotes(log);
+  expect(owed.map(({ handle, kind }) => [handle, kind])).toEqual(handles.map((handle) => [handle, "end"]));
+  expect(JSON.stringify(owed[0]!.message)).toContain("The host refused to resume it after a restart: not now.");
+  expect(JSON.stringify(owed[1]!.message)).toContain("is run by no process any more: outcome unknown; check before retrying.");
+  await afterRestart(drive, hold);
+  expect(sentAgain(log)).toEqual(asSent(owed));
+});
+
+test("owedNotes reads a run another writer holds, and gives none for an open call that owes nothing, a closed inbox or an ended run", async () => {
+  const { log, env, build, H } = await movedCallWithNotes();
+  expect(owedNotes(log)).toEqual([]);
+  const hold = await holdNotes(log);
+  build.finish("done");
+  await until(() => settled(log, H));
+  const writer = JsonlRunLog.resume(log);
+  try {
+    expect(owedNotes(log)).toHaveLength(1);
+  } finally {
+    writer.close();
+  }
+  await close(log, "m", { env }); // it takes no note any more: a resume settles the call refused
+  expect([backgroundCalls(log).map((call) => call.state), owedNotes(log)]).toEqual([["owed"], []]);
+  await cancel(log, { env });
+  expect(owedNotes(log)).toEqual([]);
+  await hold.release();
+  const second = await movedCallWithNotes();
+  const held = await holdNotes(second.log);
+  second.build.finish("done");
+  await until(() => settled(second.log, second.H));
+  await cancel(second.log, { env });
+  expect([inspectRun(second.log).background.map((call) => call.state), owedNotes(second.log)]).toEqual([["held"], []]);
+  await held.release();
+});
+
 test("a call that moves after its host detached the run, while a segment of it runs here, is detached at once", async () => {
   const build = slowTool({ wait: 1 });
   const log = freshLog();
@@ -1976,9 +2119,6 @@ test("disposeBackground of a log that is gone detaches its calls all the same, a
   await disposeBackground(join(dirname(log), "never.jsonl"));
   await disposeBackground(join(dirname(log), `${"n".repeat(300)}.jsonl`));
 });
-
-/** The background sends of the run log at `log`, as `[key, background]`. */
-const backgroundSends = (log: string) => sendsOf(log).flatMap((sent) => (sent.key?.startsWith("background:") ? [[sent.key, sent.background]] : []));
 
 test("after a restart, a call whose tool isn't resumable gets a quiet lost note, and its dead owner's lease file goes", async () => {
   const { log, drive, notes, H } = await movedCallWithNotes();

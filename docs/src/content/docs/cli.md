@@ -723,8 +723,9 @@ include the connection's model, or can't be listed, the model must answer one sh
 model isn't asked, so a host that lists its models to anyone, such as OpenRouter, doesn't show that a
 key works. `--model` checks another model. A failed check exits 1.
 
-It saves nothing, except the new token when an OpenAI sign-in is due for a refresh. It takes
-`--auth-file` and `--json` too.
+It saves nothing, except the new token when an OpenAI sign-in is due for a refresh. If you press
+Ctrl-C during the refresh, `check` ends once the new token is saved, which can take up to 30 s. A
+second Ctrl-C doesn't end it sooner. `check` takes `--auth-file` and `--json` too.
 
 ### The default connection
 
@@ -802,6 +803,9 @@ Give exactly one of `--connection` and `--provider`. With `--provider`, the key 
 never from the command line or the environment; an empty stdin, or a terminal, sends none. Without
 `--base-url`, `--provider openai` uses `OPENAI_BASE_URL` when it is set. Azure has no model listing.
 A failed listing exits 1.
+
+`--connection` refreshes an OpenAI sign-in as [`check`](#check-a-connection) does: past `--timeout` or
+after Ctrl-C, it still waits for the new token and saves it.
 
 ## yian config check
 

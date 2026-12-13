@@ -51,6 +51,11 @@ type Outcome = { credentials: Credentials } | { error: unknown } | { stopped: tr
 // parallel callers share one refresh and a joiner only receives the connection it pinned.
 const flights = new Map<string, Promise<Outcome>>();
 
+/** Whether this process is refreshing a token, or waits for another process that is. */
+export function refreshing(): boolean {
+  return flights.size > 0;
+}
+
 /**
  * Start the refresh flight `key` running `locked`, registered until it settles. It ends `stopped`
  * when `stopped` says the error it rejected with is the leader's own stop, else with the error.

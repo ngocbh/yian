@@ -220,17 +220,19 @@ const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
  * `target` emits, and return a disposer that removes the listeners.
  *
  * The first signal then removes every listener, so a second one gets the default action and ends the
- * process. An already aborted controller keeps its reason.
+ * process. With `finishes` they stay until the disposer runs: for a command that after a stop only
+ * finishes what must not be cut short. An already aborted controller keeps its reason.
  */
 export function stopOnSignals(
   controller: AbortController,
   target: Pick<NodeJS.EventEmitter, "on" | "off"> = process,
+  { finishes = false }: { finishes?: boolean } = {},
 ): () => void {
   const listeners = STOP_SIGNALS.map((signal) => {
     const listener = () => {
       // Aborted first, so what must not outlive a stop is undone before a second signal can end the process.
       controller.abort(new HostStop(signal));
-      dispose();
+      if (!finishes) dispose();
     };
     return [signal, listener] as const;
   });

@@ -600,6 +600,17 @@ describe("stopOnSignals", () => {
     expect(listeners(target)).toEqual([0, 0, 0]);
   });
 
+  test("with `finishes`, they stay until the disposer runs, and the first signal is the reason", () => {
+    const target = new EventEmitter();
+    const controller = new AbortController();
+    const dispose = stopOnSignals(controller, target, { finishes: true });
+    for (const name of ["SIGTERM", "SIGTERM", "SIGINT"]) target.emit(name);
+    expect(controller.signal.reason.signal).toBe("SIGTERM");
+    expect(listeners(target)).toEqual([1, 1, 1]);
+    dispose();
+    expect(listeners(target)).toEqual([0, 0, 0]);
+  });
+
   test("the disposer removes the listeners", () => {
     const target = new EventEmitter();
     const controller = new AbortController();

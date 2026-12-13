@@ -91,7 +91,7 @@ import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { type ListModelsOptions, listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
 import { collect, type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
-import { lockFile, type Send, virtualScheduler } from "../../src/platform.ts";
+import { lockFile, type Scheduler, type Send, virtualScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { shellWords } from "../docs/doc_blocks.ts";
 import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
@@ -4348,6 +4348,123 @@ describe("connection check", () => {
     expect(await error("work", "--model", "")).toBe("--model needs a model name");
     expect((await c.call(["work", PASTED])).err).not.toContain(PASTED);
     expect([c.fake.listings, c.chat.built, c.service.calls]).toEqual([[], [], []]);
+  });
+});
+
+describe("a stop while a token is refreshed", () => {
+  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to 30 s\n";
+  const tokens = (turn: number, expiresAt = 1) =>
+    new OAuthCredentials({ accessToken: `private-${turn}`, refreshToken: `private-r${turn}`, expiresAt, accountId: "private-acct" });
+
+  /** A store at `tmp` whose connection `me` is a subscription with an expired token, and `work` has a key. */
+  async function expired() {
+    const store = new ConnectionStore(join(tmp, "auth.json"));
+    await store.add("me", { provider: "openai", credentials: tokens(1), model: "gpt-a" });
+    await store.add("work", { provider: "openai", credentials: new ApiKeyCredentials("private-w"), model: "gpt-a" });
+    return store;
+  }
+
+  const COMMANDS: [string, number, string][] = [
+    ["connection check", 1, "Check cancelled\n"],
+    ["models --connection", 130, ""],
+  ];
+
+  test.each(COMMANDS)("a second signal doesn't end `yian %s`, which says what it waits for and saves the new token", async (words, code, said) => {
+    const store = await expired();
+    // Replaces the token as the request arrives, and answers it when let.
+    let [arrived, answer] = [() => {}, () => {}];
+    const asked = new Promise<void>((resolve) => (arrived = resolve));
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    const paths: string[] = [];
+    const server = createServer(async (request, response) => {
+      paths.push(request.url!);
+      arrived();
+      await answered;
+      response.end('{"access_token": "private-2", "refresh_token": "private-r2", "expires_in": 3600}');
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const preload = join(tmp, "preload.mjs");
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    writeFileSync(
+      preload,
+      "const send = globalThis.fetch;\n" +
+        `globalThis.fetch = (url, init) => send(${JSON.stringify(origin)} + new URL(url).pathname, init);\n`,
+    );
+    const flags =
+      process.versions.bun !== undefined
+        ? ["--no-install", "--no-env-file", "--preload", preload]
+        : ["--import", pathToFileURL(preload).href];
+    const bin = fileURLToPath(new URL("../../src/cli/bin.ts", import.meta.url));
+    const env = { PATH: process.env["PATH"], HOME: tmp, TMPDIR: tmp, YIAN_AUTH_FILE: store.path, NODE_NO_WARNINGS: "1" };
+    const args = [...flags, bin, ...words.split(" "), "me"];
+    const child = spawn(process.execPath, args, { cwd: tmp, env, stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 });
+    const ended = once(child, "close");
+    let [out, err] = ["", ""];
+    child.stdout.on("data", (data) => (out += data));
+    const waits = new Promise<void>((resolve) => {
+      child.stderr.on("data", (data) => {
+        err += data;
+        if (err.includes("\n")) resolve();
+      });
+    });
+    try {
+      await Promise.race([asked, ended]);
+      // Twice, a moment apart, as `npm exec` and `npm run` pass on one Ctrl-C.
+      child.kill("SIGINT");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      child.kill("SIGINT");
+      await Promise.race([waits, ended]);
+      expect([child.exitCode, child.signalCode, err]).toEqual([null, null, WAITING]);
+      child.kill("SIGINT");
+      child.kill("SIGTERM");
+      answer();
+      expect(await ended).toEqual([code, null]);
+      expect([out, err, paths]).toEqual(["", WAITING + said, ["/oauth/token"]]);
+      expect(await savedSecret(store, "me")).toMatchObject({ accessToken: "private-2", refreshToken: "private-r2" });
+    } finally {
+      child.kill("SIGKILL");
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 30_000);
+
+  test.each(COMMANDS)("`yian %s` says so only a second after the stop, and only of a refresh", async (words, code, said) => {
+    const store = await expired();
+    const late = () => new Promise((resolve) => setTimeout(resolve, 20));
+    for (const [name, passes, waiting] of [["me", true, WAITING], ["me", false, ""], ["work", true, ""]] as const) {
+      const signals = new EventEmitter();
+      const fake = fakeService();
+      fake.service.refresh = async () => {
+        signals.emit("SIGINT");
+        await late();
+        // An expired one is refused, so the next case refreshes it again.
+        return tokens(1);
+      };
+      const listModels = async () => {
+        signals.emit("SIGINT");
+        await late();
+        throw new ModelListError("can't reach host");
+      };
+      // A clock on which the second after the stop passes at once, if `passes`, and no deadline does.
+      const seconds: AbortSignal[] = [];
+      const scheduler: Scheduler = {
+        now: () => Date.now(),
+        sleep: async (ms, signal) => {
+          if (ms === 1_000) seconds.push(signal!);
+          if (ms !== 1_000 || !passes) await new Promise(() => {});
+        },
+      };
+      const deps = { openAIAuth: fake.openAIAuth, listModels, signals, scheduler };
+      const io = fakeIo({ env: { YIAN_AUTH_FILE: store.path } });
+      const result = await (words === "connection check"
+        ? connection(["check", name], io, deps)
+        : run(models, modelsArgs({ connection: name }), io, deps));
+      expect([name, result]).toEqual([name, { code, out: "", err: waiting + said }]);
+      // It ends with the command, or the process would stay for it.
+      expect(seconds.map((signal) => signal.aborted)).toEqual([true]);
+      expect(signals.eventNames()).toEqual([]);
+    }
   });
 });
 

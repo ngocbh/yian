@@ -2311,7 +2311,8 @@ export interface AdvanceOptions {
   checkLlmConfigs?: LlmConfigsCheck | null;
   /**
    * @internal Only make the checks of a run that moves, of its tools, skills and memories, though
-   * this one may have nothing to do: it appends nothing and returns the run as it stands.
+   * this one may have nothing to do. It appends nothing, and its result says `waiting` of any run
+   * that hasn't ended, a crashed one too.
    */
   checkOnly?: boolean;
 }
@@ -2539,7 +2540,10 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         { signal: signal ?? new AbortController().signal, hostTypes, drift: crashed },
       );
       memories = reopened.memories;
-      if (checkOnly) return resultFromState(state, log, [], reopened.drift, key);
+      if (checkOnly) {
+        const input = copyValue(state.input) as Record<string, unknown>;
+        return new RunResult({ input, runId: opened.runId, log, status: "waiting" });
+      }
 
       // This segment's appends go through the live channel's wrapper.
       const live = options.live ?? null;

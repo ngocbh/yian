@@ -58,7 +58,7 @@ import type { ToolContext } from "../../src/tools/context.ts";
 import { defaultIdentity, defaultLocation } from "../../src/cli/memory_bind.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
-import { mcpServer } from "../../src/tools/mcp.ts";
+import { McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import { type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
 import { ToolModuleThread } from "../../src/tools/module_thread.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
@@ -1462,6 +1462,43 @@ describe("runOrChat", () => {
         expect([plain.code, plain.stdout]).toEqual([0, "echo: hi\necho: \n"]);
       },
       TIMEOUT,
+    );
+
+    /** The look for the MCP SDK where it isn't installed. */
+    const missingSdk = () => Promise.reject(new McpSdkMissingError("MCP servers need the MCP SDK; install it"));
+
+    test.each(["sent", "taken"])(
+      "a line %s before the MCP SDK went missing is answered by a --resume once it is back, and the chat goes on",
+      async (how) => {
+        const log = join(tmp, "line.jsonl");
+        const env = (name: string) => (Object.hasOwn(XAI, name) ? XAI[name as keyof typeof XAI] : NO_ENV(name));
+        const grok = { provider: "xai", model: "grok-4.3" };
+        const tools = () => ({ mcp: toolGroups({ fake: mcpServer({ ...fake().fake, label: "fake" }) }) });
+        const given = () => ({ log, tools: tools(), env, models: serving(new ScriptedModel([], grok)) });
+        await runFlow(await loadFlow(AGENT_CHAT), {}, given());
+        await send(log, "messages", "hi", { env });
+        if (how === "taken") {
+          // The turn started, and its agent asked for the server.
+          const { openForRun } = McpServer.prototype;
+          McpServer.prototype.openForRun = missingSdk;
+          try {
+            await expect(advance(given())).rejects.toThrow("MCP servers need the MCP SDK");
+          } finally {
+            McpServer.prototype.openForRun = openForRun;
+          }
+        }
+        const replies = [callReply(["fake_echo", { text: "one" }, "c1"]), textReply("first"), textReply("bye")];
+        const model = new ScriptedModel(replies, grok);
+        const chatting = runOn(undefined, { resume: log, env: XAI, models: serving(model), mcpConfig: [config(fake())] });
+        await until(() => model.requests.length === 2 && records(log).at(-1) instanceof RunWaitingRecord);
+        stdin!.write(`/exit${ENTER}`);
+        const result = await chatting;
+
+        expect([result.code, result.stdout], result.stderr).toEqual([0, "first\nbye\n"]);
+        expect(model.requests[0]!.messages.at(-1)!.text()).toBe('heard ["hi"]');
+        await closed();
+      },
+      3 * TIMEOUT,
     );
 
     test(

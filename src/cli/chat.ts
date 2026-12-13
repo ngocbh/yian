@@ -21,8 +21,15 @@ import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
 import { AuthError, ConnectionStore } from "../llm_clients/auth/index.ts";
-import { absentConnection, connectionView, defaultsView, resolveRequested } from "../llm_clients/connection.ts";
-import { mergeLlmConfig, SUPPORTED_LLM_PROVIDERS } from "../llm_clients/config.ts";
+import {
+  absentConnection,
+  connectionView,
+  defaultsView,
+  type NamedConnection,
+  resolveRequested,
+  startName,
+} from "../llm_clients/connection.ts";
+import { SUPPORTED_LLM_PROVIDERS } from "../llm_clients/config.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import {
   homeDir,
@@ -58,6 +65,7 @@ import {
   type AuthTerminal,
   keyModels,
   keyVariable,
+  type LoginModel,
   loginModels,
   savedLogins,
   signIn,
@@ -65,6 +73,7 @@ import {
 import {
   type ChatSession,
   chatSessions,
+  choiceName,
   type ModelChoice,
   modelMessage,
   sessionChoice,
@@ -141,7 +150,7 @@ export interface ChatDeps {
   /** How `/provider` signs in and lists models (`signIn`, `loginModels`), for a test's fakes. */
   auth?: AuthDeps;
   /** The models `/model` offers (`loginModels`), for a test that mustn't read logins or list. */
-  modelChoices?: () => Promise<{ models: readonly ModelChoice[]; failed: readonly string[] }>;
+  modelChoices?: () => Promise<{ models: readonly LoginModel[]; failed: readonly string[] }>;
   /** Throws when the MCP SDK isn't installed (`checkMcpSdk`), for a test that has it. */
   checkMcpSdk?: typeof checkMcpSdk;
 }
@@ -183,8 +192,9 @@ export async function loadChatFlow(env: Env, root: string): Promise<ComposedFlow
 }
 
 /**
- * The provider and model the chat's agents use under `layer` (`cliLayer`), and the defaults of `env` and
- * `store`, or `null` when nothing gives them.
+ * The connection and model the chat's agents use under `layer` (`cliLayer`), and the defaults of `env` and
+ * `store`, or `null` when nothing gives them. The connection of a provider that has none is its key
+ * variable's, whose key is asked for first.
  *
  * @throws {RangeError} When a default is bad, or the connection of `layer` or the default one is missing.
  * @throws {AuthError} When the saved logins can't be read.
@@ -198,18 +208,16 @@ function defaultModel(
   const requested = resolveRequested(view, layer);
   const provider = requested?.provider ?? layer["provider"] ?? null;
   const model = requested === null ? (layer["model"] ?? view.defaultModel) : requested.model;
-  if (provider !== null && model !== null) return { provider, model };
+  // A provider yian doesn't know has no connection either: the run's start refuses it.
+  if (provider !== null && model !== null) return { connection: startName(view, layer) ?? provider, model };
   if (requested === null || requested.connection !== null) return null;
   throw new YianRangeError(absentConnection(view, requested.name, { provider, isDefault: layer["connection"] === undefined }));
 }
 
-/**
- * How the connection `layer` requests of `env` and `store` is reached (`loginLabel`); null when they
- * can't be read.
- */
-function loginOf(layer: { provider?: string }, env: Env, store: ConnectionStore): string | null {
+/** The connection `name` of `env` and `store` now; null when it isn't there, or they can't be read. */
+function connectionOf(name: string, env: Env, store: ConnectionStore): NamedConnection | null {
   try {
-    return loginLabel(resolveRequested(connectionView(store, env), layer)?.connection ?? null);
+    return connectionView(store, env).byName(name);
   } catch (error) {
     if (error instanceof RangeError || error instanceof AuthError) return null;
     throw error;
@@ -505,8 +513,8 @@ function titled(titles: readonly string[]): PickChoice[] {
 interface ModelPickerOptions {
   /** The model the chat starts with when none is chosen. */
   readonly defaults: ModelChoice;
-  /** The models the logins offer, and the providers whose list couldn't be read. */
-  readonly choices: () => Promise<{ models: readonly ModelChoice[]; failed: readonly string[] }>;
+  /** The models the saved connections offer, and the connections whose list couldn't be read. */
+  readonly choices: () => Promise<{ models: readonly LoginModel[]; failed: readonly string[] }>;
   /** Print a note in the chat. */
   readonly note: (text: string) => Promise<void>;
   /** Ask the user to pick one of `choices` under `label`; `null` when cancelled. */
@@ -516,14 +524,14 @@ interface ModelPickerOptions {
     choices: readonly PickChoice[],
     initial?: number,
   ) => Promise<number | null>;
-  /** The flags' layer (`cliLayer`), whose connection a chosen model of its provider keeps. */
-  readonly layer: Readonly<Record<string, string>>;
   /** The chat's child runs, which start with the model chosen. */
   readonly runs: ChildFlows;
   /** The chat's view, whose banner and spinner name the model; `null` off a terminal. */
   readonly view: ChatView | null;
   /** The chat's own streams, under its view. */
   readonly plainIo: CliIo;
+  /** The chat's saved connections. */
+  readonly store: ConnectionStore;
   /** The sign-in's injected parts, as `yian connection add` takes them. */
   readonly auth: ChatDeps["auth"];
 }
@@ -544,46 +552,47 @@ class ModelPicker {
   }
 
   /**
-   * Pick the model of the next replies among the logins' (`choices`), or only `provider`'s, or
-   * among `given`, the current one first when it is among them; picking it again changes
-   * nothing.
+   * Pick the model of the next replies among the saved connections' (`choices`), or only those of
+   * `provider`, or among `given`, the current one first when it is among them; picking it again
+   * changes nothing.
    */
   async chooseModel(
     terminal: Terminal,
     provider: string | null = null,
-    given: readonly ModelChoice[] | null = null,
+    given: readonly LoginModel[] | null = null,
   ): Promise<ChatCommandOutcome> {
     const shown = this.current ?? this.options.defaults;
     const { models, failed } = given === null ? await this.options.choices() : { models: given, failed: [] };
-    for (const each of failed) {
-      if (provider !== null && each !== provider) continue;
-      await this.options.note(`(couldn't list the ${each} models; showing its saved one)\n`);
-    }
-    const same = (a: ModelChoice, b: ModelChoice) =>
-      a.provider === b.provider && a.model === b.model;
     const listed = models.filter((each) => provider === null || each.provider === provider);
-    const keeps = provider === null || shown.provider === provider;
-    const offered = keeps ? [shown, ...listed.filter((each) => !same(each, shown))] : listed;
-    if (offered.length === 0) {
+    const providers = new Map(listed.map((each) => [each.connection, each.provider]));
+    for (const each of failed) {
+      if (provider !== null && !providers.has(each)) continue;
+      await this.options.note(`(couldn't list the models of ${each}; showing its saved one)\n`);
+    }
+    const keeps = provider === null || providers.has(shown.connection);
+    const others = listed.filter((each) => choiceName(each) !== choiceName(shown));
+    const choices = [...(keeps ? [shown] : []), ...others].map((each): PickChoice => {
+      const title = `${choiceName(each)}${each === shown ? " (current)" : ""}`;
+      const detail = providers.get(each.connection);
+      return detail === undefined || detail === each.connection ? { title } : { title, detail };
+    });
+    if (choices.length === 0) {
       await this.options.note(`(no ${provider} models to choose from)\n`);
       return null;
     }
-    const titles = offered.map(
-      (each, i) => `${each.provider}/${each.model}${keeps && i === 0 ? " (current)" : ""}`,
-    );
-    const index = await this.options.pick(terminal, MODEL_LABEL, titled(titles));
-    if (index === null || (keeps && index === 0)) return null;
-    return this.choose({ provider: offered[index]!.provider, model: offered[index]!.model });
+    const index = await this.options.pick(terminal, MODEL_LABEL, choices);
+    const chosen = index === null ? undefined : others[keeps ? index - 1 : index];
+    return chosen === undefined ? null : this.choose(chosen);
   }
 
   /** Make `chosen` the model of the next replies once the run has the choice. */
-  choose(chosen: ModelChoice): ChatCommandOutcome {
+  choose({ connection, provider, model }: LoginModel): ChatCommandOutcome {
+    const chosen = { connection, model };
     // Taken once the run has the choice: a refused send changes nothing.
     const sent = () => {
       this.current = chosen;
-      // As the flow's agents merge it over the layer, so a run the chat starts is on the same connection.
-      this.options.runs.setLlmConfig(mergeLlmConfig({ ...chosen }, this.options.layer) as Record<string, string>);
-      const name = `${chosen.provider}/${chosen.model}`;
+      this.options.runs.setLlmConfig({ connection, provider, model });
+      const name = choiceName(chosen);
       this.options.view?.model(name);
       void this.options.note(`(model: ${sanitize(name)}, from the next reply)\n`).catch(() => {});
     };
@@ -603,6 +612,7 @@ class ModelPicker {
     stop: AbortSignal,
   ): Promise<ChatCommandOutcome> {
     const shown = this.current ?? this.options.defaults;
+    const current = connectionOf(shown.connection, this.options.plainIo.env, this.options.store)?.provider;
     const saved = savedLogins(this.options.plainIo);
     if (saved === null) await this.options.note("(couldn't read the saved logins)\n");
     // A key set in the environment, with no saved login, can serve the chat as it is.
@@ -616,9 +626,9 @@ class ModelPicker {
         : variable
           ? `key from ${variable}`
           : "not logged in";
-      return { title: name, detail: `${login}${name === shown.provider ? " (current)" : ""}` };
+      return { title: name, detail: `${login}${name === current ? " (current)" : ""}` };
     });
-    const at = Math.max(0, SUPPORTED_LLM_PROVIDERS.findIndex((name) => name === shown.provider));
+    const at = Math.max(0, SUPPORTED_LLM_PROVIDERS.findIndex((name) => name === current));
     const index = await this.options.pick(terminal, PROVIDER_LABEL, choices, at);
     if (index === null) return null;
     const provider = SUPPORTED_LLM_PROVIDERS[index]!;
@@ -635,11 +645,12 @@ class ModelPicker {
           await this.options.note(`(couldn't list the ${provider} models; the model is unchanged)\n`);
           return null;
         }
-        return this.chooseModel(terminal, provider, models.map((model) => ({ provider, model })));
+        const connection = `env:${variable}`;
+        return this.chooseModel(terminal, provider, models.map((model) => ({ connection, provider, model })));
       }
     }
     const model = await this.signInTo(provider, terminal, stop);
-    return model === null ? null : this.choose({ provider, model });
+    return model === null ? null : this.choose({ connection: provider, provider, model });
   }
 
   /** Sign in to `provider` (`signIn`), returning the model picked; null once it is cancelled. */
@@ -733,13 +744,13 @@ async function chatServers(env: Env, io: CliIo, checkSdk: () => Promise<void>): 
  * `~/.yian/mcp.json` in the tool set `mcp`, new ones for each call, which no one approves call by
  * call (`chatServers`). When stdin, stdout and stderr are a terminal
  * and `NO_COLOR` is unset (`richChat`), all of it is drawn through the chat's view (`ChatView`)
- * instead: a banner box naming the model, how it is reached, the folder and the focus; the reply
+ * instead: a banner box naming the model and its connection, the folder and the focus; the reply
  * streamed as Markdown; tool calls, the runs' reports and approvals as cards; a spinner on
  * `deps.ticker`; a framed prompt. A child granted skills gets them as
  * `yian run` reads them from the chat's folder.
  *
- * `/model` picks the model of the next replies among the current one and those the saved logins
- * offer (`loginModels`, or `deps.modelChoices`): a picker, or off the chat's view, a numbered list
+ * `/model` picks the model of the next replies, and its connection, among the current one and those the
+ * saved connections offer (`loginModels`, or `deps.modelChoices`): a picker, or off the chat's view, a numbered list
  * and a line for the number. The choice goes to the run as the user's action (`modelMessage`),
  * which the flow keeps in its state, so the log holds it; the children started after it get it
  * too, and the banner's and spinner's model follows it. `/resume` lists the folder's earlier chats
@@ -840,6 +851,13 @@ export async function chat(
   // `--connection`, `--provider` and `--model` win over the model an earlier chat chose.
   const seededModel = (from: SessionSeed | null): ModelChoice | null =>
     Object.keys(layer).length > 0 ? null : (from?.model ?? null);
+  /** The layer of the runs the chat starts on `choice`, null for the flags': with its provider, as `cliLayer`'s has. */
+  const layerOf = (choice: ModelChoice | null): Record<string, string> => {
+    if (choice === null) return layer;
+    // Without it, the run's start says that the connection isn't there.
+    const provider = connectionOf(choice.connection, env, connections)?.provider;
+    return { ...choice, ...(provider !== undefined && { provider }) };
+  };
   // On a terminal, everything the chat prints from here on goes through its view, which holds
   // nothing to release until a turn starts.
   const ticker = deps.ticker ?? realScheduler;
@@ -854,11 +872,11 @@ export async function chat(
   const focus = flowPath === undefined ? null : (inputs["flow"] as string);
   /** Print the banner naming `model`, the folder and the focus. */
   const banner = async (model: ModelChoice): Promise<void> => {
-    const name = `${model.provider}/${model.model}`;
+    const name = choiceName(model);
     if (view !== null) {
       const home = env("HOME");
       const cwd = homePath(reachedAs(root, env("PWD")), home, realHome(home));
-      const login = loginOf(model === defaults ? layer : model, env, connections);
+      const login = loginLabel(connectionOf(model.connection, env, connections));
       const info = { model: name, login, cwd, focus };
       const box = chatBanner(info, out.stderrStream, env);
       await out.stderr.write(`${box}${view.note(sanitize(hint))}`);
@@ -882,7 +900,7 @@ export async function chat(
   // Shared, so a server the chat has told of isn't told again for a flow it starts.
   const newLive = leftOutServers(configWarning(out));
   const scheduler = deps.scheduler ?? realScheduler;
-  const choices = deps.modelChoices ?? (() => loginModels(plainIo, deps.auth));
+  const choices = deps.modelChoices ?? (() => loginModels(connections, deps.auth));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.
   let typed: readonly Key[] = [];
 
@@ -912,7 +930,7 @@ export async function chat(
       logDir: runsDir,
       env,
       home: homeDir(env),
-      llmConfig: seeded === null ? layer : { ...seeded },
+      llmConfig: layerOf(seeded),
       // A test's models have their own connections.
       ...(deps.models ? { models: deps.models } : { connections }),
       scheduler,
@@ -973,13 +991,13 @@ export async function chat(
       pickOne(terminal, view === null, note, label, choices, { initial, width: titleCells(label) });
     const models = new ModelPicker(seeded, {
       defaults,
-      layer,
       choices,
       note,
       pick,
       runs,
       view,
       plainIo,
+      store: connections,
       auth: deps.auth,
     });
     /** Go on from `from`: its transcript and model are the run's, its children left are listed. */
@@ -989,7 +1007,7 @@ export async function chat(
       sessionInputs["model"] = current;
       sessionInputs["transcript"] = from.transcript;
       sessionInputs["title"] = from.title;
-      runs.setLlmConfig(current === null ? layer : { ...current });
+      runs.setLlmConfig(layerOf(current));
     };
     const start = async (terminal: Terminal): Promise<number | null> => {
       if (picking !== null) {

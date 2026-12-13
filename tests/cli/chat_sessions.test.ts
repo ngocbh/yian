@@ -27,7 +27,7 @@ import { advance, close, runFlow, runLogPath, send, withdraw } from "../../src/r
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { toolGroups } from "../../src/tools/registry.ts";
-import { NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply } from "../helpers/run_state_fixtures.ts";
+import { keyServing, NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply } from "../helpers/run_state_fixtures.ts";
 
 const TIMEOUT = 20_000;
 
@@ -97,7 +97,7 @@ async function chatRun(
     env: NO_ENV,
     tools: stubs(),
     skills: new Map([[SKILL.name, SKILL]]),
-    models: serving(model),
+    models: keyServing(model),
   };
   const log = runLogPath(runsDir, runId);
   const flow = await loadChatFlow(NO_ENV, folder);
@@ -123,7 +123,7 @@ async function chatRun(
 }
 
 test("a model message is the person's /model action, reads back as its choice, and no other message does", () => {
-  const choice = { provider: "openai", model: "gpt-5.5" };
+  const choice = { connection: "work", model: "gpt-5.5" };
   expect(modelMessage(choice, "Ada")).toEqual({
     role: "user",
     author: "Ada",
@@ -135,31 +135,32 @@ test("a model message is the person's /model action, reads back as its choice, a
   const { author: _, ...unsigned } = modelMessage(choice, "Ada");
   expect(chosenModel(unsigned, "Ada")).toBeNull();
   // A user's line isn't a choice, even one written as one, nor is a message authored yian.
-  expect(chosenModel(line('/model {"provider":"a","model":"b"}'), "Ada")).toBeNull();
-  expect(chosenModel({ ...line('/model {"provider":"a","model":"b"}'), author: "yian" }, "Ada")).toBeNull();
-  // Another action, or a /model action without both names, chooses nothing.
+  expect(chosenModel(line('/model {"connection":"a","model":"b"}'), "Ada")).toBeNull();
+  expect(chosenModel({ ...line('/model {"connection":"a","model":"b"}'), author: "yian" }, "Ada")).toBeNull();
+  // Another action, or a /model action without both a connection and a model, chooses nothing.
   const action = (part: Record<string, unknown>) => ({ role: "user", author: "Ada", parts: [{ type: "action", ...part }] });
   expect(chosenModel(action({ tool: "flows_message", arguments: choice }), "Ada")).toBeNull();
-  expect(chosenModel(action({ tool: "/model", arguments: { provider: "a" } }), "Ada")).toBeNull();
+  expect(chosenModel(action({ tool: "/model", arguments: { connection: "a" } }), "Ada")).toBeNull();
+  expect(chosenModel(action({ tool: "/model", arguments: { provider: "a", model: "b" } }), "Ada")).toBeNull();
   expect(chosenModel(action({ tool: "/model" }), "Ada")).toBeNull();
   // A name with a space or a newline goes through whole.
-  const odd = { provider: "vllm", model: "my model\nv2" };
+  const odd = { connection: "local", model: "my model\nv2" };
   expect(chosenModel(modelMessage(odd, "Ada"), "Ada")).toEqual(odd);
 });
 
 test(
   "the folder's chats are listed newest first, with their first line and model",
   async () => {
-    await chatRun("s1", root, ["first chat", modelMessage({ provider: "xai", model: "grok-4" }, "the user")]);
+    await chatRun("s1", root, ["first chat", modelMessage({ connection: "env:OPENAI_API_KEY", model: "gpt-5" }, "the user")]);
     await chatRun("s2", join(tmp), ["another folder"]);
     await chatRun("s3", root, [], { end: true });
     await chatRun("s4", root, ["second chat", "more"], { end: false });
     const sessions = chatSessions(runsDir, root);
     // A chat shows the model it chose, else the one its last reply used; only a choice carries.
-    const grok4 = { provider: "xai", model: "grok-4" };
+    const gpt = { connection: "env:OPENAI_API_KEY", model: "gpt-5" };
     expect(sessions.map((each) => [each.runId, each.firstLine, each.model, each.chosen])).toEqual([
-      ["s4", "second chat", { provider: "xai", model: "grok-4.3" }, null],
-      ["s1", "first chat", grok4, grok4],
+      ["s4", "second chat", { connection: "env:XAI_API_KEY", model: "grok-4.3" }, null],
+      ["s1", "first chat", gpt, gpt],
     ]);
     expect(chatSessions(runsDir, join(tmp, "nowhere"))).toEqual([]);
   },
@@ -253,13 +254,13 @@ test("a session's picker choice is its name, then when, its messages and model",
     firstLine: "fix my\nparser",
     title: "Fixing the parser",
     messages: 4,
-    model: { provider: "xai", model: "grok-4" },
+    model: { connection: "work", model: "grok-4" },
     chosen: null,
   };
   const now = Date.parse("2026-10-31T12:00:00.000Z");
   expect(sessionChoice(session, now)).toEqual({
     title: "Fixing the parser",
-    detail: "2h ago · 4 messages · xai/grok-4",
+    detail: "2h ago · 4 messages · work/grok-4",
     also: "fix my parser",
   });
   // Unnamed, its first line stands in; one message, and no model the log names.
@@ -275,11 +276,11 @@ test("a session's picker choice is its name, then when, its messages and model",
 test(
   "a seed holds a chat's transcript, from a finished one or one left waiting, and its model",
   async () => {
-    await chatRun("done", root, ["remember 7", modelMessage({ provider: "xai", model: "grok-4" }, "the user")]);
+    await chatRun("done", root, ["remember 7", modelMessage({ connection: "env:OPENAI_API_KEY", model: "gpt-5" }, "the user")]);
     await chatRun("left", root, ["remember 9"], { end: false });
     const [left, done] = chatSessions(runsDir, root);
     const finished = await sessionSeed(done!, runsDir, NO_ENV);
-    expect(finished.model).toEqual({ provider: "xai", model: "grok-4" });
+    expect(finished.model).toEqual({ connection: "env:OPENAI_API_KEY", model: "gpt-5" });
     expect(finished.transcript.summary).toBe("");
     // Turn by turn: an action no reply read joins the last turn, as a turn of its own would use
     // up one that compaction keeps.

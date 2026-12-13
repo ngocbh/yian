@@ -195,9 +195,11 @@ function reported(status: ChildStatus, label = "hello r1", heard: readonly Heard
 }
 
 describe("the banner's pieces", () => {
-  test("loginLabel names a subscription and a key that is there", () => {
-    expect(loginLabel({ method: "subscription" })).toBe("ChatGPT login");
-    expect(loginLabel({ method: "api_key" })).toBe("API key");
+  test("loginLabel says a connection's login, and its provider when its name doesn't", () => {
+    expect(loginLabel({ name: "openai", provider: "openai", method: "subscription" })).toBe("ChatGPT login");
+    expect(loginLabel({ name: "work", provider: "openai", method: "api_key" })).toBe("openai, API key");
+    expect(loginLabel({ name: "local", provider: "vllm", method: "none" })).toBe("vllm");
+    expect(loginLabel({ name: "vllm", provider: "vllm", method: "none" })).toBeNull();
     expect(loginLabel(null)).toBeNull();
   });
 
@@ -242,7 +244,7 @@ describe("yian chat on a terminal", () => {
       expect(shown.slice(0, 5)).toEqual([
         TOP,
         row("✻ yian chat"),
-        row("  model   xai/grok-4.3 (API key)"),
+        row("  model   env:XAI_API_KEY/grok-4.3 (xai, API key)"),
         row("  cwd     ~/proj"),
         BOTTOM,
       ]);
@@ -294,7 +296,7 @@ describe("yian chat on a terminal", () => {
       const { io, stdin, output, rows } = terminalIo({ noColor: true });
       const chatting = runChat(io, new AnsweringModel(() => textReply("hello")));
       await until(() => rows().some((line) => line.startsWith("> You:")));
-      expect(rows()[0]).toBe("yian chat · xai/grok-4.3");
+      expect(rows()[0]).toBe("yian chat · env:XAI_API_KEY/grok-4.3");
       stdin.write(`/exit${ENTER}`);
       expect(await chatting).toBe(0);
       expect(rows()).not.toContain(TOP);
@@ -379,7 +381,7 @@ describe("the chat's view", () => {
     const { view, rows } = viewOn();
     view.model("openai/gpt-5.5");
     view.turn(true);
-    expect(rows()).toEqual(["· Thinking… (0s · openai/gpt-5.5 · esc to interrupt)"]);
+    expect(rows()).toEqual(["· Thinking… (0s · esc to interrupt · openai/gpt-5.5)"]);
     view.model(null);
     expect(rows()).toEqual(["· Thinking… (0s · esc to interrupt)"]);
     view.turn(false);
@@ -1288,7 +1290,7 @@ describe("the input box while a reply runs", () => {
       stdin.write(`tell me a story${ENTER}`);
       await until(() => rows().includes("⏺ Once upon"));
       // The box is under the spinner, which names the model, ready for a line.
-      const spinner = "· Thinking… (0s · xai/grok-4.3 · esc to interrupt)";
+      const spinner = "· Thinking… (0s · esc to interrupt · env:XAI_API_KEY/grok-4.";
       expect(rows().slice(-5)).toEqual([spinner, TOP, row(">"), BOTTOM, HINT]);
       stdin.write("make it short");
       await until(() => rows().includes(row("> make it short")));
@@ -1404,7 +1406,7 @@ describe("the command menu", () => {
     "/ lists the chat's commands at the prompt, and Enter runs the highlighted one",
     async () => {
       const { io, stdin, rows } = terminalIo();
-      const offered = async () => ({ models: [{ provider: "xai", model: "grok-4" }], failed: [] });
+      const offered = async () => ({ models: [{ connection: "env:XAI_API_KEY", provider: "xai", model: "grok-4" }], failed: [] });
       const chatting = runChat(io, new GatedModel(), undefined, {
         ticker: manualClock(),
         modelChoices: offered,
@@ -1590,7 +1592,7 @@ describe("the input box after a line is entered while a reply runs", () => {
 });
 
 describe("a line queued in the input box while a reply runs", () => {
-  const SPINNER = "· Thinking… (0s · xai/grok-4.3 · esc to interrupt)";
+  const SPINNER = "· Thinking… (0s · esc to interrupt · env:XAI_API_KEY/grok-4.";
   /** Alt+Enter, as a terminal sends it: Enter merged with an Escape. */
   const ALT_ENTER = `${ESCAPE}${ENTER}`;
   const queuedRow = (text: string) => `  queued: ${text}`;
@@ -2976,7 +2978,7 @@ describe("/provider", () => {
       stdin.write(ENTER);
       await until(() => shownSince(from, "Model for the next replies"));
       stdin.write(DOWN + ENTER);
-      const chosen = "(model: deepseek/deepseek-reasoner, from the next reply)";
+      const chosen = "(model: env:DEEPSEEK_API_KEY/deepseek-reasoner, from the next reply)";
       await until(() => shownSince(from, chosen));
       expect(existsSync(authFile)).toBe(false);
       stdin.write(`hello${ENTER}`);
@@ -2992,8 +2994,8 @@ describe("/provider", () => {
       expect(readFileSync(authFile, "utf8")).toContain(key);
       stdin.write(`/exit${ENTER}`);
       expect(await chatting).toBe(0);
-      const built = access.configs.map((config) => `${config["provider"]}/${config["model"]}`);
-      expect(built).toEqual(["deepseek/deepseek-reasoner"]);
+      const built = access.configs.map((config) => `${config["connection"]}/${config["model"]}`);
+      expect(built).toEqual(["env:DEEPSEEK_API_KEY/deepseek-reasoner"]);
       for (const text of [output.text, readFileSync(log, "utf8")]) expect(text).not.toContain(key);
     },
     TIMEOUT,

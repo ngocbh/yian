@@ -650,7 +650,7 @@ description: Keep a chat history's text under a budget by folding older turns in
 
 typedefs:
   Compacted: {summary: str, history: list(list(Message))}   # history: one list of messages per turn
-  Model: {provider: str, model: str}
+  Model: {connection: str, model: str}
 
 input:
   summary: !str
@@ -708,7 +708,7 @@ defs:
         kind: agent
         input: {transcript: "${transcript.output}"}
         llm_config:
-          provider: ${input.model?.provider}
+          connection: ${input.model?.connection}
           model: ${input.model?.model}
         output: !str
         system_prompt: |-

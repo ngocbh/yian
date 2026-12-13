@@ -1838,38 +1838,38 @@ export async function providers(command: ParsedArgs, io: CliIo): Promise<number>
   return 0;
 }
 
-/** A model a saved login offers, as `loginModels` lists it. */
+/** A model a connection offers, by the connection's name. */
 export interface LoginModel {
+  readonly connection: string;
   readonly provider: string;
   readonly model: string;
 }
 
 /**
- * The models the saved logins of `io.env`'s store offer, for `yian chat`'s `/model`: for each login a
- * run uses (each provider's default), in the store's order, its saved model, then the others its
- * listing gives (an openai subscription's, or its own endpoint's). A login whose listing fails, or
- * that has none (azure), offers its saved model only, and `failed` names its provider. Each listing
- * gets `timeout` seconds, and the answer to a token refresh is awaited past it (`listConnectionModels`).
+ * The models the saved connections of `store` offer, for `yian chat`'s `/model`: for each one this yian can
+ * run, in the store's order, its saved model, then the others its listing gives (an openai subscription's, or
+ * its own endpoint's). One whose listing fails, or that has none (azure), offers its saved model only, and
+ * `failed` names it when its listing failed. Each listing gets `timeout` seconds, and the answer to a token
+ * refresh is awaited past it (`listConnectionModels`).
  */
 export async function loginModels(
-  io: CliIo,
+  store: ConnectionStore,
   deps: AuthDeps = {},
-  timeout: number = current().modelListTimeoutSeconds,
+  { timeout = current().modelListTimeoutSeconds }: { timeout?: number } = {},
 ): Promise<{ models: LoginModel[]; failed: string[] }> {
-  const store = new ConnectionStore(null, { env: io.env });
   const failed: string[] = [];
   const lists = await Promise.all(
-    defaultConnections(store.read()).map(async ({ name, provider, method, model: saved }) => {
+    store.list().filter(isUsableConnection).map(async ({ name, provider, method, model: saved }) => {
       let listed: readonly string[] = [];
       try {
         listed = (await listConnectionModels(store, name, { ...deps, timeout })) ?? [];
         if (provider === "openai" && method === "api_key") listed = textModels(listed);
       } catch (error) {
         if (!(error instanceof ModelListError || error instanceof AuthError)) throw error;
-        failed.push(provider);
+        failed.push(name);
       }
       const names = [saved, ...listed.filter((model) => model !== saved)];
-      return names.map((model) => ({ provider, model }));
+      return names.map((model) => ({ connection: name, provider, model }));
     }),
   );
   return { models: lists.flat(), failed };

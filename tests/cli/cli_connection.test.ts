@@ -5497,9 +5497,8 @@ describe("loginModels", () => {
       if (provider === "ollama") throw new ModelListError("refused", { status: 500 });
       return ["claude-other", "claude-test"];
     };
-    const { io } = fakeIo({ env: setup.env });
-    const result = await loginModels(io, { ...setup.deps, listModels: listing });
-    expect(result.models.map((each) => `${each.provider}/${each.model}`)).toEqual([
+    const result = await loginModels(setup.store, { ...setup.deps, listModels: listing });
+    expect(result.models.map((each) => `${each.connection}/${each.model}`)).toEqual([
       "anthropic/claude-test",
       "anthropic/claude-other",
       "azure/gpt-azure",
@@ -5525,14 +5524,15 @@ describe("loginModels", () => {
       timeouts.push(options.timeout);
       return provider === "openai" ? ["gpt-image-1", "gpt-other", "text-embedding-3-small"] : ["grok-image"];
     };
-    const { io } = fakeIo({ env: setup.env });
-    const result = await loginModels(io, { ...setup.deps, listModels: listing }, 3);
+    const result = await loginModels(setup.store, { ...setup.deps, listModels: listing }, { timeout: 3 });
     expect(result.models.map((each) => each.model)).toEqual(["gpt-test", "gpt-other", "grok", "grok-image"]);
     expect(timeouts).toEqual([3, 3]);
   });
 
   test("each key is listed only at its own endpoint, whatever the environment says", async () => {
     const setup = setupAuth();
+    const elsewhere = new Map([["OPENAI_BASE_URL", "https://other.example/v1"], ["ANTHROPIC_BASE_URL", "https://other.example"]]);
+    const store = new ConnectionStore(setup.path, { env: (name) => elsewhere.get(name) });
     const [openai, anthropic] = ["https://gw.example.com/v1", "https://gw.example.com"];
     await seedLogin(setup.path, { provider: "openai", key: "private-gw", model: "gw-model", endpoint: openai });
     await seedLogin(setup.path, { provider: "anthropic", key: "private-gw2", model: "claude-x", endpoint: anthropic });
@@ -5541,9 +5541,7 @@ describe("loginModels", () => {
       listed.push([provider, options.apiKey, options.baseUrl]);
       return ["gpt-other"];
     };
-    const elsewhere = { OPENAI_BASE_URL: "https://other.example/v1", ANTHROPIC_BASE_URL: "https://other.example" };
-    const { io } = fakeIo({ env: { ...setup.env, ...elsewhere } });
-    expect((await loginModels(io, { ...setup.deps, listModels: listing })).failed).toEqual([]);
+    expect((await loginModels(store, { ...setup.deps, listModels: listing })).failed).toEqual([]);
     expect(listed).toHaveLength(2);
     expect(listed).toContainEqual(["openai", "private-gw", openai]);
     expect(listed).toContainEqual(["anthropic", "private-gw2", anthropic]);
@@ -5564,14 +5562,13 @@ describe("loginModels", () => {
       listed.push(options);
       return [];
     };
-    const { io } = fakeIo({ env: setup.env });
-    await loginModels(io, { ...setup.deps, listModels: listing });
+    await loginModels(setup.store, { ...setup.deps, listModels: listing });
     expect(listed).toMatchObject([
       { apiKey: "private-key", organization: "org-1", project: "proj-1", headers: { "X-G": "private-gw" } },
     ]);
   });
 
-  test("only the logins a run uses are listed: each provider's default, if this yian can run it", async () => {
+  test("every saved connection this yian can run is listed on its own key, each model under its name", async () => {
     const setup = setupAuth();
     await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
     const credentials = new ApiKeyCredentials("private-work");
@@ -5584,12 +5581,17 @@ describe("loginModels", () => {
     const listed: unknown[] = [];
     const listing = async (provider: unknown, options: ListModelsOptions = {}) => {
       listed.push([provider, options.apiKey]);
-      return [];
+      if (options.apiKey === "private-work") throw new ModelListError("refused", { status: 500 });
+      return ["claude-other"];
     };
-    const { io } = fakeIo({ env: setup.env });
-    const result = await loginModels(io, { ...setup.deps, listModels: listing });
-    expect(result).toEqual({ models: [{ provider: "anthropic", model: "claude-test" }], failed: [] });
-    expect(listed).toEqual([["anthropic", "private-key"]]);
+    const deps = { ...setup.deps, listModels: listing };
+    const own = ["claude-test", "claude-other"].map((model) => ({ connection: "anthropic", provider: "anthropic", model }));
+    const work = { connection: "work", provider: "anthropic", model: "claude-work" };
+    expect(await loginModels(setup.store, deps)).toEqual({ models: [...own, work], failed: ["work"] });
+    expect(listed).toEqual([
+      ["anthropic", "private-key"],
+      ["anthropic", "private-work"],
+    ]);
   });
 });
 

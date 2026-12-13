@@ -385,19 +385,32 @@ test("a cut-off call whose arguments the tool's validator then refuses fails wit
   expect(calls).toBe(0);
 });
 
-test("a stop while a cut-off call's arguments are checked is the stop, not a refusal", async () => {
+test("a stop or a host fault while a cut-off call's arguments are checked is itself, not a refusal", async () => {
   const stop = new AbortController();
   const reason = new Error("stopped");
-  const flaky = new FunctionTool({
-    name: "flaky",
-    description: "Stop the run as its arguments are checked.",
-    parametersJsonSchema: { type: "object", properties: {} },
-    parametersValidator: { "~standard": { version: 1, vendor: "test", validate: (value) => (stop.abort(reason), { value }) } },
-    execute: () => "never called",
-  });
-  const node = new ToolNode("call", { toolId: "flaky", retries: 0 });
-  const steps = new NodeSteps(2, [], () => 0);
-  expect(await rejected(node.run({}, { tools: new ToolSet({ flaky }), signal: stop.signal, steps }))).toBe(reason);
+  const fault = new CapabilityFault(new Error("fault"));
+  const checks: [unknown, AbortSignal | undefined, (value: unknown) => { value: unknown }][] = [
+    [reason, stop.signal, (value) => (stop.abort(reason), { value })],
+    [
+      fault,
+      undefined,
+      () => {
+        throw fault;
+      },
+    ],
+  ];
+  for (const [thrown, signal, validate] of checks) {
+    const flaky = new FunctionTool({
+      name: "flaky",
+      description: "End the run as its arguments are checked.",
+      parametersJsonSchema: { type: "object", properties: {} },
+      parametersValidator: { "~standard": { version: 1, vendor: "test", validate } },
+      execute: () => "never called",
+    });
+    const node = new ToolNode("call", { toolId: "flaky", retries: 0 });
+    const steps = new NodeSteps(2, [], () => 0);
+    expect(await rejected(node.run({}, { tools: new ToolSet({ flaky }), signal, steps }))).toBe(thrown);
+  }
 });
 
 test("a permanent error on the first attempt fails unchanged", async () => {

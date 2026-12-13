@@ -4180,6 +4180,23 @@ describe("connection rename", () => {
     expect(readFileSync(path, "utf8")).toBe(before);
   });
 
+  test("a login an earlier yian saved under a name like a key is listed, and checked once it has another", async () => {
+    const c = adding();
+    await c.store.add("work", { provider: "openai", credentials: new ApiKeyCredentials("private-key"), model: "m1" });
+    writeFileSync(c.path, readFileSync(c.path, "utf8").replaceAll('"work"', '"sk-team"'), { mode: 0o600 });
+    const call = (...argv: string[]) => connection(argv, fakeIo({ env: c.env }), c.deps);
+    expect((await call("list")).out).toContain("  sk-team: openai, api_key, model m1");
+    expect(await call("check", "sk-team")).toEqual({
+      code: 1,
+      out: "",
+      err: "This connection's name looks like an API key, and run logs show names; give it another with `yian connection rename`\n",
+    });
+    expect(c.fake.listings).toEqual([]);
+    c.fake.models = ["m1"];
+    expect((await call("rename", "sk-team", "team")).code).toBe(0);
+    expect((await call("check", "team")).code).toBe(0);
+  });
+
   test("an extra argument, which may be a pasted key, is refused without being shown", async () => {
     const { call } = await threeConnections();
     const result = await call("rename", "work", "old", PASTED);

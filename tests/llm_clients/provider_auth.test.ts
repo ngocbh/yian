@@ -43,6 +43,7 @@ import {
   type RefreshWait,
   waitForRefreshes,
 } from "../../src/llm_clients/auth/store.ts";
+import { resolveModelConfig } from "../../src/llm_clients/connection.ts";
 import { checkConnectionName, checkRequestedName } from "../../src/llm_clients/connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { type FileLock, lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
@@ -1097,6 +1098,51 @@ describe("ConnectionStore", () => {
     // A connection saved before its name was also a key keeps it, and can be saved again.
     const own = new ConnectionStore(file, { env: (name) => (name === "VLLM_API_KEY" ? "work-gateway" : undefined) });
     expect((await own.add("work-gateway", keyed("sk-2"))).keyChanged).toBe(true);
+  });
+
+  /** Write a store whose only connection is `name`, saved with `key`, as an earlier yian let `add` save it. */
+  function saveAs(name: string, key: string): void {
+    const entry = { id: ID_A, provider: "openai", method: "api_key", endpoint: "https://api.openai.com/v1", model: "m" };
+    const connections = { [name]: { ...entry, credentials: { api_key: key } } };
+    fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const text = JSON.stringify({ version: 2, connections, default: name, provider_defaults: { openai: name } });
+    fs.writeFileSync(file, text, { mode: 0o600 });
+  }
+
+  test("a connection saved under a name like a key can be listed, checked and renamed, but no run uses it", async () => {
+    saveAs("sk-team", "private-key");
+    const store = new ConnectionStore(file);
+    expect(store.read()).toMatchObject({ default: "sk-team", connections: [{ name: "sk-team", id: ID_A }] });
+    expect(store.require("sk-team").id).toBe(ID_A);
+    expect((await store.credentials(ID_A, { name: "sk-team" })).credentials).toEqual(new ApiKeyCredentials("private-key"));
+    expect((await store.setDefault("sk-team", { providerOnly: true })).name).toBe("sk-team");
+    for (const layers of [{}, { provider: "openai" }]) {
+      const error = thrown(() => resolveModelConfig(layers, { store, env: () => undefined }));
+      expect([error instanceof RangeError, error.message]).toEqual([
+        true,
+        "The default connection's name looks like an API key, and run logs show names; give it another with `yian " +
+          "connection rename`",
+      ]);
+    }
+    const error = await rejected(store.add("sk-other", openaiKey()));
+    expect(error.message).toBe("A connection name can't look like an API key; pick a short name of your own");
+    expect(await store.rename("sk-team", "team")).toMatchObject({ name: "team", id: ID_A });
+    expect(resolveModelConfig({}, { store, env: () => undefined })).toMatchObject({ connection: "team" });
+    saveAs("sk-team", "private-key");
+    expect((await store.remove("sk-team")).connection.id).toBe(ID_A);
+  });
+
+  test("a name that is or holds a saved key makes the file unreadable, as every list would show the key", () => {
+    for (const name of ["private-key", "my-private-key"]) {
+      saveAs(name, "private-key");
+      const error = thrown(() => new ConnectionStore(file).read());
+      expect(error).toBeInstanceOf(StorageError);
+      expect(error.message).toStartWith(`Credential storage at ${file} has a login whose name is or holds an API key saved there`);
+      expect(error.message).not.toContain("private-key");
+    }
+    // A local server's dummy key is part of many names.
+    saveAs("local", "local");
+    expect(new ConnectionStore(file).list().map(({ name }) => name)).toEqual(["local"]);
   });
 
   test("setDefault sets the provider's default, and the store's unless providerOnly", async () => {

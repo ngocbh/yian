@@ -70,7 +70,14 @@ import {
   validateBaseUrl,
   validateEndpoint,
 } from "./config.ts";
-import { checkRequestedName, keyNameError, showsKey, validateHeaderName, validateOrganization } from "./connection_settings.ts";
+import {
+  checkRequestedName,
+  keyNameError,
+  renameText,
+  showsKey,
+  validateHeaderName,
+  validateOrganization,
+} from "./connection_settings.ts";
 import {
   defaultEndpoint,
   OLLAMA_ENDPOINT,
@@ -289,7 +296,7 @@ export function connectionForm(value: unknown): Connection {
 }
 
 /** Whether `name` is one a run can request (`checkRequestedName`). */
-function isRequestedName(name: unknown): name is string {
+export function isRequestedName(name: unknown): name is string {
   try {
     checkRequestedName(name);
     return true;
@@ -1143,13 +1150,15 @@ export interface RequestedConnection {
  * `provider`, that provider's default in `view` (`providerDefault`); else the overall default
  * (`overallDefault`). `null` when none applies.
  *
- * @throws {RangeError} `layers.connection` isn't a name a run can request (never echoed), or
+ * @throws {RangeError} `layers.connection` or the default isn't a name a run can request (never echoed), or
  *   `YIAN_DEFAULT_CONNECTION` is invalid.
  */
 function requestedName(view: ConnectionView, layers: { connection?: string | null; provider?: string | null }): string | null {
   const { connection = null, provider = null } = layers;
   if (connection !== null) return checkRequestedName(connection);
-  return provider === null ? view.overallDefault() : view.providerDefault(provider);
+  const name = provider === null ? view.overallDefault() : view.providerDefault(provider);
+  if (name === null || isRequestedName(name)) return name;
+  throw new YianRangeError(renameText("The default connection"));
 }
 
 /**

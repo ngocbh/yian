@@ -176,16 +176,28 @@ export function showsKey(name: string, key: string): boolean {
 }
 
 /**
- * Return `name` if it can name a saved connection: 1 to 32 lowercase letters, digits and hyphens,
- * starting and ending with a letter or digit, and not shaped like an API key, since names show in
- * logs. Throws `RangeError` otherwise, never echoing the name; one starting with `env:`, the
- * environment's key connections, gets its own message.
+ * Return `name` if it can name a new connection or be requested: the name of a saved one
+ * (`checkSavedName`), and not shaped like an API key, since names show in logs. Throws `RangeError`
+ * otherwise, never echoing the name.
  */
 export function checkConnectionName(name: unknown): string {
-  if (typeof name === "string" && CONNECTION_NAME.test(name)) {
-    if (!KEY_SHAPED.test(name)) return name;
-    throw keyNameError();
-  }
+  if (KEY_SHAPED.test(checkSavedName(name))) throw keyNameError();
+  return name as string;
+}
+
+/** Say why no run uses `subject`, a saved connection whose name `checkConnectionName` refuses, and what helps. */
+export function renameText(subject: string): string {
+  return `${subject}'s name looks like an API key, and run logs show names; give it another with \`yian connection rename\``;
+}
+
+/**
+ * Return `name` if a saved connection can have it: 1 to 32 lowercase letters, digits and hyphens,
+ * starting and ending with a letter or digit. An earlier yian also saved names shaped like an API key,
+ * so those can still be read, listed, renamed and removed. Throws `RangeError` otherwise, never echoing
+ * the name; one starting with `env:`, the environment's key connections, gets its own message.
+ */
+export function checkSavedName(name: unknown): string {
+  if (typeof name === "string" && CONNECTION_NAME.test(name)) return name;
   if (typeof name === "string" && name.startsWith("env:")) {
     throw new YianRangeError("Connection names starting with env: are reserved for environment keys");
   }

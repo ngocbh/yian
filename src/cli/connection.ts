@@ -61,6 +61,7 @@ import {
 import {
   checkConnectionName,
   keyNameError,
+  renameText,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -71,6 +72,7 @@ import {
   type ConnectionView,
   defaultsView,
   embeddingModel,
+  isRequestedName,
   envConnections,
   keyedEndpoint,
   keylessEndpoint,
@@ -1628,6 +1630,7 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
   return guarded(io, deps, guard, async ({ signal, ...ctx }) => {
     const store = commandStore(o, { signal, ...ctx });
     const connection = store.require(name);
+    if (!isRequestedName(name)) throw new AuthError(renameText("This connection"));
     const { id, provider } = connection;
     const model = (o["model"] as string | undefined) ?? connection.model;
     if (model === "") throw new AuthError("--model needs a model name");

@@ -26,7 +26,7 @@ import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } 
 import { envKeys } from "../api_key_env.ts";
 import {
   checkConnectionName,
-  checkRequestedName,
+  checkSavedName,
   keyNameError,
   SHORTEST_KEY,
   showsKey,
@@ -781,9 +781,18 @@ function versionOne(path: string): StorageError {
   );
 }
 
+/** Return the error for a store at `path` that shows an API key in a name, which an earlier yian could save. */
+function keyInName(path: string): StorageError {
+  return new StorageError(
+    `${named("file", path)} has a login whose name is or holds an API key saved there, so every list would show ` +
+      `the key; give the login another name in the file, or ${signInAgain(path)}`,
+    { damaged: true },
+  );
+}
+
 /**
- * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store, and
- * another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated
+ * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store,
+ * `keyInName(path)` for one with a key in a name (`namesShowKeys`), and another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated
  * id, or a default that names no connection or one of another provider.
  */
 function parseStore(text: string, path: string): SavedConnections {
@@ -840,6 +849,7 @@ function parseStore(text: string, path: string): SavedConnections {
     saved.providerDefaults.set(provider, name);
   }
   saved.defaultEmbedding = embedding ?? null;
+  if (namesShowKeys(saved)) throw keyInName(path);
   return saved;
 }
 
@@ -932,10 +942,15 @@ function sameRefreshToken(a: OAuthCredentials, b: OAuthCredentials): boolean {
   return timingSafeEqual(digest(a.refreshToken), digest(b.refreshToken));
 }
 
-/** Return `name` if it can name a saved connection; throw `checkConnectionName`'s refusal as an `AuthError`. */
-function savedName(name: unknown): string {
+/** Return `name` if a connection can be saved as it; throw `checkConnectionName`'s refusal as an `AuthError`. */
+const newName = (name: unknown) => checkedName(name, checkConnectionName);
+
+/** Return `name` if a saved connection can have it; throw `checkSavedName`'s refusal as an `AuthError`. */
+const savedName = (name: unknown) => checkedName(name, checkSavedName);
+
+function checkedName(name: unknown, check: (name: unknown) => string): string {
   try {
-    return checkConnectionName(name);
+    return check(name);
   } catch (error) {
     if (error instanceof RangeError) throw new AuthError(error.message);
     throw error;
@@ -1078,7 +1093,7 @@ export interface StoreState {
  * a leading `~/` expanded from `HOME` (or the account's home directory) and made absolute. The
  * store is POSIX-only. Reads take no lock and create nothing. Each edit holds the `<path>.lock`
  * file lock only for its read-modify-write, and first removes the temporaries that crashed writes
- * left. A version 1 file is refused, never migrated; `delete` removes it. Names are
+ * left. A version 1 file is refused, never migrated; `delete` removes it. New names are
  * `checkConnectionName`'s, so the environment's `env:` connections are never saved. Throws
  * `RangeError` if a timing option is out of range.
  */
@@ -1127,7 +1142,7 @@ export class ConnectionStore {
   #found(saved: SavedConnections, name: string): Entry {
     const entry = saved.entries.get(name);
     if (entry !== undefined) return entry;
-    this.#checkNotKey(saved, name);
+    this.#checkNotKey(saved, newName(name));
     const at = this.#isDefault ? "" : ` --auth-file ${shellQuote(this.path)}`;
     throw new AuthError(`There is no connection '${name}'; run \`yian connection list${at}\` to list them`);
   }
@@ -1210,7 +1225,7 @@ export class ConnectionStore {
     checkCredentialClass(credentials);
     const method = credentials === null ? "none" : credentials.method;
     const settings = {
-      name: savedName(name),
+      name: newName(name),
       provider,
       method,
       endpoint: fields.endpoint ?? defaultEndpoint(provider, method),
@@ -1278,7 +1293,7 @@ export class ConnectionStore {
     }
     const { as = name, makeDefault } = options;
     savedName(name);
-    savedName(as);
+    newName(as);
     const source = other.#file;
     const signals = [this.#file.signal, source.signal].filter((signal) => signal !== undefined);
     const signal = AbortSignal.any(signals);
@@ -1330,7 +1345,7 @@ export class ConnectionStore {
    */
   async rename(from: string, to: string): Promise<SavedConnection> {
     savedName(from);
-    savedName(to);
+    newName(to);
     return this.#edit((saved) => {
       const [connection, credentials] = this.#found(saved, from);
       if (from === to) throw new AuthError(`The connection '${to}' already has that name`);
@@ -1414,11 +1429,11 @@ export class ConnectionStore {
    *   `options.name` now names another connection, else `provider.connection_missing`.
    * @throws AuthError A token expired without a `refresh`, the refresh is refused, or storage
    *   fails (`StorageError`).
-   * @throws {RangeError} `options.name` isn't a name a run can request.
+   * @throws {RangeError} `options.name` isn't a name a saved connection can have.
    */
   async credentials(id: string, options: CredentialsOptions): Promise<StoredConnection> {
     const { name, refresh } = options;
-    checkRequestedName(name);
+    checkSavedName(name);
     const signal = options.signal ?? this.#file.signal;
     const scheduler = options.scheduler ?? this.#file.scheduler;
     signal?.throwIfAborted();

@@ -7,8 +7,8 @@ import { isRecord } from "../../typesys/index.ts";
 import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
 import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
 import {
-  checkConnectionName,
   checkRequestedName,
+  checkSavedName,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -386,7 +386,7 @@ export class SavedConnection {
       throw new AuthError("Invalid connection");
     }
     try {
-      this.name = checkConnectionName(fields.name);
+      this.name = checkSavedName(fields.name);
       // The endpoint shows in `read()` and the log, so it carries no userinfo, query or fragment.
       this.endpoint = validateEndpoint(endpoint, { plainHttp: method === "none" });
       // A subscription's tokens are ChatGPT's, so they never go anywhere else.

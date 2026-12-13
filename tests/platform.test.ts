@@ -35,6 +35,7 @@ import {
   readRegularFile,
   redirectDetail,
   resolvedPath,
+  retryBusy,
   runtime,
   safeFetch,
   type Scheduler,
@@ -806,6 +807,60 @@ describe("waitForLock", () => {
     const error = await rejection(waitForLock(file, { private: true, scheduler }));
     expect((error as FileLockError).reason).toBe("not-private");
     expect(scheduler.sleeps).toBe(0);
+  });
+});
+
+describe("retryBusy", () => {
+  /** `lockFile` on the test's file, counting its calls. */
+  function counted(): { take: () => FileLock; tries: number } {
+    const counter = { tries: 0, take: () => ((counter.tries += 1), lockFile(file)) };
+    return counter;
+  }
+
+  test("a lock let go of meanwhile is taken", async () => {
+    const holder = hold(file);
+    const { take } = counted();
+    // After the first try, whose busy wait blocks this thread, so it fires between two tries.
+    setTimeout(() => holder.release(), 0);
+    held.push(await retryBusy(take));
+    expect(isLocked(file)).toBe(true);
+  });
+
+  test("a lock that stays held fails with its busy error after four tries, within a second", async () => {
+    hold(file);
+    const counter = counted();
+    const started = performance.now();
+    const error = await rejection(retryBusy(counter.take));
+    expect([(error as FileLockError).reason, (error as FileLockError).path]).toEqual(["busy", file]);
+    expect(counter.tries).toBe(4);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  test("an error over a busy lock's is tried again and thrown as it is; any other fails at once", async () => {
+    const over = new Error("the log is locked", { cause: new FileLockError(file, "busy", "is locked") });
+    for (const [error, tries] of [[over, 4], [new FileLockError(file, "unsafe", "is a folder"), 1], [new Error("no"), 1]] as const) {
+      let tried = 0;
+      const take = () => {
+        tried += 1;
+        throw error;
+      };
+      expect(await rejection(retryBusy(take))).toBe(error);
+      expect(tried).toBe(tries);
+    }
+  });
+
+  test("an abort between two tries rejects with its reason at once, and takes nothing", async () => {
+    const holder = hold(file);
+    const counter = counted();
+    const controller = new AbortController();
+    const reason = new Error("stop");
+    setTimeout(() => {
+      holder.release();
+      controller.abort(reason);
+    }, 0);
+    expect(await rejection(retryBusy(counter.take, controller.signal))).toBe(reason);
+    expect(counter.tries).toBe(1);
+    expect(isLocked(file)).toBe(false);
   });
 });
 
@@ -1602,7 +1657,7 @@ describe("the lock across processes", () => {
       let busy = 0;
       for (let i = 0; i < 2000; i++) {
         try {
-          lockFile(file).release();
+          (await retryBusy(() => lockFile(file))).release();
         } catch (error) {
           if (!(error instanceof FileLockError) || error.reason !== "busy") throw error;
           busy += 1;

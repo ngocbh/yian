@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -165,6 +165,150 @@ test("advance while another writer holds the lock is RunBusyError with the lock 
   } finally {
     holder.release();
   }
+});
+
+/**
+ * Make `call` while another holder has the lock of `log`, which lets go once `call` found it busy
+ * `busy` times; return `call`'s outcome and how many times it tried the lock. `between` runs once, as
+ * the holder lets go, or after the first busy try when the holder never does (`Infinity`).
+ */
+async function whileHeld(
+  log: string,
+  busy: number,
+  call: () => Promise<unknown>,
+  between: () => void = () => {},
+): Promise<{ outcome: unknown; tries: number }> {
+  const holder = lockFile(`${join(realpathSync(dirname(log)), basename(log))}.lock`);
+  let tries = 0;
+  const { create, resume } = JsonlRunLog;
+  const tried = <A extends unknown[]>(real: (...args: A) => JsonlRunLog) =>
+    (...args: A): JsonlRunLog => {
+      tries += 1;
+      try {
+        return Reflect.apply(real, JsonlRunLog, args);
+      } finally {
+        if (tries === busy) holder.release();
+        if (tries === (busy === Infinity ? 1 : busy)) between();
+      }
+    };
+  const spies = [
+    spyOn(JsonlRunLog, "create").mockImplementation(tried(create)),
+    spyOn(JsonlRunLog, "resume").mockImplementation(tried(resume)),
+  ];
+  try {
+    const outcome = await call().catch((error: unknown) => error);
+    return { outcome, tries };
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+    if (tries < busy) holder.release();
+  }
+}
+
+test("a host call that finds the lock held for a moment, as by another process's probe, tries again and lands", async () => {
+  const { log, flow } = await waitingChat();
+  expect(await whileHeld(log, 1, () => send(log, "m", "hi", { env, flow }))).toEqual({ outcome: expect.any(Number), tries: 2 });
+  expect(await whileHeld(log, 3, () => close(log, "m", { env, flow }))).toEqual({ outcome: expect.any(Number), tries: 4 });
+  const advanced = await whileHeld(log, 2, () => advance({ log, flow, env }));
+  expect([(advanced.outcome as { output: unknown }).output, advanced.tries]).toEqual([{ events: ["hi"], closed: true }, 3]);
+  const other = await waitingChat();
+  expect(await whileHeld(other.log, 1, () => cancel(other.log, { env, flow }))).toEqual({ outcome: [], tries: 2 });
+  const started = freshLog();
+  const run = await whileHeld(started, 3, () => runFlow(chatFlow(), {}, { log: started, env }));
+  expect([(run.outcome as { status: string }).status, run.tries]).toEqual(["waiting", 4]);
+});
+
+test("a lock that stays held is reported after four tries, within a second, and leaves nothing behind", async () => {
+  const { log, flow } = await waitingChat();
+  const before = readFileSync(log);
+  const fresh = freshLog();
+  for (const [at, call] of [
+    [log, () => send(log, "m", "hi", { env, flow })],
+    [log, () => cancel(log, { env, flow })],
+    [log, () => advance({ log, flow, env })],
+    [fresh, () => runFlow(flow, {}, { log: fresh, env })],
+  ] as const) {
+    const started = performance.now();
+    const { outcome, tries } = await whileHeld(at, Infinity, call);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect([(outcome as Error).message, tries]).toEqual([`run log ${at} is locked by another writer (is the run still active?)`, 4]);
+    expect([(outcome as Error).cause instanceof FileLockError, outcome instanceof RunBusyError]).toEqual([true, at === log]);
+  }
+  expect(readFileSync(log).equals(before)).toBe(true);
+  // So the run can be started at its path once the lock is free.
+  expect(existsSync(fresh)).toBe(false);
+  expect((await runFlow(flow, {}, { log: fresh, env })).status).toBe("waiting");
+});
+
+test("an abort ends a run call's wait for the lock at once, even as the lock is let go", async () => {
+  const { log, flow } = await waitingChat();
+  const before = readFileSync(log);
+  const fresh = freshLog();
+  for (const busy of [1, Infinity]) {
+    for (const [at, call] of [
+      [log, (signal: AbortSignal) => advance({ log, flow, env, signal })],
+      [fresh, (signal: AbortSignal) => runFlow(flow, {}, { log: fresh, env, signal })],
+    ] as const) {
+      const stop = new AbortController();
+      const reason = new Error("stop");
+      expect(await whileHeld(at, busy, () => call(stop.signal), () => stop.abort(reason))).toEqual({ outcome: reason, tries: 1 });
+    }
+  }
+  expect(readFileSync(log).equals(before)).toBe(true);
+  expect(existsSync(fresh)).toBe(false);
+});
+
+test("a call this process makes while another waits for the lock goes after it", async () => {
+  const { log, flow } = await waitingChat();
+  let sent: Promise<number> = Promise.resolve(-1);
+  const first = await whileHeld(log, 2, () => {
+    const a = send(log, "m", "a", { env, flow });
+    sent = send(log, "m", "b", { env, flow });
+    return a;
+  });
+  expect(first.outcome).toEqual(expect.any(Number));
+  expect(await sent).toBe((first.outcome as number) + 1);
+});
+
+test("a send made as a run's log is created goes to the run, not to its lock", async () => {
+  const log = freshLog();
+  const { create } = JsonlRunLog;
+  let sent: Promise<unknown> = Promise.resolve(null);
+  const spy = spyOn(JsonlRunLog, "create").mockImplementation((...args) => {
+    const created = Reflect.apply(create, JsonlRunLog, args);
+    queueMicrotask(() => void (sent = send(log, "m", "hi", { env, flow }).catch((error: unknown) => error)));
+    return created;
+  });
+  const opens = spyOn(JsonlRunLog, "resume");
+  const flow = chatFlow();
+  try {
+    const result = await runFlow(flow, {}, { log, env });
+    expect(await sent).toEqual(expect.any(Number));
+    // Even a send that waits for the lock would land once the run returns, so it must not have opened the log.
+    expect(opens).not.toHaveBeenCalled();
+    const output = result.status === "waiting" ? (await advance({ log, flow, env })).output : result.output;
+    expect(output).toEqual({ events: ["hi"], closed: false });
+  } finally {
+    spy.mockRestore();
+    opens.mockRestore();
+  }
+});
+
+test("a codeRoot is checked again on a log that was replaced while a host call waited for the lock", async () => {
+  const { dir, flow } = await codeTakeFlow(true);
+  const { flow: other } = await codeTakeFlow(true);
+  const [log, replacement] = [freshLog(), freshLog()];
+  for (const [at, each] of [[log, flow], [replacement, other]] as const) {
+    expect((await runFlow(each, {}, { log: at, env })).status).toBe("waiting");
+  }
+  const bytes = readFileSync(replacement);
+  const { outcome } = await whileHeld(
+    log,
+    1,
+    () => send(log, "m", "hi", { env, codeRoot: join(dir, "..") }),
+    () => renameSync(replacement, log),
+  );
+  expect((outcome as Error).message).toContain("isn't the run's code root");
+  expect(readFileSync(log).equals(bytes)).toBe(true);
 });
 
 test("send and advance on a log whose lock file holds foreign data throw FileLockError naming it", async () => {

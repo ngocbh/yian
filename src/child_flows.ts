@@ -2419,7 +2419,7 @@ async function sendToOwner(
         }
         break;
       }
-      return { seq: await send(log, inbox, message, { ...delivery, ...sent }), reason: null };
+      return { seq: await send(log, inbox, message, { ...delivery, ...sent, tryOnce: true }), reason: null };
     } catch (error) {
       if (error instanceof DeliveryRefused) return { reason: error.reason, error };
       if (!(error instanceof RunBusyError)) return { reason: "failed", error };

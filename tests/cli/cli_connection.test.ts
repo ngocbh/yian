@@ -4452,14 +4452,19 @@ describe("a store yian connection can't change or read", () => {
   });
 });
 
-describe("a command a message offers works as printed, and puts right what the message is about", () => {
-  /** Someone at a terminal: takes an API key over a subscription, and names a model. */
-  const person: NonNullable<AuthDeps["terminal"]> = {
-    askText: async () => "m1",
-    askChoice: async (_, choices) => choices.find((each) => each === "api_key") ?? choices[0]!,
-    close: () => {},
-  };
+/** Someone at a terminal: takes an API key over a subscription, and names a model. */
+const person: NonNullable<AuthDeps["terminal"]> = {
+  askText: async () => "m1",
+  askChoice: async (_, choices) => choices.find((each) => each === "api_key") ?? choices[0]!,
+  close: () => {},
+};
 
+/** The words of each `yian connection` command `message` offers, without `yian`. */
+function offeredIn(message: string): string[][] {
+  return [...message.matchAll(/`yian (connection [^`]+)`/g)].map((match) => shellWords(match[1]!));
+}
+
+describe("a command a message offers works as printed, and puts right what the message is about", () => {
   /** An empty store, and an environment with every provider's key and Azure's settings. */
   function offering() {
     const azure = { AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com", OPENAI_API_VERSION: "2024-10-21" };
@@ -4471,10 +4476,10 @@ describe("a command a message offers works as printed, and puts right what the m
       c.store.add(name, { provider, credentials: new ApiKeyCredentials("private-saved"), model: "m1" });
     /** Run each `yian connection` command `message` offers, its placeholders replaced by what `fill` holds for them. */
     const follow = async (message: string, fill: Record<string, string> = {}) => {
-      const offered = [...message.matchAll(/`yian (connection [^`]+)`/g)].map((match) => match[1]!);
+      const offered = offeredIn(message);
       expect(offered).not.toEqual([]);
       for (const command of offered) {
-        const words = shellWords(command).map((word) => fill[word] ?? word);
+        const words = command.map((word) => fill[word] ?? word);
         expect([words, await call(...words.slice(1))]).toEqual([words, { code: 0, out: expect.any(String), err: "" }]);
       }
     };
@@ -4743,12 +4748,21 @@ describe("what yian connection says runs use", () => {
             history.push(argv);
             try {
               const fix = check(out, argv, c.path, c.env);
-              if (fix === undefined) continue;
-              // The command offered is all it takes.
+              // On a copy of the store, so what it offers doesn't change the sequence.
               const trial = { ...c.env, YIAN_AUTH_FILE: join(tmp, "trial", "auth.json") };
               mkdirSync(dirname(trial.YIAN_AUTH_FILE), { recursive: true, mode: 0o700 });
-              writeFileSync(trial.YIAN_AUTH_FILE, readFileSync(c.path), { mode: 0o600 });
-              expect(await connection(fix.split(" "), fakeIo({ env: trial }), c.deps)).toMatchObject({ code: 0 });
+              const { connections } = new ConnectionStore(c.path).read();
+              // A saved connection for `<name>`: one of the same provider, when there is one.
+              const same = connections.find((each) => each.provider === PROVIDERS[name as Name]) ?? connections[0];
+              const fill: Record<string, string | undefined> = { NAME: "new", "<name>": same?.name };
+              for (const words of offeredIn(out)) {
+                writeFileSync(trial.YIAN_AUTH_FILE, readFileSync(c.path), { mode: 0o600 });
+                const command = words.slice(1).map((word) => fill[word] ?? word);
+                const done = await connection(command, fakeIo({ env: trial }), { ...c.deps, terminal: person });
+                expect([command, done.code, done.err]).toEqual([command, 0, ""]);
+              }
+              if (fix === undefined) continue;
+              // The command offered is all it takes.
               const after = truth(trial.YIAN_AUTH_FILE, trial)!;
               const chosen = fix.split(" ")[1]!;
               expect(after.on(PROVIDERS[chosen as Name])).toBe(chosen);

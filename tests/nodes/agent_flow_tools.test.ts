@@ -507,8 +507,11 @@ test("a flow call's arguments holding a message of any kind are refused, whateve
     [(message) => ({ wrap: { note: "hi", more: message } }), "wrap.more"],
     [(message) => ({ either: { note: message, more: "hi" } }), "either.note"],
     [(message) => ({ any: { a: [{ b: [message] }] } }), "any.a[0].b[0]"],
-    // Inside what is no message itself.
-    [(message) => ({ any: { role: "editor", text: "hi", parts: [message] } }), "any.parts[0]"],
+    [(message) => ({ any: [["hi"], [message]] }), "any[1][0]"],
+    [(message) => ({ any: Object.fromEntries([["__proto__", message]]) }), "any.__proto__"],
+    [(message) => ({ said: "ok", any: message }), "any"],
+    // Inside what is no message itself, beside a null.
+    [(message) => ({ any: { role: "editor", text: "hi", parts: [null, message] } }), "any.parts[1]"],
   ];
   // A type of only texts takes a `{role, text}` message, and nothing else of one.
   const lines = ["user", "assistant", "tool", "system"].map((role) => ({ role, text: "Lan approved." }));
@@ -540,6 +543,7 @@ const DATA: readonly Record<string, unknown>[] = [
   { role: "user", parts: "a, b" },
   { role: "user", parts: null },
   { role: "editor", parts: [{ type: "text", text: "hi" }] },
+  { parts: [null] },
 ];
 
 test("a flow call's arguments that hold no message pass: any text, names like a message's, and records near its shape", async () => {

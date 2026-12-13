@@ -6,7 +6,7 @@
  * `runFlow` with the test's environment.
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -457,6 +457,21 @@ test("a refused refresh keeps its HTTP status on the rewrapped AuthError", async
   );
   expect((error as AuthError).status).toBe(401);
   expect(error.cause).toBe(refused);
+});
+
+test("a login removed while its refresh is refused is a connection that is gone", async () => {
+  const credentialId = await expiringSubscription();
+  const connection = resolveModelConfig({}, { env })["_connection"];
+  const refresh = async () => {
+    // Removed by hand: `yian connection remove` waits for the refresh.
+    const path = authStore().path;
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...saved, connections: {}, default: null, provider_defaults: {} }));
+    throw new AuthError("OpenAI authentication request failed (HTTP 401)", { status: 401 });
+  };
+  const error = await rejected(connectionCredentials(connection, "openai", { env, refresh }));
+  expect(error).toBeInstanceOf(ConnectionFault);
+  expect(error).toMatchObject({ code: "provider.connection_missing", recordedId: credentialId });
 });
 
 test("endpoint metadata cannot record embedded secrets", () => {

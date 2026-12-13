@@ -250,8 +250,9 @@ that names another resource is refused, so a flow can't send your key elsewhere.
 
 **Local models.** Ollama takes no key and is called at `OLLAMA_BASE_URL` (default
 `http://localhost:11434`). vLLM is called at `VLLM_BASE_URL` (default `http://localhost:8000/v1`)
-and needs `VLLM_API_KEY` only when its server was started with a key. A saved login keeps the address
-it was saved with.
+and needs `VLLM_API_KEY` only when its server was started with a key. Beside that key, `VLLM_BASE_URL`
+must use `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. For a server that takes no key,
+leave the key unset. A saved login keeps the address it was saved with.
 
 ## ChatGPT subscription
 

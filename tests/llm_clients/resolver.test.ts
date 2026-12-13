@@ -454,7 +454,9 @@ const CASES: Case[] = [
     expect: {
       error: ConnectionFault,
       code: "provider.connection_changed",
-      message: "OPENAI_BASE_URL changed since this run started; set it back to resume this run, or start a new run",
+      message:
+        "OPENAI_BASE_URL isn't the endpoint this run started with; set it to https://api.openai.com/v1 to resume this " +
+        "run, or start a new run",
     },
   })),
   {
@@ -718,7 +720,7 @@ const CASES: Case[] = [
     config: VLLM,
     env: { VLLM_API_KEY: ENV_KEY, VLLM_BASE_URL: "http://gpu-box:8000/v1" },
     golden: "openai_chat/vllm_plain",
-    expect: refusedVariable("VLLM_API_KEY", plainHttp("VLLM_BASE_URL")),
+    expect: refusedVariable("VLLM_API_KEY", `${plainHttp("VLLM_BASE_URL")}. If the server takes no key, unset VLLM_API_KEY instead`),
   },
   {
     name: "vllm VLLM_BASE_URL plain http to another host, keyless",

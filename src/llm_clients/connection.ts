@@ -42,6 +42,7 @@ import {
   apiKeyEnvNames,
   ENV_CONNECTION_VARIABLES,
   type EnvConnectionVariable,
+  OPTIONAL_API_KEY_PROVIDERS,
   PROVIDER_BASE_URL_ENV,
 } from "./api_key_env.ts";
 import {
@@ -65,7 +66,6 @@ import {
   type StoredConnection,
 } from "./auth/store.ts";
 import {
-  azureResourceEndpoint,
   credentialFieldError,
   credentialFieldValues,
   isProvider,
@@ -297,7 +297,7 @@ function attach(snapshot: ConnectionSnapshot, config: AgentConfig): void {
     const baseUrl = config["base_url"];
     if (baseUrl === undefined || baseUrl === null) {
       config["base_url"] = connection.endpoint;
-    } else if (azureResourceEndpoint(baseUrl as string) !== azureResourceEndpoint(connection.endpoint as string)) {
+    } else if (!sameEndpoint("azure", baseUrl as string, connection.endpoint as string)) {
       // The saved key belongs to its own resource; another one reads AZURE_OPENAI_API_KEY as before.
       connection = structuredClone(ENVIRONMENT_CONNECTION);
     }
@@ -825,7 +825,7 @@ export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LL
     validated.baseUrl !== null &&
     connection.source === "store" &&
     // `validateConnection` requires a saved Azure login to record its endpoint as a string.
-    azureResourceEndpoint(validated.baseUrl) !== azureResourceEndpoint(connection.endpoint as string)
+    !sameEndpoint("azure", validated.baseUrl, connection.endpoint as string)
   ) {
     // The saved key belongs to one resource; never send it to another.
     throw new YianRangeError("llm_config.base_url names another Azure resource than its saved login");
@@ -1133,21 +1133,29 @@ export async function connectionCredentials(
  * neither. An old record (`legacy_environment`) holds no key's identity.
  */
 function checkOpenaiEnvironment(connection: Connection, access: ConnectionAccess): void {
+  // `validateConnection` requires an OpenAI connection's endpoint.
   const { credential_id: recordedId, endpoint } = connection;
   const { apiKey } = access.credentials as ApiKeyCredentials;
-  const called = (url: string) => calledEndpoint({ provider: "openai", endpoint: url });
-  let variable: string;
-  if (recordedId !== null && keyIdentity(apiKey) !== recordedId) variable = "OPENAI_API_KEY";
-  // `validateConnection` requires an OpenAI connection's endpoint.
-  else if (called(endpoint!) !== called(access.endpoint)) variable = "OPENAI_BASE_URL";
-  else return;
+  let changed: string;
+  if (recordedId !== null && keyIdentity(apiKey) !== recordedId) {
+    changed = "OPENAI_API_KEY changed since this run started; set it back";
+  } else if (!sameEndpoint("openai", endpoint!, access.endpoint)) {
+    // Named, as the variable may have been unset then.
+    changed = `OPENAI_BASE_URL isn't the endpoint this run started with; set it to ${endpoint}`;
+  } else return;
   throw new ConnectionFault({
     code: "provider.connection_changed",
     connection: "env:OPENAI_API_KEY",
     provider: "openai",
     recordedId,
-    message: `${variable} changed since this run started; set it back to resume this run, or start a new run`,
+    message: `${changed} to resume this run, or start a new run`,
   });
+}
+
+/** Whether `provider`'s calls reach one endpoint at both URLs, however each is spelled (`calledEndpoint`). */
+function sameEndpoint(provider: string, one: string, other: string): boolean {
+  const called = (endpoint: string) => calledEndpoint({ provider, endpoint });
+  return called(one) === called(other);
 }
 
 /**
@@ -1195,13 +1203,23 @@ export function environmentAccess(provider: string, env: Env = processEnv): Conn
     return { credentials, endpoint: keyedEndpoint(provider, env), ...(method === "ad_token" && { adToken: true }) };
   } catch (error) {
     if (!(error instanceof RangeError || error instanceof AuthError)) throw error;
-    throw fault(variable, refusal(`env:${variable}`, error));
+    throw fault(variable, refusal(used, env, error));
   }
 }
 
-/** Why the environment connection `name` is refused, its variables set but unusable for `error`'s reason. */
-function refusal(name: string, error: Error): string {
-  return `The environment connection ${name} can't be used: ${error.message}`;
+/**
+ * Why the environment connection of `variable` is refused, its variables set but unusable for `error`'s
+ * reason. When only its optional key is in the way, as beside plain http, it says to unset it.
+ */
+function refusal({ variable, provider }: EnvConnectionVariable, env: Env, error: Error): string {
+  const refused = `The environment connection env:${variable} can't be used: ${error.message}`;
+  if (!OPTIONAL_API_KEY_PROVIDERS.has(provider)) return refused;
+  try {
+    keylessEndpoint(provider, env);
+  } catch {
+    return refused;
+  }
+  return `${refused}. If the server takes no key, unset ${variable} instead`;
 }
 
 /**
@@ -1221,8 +1239,7 @@ export function checkAzureResource(config: LLMConfig, connection: Connection | n
  * belongs to the resource at `endpoint`; `null` when it can.
  */
 export function otherAzureResource(baseUrl: string | null, endpoint: string): string | null {
-  const called = (url: string) => calledEndpoint({ provider: "azure", endpoint: url });
-  if (baseUrl === null || called(baseUrl) === called(endpoint)) return null;
+  if (baseUrl === null || sameEndpoint("azure", baseUrl, endpoint)) return null;
   return (
     "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT, which the environment's key " +
     "belongs to; set both to one resource, or save a connection for it with `yian connection add`"
@@ -1489,7 +1506,8 @@ export function envConnections(env: Env = processEnv): EnvConnections {
   // Providers with a key set, whose keyless server connection then goes.
   const keyed = new Set<string>();
   const seen = new Set<string>();
-  for (const { variable, provider, method } of ENV_CONNECTION_VARIABLES) {
+  for (const each of ENV_CONNECTION_VARIABLES) {
+    const { variable, provider, method } = each;
     const name = `env:${variable}`;
     // Refused rather than one read overwriting another.
     if (seen.has(name)) throw new Error(`Two environment connections are read from ${variable}`);
@@ -1505,7 +1523,7 @@ export function envConnections(env: Env = processEnv): EnvConnections {
       connections.set(name, Object.freeze({ name, id, provider, method, endpoint, ...fields }));
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      refused.set(name, refusal(name, error));
+      refused.set(name, refusal(each, env, error));
     }
   }
   return { connections, refused };

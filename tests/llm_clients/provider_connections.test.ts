@@ -801,10 +801,13 @@ test("bind azure endpoint rules", async () => {
   expect(bound["base_url"]).toBe("https://r.openai.azure.com/");
   expect(bound["_connection"]).toEqual(store);
 
-  const same = { provider: "azure", model: "dep", base_url: "https://r.openai.azure.com/openai/v1/" };
-  bound = snapshot.bind({ z: same })["z"]!;
-  expect(bound["base_url"]).toBe("https://r.openai.azure.com/openai/v1/");
-  expect(bound["_connection"]).toEqual(store);
+  for (const base_url of ["https://r.openai.azure.com/openai/v1/", "https://R.openai.azure.com:443"]) {
+    const same = { provider: "azure", model: "dep", base_url };
+    bound = snapshot.bind({ z: same })["z"]!;
+    expect(bound["base_url"]).toBe(base_url);
+    expect(bound["_connection"]).toEqual(store);
+    expect(splitModelConfig(bound)[1]).toEqual(store as unknown as Connection);
+  }
 
   const other = { provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" };
   bound = snapshot.bind({ z: other })["z"]!;
@@ -1312,16 +1315,18 @@ test("azure saved login reaches client", async () => {
   vars.set("AZURE_OPENAI_ENDPOINT", "https://other.openai.azure.com");
   const { requests, send } = recorder();
   await ask({ provider: "azure" }, send);
+  await ask({ provider: "azure", model: "dep", base_url: "https://R.openai.azure.com:443/openai/v1" }, send);
   await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
   const path = "openai/deployments/dep/chat/completions?api-version=2025-03-01-preview";
   expect(requests.map(({ url, headers }) => [url, headers.get("api-key")])).toEqual([
+    [`https://r.openai.azure.com/${path}`, "az-key"],
     [`https://r.openai.azure.com/${path}`, "az-key"],
     [`https://other.openai.azure.com/${path}`, "az-env-key"],
   ]);
   // Neither key goes to a third one.
   const third = ask({ provider: "azure", model: "dep", base_url: "https://third.openai.azure.com/" }, send);
   expect((await faultOf(third)).message).toStartWith("llm_config.base_url names another Azure resource");
-  expect(requests).toHaveLength(2);
+  expect(requests).toHaveLength(3);
 });
 
 test("saved OpenAI settings reach the client", async () => {
@@ -1578,7 +1583,7 @@ describe("environment connections", () => {
     const plain = "must use https; http is allowed only for localhost, 127.0.0.1, and ::1";
     expect([...refused]).toEqual([
       ["env:GOOGLE_API_KEY", `The environment connection env:GOOGLE_API_KEY can't be used: GOOGLE_GEMINI_BASE_URL ${plain}`],
-      ["env:VLLM_API_KEY", `The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL ${plain}`],
+      ["env:VLLM_API_KEY", `The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL ${plain}. If the server takes no key, unset VLLM_API_KEY instead`],
     ]);
     // A key's endpoint never carries credentials, a query or a fragment, and the refusal never echoes it.
     const hidden = ["https://user:do-not-echo@gw.example/v1", "https://gw.example/v1?do-not-echo", "https://gw.example/#do-not-echo"];
@@ -1822,8 +1827,11 @@ describe("connection views", () => {
     const error = rangeError(() => resolveRequested(view, { provider: "vllm" }));
     expect(error.message).toBe(
       "The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL must use https; http is allowed only " +
-        "for localhost, 127.0.0.1, and ::1",
+        "for localhost, 127.0.0.1, and ::1. If the server takes no key, unset VLLM_API_KEY instead",
     );
+    // A URL a server without a key couldn't have either gets its reason alone.
+    const broken = envConnections(envOf({ VLLM_API_KEY: "v", VLLM_BASE_URL: "http://u:p@lan-box:8000/v1" })).refused;
+    expect(broken.get("env:VLLM_API_KEY")).toEndWith("without credentials, query, or fragment");
     expect(resolved(view, { connection: "work" })?.[1]).toBe("work");
     expect(connectionView(store, envOf({ VLLM_API_KEY: "v", VLLM_BASE_URL: "http://lan-box:8000/v1" }), { allow: ["work"] })
       .byName("env:VLLM_API_KEY")).toBeNull();

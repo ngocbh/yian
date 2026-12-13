@@ -31,6 +31,7 @@ import {
   responsesText,
   type Sent,
   toolReply,
+  withFetch,
 } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
@@ -171,6 +172,11 @@ test("a run never resumes on another connection: one saved since for another end
   };
   expect(await resumed(({ env }) => seedLogin(env, { ...login, endpoint: "https://gw.example" }))).toBe(changed);
 
+  // By hand, the file can give the recorded id to another provider's login, whose record reads the same.
+  const rewritten = ({ auth }: { auth: string }) =>
+    writeFileSync(auth, readFileSync(auth, "utf8").replaceAll("anthropic", "xai"));
+  expect(await resumed(rewritten)).toBe(changed);
+
   // An older yian recorded its login's id, which no connection has.
   const older = ({ path }: { path: string }) => {
     const text = readFileSync(path, "utf8");
@@ -185,6 +191,18 @@ test("a run never resumes on another connection: one saved since for another end
     writeFileSync(at.auth, JSON.stringify(versionOne));
   });
   expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian connection remove --all");
+});
+
+test("a run on a saved Azure login needs no AZURE_OPENAI_ENDPOINT", async () => {
+  const { env, path } = fresh({ OPENAI_API_VERSION: "2024-10-21" });
+  await seedLogin(env, { provider: "azure", key: "saved-key", model: "dep", endpoint: "https://r.openai.azure.com/" });
+  await withFetch(answers("ok"), async (requests) => {
+    const result = await runFlow(await flowOf(env, "azure", "dep"), {}, { log: path, env });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(requests.map(({ url, headers }) => [new URL(url).host, headers.get("api-key")])).toEqual([
+      ["r.openai.azure.com", "saved-key"],
+    ]);
+  });
 });
 
 test("environment connection never switches to a later login", async () => {

@@ -603,7 +603,7 @@ they are, except as the rules below say), and an empty payload is left out.
 |---|---|---|
 | `run_started` | null | `num_workers`, `defaults`, `effective_llm_by_static_path`, `call_time_llm`, `gated` |
 | `run_resumed` | null | `retry_node_ids`, `num_workers`, `closed_calls`, `gated` |
-| `run_stopped` | null | `reason` (the reason's kind), `node_ids` |
+| `run_stopped` | null | `reason` (the reason's kind), `node_ids`, `connection` (a connection fault's) |
 | `node_waiting` | `node_id` | `call_ids`, `waits`, `steer_inbox` |
 | `node_woken` | `node_id` | `timed_out` |
 | `run_waiting` | null | `node_ids` |
@@ -674,14 +674,10 @@ For example:
 - Failures: `node_failed.failure`, `node_routed.terminal_failure` and `run_failed.failure` are in
   failure form. Nothing else is removed, and values the flow produced or received are never
   rewritten, except by placeholders.
-- An agent's LLM config (each value of `run_started.effective_llm_by_static_path` and of
-  `run_started.call_time_llm.agents`, and the config of an `effective_llm_config` step) keeps its
-  `llm_config` fields (keys not starting with `_`), and `_connection` cut to `method`, `source` and
-  `endpoint` (key hashes and store paths are dropped); any other `_` key is dropped.
-- `call_time_llm` keeps only `agents`: its `selection` is dropped, because its fields are
-  internal and its effect is recorded in each call-time agent's `effective_llm_config` step.
+- An AGENT's `llm_config` step shows the connection it bound as its config's `_connection`, whole; one
+  that bound none (every case without `host.connections`) leaves the null out.
 - A step shows its `n` and every field as written, its `kind` included: a TOOL's
-  `tool_attempt`, a call-time agent's `llm_config`, an AGENT's `model_call` and `tool_result`
+  `tool_attempt`, an AGENT's `llm_config`, `model_call` and `tool_result`
   (`closed: skipped` for a call a host interrupt skipped, `closed: crashed` for one a resume
   closed because its run was cut off before its result, `closed: refused` for one the hook
   refused, and the hook's `note` on an allowed call's first record), its `pending` step (`held`,
@@ -777,8 +773,11 @@ a background built-in (`background_list`, `background_wait`, `background_cancel`
 call, the script it took from (`host.tools` or `host.human`) may keep one entry, since what the call took
 stays taken; its agent's `host.models` script may run out, since the agent reads the closer and
 may make a model call more; and the agent's later scripted requests are compared with that call's
-result read as the closer (`content` the closer text, `is_error: true`). A filled secret in the
-uncut run's log or in a resumed log fails the sweep too, as does a memory's folder.
+result read as the closer (`content` the closer text, `is_error: true`). An agent cut off after its
+start's `llm_config` step records another, so the resume numbers its later steps, and the call ids
+that hold them, one higher: the sweep gives the resume its scripts in its own ids, and compares it in
+the uncut run's. One cut off before that step called nothing, so a released call still runs once. A
+filled secret in the uncut run's log or in a resumed log fails the sweep too, as does a memory's folder.
 
 A cut detaches the cut run's background calls (`disposeBackground`), as a dead process would:
 they stop, and their handles stay open in the log. A hold the host took stays, as the host would

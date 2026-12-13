@@ -34,6 +34,7 @@ export type {
 export {
   ApiKeyCredentials,
   AuthError,
+  ConnectionFault,
   ConnectionStore,
   HttpResponse,
   isStorageError,

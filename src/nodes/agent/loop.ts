@@ -118,6 +118,7 @@ import {
   AgentLoopError,
   type AgentRunContext,
   AgentSteps,
+  calledConnection,
   checkStopped,
   type HoldFields,
   interruptRequested,
@@ -245,6 +246,7 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
       return scrubCallCredentials(error, ctx.llmConfig, { ...connectionsOption(connections), env, sent: sentCredentials(ctx) });
     },
     ctx.nodeId,
+    calledConnection(ctx.llmConfig),
   );
   const retry = { scheduler: ctx.scheduler, random: ctx.random };
   const messages = [system, ...ctx.messages];

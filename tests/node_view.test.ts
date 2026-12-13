@@ -627,7 +627,7 @@ output: \${read.output}
   expect(view.missing).toContain(result.failure!.message);
 });
 
-test("an agent reads without its provider's key, a call-time one too, and so does a run recorded with its host's key", async () => {
+test("an agent reads without its provider's key, a call-time one too", async () => {
   for (const config of ["", "\n    llm_config: {model: \"${pick.output}\"}"]) {
     const model = new ScriptedModel([textReply("ok")], { provider: "openai", model: "gpt-x" });
     const { log, result } = await run(
@@ -656,15 +656,6 @@ output: \${chat.output}
     const view = await nodeView(log, "chat", 1, { env });
     expect(values(view, "inputs")).toEqual([["question", "str", "why?"]]);
     expect(view.outputs.map(({ name, value }) => [name, value])[0]).toEqual(["output", "ok"]);
-
-    // As a run whose host passed its key was recorded: its configs marked, with no connection.
-    const recorded = readFileSync(log, "utf8");
-    const marked = recorded
-      .replace(/"_connection":\{[^}]*\}/g, '"_host_key":true')
-      .replace('"host":null', '"host":{"provider":"openai"}');
-    expect(marked).not.toBe(recorded);
-    writeFileSync(log, marked);
-    expect(await nodeView(log, "chat", 1, { env })).toEqual(view);
   }
 });
 

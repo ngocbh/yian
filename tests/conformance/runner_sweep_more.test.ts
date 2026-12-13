@@ -215,8 +215,8 @@ expect:
 `;
 
   test("a case whose items all wait for the run is swept; one with an `after` or `down` item isn't", () => {
-    expect(sweepable(sweepCase(HELD("[{release: r1/agent/1/0}]"))[0])).toBe(true);
-    const live = HELD("[{release: r1/agent/1/0, after: {node: agent, model_call: 1}}]");
+    expect(sweepable(sweepCase(HELD("[{release: r1/agent/2/0}]"))[0])).toBe(true);
+    const live = HELD("[{release: r1/agent/2/0, after: {node: agent, model_call: 1}}]");
     expect(sweepable(sweepCase(live)[0])).toBe(false);
     // `down` is a `resume` case's, which no sweep takes; the item alone keeps a run case out too.
     const [down] = sweepCase(HELD("[]"));
@@ -225,27 +225,27 @@ expect:
   });
 
   test("a hold released while the run waits is swept: a cut runs the call at most once, and once when before its wake", async () => {
-    const [case_, ctx] = sweepCase(HELD("[{release: r1/agent/1/0, note: ok}]"));
+    const [case_, ctx] = sweepCase(HELD("[{release: r1/agent/2/0, note: ok}]"));
     const cuts: string[] = [];
     await crashSweep(case_, ctx, { beforeResume: (log) => cuts.push(log) });
-    // 23 records; the 4 cuts inside the run start are refused instead of resumed.
-    expect(cuts).toHaveLength(18);
+    // 25 records; the 4 cuts inside the run start are refused instead of resumed.
+    expect(cuts).toHaveLength(20);
   }, SWEEP);
 
   test("fails a resume that runs a released call again after its first evaluation", async () => {
-    const [case_, ctx] = sweepCase(HELD("[{release: r1/agent/1/0}]"));
-    // Cut after the wake (record 14), the cut ran the call; without the wake, the resume runs it again.
+    const [case_, ctx] = sweepCase(HELD("[{release: r1/agent/2/0}]"));
+    // Cut once the wake bound its connection (record 16), the cut ran the call; without the wake, the resume runs it again.
     const unwake = (log: string) => {
       const lines = readFileSync(log, "utf8").split("\n");
-      if (lines.at(-2)?.includes('"kind":"node_woken"')) writeFileSync(log, [...lines.slice(0, -2), ""].join("\n"));
+      if (lines.at(-3)?.includes('"kind":"node_woken"')) writeFileSync(log, [...lines.slice(0, -3), ""].join("\n"));
     };
     await expect(crashSweep(case_, ctx, { beforeResume: unwake })).rejects.toThrow(
-      "`save` ran call r1/agent/1/0 2 times across the cut and the resume (crash sweep, cut after record 14)",
+      "`save` ran call r1/agent/2/0 2 times across the cut and the resume (crash sweep, cut after record 16)",
     );
   }, SWEEP);
 
   // `HELD`, with `send` held beside `save`, now resumable, and both released on one wait.
-  const PAIR = HELD("[{release: r1/agent/1/0, hold: true}, {release: r1/agent/1/1}]")
+  const PAIR = HELD("[{release: r1/agent/2/0, hold: true}, {release: r1/agent/2/1}]")
     .replace("tools: [save]", "tools: [save, send]")
     .replace(
       "results: [{return: saved}]}",
@@ -262,30 +262,30 @@ expect:
     const record = { at: records.at(-1).at, kind: "node_step", payload: { n, node_id: "agent", step }, run_id: "r1", schema: SCHEMA_VERSION, seq: records.length };
     writeFileSync(log, `${[...records, record].map((each) => JSON.stringify(each)).join("\n")}\n`);
   };
-  /** The last record of the log at `log`, as its JSON. */
-  const lastRecord = (log: string) => JSON.parse(readFileSync(log, "utf8").trimEnd().split("\n").at(-1)!);
+  /** The record at `at`, by default the last, of the log at `log`, as its JSON. */
+  const recordAt = (log: string, at = -1) => JSON.parse(readFileSync(log, "utf8").trimEnd().split("\n").at(at)!);
 
   test("fails a resume that skips a resumable call the cut cut off, rather than sending it again", async () => {
     const [case_, ctx] = sweepCase(PAIR);
-    // Cut after the wake that started both released calls (record 16), the resume finds `save` skipped.
+    // Cut once the wake that started both released calls bound its connection (record 18), the resume finds `save` skipped.
     const skipSave = (log: string) => {
-      if (lastRecord(log).kind !== "node_woken") return;
+      if (recordAt(log, -2).kind !== "node_woken") return;
       const output = "Not run: interrupted by the user.";
       appendStep(log, { call_id: "c1", closed: "skipped", is_error: true, kind: "tool_result", output, started_at: null });
     };
     await expect(crashSweep(case_, ctx, { beforeResume: skipSave })).rejects.toThrow(
-      "the resume didn't send `save` call r1/agent/1/0 again, which the cut cut off (crash sweep, cut after record 16)",
+      "the resume didn't send `save` call r1/agent/2/0 again, which the cut cut off (crash sweep, cut after record 18)",
     );
   }, SWEEP);
 
   test("fails a resume that ends with an item it didn't skip undelivered, when its course is the uncut run's", async () => {
-    const [case_, ctx] = sweepCase(HELD("[{release: r1/agent/1/0}]"));
+    const [case_, ctx] = sweepCase(HELD("[{release: r1/agent/2/0}]"));
     // Released behind the sweep's back, the resume runs the call and ends before the release item.
     const release = (log: string) => {
-      if (lastRecord(log).payload?.step?.held === true) appendStep(log, { call_id: "r1/agent/1/0", kind: "released" });
+      if (recordAt(log).payload?.step?.held === true) appendStep(log, { call_id: "r1/agent/2/0", kind: "released" });
     };
     await expect(crashSweep(case_, ctx, { beforeResume: release })).rejects.toThrow(
-      "the resume ended with 1 `host.sends` item undelivered (crash sweep, cut after record 10)",
+      "the resume ended with 1 `host.sends` item undelivered (crash sweep, cut after record 11)",
     );
   }, SWEEP);
 
@@ -321,7 +321,7 @@ describe("the crash sweep and background calls", () => {
       const seqOf = (found: (record: RunRecord) => boolean) => records.find(({ record }) => found(record))!.seq;
       const y = seqOf((record) => record instanceof NodeStepRecord && Object.hasOwn(record.step, "background"));
       const n = seqOf((record) => record instanceof PoolCommitRecord && record.background !== null);
-      expect([y, n]).toEqual([22, 38]);
+      expect([y, n]).toEqual([23, 39]);
       expect([...openBackgroundCuts(records).keys()]).toEqual(Array.from({ length: n - y }, (_, k) => y + k));
     } finally {
       rmSync(ctx.dir, { recursive: true, force: true });
@@ -359,7 +359,7 @@ describe("the crash sweep and background calls", () => {
       const y = seqOf((record) => record instanceof NodeStepRecord && Object.hasOwn(record.step, "background"));
       const held = seqOf((record) => record instanceof BackgroundSettledRecord);
       const again = seqOf((record) => record instanceof PoolCommitRecord && record.background !== null && "again" in record.background);
-      expect([y, held, again]).toEqual([22, 38, 39]);
+      expect([y, held, again]).toEqual([23, 39, 40]);
       // Open from the yield to the settle, then owed until the note goes again.
       expect([...openBackgroundCuts(records).keys()]).toEqual(Array.from({ length: again - y }, (_, k) => y + k));
     } finally {

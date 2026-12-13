@@ -93,6 +93,7 @@ test("liveSinks is null without sinks and reads provider and model only when str
     nodeId: "n",
     provider: "openai",
     model: "gpt-5.5",
+    connection: null,
     emitEvent,
     emitStream: null,
   });
@@ -247,6 +248,7 @@ test("event sink failure escapes unchanged and unmarked, with no finished event"
     nodeId: "writer",
     provider: "openai",
     model: "gpt-5.5",
+    connection: null,
     emitEvent: (event) => {
       events.push(event);
       if (event instanceof ModelCallStarted) throw fault;
@@ -702,9 +704,11 @@ function shape(log: readonly unknown[]): unknown[] {
   });
 }
 
-/** The steps among `log` (its plain records; events are class instances), in order. */
+/** The steps among `log` (its plain records; events are class instances), in order, after its config's. */
 function stepsOf(log: readonly unknown[]): ValueRecord[] {
-  return log.filter((item): item is ValueRecord => Object.getPrototypeOf(item) === Object.prototype);
+  return log.filter(
+    (item): item is ValueRecord => Object.getPrototypeOf(item) === Object.prototype && (item as ValueRecord)["kind"] !== "llm_config",
+  );
 }
 
 test("a retried model call writes a failed step before its failed attempt's finished event", async () => {
@@ -714,6 +718,7 @@ test("a retried model call writes a failed step before its failed attempt's fini
   // A draw of 1 scales the first backoff, 0.5 s, by 0.75.
   expect(sleeps).toEqual([375]);
   expect(shape(log)).toEqual([
+    "llm_config",
     ["ModelCallStarted", null],
     "model_call failed server",
     ["ModelCallFinished", "ProviderError"],
@@ -783,7 +788,8 @@ test("without a steps capability nothing is recorded and the call still retries"
 test("a steps.record fault ends the call as a host fault, unretried, with no finished event after it", async () => {
   const broken = new Error("log down");
   const chat = model(new ProviderError("server", "boom", { status: 500 }), reply("ok"));
-  const record = () => {
+  const record = (step: ValueRecord) => {
+    if (step["kind"] === "llm_config") return 1;
     throw new CapabilityFault(broken);
   };
   const log: unknown[] = [];

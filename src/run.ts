@@ -105,6 +105,7 @@ import {
 } from "./events.ts";
 import { ExpressionError } from "./expr/expressions.ts";
 import { checkTemplateCalls } from "./expr/template.ts";
+import type { ConnectionFaultCode } from "./llm_clients/auth/common.ts";
 import { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import {
@@ -119,7 +120,7 @@ import {
   requestedNow,
   splitModelConfig,
 } from "./llm_clients/connection.ts";
-import { defaultModelAccess, embedsOnEnvironment, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
+import { defaultModelAccess, embedsOnEnvironment, givenConnections, isOwnStore, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
@@ -210,6 +211,8 @@ import {
   RunFailedRecord,
   type RunRecord,
   RunResumedRecord,
+  RunStoppedRecord,
+  type RunStopReason,
   RunStartedRecord,
   validatedBy,
   validatedRunId,
@@ -1884,6 +1887,7 @@ async function startRun(
       yianVersion: VERSION,
       gated: gate !== null,
       perStart: perStartNames(flow.compiled, runTools),
+      ownConnections: isOwnStore(models.connections, env),
     });
 
     // Taken once, so a later directory change can't move the log.
@@ -2447,6 +2451,12 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         throw new YianRangeError(
           `run log ${log} is gated: a host checked its tool calls with beforeToolCall; ` +
             "resume it with one (advance({ log, beforeToolCall }))",
+        );
+      }
+      // Without them, its agents would go on with the logins `env` names.
+      if (state.ownConnections && (connections ?? options.models?.connections) === undefined) {
+        throw new YianRangeError(
+          `run log ${log} was given its own saved connections; pass them again (advance({ log, connections }))`,
         );
       }
       const models = options.models ?? defaultModelAccess(env, connectionsOption(connections));
@@ -3704,6 +3714,8 @@ export interface RunInspection {
    * (the process ended without a stop). A `waiting`, `stopped` or `crashed` run can be advanced.
    */
   readonly status: RunStatus;
+  /** For a `stopped` run, why it stopped; `null` for any other status. */
+  readonly stop: RunStop | null;
   /**
    * The nodes started (or woken) and neither settled nor waiting, in start order; `[]` for an
    * ended run.
@@ -3767,6 +3779,15 @@ export interface RunInspection {
    * end the run reads as its end cancelled it, with the status's gap (a node still ready is missed).
    */
   readonly background: readonly BackgroundCallInfo[];
+}
+
+/** Why a `stopped` run stopped, as its last `RunStopped` record says. */
+export interface RunStop {
+  readonly reason: RunStopReason;
+  /** For the reason `connection`, the name the faulted agent requested its connection by; `null` otherwise. */
+  readonly connection: string | null;
+  /** For the reason `connection`, the fault's code (`ConnectionFaultCode`); `null` otherwise. */
+  readonly code: ConnectionFaultCode | null;
 }
 
 /** One send nothing has read yet: its inbox, its seq, and who made it (`null` when its call said no one). */
@@ -3853,6 +3874,7 @@ export function inspectRun(
   const { started } = scan;
   return {
     status,
+    stop: status === "stopped" ? scan.stop : null,
     inFlight,
     crashedAttempts: crashed,
     runId: started?.runId ?? null,
@@ -5698,6 +5720,8 @@ type RecordScan = {
   crashed: Map<string, number>;
   /** The sequence of the last `RunStopped` since the last `RunResumed`, or `null`. */
   lastStop: number | null;
+  /** What the last `RunStopped` of the last segment says, or `null`. */
+  stop: RunStop | null;
   /** Where the records leave the run (`scanStatus`; with a replay, the reducer's result first). */
   status: Exclude<RunStatus, "running">;
   /** The failure that ends the run when `status` is `failed`. */
@@ -5725,6 +5749,7 @@ function scanRunRecords(envelopes: Iterable<RecordEnvelope>): RecordScan {
   let nodeFailure: Failure | null = null;
   let runFailure: Failure | null = null;
   let unreachable: Failure | null = null;
+  let stop: RunStop | null = null;
   let started: RecordEnvelope | null = null;
   let lastSeq: number | null = null;
   let lastAt: string | null = null;
@@ -5744,6 +5769,10 @@ function scanRunRecords(envelopes: Iterable<RecordEnvelope>): RecordScan {
     if (record instanceof NodeFailedRecord) nodeFailure ??= record.failure;
     else if (record instanceof NodeRoutedRecord) unreachable ??= record.terminalFailure;
     else if (record instanceof RunFailedRecord) runFailure ??= record.failure;
+    if (record instanceof RunResumedRecord) stop = null;
+    else if (record instanceof RunStoppedRecord) {
+      stop = { reason: record.reason, connection: record.connection?.name ?? null, code: record.connection?.code ?? null };
+    }
   }
   const status = scanStatus(scan);
   const failure = status === "failed" ? (nodeFailure ?? runFailure ?? unreachable) : null;
@@ -5751,6 +5780,7 @@ function scanRunRecords(envelopes: Iterable<RecordEnvelope>): RecordScan {
     starts: new Map(scan.inFlight),
     crashed: new Map(scan.crashed),
     lastStop: scan.lastStop,
+    stop,
     status,
     failure,
     waits: scan.waits,
@@ -5768,7 +5798,7 @@ function scanRunRecords(envelopes: Iterable<RecordEnvelope>): RecordScan {
  *
  * @throws RangeError, and the other errors of `replayRunLog`.
  */
-function replayedScan(flow: ComposedFlow, envelopes: readonly RecordEnvelope[]): RecordScan {
+function replayedScan(flow: ComposedFlow, envelopes: readonly RecordEnvelope[]): Omit<RecordScan, "stop"> {
   // A log cut inside its run start is `unstarted`, which `advance` refuses.
   const state = replayRunLog(flow, MemoryRunLog.fromRecords(envelopes), { allowUnstarted: true });
   let status: RecordScan["status"];

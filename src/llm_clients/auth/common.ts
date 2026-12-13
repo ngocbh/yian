@@ -277,8 +277,14 @@ function checkSettings(
 // A saved connection's id: random, minted when it is added.
 const CONNECTION_ID = /^c_[0-9a-f]{32}$/;
 
-/** The code of a connection fault: the connection a run uses is gone, or is another one now. */
-export type ConnectionFaultCode = "provider.connection_missing" | "provider.connection_changed";
+/** The codes of a connection fault: the connection a run uses is gone, or is another one now. */
+export const CONNECTION_FAULT_CODES = Object.freeze([
+  "provider.connection_missing",
+  "provider.connection_changed",
+] as const);
+
+/** One of `CONNECTION_FAULT_CODES`. */
+export type ConnectionFaultCode = (typeof CONNECTION_FAULT_CODES)[number];
 
 /**
  * The message of a fault of `code` on the requested name `connection`, of `provider` when known: what
@@ -326,10 +332,8 @@ export class ConnectionFault extends AuthError {
     message?: string;
   }) {
     const { code, connection, provider = null, recordedId = null, currentId = null } = fields;
-    if (code !== "provider.connection_missing" && code !== "provider.connection_changed") {
-      throw new YianRangeError(
-        "A connection fault's code is provider.connection_missing or provider.connection_changed",
-      );
+    if (!(CONNECTION_FAULT_CODES as readonly string[]).includes(code)) {
+      throw new YianRangeError(`A connection fault's code is ${CONNECTION_FAULT_CODES.join(" or ")}`);
     }
     checkRequestedName(connection);
     super(fields.message ?? faultMessage(code, connection, provider));

@@ -24,6 +24,7 @@
 import { current } from "../../defaults.ts";
 import type { FailureCode } from "../../diagnostics.ts";
 import {
+  type CalledConnection,
   ModelCallFinished,
   type ModelCallPurpose,
   ModelCallStarted,
@@ -56,6 +57,7 @@ import {
   type AgentRunContext,
   type AgentSteps,
   boundImages,
+  calledConnection,
   fileToInline,
   inlineToFile,
   noteUnreadImages,
@@ -140,6 +142,7 @@ export interface LiveSinks {
   readonly nodeId: string;
   readonly provider: string | null;
   readonly model: string | null;
+  readonly connection: CalledConnection | null;
   readonly emitEvent: NonNullable<NodeCaps["emitEvent"]> | null;
   readonly emitStream: NonNullable<NodeCaps["emitStream"]> | null;
 }
@@ -154,6 +157,7 @@ export function liveSinks(ctx: Pick<AgentRunContext, "nodeId" | "llmConfig" | "e
     nodeId: ctx.nodeId,
     provider: typeof provider === "string" ? provider : null,
     model: typeof model === "string" ? model : null,
+    connection: calledConnection(ctx.llmConfig),
     emitEvent: emitEvent ?? null,
     emitStream: emitStream ?? null,
   };
@@ -289,7 +293,8 @@ export async function callModel(
   const { scheduler = realScheduler, random } = retry;
   const emitEvent = live?.emitEvent ?? null;
   const emitStream = purpose === "chat" ? (live?.emitStream ?? null) : null;
-  const identity = { nodeId: live?.nodeId ?? "", purpose, provider: live?.provider, model: live?.model };
+  const { nodeId = "", provider, model: modelName, connection } = live ?? {};
+  const identity = { nodeId, purpose, provider, model: modelName, connection };
   // The current attempt's step and its next chunk's number.
   let n = 0;
   let index = 0;

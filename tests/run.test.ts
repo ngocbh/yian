@@ -1390,6 +1390,7 @@ test("inspectRun reads the run id, schema, fingerprint and last seq, with and wi
   const records = readRunLog(path);
   expect(inspectWithAndWithout(path, plan)).toEqual({
     status: "succeeded",
+    stop: null,
     inFlight: [],
     crashedAttempts: new Map(),
     runId: result.runId,
@@ -1437,6 +1438,7 @@ test("inspectRun reads a running log with no record yet as running with nothing 
   try {
     expect(inspectRun(path)).toEqual({
       status: "running",
+      stop: null,
       inFlight: [],
       crashedAttempts: new Map(),
       runId: null,

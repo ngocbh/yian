@@ -121,7 +121,7 @@ expect:
 `;
 
   test("a cut between a reply and its tool results expects the crashed closer in the next request", async () => {
-    // Cut after the reply (record 9), the resume closes `lookup`'s call `crashed` instead of
+    // Cut after the reply (record 10), the resume closes `lookup`'s call `crashed` instead of
     // calling it: its entry stays unused, and the next request reads the closer for its result.
     const [case_, ctx] = sweepCase(LOOKUP);
     const cuts: string[] = [];
@@ -136,7 +136,7 @@ expect:
     };
     const failure = crashSweep(case_, ctx, { beforeResume: damage });
     await expect(failure).rejects.toThrow(
-      "the resume's host calls differ from the script (crash sweep, cut after record 9)\n" +
+      "the resume's host calls differ from the script (crash sweep, cut after record 10)\n" +
         "`host.models.research.agent[1].request` differs",
     );
   }, SWEEP);
@@ -148,7 +148,7 @@ expect:
     };
     const failure = crashSweep(case_, ctx, { beforeResume: rename });
     await expect(failure).rejects.toThrow(
-      "the resume closed [research c2] crashed, but the cut cut off [research c1] (crash sweep, cut after record 9)",
+      "the resume closed [research c2] crashed, but the cut cut off [research c1] (crash sweep, cut after record 10)",
     );
   }, SWEEP);
 
@@ -212,7 +212,7 @@ expect:
     const failure = crashSweep(case_, ctx, { beforeResume: rewrite });
     await expect(failure).rejects.toBeInstanceOf(CaseFailure);
     await expect(failure).rejects.toThrow(
-      "the resume's host calls differ from the script (crash sweep, cut after record 10)\n" +
+      "the resume's host calls differ from the script (crash sweep, cut after record 11)\n" +
         "`host.models.research.agent[1].request` differs",
     );
   }, SWEEP);

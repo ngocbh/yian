@@ -251,7 +251,7 @@ test("subscribers throwing on run_started, a node_step and a chunk leave the run
   const result = await run;
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(result.output).toBe("xy");
-  expect(reported).toEqual(["on run_started record", "on chunk chunk", "on node_step record"]);
+  expect(reported).toEqual(["on run_started record", "on node_step record", "on chunk chunk"]);
   // The log is complete, and the healthy subscriber got every record and chunk.
   const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");
   expect(lines.map((line) => decodeRecord(line).kind).at(-1)).toBe("node_succeeded");
@@ -281,27 +281,30 @@ test("the snapshot holds a streaming call's chunks so far until its model_call r
   live.subscribe((frame) => void frames.push(frame));
   const { log, run } = start(ONE_AGENT, { topic: "t" }, model, { live });
   await until(() => live.snapshot().calls.length === 1);
-  expect(live.snapshot().calls).toEqual([{ node: "write", n: 1, chunks: [], next_index: 0 }]);
+  expect(live.snapshot().calls).toEqual([{ node: "write", n: 2, chunks: [], next_index: 0 }]);
   model.release("t");
   await until(() => live.snapshot().calls[0]!.chunks.length === 1);
   model.release("t");
   await until(() => live.snapshot().calls[0]!.chunks.length === 2);
-  expect(live.snapshot().calls).toEqual([{ node: "write", n: 1, chunks: ["hel", "lo"], next_index: 2 }]);
+  expect(live.snapshot().calls).toEqual([{ node: "write", n: 2, chunks: ["hel", "lo"], next_index: 2 }]);
   // The record that drops the call comes before its end frame, and nothing streams after it.
   const stepAt = () =>
-    frames.findIndex((frame) => frame.type === "record" && decodeRecord(frame.line).record instanceof NodeStepRecord);
+    frames.findIndex((frame) => {
+      const record = frame.type === "record" ? decodeRecord(frame.line).record : null;
+      return record instanceof NodeStepRecord && record.step["kind"] === "model_call";
+    });
   model.release("t");
   await until(() => live.snapshot().calls[0]!.chunks.length === 3);
   // After its last chunk, the call stays until its record lands.
-  expect(live.snapshot().calls).toEqual([{ node: "write", n: 1, chunks: ["hel", "lo", "!"], next_index: 3 }]);
+  expect(live.snapshot().calls).toEqual([{ node: "write", n: 2, chunks: ["hel", "lo", "!"], next_index: 3 }]);
   model.release("t");
   expect((await run).status).toBe("succeeded");
   expect(live.snapshot().calls).toEqual([]);
   const after = frames.slice(stepAt()).filter((frame) => frame.type !== "record");
-  expect(after).toEqual([{ type: "end", node: "write", n: 1, error: null }]);
+  expect(after).toEqual([{ type: "end", node: "write", n: 2, error: null }]);
   const started = frames.find((frame) => frame.type === "start");
-  expect(started).toMatchObject({ node: "write", n: 1, model: "gpt-test", purpose: "chat" });
-  expect(callTexts(log)).toEqual(new Map([[key("write", 1), "hello!"]]));
+  expect(started).toMatchObject({ node: "write", n: 2, model: "gpt-test", purpose: "chat" });
+  expect(callTexts(log)).toEqual(new Map([[key("write", 2), "hello!"]]));
 });
 
 test("a call a host stop cuts leaves the snapshot when its node settles", async () => {
@@ -328,7 +331,7 @@ test("two parallel streaming AGENTs show at once; each call leaves only when its
   model.release("a");
   model.release("b");
   await until(() => live.snapshot().calls.every((call) => call.chunks.length === 1));
-  expect(byText(live.snapshot())).toEqual({ a0: 1, b0: 1 });
+  expect(byText(live.snapshot())).toEqual({ a0: 2, b0: 2 });
   const nodes = live.snapshot().calls.map((call) => call.node);
   expect(new Set(nodes).size).toBe(2);
   // `a`'s record ends its call; `b`'s stays with its chunks.
@@ -517,7 +520,7 @@ test("a resumed run that replays a recorded model call sends no start or chunk f
   const lines = readFileSync(uncut, "utf8").split("\n").filter((line) => line !== "");
   const kinds = lines.map((line) => decodeRecord(line).kind);
   // Cut right after the model_call step, before the node's outcome.
-  const cut = kinds.indexOf("node_step") + 1;
+  const cut = kinds.lastIndexOf("node_step") + 1;
   const log = runLog();
   await crashAfter(cut, () => runFlow(flow, { topic: "t" }, { log, env: NO_ENV, models: serving(scripted()) }));
   const live = new LiveChannel();
@@ -545,8 +548,8 @@ test("a retried call's snapshot drops attempt n once its failed step lands, befo
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(snapshots.map((snapshot) => snapshot.calls)).toEqual([
-    [{ node: "write", n: 1, chunks: [], next_index: 0 }],
     [{ node: "write", n: 2, chunks: [], next_index: 0 }],
+    [{ node: "write", n: 3, chunks: [], next_index: 0 }],
   ]);
   expect(live.snapshot().calls).toEqual([]);
 });

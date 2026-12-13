@@ -467,7 +467,7 @@ output:
   await until(() => seen.length === 1);
   // The flow call's failure ended its scope only: `other` still streams.
   expect(seen).toEqual([{ calls: ["other"], snapshot: ["other"] }]);
-  expect(view().calls()).toEqual([{ node: "other", n: 1, text: "o0", nextIndex: 1 }]);
+  expect(view().calls()).toEqual([{ node: "other", n: 2, text: "o0", nextIndex: 1 }]);
   gated.release("o");
   gated.release("o");
   expect((await run).status).toBe("succeeded");
@@ -512,7 +512,7 @@ output: \${helper.output}
   const run = runFlow(await loadFlow(flow), {}, { log, env: NO_ENV, models, numWorkers: 2, live });
   gated.release("x");
   await until(() => live.snapshot().calls[0]?.chunks.length === 1);
-  expect(view().calls()).toEqual([{ node: "helper/review#0/sub", n: 1, text: "x0", nextIndex: 1 }]);
+  expect(view().calls()).toEqual([{ node: "helper/review#0/sub", n: 2, text: "x0", nextIndex: 1 }]);
   await interrupt(log, "notes", { env: NO_ENV });
   // The record ended the scope; the call went with it, in the view and in the channel.
   expect(seen).toEqual([{ calls: ["helper/review#0/sub"], snapshot: ["helper/review#0/sub"] }]);

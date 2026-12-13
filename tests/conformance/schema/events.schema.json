@@ -92,6 +92,15 @@
         "traceback": {"type": ["string", "null"], "description": "The thrown error's stack, opaque debugging text."}
       }
     },
+    "called_connection": {
+      "description": "The connection a model call used; null for models that bind none.",
+      "type": "object",
+      "required": ["name", "id"],
+      "properties": {
+        "name": {"type": "string", "description": "The name the agent requested it by."},
+        "id": {"type": "string", "description": "The id of the connection the run bound that name to."}
+      }
+    },
     "token_usage": {
       "description": "Provider-reported token counts for one model call; an optional detail is null when unreported.",
       "type": "object",
@@ -272,7 +281,7 @@
     "ModelCallStarted": {
       "description": "An AGENT node is about to call its model (in-loop, transient).",
       "type": "object",
-      "required": ["node_id", "n", "purpose", "provider", "model", "started_at"],
+      "required": ["node_id", "n", "purpose", "provider", "model", "connection", "started_at"],
       "properties": {
         "node_id": {"type": "string"},
         "n": {"type": "integer", "minimum": 1, "description": "The n of the model_call step the attempt becomes; node_id + n is the step id."},
@@ -283,13 +292,14 @@
         },
         "provider": {"type": ["string", "null"], "description": "The effective provider."},
         "model": {"type": ["string", "null"], "description": "The effective model."},
+        "connection": {"oneOf": [{"$ref": "#/$defs/called_connection"}, {"type": "null"}]},
         "started_at": {"type": "string", "description": "When the attempt started: a UTC RFC 3339 time with milliseconds."}
       }
     },
     "ModelCallFinished": {
       "description": "One model call returned or raised (in-loop, transient).",
       "type": "object",
-      "required": ["node_id", "n", "purpose", "provider", "model", "usage", "error"],
+      "required": ["node_id", "n", "purpose", "provider", "model", "connection", "usage", "error"],
       "properties": {
         "node_id": {"type": "string"},
         "n": {"type": "integer", "minimum": 1, "description": "The n of the attempt's model_call step, as on its ModelCallStarted."},
@@ -300,6 +310,7 @@
         },
         "provider": {"type": ["string", "null"], "description": "The effective provider."},
         "model": {"type": ["string", "null"], "description": "The effective model."},
+        "connection": {"oneOf": [{"$ref": "#/$defs/called_connection"}, {"type": "null"}]},
         "usage": {
           "description": "The provider's own token count, or null when it reported none; a cut stream reports the usage received so far.",
           "oneOf": [{"$ref": "#/$defs/token_usage"}, {"type": "null"}]

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import type { WaitingChild } from "../child_flows.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
+import { LLM_CONFIG_STEP } from "../nodes/contracts.ts";
 import { withWarnings } from "../platform.ts";
 import { copyRunMedia, foldRunLog } from "../run.ts";
 import {
@@ -140,9 +141,6 @@ function recordAt(log: string, spot: Spot): unknown {
   return null;
 }
 
-/** A reply's model call records its model on a step of this kind. */
-const LLM_STEP = "llm_config";
-
 /** A turn's call that answers it, and the node that gives the chat its name, in its log. */
 const ANSWERED = /^chat#\d+\/answered$/;
 const TITLED = /^chat#\d+\/titled\/named$/;
@@ -224,7 +222,7 @@ function readSession(row: RunIndexRow, log: string): ChatSession | null {
   let used: ModelChoice | null = null;
   for (let i = replySteps.length - 1; i >= 0 && used === null; i--) {
     const step = recordAt(log, replySteps[i]!);
-    if (step instanceof NodeStepRecord && step.step["kind"] === LLM_STEP) {
+    if (step instanceof NodeStepRecord && step.step["kind"] === LLM_CONFIG_STEP) {
       used = recordedModel(step.step["effective_llm_config"]);
     }
   }

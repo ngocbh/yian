@@ -160,8 +160,8 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("the schema version is 45", () => {
-  expect(SCHEMA_VERSION).toBe(45);
+test("the schema version is 46", () => {
+  expect(SCHEMA_VERSION).toBe(46);
 });
 
 test.each([7, 8, 9])("retired schema %d record is rejected by name", (schema) => {
@@ -196,6 +196,7 @@ test.each<[number, string]>([
   [42, "an agent recorded the tools of an MCP server it opened on first use"],
   [43, "a cancel owed the calls it cancelled a note"],
   [44, "an agent recorded its listings by digest and its offer"],
+  [45, "an agent recorded the connection each start bound"],
 ])("a schema %d record, from before %s, is retired", (schema) => {
   const line = `{"kind":"node_started","payload":{"node_id":"work"},"run_id":"run","schema":${schema},"seq":0}`;
   const error = expectError(() => decodeRecord(line), RunLogSchemaError, retired(schema)) as RunLogSchemaError;

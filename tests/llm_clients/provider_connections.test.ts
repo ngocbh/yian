@@ -28,8 +28,6 @@ import {
 import { AuthStore, ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import {
   azureResourceEndpoint,
-  HostConnection,
-  LLMConfig,
   SUPPORTED_LLM_PROVIDERS,
 } from "../../src/llm_clients/config.ts";
 import {
@@ -46,8 +44,6 @@ import {
   embeddingModel,
   envConnectionId,
   envConnections,
-  HOST_KEY_MARKER,
-  headerNameDiff,
   keyIdentity,
   legacyConnectionConfig,
   legacyConnectionMap,
@@ -55,7 +51,9 @@ import {
   resolveModelConfig,
   resolveRequested,
   splitModelConfig,
+  usedHostKey,
   validateConnection,
+  withoutHostKey,
 } from "../../src/llm_clients/connection.ts";
 import { chatModelFromConfig, defaultModelAccess, type SavedKeys } from "../../src/llm_clients/factory.ts";
 import { requireConcreteSelection, validateLayer } from "../../src/llm_clients/layers.ts";
@@ -77,7 +75,6 @@ const ENVIRONMENT: Connection = {
 };
 const OPENAI_STORE: Connection = { ...STORE, endpoint: "https://api.openai.com/v1" };
 const HEADER_VALUE = "gw-token-3f9a20c1";
-const MARKED = { provider: "anthropic", model: "m", [HOST_KEY_MARKER]: true, api_key: "k" };
 
 /** Return `base` with `changes` applied. */
 function withChanges(base: object, changes: Record<string, unknown>): Record<string, unknown> {
@@ -182,45 +179,6 @@ test("connection metadata validation per provider", () => {
   }
 });
 
-test("bind records host settings on marked agents only", () => {
-  // What a snapshot reads with no saved login and no provider key in the environment.
-  const snapshot = new ConnectionSnapshot({
-    defaults: {},
-    providerModels: {},
-    connections: {
-      openai: { ...ENVIRONMENT, source: "missing", endpoint: "https://api.openai.com/v1" },
-      anthropic: ENVIRONMENT,
-    },
-  });
-  const host = new HostConnection({
-    apiKey: "sk-host-6d1e",
-    organization: "org-abc",
-    project: "proj-abc",
-    headers: { "X-Trace": "t", "X-Gateway": HEADER_VALUE },
-  });
-  const effective = {
-    o: { provider: "openai", model: "m" },
-    a: { provider: "anthropic", model: "m" },
-  };
-  const bound = snapshot.bind(effective, { hostKeyProvider: "openai", hostSettings: host });
-  expect(bound["o"]!["organization"]).toBe("org-abc");
-  expect(bound["o"]!["project"]).toBe("proj-abc");
-  expect(bound["o"]!["_header_names"]).toEqual(["X-Gateway", "X-Trace"]);
-  expect(bound["a"]).toEqual({ provider: "anthropic", model: "m", _connection: ENVIRONMENT });
-  expect(JSON.stringify(bound)).not.toContain(HEADER_VALUE);
-  expect(JSON.stringify(bound)).not.toContain("sk-host-6d1e");
-  expect(Object.hasOwn(bound["o"]!, "api_key")).toBe(false);
-  expect(Object.hasOwn(effective.o, "organization")).toBe(false);
-
-  const plain = snapshot.bind(effective, {
-    hostKeyProvider: "openai",
-    hostSettings: new HostConnection({ apiKey: "k" }),
-  });
-  for (const key of ["organization", "project", "_header_names"]) {
-    expect(Object.hasOwn(plain["o"]!, key)).toBe(false);
-  }
-});
-
 test("validate connection takes saved login settings", () => {
   const openai = {
     ...OPENAI_STORE,
@@ -246,8 +204,8 @@ describe("validate connection refuses misplaced settings", () => {
     ],
     [
       "openai",
-      { ...OPENAI_STORE, source: "host", credential_id: null, store_path: null, organization: "org-a" },
-      "saved API-key login",
+      { ...OPENAI_STORE, source: "host", credential_id: null, store_path: null },
+      "Invalid internal connection method or source",
     ],
     [
       "openai",
@@ -276,15 +234,6 @@ describe("validate connection refuses misplaced settings", () => {
     expect(error.message).toContain(message);
     expect(error.message).not.toContain("has space");
   });
-});
-
-test("header name diff names missing and unrecorded headers ignoring case", () => {
-  expect(headerNameDiff(["X-Trace", "X-Gateway"], ["x-gateway", "X-TRACE"])).toBeNull();
-  expect(headerNameDiff([], [])).toBeNull();
-  expect(headerNameDiff(["X-Trace", "X-Gateway"], ["x-gateway", "X-Extra", "A-New"])).toBe(
-    "missing X-Trace; not recorded A-New, X-Extra",
-  );
-  expect(headerNameDiff(["X-Trace"], [])).toBe("missing X-Trace");
 });
 
 test("an environment key's identity is its SHA-256 hex", () => {
@@ -346,7 +295,7 @@ test("split and layer accept non-OpenAI metadata", () => {
   expect(metadata!.endpoint).toBe("https://r.openai.azure.com/openai/v1/");
 });
 
-test("legacy adds environment connection except host key and keyless", () => {
+test("legacy adds an environment connection, except to a recorded host key's agent and a keyless one", () => {
   expect(legacyConnectionConfig({ provider: "anthropic", model: "m" })).toEqual({
     provider: "anthropic",
     model: "m",
@@ -354,7 +303,7 @@ test("legacy adds environment connection except host key and keyless", () => {
   });
   expect(
     Object.hasOwn(
-      legacyConnectionConfig({ provider: "anthropic", model: "m", [HOST_KEY_MARKER]: true }),
+      legacyConnectionConfig({ provider: "anthropic", model: "m", _host_key: true }),
       "_connection",
     ),
   ).toBe(false);
@@ -367,9 +316,6 @@ test("legacy adds environment connection except host key and keyless", () => {
   // An `undefined` value is an absent key.
   const pinned = legacyConnectionConfig({ provider: "openai", model: "m", _connection: undefined });
   expect((pinned["_connection"] as Connection).source).toBe("legacy_environment");
-  expect(
-    legacyConnectionConfig({ provider: "anthropic", model: "m", [HOST_KEY_MARKER]: undefined })["_connection"],
-  ).toEqual(ENVIRONMENT);
 });
 
 test("azure resource endpoint", () => {
@@ -382,61 +328,44 @@ test("azure resource endpoint", () => {
   }
 });
 
-test("split model config needs the recorded headers", () => {
-  const names = ["X-Gateway", "X-Trace"];
-  let error = thrown(() => splitModelConfig({ ...MARKED, _header_names: names }));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("X-Gateway");
-  expect(error.message).toContain("X-Trace");
-  expect(error.message).toContain("pass them to advance as headers, with apiKey");
-  error = thrown(() =>
-    splitModelConfig({
-      ...MARKED,
-      _header_names: names,
-      headers: { "X-Gateway": HEADER_VALUE, "X-Other": HEADER_VALUE },
-    }),
-  );
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("X-Trace");
-  expect(error.message).toContain("X-Other");
-  expect(error.message).not.toContain(HEADER_VALUE);
-  error = thrown(() => splitModelConfig({ ...MARKED, headers: { "X-Gateway": HEADER_VALUE } }));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("X-Gateway");
-
-  // Names compare without case.
-  const [validated] = splitModelConfig({
-    ...MARKED,
-    _header_names: names,
-    headers: { "x-gateway": HEADER_VALUE, "X-TRACE": "t" },
-  });
-  expect(validated.headers).toEqual({ "x-gateway": HEADER_VALUE, "X-TRACE": "t" });
+test("an agent recorded with its host's key is known by the marker, and reads without the host's settings", () => {
+  const config = { provider: "openai", model: "m", openai: { temperature: 0.2 } };
+  const recorded = {
+    ...config,
+    _host_key: true,
+    base_url: "https://gateway.example/v1",
+    organization: "org-abc",
+    project: "proj-abc",
+    _header_names: ["X-Gateway"],
+  };
+  expect(usedHostKey(recorded)).toBe(true);
+  expect(withoutHostKey(recorded)).toEqual(config);
+  expect(usedHostKey(config)).toBe(false);
+  expect(withoutHostKey(config)).toBe(config);
+  // An Azure endpoint isn't the host key's, so an agent without the marker keeps it.
+  const azure = { provider: "azure", model: "dep", base_url: "https://r.openai.azure.com/" };
+  expect(withoutHostKey(azure)).toBe(azure);
 });
 
-describe("split model config rejects malformed header names", () => {
-  const rows: [string, unknown][] = [
-    ["empty", []],
-    ["unsorted", ["X-Trace", "X-Gateway"]],
-    ["case-duplicate", ["X-Gateway", "x-gateway"]],
-    ["not-a-token", ["bad name"]],
-    ["refused", ["Authorization"]],
-    ["not-a-list", "X-Gateway"],
-    ["not-text", [1n]],
-  ];
-  test.each(rows)("%s", (_id, names) => {
-    const error = rangeError(() =>
-      splitModelConfig({ ...MARKED, _header_names: names, headers: { "X-Gateway": "v" } }),
-    );
-    expect(error.message).toContain("_header_names");
-  });
-});
-
-test("split model config reads an undefined marker as absent and names a missing provider None", () => {
-  const [validated] = splitModelConfig({ provider: "anthropic", model: "m", [HOST_KEY_MARKER]: undefined });
-  expect(validated.provider).toBe("anthropic");
-  const error = thrown(() => splitModelConfig({ model: "m", [HOST_KEY_MARKER]: true }));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toStartWith("This run's None API key");
+test("no config takes a credential field or the old record's keys", () => {
+  for (const [field, value] of Object.entries({
+    api_key: "k",
+    organization: "org-abc",
+    project: "proj-abc",
+    headers: { "X-Gateway": HEADER_VALUE },
+    base_url: "https://gateway.example/v1",
+    _host_key: true,
+    _header_names: ["X-Gateway"],
+  })) {
+    const config = { provider: "openai", model: "m", [field]: value };
+    for (const read of [splitModelConfig, checkModelConfig, (value: AgentConfig) => resolveModelConfig(value, { env })]) {
+      const { message } = rangeError(() => read(config));
+      expect(message).toContain(field);
+      expect(message).not.toContain(HEADER_VALUE);
+    }
+    const recorded = rangeError(() => requireConcreteSelection(config, { path: "agent" }));
+    expect(recorded.message).toContain(field);
+  }
 });
 
 test("snapshot connections are frozen copies", () => {
@@ -446,84 +375,6 @@ test("snapshot connections are frozen copies", () => {
   }).toThrow(TypeError);
   expect(snapshot.connections["anthropic"]!.source).toBe("environment");
   expect(ENVIRONMENT.source).toBe("environment");
-});
-
-test("split model config refuses header names without the marker", () => {
-  const { [HOST_KEY_MARKER]: _marker, ...unmarked } = MARKED;
-  const error = rangeError(() =>
-    splitModelConfig({ ...unmarked, _header_names: ["X-Gateway"], headers: { "X-Gateway": "v" } }),
-  );
-  expect(error.message).toContain("_header_names");
-});
-
-test("split and resolve carry headers beside the key", () => {
-  const config = new LLMConfig({
-    provider: "anthropic",
-    model: "m",
-    api_key: "k",
-    headers: { "X-Gateway": HEADER_VALUE },
-  });
-  const [validated] = splitModelConfig(config);
-  expect(validated.headers).toEqual({ "X-Gateway": HEADER_VALUE });
-  expect(validated.apiKey).toBe("k");
-  let resolved = resolveModelConfig(config, { env });
-  expect(resolved["headers"]).toEqual({ "X-Gateway": HEADER_VALUE });
-  expect(resolved["api_key"]).toBe("k");
-  resolved = resolveModelConfig(
-    { ...MARKED, _header_names: ["X-Gateway"], headers: { "X-Gateway": HEADER_VALUE } },
-    { env },
-  );
-  expect(resolved["headers"]).toEqual({ "X-Gateway": HEADER_VALUE });
-  expect(Object.hasOwn(resolved, "_header_names")).toBe(false);
-  // The OpenAI route resolves through the snapshot and still keeps them.
-  resolved = resolveModelConfig(
-    { provider: "openai", model: "m", api_key: "k", organization: "org-abc", headers: { "X-Gateway": HEADER_VALUE } },
-    { env },
-  );
-  expect(resolved["organization"]).toBe("org-abc");
-  expect(resolved["headers"]).toEqual({ "X-Gateway": HEADER_VALUE });
-});
-
-test("layers refuse recorded header names", () => {
-  expect(rangeError(() => validateLayer({ provider: "anthropic", _header_names: ["X-Gateway"] })).message).toContain(
-    "_header_names is internal to recorded runs",
-  );
-});
-
-test("a recorded map takes settings only beside the marker", () => {
-  const marked: Record<string, unknown> = {
-    provider: "openai",
-    model: "m",
-    [HOST_KEY_MARKER]: true,
-    organization: "org-abc",
-    project: "proj-abc",
-    _header_names: ["X-Gateway"],
-  };
-  requireConcreteSelection(marked, { path: "agent" });
-  for (const key of ["organization", "project", "_header_names"]) {
-    const unmarked = { provider: "openai", model: "m", [key]: marked[key] };
-    expect(rangeError(() => requireConcreteSelection(unmarked, { path: "agent" })).message).toContain(
-      `'agent' has ${key} without a host key`,
-    );
-  }
-  for (const names of [[], ["X-B", "X-A"], ["Authorization"], "X-A"]) {
-    expect(
-      rangeError(() => requireConcreteSelection({ ...marked, _header_names: names }, { path: "agent" })).message,
-    ).toMatch(/'agent'.*_header_names/);
-  }
-  expect(
-    rangeError(() => requireConcreteSelection({ ...marked, organization: "has space" }, { path: "agent" })).message,
-  ).toMatch(/'agent'.*organization/);
-  for (const key of ["organization", "project"]) {
-    const anthropic = { ...marked, provider: "anthropic", [key]: marked[key] };
-    delete anthropic[key === "project" ? "organization" : "project"];
-    expect(rangeError(() => requireConcreteSelection(anthropic, { path: "agent" })).message).toContain(
-      `'agent': ${key} applies only to provider openai`,
-    );
-  }
-  expect(
-    rangeError(() => requireConcreteSelection({ ...marked, headers: { "X-Gateway": "v" } }, { path: "agent" })).message,
-  ).toContain("headers");
 });
 
 test("a legacy connection map pins each agent and leaves its input alone", () => {
@@ -563,11 +414,6 @@ describe("edge cases", () => {
     expect(rangeError(() => checkModelConfig(subscription)).message).toContain("`openai.temperature`");
   });
 
-  test("checkModelConfig accepts the block beside a host key on a subscription connection", () => {
-    // A host key sends the same agent to the Responses API, which accepts the block.
-    checkModelConfig({ ...subscription, api_key: "host-key" });
-  });
-
   test("checkModelConfig refuses a Chat Completions block on a model routed to the Responses API", () => {
     const routed = { provider: "openrouter", model: "openai/gpt-5-codex", openrouter: { temperature: 0.5 } };
     expect(rangeError(() => checkModelConfig(routed)).message).toBe(
@@ -600,10 +446,7 @@ describe("edge cases", () => {
     validateLayer({
       provider: "anthropic",
       model: "m",
-      [HOST_KEY_MARKER]: undefined,
-      _header_names: undefined,
-      api_key: undefined,
-      base_url: undefined,
+      _host_key: undefined,
       sandbox: undefined,
       temperature: undefined,
       modle: undefined,
@@ -767,11 +610,6 @@ test("bind records store and environment connections", async () => {
   expect(bound["g"]!["_connection"]).toEqual(ENVIRONMENT);
   expect(Object.hasOwn(bound["o"]!, "_connection")).toBe(false);
   expect(Object.hasOwn(effective.a, "_connection")).toBe(false);
-
-  const hosted = snapshot.bind(effective, { hostKeyProvider: "anthropic" });
-  expect(hosted["a"]![HOST_KEY_MARKER]).toBe(true);
-  expect(Object.hasOwn(hosted["a"]!, "_connection")).toBe(false);
-  expect(hosted["g"]!["_connection"]).toEqual(ENVIRONMENT);
 });
 
 test("bind azure endpoint rules", async () => {
@@ -825,21 +663,6 @@ test("resolve model config attaches without rereading on replay", async () => {
   const resolved = resolveModelConfig({ provider: "azure", model: "dep" }, { env });
   expect(resolved["base_url"]).toBe("https://r.openai.azure.com/");
   expect(resolved["_connection"]).toEqual(storeConnection(azure, "https://r.openai.azure.com/"));
-});
-
-test("resolve model config leaves a host key unpinned, and keeps or pins openai's host connection", async () => {
-  // Any read of the environment, the snapshot's first step, fails the test.
-  const unread: Env = (name) => {
-    throw new Error(`read ${name}`);
-  };
-  const hosted = resolveModelConfig({ provider: "anthropic", model: "m", api_key: "k" }, { env: unread });
-  expect(Object.hasOwn(hosted, "_connection")).toBe(false);
-  const host = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: {} }).hostConnection();
-  const recorded = { provider: "openai", model: "m", api_key: "k", _connection: host };
-  expect(resolveModelConfig(recorded, { env: unread })["_connection"]).toEqual(host);
-
-  await authStore().save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
-  expect(resolveModelConfig({ provider: "openai", model: "m", api_key: "k" }, { env })["_connection"]).toEqual(host);
 });
 
 test("connection credentials per provider", async () => {
@@ -951,13 +774,6 @@ test("non-OpenAI connection adds no OpenAI route", async () => {
   expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([[ANTHROPIC_URL, "env-key"]]);
 });
 
-test("a host key on a non-OpenAI connection adds no OpenAI route", async () => {
-  vars.set("ANTHROPIC_API_KEY", "env-key");
-  const { requests, send } = recorder();
-  await ask({ provider: "anthropic", model: "m", api_key: "host-key", _connection: ENVIRONMENT }, send);
-  expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([[ANTHROPIC_URL, "host-key"]]);
-});
-
 test("saved key reaches the client", async () => {
   await authStore().save("anthropic", new ApiKeyCredentials("saved-anth-key"), "claude-x", { makeDefault: false });
   const { requests, send } = recorder();
@@ -976,18 +792,6 @@ test("env key used without saved login", async () => {
   const { requests, send } = recorder();
   await ask({ provider: "anthropic", model: "claude-x" }, send);
   expect(requests.map(({ headers }) => headers.get("x-api-key"))).toEqual(["env-key"]);
-});
-
-test("host key beats saved login and sets no endpoint", async () => {
-  await authStore().save("anthropic", new ApiKeyCredentials("saved-anth-key"), "m", { makeDefault: false });
-  const { requests, send } = recorder();
-  await ask({ provider: "anthropic", model: "m", api_key: "host" }, send);
-  const recorded = legacyConnectionConfig({ provider: "anthropic", model: "m", [HOST_KEY_MARKER]: true });
-  await ask({ ...recorded, api_key: "host" }, send);
-  expect(requests.map(({ url, headers }) => [url, headers.get("x-api-key")])).toEqual([
-    [ANTHROPIC_URL, "host"],
-    [ANTHROPIC_URL, "host"],
-  ]);
 });
 
 test("azure saved login reaches client", async () => {
@@ -1120,8 +924,7 @@ test("saved Anthropic headers reach the client", async () => {
   });
 });
 
-/** Save the OpenAI and Azure logins with settings, neither the default, and set the environment keys. */
-async function savedSettingsBesideEnvironmentKeys(): Promise<void> {
+test("environment keys never get saved settings", async () => {
   noProviderKeys();
   await saveOpenAIWithSettings({ makeDefault: false });
   await authStore().save("azure", new ApiKeyCredentials("az-saved", { "X-Gateway": SAVED_HEADER }), "dep", {
@@ -1131,10 +934,11 @@ async function savedSettingsBesideEnvironmentKeys(): Promise<void> {
   vars.set("GOOGLE_API_KEY", "env-key");
   vars.set("AZURE_OPENAI_API_KEY", "az-env-key");
   vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
-}
-
-/** Check that none of `requests` sent a saved setting. */
-function expectNoSettings(requests: { headers: Headers }[]): void {
+  const { requests, send } = recorder();
+  await ask({ provider: "google", model: "g" }, send);
+  // An Azure base_url on another resource reads the environment key.
+  await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
+  expect(requests).toHaveLength(2);
   for (const { headers } of requests) {
     expect(picked(headers, SETTING_HEADERS)).toEqual({
       "openai-organization": null,
@@ -1142,25 +946,6 @@ function expectNoSettings(requests: { headers: Headers }[]): void {
       "x-gateway": null,
     });
   }
-}
-
-test("environment keys never get saved settings", async () => {
-  await savedSettingsBesideEnvironmentKeys();
-  const { requests, send } = recorder();
-  await ask({ provider: "google", model: "g" }, send);
-  // An Azure base_url on another resource reads the environment key.
-  await ask({ provider: "azure", model: "dep", base_url: "https://other.openai.azure.com/" }, send);
-  expect(requests).toHaveLength(2);
-  expectNoSettings(requests);
-});
-
-test("host keys never get saved settings", async () => {
-  await savedSettingsBesideEnvironmentKeys();
-  const { requests, send } = recorder();
-  await ask({ provider: "openai", model: "gpt-x", api_key: "sk-host" }, send);
-  await ask({ provider: "azure", model: "dep", api_key: "az-host", base_url: "https://r.openai.azure.com/" }, send);
-  expect(requests).toHaveLength(2);
-  expectNoSettings(requests);
 });
 
 test("resaving the login with another key fails the build; resaving it unchanged doesn't", async () => {
@@ -1646,7 +1431,6 @@ describe("environment table", () => {
       callCredentials(base, { env: recording });
       const configs = [
         resolveModelConfig(base, { env: recording }),
-        resolveModelConfig({ ...base, api_key: "host-key" }, { env: recording }),
         legacyConnectionConfig(base),
       ];
       for (const config of configs) {

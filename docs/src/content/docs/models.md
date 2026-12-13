@@ -52,9 +52,9 @@ be yours too: mode `0700` and not a symbolic link. yian creates a missing folder
 
 The `-cn` providers are the China-region services; their keys don't work on the international
 ones. For Google, runs, `yian run` and `yian auth` read `GEMINI_API_KEY` when `GOOGLE_API_KEY` is
-unset, and ask for `GOOGLE_API_KEY` when neither is set. An agent's key comes from, highest
-first: a key the host passes, the saved login, then the key variable. `yian run` asks for a
-missing key before the run starts when it can prompt, and fails early when it can't.
+unset, and ask for `GOOGLE_API_KEY` when neither is set. An agent's key comes from its
+provider's saved login, else from the key variable. `yian run` asks for a missing key before the
+run starts when it can prompt, and fails early when it can't.
 
 ## Choosing a provider and model
 
@@ -173,15 +173,15 @@ llm_config:
 
 ## Connections
 
-A connection is where requests go and the credentials sent with them. None of it goes in a flow
-file: `api_key`, `organization`, `project`
-and `headers` in a flow's `llm_config:` fail at load, and so does `base_url` outside Azure.
+A connection is where requests go and the credentials sent with them. None of it goes in an
+`llm_config`, a flow's or a [host's](/embedding/#runflow-options): `api_key`, `organization`,
+`project` and `headers` are refused, and so is `base_url` outside Azure.
 
 | Setting | How to set it |
 |---|---|
 | OpenAI organization and project | `yian auth openai --method api-key --organization ID --project ID` |
 | Extra headers, such as a gateway token | `yian auth PROVIDER --header NAME=VARIABLE` (the value is read from that variable) |
-| Another endpoint | `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `VLLM_BASE_URL` or `OLLAMA_BASE_URL`, or a host's `base_url` beside its key |
+| Another endpoint | `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `VLLM_BASE_URL` or `OLLAMA_BASE_URL` |
 
 `OPENAI_BASE_URL` must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
 `[::1]`, so a key never crosses the network in cleartext. A saved OpenAI key is sent only to the
@@ -190,6 +190,34 @@ endpoint it was saved with (see [yian auth](/cli/#yian-auth)).
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so
 `yian auth PROVIDER` without them saves a login with none.
+
+### Keys from a host
+
+A [host](/embedding/) with a key of its own gives it to one run in the function it passes as
+`env`, as the provider's key variable. It also names an auth file of its own there, since a saved
+login on the machine wins over the variable. The file needn't exist:
+
+```ts check=fragment
+const own: Record<string, string> = { OPENAI_API_KEY: key, YIAN_AUTH_FILE: "/srv/app/yian/auth.json" };
+const env = (name: string) => own[name] ?? process.env[name];
+await runFlow(flow, inputs, { log, env, llmConfig: { provider: "openai", model: "gpt-5.5" } });
+```
+
+A variable that still comes from `process.env` can change which key is sent, or where.
+`AZURE_OPENAI_AD_TOKEN` wins over `AZURE_OPENAI_API_KEY` and `GOOGLE_API_KEY` over
+`GEMINI_API_KEY`, and `OPENAI_BASE_URL` and the other endpoint variables say where the key goes. To
+hide one, set it to `""` in `own`.
+
+Pass the same `env` to `advance`, since the key is never recorded. Without the key, an agent that
+needs it fails, and so does one whose OpenAI key changed. The run is then recorded as `failed`, and
+the right key can't resume it. For other providers a changed key isn't noticed: it is sent.
+
+**Flows you don't trust.** A flow that sets an Azure `base_url` gets the Azure key in `env` sent
+there. To run such flows, save the Azure login in an auth file of your own, which sends it only to
+the endpoint it was saved with, and hide `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_AD_TOKEN` in
+`env`.
+
+### Azure and local models
 
 **Azure.** `model` is the deployment name and `base_url` the resource endpoint. Both may go in
 a flow. A deployment's name is yours, so set `api: responses` for one served only through the
@@ -206,7 +234,7 @@ llm_config:
 `yian auth azure --endpoint URL --model DEPLOYMENT` saves both, and fills them for Azure agents
 that leave them unset. It checks the deployment where a run with no `api` sends it. If Chat
 Completions refuses it with HTTP 400 and the Responses API answers, the login is saved, and it says
-to set `api: responses`. Without a key from the host or a saved login, a run uses
+to set `api: responses`. Without a saved login, a run uses
 `AZURE_OPENAI_AD_TOKEN` (a bearer token), then `AZURE_OPENAI_API_KEY`.
 
 **Local models.** Ollama takes no key and is called at `OLLAMA_BASE_URL` (default

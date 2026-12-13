@@ -345,6 +345,26 @@ test(
   TIMEOUT,
 );
 
+test("a layer with a credential field is refused however it is given, and never shown", () => {
+  const SECRET = "sk-sentinel-child-layer";
+  const children = childRuns();
+  for (const field of ["api_key", "base_url", "organization", "project", "headers"]) {
+    const layers = [
+      { [field]: SECRET },
+      Object.create({ [field]: SECRET }),
+      { provider: "openai", [field]: undefined },
+      { provider: "openai", [field]: null },
+    ] as Record<string, string>[];
+    for (const llmConfig of layers) {
+      for (const give of [() => childRuns({ llmConfig }), () => children.setLlmConfig(llmConfig)]) {
+        expect(give).toThrow(RangeError);
+        expect(give).toThrow(`llm_config.${field} is `);
+        expect(give).not.toThrow(SECRET);
+      }
+    }
+  }
+});
+
 test("the status of an id that names no child throws", () => {
   expect(() => childRuns().status("r9")).toThrow(new RangeError("no run 'r9'"));
 });
@@ -1881,7 +1901,6 @@ describe("approve", () => {
   const options = (owner: ChildFlowOwner, model: ScriptedModel, hook: BeforeToolCall | null, log: string) => ({
     log,
     env,
-    llmConfig: XAI,
     models: serving(model, env),
     tools: { flows: childFlows(owner) },
     beforeToolCall: hook,
@@ -1889,7 +1908,7 @@ describe("approve", () => {
 
   /** Start the chat's run of `text` at `log`, as `options` says. */
   async function own(owner: ChildFlowOwner, model: ScriptedModel, hook: BeforeToolCall | null, log: string, text = OWNER) {
-    return runFlow(await flow(text, "boss.yaml"), {}, { ...options(owner, model, hook, log), runId: CHAT });
+    return runFlow(await flow(text, "boss.yaml"), {}, { ...options(owner, model, hook, log), llmConfig: XAI, runId: CHAT });
   }
 
   /** The texts of the tool results the model read in its request `index`. */
@@ -2179,7 +2198,7 @@ output: \${work.output}
       const { asked, hook } = asking();
       const model = new ScriptedModel([deciding(held), textReply("done")], XAI);
       const small = (name: string) => (name === "YIAN_MAX_EVENT_BYTES" ? "2000" : env(name));
-      const given = { ...options(owner, model, hook, join(root, "boss.jsonl")), env: small, runId: CHAT };
+      const given = { ...options(owner, model, hook, join(root, "boss.jsonl")), llmConfig: XAI, env: small, runId: CHAT };
       const warnings: string[] = [];
       const result = await withWarnings(
         (text) => void warnings.push(text),

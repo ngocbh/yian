@@ -18,15 +18,13 @@
 
 import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
 import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
-import { HostConnection, mergeLlmConfig } from "../llm_clients/config.ts";
+import { mergeLlmConfig } from "../llm_clients/config.ts";
 import {
-  type AgentConfig,
-  type ConnectionSelection,
   type ConnectionSnapshot,
-  HOST_KEY_MARKER,
   recordSelection,
   restoreSelection,
   type SelectionRecord,
+  withoutHostKey,
 } from "../llm_clients/connection.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../llm_clients/layers.ts";
 import {
@@ -446,7 +444,7 @@ function valueOrigin(layer: unknown, field: ValuePath, leaf: unknown): OriginRef
  */
 export function applyEffectiveLlmMap(flow: CascadeFlow, effective: unknown, callTime: unknown = null): void {
   if (!isRecord(effective)) throw new YianTypeError("effective LLM map must be a dict keyed by static agent path");
-  let selection: ConnectionSelection | null = null;
+  let selection: ConnectionSnapshot | null = null;
   let agents: Record<string, unknown> = {};
   if (callTime !== null && callTime !== undefined) {
     if (!isRecord(callTime)) throw new YianTypeError("call-time LLM record must be a dict of selection and agents");
@@ -483,7 +481,7 @@ export function applyEffectiveLlmMap(flow: CascadeFlow, effective: unknown, call
     if (!isRecord(config)) {
       throw new YianTypeError(`effective LLM config for ${labels.get(path) || reprText(path)} must be a dict`);
     }
-    requireConcreteSelection(config, { path, label: labels.get(path) ?? null });
+    requireConcreteSelection(withoutHostKey(config), { path, label: labels.get(path) ?? null });
   }
   const carrying = carryingAgentPaths(statics);
   for (const path of Object.keys(agents).sort(compareCodeUnits)) {
@@ -723,7 +721,7 @@ export function knownCallTimeBaseUrls(
  *
  * @param nodes The run's live nodes, keyed by node id.
  * @param steps The steps of each unsettled node, keyed by node id.
- * @returns Each recorded config, with no key or header value, keyed by node id.
+ * @returns Each recorded config, keyed by node id.
  */
 export function inFlightLlmConfigs(
   nodes: ReadonlyMap<string, unknown>,
@@ -747,29 +745,17 @@ export function inFlightLlmConfigs(
  * connections are recorded; otherwise every connection is.
  *
  * @param snapshot The run's selection snapshot.
- * @param options.known Each call-time agent's `knownCallTimeProviders` entry, keyed by static
+ * @param known Each call-time agent's `knownCallTimeProviders` entry, keyed by static
  *   agent path.
- * @param options.hostKeyProvider The host key's provider, if the host gave one.
- * @param options.hostBaseUrl Where the host key is sent, if the host gave it.
- * @param options.hostSettings The host's connection; only its nonsecret settings are recorded.
  * @returns The `recordSelection` record.
  */
 export function callTimeSelection(
   snapshot: ConnectionSnapshot,
-  options: {
-    known: ReadonlyMap<string, string | null>;
-    hostKeyProvider?: string | null;
-    hostBaseUrl?: string | null;
-    hostSettings?: HostConnection | null;
-  },
+  known: ReadonlyMap<string, string | null>,
 ): SelectionRecord {
-  const known = [...options.known.values()];
-  const providers = known.includes(null) ? null : new Set(known.filter((provider) => provider) as string[]);
+  const named = [...known.values()];
   return recordSelection(snapshot, {
-    providers,
-    hostKeyProvider: options.hostKeyProvider ?? null,
-    hostBaseUrl: options.hostBaseUrl ?? null,
-    hostSettings: options.hostSettings ?? null,
+    providers: named.includes(null) ? null : new Set(named.filter((provider) => provider) as string[]),
   });
 }
 
@@ -862,7 +848,7 @@ function applyFlow(
   flow: CascadeFlow,
   effective: Readonly<Record<string, Config>>,
   callTime: Readonly<Record<string, Config>>,
-  selection: ConnectionSelection | null,
+  selection: ConnectionSnapshot | null,
   path: readonly string[],
 ): void {
   for (const [nodeId, node] of flow.nodes) {
@@ -882,50 +868,6 @@ function applyFlow(
 
     for (const child of setChildren(node)) applyFlow(child.flow, effective, callTime, selection, childPath(nodePath, child));
   }
-}
-
-/**
- * Give every static AGENT marked for a host key that key and its header values.
- *
- * `ConnectionSnapshot.bind` marks the agents of the key's provider in the effective map. The key
- * and header values go on each marked node's run-local `llmConfig` only, never into the map that
- * `RunStarted` records. A call-time agent whose recorded selection names the key's provider gets
- * them as its run-local `hostCredentials`, never merged into a config; it uses them only if it
- * resolves to that provider. Call it after `applyEffectiveLlmMap`, which has already de-aliased
- * every child callsite.
- *
- * @param flow A flow whose static agents already carry their effective configs.
- * @param apiKey The host-supplied key.
- * @param headers The header values sent with that key; `null` (the default) or empty binds none.
- */
-export function bindHostCredentials(
-  flow: CascadeFlow,
-  apiKey: string,
-  headers: Readonly<Record<string, string>> | null = null,
-): void {
-  const given = headers !== null && Object.keys(headers).length > 0 ? headers : null;
-  for (const node of flow.nodes.values()) {
-    if (node instanceof AgentNode && node.callTime !== null) {
-      if (node.callTime.selection.hostKeyProvider !== null) {
-        node.hostCredentials = new HostConnection({ apiKey, headers: given });
-      }
-    } else if (node instanceof AgentNode && node.llmConfig?.[HOST_KEY_MARKER] === true) {
-      // A fresh record: a copied flow's nodes share their configs with the original's.
-      const config: AgentConfig = { ...node.llmConfig, api_key: apiKey };
-      if (given !== null) config["headers"] = { ...given };
-      node.llmConfig = config;
-    }
-    for (const child of nodeChildren(node)) bindHostCredentials(child.flow, apiKey, headers);
-  }
-}
-
-/** Return the providers whose agents a recorded effective map marks for a host key. */
-export function hostKeyProviders(effective: Readonly<Record<string, Readonly<Config>>>): Set<string> {
-  const providers = new Set<string>();
-  for (const config of Object.values(effective)) {
-    if (config[HOST_KEY_MARKER] === true) providers.add(config["provider"] as string);
-  }
-  return providers;
 }
 
 /** Encode one non-empty static author path. */

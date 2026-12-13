@@ -1,22 +1,24 @@
 kind: run
 flow: |
-  id: routed
-  name: routed
+  id: f
+  name: f
+  llm_config: {provider: openai}
   nodes:
-    agent: {kind: agent, prompt: hi}
-  output: ${agent.output}
+    pick: {kind: code, output: !str, code: "return 'gpt-picked'"}
+    chat:
+      kind: agent
+      prompt: Go.
+      llm_config: {model: '${pick.output}', openai: {temperature: 0.5}}
+  output: ${chat.output}
+env:
+  OPENAI_API_KEY: <key:1>
 run:
   num_workers: 0
   llm_config:
-    provider: anthropic
-    model: claude-sonnet-4-5
-    api_key: <key:1>
-    headers:
-      x-trace: <key:2>
-      X-Gateway: <key:3>
+    provider: openai
 host:
   models:
-    agent:
+    chat:
       agent:
       - reply:
           format: yian.message.v1
@@ -35,7 +37,7 @@ host:
             role: user
             parts:
             - type: text
-              text: hi
+              text: Go.
 expect:
   output:
     status: succeeded
@@ -43,12 +45,10 @@ expect:
   trace:
   - - run_started
     - null
-    - effective_llm_by_static_path:
-        agent:
-          _header_names: [X-Gateway, x-trace]
-          _host_key: true
-          model: claude-sonnet-4-5
-          provider: anthropic
+    - call_time_llm:
+        agents:
+          chat:
+            provider: openai
       num_workers: 0
   - - pool_commit
     - __start__
@@ -69,39 +69,60 @@ expect:
   - - node_succeeded
     - __start__
     - {commit: 6}
-  - [node_started, agent]
+  - [node_started, pick]
+  - - pool_commit
+    - pick
+    - value: gpt-picked
+  - - node_succeeded
+    - pick
+    - {commit: 9}
+  - [node_started, chat]
   - - node_step
-    - agent
-    - n: 1
+    - chat
+    - step:
+        effective_llm_config:
+          _connection:
+            endpoint: https://api.openai.com/v1
+            method: api_key
+            source: environment
+          model: gpt-picked
+          openai:
+            temperature: 0.5
+          provider: openai
+        kind: llm_config
+      n: 1
+  - - node_step
+    - chat
+    - n: 2
       step:
         finish: null
         kind: model_call
-        model: claude-sonnet-4-5
+        model: gpt-picked
         output:
           format: yian.message.v1
           parts:
           - {text: ok, type: text}
           role: assistant
         purpose: chat
-        request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06
+        request_sha256: 7ab958c0188bf3acf07b5575f5269d33d88bda758a5461de755905f02f23cab6
         response_id: null
         usage: null
   - - pool_commit
-    - agent
+    - chat
     - value: ok
   - - pool_commit
-    - agent
-    - {key: agent.new_messages, steps: [9]}
+    - chat
+    - {key: chat.new_messages, steps: [13]}
   - - node_succeeded
-    - agent
-    - {commit: 10, messages: 11}
+    - chat
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: ok
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 18}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -111,21 +132,27 @@ expect:
       output: {}
       interrupted: false
   - - NodeStarted
-    - node_id: agent
-  - - ModelCallStarted
-    - model: claude-sonnet-4-5
-      node_id: agent
-      provider: anthropic
-      purpose: chat
-      n: 1
-  - - ModelCallFinished
-    - model: claude-sonnet-4-5
-      node_id: agent
-      provider: anthropic
-      purpose: chat
-      n: 1
+    - node_id: pick
   - - NodeSucceeded
-    - node_id: agent
+    - node_id: pick
+      output: gpt-picked
+      interrupted: false
+  - - NodeStarted
+    - node_id: chat
+  - - ModelCallStarted
+    - model: gpt-picked
+      node_id: chat
+      provider: openai
+      purpose: chat
+      n: 2
+  - - ModelCallFinished
+    - model: gpt-picked
+      node_id: chat
+      provider: openai
+      purpose: chat
+      n: 2
+  - - NodeSucceeded
+    - node_id: chat
       output: ok
       interrupted: false
   - - NodeStarted
@@ -140,12 +167,12 @@ expect:
   - chunk: ok
     final: false
     key: text
-    node_id: agent
+    node_id: chat
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
-    node_id: agent
+    node_id: chat
     index: 1
-    n: 1
+    n: 2

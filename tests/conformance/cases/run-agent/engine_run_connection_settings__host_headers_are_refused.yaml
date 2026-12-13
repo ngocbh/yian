@@ -9,11 +9,12 @@ run:
   num_workers: 0
   llm_config:
     provider: vllm
-    model: m
-    _host_key: true
+    model: served-model
+    headers:
+      X-Gateway: <key:1>
 expect:
   raises:
     class: RangeError
-    message: llm_config._host_key is internal to recorded runs
+    message: 'llm_config.headers is not accepted: save them with the provider''s login by `yian auth`'
   trace: []
   events: []

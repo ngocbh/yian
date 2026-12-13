@@ -5,13 +5,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { applyEffectiveLlmMap, bindHostCredentials, resolveRunLlm } from "../../src/compile/llm_cascade.ts";
+import { applyEffectiveLlmMap, resolveRunLlm } from "../../src/compile/llm_cascade.ts";
 import { type CompiledFlow, copyGraph } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { mergeLlmConfig } from "../../src/llm_clients/config.ts";
-import { HOST_KEY_MARKER } from "../../src/llm_clients/connection.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import { runFlow } from "../../src/run.ts";
@@ -519,22 +518,17 @@ output: \${a.output}
   expect(effective["a"]!["qwen-cn"]).toEqual({ enable_thinking: true, top_k: 4n, seed: 7n });
 });
 
-test("bindHostCredentials on a copied flow leaves the original's llmConfig unchanged", async () => {
+test("applying a map to a copied flow leaves the original's llmConfig unchanged", async () => {
   const flow = await compiled(PATH_FLOW);
-  const effective = cascade(flow, { provider: "openai" });
-  for (const config of Object.values(effective)) config[HOST_KEY_MARKER] = true;
-  applyEffectiveLlmMap(flow, effective);
-  const before = structuredClone(agentAt(flow, "invoke/inner").llmConfig);
+  applyEffectiveLlmMap(flow, cascade(flow, { provider: "openai" }));
+  const paths = ["outer", "invoke/inner"];
+  const before = paths.map((path) => structuredClone(agentAt(flow, path).llmConfig));
 
   const copy = copyGraph(flow);
-  bindHostCredentials(copy, "sk-secret", { "X-Tenant": "tenant-secret" });
+  applyEffectiveLlmMap(copy, Object.fromEntries(paths.map((path, i) => [path, { ...before[i]!, model: "other-model" }])));
 
-  for (const path of ["outer", "invoke/inner"]) {
-    expect(agentAt(copy, path).llmConfig!["api_key"]).toBe("sk-secret");
-    expect(agentAt(copy, path).llmConfig!["headers"]).toEqual({ "X-Tenant": "tenant-secret" });
-    expect(JSON.stringify(agentAt(flow, path).llmConfig)).not.toContain("secret");
-  }
-  expect(agentAt(flow, "invoke/inner").llmConfig).toEqual(before!);
+  expect(paths.map((path) => agentAt(copy, path).llmConfig!["model"])).toEqual(["other-model", "other-model"]);
+  expect(paths.map((path) => agentAt(flow, path).llmConfig)).toEqual(before);
 });
 
 test("a NaN run input names the field and the input", async () => {

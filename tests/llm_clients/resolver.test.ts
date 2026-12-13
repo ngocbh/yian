@@ -51,7 +51,6 @@ const CASSETTES = fileURLToPath(new URL("../llm/cassettes/", import.meta.url));
 // Far enough ahead that the build-time read never refreshes: the default refresh would use
 // `OpenAIAuth`'s own transport, not the case's replay.
 const FAR_FUTURE = 4_102_444_800;
-const HOST_KEY = "test-host-key";
 const SAVED_KEY = "test-saved-key";
 const ENV_KEY = "test-env-key";
 const ACCESS = "test-access-token";
@@ -100,7 +99,6 @@ const REQUESTS: Record<string, Request> = {
   "anthropic_messages/block_sampling": PLAIN,
   "anthropic_messages/error_401": PLAIN,
   "gemini/plain": PLAIN,
-  "gemini/custom_base_url": PLAIN,
   "gemini/block_merge": PLAIN,
   "gemini/error_400_api_key_invalid": PLAIN,
   "ollama_chat/plain": PLAIN,
@@ -197,7 +195,6 @@ const SAVED_SETTINGS: Login = {
   organization: "org-test",
   project: "proj-test",
 };
-const SETTINGS = { organization: "org-test", project: "proj-test", headers: { "X-Gateway": "gateway-1" } };
 
 /** The built expectation of an OpenAI API-key route sending `key`. */
 function openaiKey(key: string): Built {
@@ -263,8 +260,7 @@ function blockOnResponses(provider: string, model: string): Failed {
 const AZURE_NO_CREDENTIAL: Failed = {
   error: RangeError,
   message:
-    "provider azure has no credential; set llm_config.api_key with llm_config.base_url, run " +
-    "'yian auth azure', or set AZURE_OPENAI_API_KEY or AZURE_OPENAI_AD_TOKEN",
+    "provider azure has no credential; run 'yian auth azure', or set AZURE_OPENAI_API_KEY or AZURE_OPENAI_AD_TOKEN",
   at: "build",
 };
 const AZURE_NO_VERSION: Failed = {
@@ -284,27 +280,13 @@ function anthropicKey(key: string): Built {
   return sends("anthropic", "claude-sonnet-4-5", xApiKey(key), { account: accountHash(key) });
 }
 
-/** Resolve the default config against the saved subscription, then give it a host key. */
-function hostKeyOnSubscription({ env }: Setup): AgentConfig {
-  const config = resolveModelConfig({}, { env });
-  expect((config["_connection"] as Connection).method).toBe("subscription");
-  return { ...config, api_key: HOST_KEY };
-}
-
 const CASES: Case[] = [
   {
-    name: "openai host key",
-    config: { ...OPENAI, api_key: HOST_KEY },
-    env: {},
+    name: "openai OPENAI_API_KEY with an LLMConfig",
+    config: new LLMConfig(OPENAI),
+    env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
-    expect: openaiKey(HOST_KEY),
-  },
-  {
-    name: "openai host key in an LLMConfig",
-    config: new LLMConfig({ ...OPENAI, api_key: HOST_KEY }),
-    env: {},
-    golden: "openai_responses/plain",
-    expect: openaiKey(HOST_KEY),
+    expect: openaiKey(ENV_KEY),
   },
   {
     name: "openai saved key",
@@ -329,27 +311,12 @@ const CASES: Case[] = [
     expect: openaiKey(ENV_KEY),
   },
   {
-    name: "openai host key with base_url",
-    config: { ...OPENAI, api_key: HOST_KEY, base_url: "https://gateway.example/v1" },
-    env: { OPENAI_BASE_URL: "https://ignored.example/v1" },
-    golden: "openai_responses/plain",
-    edit: { url: "https://gateway.example/v1/responses" },
-    expect: openaiKey(HOST_KEY),
-  },
-  {
     name: "openai OPENAI_BASE_URL",
     config: OPENAI,
     env: { OPENAI_API_KEY: ENV_KEY, OPENAI_BASE_URL: "https://proxy.example/v1" },
     golden: "openai_responses/plain",
     edit: { url: "https://proxy.example/v1/responses" },
     expect: openaiKey(ENV_KEY),
-  },
-  {
-    name: "openai host key with connection settings",
-    config: { ...OPENAI, api_key: HOST_KEY, ...SETTINGS },
-    env: {},
-    golden: "openai_responses/connection_settings",
-    expect: openaiKey(HOST_KEY),
   },
   {
     name: "openai saved login with a header value holding a tab",
@@ -425,31 +392,6 @@ const CASES: Case[] = [
     expect: SUBSCRIBED,
   },
   {
-    name: "host key on a subscription connection, OPENAI_BASE_URL set",
-    config: hostKeyOnSubscription,
-    saved: SUBSCRIPTION,
-    env: { OPENAI_BASE_URL: "https://proxy.example/v1" },
-    golden: "openai_responses/plain",
-    edit: { url: "https://proxy.example/v1/responses" },
-    expect: openaiKey(HOST_KEY),
-  },
-  {
-    name: "host key on a subscription connection, OPENAI_BASE_URL empty",
-    config: hostKeyOnSubscription,
-    saved: SUBSCRIPTION,
-    env: { OPENAI_BASE_URL: "" },
-    golden: "openai_responses/plain",
-    expect: openaiKey(HOST_KEY),
-  },
-  {
-    name: "host key on a subscription connection, OPENAI_BASE_URL unset",
-    config: hostKeyOnSubscription,
-    saved: SUBSCRIPTION,
-    env: {},
-    golden: "openai_responses/plain",
-    expect: openaiKey(HOST_KEY),
-  },
-  {
     name: "openai missing key",
     config: OPENAI,
     env: {},
@@ -481,7 +423,7 @@ const CASES: Case[] = [
     },
   },
   {
-    name: "openai host connection without its key",
+    name: "openai connection of a key its host passed",
     config: {
       ...OPENAI,
       _connection: {
@@ -494,13 +436,7 @@ const CASES: Case[] = [
     },
     env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
-    expect: {
-      error: AuthError,
-      message:
-        "This run's openai API key came from the host's llmConfig.api_key and is not recorded; " +
-        "pass it to advance as apiKey",
-      at: "build",
-    },
+    expect: { error: RangeError, message: "Invalid internal connection method or source", at: "build" },
   },
   {
     name: "openai environment key changed after the build",
@@ -589,13 +525,6 @@ const CASES: Case[] = [
     },
   },
   {
-    name: "xai host key",
-    config: { ...XAI, api_key: HOST_KEY },
-    env: {},
-    golden: "openai_chat/xai_plain",
-    expect: sends("xai", "grok-4", bearer(HOST_KEY), { warns: true }),
-  },
-  {
     name: "xai saved key",
     config: {},
     saved: { provider: "xai", credentials: new ApiKeyCredentials(SAVED_KEY), model: "grok-4" },
@@ -621,27 +550,12 @@ const CASES: Case[] = [
     expect: sends("xai", "grok-4", bearer(ENV_KEY), { warns: true }),
   },
   {
-    name: "xai host key with headers",
-    config: { ...XAI, api_key: HOST_KEY, headers: VENDOR_HEADERS },
-    env: {},
-    golden: "openai_chat/connection_settings",
-    expect: sends("xai", "grok-4", bearer(HOST_KEY), { warns: true }),
-  },
-  {
     name: "xai saved login with saved headers",
     config: {},
     saved: { provider: "xai", credentials: new ApiKeyCredentials(SAVED_KEY, VENDOR_HEADERS), model: "grok-4" },
     env: {},
     golden: "openai_chat/connection_settings",
     expect: sends("xai", "grok-4", bearer(SAVED_KEY), { warns: true }),
-  },
-  {
-    name: "xai host key with base_url",
-    config: { ...XAI, api_key: HOST_KEY, base_url: "https://gateway.example/v1" },
-    env: {},
-    golden: "openai_chat/xai_plain",
-    edit: { url: "https://gateway.example/v1/chat/completions" },
-    expect: sends("xai", "grok-4", bearer(HOST_KEY), { warns: true }),
   },
   {
     name: "deepseek DEEPSEEK_API_KEY",
@@ -763,22 +677,7 @@ const CASES: Case[] = [
     expect: sends("vllm", "served-model", bearer(ENV_KEY)),
   },
   {
-    name: "vllm config base_url beside VLLM_BASE_URL",
-    config: { ...VLLM, api_key: HOST_KEY, base_url: "https://gateway.example/v1" },
-    env: { VLLM_BASE_URL: "http://gpu-box:8000/v1" },
-    golden: "openai_chat/vllm_plain",
-    edit: { url: "https://gateway.example/v1/chat/completions" },
-    expect: sends("vllm", "served-model", bearer(HOST_KEY)),
-  },
-  {
-    name: "azure host key with base_url, the AD token ignored",
-    config: { ...AZURE, api_key: HOST_KEY },
-    env: { ...AZURE_ENV, AZURE_OPENAI_AD_TOKEN: AD_TOKEN, AZURE_OPENAI_API_KEY: ENV_KEY },
-    golden: "openai_chat/azure_plain",
-    expect: sends("azure", "my-deploy", apiKey(HOST_KEY)),
-  },
-  {
-    name: "azure saved login",
+    name: "azure saved login, the environment's key and AD token ignored",
     config: {},
     saved: {
       provider: "azure",
@@ -786,7 +685,7 @@ const CASES: Case[] = [
       model: "my-deploy",
       endpoint: `${AZURE_ENDPOINT}/`,
     },
-    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
+    env: { ...AZURE_ENV, AZURE_OPENAI_AD_TOKEN: AD_TOKEN, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_chat/azure_plain",
     expect: sends("azure", "my-deploy", apiKey(SAVED_KEY)),
   },
@@ -987,13 +886,6 @@ const CASES: Case[] = [
     expect: blockOnResponses("vllm", "my-codex-finetune"),
   },
   {
-    name: "anthropic host key",
-    config: { ...ANTHROPIC, api_key: HOST_KEY },
-    env: { ANTHROPIC_API_KEY: ENV_KEY },
-    golden: "anthropic_messages/plain",
-    expect: anthropicKey(HOST_KEY),
-  },
-  {
     name: "anthropic saved key",
     config: {},
     saved: { provider: "anthropic", credentials: new ApiKeyCredentials(SAVED_KEY), model: "claude-sonnet-4-5" },
@@ -1011,9 +903,8 @@ const CASES: Case[] = [
   {
     name: "anthropic ANTHROPIC_BASE_URL",
     config: ANTHROPIC,
-    env: { ANTHROPIC_API_KEY: ENV_KEY, ANTHROPIC_BASE_URL: "https://proxy.example/anthropic" },
-    golden: "anthropic_messages/plain",
-    edit: { url: "https://proxy.example/anthropic/v1/messages" },
+    env: { ANTHROPIC_API_KEY: ENV_KEY, ANTHROPIC_BASE_URL: "https://gateway.example.com/anthropic" },
+    golden: "anthropic_messages/custom_base_url",
     expect: anthropicKey(ENV_KEY),
   },
   {
@@ -1022,13 +913,6 @@ const CASES: Case[] = [
     env: { ANTHROPIC_API_KEY: ENV_KEY, ANTHROPIC_BASE_URL: "" },
     golden: "anthropic_messages/plain",
     expect: anthropicKey(ENV_KEY),
-  },
-  {
-    name: "anthropic config base_url beside ANTHROPIC_BASE_URL",
-    config: { ...ANTHROPIC, api_key: HOST_KEY, base_url: "https://gateway.example.com/anthropic" },
-    env: { ANTHROPIC_BASE_URL: "https://proxy.example/anthropic" },
-    golden: "anthropic_messages/custom_base_url",
-    expect: anthropicKey(HOST_KEY),
   },
   {
     name: "anthropic saved login with headers",
@@ -1055,13 +939,6 @@ const CASES: Case[] = [
     env: { ANTHROPIC_API_KEY: "" },
     golden: "anthropic_messages/plain",
     expect: missingKey("anthropic", "ANTHROPIC_API_KEY"),
-  },
-  {
-    name: "google host key",
-    config: { ...GOOGLE, api_key: HOST_KEY },
-    env: { GOOGLE_API_KEY: ENV_KEY },
-    golden: "gemini/plain",
-    expect: sends("google", "gemini-2.5-flash", googKey(HOST_KEY)),
   },
   {
     name: "google saved key",
@@ -1137,13 +1014,6 @@ const CASES: Case[] = [
     },
   },
   {
-    name: "google config base_url is the API root",
-    config: { ...GOOGLE, api_key: HOST_KEY, base_url: "https://gateway.example.com/gemini" },
-    env: {},
-    golden: "gemini/custom_base_url",
-    expect: sends("google", "gemini-2.5-flash", googKey(HOST_KEY)),
-  },
-  {
     name: "google with a block",
     config: {
       ...GOOGLE,
@@ -1188,8 +1058,8 @@ const CASES: Case[] = [
     expect: sends("ollama", "qwen3", {}),
   },
   {
-    name: "ollama a config api_key and OLLAMA_API_KEY are never sent",
-    config: { ...OLLAMA, api_key: HOST_KEY },
+    name: "ollama OLLAMA_API_KEY is never sent",
+    config: OLLAMA,
     env: { OLLAMA_API_KEY: ENV_KEY },
     golden: "ollama_chat/plain",
     expect: sends("ollama", "qwen3", {}),

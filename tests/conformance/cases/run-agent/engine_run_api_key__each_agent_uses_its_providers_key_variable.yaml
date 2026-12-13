@@ -21,12 +21,14 @@ flow: |
       depends_on: [other]
       llm_config: {inherit: false, provider: vllm, model: other-model}
   output: ${optout.output}
+env:
+  VLLM_API_KEY: <key:1>
+  ANTHROPIC_API_KEY: <key:2>
 run:
   num_workers: 0
   llm_config:
     provider: vllm
     model: served-model
-    api_key: <key:1>
 host:
   models:
     inherits:
@@ -118,15 +120,24 @@ expect:
     - null
     - effective_llm_by_static_path:
         child/nested:
-          _host_key: true
+          _connection:
+            endpoint: null
+            method: api_key
+            source: environment
           model: nested-model
           provider: vllm
         inherits:
-          _host_key: true
+          _connection:
+            endpoint: null
+            method: api_key
+            source: environment
           model: served-model
           provider: vllm
         optout:
-          _host_key: true
+          _connection:
+            endpoint: null
+            method: api_key
+            source: environment
           model: other-model
           provider: vllm
         other:

@@ -1,6 +1,6 @@
 /**
  * `yian run --resume` checks the recorded provider keys before it writes: environment keys, saved
- * logins, keys typed at a prompt, and keys only the host can supply. The model is a fake `fetch`.
+ * logins and keys typed at a prompt. The model is a fake `fetch`.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -13,7 +13,7 @@ import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { type RunEvent, NodeStarted } from "../../src/events.ts";
 import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
-import { type RunFlowOptions, runFlow } from "../../src/run.ts";
+import { runFlow } from "../../src/run.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -135,10 +135,7 @@ function flowFile(dir = tmp, provider = "openai", text = FLOW): string {
  */
 async function unfinishedLog(
   flow: string,
-  { envVar = "OPENAI_API_KEY" as string | null, key = "sk-fake", ...options }: {
-    envVar?: string | null;
-    key?: string;
-  } & RunFlowOptions = {},
+  { envVar = "OPENAI_API_KEY", key = "sk-fake" }: { envVar?: string | null; key?: string } = {},
 ): Promise<string> {
   const dir = join(flow, "..");
   const loaded = await loadFlow(readFileSync(flow, "utf8"), { searchPaths: [dir] });
@@ -151,7 +148,6 @@ async function unfinishedLog(
     log,
     onEvent: interrupt,
     env: (name) => (Object.hasOwn(runVars, name) ? runVars[name] : undefined),
-    ...options,
   });
   await expect(run).rejects.toThrow("host interruption");
   return log;
@@ -405,35 +401,6 @@ test("resume key prompt ctrl c leaves the log unchanged", async () => {
   await resumesWithTheKey(flow, log);
 });
 
-test("resume of a host key run says the host must resume it", async () => {
-  const flow = flowFile();
-  const llmConfig = { provider: "openai", model: "m", api_key: "sk-h" };
-  const log = await unfinishedLog(flow, { envVar: null, llmConfig });
-  const before = readFileSync(log);
-  vars["OPENAI_API_KEY"] = "sk-h";
-
-  const result = await withFetch(noModel, () => resume(log));
-
-  expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("advance({ log, apiKey })");
-  expect(result.output).toContain("cannot supply");
-  expect(readFileSync(log)).toEqual(before);
-});
-
-test("resume of a host key run with headers names both", async () => {
-  const flow = flowFile();
-  const llmConfig = { provider: "openai", model: "m", api_key: "sk-h", headers: { "X-Gateway": "gw-6a1f" } };
-  const log = await unfinishedLog(flow, { envVar: null, llmConfig });
-  const before = readFileSync(log);
-
-  const result = await withFetch(noModel, () => resume(log));
-
-  expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("advance({ log, apiKey, headers })");
-  expect(result.output).not.toContain("gw-6a1f");
-  expect(readFileSync(log)).toEqual(before);
-});
-
 test("resume of a login saved again with other settings fails", async () => {
   const flow = flowFile();
   const store = new AuthStore(null, { env });
@@ -525,25 +492,28 @@ const CALL_TIME_FLOW = FLOW.replace(
   "    prompt: \"Write about ${text}\"\n    llm_config: {model: '${prep.output}'}\n",
 ).replace("llm_config: {provider: PROVIDER, model: offline-model}", "llm_config: {provider: openai}");
 
-test("resume of a call time host key selection says the host must resume it", async () => {
-  const flow = flowFile(tmp, "openai", CALL_TIME_FLOW);
-  const llmConfig = { provider: "openai", api_key: "sk-h", headers: { "X-Gateway": "gw-6a1f" } };
-  const log = await unfinishedLog(flow, { envVar: null, llmConfig });
-  const before = readFileSync(log);
-  expect(before.toString()).toContain('"call_time_llm"');
-  vars["OPENAI_API_KEY"] = "sk-h";
+// A run recorded when hosts still passed their keys: its configs marked, with no connection, or
+// the key named by the selection its call-time agent would use.
+test.each([
+  ["an agent", FLOW, /"_connection":\{[^}]*\}/, '"_host_key":true'],
+  ["a call time agent", CALL_TIME_FLOW, '"host":null', '"host":{"provider":"openai"}'],
+])("resume of a run whose host passed the key of %s is refused before any key is asked for", async (_, text, found, marked) => {
+  const log = await unfinishedLog(flowFile(tmp, "openai", text));
+  const recorded = readFileSync(log, "utf8");
+  const before = recorded.replace(found, marked);
+  expect(before).not.toBe(recorded);
+  writeFileSync(log, before);
 
-  const result = await withFetch(noModel, () => resume(log));
+  const result = await withFetch(noModel, () => resume(log, (keys) => keys.write("sk-fake\r")));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("this run's openai API key came from a host's llm_config.api_key");
-  expect(result.output).toContain("advance({ log, apiKey, headers })");
-  expect(result.output).not.toContain("gw-6a1f");
-  expect(result.output).not.toContain("sk-h");
-  expect(readFileSync(log)).toEqual(before);
+  expect(result.output).toContain("this run used a provider key its host passed (llm_config.api_key)");
+  expect(result.output).toContain("start a new run");
+  expect(result.prompts).toBe(0);
+  expect(readFileSync(log, "utf8")).toBe(before);
 });
 
-test("resume of a call time selection without a host key runs", async () => {
+test("resume of a call time agent's run asks for its key and runs", async () => {
   const flow = flowFile(tmp, "openai", CALL_TIME_FLOW);
   const log = await unfinishedLog(flow);
   expect(readFileSync(log, "utf8")).toContain('"call_time_llm"');

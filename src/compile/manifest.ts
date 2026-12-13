@@ -147,17 +147,16 @@ const IGNORED_KIND_FIELDS: Readonly<Record<string, readonly string[]>> = {
   [NodeKind.END]: [],
   // `llmConfig` is always run-resolved; `ownLlmConfig` is the authored identity source.
   // `llmConfigLabel` is render-only. `wiresLlmConfig` and `llmValueTypes` are derived from the
-  // layers; the reserved wiring they decide is manifested with the wiring. `callTime` and
-  // `hostCredentials` are run-resolved like `llmConfig`. `steerInbox` mirrors the reserved
-  // `__steer_inbox` wiring, manifested with the wiring, and `memoryInputs` the reserved
-  // `__memory_<input>` wiring of the memory grants `tools` holds as authored.
+  // layers; the reserved wiring they decide is manifested with the wiring. `callTime` is
+  // run-resolved like `llmConfig`. `steerInbox` mirrors the reserved `__steer_inbox` wiring,
+  // manifested with the wiring, and `memoryInputs` the reserved `__memory_<input>` wiring of the
+  // memory grants `tools` holds as authored.
   [NodeKind.AGENT]: [
     "llmConfig",
     "llmConfigLabel",
     "wiresLlmConfig",
     "llmValueTypes",
     "callTime",
-    "hostCredentials",
     "steerInbox",
     "memoryInputs",
   ],

@@ -182,7 +182,7 @@ function tooDeep(limit: number): string {
 
 describe("configErrors", () => {
   test("a valid layer has none", () => {
-    expect(configErrors({ provider: "openai", model: "gpt-5.5", api_key: "k" })).toEqual([]);
+    expect(configErrors({ provider: "openai", model: "gpt-5.5" })).toEqual([]);
   });
 
   test("a provider block reports its field", () => {
@@ -190,11 +190,24 @@ describe("configErrors", () => {
     expect(errors).toEqual([{ field: "openai.temperature", message: "Input should be a valid number" }]);
   });
 
-  test("a key without a provider has no field", () => {
-    const errors = configErrors({ api_key: "k" });
-    expect(errors).toEqual([
-      { field: null, message: "llm_config.api_key needs llm_config.provider, so the key goes only to that provider" },
-    ]);
+  test("a credential is reported at its field, with what to do instead and never its value", () => {
+    const key = "sk-pasted-key";
+    for (const [field, value] of Object.entries({
+      api_key: key,
+      organization: key,
+      project: key,
+      headers: { [key]: key },
+      base_url: `https://${key}.example/v1`,
+    })) {
+      for (const layer of [{ [field]: value }, { provider: "openai", model: "gpt-5.5", [field]: value }]) {
+        const errors = configErrors(layer);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]!.field).toBe(field);
+        expect(errors[0]!.message).toStartWith(`llm_config.${field} is `);
+        expect(errors[0]!.message).toMatch(/yian auth|in the run's environment/);
+        expect(JSON.stringify(errors)).not.toContain(key);
+      }
+    }
   });
 
   test("an extra top-level key is reported without its name", () => {
@@ -243,33 +256,9 @@ describe("configErrors", () => {
       { field: "azure.logit_bias", message: "an entry's key: String should match pattern '^[0-9]+$'" },
       { field: "azure.logit_bias", message: "an entry's value: Input should be less than or equal to 100" },
     ]);
-    expect(configErrors({ provider: "openai", api_key: "k", headers: { "sk-pasted-key": 1n } })).toEqual([
-      { field: "headers", message: "an entry's value: Input should be a valid string" },
-    ]);
   });
 
-  test("a header's bad value or repeated name is reported without its name; a refused name is named", () => {
-    const layer = { provider: "openai", api_key: "k" };
-    expect(configErrors({ ...layer, headers: { "sk-pasted-key": "" } })).toEqual([
-      {
-        field: "headers",
-        message: "a header value must be non-empty visible ASCII, with spaces or tabs only between characters",
-      },
-    ]);
-    const long = "a".repeat(current().maxHeaderValueChars + 1);
-    expect(configErrors({ ...layer, headers: { "sk-pasted-key": long } })).toEqual([
-      { field: "headers", message: `a header value must be at most ${current().maxHeaderValueChars} characters` },
-    ]);
-    expect(configErrors({ ...layer, headers: { "sk-pasted-key": "a", "SK-PASTED-KEY": "b" } })).toEqual([
-      { field: "headers", message: "a header name is given more than once (names ignore case)" },
-    ]);
-    // A refused name is one of yian's, so it can't be a pasted key.
-    expect(configErrors({ ...layer, headers: { Authorization: "a" } })).toEqual([
-      { field: "headers", message: `header Authorization is refused: ${REFUSED_HEADER_NAMES["authorization"]}` },
-    ]);
-  });
-
-  test("no error names a key of headers or of a mapping field in any provider block", () => {
+  test("no error names a key of a mapping field in any provider block", () => {
     const key = "sk-pasted-key";
     const entries: Record<string, unknown>[] = [
       { [key]: 1n },
@@ -297,23 +286,10 @@ describe("configErrors", () => {
     }
     expect([...blocks].sort()).toEqual(["azure", "openai", "openrouter", "vllm"]);
     expect(refused).toBeGreaterThan(entries.length);
-    const badHeaders: Record<string, unknown>[] = [
-      { [key]: 1n },
-      { [key]: true },
-      { [key]: "" },
-      { [key]: "a\nb" },
-      { [key]: "v".repeat(current().maxHeaderValueChars + 1) },
-      { [key]: "a", [key.toUpperCase()]: "b" },
-    ];
-    for (const headers of badHeaders) {
-      const errors = configErrors({ provider: "openai", api_key: "k", headers });
-      expect(errors.length).toBeGreaterThan(0);
-      expect(JSON.stringify(errors)).not.toContain(key);
-    }
   });
 
-  test("a bad base_url with a key names base_url", () => {
-    const errors = configErrors({ provider: "openai", api_key: "k", base_url: "http://example.com/v1" });
+  test("a bad Azure base_url names base_url", () => {
+    const errors = configErrors({ provider: "azure", base_url: "http://example.com/" });
     expect(errors.map((error) => error.field)).toEqual(["base_url"]);
   });
 
@@ -359,9 +335,9 @@ describe("configErrors", () => {
   });
 
   test("the layer given is not changed", () => {
-    const layer = { provider: "openai", api_key: "k" };
+    const layer = { provider: "openai", openai: { temperature: 1 } };
     configErrors(layer);
-    expect(layer).toEqual({ provider: "openai", api_key: "k" });
+    expect(layer).toEqual({ provider: "openai", openai: { temperature: 1 } });
   });
 
   test.each([
@@ -408,7 +384,7 @@ describe("configCheck", () => {
   });
 
   test("text prints ok for a valid layer", async () => {
-    const io = fakeIo({ stdin: '{"provider": "openai", "model": "gpt-5.5", "api_key": "k"}' });
+    const io = fakeIo({ stdin: '{"provider": "openai", "model": "gpt-5.5"}' });
     expect(await run(configCheck, jsonArgs(false), io)).toEqual({ code: 0, out: "ok\n", err: "" });
   });
 
@@ -448,8 +424,11 @@ describe("configCheck", () => {
     ],
     [
       "headers",
-      { provider: "openai", api_key: "k", headers: { "sk-pasted-key": 1 } },
-      { field: "headers", message: "an entry's value: Input should be a valid string" },
+      { provider: "openai", headers: { "sk-pasted-key": 1 } },
+      {
+        field: "headers",
+        message: "llm_config.headers is not accepted: save them with the provider's login by `yian auth`",
+      },
     ],
   ])("a bad entry's key in %s is not printed, in text or in JSON", async (_, layer, problem) => {
     const stdin = JSON.stringify(layer);
@@ -505,13 +484,16 @@ describe("configCheck", () => {
     const valid = await run(configCheck, jsonArgs(true), fakeIo({ stdin: '{"provider": "openai"}' }));
     expect(valid.code).toBe(0);
     expect(JSON.parse(valid.out)).toEqual({ format: "yian.cli.v1", ok: true, errors: [] });
-    const invalid = await run(configCheck, jsonArgs(true), fakeIo({ stdin: '{"api_key": "k"}' }));
+    const invalid = await run(configCheck, jsonArgs(true), fakeIo({ stdin: '{"project": "p"}' }));
     expect(invalid.code).toBe(1);
     expect(JSON.parse(invalid.out)).toEqual({
       format: "yian.cli.v1",
       ok: false,
       errors: [
-        { field: null, message: "llm_config.api_key needs llm_config.provider, so the key goes only to that provider" },
+        {
+          field: "project",
+          message: "llm_config.project is not accepted: save it with the provider's login by `yian auth`",
+        },
       ],
     });
   });
@@ -2059,6 +2041,15 @@ function fakeChatModel() {
   return fake;
 }
 
+/** The login a reply check's model is built over: `[key, endpoint, headers]`, or `null` for none. */
+function checkedLogin({ config, options }: ReturnType<typeof fakeChatModel>["built"][number]) {
+  const connection = options!.snapshot!.connections[config["provider"] as string];
+  if (connection === undefined) return null;
+  const credentials = [...options!.savedKeys!.values()];
+  expect(credentials).toHaveLength(1);
+  return [credentials[0]!.apiKey, connection.endpoint, Object.fromEntries(credentials[0]!.headers)] as const;
+}
+
 describe("modelAnswers", () => {
   const never = new AbortController().signal;
   const io = (env: Record<string, string> = {}) => fakeIo({ env }).io;
@@ -2070,14 +2061,12 @@ describe("modelAnswers", () => {
     const azureIo = io();
     expect(await modelAnswers("azure", "dep", "private-key", "https://r/", {}, azureIo, deps, never)).toBeNull();
     const [{ config, options }] = fake.built as [(typeof fake.built)[0]];
-    expect(config).toEqual({ provider: "azure", model: "dep", api_key: "private-key", base_url: "https://r/" });
+    expect(config).toEqual({ provider: "azure", model: "dep" });
+    expect(checkedLogin(fake.built[0]!)).toEqual(["private-key", "https://r/", {}]);
     expect(options.env).toBe(azureIo.env);
     expect(options.snapshot).toBeInstanceOf(ConnectionSnapshot);
-    expect([options.snapshot!.defaults, options.snapshot!.providerModels, options.snapshot!.connections]).toEqual([
-      {},
-      {},
-      {},
-    ]);
+    expect([options.snapshot!.defaults, options.snapshot!.providerModels]).toEqual([{}, {}]);
+    expect(Object.keys(options.snapshot!.connections)).toEqual(["azure"]);
     expect(options.signal).toBeInstanceOf(AbortSignal);
     expect(options.onWarning).toBeInstanceOf(Function);
     expect(fake.requests).toEqual([
@@ -2098,9 +2087,52 @@ describe("modelAnswers", () => {
     // A keyless vLLM login is checked with the client's dummy key, not VLLM_API_KEY.
     const ambient = io({ VLLM_API_KEY: "private-ambient" });
     expect(await modelAnswers("vllm", "m1", null, null, {}, ambient, deps, never)).toBeNull();
-    expect(fake.built.at(-1)!.config).toEqual({ provider: "vllm", model: "m1", api_key: "EMPTY" });
+    expect(fake.built.at(-1)!.config).toEqual({ provider: "vllm", model: "m1" });
+    expect(checkedLogin(fake.built.at(-1)!)).toEqual(["EMPTY", null, {}]);
     expect(await modelAnswers("ollama", "m1", null, null, {}, ambient, deps, never)).toBeNull();
     expect(fake.built.at(-1)!.config).toEqual({ provider: "ollama", model: "m1" });
+    expect(checkedLogin(fake.built.at(-1)!)).toBeNull();
+  });
+
+  // The real factory resolves the login, reading no store and no ambient key.
+  test.each<[string, string | null, string | null, Record<string, string>, string, Record<string, string | null>]>([
+    [
+      "anthropic",
+      "private-key",
+      null,
+      { "x-trace": "t", "X-Gateway": "gw" },
+      "https://api.anthropic.com/v1/messages",
+      { "x-api-key": "private-key", "x-gateway": "gw", "x-trace": "t" },
+    ],
+    [
+      "azure",
+      "private-key",
+      "https://r.openai.azure.com/",
+      { "X-Gateway": "gw" },
+      "https://r.openai.azure.com/openai/deployments/m1/chat/completions?api-version=2025-03-01-preview",
+      { "api-key": "private-key", authorization: null, "x-gateway": "gw" },
+    ],
+    ["vllm", null, null, {}, "http://gpu-box:8000/v1/chat/completions", { authorization: "Bearer EMPTY" }],
+    ["ollama", null, null, {}, "http://localhost:11434/api/chat", { authorization: null }],
+  ])("a %s check sends the login being saved and nothing ambient", async (provider, key, endpoint, headers, url, sent) => {
+    const requests: { url: string; headers: Headers }[] = [];
+    const send: Send = async (input, init) => {
+      requests.push({ url: String(input), headers: new Headers(init.headers) });
+      return refusal(401, "refused");
+    };
+    const env = {
+      YIAN_AUTH_FILE: "/no/such/place/auth.json",
+      ANTHROPIC_API_KEY: "ambient",
+      AZURE_OPENAI_API_KEY: "ambient",
+      AZURE_OPENAI_AD_TOKEN: "ambient",
+      VLLM_API_KEY: "ambient",
+      VLLM_BASE_URL: "http://gpu-box:8000/v1",
+      OPENAI_API_VERSION: "2025-03-01-preview",
+    };
+    const problem = await modelAnswers(provider, "m1", key, endpoint, headers, io(env), { chatModel: realChatModel(send) }, never);
+    expect(problem).toContain("refused");
+    expect(requests.map((request) => request.url)).toEqual([url]);
+    expect(Object.fromEntries(Object.keys(sent).map((name) => [name, requests[0]!.headers.get(name)]))).toEqual(sent);
   });
 
   // Model answers mutes the unknown model warning.
@@ -2148,12 +2180,12 @@ describe("modelAnswers", () => {
     fake.failure = named("RuntimeError", "gateway rejected gwvalue7");
     const deps = { chatModel: fake.chatModel };
     const problem = await modelAnswers("anthropic", "claude-x", "private-key", null, { "X-G": "gwvalue7" }, io(), deps, never);
-    expect(fake.built[0]!.config["headers"]).toEqual({ "X-G": "gwvalue7" });
+    expect(checkedLogin(fake.built[0]!)![2]).toEqual({ "X-G": "gwvalue7" });
     expect(problem).toBe("RuntimeError: gateway rejected [REDACTED]");
 
     fake.failure = undefined;
     expect(await modelAnswers("anthropic", "claude-x", "private-key", null, {}, io(), deps, never)).toBeNull();
-    expect(fake.built.at(-1)!.config).not.toHaveProperty("headers");
+    expect(checkedLogin(fake.built.at(-1)!)![2]).toEqual({});
   });
 
   test("a failure folds whitespace and is cut at 200 characters after the name", async () => {
@@ -2280,7 +2312,7 @@ function azureServing(api: "chat" | "responses" | "neither"): Replier {
  * `setupAuth` with a fake `listModels` and a fake `chatModel`. The listing
  * records `[provider, apiKey, baseUrl]`, the headers and the signal of each call, then waits for
  * its signal when `wait` is set, throws `models` when it is an error, or answers it. Each reply
- * check's config is in `chat.built`; `answers()` gives `[provider, model, api_key, base_url]` per
+ * check's config is in `chat.built`; `answers()` gives `[provider, model, key, endpoint]` per
  * check and `answerHeaders()` the headers.
  */
 function checks() {
@@ -2305,8 +2337,11 @@ function checks() {
     return fake.models;
   }) as NonNullable<AuthDeps["listModels"]>;
   const answers = () =>
-    chat.built.map(({ config }) => [config["provider"], config["model"], config["api_key"] ?? null, config["base_url"] ?? null]);
-  const answerHeaders = () => chat.built.map(({ config }) => config["headers"] ?? {});
+    chat.built.map((built) => {
+      const [key, endpoint] = checkedLogin(built) ?? [null, null];
+      return [built.config["provider"], built.config["model"], key, endpoint];
+    });
+  const answerHeaders = () => chat.built.map((built) => checkedLogin(built)?.[2] ?? {});
   const deps: AuthDeps = { ...setup.deps, listModels, chatModel: chat.chatModel };
   return { ...setup, deps, fake, chat, answers, answerHeaders };
 }

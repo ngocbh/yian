@@ -43,7 +43,7 @@ test("a composer tag is read and consumed", () => {
 test("a bad composer value is reported at the ask's adaptive llm_config", () => {
   const text = ask("        provider: openai\n        api_key: ${input.model}\n");
   const error = loadError(() => assembleText(text, "f.yaml"));
-  expect(error.message).toStartWith("node 'q' adaptive_questions.llm_config.api_key is a host credential");
+  expect(error.message).toStartWith("node 'q' adaptive_questions.llm_config.api_key is not accepted");
   expect(error.message).not.toContain("q__compose");
   const line = text.split("\n").findIndex((row) => row.includes("api_key:")) + 1;
   expect(error.diagnostic.frames.at(-1)!.range.startLine).toBe(line);

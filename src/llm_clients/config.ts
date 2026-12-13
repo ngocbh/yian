@@ -17,7 +17,6 @@ import { isRecord } from "../typesys/index.ts";
 import type { StructuredOutput } from "../llm/events.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { fromHost as hostValue } from "../typesys/values.ts";
-import { HeaderError, validateHeaderName, validateHeaders, validateOrganization } from "./connection_settings.ts";
 import { CHAT_APIS, type ChatApi, PROVIDER_BASE_URL, sendsToResponses, takesApi } from "./endpoints.ts";
 import { blockSchema, checkBlock, choices, type Issue, PROVIDER_BLOCKS, ValidationError } from "./provider_blocks.ts";
 
@@ -99,11 +98,7 @@ const PROVIDER_CHOICES = `Input should be ${choices(SUPPORTED_LLM_PROVIDERS)}`;
 export const LLM_CONFIG_KEYS: ReadonlySet<string> = new Set([
   "provider",
   "model",
-  "api_key",
   "base_url",
-  "organization",
-  "project",
-  "headers",
   "structured_output",
   "api",
   ...SUPPORTED_LLM_PROVIDERS,
@@ -341,93 +336,6 @@ function readApi(value: unknown, provider: LLMProvider | null, issues: Issue[]):
 }
 
 /**
- * Return `value` read as connection headers, appending its issues to `issues`.
- *
- * A non-record is `dict_type` and a non-string value `string_type`; an empty record is `null`;
- * then the names and values must pass `validateHeaders` for every provider. An issue about one
- * header also carries its message without the header's name, as a mapping field's entry does.
- */
-function readHeaders(value: unknown, issues: Issue[]): Record<string, string> | null {
-  if (value === null || value === undefined) return null;
-  if (!isRecord(value)) {
-    issues.push({ loc: ["headers"], type: "dict_type", msg: "Input should be a valid dictionary" });
-    return null;
-  }
-  const entries = Object.entries(value).filter(([, item]) => item !== undefined);
-  const before = issues.length;
-  const msg = "Input should be a valid string";
-  for (const [name, item] of entries) {
-    if (typeof item !== "string") {
-      const unnamed = { unnamedLoc: ["headers"], unnamedError: `an entry's value: ${msg}` };
-      issues.push({ loc: ["headers", name], type: "string_type", msg, ...unnamed });
-    }
-  }
-  if (issues.length > before || entries.length === 0) return null;
-  try {
-    return validateHeaders(value, null);
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
-    const issue = valueError(["headers"], error.message);
-    issues.push(error instanceof HeaderError ? { ...issue, unnamedError: error.unnamed } : issue);
-    return null;
-  }
-}
-
-/** The validated fields the connection rule reads. */
-interface Connection {
-  readonly provider: LLMProvider | null;
-  readonly apiKey: string | null;
-  readonly baseUrl: string | null;
-  readonly organization: string | null;
-  readonly project: string | null;
-  readonly headers: Readonly<Record<string, string>> | null;
-}
-
-/**
- * Require base_url and the connection settings to travel with the key they serve.
- *
- * An Azure base_url is the resource endpoint and may come without a key. When `provider` is set,
- * the settings must also apply to it: organization and project only to openai, headers to every
- * provider but ollama, and openai refuses the `OpenAI-Organization`/`OpenAI-Project` header names.
- * A provider that does not take a setting is reported before a missing key, since adding the key
- * would not fix it. Throws `RangeError`.
- */
-function bindConnectionToKey(connection: Connection): void {
-  if (connection.baseUrl !== null && connection.provider !== "azure") {
-    if (connection.apiKey === null || connection.provider === null) {
-      throw new YianRangeError(
-        "llm_config.base_url needs llm_config.api_key and llm_config.provider in the same config, " +
-          "since it decides where that key is sent",
-      );
-    }
-    // The native Ollama client sends no key, so it cannot take a host base_url.
-    if (connection.provider === "ollama") {
-      throw new YianRangeError(
-        "provider ollama does not take llm_config.base_url; it sends no api_key, so set OLLAMA_BASE_URL instead",
-      );
-    }
-  }
-  if (connection.provider !== null) {
-    if ((connection.organization !== null || connection.project !== null) && connection.provider !== "openai") {
-      throw new YianRangeError("llm_config.organization and llm_config.project apply only to provider openai");
-    }
-    if (connection.headers !== null && connection.provider === "ollama") {
-      throw new YianRangeError("provider ollama does not take llm_config.headers; it sends no api_key");
-    }
-    // The field check could not see the provider; openai refuses more names.
-    for (const name of Object.keys(connection.headers ?? {})) validateHeaderName(name, connection.provider);
-  }
-  for (const field of ["organization", "project", "headers"] as const) {
-    if (connection[field] !== null && (connection.apiKey === null || connection.provider === null)) {
-      throw new YianRangeError(
-        `llm_config.${field} needs llm_config.api_key and llm_config.provider in the same config, ` +
-          "since it goes wherever that key is sent",
-      );
-    }
-  }
-}
-
-/**
  * LLM selection for an AGENT node.
  *
  * `new LLMConfig(data)` validates a plain record and throws `ValidationError` (title "LLMConfig")
@@ -437,43 +345,24 @@ function bindConnectionToKey(connection: Connection): void {
  * Only the block named by the selected provider is sent. An unknown key is refused, so a mistyped
  * `llm_config:` key is loud at load time, and a retired key (`temperature`, `anthropic_effort`,
  * ...) fails with its new form (see `retiredKeyError`). Validation errors never hold an input
- * value, so a rejected config cannot leak `api_key`; they name record keys as written, at any depth
- * (an unknown key or block field, a header or `metadata` name). Instances are frozen.
+ * value, so a rejected config cannot leak a secret put in it; they name record keys as written, at
+ * any depth (an unknown key or block field, a `metadata` name). Instances are frozen.
+ *
+ * No credential goes in an `llm_config`: the key, organization, project and headers come from the
+ * provider's saved login or its environment variables, and `api_key`, `organization`, `project` and
+ * `headers` are refused with what to do instead (`credentialFieldError`).
  *
  * Fields (keys of `data`):
  * - `provider`: one of `SUPPORTED_LLM_PROVIDERS`. Unset takes `YIAN_DEFAULT_PROVIDER`, else the
  *   saved default provider.
  * - `model`: provider-specific model id. Unset takes that provider's default:
  *   `YIAN_DEFAULT_MODEL` for the default provider, else its saved model.
- * - `api_key`: provider API key supplied by the host. It takes precedence over the provider's
- *   saved login and key environment variable. Read it with `apiKey`; it never shows in
- *   `JSON.stringify`, `inspect` or `dump()`. Unset keeps the saved-login or environment key. An
- *   empty key is refused, since some clients would treat it as unset and read the environment,
- *   and so is a key with a control character (U+0000 to U+001F, U+007F), such as a pasted newline.
- * - `base_url`: API endpoint that replaces the provider's default, such as an Azure OpenAI
- *   resource's `https://<resource>.openai.azure.com/openai/v1/` with `provider: "openai"`. It
- *   decides where `api_key` is sent, so it needs `api_key` and `provider` in the same config. It
- *   must pass `validateBaseUrl`: a lowercase `https://` URL without credentials, query, or
- *   fragment (`http://` only for exactly `localhost`, `127.0.0.1` and `[::1]`), checked and stored
- *   as written, at most `YIAN_MAX_BASE_URL_CHARS` characters (default 2048). The `ollama`
- *   provider refuses it. For `provider: "azure"` it is the Azure OpenAI resource endpoint, such as
- *   `https://<resource>.openai.azure.com/`, required when the model is called; it needs no
- *   `api_key`, since the key may come from `AZURE_OPENAI_API_KEY`, and a flow file may set it
- *   beside `provider: azure`. Unlike the key, it appears in `dump()` when set.
- * - `organization`: OpenAI organization id, sent as the `OpenAI-Organization` header. Only
- *   `provider: "openai"` takes it, and it needs `api_key` and `provider` in the same config, since
- *   it goes wherever that key is sent. It must be non-empty visible ASCII of at most
- *   `YIAN_MAX_ORGANIZATION_CHARS` characters (default 256). It appears in `dump()` when set.
- * - `project`: OpenAI project id, sent as the `OpenAI-Project` header, with the same rules as
- *   `organization`.
- * - `headers`: extra request headers, for example for a gateway. They need `api_key` and
- *   `provider` in the same config, and `provider: "ollama"` refuses them. Names are HTTP tokens
- *   compared without case; credential and framing headers (`Authorization`, `x-api-key`, `Host`,
- *   `Content-Type`, ...) are refused for every provider, and `OpenAI-Organization`/`OpenAI-Project`
- *   for `provider: "openai"` (see `REFUSED_HEADER_NAMES`). Values are visible ASCII, with spaces or
- *   tabs only between characters. Names and values are at most `YIAN_MAX_HEADER_VALUE_CHARS`
- *   characters (default 8192), with at most `YIAN_MAX_CONNECTION_HEADERS` headers (default 32).
- *   Values are secrets: like the key, they never show in `dump()`. An empty record is no headers.
+ * - `base_url`: the Azure OpenAI resource endpoint, such as `https://<resource>.openai.azure.com/`,
+ *   required when the model is called. Only `provider: "azure"` in the same config takes it. It must
+ *   pass `validateBaseUrl`: a lowercase `https://` URL without credentials, query, or fragment
+ *   (`http://` only for exactly `localhost`, `127.0.0.1` and `[::1]`), checked and stored as
+ *   written, at most `YIAN_MAX_BASE_URL_CHARS` characters (default 2048). It appears in `dump()`
+ *   when set.
  * - `structured_output`: how an agent with a declared output asks for it: `"native"` (the route's
  *   structured output, a tool or a JSON-schema format; unset means this) or `"prompt"` (the schema
  *   as an instruction in the prompt, for a model that can't call tools). It appears in `dump()`
@@ -488,20 +377,16 @@ function bindConnectionToKey(connection: Connection): void {
  *   (`qwen_cn` is refused). Read a block with `blockFor`; an unset block is left out of `dump()`,
  *   and a set one dumps without its unset fields.
  *
- * Example: `new LLMConfig({provider: "anthropic", model: "claude-sonnet-4-5", api_key: key})`
- * has `apiKey === key` and a `dump()` without `api_key`.
+ * Example: `new LLMConfig({provider: "anthropic", model: "claude-sonnet-4-5"}).dump()` gives
+ * `{provider: "anthropic", model: "claude-sonnet-4-5"}`.
  */
 export class LLMConfig {
   readonly provider: LLMProvider | null;
   readonly model: string | null;
   readonly baseUrl: string | null;
-  readonly organization: string | null;
-  readonly project: string | null;
   readonly structuredOutput: StructuredOutput | null;
   readonly api: ChatApi | null;
-  // Secrets and blocks are private, so JSON.stringify, inspect and spreads never show them.
-  readonly #apiKey: string | null;
-  readonly #headers: Readonly<Record<string, string>> | null;
+  // Private, so JSON.stringify, inspect and spreads never show the blocks.
   readonly #blocks: ReadonlyMap<string, JsonObject>;
 
   constructor(data: unknown) {
@@ -511,6 +396,8 @@ export class LLMConfig {
     }
     const removed = removedFormError(data);
     if (removed !== null) throw new ValidationError("LLMConfig", [valueError([], removed)]);
+    const credential = credentialFieldError(data);
+    if (credential !== null) throw new ValidationError("LLMConfig", [valueError([credential[0]], credential[1])]);
 
     const issues: Issue[] = [];
     /** Read the string field `key`, then `check` it; a `RangeError` becomes a value error. */
@@ -535,17 +422,7 @@ export class LLMConfig {
       issues.push({ loc: ["provider"], type: "literal_error", msg: PROVIDER_CHOICES });
     }
     const model = text("model");
-    const apiKey = text("api_key", (value) => {
-      // Some clients would replace an empty key with an environment variable.
-      if (value === "") throw new YianRangeError("api_key must not be empty");
-      // A pasted key often carries a newline; sent as a header it fails late or splits the header.
-      if (/[\x00-\x1f\x7f]/.test(value)) throw new YianRangeError("api_key must not contain a control character");
-      return value;
-    });
     const baseUrl = text("base_url", validateBaseUrl);
-    const organization = text("organization", (value) => validateOrganization(value, "organization"));
-    const project = text("project", (value) => validateOrganization(value, "project"));
-    const headers = readHeaders(own(data, "headers"), issues);
     const structured = own(data, "structured_output");
     const structuredOutput = structured === "native" || structured === "prompt" ? structured : null;
     if (structured !== null && structured !== undefined && structuredOutput === null) {
@@ -573,21 +450,11 @@ export class LLMConfig {
     }
     if (issues.length > 0) throw new ValidationError("LLMConfig", issues);
 
-    try {
-      bindConnectionToKey({ provider, apiKey, baseUrl, organization, project, headers });
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-      throw new ValidationError("LLMConfig", [valueError([], error.message)]);
-    }
     this.provider = provider;
     this.model = model;
     this.baseUrl = baseUrl;
-    this.organization = organization;
-    this.project = project;
     this.structuredOutput = structuredOutput;
     this.api = api;
-    this.#apiKey = apiKey;
-    this.#headers = headers;
     this.#blocks = blocks;
     Object.freeze(this);
   }
@@ -600,16 +467,6 @@ export class LLMConfig {
    */
   static fromHost(data: unknown): LLMConfig {
     return new LLMConfig(hostValue(data, "llm_config"));
-  }
-
-  /** The host-supplied provider key, or `null`. */
-  get apiKey(): string | null {
-    return this.#apiKey;
-  }
-
-  /** A frozen copy of the extra request headers, or `null`. */
-  get headers(): Readonly<Record<string, string>> | null {
-    return this.#headers === null ? null : Object.freeze({ ...this.#headers });
   }
 
   /**
@@ -630,15 +487,13 @@ export class LLMConfig {
   /**
    * Return the config as a fresh record.
    *
-   * `provider` and `model` are always there (`null` when unset); `base_url`, `organization`,
-   * `project`, `structured_output` and `api` only when set; then each set block by its authored name, in
-   * `SUPPORTED_LLM_PROVIDERS` order. `api_key` and `headers` are never there.
+   * `provider` and `model` are always there (`null` when unset); `base_url`, `structured_output`
+   * and `api` only when set; then each set block by its authored name, in
+   * `SUPPORTED_LLM_PROVIDERS` order.
    */
   dump(): JsonObject {
     const dumped: JsonObject = { provider: this.provider, model: this.model };
     if (this.baseUrl !== null) dumped["base_url"] = this.baseUrl;
-    if (this.organization !== null) dumped["organization"] = this.organization;
-    if (this.project !== null) dumped["project"] = this.project;
     if (this.structuredOutput !== null) dumped["structured_output"] = this.structuredOutput;
     if (this.api !== null) dumped["api"] = this.api;
     for (const [key, block] of this.#blocks) dumped[key] = structuredClone(block);
@@ -672,166 +527,62 @@ export function azureResourceEndpoint(url: string): string {
   return stripTrailingSlashes(base);
 }
 
-// The connection settings `popHostCredentials` takes with the host key.
-const CONNECTION_SETTINGS = ["organization", "project", "headers"] as const;
-
-// Fields only the host's run layer may set. Authored layers reach the recorded effective map, a
-// flow-level base_url could send the host key elsewhere, and connection settings go wherever that
-// key goes. Each message starts with `llm_config.`: the AGENT load check swaps that for its own
-// prefix.
-const HOST_ONLY_FIELDS: ReadonlyMap<string, string> = new Map([
-  ["api_key", "llm_config.api_key is a host credential; pass it in the run's llm_config, not in a flow file"],
+// What no `llm_config` takes: credentials, and where they are sent. Each message starts with
+// `llm_config.`: the AGENT load check swaps that for its own prefix.
+const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
+  [
+    "api_key",
+    "llm_config.api_key is not accepted: save the key with `yian auth`, or set the provider's key variable " +
+      "(such as OPENAI_API_KEY) in the run's environment",
+  ],
   [
     "base_url",
-    "llm_config.base_url decides where the host's api_key is sent; pass it with that key in the run's " +
-      "llm_config, not in a flow file. A flow file sets base_url only beside provider: azure, as the Azure " +
-      "resource endpoint",
+    "llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another " +
+      "provider's endpoint variable (such as OPENAI_BASE_URL) in the run's environment",
   ],
-  ...CONNECTION_SETTINGS.map(
-    (field) =>
-      [
-        field,
-        `llm_config.${field} goes wherever the host's api_key is sent; pass it with that key in the run's ` +
-          "llm_config, or save it with the login by `yian auth`, not in a flow file",
-      ] as const,
-  ),
+  ["organization", "llm_config.organization is not accepted: save it with the provider's login by `yian auth`"],
+  ["project", "llm_config.project is not accepted: save it with the provider's login by `yian auth`"],
+  ["headers", "llm_config.headers is not accepted: save them with the provider's login by `yian auth`"],
 ]);
 
 /**
- * Return the first host-only field an authored `llm_config` layer sets and why it may not, or
- * `null`.
+ * Return the first field of an `llm_config` that names a credential or where one is sent, and what
+ * to do instead, or `null`.
  *
- * The fields are `api_key`, `base_url`, `organization`, `project` and `headers`; a `null` value
- * counts. A `base_url` beside `provider: azure` is allowed: it is the Azure resource endpoint,
- * and the Azure key comes from the environment, which flow code can already read, while a host
- * `api_key` for Azure must bring its own `base_url` (see `popHostCredentials`). A non-record has no
- * host-only field.
+ * The fields are `api_key`, `base_url`, `organization`, `project` and `headers`, whichever layer
+ * sets them. A field counts whatever its value, `null`, `undefined` or inherited too: a caller that
+ * passes one means a key yian would not use, so it must hear so. A `base_url` beside
+ * `provider: azure` is allowed: it is the Azure resource endpoint. A non-record has no such field.
+ * The message never echoes a value.
  */
-export function hostOnlyFieldError(config: unknown): readonly [field: string, message: string] | null {
-  if (!isRecord(config)) return null;
-  for (const [field, message] of HOST_ONLY_FIELDS) {
-    if (field === "base_url" && own(config, "provider") === "azure") continue;
-    if (has(config, field)) return [field, message];
-  }
-  return null;
+export function credentialFieldError(config: unknown): readonly [field: string, message: string] | null {
+  if (typeof config !== "object" || config === null) return null;
+  const [field] = credentialFields(config);
+  return field === undefined ? null : [field, CREDENTIAL_FIELDS.get(field)!];
 }
 
 /**
- * Remove a host `api_key` from one mutable config layer and return it validated, or `null` when the
- * layer has none.
- *
- * The layer must name its `provider`, so the key authenticates only that provider. Errors never
- * echo the key. Throws `RangeError` if `provider` is missing, or `ValidationError` if the key is
- * empty or not a string or `provider` is unsupported.
+ * Return every string `config` holds in the fields `credentialFieldError` refuses, the values of a
+ * mapping such as `headers` included. Never throws: a field that can't be read is left out.
  */
-export function popApiKey(config: Record<string, unknown>): string | null {
-  const raw = own(config, "api_key");
-  delete config["api_key"];
-  if (raw === null || raw === undefined) return null;
-  const provider = own(config, "provider");
-  if (provider === null || provider === undefined) {
-    throw new YianRangeError("llm_config.api_key needs llm_config.provider, so the key goes only to that provider");
-  }
-  return new LLMConfig({ provider, api_key: raw }).apiKey;
+export function credentialFieldValues(config: unknown): string[] {
+  const found: unknown[] = [];
+  try {
+    if (typeof config !== "object" || config === null) return [];
+    for (const field of credentialFields(config)) {
+      try {
+        const held = (config as Data)[field];
+        found.push(...(typeof held === "object" && held !== null ? Object.values(held) : [held]));
+      } catch {}
+    }
+  } catch {}
+  return found.filter((value) => typeof value === "string");
 }
 
-/**
- * The credential and connection settings taken from a host `llm_config` layer. Instances are
- * frozen; the key and header values never show in `JSON.stringify` or `inspect`.
- *
- * Fields: `apiKey` (the host key), `baseUrl` (where the key is sent), `organization` and
- * `project` (OpenAI ids sent with the key), and `headers` (extra request headers sent with the
- * key; values are secrets). Each is `null` when unset.
- */
-export class HostConnection {
-  readonly baseUrl: string | null;
-  readonly organization: string | null;
-  readonly project: string | null;
-  // Private, so JSON.stringify, inspect and spreads never show the secrets.
-  readonly #apiKey: string | null;
-  readonly #headers: Readonly<Record<string, string>> | null;
-
-  constructor(
-    fields: {
-      apiKey?: string | null;
-      baseUrl?: string | null;
-      organization?: string | null;
-      project?: string | null;
-      headers?: Readonly<Record<string, string>> | null;
-    } = {},
-  ) {
-    this.baseUrl = fields.baseUrl ?? null;
-    this.organization = fields.organization ?? null;
-    this.project = fields.project ?? null;
-    this.#apiKey = fields.apiKey ?? null;
-    this.#headers = fields.headers ? Object.freeze({ ...fields.headers }) : null;
-    Object.freeze(this);
-  }
-
-  /** The host key, or `null`. */
-  get apiKey(): string | null {
-    return this.#apiKey;
-  }
-
-  /** A frozen copy of the extra request headers, or `null`. */
-  get headers(): Readonly<Record<string, string>> | null {
-    return this.#headers === null ? null : Object.freeze({ ...this.#headers });
-  }
-}
-
-/**
- * Remove a host `api_key` and the connection it goes with from one mutable config layer.
- *
- * Taking them from the same layer is what binds the connection to the key: a base_url decides
- * where the key is sent, and the organization, project and headers go wherever it is sent, so each
- * is accepted only beside that key and the layer's `provider`. For `provider: azure` without a
- * key, `base_url` is the resource endpoint the environment key goes to; it stays in the layer as an
- * ordinary setting. An Azure key needs a `base_url` beside it, so it is never sent to an endpoint
- * another layer names. `api_key`, `organization`, `project` and `headers` are removed even when
- * `null`, and `base_url` unless it is a keyless Azure endpoint. Errors never echo the URL, a
- * header value or the key.
- *
- * Returns the validated key and settings, each `null` when the layer has none (an empty `headers`
- * record too). Throws `RangeError` if the key lacks `provider` (see `popApiKey`), an Azure key has
- * no `base_url`, or a keyless Azure `base_url` fails `validateBaseUrl`; throws `ValidationError`
- * if the key is invalid, the layer has a non-Azure `base_url` or a connection setting but no
- * `api_key`, or a value is not allowed (see `LLMConfig`).
- */
-export function popHostCredentials(config: Record<string, unknown>): HostConnection {
-  const apiKey = popApiKey(config);
-  const settings: Record<string, unknown> = {};
-  for (const field of CONNECTION_SETTINGS) {
-    const value = own(config, field);
-    delete config[field];
-    if (value !== null && value !== undefined) settings[field] = value;
-  }
-  const provider = own(config, "provider");
-  let baseUrl: unknown = null;
-  if (apiKey === null && provider === "azure") {
-    // A keyless Azure base_url is the resource endpoint, an ordinary setting that stays in the
-    // layer; its settings are still checked below, without it.
-    const endpoint = own(config, "base_url");
-    if (endpoint !== null && endpoint !== undefined) validateBaseUrl(endpoint);
-  } else {
-    baseUrl = own(config, "base_url");
-    delete config["base_url"];
-  }
-  const noBaseUrl = baseUrl === null || baseUrl === undefined;
-  if (noBaseUrl && apiKey !== null && provider === "azure") {
-    throw new YianRangeError(
-      "llm_config.api_key for provider azure needs llm_config.base_url in the same config, " +
-        "since it decides where that key is sent",
-    );
-  }
-  if (apiKey === null && noBaseUrl && Object.keys(settings).length === 0) return new HostConnection();
-  const validated = new LLMConfig({ provider, api_key: apiKey, base_url: baseUrl, ...settings });
-  return new HostConnection({
-    apiKey: validated.apiKey,
-    baseUrl: validated.baseUrl,
-    organization: validated.organization,
-    project: validated.project,
-    headers: validated.headers,
-  });
+/** Return the names of `config`'s fields that `credentialFieldError` refuses, in the order it does. */
+function credentialFields(config: object): string[] {
+  const azure = own(config as Data, "provider") === "azure";
+  return [...CREDENTIAL_FIELDS.keys()].filter((field) => field in config && !(azure && field === "base_url"));
 }
 
 /** Return a provider block record without its unset fields; any other value unchanged. */

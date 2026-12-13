@@ -2,21 +2,17 @@ kind: run
 flow: |
   id: f
   name: f
-  llm_config: {provider: openai}
   nodes:
-    pick: {kind: code, output: !str, code: "return 'gpt-picked'"}
+    pick: {kind: code, output: !str, code: "return 'anthropic'"}
     chat:
       kind: agent
       prompt: Go.
-      llm_config: {model: '${pick.output}', openai: {temperature: 0.5}}
+      llm_config: {provider: '${pick.output}', model: c}
   output: ${chat.output}
 run:
   num_workers: 0
   llm_config:
     provider: openai
-    api_key: <key:1>
-    headers:
-      X-Tenant: <key:2>
 host:
   models:
     chat:
@@ -73,7 +69,7 @@ expect:
   - [node_started, pick]
   - - pool_commit
     - pick
-    - value: gpt-picked
+    - value: anthropic
   - - node_succeeded
     - pick
     - {commit: 9}
@@ -83,15 +79,11 @@ expect:
     - step:
         effective_llm_config:
           _connection:
-            endpoint: https://api.openai.com/v1
+            endpoint: null
             method: api_key
-            source: host
-          _header_names: [X-Tenant]
-          _host_key: true
-          model: gpt-picked
-          openai:
-            temperature: 0.5
-          provider: openai
+            source: environment
+          model: c
+          provider: anthropic
         kind: llm_config
       n: 1
   - - node_step
@@ -100,7 +92,7 @@ expect:
       step:
         finish: null
         kind: model_call
-        model: gpt-picked
+        model: c
         output:
           format: yian.message.v1
           parts:
@@ -138,20 +130,20 @@ expect:
     - node_id: pick
   - - NodeSucceeded
     - node_id: pick
-      output: gpt-picked
+      output: anthropic
       interrupted: false
   - - NodeStarted
     - node_id: chat
   - - ModelCallStarted
-    - model: gpt-picked
+    - model: c
       node_id: chat
-      provider: openai
+      provider: anthropic
       purpose: chat
       n: 2
   - - ModelCallFinished
-    - model: gpt-picked
+    - model: c
       node_id: chat
-      provider: openai
+      provider: anthropic
       purpose: chat
       n: 2
   - - NodeSucceeded

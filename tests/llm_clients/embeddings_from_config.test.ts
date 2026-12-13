@@ -181,6 +181,30 @@ test("an empty model is refused, never filled from the chat defaults", async () 
   expect(error.message).toBe("an embedding model needs a model name");
 });
 
+test("a key or a connection setting is refused by name however it is given, sending nothing", async () => {
+  vars.set("OPENAI_API_KEY", "sk-env-91d0");
+  const { requests, send } = recorder();
+  const secret = "sk-host-5c3e";
+  const base = { provider: "openai", model: "text-embedding-3-small", signal };
+  for (const field of ["api_key", "base_url", "organization", "project", "headers"]) {
+    const value = field === "headers" ? { "X-Gateway": secret } : secret;
+    for (const config of [
+      { ...base, [field]: value },
+      Object.assign(Object.create({ [field]: value }), base) as typeof base,
+      { ...base, [field]: undefined },
+      { ...base, [field]: null },
+    ]) {
+      for (const call of [embedderFromConfig(config, { env, send }), defaultEmbed(env, { send })(["a"], config)]) {
+        const error = await rejected(call);
+        expect(error).toBeInstanceOf(RangeError);
+        expect(error.message).toStartWith(`llm_config.${field} is `);
+        expect(error.message).not.toContain(secret);
+      }
+    }
+  }
+  expect(requests).toEqual([]);
+});
+
 test("an OpenAI subscription login is refused", async () => {
   await authStore().save(
     "openai",

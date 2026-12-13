@@ -22,7 +22,6 @@ import {
   resolveInRecord,
 } from "../../expr/expressions.ts";
 import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../../expr/template.ts";
-import type { HostConnection } from "../../llm_clients/config.ts";
 import { scrubCallCredentials } from "../../llm_clients/connection.ts";
 import { defaultModelAccess, type ModelAccess } from "../../llm_clients/factory.ts";
 import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
@@ -98,7 +97,6 @@ import { modelFailureCode } from "./live.ts";
 import {
   type CallTimeLLM,
   callTimeConfig,
-  invocationConfig,
   LLM_CONFIG_KEY,
   type Nullable,
   typesNullable,
@@ -424,11 +422,6 @@ export class AgentNode extends Node {
    * `llmConfig`.
    */
   callTime: CallTimeLLM | null;
-  /**
-   * Set per run on the run's private flow, only for an agent given `callTime`: the host key and
-   * header values.
-   */
-  hostCredentials: HostConnection | null;
 
   /**
    * Build an AGENT node.
@@ -578,7 +571,6 @@ export class AgentNode extends Node {
     this.wiresLlmConfig = false;
     this.llmValueTypes = [];
     this.callTime = null;
-    this.hostCredentials = null;
   }
 
   /**
@@ -614,15 +606,12 @@ export class AgentNode extends Node {
    * or `null` for an Optional memory left out.
    *
    * @returns `{__steer_inbox: <name>}` for an agent with a steer inbox, `{__memory_<input>:
-   *   <memory>}` per granted memory, and `{__llm_config: <config>}`, the resolved config with no
-   *   key or header value, the shape of a `RunStarted` map entry, for a call-time agent; `{}` for
-   *   none.
+   *   <memory>}` per granted memory, and `{__llm_config: <config>}`, the resolved config, the shape
+   *   of a `RunStarted` map entry, for a call-time agent; `{}` for none.
    * @throws Error when the wiring lacks a reserved binding the agent has.
    * @throws BindingError when the steer inbox binding isn't an inbox, a memory binding isn't a
    *   memory, a value breaks its tag (`binding.type`) or fails to resolve, or the resolved config
    *   is refused (`contract.input`); the message names the field.
-   * @throws AuthError when the config is marked for the host key the run does not hold; the
-   *   host's to fix, not a failure of this node.
    */
   override bindReserved(
     nodeWiring: ReadonlyMap<string, unknown>,
@@ -658,7 +647,6 @@ export class AgentNode extends Node {
     }
     reserved[LLM_CONFIG_KEY] = callTimeConfig(template, pool, this.callTime, {
       label: this.llmConfigLabel,
-      credentials: this.hostCredentials,
       declared,
     });
     return reserved;
@@ -1156,11 +1144,10 @@ export class AgentNode extends Node {
    * Render the prompt once (`renderPrompt`) and run the loop. No invocation state is stored on the
    * node.
    *
-   * A call-time agent's model config is its bound `__llm_config` with the run's host key and
-   * header values joined when it is marked for the host key; any other agent uses its run's
+   * A call-time agent's model config is its bound `__llm_config`; any other agent uses its run's
    * `llmConfig`. Before anything renders, a call-time agent checks the bound config against the
    * one an earlier start recorded in its steps, then records it as a step,
-   * `{kind: "llm_config", effective_llm_config: <config>}`, which holds no key or header value.
+   * `{kind: "llm_config", effective_llm_config: <config>}`.
    * Each model call is recorded as a `model_call` step and each tool result as a `tool_result`
    * step (`runAgent`); a later start replays them before calling the model again.
    *
@@ -1232,7 +1219,7 @@ export class AgentNode extends Node {
   /**
    * Check `config` against the config an earlier start recorded, then record it.
    *
-   * @param config The bound config, with no secrets.
+   * @param config The bound config.
    * @param steps This start's steps.
    * @throws CapabilityFault carrying a RangeError when an earlier start recorded another config:
    *   the code that resolves it has changed since then, which is the host's to fix, not a failure
@@ -1253,15 +1240,11 @@ export class AgentNode extends Node {
   }
 
   /**
-   * Return the config this invocation's model call uses; never stored.
-   *
-   * @param inputs The delivered inputs; a call-time agent's hold its resolved `__llm_config`.
-   * @returns For a call-time agent, a new config with the host secrets joined when it is marked;
-   *   otherwise the run's `llmConfig`.
+   * Return the config this invocation's model call uses: a call-time agent's resolved
+   * `__llm_config` in `inputs`, the delivered inputs; otherwise the run's `llmConfig`.
    */
   private callConfig(inputs: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> | null {
-    if (this.callTime === null) return this.llmConfig;
-    return invocationConfig(inputs[LLM_CONFIG_KEY] as Record<string, unknown>, this.hostCredentials);
+    return this.callTime === null ? this.llmConfig : (inputs[LLM_CONFIG_KEY] as Record<string, unknown>);
   }
 
   /**

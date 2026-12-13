@@ -1,13 +1,12 @@
 /**
  * Call-time `llm_config` agents: the layers each one gets as its base, applying the resolved
- * values, and the host credentials reaching them on the private flow only.
+ * values, and the connection selection a run records for them.
  */
 
 import { describe, expect, test } from "bun:test";
 
 import {
   applyEffectiveLlmMap,
-  bindHostCredentials,
   callTimeSelection,
   knownCallTimeProviders,
   type RunLLM,
@@ -16,7 +15,6 @@ import {
 import { flowFingerprint } from "../../src/compile/manifest.ts";
 import { type CompiledFlow, copyGraph } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
-import { HostConnection, popHostCredentials } from "../../src/llm_clients/config.ts";
 import {
   type Connection,
   ConnectionSnapshot,
@@ -68,11 +66,8 @@ async function resolved(
 }
 
 /** Return a `RunStarted.call_time_llm` record holding `agents`. */
-function callTimeRecord(
-  agents: Record<string, unknown>,
-  hostKeyProvider: string | null = null,
-): { selection: SelectionRecord; agents: Record<string, unknown> } {
-  return { selection: recordSelection(snapshotWith(), { providers: null, hostKeyProvider }), agents };
+function callTimeRecord(agents: Record<string, unknown>): { selection: SelectionRecord; agents: Record<string, unknown> } {
+  return { selection: recordSelection(snapshotWith(), { providers: null }), agents };
 }
 
 /** Return the AGENT at static path `path` (callsite ids, then the node id, joined with `/`). */
@@ -124,7 +119,7 @@ test("apply sets each call-time agent and leaves it unresolved", async () => {
   const b = agentAt(fresh, "c/b");
   expect(a.callTime!.path).toBe("c/a");
   expect(a.callTime!.base).toEqual({ provider: "anthropic", model: "host-model" });
-  expect(a.callTime!.selection.snapshot).toEqual(snapshotWith());
+  expect(a.callTime!.selection).toEqual(snapshotWith());
   expect(a.llmConfig).toBeNull();
   expect(b.callTime).toBeNull();
   expect(b.llmConfig).toEqual(runLlm.effective["c/b"]!);
@@ -175,50 +170,12 @@ test("a call-time base must be a valid layer", async () => {
   expectThrow(apply({ provider: "openai", api_key: "k" }), RangeError, /'chat'.*api_key/);
 });
 
-test("the host key reaches call-time agents on the private flow only", async () => {
-  const host: Record<string, unknown> = {
-    provider: "openai",
-    model: "host-model",
-    api_key: "sk-secret-call-time",
-    headers: { "X-Tenant": "tenant-secret" },
-  };
-  const connection = popHostCredentials(host);
-  const [flow, privateFlow, runLlm] = await resolved(NESTED, host);
-  expect(JSON.stringify(runLlm.callTime)).not.toContain("secret");
-  applyEffectiveLlmMap(privateFlow, runLlm.effective, callTimeRecord(runLlm.callTime, "openai"));
-  bindHostCredentials(privateFlow, connection.apiKey!, connection.headers);
-
-  const joined = agentAt(privateFlow, "c/a").hostCredentials;
-  expect(joined).toBeInstanceOf(HostConnection);
-  expect(joined!.apiKey).toBe("sk-secret-call-time");
-  expect(joined!.headers).toEqual({ "X-Tenant": "tenant-secret" });
-  // The key never enters the base, and a static agent gets no host credentials.
-  expect(JSON.stringify(agentAt(privateFlow, "c/a").callTime!.base)).not.toContain("secret");
-  expect(agentAt(privateFlow, "c/b").hostCredentials).toBeNull();
-  expect(agentAt(flow, "c/a").hostCredentials).toBeNull();
-  expect(agentAt(flow, "c/a").callTime).toBeNull();
-});
-
-test("bindHostCredentials without headers gives null", async () => {
-  const [, privateFlow, runLlm] = await resolved(ROOT);
-  applyEffectiveLlmMap(privateFlow, runLlm.effective, callTimeRecord(runLlm.callTime, "openai"));
-  bindHostCredentials(privateFlow, "sk-x");
-  expect(agentAt(privateFlow, "chat").hostCredentials!.headers).toBeNull();
-});
-
-test("bindHostCredentials skips a selection that names no host key", async () => {
-  const [, privateFlow, runLlm] = await resolved(ROOT);
-  applyEffectiveLlmMap(privateFlow, runLlm.effective, callTimeRecord(runLlm.callTime));
-  bindHostCredentials(privateFlow, "sk-x");
-  expect(agentAt(privateFlow, "chat").hostCredentials).toBeNull();
-});
-
 test("the fingerprint ignores the call-time attributes", async () => {
   const [flow, privateFlow, runLlm] = await resolved(ROOT);
   const before = flowFingerprint(flow);
   applyEffectiveLlmMap(privateFlow, runLlm.effective, callTimeRecord(runLlm.callTime));
-  bindHostCredentials(privateFlow, "sk-x");
   expect(agentAt(privateFlow, "chat").callTime).not.toBeNull();
+  expect(agentAt(flow, "chat").callTime).toBeNull();
   expect(flowFingerprint(privateFlow)).toBe(before);
 });
 
@@ -260,24 +217,6 @@ function snapshotWith(overrides: { apiEndpoint?: string } = {}): ConnectionSnaps
   });
 }
 
-const HOST = new HostConnection({
-  apiKey: "sk-secret-host",
-  baseUrl: "https://proxy.example.com/v1",
-  organization: "org-host",
-  project: "proj-host",
-  headers: { "X-Tenant": "tenant-secret", "X-Alpha": "alpha-secret" },
-});
-
-/** Return the record of a selection with the OpenAI host key of `HOST`. */
-function hostRecord(providers: Iterable<string> | null = null, snapshot?: ConnectionSnapshot): SelectionRecord {
-  return recordSelection(snapshot ?? snapshotWith(), {
-    providers,
-    hostKeyProvider: "openai",
-    hostBaseUrl: HOST.baseUrl,
-    hostSettings: HOST,
-  });
-}
-
 /** Return `record` through JSON, as a run log stores it. */
 function throughJson(record: SelectionRecord): Record<string, unknown> {
   return JSON.parse(JSON.stringify(record)) as Record<string, unknown>;
@@ -285,37 +224,25 @@ function throughJson(record: SelectionRecord): Record<string, unknown> {
 
 test("a recorded selection round trips and binds as the snapshot does", () => {
   const snapshot = snapshotWith();
-  const restored = restoreSelection(throughJson(hostRecord(null, snapshot)));
-  expect(restored.snapshot).toEqual(snapshot);
-  for (const config of [
-    { provider: "openai", model: "gpt-x" },
-    { provider: "anthropic", model: "claude-x" },
-    { provider: "ollama", model: "llama" },
-  ]) {
-    const expected = snapshot.bind(
-      { a: config },
-      { hostKeyProvider: "openai", hostBaseUrl: HOST.baseUrl, hostSettings: HOST },
-    )["a"];
-    expect(restored.bind(config)).toEqual(expected!);
-  }
-  expect(restored.bind({ provider: "openai", model: "gpt-x" })["_header_names"]).toEqual(["X-Alpha", "X-Tenant"]);
-});
-
-test("a selection without a host key binds saved connections", () => {
-  const record = recordSelection(snapshotWith(), { providers: null });
+  const record = recordSelection(snapshot, { providers: null });
   expect(record.host).toBeNull();
   const restored = restoreSelection(throughJson(record));
-  expect(restored.hostKeyProvider).toBeNull();
-  expect(restored.bind({ provider: "openai", model: "gpt-x" })).toEqual({
-    provider: "openai",
-    model: "gpt-x",
-    _connection: OPENAI_STORE,
-  });
+  expect(restored).toEqual(snapshot);
+  for (const [config, connection] of [
+    [{ provider: "openai", model: "gpt-x" }, OPENAI_STORE],
+    [{ provider: "anthropic", model: "claude-x" }, ANTHROPIC_STORE],
+    [{ provider: "ollama", model: "llama" }, undefined],
+  ] as const) {
+    const expected = connection === undefined ? config : { ...config, _connection: connection };
+    expect(snapshot.bind({ a: config })).toEqual({ a: expected });
+    expect(restored.bind({ a: config })).toEqual({ a: expected });
+  }
 });
 
-test("no secret appears in a recorded selection", () => {
-  const text = JSON.stringify(hostRecord());
-  for (const secret of ["sk-secret-host", "tenant-secret", "alpha-secret"]) expect(text).not.toContain(secret);
+test("a selection recorded with its host's key restores, so its run still replays", () => {
+  const host = { provider: "openai", base_url: "https://proxy.example.com/v1", header_names: ["X-Tenant"] };
+  const record = { ...throughJson(recordSelection(snapshotWith(), { providers: null })), host };
+  expect(restoreSelection(record)).toEqual(snapshotWith());
 });
 
 type Json = Record<string, any>;
@@ -333,15 +260,11 @@ describe("a tampered selection fails to restore", () => {
     ["unknown default provider", (r) => (r["defaults"]["provider"] = "nope")],
     ["default temperature", (r) => (r["defaults"]["temperature"] = 1)],
     ["empty model", (r) => (r["provider_models"]["openai"] = "")],
-    ["unknown host provider", (r) => (r["host"]["provider"] = "nope")],
-    ["http host base_url", (r) => (r["host"]["base_url"] = "http://example.com/v1")],
-    ["unsorted header names", (r) => (r["host"]["header_names"] = ["X-Tenant", "X-Alpha"])],
-    ["empty organization", (r) => (r["host"]["organization"] = "")],
-    ["host api_key", (r) => (r["host"]["api_key"] = "sk-x")],
-    ["azure host without base_url", (r) => (r["host"] = { provider: "azure" })],
+    ["a host that is no record", (r) => (r["host"] = "openai")],
+    ["no host", (r) => delete r["host"]],
   ];
   test.each(edits)("%s", (_name, edit) => {
-    const record = structuredClone(hostRecord()) as Json;
+    const record = structuredClone(recordSelection(snapshotWith(), { providers: null })) as Json;
     edit(record);
     let error: unknown = null;
     try {
@@ -365,15 +288,14 @@ test("the OpenAI endpoint is recorded only when OpenAI is reachable", () => {
 });
 
 test("a selection limited to providers names only their connections", () => {
-  const record = hostRecord(new Set(["anthropic"]));
+  const record = recordSelection(snapshotWith(), { providers: new Set(["anthropic"]) });
   expect(record.connections).toEqual({ anthropic: ANTHROPIC_STORE });
   expect(record.provider_models).toEqual({ anthropic: "claude-saved" });
-  // The default provider and the host key's provider are not reachable.
+  // The default provider is not reachable.
   expect(record.defaults).toEqual({});
-  expect(record.host).toBeNull();
   expect(JSON.stringify(record)).not.toContain("openai-login");
   const restored = restoreSelection(record);
-  expect(restored.snapshot.connections).toEqual({ anthropic: ANTHROPIC_STORE });
+  expect(restored.connections).toEqual({ anthropic: ANTHROPIC_STORE });
 });
 
 const LITERAL_PROVIDERS = `id: f
@@ -404,12 +326,7 @@ async function callTimeSelectionOf(text: string): Promise<SelectionRecord> {
   const privateFlow = copyGraph((await loadFlow(text)).compiled);
   const snapshot = snapshotWith();
   const runLlm = resolveRunLlm(privateFlow, {}, { defaults: snapshot.defaults });
-  return callTimeSelection(snapshot, {
-    known: knownCallTimeProviders(privateFlow, runLlm.callTime, snapshot.defaults),
-    hostKeyProvider: "openai",
-    hostBaseUrl: HOST.baseUrl,
-    hostSettings: HOST,
-  });
+  return callTimeSelection(snapshot, knownCallTimeProviders(privateFlow, runLlm.callTime, snapshot.defaults));
 }
 
 test("known providers decide which connections are recorded", async () => {
@@ -425,7 +342,6 @@ test("known providers decide which connections are recorded", async () => {
   );
   const record = await callTimeSelectionOf(LITERAL_PROVIDERS);
   expect(new Set(Object.keys(record.connections))).toEqual(new Set(["anthropic", "google", "openai"]));
-  expect(record.host!["provider"]).toBe("openai");
 });
 
 test("only literal-provider agents record only their connections", async () => {
@@ -437,7 +353,6 @@ test("only literal-provider agents record only their connections", async () => {
   expect(new Set(Object.keys(record.connections))).toEqual(new Set(["anthropic", "google"]));
   expect(Object.keys(record.provider_models)).toEqual(["anthropic"]);
   expect(record.defaults).toEqual({});
-  expect(record.host).toBeNull();
 });
 
 test("a provider from a value records every connection", async () => {
@@ -447,7 +362,6 @@ test("a provider from a value records every connection", async () => {
   const record = await callTimeSelectionOf(VALUE_PROVIDER);
   expect(new Set(Object.keys(record.connections))).toEqual(new Set(["anthropic", "google", "openai"]));
   expect(record.defaults).toEqual(snapshotWith().defaults);
-  expect(record.host!["provider"]).toBe("openai");
 });
 
 test("a nullable provider value above a literal is not known", async () => {

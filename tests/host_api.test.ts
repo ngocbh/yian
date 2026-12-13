@@ -7,6 +7,7 @@ import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -39,18 +40,25 @@ import * as yian from "../src/index.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import {
   advance,
+  agentCall,
   cancel,
+  cancelBackground,
   close,
   complete,
   DeliveryRefused,
   type DeliveryRefusal,
+  interrupt,
   type PendingCall,
   pendingCalls,
+  release,
+  replayCompiledRunLog,
+  replayRunLog,
   RunBusyError,
   runFlow,
   send,
+  withdraw,
 } from "../src/run.ts";
-import { JsonlRunLog, PoolCommitRecord, readRunLog, RunCancelledRecord } from "../src/runtime/log.ts";
+import { JsonlRunLog, MemoryRunLog, PoolCommitRecord, readRunLog, RunCancelledRecord } from "../src/runtime/log.ts";
 import { pending } from "../src/tools/context.ts";
 import type { AskRequest } from "../src/tools/registry.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
@@ -577,38 +585,132 @@ test("an offline delivery leaves an entry the next delivery reuses", async () =>
   expect(await complete(log, `${result.runId}/ask`, { output: "yes" }, { env })).toBeNull();
 });
 
-test("a delivery given the API key and headers leaves an entry an advance with them reuses", async () => {
+test("a delivery leaves an entry the next advance reuses", async () => {
   const { dir, flow } = await codeAskFlow();
   const log = freshLog();
   const tools = { ask: pendingAsk() };
-  const credentials = { apiKey: "sk-test", headers: { "x-team": "a" } };
   const result = await runFlow(flow, {}, { log, env, tools });
-  // runFlow's entry holds no key, so this one replays and leaves an entry holding the given ones.
-  await complete(log, `${result.runId}/ask`, { output: "yes" }, { env, ...credentials });
-  unlinkSync(join(dir, "fn.ts"));
-  // A hit: nothing recompiles, so the missing CODE file isn't read.
-  expect((await advance({ log, env, tools, ...credentials })).status).toBe("succeeded");
-});
-
-test("a delivery given no API key keeps the entry's, so an advance with it still reuses the entry", async () => {
-  const { dir, flow } = await codeAskFlow();
-  const log = freshLog();
-  const tools = { ask: pendingAsk() };
-  const llmConfig = { provider: "openai", api_key: "sk-test" };
-  const result = await runFlow(flow, {}, { log, env, tools, llmConfig });
   await complete(log, `${result.runId}/ask`, { output: "yes" }, { env });
   unlinkSync(join(dir, "fn.ts"));
   // A hit: nothing recompiles, so the missing CODE file isn't read.
-  expect((await advance({ log, env, tools, apiKey: "sk-test" })).status).toBe("succeeded");
+  expect((await advance({ log, env, tools })).status).toBe("succeeded");
 });
 
-test("a delivery refuses a header value that can't be sent, appending nothing", async () => {
-  const { log, flow } = await waitingChat();
-  const before = readFileSync(log);
-  const error = await rejected(send(log, "m", "hi", { env, flow, apiKey: "sk-test", headers: { "x-team": "a\nb" } }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).not.toContain("a\nb");
-  expect(readFileSync(log).equals(before)).toBe(true);
+describe("a host can't pass a key or connection settings", () => {
+  const SECRET = "sk-sentinel-removed-option";
+
+  /** Return `base` holding `name` in each way a JavaScript caller can: own, inherited, `undefined`, `null`. */
+  function holding(name: string, base: Record<string, unknown>): [way: string, held: Record<string, unknown>][] {
+    const value = name === "headers" ? { "x-team": SECRET } : SECRET;
+    return [
+      ["own", { ...base, [name]: value }],
+      ["inherited", Object.assign(Object.create({ [name]: value }), base)],
+      ["undefined", { ...base, [name]: undefined }],
+      ["null", { ...base, [name]: null }],
+    ];
+  }
+
+  const FIELDS: Record<string, string> = {
+    api_key:
+      "llm_config.api_key is not accepted: save the key with `yian auth`, or set the provider's key variable " +
+      "(such as OPENAI_API_KEY) in the run's environment",
+    base_url:
+      "llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another " +
+      "provider's endpoint variable (such as OPENAI_BASE_URL) in the run's environment",
+    organization: "llm_config.organization is not accepted: save it with the provider's login by `yian auth`",
+    project: "llm_config.project is not accepted: save it with the provider's login by `yian auth`",
+    headers: "llm_config.headers is not accepted: save them with the provider's login by `yian auth`",
+  };
+  for (const [field, message] of Object.entries(FIELDS)) {
+    test(`runFlow refuses llmConfig.${field} however it is given, creating no log`, async () => {
+      for (const provider of [undefined, "openai"]) {
+        for (const [way, llmConfig] of holding(field, provider === undefined ? {} : { provider })) {
+          const log = freshLog();
+          const error = await rejected(runFlow(chatFlow(), {}, { log, env, llmConfig }));
+          expect(error, way).toBeInstanceOf(RangeError);
+          expect((error as Error).message, way).toBe(message);
+          expect(existsSync(log), way).toBe(false);
+        }
+      }
+    });
+  }
+
+  test("runFlow refuses a key beside an Azure endpoint, and takes the endpoint alone", async () => {
+    const llmConfig = { provider: "azure", base_url: "https://res.openai.azure.com/" };
+    const error = await rejected(runFlow(chatFlow(), {}, { env, llmConfig: { ...llmConfig, api_key: SECRET } }));
+    expect((error as Error).message).toBe(FIELDS["api_key"]!);
+    expect((await runFlow(chatFlow(), {}, { log: freshLog(), env, llmConfig })).status).toBe("waiting");
+  });
+
+  const OPTIONS: Record<string, string> = {
+    apiKey:
+      "apiKey was removed: save the key with `yian auth`, or set the provider's key variable (such as " +
+      "OPENAI_API_KEY) in env",
+    headers: "headers was removed: save them with the provider's login by `yian auth`",
+  };
+  const calls: Record<string, (log: string, options: Record<string, unknown>) => Promise<unknown>> = {
+    runFlow: (_log, options) => runFlow(chatFlow(), {}, options),
+    advance: (log, options) => advance(Object.assign(options, { log })),
+    send: (log, options) => send(log, "m", "hi", options),
+    complete: (log, options) => complete(log, "x", { output: "x" }, options),
+    release: (log, options) => release(log, "x", options),
+    close: (log, options) => close(log, "m", options),
+    withdraw: (log, options) => withdraw(log, "m", options),
+    cancel: (log, options) => cancel(log, options),
+    cancelBackground: (log, options) => cancelBackground(log, "m", options),
+    interrupt: (log, options) => interrupt(log, "m", options),
+    agentCall: (log, options) => agentCall(log, { nodeId: "heard", n: 1 }, options),
+  };
+  for (const [name, call] of Object.entries(calls)) {
+    test(`${name} refuses apiKey and headers however they are given, appending nothing`, async () => {
+      const { log, flow } = await waitingChat();
+      const before = readFileSync(log);
+      for (const [option, message] of Object.entries(OPTIONS)) {
+        for (const [way, options] of holding(option, { env, flow })) {
+          const error = await rejected(call(log, options));
+          expect(error, way).toBeInstanceOf(RangeError);
+          expect((error as Error).message, way).toBe(message);
+        }
+      }
+      expect(readFileSync(log).equals(before)).toBe(true);
+    });
+  }
+
+  test("advance refuses llmConfig however it is given, appending nothing", async () => {
+    const { log, flow } = await waitingChat();
+    const before = readFileSync(log);
+    for (const [way, options] of holding("llmConfig", { env, flow })) {
+      const error = await rejected(advance(Object.assign(options, { log })));
+      expect(error, way).toBeInstanceOf(RangeError);
+      expect((error as Error).message, way).toBe(
+        "advance takes no llmConfig: a run keeps the model settings its log recorded, and its provider's key comes " +
+          "from the saved login or from env",
+      );
+    }
+    expect(readFileSync(log).equals(before)).toBe(true);
+  });
+
+  test("a replay refuses them however they are given", async () => {
+    const { log, flow } = await waitingChat();
+    const records = MemoryRunLog.fromRecords(readRunLog(log));
+    for (const [option, message] of Object.entries(OPTIONS)) {
+      for (const [way, options] of holding(option, {})) {
+        expect(() => replayRunLog(flow, records, options), way).toThrow(new RangeError(message));
+        expect(() => replayCompiledRunLog(flow.compiled, records, options), way).toThrow(new RangeError(message));
+      }
+    }
+    expect(replayRunLog(flow, records).runId).toBe(records.runId);
+  });
+
+  test("a delivery to a running run refuses them too", async () => {
+    const log = freshLog();
+    const refused: unknown[] = [];
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof RunStarted) refused.push(rejected(send(log, "m", "hi", { env, apiKey: SECRET } as never)));
+    };
+    expect((await runFlow(chatFlow(), {}, { log, env, onEvent })).status).toBe("waiting");
+    expect(((await refused[0]) as Error).message).toBe(OPTIONS["apiKey"]!);
+  });
 });
 
 describe("bad arguments and logs, for every host call", () => {

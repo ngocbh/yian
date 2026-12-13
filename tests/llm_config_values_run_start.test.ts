@@ -484,8 +484,8 @@ test("a composer value error names the gate", async () => {
   );
 });
 
-const HOST_ONLY = "credentials and where they are sent stay with the host or yian auth";
-const HOST_ONLY_CASES: [string, unknown][] = [
+const CREDENTIAL = "credentials and where they are sent come from `yian auth` or the run's environment";
+const CREDENTIAL_FIELDS: [string, unknown][] = [
   ["base_url", "https://elsewhere.example/v1"],
   ["api_key", "sk-from-input"],
   ["organization", "org-from-input"],
@@ -493,14 +493,14 @@ const HOST_ONLY_CASES: [string, unknown][] = [
   ["headers", { "X-From-Input": "secret-header" }],
 ];
 
-/** The secret text of a host-only value: the header value for `headers`. */
+/** The secret text of a credential field: the header value for `headers`. */
 const secretOf = (value: unknown) => (typeof value === "string" ? value : Object.values(value as object)[0]);
 
-test.each(HOST_ONLY_CASES)("a node whole record from an input may not set a host only field (%s)", async (field, value) => {
+test.each(CREDENTIAL_FIELDS)("a node whole record from an input may not set a credential field (%s)", async (field, value) => {
   // The record also says `provider: azure`, which must not let its base_url through.
   const text = values("  cfg: !object", "'${input.cfg}'");
   const cfg = { provider: "azure", model: "dep", [field]: value };
-  const message = await failsBeforeAnyNode(text, { cfg }, new RegExp(`^node 'chat' llm_config\\.${field}: ${HOST_ONLY}$`));
+  const message = await failsBeforeAnyNode(text, { cfg }, new RegExp(`^node 'chat' llm_config\\.${field}: ${CREDENTIAL}$`));
   expect(message).not.toContain(secretOf(value));
 });
 
@@ -513,9 +513,9 @@ nodes:
 output: \${chat.output}
 `;
 
-test.each(HOST_ONLY_CASES)("a flow whole record from an input may not set a host only field (%s)", async (field, value) => {
+test.each(CREDENTIAL_FIELDS)("a flow whole record from an input may not set a credential field (%s)", async (field, value) => {
   const cfg = { provider: "azure", model: "dep", [field]: value };
-  const message = await failsBeforeAnyNode(FLOW_RECORD, { cfg }, new RegExp(`^flow llm_config\\.${field}: ${HOST_ONLY}$`));
+  const message = await failsBeforeAnyNode(FLOW_RECORD, { cfg }, new RegExp(`^flow llm_config\\.${field}: ${CREDENTIAL}$`));
   expect(message).not.toContain(secretOf(value));
 });
 

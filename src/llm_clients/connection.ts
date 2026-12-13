@@ -4,7 +4,7 @@
  * There is no built-in provider or model: defaults come only from the environment and the saved
  * logins, read once into a `ConnectionSnapshot`. Auth storage owns credentials and refresh. Binding
  * records on every keyed agent which connection it uses (the saved login or the provider's key
- * environment variable; OpenAI also a host key, subscription, or missing key), and
+ * environment variable; OpenAI also a subscription, or a missing key), and
  * `recordSelection` records the selection an agent whose config resolves only when it runs binds
  * from. `connectionCredentials` resolves the credentials a model call sends, `callCredentials`
  * lists them, and `scrubCallCredentials` scrubs them from the call's errors. Recorded metadata is
@@ -54,7 +54,8 @@ import { AuthStore, type ConnectionStore, StorageError } from "./auth/store.ts";
 import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
-  type HostConnection,
+  credentialFieldError,
+  credentialFieldValues,
   isProvider,
   LLMConfig,
   responsesBlockError,
@@ -88,16 +89,6 @@ const ENVIRONMENT_CONNECTION: Connection = {
   endpoint: null,
   store_path: null,
 };
-/**
- * Recorded on each agent that authenticates with a key the host supplies outside the record, so a
- * later model call without that key fails instead of falling back to the environment.
- */
-export const HOST_KEY_MARKER = "_host_key";
-/**
- * Recorded beside `HOST_KEY_MARKER`: the sorted names of the headers the host sent with its key.
- * Their values, like the key, are never recorded.
- */
-export const HEADER_NAMES_KEY = "_header_names";
 // Token variables listed whenever set, though only a call given no key sends them.
 const ALWAYS_SENT_ENV: ReadonlyMap<string, readonly string[]> = new Map([["azure", ["AZURE_OPENAI_AD_TOKEN"]]]);
 const SELECTION_FIELDS: ReadonlySet<string> = new Set([
@@ -108,12 +99,16 @@ const SELECTION_FIELDS: ReadonlySet<string> = new Set([
   "stray_model",
   "host",
 ]);
-const HOST_RECORD_FIELDS: ReadonlySet<string> = new Set([
-  "provider",
+// What a run recorded on each agent whose key its host passed, when hosts still passed keys: the
+// marker, the header names, and the key's endpoint, settings and connection.
+const HOST_KEY_MARKER = "_host_key";
+const HOST_KEY_FIELDS: ReadonlySet<string> = new Set([
+  HOST_KEY_MARKER,
+  "_header_names",
   "base_url",
   "organization",
   "project",
-  "header_names",
+  "_connection",
 ]);
 
 /**
@@ -125,7 +120,7 @@ const HOST_RECORD_FIELDS: ReadonlySet<string> = new Set([
  */
 export interface Connection {
   method: "api_key" | "subscription";
-  source: "store" | "environment" | "missing" | "legacy_environment" | "host";
+  source: "store" | "environment" | "missing" | "legacy_environment";
   credential_id: string | null;
   endpoint: string | null;
   store_path: string | null;
@@ -220,74 +215,27 @@ export class ConnectionSnapshot {
    * changes.
    *
    * `effective` maps agent paths to configs of yian values with their `provider` set (converting
-   * host values is the host entry points' job). Every keyed agent without a host key records its
-   * provider's connection from the snapshot; an `ollama` agent records none. An `azure` agent with
-   * a saved login and no `base_url` gets the login's endpoint as its `base_url`; one whose
-   * `base_url` names another resource records the environment connection instead, since the saved
-   * key belongs to the saved resource.
-   *
-   * Agents of `hostKeyProvider` authenticate with a key the host supplies outside the map. Each
-   * records the nonsecret `HOST_KEY_MARKER`, and an OpenAI agent records a `host` connection
-   * instead of the saved or environment one; other providers record no connection. `hostBaseUrl`,
-   * the endpoint the host gave with that key, is recorded on those agents only, and is the OpenAI
-   * host connection's endpoint. `hostSettings`, the connection settings the host gave with that
-   * key, is recorded on the same agents: `organization` and `project` as given, and the header
-   * names (never their values) sorted under `HEADER_NAMES_KEY`. Its key is ignored.
+   * host values is the host entry points' job). Every keyed agent records its provider's
+   * connection from the snapshot; an `ollama` agent records none. An `azure` agent with a saved
+   * login and no `base_url` gets the login's endpoint as its `base_url`; one whose `base_url` names
+   * another resource records the environment connection instead, since the saved key belongs to
+   * the saved resource.
    */
-  bind(
-    effective: Readonly<Record<string, Readonly<AgentConfig>>>,
-    options: { hostKeyProvider?: string | null; hostBaseUrl?: string | null; hostSettings?: HostConnection | null } = {},
-  ): Record<string, AgentConfig> {
-    const recorded = hostSettingsRecord(options.hostSettings ?? null);
-    const result = structuredClone(effective) as Record<string, AgentConfig>;
-    for (const config of Object.values(result)) {
-      bindOne(this, config, options.hostKeyProvider ?? null, options.hostBaseUrl ?? null, recorded);
-    }
+  bind(effective: Readonly<Record<string, Readonly<AgentConfig>>>): Record<string, AgentConfig> {
+    return Object.fromEntries(Object.entries(effective).map(([path, config]) => [path, this.bindOne(config)]));
+  }
+
+  /** Return one agent's `config` with its connection attached, as `bind` attaches it. */
+  bindOne(config: Readonly<AgentConfig>): AgentConfig {
+    const result = structuredClone(config) as AgentConfig;
+    attach(this, result);
     return result;
   }
-
-  /**
-   * Return the nonsecret identity of an OpenAI key supplied by the host: validated connection
-   * metadata with source `host`, no credential identity, and `endpoint` (the host's `base_url`
-   * for that key; `null` uses the snapshot's API endpoint).
-   */
-  hostConnection(endpoint: string | null = null): Connection {
-    return validateConnection({
-      method: "api_key",
-      source: "host",
-      credential_id: null,
-      endpoint: endpoint ?? this.apiEndpoint,
-      store_path: null,
-    });
-  }
 }
 
 /**
- * Mark one config for the host key, or attach its snapshot connection, in place.
- *
- * `config` is mutable with its `provider` set; `recorded` holds the host settings recorded beside
- * the marker: `organization`, `project` and `HEADER_NAMES_KEY`, each when set.
- */
-function bindOne(
-  snapshot: ConnectionSnapshot,
-  config: AgentConfig,
-  hostKeyProvider: string | null,
-  hostBaseUrl: string | null,
-  recorded: Readonly<Record<string, unknown>>,
-): void {
-  if (config["provider"] === hostKeyProvider) {
-    config[HOST_KEY_MARKER] = true;
-    if (hostBaseUrl !== null) config["base_url"] = hostBaseUrl;
-    Object.assign(config, structuredClone(recorded));
-    if (config["provider"] === "openai") config["_connection"] = snapshot.hostConnection(hostBaseUrl);
-    return;
-  }
-  attach(snapshot, config);
-}
-
-/**
- * Record the provider's snapshot connection on one mutable config without a host key. An `azure`
- * config may get its `base_url` from the saved login.
+ * Record the provider's snapshot connection on one mutable config. An `azure` config may get its
+ * `base_url` from the saved login.
  */
 function attach(snapshot: ConnectionSnapshot, config: AgentConfig): void {
   const provider = config["provider"];
@@ -305,64 +253,6 @@ function attach(snapshot: ConnectionSnapshot, config: AgentConfig): void {
   config["_connection"] = connection;
 }
 
-/**
- * Return the nonsecret host settings recorded beside `HOST_KEY_MARKER`: `organization` and
- * `project` when set, and the sorted header names under `HEADER_NAMES_KEY` when there are headers.
- * The host's key and header values are ignored.
- */
-function hostSettingsRecord(hostSettings: HostConnection | null): Record<string, unknown> {
-  const recorded: Record<string, unknown> = {};
-  if (hostSettings === null) return recorded;
-  if (hostSettings.organization !== null) recorded["organization"] = hostSettings.organization;
-  if (hostSettings.project !== null) recorded["project"] = hostSettings.project;
-  const names = Object.keys(hostSettings.headers ?? {});
-  if (names.length > 0) recorded[HEADER_NAMES_KEY] = names.sort(compareCodeUnits);
-  return recorded;
-}
-
-/**
- * A recorded selection that binds the connection of a config resolved later. Instances are frozen.
- *
- * `snapshot` holds only the recorded providers' saved models and connections; `hostKeyProvider`
- * is the provider whose agents use the host key (`null` when the selection names none);
- * `hostBaseUrl` is where the host key is sent, if the host gave it; `hostSettings` holds the
- * nonsecret settings sent with the host key: `organization`, `project` and `HEADER_NAMES_KEY`,
- * each when set.
- */
-export class ConnectionSelection {
-  readonly snapshot: ConnectionSnapshot;
-  readonly hostKeyProvider: string | null;
-  readonly hostBaseUrl: string | null;
-  readonly hostSettings: Readonly<Record<string, unknown>>;
-
-  constructor(fields: {
-    snapshot: ConnectionSnapshot;
-    hostKeyProvider: string | null;
-    hostBaseUrl: string | null;
-    hostSettings: Readonly<Record<string, unknown>>;
-  }) {
-    this.snapshot = fields.snapshot;
-    this.hostKeyProvider = fields.hostKeyProvider;
-    this.hostBaseUrl = fields.hostBaseUrl;
-    this.hostSettings = Object.freeze(structuredClone(fields.hostSettings));
-    Object.freeze(this);
-  }
-
-  /**
-   * Return `config` with its connection bound as `ConnectionSnapshot.bind` binds it.
-   *
-   * `config` is one agent's resolved config of yian values with its `provider` set (converting
-   * host values is the host entry points' job); it is not mutated. The new config is marked for
-   * the host key with its base_url and settings when its provider is the host key's, else it has
-   * the recorded connection of its provider.
-   */
-  bind(config: Readonly<AgentConfig>): AgentConfig {
-    const result = structuredClone(config) as AgentConfig;
-    bindOne(this.snapshot, result, this.hostKeyProvider, this.hostBaseUrl, this.hostSettings);
-    return result;
-  }
-}
-
 /** The JSON record of a connection selection, as `recordSelection` writes it into a run log. */
 export interface SelectionRecord {
   defaults: Defaults;
@@ -370,6 +260,10 @@ export interface SelectionRecord {
   connections: Record<string, Connection>;
   api_endpoint: string;
   stray_model: boolean;
+  /**
+   * Always `null`. A run whose host passed its key, when hosts still passed keys, recorded the key's
+   * provider here, and where the key went.
+   */
   host: Record<string, unknown> | null;
 }
 
@@ -377,34 +271,16 @@ export interface SelectionRecord {
  * Return the JSON record of a selection, limited to the given providers.
  *
  * Only the given providers' saved models and connections are recorded (`providers: null` records
- * every one); the defaults only when their provider is one of them; the OpenAI endpoint only when
- * OpenAI is one of them (else the built-in one); and the host key's provider, endpoint and
- * settings only when it is one of them. Of `hostSettings`, only the organization, project and
- * header names are recorded: the record never holds a key or header value.
+ * every one); the defaults only when their provider is one of them; and the OpenAI endpoint only
+ * when OpenAI is one of them (else the built-in one). The record never holds a key or header value.
  */
 export function recordSelection(
   snapshot: ConnectionSnapshot,
-  options: {
-    providers: Iterable<string> | null;
-    hostKeyProvider?: string | null;
-    hostBaseUrl?: string | null;
-    hostSettings?: HostConnection | null;
-  },
+  options: { providers: Iterable<string> | null },
 ): SelectionRecord {
   const allowed = options.providers === null ? null : new Set(options.providers);
   const reachable = (provider: unknown): boolean =>
     typeof provider === "string" && (allowed === null || allowed.has(provider));
-  const hostKeyProvider = options.hostKeyProvider ?? null;
-  let host: Record<string, unknown> | null = null;
-  if (reachable(hostKeyProvider)) {
-    const settings = hostSettingsRecord(options.hostSettings ?? null);
-    host = { provider: hostKeyProvider };
-    if (options.hostBaseUrl !== undefined && options.hostBaseUrl !== null) host["base_url"] = options.hostBaseUrl;
-    for (const name of ["organization", "project"]) {
-      if (Object.hasOwn(settings, name)) host[name] = settings[name];
-    }
-    if (Object.hasOwn(settings, HEADER_NAMES_KEY)) host["header_names"] = settings[HEADER_NAMES_KEY];
-  }
   return {
     defaults: reachable(snapshot.defaults.provider) ? structuredClone(snapshot.defaults) : {},
     provider_models: Object.fromEntries(Object.entries(snapshot.providerModels).filter(([name]) => reachable(name))),
@@ -416,18 +292,18 @@ export function recordSelection(
     // The endpoint configures only OpenAI; another run's records keep the built-in one.
     api_endpoint: reachable("openai") ? snapshot.apiEndpoint : OPENAI_API_ENDPOINT,
     stray_model: snapshot.strayModel,
-    host,
+    host: null,
   };
 }
 
 /**
- * Validate a `recordSelection` record and return the selection it holds, sharing no value with
- * `record`.
+ * Validate a `recordSelection` record and return the snapshot it holds, with only the recorded
+ * providers' saved models and connections, sharing no value with `record`.
  *
  * Throws `RangeError` if the record does not have the recorded shape, names an unsupported
- * provider, or holds an invalid connection, endpoint or host setting. Errors never echo values.
+ * provider, or holds an invalid connection or endpoint. Errors never echo values.
  */
-export function restoreSelection(record: unknown): ConnectionSelection {
+export function restoreSelection(record: unknown): ConnectionSnapshot {
   try {
     return restore(record);
   } catch (error) {
@@ -439,7 +315,7 @@ export function restoreSelection(record: unknown): ConnectionSelection {
 }
 
 /** Validate and restore a selection record; `restoreSelection` prefixes errors. */
-function restore(record: unknown): ConnectionSelection {
+function restore(record: unknown): ConnectionSnapshot {
   if (!isRecord(record) || !hasExactKeys(record, SELECTION_FIELDS)) throw new YianRangeError("fields");
   const defaults = record["defaults"];
   if (
@@ -465,49 +341,15 @@ function restore(record: unknown): ConnectionSelection {
   }
   if (typeof record["stray_model"] !== "boolean") throw new YianRangeError("stray_model");
   const apiEndpoint = nonempty(record["api_endpoint"], "api_endpoint");
-  const snapshot = new ConnectionSnapshot({
+  checkOpenaiEndpoint(apiEndpoint);
+  // A record may name the host key its run used: such a run still replays, and is not resumed.
+  if (record["host"] !== null && !isRecord(record["host"])) throw new YianRangeError("host fields");
+  return new ConnectionSnapshot({
     defaults: defaults as Defaults,
     providerModels: models as Record<string, string>,
     connections: connections as unknown as Record<string, Connection>,
     apiEndpoint,
     strayModel: record["stray_model"],
-  });
-  // The OpenAI host connection is the one use of the endpoint; check it the same way.
-  snapshot.hostConnection();
-  const host = record["host"];
-  if (host === null) {
-    return new ConnectionSelection({ snapshot, hostKeyProvider: null, hostBaseUrl: null, hostSettings: {} });
-  }
-  if (
-    !isRecord(host) ||
-    !Object.hasOwn(host, "provider") ||
-    !Object.keys(host).every((key) => HOST_RECORD_FIELDS.has(key))
-  ) {
-    throw new YianRangeError("host fields");
-  }
-  const provider = supported(host["provider"], "host provider");
-  const baseUrl = Object.hasOwn(host, "base_url") ? host["base_url"] : null;
-  if (baseUrl !== null) {
-    validateBaseUrl(baseUrl);
-  } else if (provider === "azure") {
-    // An Azure key names no resource of its own; the host always gives its endpoint.
-    throw new YianRangeError("an azure host key needs its base_url");
-  }
-  const settings: Record<string, unknown> = {};
-  for (const name of ["organization", "project"]) {
-    if (Object.hasOwn(host, name)) {
-      if (provider !== "openai") throw new YianRangeError(`host ${name} applies only to provider openai`);
-      settings[name] = validateOrganization(host[name], name);
-    }
-  }
-  if (Object.hasOwn(host, "header_names")) {
-    settings[HEADER_NAMES_KEY] = validateHeaderNames(host["header_names"], provider);
-  }
-  return new ConnectionSelection({
-    snapshot,
-    hostKeyProvider: provider,
-    hostBaseUrl: baseUrl as string | null,
-    hostSettings: settings,
   });
 }
 
@@ -599,7 +441,7 @@ export function keyIdentity(key: string): string {
  * @throws {RangeError} `OPENAI_BASE_URL` isn't an allowed endpoint (`validateEndpoint`); the
  *   message names the variable, never its value.
  */
-export function openaiEndpoint(env: Env = processEnv): string {
+function openaiEndpoint(env: Env = processEnv): string {
   const value = env("OPENAI_BASE_URL");
   if (!value) return OPENAI_API_ENDPOINT;
   try {
@@ -725,8 +567,8 @@ function selectionSettings(selection: ProviderSelection): Partial<Connection> {
  * Validate the exact nonsecret metadata schema before use or replay, and return a deep copy of
  * `value`.
  *
- * An OpenAI connection records its endpoint and may be a subscription, a host key, or a missing
- * or legacy environment key. Another keyed provider's connection is an API key, either a saved
+ * An OpenAI connection records its endpoint and may be a subscription, or a missing or legacy
+ * environment key. Another keyed provider's connection is an API key, either a saved
  * login (`store`, pinned by credential id and store path, with the resource endpoint for `azure`)
  * or the provider's key environment variable (`environment`, unpinned). A saved API-key login may
  * also record the settings saved with it: `organization` and `project` (`openai` only) and the
@@ -753,20 +595,12 @@ export function validateConnection(value: unknown, provider: unknown = "openai")
   const { method, source } = value;
   if (
     !["api_key", "subscription"].includes(method as string) ||
-    !["store", "environment", "missing", "legacy_environment", "host"].includes(source as string)
+    !["store", "environment", "missing", "legacy_environment"].includes(source as string)
   ) {
     throw new YianRangeError("Invalid internal connection method or source");
   }
   if (typeof value["endpoint"] !== "string") throw new YianRangeError("Invalid internal connection endpoint");
-  try {
-    validateEndpoint(value["endpoint"]);
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
-    throw new YianRangeError(
-      "Connection endpoint must be an https URL (http only for localhost, 127.0.0.1 and ::1) " +
-        "without credentials, query, or fragment",
-    );
-  }
+  checkOpenaiEndpoint(value["endpoint"]);
   const identity = value["credential_id"];
   const path = value["store_path"];
   if (source === "store") {
@@ -784,6 +618,15 @@ export function validateConnection(value: unknown, provider: unknown = "openai")
     throw new YianRangeError("Invalid subscription connection routing");
   }
   return structuredClone(value) as unknown as Connection;
+}
+
+/** Check a recorded OpenAI endpoint; throw a `RangeError` that doesn't echo it. */
+function checkOpenaiEndpoint(endpoint: string): void {
+  rethrowRange(
+    () => validateEndpoint(endpoint),
+    "Connection endpoint must be an https URL (http only for localhost, 127.0.0.1 and ::1) " +
+      "without credentials, query, or fragment",
+  );
 }
 
 /**
@@ -804,9 +647,7 @@ function checkConnectionSettings(value: Readonly<Record<string, unknown>>, provi
     if (provider !== "openai") throw new YianRangeError(`Internal connection ${field} is only for provider openai`);
     rethrowRange(() => validateOrganization(value[field], field), `Invalid internal connection ${field}`);
   }
-  if (Object.hasOwn(value, "header_names")) {
-    rethrowRange(() => validateHeaderNames(value["header_names"], provider), "Invalid internal connection header_names");
-  }
+  if (Object.hasOwn(value, "header_names")) checkHeaderNames(value["header_names"], provider);
 }
 
 /** Run `check`, replacing a `RangeError` it throws with one saying `message`. */
@@ -849,14 +690,13 @@ function validateKeyedConnection(value: Readonly<Record<string, unknown>>, provi
 }
 
 /**
- * Validate a recorded `HEADER_NAMES_KEY` value, the sorted names of host headers, and return a
- * copy of it. `provider` is the provider of the config that carries it.
+ * Check a recorded `header_names`, the sorted names of a saved login's headers, for `provider`.
  *
  * Throws `RangeError` if `value` is not a non-empty sorted list of distinct (ignoring case) header
- * names that `provider` may be sent; errors name only the key.
+ * names that `provider` may be sent; errors name only the field.
  */
-export function validateHeaderNames(value: unknown, provider: unknown): string[] {
-  const invalid = new YianRangeError(`Invalid internal ${HEADER_NAMES_KEY}`);
+function checkHeaderNames(value: unknown, provider: string): void {
+  const invalid = new YianRangeError("Invalid internal connection header_names");
   if (!isList(value) || value.length === 0) throw invalid;
   // `for...of` visits a hole as `undefined`, so a sparse list fails too.
   for (const name of value) if (typeof name !== "string") throw invalid;
@@ -864,95 +704,12 @@ export function validateHeaderNames(value: unknown, provider: unknown): string[]
   const sorted = [...names].sort(compareCodeUnits);
   if (sorted.some((name, index) => name !== names[index])) throw invalid;
   if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) throw invalid;
-  for (const name of names) {
-    rethrowRange(
-      () => validateHeaderName(name, typeof provider === "string" ? provider : null),
-      invalid.message,
-    );
-  }
-  return [...names];
+  for (const name of names) rethrowRange(() => validateHeaderName(name, provider), invalid.message);
 }
 
-/**
- * Require a marked config's headers to have exactly its recorded header names.
- *
- * `raw` is the config with `HOST_KEY_MARKER` already removed; `names` the recorded header names,
- * empty when none were recorded. Throws `AuthError` if the header names differ, ignoring case; the
- * message names the missing and unexpected header names, never a value.
- */
-function checkHostHeaders(raw: Readonly<AgentConfig>, names: readonly string[]): void {
-  const value = raw["headers"];
-  const headers = value === null || value === undefined ? {} : value;
-  // `LLMConfig` names the malformed field.
-  if (!isRecord(headers)) return;
-  const diff = headerNameDiff(names, Object.keys(headers));
-  if (diff === null) return;
-  if (Object.keys(headers).length === 0) {
-    const expected = byLowerCase(names);
-    const listed = [...expected.keys()].sort(compareCodeUnits).map((name) => expected.get(name)!);
-    throw new AuthError(
-      `This run's ${messageText(raw["provider"])} connection headers ${listed.join(", ")} came from the host's ` +
-        "llmConfig.headers and are not recorded; pass them to advance as headers, with apiKey",
-    );
-  }
-  throw new AuthError(`llm_config.headers must have the header names this run recorded for the host key: ${diff}`);
-}
-
-/** Return `value` as a message shows it for a provider: `null` and `undefined` as `None`. */
-function messageText(value: unknown): string {
-  return value === null || value === undefined ? "None" : String(value);
-}
-
-/** Say that this run's host key for `provider` is not recorded, and how to pass it again. */
-function hostKeyMissing(provider: unknown): string {
-  return (
-    `This run's ${messageText(provider)} API key came from the host's llmConfig.api_key and is not ` +
-    "recorded; pass it to advance as apiKey"
-  );
-}
-
-/** Return `names` keyed by their lowercase form; a later name wins a clash. */
-function byLowerCase(names: Iterable<string>): Map<string, string> {
-  return new Map(Array.from(names, (name): [string, string] => [name.toLowerCase(), name]));
-}
-
-/**
- * Describe how the given header names differ from the expected ones, ignoring case.
- *
- * Returns `"missing A, B; not recorded C"` (either part only when the other is empty), names
- * sorted ignoring case; `null` when the names match.
- */
-export function headerNameDiff(expected: Iterable<string>, given: Iterable<string>): string | null {
-  const expectedNames = byLowerCase(expected);
-  const givenNames = byLowerCase(given);
-  const missing = [...expectedNames.keys()]
-    .sort(compareCodeUnits)
-    .filter((name) => !givenNames.has(name))
-    .map((name) => expectedNames.get(name)!);
-  const extra = [...givenNames.keys()]
-    .sort(compareCodeUnits)
-    .filter((name) => !expectedNames.has(name))
-    .map((name) => givenNames.get(name)!);
-  const details: string[] = [];
-  if (missing.length > 0) details.push(`missing ${missing.join(", ")}`);
-  if (extra.length > 0) details.push(`not recorded ${extra.join(", ")}`);
-  return details.length > 0 ? details.join("; ") : null;
-}
-
-/** Return `config`'s set fields as a new record, its key and header values included. */
+/** Return `config`'s set fields as a new record. */
 function setFields(config: LLMConfig): AgentConfig {
-  const raw: AgentConfig = Object.fromEntries(Object.entries(config.dump()).filter(([, value]) => value !== null));
-  // Dumps leave the key and header values out; carry them across explicitly.
-  if (config.apiKey !== null) raw["api_key"] = config.apiKey;
-  if (config.headers !== null) raw["headers"] = { ...config.headers };
-  return raw;
-}
-
-/** Remove `key` from `raw` and return its value; `undefined` when absent. */
-function pop(raw: AgentConfig, key: string): unknown {
-  const value = raw[key];
-  delete raw[key];
-  return value;
+  return Object.fromEntries(Object.entries(config.dump()).filter(([, value]) => value !== null));
 }
 
 /**
@@ -960,30 +717,13 @@ function pop(raw: AgentConfig, key: string): unknown {
  * fields with the pinned connection, if any.
  *
  * `config` holds yian values (ints as `bigint`, as YAML and run records give them); host configs go
- * through `fromHost` at the host entry points (`runFlow`, the factory). A config marked
- * with `HOST_KEY_MARKER` needs its `api_key`, and `headers` with exactly the recorded
- * `HEADER_NAMES_KEY` names (none when absent), compared without case; both are popped from the
- * validated fields. `config` is not mutated.
+ * through `fromHost` at the host entry points (`runFlow`, the factory). `config` is not mutated.
  *
- * Throws `AuthError` if the config carries `HOST_KEY_MARKER` but no `api_key`, or its headers do
- * not have the recorded names. Throws `RangeError` if a public field or the metadata is invalid,
- * the header names are malformed or appear without the marker, an OpenAI `base_url` differs from
- * the endpoint of its pinned host connection, or an Azure `base_url` names another resource than
- * its saved login.
+ * Throws `RangeError` if a public field or the metadata is invalid, or an Azure `base_url` names
+ * another resource than its saved login.
  */
 export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LLMConfig, Connection | null] {
-  const raw = config instanceof LLMConfig ? setFields(config) : Object.fromEntries(Object.entries(config));
-  const recordedNames = pop(raw, HEADER_NAMES_KEY) ?? null;
-  const headerNames = recordedNames === null ? null : validateHeaderNames(recordedNames, raw["provider"]);
-  const marker = pop(raw, HOST_KEY_MARKER);
-  if (marker !== undefined) {
-    if (marker !== true) throw new YianRangeError("Invalid internal host key marker");
-    if (raw["api_key"] === undefined || raw["api_key"] === null) throw new AuthError(hostKeyMissing(raw["provider"]));
-    checkHostHeaders(raw, headerNames ?? []);
-  } else if (headerNames !== null) {
-    throw new YianRangeError(`Internal ${HEADER_NAMES_KEY} needs the host key marker`);
-  }
-  const metadata = pop(raw, "_connection") ?? null;
+  const { _connection: metadata = null, ...raw } = config instanceof LLMConfig ? setFields(config) : config;
   const validated = new LLMConfig(raw);
   if (metadata === null) return [validated, null];
   const connection = validateConnection(metadata, validated.provider);
@@ -997,14 +737,6 @@ export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LL
     // The saved key belongs to one resource; never send it to another.
     throw new YianRangeError("llm_config.base_url names another Azure resource than its saved login");
   }
-  if (
-    validated.provider === "openai" &&
-    validated.baseUrl !== null &&
-    (connection.source !== "host" || connection.endpoint !== validated.baseUrl)
-  ) {
-    // A base_url serves only the host key; it must match the pinned route.
-    throw new YianRangeError("llm_config.base_url must match its host connection endpoint");
-  }
   return [validated, connection];
 }
 
@@ -1015,9 +747,8 @@ export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LL
  * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
  * entry points (`runFlow`, the factory).
  *
- * Throws `AuthError` if the config carries `HOST_KEY_MARKER` but no `api_key`. Throws `RangeError`
- * if a field is invalid, the connection rejects a set field, an `azure` config has no `base_url`,
- * or the provider's block does not fit the API the call actually reaches (e.g. an `openai` block
+ * Throws `RangeError` if a field is invalid, the connection rejects a set field, an `azure` config
+ * has no `base_url`, or the provider's block does not fit the API the call actually reaches (e.g. an `openai` block
  * with `temperature` on a ChatGPT subscription connection, or any block on a model routed to the
  * Responses API, `responsesBlockError`).
  */
@@ -1046,7 +777,7 @@ export function refusedBlock(config: Readonly<AgentConfig>): string {
     [validated] = splitModelConfig(config);
   } catch (error) {
     // What `splitModelConfig` throws for a refused config; anything else is a bug to surface.
-    if (error instanceof RangeError || error instanceof AuthError) return "";
+    if (error instanceof RangeError) return "";
     throw error;
   }
   if (validated.provider === null || (validated.provider === "azure" && validated.baseUrl === null)) return "";
@@ -1082,7 +813,7 @@ export function blockProblem(where: string, block: string, message: string, call
  * echoes values.
  */
 function checkProviderBlock(validated: LLMConfig, provider: string, connection: Connection | null): void {
-  const schema = blockSchema(provider, connection, validated.apiKey);
+  const schema = blockSchema(provider, connection);
   const { issues } = checkBlock(schema, validated.blockFor(provider));
   if (issues.length > 0) throw new YianRangeError(issues.map((issue) => blockErrorText(provider, issue)).join("; "));
 }
@@ -1098,12 +829,10 @@ function blockErrorText(provider: string, issue: Issue): string {
  *
  * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
  * entry points. An unset provider or model comes from the snapshot's defaults and saved models. A
- * config with a model and a pinned connection, or a non-OpenAI config with a provider and model
- * that needs no snapshot connection (keyless, or with its own `api_key`), returns without reading
- * the snapshot. Otherwise an OpenAI config with an `api_key` gets a `host` connection, and any
- * other keyed config gets its provider's connection as `ConnectionSnapshot.bind` attaches it,
- * including an Azure login's endpoint as `base_url`. The snapshot is `snapshot`, else one read
- * from `env` then.
+ * config with a model and a pinned connection, or with a provider that takes no key and a model,
+ * returns without reading the snapshot. Any other keyed config gets its provider's connection as
+ * `ConnectionSnapshot.bind` attaches it, including an Azure login's endpoint as `base_url`. The
+ * snapshot is `snapshot`, else one read from `env` then.
  *
  * Throws `RangeError` if no layer sets the provider or its model, or a saved login is invalid
  * (and as `splitModelConfig` does). Throws `AuthError` if the credential store cannot be read.
@@ -1118,14 +847,7 @@ export function resolveModelConfig(
     raw["_connection"] = metadata;
     return raw;
   }
-  if (
-    validated.provider !== "openai" &&
-    validated.provider &&
-    validated.model &&
-    (!KEYED.has(validated.provider) || validated.apiKey !== null)
-  ) {
-    return raw;
-  }
+  if (validated.provider && validated.model && !KEYED.has(validated.provider)) return raw;
   const snapshot = options.snapshot ?? connectionSnapshot({ env: options.env });
   const provider = validated.provider || snapshot.defaults.provider || null;
   const saved = provider !== null && Object.hasOwn(snapshot.providerModels, provider) ? snapshot.providerModels[provider] : null;
@@ -1135,13 +857,8 @@ export function resolveModelConfig(
   }
   raw["provider"] = provider;
   raw["model"] = model;
-  if (metadata !== null) {
-    raw["_connection"] = metadata;
-  } else if (provider === "openai" && validated.apiKey !== null) {
-    raw["_connection"] = snapshot.hostConnection(validated.baseUrl);
-  } else if (validated.apiKey === null) {
-    attach(snapshot, raw);
-  }
+  if (metadata !== null) raw["_connection"] = metadata;
+  else attach(snapshot, raw);
   return raw;
 }
 
@@ -1149,9 +866,9 @@ export function resolveModelConfig(
  * Pin an old record to its original route without I/O, and return the pinned copy; `config` is
  * not mutated.
  *
- * An old OpenAI record gets its legacy environment API-key route. Another keyed provider's record,
- * unless its key came from the host, gets the environment connection: those records always read the
- * provider's key variable.
+ * An old OpenAI record gets its legacy environment API-key route. Another keyed provider's record
+ * gets the environment connection: those records always read the provider's key variable. A record
+ * whose key came from its host (`usedHostKey`) gets none.
  */
 export function legacyConnectionConfig(config: Readonly<AgentConfig>): AgentConfig {
   const result = structuredClone(config) as AgentConfig;
@@ -1164,7 +881,8 @@ export function legacyConnectionConfig(config: Readonly<AgentConfig>): AgentConf
     if (Object.hasOwn(result, field) && result[field] === null) delete result[field];
   }
   const provider = result["provider"];
-  if (provider === "openai" && result["_connection"] === undefined) {
+  if (result["_connection"] !== undefined || usedHostKey(result)) return result;
+  if (provider === "openai") {
     result["_connection"] = {
       method: "api_key",
       source: "legacy_environment",
@@ -1172,12 +890,7 @@ export function legacyConnectionConfig(config: Readonly<AgentConfig>): AgentConf
       endpoint: OPENAI_API_ENDPOINT,
       store_path: null,
     };
-  } else if (
-    typeof provider === "string" &&
-    KEYED.has(provider) &&
-    result["_connection"] === undefined &&
-    result[HOST_KEY_MARKER] === undefined
-  ) {
+  } else if (typeof provider === "string" && KEYED.has(provider)) {
     result["_connection"] = structuredClone(ENVIRONMENT_CONNECTION);
   }
   return result;
@@ -1188,6 +901,20 @@ export function legacyConnectionMap(
   effective: Readonly<Record<string, Readonly<AgentConfig>>>,
 ): Record<string, AgentConfig> {
   return Object.fromEntries(Object.entries(effective).map(([path, config]) => [path, legacyConnectionConfig(config)]));
+}
+
+/**
+ * Whether a recorded config says its agent's key came from the host. Yian takes no key from a host
+ * now, so such a run still replays but is never resumed.
+ */
+export function usedHostKey(config: Readonly<AgentConfig>): boolean {
+  return Object.hasOwn(config, HOST_KEY_MARKER);
+}
+
+/** Return a recorded config without what `usedHostKey`'s key recorded beside it. */
+export function withoutHostKey(config: Readonly<AgentConfig>): Readonly<AgentConfig> {
+  if (!usedHostKey(config)) return config;
+  return Object.fromEntries(Object.entries(config).filter(([key]) => !HOST_KEY_FIELDS.has(key)));
 }
 
 /**
@@ -1286,7 +1013,6 @@ export async function connectionCredentials(
     return credentials;
   }
   if (provider !== "openai") throw new YianRangeError(`An environment connection for ${provider} is read by its client`);
-  if (checked.source === "host") throw new AuthError(hostKeyMissing("openai"));
   if (checked.source === "missing") {
     throw new AuthError(
       "No OpenAI connection was selected; run 'yian auth openai' or set OPENAI_API_KEY before starting a new run",
@@ -1304,76 +1030,82 @@ export async function connectionCredentials(
 
 /**
  * Return every credential the model call built from `config` may send: the distinct plain
- * credentials in first-seen order, possibly none. Never throws.
+ * credentials in first-seen order, possibly none.
  *
  * `config` is an `LLMConfig` or a record of yian values; `null` and `undefined` resolve like `{}`.
- * A config `api_key` is sent in place of any saved login or key variable, and the config's
- * `headers` values are listed whenever given. Otherwise a `store` connection sends its provider's
- * saved login, read without refresh: its key and saved header values, or its subscription tokens
- * and account id, expired ones too. Otherwise (an `environment` or `legacy_environment`
- * connection, or none) the client reads the first set variable of `apiKeyEnvNames` (for Google,
- * `GOOGLE_API_KEY` then `GEMINI_API_KEY`). `AZURE_OPENAI_AD_TOKEN` is listed for `azure`
- * whenever set. For `ollama`, a non-empty `OLLAMA_BASE_URL` whose userinfo has a non-empty user
- * lists the Basic auth password and token the route sends (`splitOllamaBaseUrl`); a malformed
- * value lists nothing. A config without connection metadata is resolved first, as the factory
- * does. Each step is guarded, so a failing one still leaves the others' credentials. Every header
- * value is listed however short, so a value such as `prod` is scrubbed wherever it appears.
+ * A `store` connection sends its provider's saved login, read without refresh: its key and saved
+ * header values, or its subscription tokens and account id, expired ones too. Otherwise (an
+ * `environment` or `legacy_environment` connection, or none) the client reads the first set
+ * variable of `apiKeyEnvNames` (for Google, `GOOGLE_API_KEY` then `GEMINI_API_KEY`).
+ * `AZURE_OPENAI_AD_TOKEN` is listed for `azure` whenever set. For `ollama`, a non-empty
+ * `OLLAMA_BASE_URL` whose userinfo has a non-empty user lists the Basic auth password and token the
+ * route sends (`splitOllamaBaseUrl`); a malformed value lists nothing. A config without connection
+ * metadata is resolved first, as the factory does. For one that doesn't resolve, such as a provider
+ * in another case, each of the provider's key variables and its saved login are listed. Each step is
+ * guarded, so a failing one still leaves the others' credentials. Every header value is listed
+ * however short, so a value such as `prod` is scrubbed wherever it appears.
+ *
+ * Throws `RangeError` only for a config that sets a credential field, such as `api_key`
+ * (`credentialFieldError`): no call takes it, so leaving its value off the list would let it show.
  */
 export function callCredentials(config: unknown, options: { env?: Env } = {}): readonly string[] {
-  const { env = processEnv } = options;
+  const refused = credentialFieldError(config);
+  if (refused !== null) throw new YianRangeError(refused[1]);
+  return listedCredentials(config, options.env ?? processEnv);
+}
+
+/**
+ * Return what `callCredentials` lists for `config`, whatever it holds. Never throws.
+ *
+ * A config no call takes, for a credential field or its provider's spelling, is read by its
+ * provider alone, whatever its case. What was sent for it isn't known, so each of that provider's
+ * key variables is listed beside its saved login.
+ */
+function listedCredentials(config: unknown, env: Env): readonly string[] {
   const found: string[] = [];
   const value = config ?? {};
   let provider: unknown = null;
-  let hostKey: string | null = null;
   let connection: unknown = null;
-  let headers: unknown = null;
+  let unresolved = false;
+  const resolve = (from: LLMConfig | AgentConfig) => {
+    const resolved = resolveModelConfig(from, { env });
+    [provider, connection] = [resolved["provider"] ?? null, resolved["_connection"] ?? null];
+  };
   try {
-    let key: unknown = null;
-    if (value instanceof LLMConfig) {
-      [provider, key, headers] = [value.provider, value.apiKey, value.headers];
-    } else if (isRecord(value)) {
-      [provider, key] = [value["provider"] ?? null, value["api_key"]];
-      [connection, headers] = [value["_connection"] ?? null, value["headers"]];
+    if (value instanceof LLMConfig) provider = value.provider;
+    else if (typeof value === "object") {
+      const held = value as AgentConfig;
+      [provider, connection] = [held["provider"] ?? null, held["_connection"] ?? null];
     }
-    if (typeof key === "string" && key) {
-      found.push(key);
-      hostKey = key;
-    }
+    unresolved = credentialFieldError(value) !== null;
   } catch {}
-  try {
-    if (isRecord(headers)) {
-      for (const header of Object.values(headers)) if (typeof header === "string" && header) found.push(header);
-    }
-  } catch {}
-  if (connection === null && (hostKey === null || provider === null)) {
+  if (connection === null && typeof value === "object") {
     try {
-      if (value instanceof LLMConfig || isRecord(value)) {
-        const resolved = resolveModelConfig(value, { env });
-        [provider, connection] = [resolved["provider"] ?? null, resolved["_connection"] ?? null];
-      }
-    } catch {}
+      resolve(value as LLMConfig | AgentConfig);
+    } catch {
+      unresolved = true;
+      try {
+        if (provider === null) resolve({});
+        else if (typeof provider === "string") resolve({ provider: provider.toLowerCase() });
+      } catch {}
+    }
   }
   if (typeof provider !== "string") return [...new Set(found)];
   const name = provider.toLowerCase();
-  if (hostKey === null) {
-    try {
-      const source = isRecord(connection) ? connection["source"] : connection === null ? null : undefined;
-      if (source === "store" && isRecord(connection)) {
-        // A store connection without `store_path` adds nothing, and `AuthStore` takes only a
-        // string or null path.
-        const path = Object.hasOwn(connection, "store_path") ? connection["store_path"] : undefined;
-        if (typeof path === "string" || path === null) found.push(...new AuthStore(path, { env }).savedSecrets(name));
-      } else if (source === null || source === "environment" || source === "legacy_environment") {
-        for (const variable of apiKeyEnvNames(name)) {
-          const key = env(variable);
-          if (key) {
-            found.push(key);
-            break;
-          }
-        }
-      }
-    } catch {}
-  }
+  try {
+    const source = isRecord(connection) ? connection["source"] : connection === null ? null : undefined;
+    if (unresolved || source === null || source === "environment" || source === "legacy_environment") {
+      const keys = apiKeyEnvNames(name).flatMap((variable) => env(variable) || []);
+      found.push(...(unresolved ? keys : keys.slice(0, 1)));
+    }
+    // Last, since a store that can't be read throws.
+    if (source === "store" && isRecord(connection)) {
+      // A store connection without `store_path` adds nothing, and `AuthStore` takes only a
+      // string or null path.
+      const path = Object.hasOwn(connection, "store_path") ? connection["store_path"] : undefined;
+      if (typeof path === "string" || path === null) found.push(...new AuthStore(path, { env }).savedSecrets(name));
+    }
+  } catch {}
   try {
     for (const variable of ALWAYS_SENT_ENV.get(name) ?? []) {
       const token = env(variable);
@@ -1393,7 +1125,8 @@ export function callCredentials(config: unknown, options: { env?: Env } = {}): r
 /**
  * Redact every credential `callCredentials` lists for `config`, and each of `sent`, from
  * `error` as `scrubError` does, and return `error` (a string error comes back redacted). Never
- * throws.
+ * throws: it runs where a caller handles `error`, which a refusal would replace. So a config with a
+ * credential field has that field's value redacted too.
  *
  * `sent` is what the route's auth reported sending; `env` is read only through `callCredentials`.
  */
@@ -1403,7 +1136,7 @@ export function scrubCallCredentials<T>(
   options: { env?: Env; sent?: Iterable<string> } = {},
 ): T {
   try {
-    const keys = [...callCredentials(config, options)];
+    const keys = [...listedCredentials(config, options.env ?? processEnv), ...credentialFieldValues(config)];
     // A throwing `sent` must not drop the config's credentials from the scrub.
     try {
       keys.push(...(options.sent ?? []));

@@ -821,14 +821,13 @@ describe("prepare", () => {
   test("fills secrets in their keys only", () => {
     const prepared = prepare(
       readCase(
-        "run: {api_key: <key:3>}\nresume: {headers: {a: x<key:1>y}}\n" +
+        "run: {llm_config: {api_key: x<key:3>y}}\n" +
           "env: {A_API_KEY: <key:3>}\nhost: {human: {n: [<key:4>]}}\nstdin: <key:5>\n" +
           "inputs: {a: <key:3>}\nexpect: {output: <key:3>}",
       ),
     );
     expect(prepared).toEqual({
-      run: { api_key: "sk-conformance-3" },
-      resume: { headers: { a: "xsk-conformance-1y" } },
+      run: { llm_config: { api_key: "xsk-conformance-3y" } },
       env: { A_API_KEY: "sk-conformance-3" },
       host: { human: { n: ["sk-conformance-4"] } },
       stdin: "sk-conformance-5",

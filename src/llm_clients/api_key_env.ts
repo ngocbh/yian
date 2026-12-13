@@ -4,8 +4,8 @@
  * The single source of truth for which environment variables hold the API key for each supported
  * LLM provider, and in which order they are read; which variable sets where a provider's
  * environment connections call; and so which variables an `env:` connection can name. It holds
- * names only and reads no environment; the clients and the CLI read the variables. A config
- * `apiKey` takes precedence over these variables when the client is built.
+ * names only and reads no environment; the clients and the CLI read the variables. A saved login
+ * takes precedence over these variables when the client is built.
  *
  * When adding a new provider, register its variable here so the CLI asks for it instead of the
  * first API call failing.

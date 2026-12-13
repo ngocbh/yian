@@ -10,8 +10,8 @@ import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { NodeStarted, type RunEvent } from "../../src/events.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { Node } from "../../src/nodes/base.ts";
 import { BindingError } from "../../src/nodes/binding.ts";
@@ -38,12 +38,6 @@ let files = 0;
 
 /** A fresh path in the file's temp dir. */
 const fresh = (name: string) => join(dir, `${files++}-${name}`);
-
-const HOST = {
-  provider: "openai",
-  api_key: "sk-host-secret",
-  headers: { "X-Tenant": "tenant-secret" },
-};
 
 const PICKED = `id: f
 name: f
@@ -94,21 +88,42 @@ function steps(path: string, nodeId = "chat"): Record<string, any>[] {
     .map((record) => record.payload["step"]);
 }
 
-test("each call time start logs its config without secrets", async () => {
+/** Run `body` with `AgentNode.prototype.bindReserved` spied on; return each call's result and `body`'s. */
+async function spyingBindReserved<T>(body: () => Promise<T>): Promise<[Record<string, unknown>[], T]> {
+  const bound: Record<string, unknown>[] = [];
+  const original = AgentNode.prototype.bindReserved;
+  AgentNode.prototype.bindReserved = function (this: AgentNode, ...args: Parameters<AgentNode["bindReserved"]>) {
+    const result = original.apply(this, args);
+    bound.push(result);
+    return result;
+  };
+  try {
+    return [bound, await body()];
+  } finally {
+    AgentNode.prototype.bindReserved = original;
+  }
+}
+
+test("each call time start binds and logs its config without secrets", async () => {
+  const home = mkdtempSync(join(dir, "home-"));
+  const runEnv = hostEnv(home, CONFTEST);
+  const credentials = new ApiKeyCredentials("sk-saved-secret", { "X-Tenant": "tenant-secret" });
+  await new AuthStore(null, { env: runEnv }).save("openai", credentials, "gpt-saved");
   const log = fresh("run.jsonl");
-  const { models } = fakeModel();
-  expect((await run(PICKED, { log, llmConfig: HOST, models })).status).toBe("succeeded");
+  const { models } = fakeModel(["ok"], runEnv);
+  const [bound, result] = await spyingBindReserved(() => run(PICKED, { log, env: runEnv, models }));
+  expect(result.status).toBe("succeeded");
   const all = steps(log);
   expect(all).toHaveLength(1);
   const config = all[0]!["effective_llm_config"];
   expect([config["provider"], config["model"]]).toEqual(["openai", "gpt-picked"]);
-  expect(config["_host_key"]).toBe(true);
-  expect(config["_header_names"]).toEqual(["X-Tenant"]);
-  expect("api_key" in config).toBe(false);
-  expect("headers" in config).toBe(false);
-  const data = readFileSync(log, "utf8");
-  expect(data).not.toContain("sk-host-secret");
-  expect(data).not.toContain("tenant-secret");
+  expect(config["_connection"]).toMatchObject({ source: "store", header_names: ["X-Tenant"] });
+  const nonEmpty = bound.filter((entry) => Object.keys(entry).length > 0);
+  expect(nonEmpty).toEqual([{ __llm_config: config }]);
+  for (const text of [JSON.stringify(nonEmpty[0]), readFileSync(log, "utf8")]) {
+    expect(text).not.toContain("sk-saved-secret");
+    expect(text).not.toContain("tenant-secret");
+  }
   expect(models.configs.map((built) => built["model"])).toEqual(["gpt-picked"]);
 });
 
@@ -234,16 +249,16 @@ nodes:
 output: \${later.output}
 `;
 
-/** Resume `log`; return the map and host its key check received, appending nothing. */
+/** Resume `log`; return the map its key check received, appending nothing. */
 async function resumeChecks(log: string, flowText: string, options: Omit<AdvanceOptions, "log"> = {}) {
-  const seen: [Record<string, any>, Record<string, unknown> | null][] = [];
+  const seen: Record<string, any>[] = [];
   const stop = new Error("stop");
   const before = readFileSync(log, "utf8");
   const error = await rejected(
     resume(flowText, log, {
       ...options,
-      checkLlmConfigs: (effective, { callTimeHost }) => {
-        seen.push([effective, callTimeHost]);
+      checkLlmConfigs: (effective) => {
+        seen.push(effective);
         throw stop;
       },
     }),
@@ -279,8 +294,7 @@ test("resume checks the provider an in flight call time agent recorded", async (
   const cut = await throughStep(TWO_CALL_TIME, "chat", ["ok", "ok"], runEnv);
   await crashAfter(cut, () => run(TWO_CALL_TIME, { log, env: runEnv, models: fakeModel(["ok"], runEnv).models }));
   expect(steps(log)).toHaveLength(1);
-  const [effective, callTimeHost] = await resumeChecks(log, TWO_CALL_TIME, { env: runEnv });
-  expect(callTimeHost).toBeNull();
+  const effective = await resumeChecks(log, TWO_CALL_TIME, { env: runEnv });
   expect(effective["chat"]["provider"]).toBe("anthropic");
   expect(effective["chat"]["model"]).toBe("claude-picked");
   // `later` has not started, so its provider is checked when it resolves.
@@ -292,63 +306,7 @@ test("resume checks the provider an in flight call time agent recorded", async (
   expect(readFileSync(log, "utf8")).toBe(before);
 });
 
-/** Run `text` to `log`, stopping the host as `chat` starts. */
-async function stoppedBeforeChat(log: string, text = PICKED, options: RunFlowOptions = {}) {
-  const stop = (event: RunEvent) => {
-    if (event instanceof NodeStarted && event.nodeId === "chat") throw new Error("host stopped before the agent");
-  };
-  const error = await rejected(run(text, { ...options, log, onEvent: stop }));
-  expect((error as Error).message).toContain("host stopped");
-}
-
-test("resume passes the host key a call time selection names beside the map", async () => {
-  const log = fresh("run.jsonl");
-  await stoppedBeforeChat(log, PICKED, { llmConfig: HOST });
-  const [effective, callTimeHost] = await resumeChecks(log, PICKED, {
-    apiKey: "sk-host-secret",
-    headers: { "X-Tenant": "tenant-secret" },
-  });
-  // `chat` has not started, so the map holds no config; the host key comes separately.
-  expect(effective).toEqual({});
-  expect(callTimeHost).toEqual({ provider: "openai", header_names: ["X-Tenant"] });
-  const before = readFileSync(log, "utf8");
-  const { code, output } = await cliResume(PICKED, log, env);
-  expect(code, output).toBe(1);
-  expect(output).toMatch(
-    /this run's openai API key came from a host's llm_config.api_key.*advance\(\{ log, apiKey, headers \}\)/,
-  );
-  expect(readFileSync(log, "utf8")).toBe(before);
-});
-
-/** Run `body` with `AgentNode.prototype.bindReserved` spied on; return each call's result and `body`'s. */
-async function spyingBindReserved<T>(body: () => Promise<T>): Promise<[Record<string, unknown>[], T]> {
-  const bound: Record<string, unknown>[] = [];
-  const original = AgentNode.prototype.bindReserved;
-  AgentNode.prototype.bindReserved = function (this: AgentNode, ...args: Parameters<AgentNode["bindReserved"]>) {
-    const result = original.apply(this, args);
-    bound.push(result);
-    return result;
-  };
-  try {
-    return [bound, await body()];
-  } finally {
-    AgentNode.prototype.bindReserved = original;
-  }
-}
-
-test("a host key call time run records no secret", async () => {
-  const log = fresh("run.jsonl");
-  const [bound, result] = await spyingBindReserved(() => run(PICKED, { log, llmConfig: HOST }));
-  expect(result.status).toBe("succeeded");
-  const nonEmpty = bound.filter((entry) => Object.keys(entry).length > 0);
-  expect(nonEmpty).toHaveLength(1);
-  for (const text of [JSON.stringify(nonEmpty[0]), readFileSync(log, "utf8")]) {
-    expect(text).not.toContain("sk-host-secret");
-    expect(text).not.toContain("tenant-secret");
-  }
-});
-
-test("only an agent with the key reserves it", async () => {
+test("only an agent with a call-time llm_config reserves it", async () => {
   const flow = await loadFlow(PICKED, { env });
   expect(flow.compiled.nodes.get("chat")!.reservedWiringKeys()).toEqual(new Set(["__llm_config"]));
   const fixed = await loadFlow(PICKED.replace("{model: '${pick.output}'}", "{model: m1}"), { env });
@@ -356,18 +314,6 @@ test("only an agent with the key reserves it", async () => {
   // MAP sends no request to rebuild.
   const map = new MapNode("m", { flowId: "f" });
   expect(Object.getPrototypeOf(map).rebuildRequests).toBe(Node.prototype.rebuildRequests);
-});
-
-test("resume without the host key a call time agent may use is refused before anything is appended", async () => {
-  const log = fresh("run.jsonl");
-  await stoppedBeforeChat(log, PICKED, { llmConfig: { provider: "openai", api_key: "sk-host-secret" } });
-  const before = records(log).length;
-  const { models } = fakeModel();
-  const error = await rejected(resume(PICKED, log, { models }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toContain("openai API key came from the host's llmConfig.api_key");
-  expect(records(log).length).toBe(before);
-  expect(models.configs).toEqual([]);
 });
 
 test("resume refuses a recorded config that no longer resolves", async () => {

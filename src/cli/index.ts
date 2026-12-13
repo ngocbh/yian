@@ -443,7 +443,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
   "config check": {
     spec: {
       name: "config check",
-      summary: "Check the host llm_config layer given as a JSON object on stdin, key included.",
+      summary: "Check the host llm_config layer given as a JSON object on stdin.",
       positionals: [],
       options: [JSON_OPTION],
     },

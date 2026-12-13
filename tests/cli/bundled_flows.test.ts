@@ -284,14 +284,14 @@ test(
       const replies = [textReply("one"), textReply("Saying hi"), textReply("two")];
       const model = new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" });
       const access = serving(model);
+      const llmConfig = { provider: "xai", model: "grok-4.3" };
       const options = {
         env: NO_ENV,
         tools: replyToolStubs(),
         skills: new Map([[SKILL.name, SKILL]]),
-        llmConfig: { provider: "xai", model: "grok-4.3" },
         models: access,
       };
-      const first = await runFlow(flow, { flow: null, focus: null }, { ...options, log });
+      const first = await runFlow(flow, { flow: null, focus: null }, { ...options, llmConfig, log });
       expect(first.status).toBe("waiting");
       const choice = chose("openai", "gpt-5.5");
       await send(log, "owner_messages", choice);
@@ -327,11 +327,11 @@ test("a transcript and a model given at the start seed the chat's first reply", 
     const log = join(dir, "log.jsonl");
     const model = new ScriptedModel([textReply("sure")], { provider: "xai", model: "grok-4.3" });
     const access = serving(model);
+    const llmConfig = { provider: "xai", model: "grok-4.3" };
     const options = {
       env: NO_ENV,
       tools: replyToolStubs(),
       skills: new Map([[SKILL.name, SKILL]]),
-      llmConfig: { provider: "xai", model: "grok-4.3" },
       models: access,
     };
     const transcript = {
@@ -346,7 +346,7 @@ test("a transcript and a model given at the start seed the chat's first reply", 
     const model4 = { provider: "xai", model: "grok-4" };
     // A chat going on from a named one keeps its name: no call names it again.
     const inputs = { flow: null, focus: null, transcript, model: model4, title: "Ada's flow" };
-    expect((await runFlow(flow, inputs, { ...options, log })).status).toBe("waiting");
+    expect((await runFlow(flow, inputs, { ...options, llmConfig, log })).status).toBe("waiting");
     await send(log, "owner_messages", said("what did I say?"));
     await advance({ ...options, log });
     const request = JSON.stringify(model.requests[0]!.messages.map((m) => m.toJSON()));
@@ -366,14 +366,14 @@ async function chatFlowRun(replies: string[], inputs: Record<string, unknown> = 
   const log = join(dir, "log.jsonl");
   const model = new ScriptedModel(replies.map(textReply), { provider: "xai", model: "grok-4.3" });
   const access = serving(model);
+  const llmConfig = { provider: "xai", model: "grok-4.3" };
   const options = {
     env: NO_ENV,
     tools: replyToolStubs(),
     skills: new Map([[SKILL.name, SKILL]]),
-    llmConfig: { provider: "xai", model: "grok-4.3" },
     models: access,
   };
-  await runFlow(flow, { flow: null, focus: null, ...inputs }, { ...options, log });
+  await runFlow(flow, { flow: null, focus: null, ...inputs }, { ...options, llmConfig, log });
   /** Send each of `messages`, then advance the run. */
   const turn = async (...messages: Record<string, unknown>[]) => {
     for (const message of messages) await send(log, "owner_messages", message);

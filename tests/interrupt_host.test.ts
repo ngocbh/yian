@@ -392,8 +392,8 @@ test("a message sent after a cut reply is taken at the next turn and answered in
   const log = freshLog();
   const flow = await chatExample();
   const model = new ScriptedModel([CHUNKS(), textReply("the second answer")], CONFIG);
-  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0, llmConfig: CONFIG };
-  expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0 };
+  expect((await runFlow(flow, {}, { ...options, llmConfig: CONFIG })).status).toBe("waiting");
   await send(log, "owner_messages", userText("first"), { env });
   const onStream = (chunk: StreamChunk) => void (chunk.chunk === " two" && interrupt(log, "owner_messages", { env }));
   const onEvent = (event: RunEvent) =>
@@ -409,8 +409,8 @@ test("Esc after the reply finished records an empty Stop; the next take ends it"
   const log = freshLog();
   const flow = await chatExample();
   const model = new ScriptedModel([textReply("answer")], CONFIG);
-  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0, llmConfig: CONFIG };
-  expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0 };
+  expect((await runFlow(flow, {}, { ...options, llmConfig: CONFIG })).status).toBe("waiting");
   await send(log, "owner_messages", userText("first"), { env });
   let stop: Promise<{ seq: number | null }> | null = null;
   const onEvent = (event: RunEvent) => {
@@ -1023,8 +1023,8 @@ test("a Stop that cut no one ends at the next take, from any inbox", async () =>
 test("seen fences a turn that is over: a take recorded since appends nothing, and the next turn answers in full", async () => {
   const log = freshLog();
   const model = new ScriptedModel([textReply("the first answer"), textReply("the second answer")], CONFIG);
-  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0, llmConfig: CONFIG };
-  expect((await runFlow(await chatExample(), {}, options)).status).toBe("waiting");
+  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0 };
+  expect((await runFlow(await chatExample(), {}, { ...options, llmConfig: CONFIG })).status).toBe("waiting");
   await send(log, "owner_messages", userText("first"), { env });
   // The person presses Stop as the first answer shows, and the press lands after the next take.
   let seen = -1;

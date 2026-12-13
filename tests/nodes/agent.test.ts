@@ -17,11 +17,9 @@ import { ModelCallStarted, RunSucceeded, TokenUsage, ToolCallFinished, ToolCallS
 import { ExpressionError } from "../../src/expr/expressions.ts";
 import { AuthError } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore } from "../../src/llm_clients/auth/store.ts";
-import { HostConnection, LLMConfig } from "../../src/llm_clients/config.ts";
+import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
-  ConnectionSelection,
   connectionSnapshot,
-  HOST_KEY_MARKER,
 } from "../../src/llm_clients/connection.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
@@ -276,10 +274,9 @@ const ENV_VARS = new Map([
 const env: Env = (name) => ENV_VARS.get(name);
 const STR = Type.scalar(ValueKind.STRING);
 
-/** Return what run start fixes for the agent `chat`, with the host key for `hostKeyProvider`. */
-function callTime(base: Record<string, unknown> = {}, hostKeyProvider: string | null = null): CallTimeLLM {
-  const snapshot = connectionSnapshot({ env, store: new AuthStore(join(HOME, "auth.json"), { env }) });
-  const selection = new ConnectionSelection({ snapshot, hostKeyProvider, hostBaseUrl: null, hostSettings: {} });
+/** Return what run start fixes for the agent `chat`. */
+function callTime(base: Record<string, unknown> = {}): CallTimeLLM {
+  const selection = connectionSnapshot({ env, store: new AuthStore(join(HOME, "auth.json"), { env }) });
   return new CallTimeLLM({ path: "chat", base, selection });
 }
 
@@ -382,16 +379,6 @@ test("bindReserved names a field by llmConfigLabel", () => {
   const error = thrown(() => node.bindReserved(llmWiring(new ValueTemplate({ model: typed })), pickPool(null)));
   expect(error).toBeInstanceOf(BindingError);
   expect((error as Error).message).toStartWith("node 'ask' adaptive_questions.llm_config.model: ");
-});
-
-test("bindReserved passes the host credentials", () => {
-  const node = new AgentNode("chat");
-  node.callTime = callTime({}, "anthropic");
-  node.hostCredentials = new HostConnection({ apiKey: "sk-host" });
-  const wiring = llmWiring(new ValueTemplate({ provider: "${pick.output}", model: "claude-x" }));
-  expect(node.bindReserved(wiring, pickPool("anthropic"))).toEqual({
-    [LLM_CONFIG_KEY]: { provider: "anthropic", model: "claude-x", [HOST_KEY_MARKER]: true },
-  });
 });
 
 test("bindReserved needs the __llm_config binding", () => {
@@ -1028,24 +1015,19 @@ describe("forward", () => {
 
   const BOUND = { provider: "openai", model: "gpt-5.5" };
 
-  test("a call-time agent records a copy of its bound config and calls with the host key", async () => {
+  test("a call-time agent records a copy of its bound config and calls with it", async () => {
     const recorded: unknown[] = [];
     const steps = new NodeSteps(1, [], (step) => recorded.push(step));
     const models = access(new ScriptedModel([reply("ok")], NATIVE));
-    // A call-time agent whose bound config is marked for the host key `sk-host`.
-    const agent = new AgentNode("chat", { prompt: "hi" });
-    agent.callTime = callTime({}, "openai");
-    agent.hostCredentials = new HostConnection({ apiKey: "sk-host" });
-    const marked = { ...BOUND, [HOST_KEY_MARKER]: true };
-    const bound = structuredClone(marked);
-    const result = await agent.run({ [LLM_CONFIG_KEY]: bound }, { steps, models });
+    const bound = structuredClone(BOUND);
+    const result = await callTimeAgent().run({ [LLM_CONFIG_KEY]: bound }, { steps, models });
     expect((result as Output).value).toBe("ok");
     // The config step, then the model call's.
-    expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: marked });
+    expect(recorded[0]).toEqual({ kind: "llm_config", effective_llm_config: BOUND });
     expect((recorded[1] as Record<string, unknown>)["kind"]).toBe("model_call");
     expect(recorded).toHaveLength(2);
     expect((recorded[0] as Record<string, unknown>)["effective_llm_config"]).not.toBe(bound);
-    expect(models.configs).toEqual([{ ...marked, api_key: "sk-host" }]);
+    expect(models.configs).toEqual([BOUND]);
   });
 
   test("a call-time agent's config differing from the recorded one is a host fault before any model is built", async () => {

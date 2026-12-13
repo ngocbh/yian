@@ -32,7 +32,7 @@ import { ExpressionError } from "../../expr/index.ts";
 import { exprRefsOf } from "../../expr/template.ts";
 import { LLM_CONFIG_KEYS, SUPPORTED_LLM_PROVIDERS } from "../../llm_clients/config.ts";
 import { blockFieldAnnotation, type BlockFieldType, PROVIDER_BLOCKS } from "../../llm_clients/provider_blocks.ts";
-import { declaredHostOnlyError, valueLeaves } from "../../nodes/agent/llm_values.ts";
+import { declaredCredentialError, valueLeaves } from "../../nodes/agent/llm_values.ts";
 import { AgentNode } from "../../nodes/agent/node.ts";
 import { NEW_MESSAGES } from "../../typesys/pool.ts";
 import {
@@ -268,8 +268,8 @@ class Checker {
     for (const member of inferred.members ?? []) {
       for (const name of member.fields?.keys() ?? []) if (!declared.includes(name)) declared.push(name);
     }
-    const hostOnly = owner === "llm_config" ? declaredHostOnlyError(declared) : null;
-    if (hostOnly !== null) throw fail(hostOnly);
+    const credential = owner === "llm_config" ? declaredCredentialError(declared) : null;
+    if (credential !== null) throw fail(credential);
     for (const name of declared) {
       if (name === "inherit" && owner === "llm_config") {
         throw fail(

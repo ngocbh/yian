@@ -123,8 +123,6 @@ test("only the final log-only runtime and run API remain", () => {
     live: true,
     tools: true,
     skills: true,
-    apiKey: true,
-    headers: true,
     context: true,
     completesCalls: true,
     beforeToolCall: true,
@@ -137,7 +135,7 @@ test("only the final log-only runtime and run API remain", () => {
     background: true,
     checkLlmConfigs: true,
   };
-  expect(Object.keys(advanceOptions)).toHaveLength(23);
+  expect(Object.keys(advanceOptions)).toHaveLength(21);
   expect(run.advance.length).toBe(1);
 
   const result = new run.RunResult({ input: {}, status: "succeeded", runId: "r1", log: null });

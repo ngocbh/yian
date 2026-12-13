@@ -538,15 +538,6 @@ describe("check model config checks the openai block against the subscription en
   });
 });
 
-describe("check model config accepts the openai block beside a host key on the subscription", () => {
-  test.each([[{ temperature: 0.2 }], [{ max_output_tokens: 100n }]])("%#", async (block) => {
-    await subscription();
-    const config = resolveModelConfig({ openai: block }, { env });
-    // A host key sends the same agent to the Responses API, which accepts the block.
-    checkModelConfig({ ...config, api_key: "host-key" });
-  });
-});
-
 describe("check model config accepts the openai block on an api key connection", () => {
   test.each([[{ temperature: 0.2 }], [{ max_output_tokens: 100n }]])("%#", async (block) => {
     await authStore().save("openai", new ApiKeyCredentials("saved-key"), "gpt-5.5");

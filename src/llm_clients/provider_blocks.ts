@@ -1300,19 +1300,16 @@ export const PROVIDER_BLOCKS: Readonly<Record<string, BlockSchema>> = table({
  * @param provider A key of `PROVIDER_BLOCKS`, e.g. `"openai"`.
  * @param connection The resolved OpenAI connection, whose own `method` says how the call is
  *   authenticated; `undefined` means no connection.
- * @param apiKey The host-supplied key. A key sends the call to the Responses API even when the
- *   connection is a subscription.
- * @returns `OpenAISubscriptionBlock` for an `openai` call on a `subscription` connection
- *   without `apiKey`; otherwise `PROVIDER_BLOCKS[provider]`.
+ * @returns `OpenAISubscriptionBlock` for an `openai` call on a `subscription` connection;
+ *   otherwise `PROVIDER_BLOCKS[provider]`.
  * @throws {RangeError} If `provider` has no block.
  */
-export function blockSchema(provider: string, connection?: unknown, apiKey?: unknown): BlockSchema {
+export function blockSchema(provider: string, connection?: unknown): BlockSchema {
   if (
     provider === "openai" &&
     isRecord(connection) &&
     Object.hasOwn(connection, "method") &&
-    connection["method"] === "subscription" &&
-    (apiKey === null || apiKey === undefined)
+    connection["method"] === "subscription"
   ) {
     return OpenAISubscriptionBlock;
   }

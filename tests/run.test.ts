@@ -925,11 +925,21 @@ test("an AGENT with no provider fails before the log exists", async () => {
 
 const KEYED_FLOW = "id: keyed\nname: keyed\nnodes:\n  agent: {kind: agent, prompt: hi}\noutput: ${agent.output}\n";
 
-test("llm_config.api_key without provider is refused without echoing the key", async () => {
-  const error = await runStartError(await load(KEYED_FLOW), { models: forbidden, llmConfig: { api_key: SENTINEL } });
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toContain("provider");
-  expect(error.message).not.toContain(SENTINEL);
+test("an llmConfig with a key is refused without echoing it, even when no agent would use it", async () => {
+  const other = "id: other\nname: other\nnodes:\n  agent:\n    kind: agent\n    prompt: hi\n" +
+    "    llm_config: {provider: anthropic, model: claude-sonnet-4-5}\noutput: ${agent.output}\n";
+  const llmConfig = { provider: "vllm", model: "served-model", api_key: SENTINEL };
+  for (const [flow, inputs, layer] of [
+    [KEYED_FLOW, {}, llmConfig],
+    [KEYED_FLOW, {}, { api_key: SENTINEL }],
+    [other, {}, llmConfig],
+    [echoFlow("str"), { x: "ok" }, llmConfig],
+  ] as const) {
+    const error = await runStartError(await load(flow), { models: forbidden, llmConfig: layer }, inputs);
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error.message).toStartWith("llm_config.api_key is not accepted: ");
+    expect(error.message).not.toContain(SENTINEL);
+  }
 });
 
 for (const llmConfig of ["x", 5, [1]]) {
@@ -952,28 +962,6 @@ test("a host llm_config with a free-form field nested too deeply is refused at t
       "1 validation error for LLMConfig\nvllm.chat_template_kwargs\n" +
         `  Value nests deeper than ${limit} levels, the limit for a yian value (each record and list is a level)`,
     );
-  }
-});
-
-test("a key that marks no agent is dropped", async () => {
-  const other = await load(
-    "id: other\nname: other\nnodes:\n  agent:\n    kind: agent\n    prompt: hi\n" +
-      "    llm_config: {provider: anthropic, model: claude-sonnet-4-5}\noutput: ${agent.output}\n",
-  );
-  const plain = await load(echoFlow("str"));
-  const llmConfig = { provider: "vllm", model: "served-model", api_key: SENTINEL };
-  for (const [name, flow, inputs, keys] of [
-    ["other", other, {}, [undefined]],
-    ["plain", plain, { x: "ok" }, []],
-  ] as const) {
-    const built: Record<string, unknown>[] = [];
-    const path = join(dir, `${name}.jsonl`);
-    const result = await run(flow, inputs, { log: path, models: scripted(built), llmConfig });
-    expect(result.status).toBe("succeeded");
-    expect(built.map((config) => config["api_key"])).toEqual([...keys]);
-    const text = readFileSync(path, "utf8");
-    expect(text).not.toContain("_host_key");
-    expect(text).not.toContain(SENTINEL);
   }
 });
 

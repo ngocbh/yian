@@ -40,7 +40,7 @@ import { pending } from "../src/tools/context.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
 import { chatLoop, freshLog as freshChatLog, slowTool } from "./helpers/background_flows.ts";
 import { completeByHand, gateTool, handClock } from "./helpers/inbox_fixtures.ts";
-import { crashAfter, graph, NO_ENV, rejected, serving, textReply, userText } from "./helpers/run_state_fixtures.ts";
+import { crashAfter, graph, NO_ENV, rejected, serving, userText } from "./helpers/run_state_fixtures.ts";
 import { YianTypeError } from "../src/typesys/errors.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "advance-"));
@@ -431,31 +431,6 @@ test("advance of a run started under codeRoot refuses a CODE file outside it wit
   expect((await advance({ log, tools, env: NO_ENV })).status).toBe("succeeded");
 });
 
-test("an advance passing an API key the flow doesn't use still hits the registry with that key", async () => {
-  const root = mkdtempSync(join(ROOT, "key-"));
-  const { dir, flow } = await codeHostFlow(root);
-  const log = freshLog();
-  const tools = { lookup: lookupQ() };
-  expect((await runFlow(flow, {}, { log, env: NO_ENV, tools })).status).toBe("waiting");
-  // runFlow's entry holds no key, so this one recompiles and leaves an entry holding the key.
-  expect((await advance({ log, tools, env: NO_ENV, apiKey: "sk-test" })).status).toBe("waiting");
-  unlinkSync(join(dir, "fn.ts"));
-  // A hit: nothing recompiles, so the missing CODE file isn't read.
-  expect((await advance({ log, tools, env: NO_ENV, apiKey: "sk-test" })).status).toBe("waiting");
-});
-
-test("a runFlow given an API key the flow doesn't use leaves an entry an advance with that key hits", async () => {
-  const root = mkdtempSync(join(ROOT, "run-key-"));
-  const { dir, flow } = await codeHostFlow(root);
-  const log = freshLog();
-  const tools = { lookup: lookupQ() };
-  const llmConfig = { provider: "openai", api_key: "sk-test" };
-  expect((await runFlow(flow, {}, { log, env: NO_ENV, tools, llmConfig })).status).toBe("waiting");
-  unlinkSync(join(dir, "fn.ts"));
-  // A hit: nothing recompiles, so the missing CODE file isn't read.
-  expect((await advance({ log, tools, env: NO_ENV, apiKey: "sk-test" })).status).toBe("waiting");
-});
-
 test("repeated advances of a waiting run that can't move each append nothing", async () => {
   const { log, flow, tools } = await waitingRun();
   const before = readFileSync(log);
@@ -511,53 +486,29 @@ nodes:
 output: \${hello.output}
 `;
 
-/** A run of `NOTES_AGENT` started with a host key (and `headers`), whose inbox got a note and closed. */
-async function keyedNotes(headers: Record<string, string> | null = null) {
-  const flow = await loadFlow(NOTES_AGENT, { sourceLabel: "notes.yaml" });
+test("a waiting run whose host passed its key takes deliveries, and refuses every advance unchanged", async () => {
   const log = freshLog();
-  const llmConfig = { provider: "openai", model: "gpt-test", api_key: "sk-test", ...(headers === null ? {} : { headers }) };
-  const first = await runFlow(flow, {}, { log, env: NO_ENV, llmConfig, models: serving(new ScriptedModel([])) });
-  expect(first.status).toBe("waiting");
+  const llmConfig = { provider: "openai", model: "gpt-test" };
+  const model = new ScriptedModel([]);
+  const flow = await loadFlow(NOTES_AGENT, { sourceLabel: "notes.yaml" });
+  expect((await runFlow(flow, {}, { log, env: NO_ENV, llmConfig, models: serving(model) })).status).toBe("waiting");
+  // As such a run was recorded: the agent marked, with no connection.
+  const recorded = readFileSync(log, "utf8");
+  const marked = recorded.replace(/"_connection":\{[^}]*\}/, '"_host_key":true');
+  expect(marked).not.toBe(recorded);
+  writeFileSync(log, marked);
+
   await send(log, "notes", "buy milk", { env: NO_ENV });
   await close(log, "notes", { env: NO_ENV });
-  return log;
-}
-
-test("advance without the run's host key is refused before anything is appended; with it the agent runs", async () => {
-  const log = await keyedNotes();
   const before = readFileSync(log);
-  const model = new ScriptedModel([textReply("milk")]);
   const error = await rejected(advance({ log, env: NO_ENV, models: serving(model) }));
   expect(error).toBeInstanceOf(RangeError);
   expect((error as Error).message).toBe(
-    "this run's openai API key came from the host's llmConfig.api_key and is not recorded; pass it " +
-      "again: advance({ log, apiKey })",
+    "Agent 'hello': this run used a provider key its host passed (llm_config.api_key), which yian no longer " +
+      "takes; start a new run",
   );
   expect(readFileSync(log).equals(before)).toBe(true);
   expect(model.requests).toEqual([]);
-  const resumed = await advance({ log, env: NO_ENV, apiKey: "sk-test", models: serving(model) });
-  expect([resumed.status, resumed.output]).toEqual(["succeeded", "milk"]);
-});
-
-test("advance without the host key of a run whose key came with headers names both", async () => {
-  const log = await keyedNotes({ "X-Team": "a" });
-  const before = readFileSync(log);
-  const error = await rejected(advance({ log, env: NO_ENV, headers: { "X-Team": "a" }, models: serving(new ScriptedModel([])) }));
-  expect((error as Error).message).toEndWith("pass it again: advance({ log, apiKey, headers })");
-  expect(readFileSync(log).equals(before)).toBe(true);
-});
-
-test("a crashed run resumed without its host key is refused before anything is appended", async () => {
-  const flow = await loadFlow("id: k\nname: k\nnodes:\n  agent: {kind: agent, prompt: hi}\noutput: ${agent.output}\n");
-  const log = freshLog();
-  const llmConfig = { provider: "openai", model: "gpt-test", api_key: "sk-test" };
-  // Records 0..8 are kept: the agent has started.
-  await crashAfter(9, () => runFlow(flow, {}, { log, env: NO_ENV, llmConfig, numWorkers: 0, models: serving(new ScriptedModel([textReply("ok")])) }));
-  const before = readFileSync(log);
-  expect(await rejected(advance({ log, env: NO_ENV, models: serving(new ScriptedModel([])) }))).toBeInstanceOf(RangeError);
-  expect(readFileSync(log).equals(before)).toBe(true);
-  const resumed = await advance({ log, env: NO_ENV, apiKey: "sk-test", models: serving(new ScriptedModel([textReply("ok")])) });
-  expect([resumed.status, resumed.output]).toEqual(["succeeded", "ok"]);
 });
 
 test("a resume refuses a tool whose background changed", async () => {

@@ -2179,7 +2179,8 @@ export class JsonlRunLog implements RunLog {
    * Lock and create a new owner-only (0600) log at `path`, and sync its folder so the new file
    * survives a power loss. An existing path is never replaced. The lock is taken first, so a busy
    * one makes no log, and no process sees the new log without its writer. A failure after the file
-   * is created closes it and releases the lock; the empty file stays.
+   * is created closes it and releases the lock; the empty file stays, as its path may name another
+   * by then.
    *
    * @param options.clock The clock appends read their times from (default `Date.now`).
    * @throws RangeError when `runId` isn't a non-empty string or holds a lone surrogate; nothing
@@ -2187,7 +2188,7 @@ export class JsonlRunLog implements RunLog {
    * @throws TypeError when the clock isn't a function; nothing is created then.
    * @throws Error `run log <path> is locked by another writer (is the run still active?)`, with
    *   the busy `FileLockError` as `cause`; `run log <path> was replaced while being opened` when
-   *   its folder moved meanwhile.
+   *   its folder was moved or replaced meanwhile.
    * @throws the `fs` error (`code` `EEXIST` for an existing path, or the folder sync's), and other
    *   `lockFile` errors.
    */
@@ -2196,7 +2197,9 @@ export class JsonlRunLog implements RunLog {
     const clock = logClock(options);
     // Checked before the lock, so an existing file gets no lock file beside it.
     if (fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined) throw alreadyExists(path);
-    const real = join(fs.realpathSync(dirname(path)), basename(path));
+    const folder = fs.realpathSync(dirname(path));
+    const real = join(folder, basename(path));
+    const before = fs.statSync(folder, { bigint: true });
     const lock = lockRunLog(path, real);
     let fd: number | undefined;
     try {
@@ -2204,6 +2207,10 @@ export class JsonlRunLog implements RunLog {
       fd = fs.openSync(path, O_RDWR | O_CREAT | O_EXCL, 0o600);
       // The open's mode is masked by the umask.
       fs.fchmodSync(fd, 0o600);
+      // In a folder put in this one's place since the lock was taken, the log would have no lock
+      // beside it: a second writer could take one there. The empty file stays in that folder.
+      const after = fs.statSync(folder, { bigint: true, throwIfNoEntry: false });
+      if (after?.dev !== before.dev || after.ino !== before.ino) throw replacedWhileOpened(path);
       checkOpened(path, real, fd);
       syncFolder(dirname(path));
       return new JsonlRunLog(path, canonicalRunId, fd, lock, clock, [], 0);
@@ -2282,6 +2289,11 @@ export class JsonlRunLog implements RunLog {
   /** The log's first record, read without reading the others. */
   first(): RecordEnvelope | undefined {
     return this.#unread?.first ?? this.#records[0];
+  }
+
+  /** The opened file's stats, whatever its path names by now; the log must not be closed. */
+  stat(): fs.BigIntStats {
+    return fs.fstatSync(this.#fd, { bigint: true });
   }
 
   /** Iterate the records retained when the iteration starts. */
@@ -4202,8 +4214,13 @@ function checkOpened(path: string, real: string, fd: number): void {
   const opened = fs.fstatSync(fd, { bigint: true });
   const resolved = fs.statSync(real, { bigint: true, throwIfNoEntry: false });
   if (opened.dev !== resolved?.dev || opened.ino !== resolved.ino) {
-    throw new Error(`run log ${path} was replaced while being opened`);
+    throw replacedWhileOpened(path);
   }
+}
+
+/** The error of a log at `path` whose file or folder another took the place of while it was opened. */
+function replacedWhileOpened(path: string): Error {
+  return new Error(`run log ${path} was replaced while being opened`);
 }
 
 /**

@@ -1876,6 +1876,29 @@ test("jsonl create holds the lock before its file exists, and refuses a folder m
   expectUnlocked(path.join(folder, "run.jsonl"));
 });
 
+test("jsonl create refuses a folder replaced once it has the lock, whose new log would have none", () => {
+  const folder = path.join(dir, "runs");
+  fs.mkdirSync(folder);
+  const file = path.join(folder, "run.jsonl");
+  const real = fs.openSync;
+  const spy = spyOn(fs, "openSync").mockImplementation(((target: unknown, ...rest: unknown[]) => {
+    if (target === file) {
+      fs.renameSync(folder, path.join(dir, "moved"));
+      fs.mkdirSync(folder);
+    }
+    return Reflect.apply(real, fs, [target, ...rest]);
+  }) as typeof fs.openSync);
+  try {
+    expectError(() => JsonlRunLog.create(file, "run"), Error, `run log ${file} was replaced while being opened`);
+  } finally {
+    spy.mockRestore();
+  }
+  // The file it made stays, empty, in the new folder, and the lock file in the one that moved.
+  expect([fs.readdirSync(folder), fs.statSync(file).size]).toEqual([["run.jsonl"], 0]);
+  expect(fs.readdirSync(path.join(dir, "moved"))).toEqual(["run.jsonl.lock"]);
+  expectUnlocked(path.join(dir, "moved", "run.jsonl"));
+});
+
 test("jsonl resume refuses a log replaced after it was opened, and releases its lock", () => {
   const file = path.join(dir, "run.jsonl");
   const other = path.join(dir, "other.jsonl");

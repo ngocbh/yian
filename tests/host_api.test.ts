@@ -62,6 +62,7 @@ import {
   runFlow,
   send,
   withdraw,
+  type WithdrawnEvent,
 } from "../src/run.ts";
 import { JsonlRunLog, MemoryRunLog, PoolCommitRecord, readRunLog, RunCancelledRecord } from "../src/runtime/log.ts";
 import { pending } from "../src/tools/context.ts";
@@ -215,6 +216,58 @@ test("a host call that finds the lock held for a moment, as by another process's
   const started = freshLog();
   const run = await whileHeld(started, 3, () => runFlow(chatFlow(), {}, { log: started, env }));
   expect([(run.outcome as { status: string }).status, run.tries]).toEqual(["waiting", 4]);
+});
+
+test("a call whose linked folder points elsewhere once it has the lock uses that run's state, and keeps none for the first", async () => {
+  const folder = join(ROOT, `linked-${(logs += 1)}`);
+  const [a, b, link] = ["a", "b", "link"].map((name) => join(folder, name)) as [string, string, string];
+  mkdirSync(a, { recursive: true });
+  mkdirSync(b);
+  symlinkSync(a, link);
+  const [first, second, through] = [a, b, link].map((at) => join(at, "run.jsonl")) as [string, string, string];
+  const flow = chatFlow();
+  await runFlow(flow, {}, { log: first, env });
+  // The same run at the same seq, so only the file tells the two apart.
+  copyFileSync(first, second);
+  await send(first, "m", "one", { env, flow });
+  await send(second, "m", "two", { env, flow });
+  const { outcome } = await whileHeld(
+    through,
+    1,
+    () => withdraw(through, "m", { env, flow }),
+    () => {
+      rmSync(link);
+      symlinkSync(b, link);
+    },
+  );
+  expect((outcome as WithdrawnEvent[]).map((event) => event.value)).toEqual(["two"]);
+  const seq = await send(first, "m", "three", { env, flow });
+  expect(readRunLog(first).map((each) => each.seq)).toEqual(Array.from({ length: seq! + 1 }, (_, i) => i));
+});
+
+test("a log replaced while its run advances gets the state of neither run", async () => {
+  const flow = await yian.loadFlow(`
+id: f
+name: f
+input:
+  m: !Inbox(str)
+nodes:
+  loop:
+    kind: loop
+    input: {m: "\${input.m}", closed: !bool false}
+    until: "\${closed}"
+    nodes:
+      heard: {kind: call, call: take, input: {from: "\${input.m}", take: all}}
+    output: {closed: "\${heard.output.closed}"}
+output: \${loop.output.closed}
+`);
+  const [log, other] = [freshLog(), freshLog()];
+  for (const at of [log, other]) expect((await runFlow(flow, {}, { log: at, env })).status).toBe("waiting");
+  await send(log, "m", "hi", { env });
+  const replace = () => existsSync(other) && renameSync(other, log);
+  expect((await advance({ log, env, onEvent: replace })).status).toBe("waiting");
+  const seq = await send(log, "m", "later", { env });
+  expect(readRunLog(log).map((each) => each.seq)).toEqual(Array.from({ length: seq! + 1 }, (_, i) => i));
 });
 
 test("a lock that stays held is reported after four tries, within a second, and leaves nothing behind", async () => {

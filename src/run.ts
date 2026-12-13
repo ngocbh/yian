@@ -49,7 +49,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { types } from "node:util";
 
@@ -996,17 +996,13 @@ async function liveOrHold<T>(
 }
 
 /**
- * Return `idle` when the log is the same file, ends where it left it, and this call would rebuild
- * the same state (with `hostFlow`, the code-built flow it was given, or `null`); else `null`.
+ * Return `idle` when `authority` opened the file it left, ends where it left it, and this call would
+ * rebuild the same state (with `hostFlow`, the code-built flow it was given, or `null`); else `null`.
+ * The opened file counts, not what its path names: a folder can move while a call waits.
  */
-function reusable(
-  idle: IdleRun | null,
-  authority: JsonlRunLog,
-  key: string,
-  hostFlow: ComposedFlow | null,
-): IdleRun | null {
+function reusable(idle: IdleRun | null, authority: JsonlRunLog, hostFlow: ComposedFlow | null): IdleRun | null {
   if (idle === null) return null;
-  const stat = statSync(key, { bigint: true });
+  const stat = authority.stat();
   if (idle.state.runId !== authority.runId || idle.lastSeq !== authority.nextSequence - 1) return null;
   if (idle.size !== stat.size || idle.dev !== stat.dev || idle.ino !== stat.ino || idle.mtimeNs !== stat.mtimeNs) {
     return null;
@@ -1014,16 +1010,18 @@ function reusable(
   return idle.hostFlow === hostFlow ? idle : null;
 }
 
-/** The idle entry for a waiting `state`, read while the lock is held; `null` for any other state. */
+/**
+ * The idle entry for a waiting `state` of the file `authority` opened, read while the lock is held;
+ * `null` for any other state.
+ */
 function idleRun(
   state: RunState,
   flow: ComposedFlow,
-  key: string,
   authority: JsonlRunLog,
   hostFlow: ComposedFlow | null,
 ): IdleRun | null {
   if (state.result !== null || state.waits.waiting.size === 0) return null;
-  const stat = statSync(key, { bigint: true });
+  const stat = authority.stat();
   return {
     kind: "idle",
     state,
@@ -1905,7 +1903,7 @@ async function startRun(
       authority = opened;
       logKey = { key, runId: canonicalRunId };
       const hostFlow = flow.source === null ? flow : null;
-      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      keep = () => idleRun(state, flow, opened, hostFlow);
       const delivery = { env, flow: hostFlow };
       // Once the run start is committed: the owner reads the run's id and recorded limits.
       segment = () => segmentBackground(state, key, { log: log!, delivery, scheduler, options: options.background ?? null });
@@ -2423,11 +2421,11 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Values like AGENT_RETRIES change the loaded flow, so they are checked before it loads.
       checkRecorded(start.defaults);
       checkCodeRoot(log, start, root);
-      const kept = reusable(runHold.idle, authority, key, hostFlow);
+      const kept = reusable(runHold.idle, authority, hostFlow);
       const flow = kept?.flow ?? (await resumedFlow(log, start, hostFlow));
       const state = kept?.state ?? replayRunLog(flow, authority);
       settingUp = state;
-      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      keep = () => idleRun(state, flow, opened, hostFlow);
       // Checked before any early return, so a bad binding is never silently ignored.
       const recordedMemories = startMemories(flow.input, state);
       const memoryBound = resumeBindings(flow.input, options.memory ?? null, recordedMemories);
@@ -2866,7 +2864,7 @@ async function deliverTo(
       checkRecorded(start.defaults);
       // Again under the lock: the log may have been replaced while this call waited for it.
       checkCodeRoot(log, start, root);
-      const kept = reusable(runHold.idle, authority, key, hostFlow);
+      const kept = reusable(runHold.idle, authority, hostFlow);
       if (kept === null && fromRecords !== undefined) {
         const delivered = fromRecords(opened, by);
         appended = delivered.record !== null;
@@ -2877,7 +2875,7 @@ async function deliverTo(
       const flow = kept?.flow ?? (await resumedFlow(log, start, hostFlow));
       const state = kept?.state ?? replayRunLog(flow, authority);
       // Set before preparing: a refused delivery changes nothing, so the state stays reusable.
-      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      keep = () => idleRun(state, flow, opened, hostFlow);
       before(state);
       const prepared = prepareDelivery(state, op);
       if (prepared === null) return { seq: null, events: [], record: null };

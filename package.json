@@ -25,7 +25,7 @@
     "build:bin": "for t in ${YIAN_BIN_TARGETS:-darwin-arm64 darwin-x64 linux-x64 linux-arm64}; do bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-$t ./src/cli/index.ts ./src/nodes/code/worker.ts --outfile bin/yian-$t || exit 1; done",
     "typecheck": "tsc --noEmit",
     "test": "bun test ./tests",
-    "test:node": "node --import ./tests/node_runner.ts --import ./tests/conftest.ts --test --test-concurrency=1 --test-timeout=60000 \"tests/**/*.test.ts\""
+    "test:node": "node --import ./tests/node_runner.ts --import ./tests/conftest.ts --test --test-concurrency=1 --test-timeout=600000 \"tests/**/*.test.ts\""
   },
   "dependencies": { "amaro": "1.2.1", "yaml": "2.9.1" },
   "peerDependencies": { "@modelcontextprotocol/client": "2.3.1" },

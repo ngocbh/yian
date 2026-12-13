@@ -23,7 +23,12 @@ import {
   LLMConfig,
   splitOllamaBaseUrl,
 } from "../../src/llm_clients/config.ts";
-import { checkModelConfig, resolveModelConfig, splitModelConfig } from "../../src/llm_clients/connection.ts";
+import {
+  checkModelConfig,
+  otherAzureResource,
+  resolveModelConfig,
+  splitModelConfig,
+} from "../../src/llm_clients/connection.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import { type Send, virtualScheduler } from "../../src/platform.ts";
@@ -435,5 +440,31 @@ describe("edge cases", () => {
     // Only one suffix is stripped.
     expect(azureResourceEndpoint("https://res.example.com/openai/openai/v1")).toBe("https://res.example.com/openai");
     expect(azureResourceEndpoint("https://res.example.com/v1")).toBe("https://res.example.com/v1");
+  });
+});
+
+describe("an Azure base_url and the resource the environment's key belongs to", () => {
+  test.each([
+    ["a missing slash", "https://r.openai.azure.com/", "https://r.openai.azure.com"],
+    ["Azure's suffix", "https://r.openai.azure.com/", "https://r.openai.azure.com/openai/v1"],
+    ["the host's case", "https://r.openai.azure.com/", "HTTPS://R.OpenAI.Azure.com/"],
+    ["the scheme's own port", "https://r.openai.azure.com/", "https://r.openai.azure.com:443/"],
+  ])("are one when they differ only in %s", (_, one, other) => {
+    expect([otherAzureResource(one, other), otherAzureResource(other, one)]).toEqual([null, null]);
+  });
+
+  test.each([
+    ["path on one host", "https://gateway.example.com/team-a", "https://gateway.example.com/team-b"],
+    ["path's case", "https://gateway.example.com/team-a", "https://gateway.example.com/Team-A"],
+    ["scheme", "https://localhost/", "http://localhost/"],
+    ["port", "http://localhost:8001/", "http://localhost:8002/"],
+    ["path below it", "https://gateway.example.com/", "https://gateway.example.com/team-a"],
+    ["longer path", "https://gateway.example.com/team", "https://gateway.example.com/team-a"],
+    ["longer host", "https://r.openai.azure.com", "https://r.openai.azure.com.evil.example"],
+    ["host before it", "https://r.openai.azure.com", "https://evil-r.openai.azure.com"],
+  ])("are two when one has another %s", (_, one, other) => {
+    const refused = "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT";
+    expect(otherAzureResource(one, other)).toStartWith(refused);
+    expect(otherAzureResource(other, one)).toStartWith(refused);
   });
 });

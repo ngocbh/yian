@@ -9,7 +9,17 @@
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1638,6 +1648,8 @@ describe("auth device sign-in as JSON lines", () => {
     let renames = 0;
     const spy = spyOn(fs, "renameSync").mockImplementation((...args) => {
       rename(...args);
+      // Not the temporary store the login is checked in.
+      if (args[1] !== setup.path) return;
       renames += 1;
       setup.signals.emit("SIGTERM");
     });
@@ -2145,7 +2157,14 @@ function named(name: string, message: string): Error {
  */
 function fakeChatModel() {
   const fake = {
-    built: [] as { config: Record<string, unknown>; options: Parameters<typeof chatModelFromConfig>[1] & {} }[],
+    built: [] as {
+      config: Record<string, unknown>;
+      options: Parameters<typeof chatModelFromConfig>[1] & {};
+      /** The one login of the store it is built over, as `[key, endpoint, headers]`, its key `null` for none. */
+      login: readonly [string | null, string, Record<string, string>];
+      /** That store's path. */
+      path: string;
+    }[],
     requests: [] as Request[],
     signals: [] as (AbortSignal | undefined)[],
     failure: undefined as unknown,
@@ -2172,19 +2191,17 @@ function fakeChatModel() {
     },
   };
   fake.chatModel = (async (config: Record<string, unknown>, options = {}) => {
-    fake.built.push({ config: { ...config }, options });
+    const store = (options as { connections: ConnectionStore }).connections;
+    const [connection, ...others] = store.list();
+    expect(others).toEqual([]);
+    const { name, endpoint } = connection!;
+    const credentials = (await savedSecret(store, name)) as ApiKeyCredentials | null;
+    const login = [credentials?.apiKey ?? null, endpoint, Object.fromEntries(credentials?.headers ?? [])] as const;
+    fake.built.push({ config: { ...config }, options, login, path: store.path });
     await fake.build(config, options);
     return model;
   }) as unknown as NonNullable<AuthDeps["chatModel"]>;
   return fake;
-}
-
-/** The login a reply check's model is built over: `[key, endpoint, headers]`, its key `null` for none. */
-function checkedLogin({ options }: ReturnType<typeof fakeChatModel>["built"][number]) {
-  const [access, ...others] = options!.savedKeys!.values();
-  expect(others).toEqual([]);
-  const credentials = access!.credentials as ApiKeyCredentials | null;
-  return [credentials?.apiKey ?? null, access!.endpoint, Object.fromEntries(credentials?.headers ?? [])] as const;
 }
 
 describe("modelAnswers", () => {
@@ -2192,19 +2209,38 @@ describe("modelAnswers", () => {
   const io = (env: Record<string, string> = {}) => fakeIo({ env }).io;
   const ANTHROPIC = "https://api.anthropic.com";
 
+  /** Check a login of `provider`, saved alone in a store of its own. */
+  async function answered(
+    provider: string,
+    model: string,
+    key: string | null,
+    endpoint: string,
+    headers: Record<string, string>,
+    ...rest: [CliIo, AuthDeps, AbortSignal]
+  ) {
+    const store = new ConnectionStore(join(mkdtempSync(join(tmp, "login-")), "auth.json"));
+    const credentials = key === null ? null : new ApiKeyCredentials(key, headers);
+    await store.add("work", { provider, credentials, model, endpoint });
+    return modelAnswers(store, "work", ...rest);
+  }
+
   // Model answers builds and invokes once.
   test("builds the model from what it is given and sends it one prompt", async () => {
     const fake = fakeChatModel();
     const deps = { chatModel: fake.chatModel };
     const azureIo = io();
-    expect(await modelAnswers("azure", "dep", "private-key", "https://r.openai.azure.com/", {}, azureIo, deps, never)).toBeNull();
+    expect(await answered("azure", "dep", "private-key", "https://r.openai.azure.com/", {}, azureIo, deps, never)).toBeNull();
     const [{ config, options }] = fake.built as [(typeof fake.built)[0]];
     expect(config).toEqual({ provider: "azure", model: "dep" });
-    expect(checkedLogin(fake.built[0]!)).toEqual(["private-key", "https://r.openai.azure.com/", {}]);
+    expect(fake.built[0]!.login).toEqual(["private-key", "https://r.openai.azure.com/", {}]);
     expect(options.env).toBe(azureIo.env);
     expect(options.snapshot).toBeInstanceOf(ConnectionSnapshot);
-    expect([options.snapshot!.defaults, options.snapshot!.providerModels]).toEqual([{}, {}]);
-    expect(Object.keys(options.snapshot!.connections)).toEqual(["azure"]);
+    // Over that login alone, as a run records it once saved.
+    expect(options.snapshot!.connections["azure"]).toMatchObject({
+      method: "api_key",
+      source: "store",
+      endpoint: "https://r.openai.azure.com/",
+    });
     expect(options.signal).toBeInstanceOf(AbortSignal);
     expect(options.onWarning).toBeInstanceOf(Function);
     expect(fake.requests).toEqual([
@@ -2213,19 +2249,19 @@ describe("modelAnswers", () => {
     expect(fake.signals).toEqual([options.signal]);
 
     fake.failure = named("RuntimeError", "bad key private-key");
-    expect(await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBe(
+    expect(await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBe(
       "RuntimeError: bad key [REDACTED]",
     );
     fake.failure = named("Echo", "rejected\n  input private-key");
-    expect(await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBe(
+    expect(await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBe(
       "Echo: rejected input [REDACTED]",
     );
 
     fake.failure = undefined;
     for (const [provider, endpoint] of [["vllm", "http://gpu-box:8000/v1"], ["ollama", "http://gpu-box:11434"]] as const) {
-      expect(await modelAnswers(provider, "m1", null, endpoint, {}, io(), deps, never)).toBeNull();
+      expect(await answered(provider, "m1", null, endpoint, {}, io(), deps, never)).toBeNull();
       expect(fake.built.at(-1)!.config).toEqual({ provider, model: "m1" });
-      expect(checkedLogin(fake.built.at(-1)!)).toEqual([null, endpoint, {}]);
+      expect(fake.built.at(-1)!.login).toEqual([null, endpoint, {}]);
     }
   });
 
@@ -2273,7 +2309,7 @@ describe("modelAnswers", () => {
       OLLAMA_BASE_URL: "http://ambient:ambient@localhost:1",
       OPENAI_API_VERSION: "2025-03-01-preview",
     };
-    const problem = await modelAnswers(provider, "m1", key, endpoint, headers, io(env), { chatModel: realChatModel(send) }, never);
+    const problem = await answered(provider, "m1", key, endpoint, headers, io(env), { chatModel: realChatModel(send) }, never);
     expect(problem).toContain("refused");
     expect(requests.map((request) => request.url)).toEqual([url]);
     expect(Object.fromEntries(Object.keys(sent).map((name) => [name, requests[0]!.headers.get(name)]))).toEqual(sent);
@@ -2296,7 +2332,7 @@ describe("modelAnswers", () => {
         onWarning(other);
       };
       const deps = { chatModel: fake.chatModel };
-      expect(await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBeNull();
+      expect(await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBeNull();
       expect(received).toEqual([
         "Model 'claude-x' is not in the known model list for provider 'anthropic'. Continuing anyway.",
         other,
@@ -2312,26 +2348,26 @@ describe("modelAnswers", () => {
     const fake = fakeChatModel();
     fake.failure = named("RuntimeError", "gateway rejected gwvalue7");
     const deps = { chatModel: fake.chatModel };
-    const problem = await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, { "X-G": "gwvalue7" }, io(), deps, never);
-    expect(checkedLogin(fake.built[0]!)![2]).toEqual({ "X-G": "gwvalue7" });
+    const problem = await answered("anthropic", "claude-x", "private-key", ANTHROPIC, { "X-G": "gwvalue7" }, io(), deps, never);
+    expect(fake.built[0]!.login[2]).toEqual({ "X-G": "gwvalue7" });
     expect(problem).toBe("RuntimeError: gateway rejected [REDACTED]");
 
     fake.failure = undefined;
-    expect(await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBeNull();
-    expect(checkedLogin(fake.built.at(-1)!)![2]).toEqual({});
+    expect(await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBeNull();
+    expect(fake.built.at(-1)!.login[2]).toEqual({});
   });
 
   test("a failure folds whitespace and is cut at 200 characters after the name", async () => {
     const fake = fakeChatModel();
     fake.failure = named("ProviderError", `${"a".repeat(150)}\n\t  ${"b".repeat(100)} `);
-    const problem = await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), { chatModel: fake.chatModel }, never);
+    const problem = await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), { chatModel: fake.chatModel }, never);
     expect(problem).toBe(`ProviderError: ${`${"a".repeat(150)} ${"b".repeat(100)}`.slice(0, 200)}`);
   });
 
   test("a thrown non-Error shows as itself, redacted and folded", async () => {
     const fake = fakeChatModel();
     fake.failure = "refused  private-key\n";
-    const problem = await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), { chatModel: fake.chatModel }, never);
+    const problem = await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), { chatModel: fake.chatModel }, never);
     expect(problem).toBe("refused [REDACTED]");
   });
 
@@ -2340,7 +2376,7 @@ describe("modelAnswers", () => {
     fake.hang = true;
     const scheduler = virtualScheduler();
     const deps = { chatModel: fake.chatModel, scheduler };
-    const problem = await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never);
+    const problem = await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never);
     expect(problem).toBe("TimeoutError: The model didn't reply within 30 seconds");
     expect(scheduler.now()).toBe(30_000);
   });
@@ -2352,7 +2388,7 @@ describe("modelAnswers", () => {
     const deps = { chatModel: fake.chatModel, scheduler };
     const env = (name: string) => (name === "YIAN_MODEL_CHECK_TIMEOUT_SECONDS" ? "90" : undefined);
     const problem = await withEnv(env, () =>
-      modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never),
+      answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never),
     );
     expect(problem).toBe("TimeoutError: The model didn't reply within 90 seconds");
     expect(scheduler.now()).toBe(90_000);
@@ -2367,7 +2403,7 @@ describe("modelAnswers", () => {
         options.signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true }),
       );
     const deps = { chatModel: fake.chatModel, scheduler };
-    const problem = await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never);
+    const problem = await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never);
     expect(problem).toBe("TimeoutError: The model didn't reply within 30 seconds");
   });
 
@@ -2375,7 +2411,7 @@ describe("modelAnswers", () => {
     const fake = fakeChatModel();
     const scheduler = virtualScheduler();
     const deps = { chatModel: fake.chatModel, scheduler };
-    expect(await modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBeNull();
+    expect(await answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), deps, never)).toBeNull();
     // A sleeper left behind would move the virtual clock to the 30 s deadline meanwhile.
     await new Promise((resolve) => setTimeout(resolve, 10));
     await scheduler.sleep(1);
@@ -2387,7 +2423,7 @@ describe("modelAnswers", () => {
     fake.hang = true;
     const stop = new AbortController();
     const reason = new Error("stopped");
-    const checking = modelAnswers("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), { chatModel: fake.chatModel }, stop.signal);
+    const checking = answered("anthropic", "claude-x", "private-key", ANTHROPIC, {}, io(), { chatModel: fake.chatModel }, stop.signal);
     while (fake.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     stop.abort(reason);
     await expect(checking).rejects.toBe(reason);
@@ -2405,7 +2441,7 @@ describe("modelAnswers", () => {
     const env = { OPENAI_API_VERSION: "2025-03-01-preview" };
     const deps = { chatModel: realChatModel(send) };
     const endpoint = "https://r.openai.azure.com/";
-    const checking = modelAnswers("azure", "dep", "private-key", endpoint, {}, io(env), deps, stop.signal);
+    const checking = answered("azure", "dep", "private-key", endpoint, {}, io(env), deps, stop.signal);
     await expect(checking).rejects.toBe(reason);
   });
 });
@@ -2471,10 +2507,10 @@ function checks() {
   }) as NonNullable<AuthDeps["listModels"]>;
   const answers = () =>
     chat.built.map((built) => {
-      const [key, endpoint] = checkedLogin(built);
+      const [key, endpoint] = built.login;
       return [built.config["provider"], built.config["model"], key, endpoint];
     });
-  const answerHeaders = () => chat.built.map((built) => checkedLogin(built)[2]);
+  const answerHeaders = () => chat.built.map((built) => built.login[2]);
   const deps: AuthDeps = { ...setup.deps, listModels, chatModel: chat.chatModel };
   return { ...setup, deps, fake, chat, answers, answerHeaders };
 }
@@ -3105,6 +3141,157 @@ describe("auth provider setup", () => {
     expect(fake.asked).toEqual([]);
     expect(c.answers()).toEqual([]);
     expect(existsSync(c.path)).toBe(false);
+  });
+});
+
+describe("a login checked before it is saved", () => {
+  /** `checks` with an empty `TMPDIR` of its own, and a signal source. */
+  function staged() {
+    const setup = checks();
+    const temporary = join(tmp, "temporary");
+    mkdirSync(temporary);
+    const signals = new EventEmitter();
+    Object.assign(setup.env, { TMPDIR: temporary, ANTHROPIC_API_KEY: "private-key" });
+    /** Sign in to anthropic with a model it doesn't list, so the model must answer. */
+    const signIn = (io = fakeIo({ env: setup.env })) =>
+      run(auth, authArgs("anthropic", { model: "unlisted" }), io, { ...setup.deps, signals });
+    return { ...setup, temporary, signals, signIn };
+  }
+
+  test("is held in a private temporary folder while its model answers, then saved and the folder removed", async () => {
+    const setup = staged();
+    const seen: unknown[] = [];
+    setup.chat.build = async () => {
+      const [folder, ...others] = readdirSync(setup.temporary);
+      const path = join(setup.temporary, folder!);
+      seen.push(others, statSync(path).mode & 0o777, statSync(join(path, "auth.json")).mode & 0o777, existsSync(setup.path));
+    };
+    expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
+    expect(seen).toEqual([[], 0o700, 0o600, false]);
+    expect(setup.chat.built[0]!.path.startsWith(setup.temporary)).toBe(true);
+    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(((await savedSecret(setup.store, "anthropic")) as ApiKeyCredentials).apiKey).toBe("private-key");
+  });
+
+  test("a listed model is not asked, and its login leaves no folder either", async () => {
+    const setup = staged();
+    setup.fake.models = ["unlisted"];
+    expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
+    expect(setup.chat.built).toEqual([]);
+    expect(readdirSync(setup.temporary)).toEqual([]);
+  });
+
+  test("a failed check leaves the store as it was and removes the folder", async () => {
+    const setup = staged();
+    await seedLogin(setup.path, { provider: "anthropic", key: "old-key", model: "claude-test" });
+    const before = readFileSync(setup.path);
+    setup.chat.failure = named("ProviderError", "refused");
+    expect(await setup.signIn()).toEqual({
+      code: 1,
+      out: "",
+      err: "The model didn't answer: ProviderError: refused; the previous login is unchanged\n",
+    });
+    expect(readFileSync(setup.path)).toEqual(before);
+    expect(readdirSync(setup.temporary)).toEqual([]);
+  });
+
+  test.each(["SIGINT", "SIGTERM", "SIGHUP"])("%s during the check leaves the store as it was and removes the folder", async (name) => {
+    const setup = staged();
+    await seedLogin(setup.path, { provider: "anthropic", key: "old-key", model: "claude-test" });
+    const before = readFileSync(setup.path);
+    setup.chat.hang = true;
+    const running = setup.signIn();
+    while (setup.chat.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(readdirSync(setup.temporary)).toHaveLength(1);
+    setup.signals.emit(name);
+    expect(await running).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+    expect(readFileSync(setup.path)).toEqual(before);
+    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(setup.signals.eventNames()).toEqual([]);
+  });
+
+  test("a stop once it is saved still says so, with exit 0", async () => {
+    const setup = staged();
+    const rename = fs.renameSync;
+    const spy = spyOn(fs, "renameSync").mockImplementation((...args) => {
+      rename(...args);
+      if (args[1] === setup.path) setup.signals.emit("SIGINT");
+    });
+    try {
+      const out = "Saved anthropic login (api-key) with model unlisted\nDefault connection: anthropic\n";
+      expect(await setup.signIn()).toEqual({ code: 0, out, err: "" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(readdirSync(setup.temporary)).toEqual([]);
+  });
+
+  test("a temporary folder that can't be made fails the sign-in, naming where, and saves nothing", async () => {
+    const setup = staged();
+    rmSync(setup.temporary, { recursive: true });
+    expect(await setup.signIn()).toEqual({
+      code: 1,
+      out: "",
+      err:
+        `Couldn't make a temporary folder in ${setup.temporary} to check the login in (No such file or directory); ` +
+        "set TMPDIR to a folder you can write to\n",
+    });
+    expect(existsSync(setup.path)).toBe(false);
+  });
+
+  test("a folder that can't be removed is named, and the login is saved", async () => {
+    const setup = staged();
+    const spy = spyOn(fs, "rmSync").mockImplementation(() => {
+      throw Object.assign(new Error("ENOTEMPTY: directory not empty, rmdir"), { code: "ENOTEMPTY", syscall: "rmdir" });
+    });
+    let result: Awaited<ReturnType<typeof setup.signIn>>;
+    try {
+      result = await setup.signIn();
+    } finally {
+      spy.mockRestore();
+    }
+    const folder = join(setup.temporary, readdirSync(setup.temporary)[0]!);
+    expect(result).toMatchObject({
+      code: 0,
+      err: `Couldn't remove ${folder}, which may hold the login (Directory not empty); delete it\n`,
+    });
+    expect(setup.store.get("anthropic")?.model).toBe("unlisted");
+  });
+
+  const TAKEN =
+    "'anthropic' is a connection of openai; remove it first, or save this one under another name with " +
+    "`yian connection add NAME --provider anthropic`\n";
+
+  test("another provider's connection of that name is refused before anything is sent", async () => {
+    const setup = staged();
+    await setup.store.add("anthropic", { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "gpt" });
+    const before = readFileSync(setup.path);
+    expect(await setup.signIn()).toEqual({ code: 1, out: "", err: TAKEN });
+    expect(setup.fake.listings).toEqual([]);
+    expect(readFileSync(setup.path)).toEqual(before);
+  });
+
+  test("another provider's connection saved under that name during the check stays", async () => {
+    const setup = staged();
+    setup.chat.build = async () => {
+      await setup.store.add("anthropic", { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "gpt" });
+    };
+    expect(await setup.signIn()).toEqual({ code: 1, out: "", err: TAKEN });
+    expect(setup.store.get("anthropic")?.provider).toBe("openai");
+    expect(readdirSync(setup.temporary)).toEqual([]);
+  });
+
+  test("a save says so when runs on the provider use another connection, its default", async () => {
+    const setup = staged();
+    const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("k"), model: "claude-test" };
+    await setup.store.add("work", claude);
+    const saved = "Saved anthropic login (api-key) with model unlisted\nRuns on anthropic use its default connection 'work', not 'anthropic'; ";
+    expect((await setup.signIn()).out).toBe(`${saved}switch with 'yian auth anthropic --default'\n`);
+    // The default is another provider's, which the switch must not change.
+    await setup.store.add("gpt", { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "gpt" }, { makeDefault: true });
+    expect((await setup.signIn()).out).toBe(
+      `${saved}switch with \`yian connection default anthropic --provider-only\`\n`,
+    );
   });
 });
 

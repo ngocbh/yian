@@ -91,7 +91,7 @@ import {
   staticNodes,
   updateRunIndex,
 } from "../run.ts";
-import { iterRunRecords, type NodeStepRecord, type RunStartedRecord } from "../runtime/log.ts";
+import { iterRunRecords, type NodeStepRecord, type RunResumedRecord, RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
@@ -923,6 +923,25 @@ export function runServers(
   };
 }
 
+/**
+ * @internal Return why `yian run --resume` can't go on with the run in `log`, or `null`: a program gave it what
+ * this command has none of, and without it the run would go on with the person's own logins, or unchecked.
+ * An ended run has its result to print, whoever ran it.
+ *
+ * @throws What `iterRunRecords` and `inspectRun` throw.
+ */
+export function programRunRefusal(log: string): string | null {
+  const does = new Set<string>();
+  for (const { envelope } of iterRunRecords(log, { kinds: ["run_started", "run_resumed"] })) {
+    const record = envelope.record as RunStartedRecord | RunResumedRecord;
+    if (record.gated) does.add("checks its tool calls");
+    if (record instanceof RunStartedRecord && record.ownConnections) does.add("gave it its own connections");
+    if (record.limitedConnections) does.add("limits the connections it may use");
+  }
+  if (does.size === 0 || ["succeeded", "failed", "cancelled"].includes(inspectRun(log).status)) return null;
+  return `this run belongs to a program, which ${[...does].join(", and ")}; resume it from that program`;
+}
+
 /** @internal A key the resumed run needs wasn't given, or a login it uses no longer signs in. */
 export class ResumeKeyError extends Error {
   override name = "ResumeKeyError";
@@ -1068,37 +1087,37 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * 1. A `--log` another process created after it was checked is the usage
  * error of one that was there before.
  *
- * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`),
- * never a file on disk, and its skills and MCP config are read as for a fresh run; then the log
- * path is printed and `advance` recovers the run, on the connections `rebind` gives (`rebindFlags`), with no input prompts, no `llmConfig`
- * layer and no key preflight; `numWorkers` absent keeps the recorded count. A log whose flow was
- * built in code, or that `yian chat` wrote (its flow's id `CHAT_FLOW_ID` and its file
- * `CHAT_FLOW_FILE`), can't be resumed here and prints `resume failed: ...`. Before anything is
- * appended, the keys the recorded configs need are checked (`resumeKeyCheck`): a missing one is prompted
- * for on a TTY stdin; a missing or declined key, or a login that no longer signs in, prints its message and
- * exits 1 (`run.setup`). A host failure, an empty,
- * damaged or locked log included, prints `resume failed: <message>`. A finished log prints its
- * recorded outcome and appends nothing. A run with work left is refused, before anything is
- * appended, when the configs read don't enable every MCP server its flow names that it was started
- * with: `advance` would go on without one. The servers only the set `mcp` grants may differ.
+ * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`), never a
+ * file on disk, and its skills and MCP config are read as for a fresh run; then the log path is printed and
+ * `advance` recovers the run, on the connections `rebind` gives (`rebindFlags`), with no input prompts, no
+ * `llmConfig` layer and no key preflight; `numWorkers` absent keeps the recorded count. A log whose flow
+ * was built in code, or that `yian chat` wrote (its flow's id `CHAT_FLOW_ID` and its file
+ * `CHAT_FLOW_FILE`), or an unfinished run that belongs to a program (`programRunRefusal`), can't be resumed
+ * here and prints `resume failed: ...`. Before anything is appended, the keys the recorded configs need are
+ * checked (`resumeKeyCheck`): a missing one is prompted for on a TTY stdin; a missing or declined key, or a
+ * login that no longer signs in, prints its message and exits 1 (`run.setup`). A host failure, an empty,
+ * damaged or locked log included, prints `resume failed: <message>`. A finished log prints its recorded
+ * outcome and appends nothing. A run with work left is refused, before anything is appended, when the
+ * configs read don't enable every MCP server its flow names that it was started with: `advance` would go on
+ * without one. The servers only the set `mcp` grants may differ.
  *
- * Under `json`, stdout holds one
- * document: the output (`status: "succeeded"`), the failure (`status: "failed"`), the waits and
- * `wake_at` (`status: "waiting"`) or the error (`compose.load`, `run.cancelled`, `run.setup`, `run.connection`,
- * `run.storage`, and a refused rebind's code).
+ * Under `json`, stdout holds one document: the output (`status: "succeeded"`), the failure (`status:
+ * "failed"`), the waits and `wake_at` (`status: "waiting"`) or the error (`compose.load`, `run.cancelled`,
+ * `run.setup`, `run.connection`, `run.storage`, and a refused rebind's code).
  *
- * SIGINT, SIGTERM or SIGHUP from the command's start, Ctrl-C at a prompt during the run, or
- * `io.stop` aborting (with a `HostStop`) stops the run, closing a prompt that is up before it:
- * `cancelled by user` on stderr, exit 130, no document. The end of input at a prompt during the
- * run prints `run cancelled` and exits 1 (`run.cancelled`). The first stop wins.
+ * SIGINT, SIGTERM or SIGHUP from the command's start, Ctrl-C at a prompt during the run, or `io.stop`
+ * aborting (with a `HostStop`) stops the run, closing a prompt that is up before it: `cancelled by user` on
+ * stderr, exit 130, no document. The end of input at a prompt during the run prints `run cancelled` and
+ * exits 1 (`run.cancelled`). The first stop wins.
  *
  * A run whose connection is gone or another one now, or whose saved logins can't be read, can go on once
- * that is put right, so a fresh run or a resume that meets it prints `run stopped: <message>` and how to go on
- * (`goOnText`), and exits 1 (`run.connection`, `run.storage`). Before the log exists it is `run.setup`.
+ * that is put right, so a fresh run or a resume that meets it prints `run stopped: <message>` and how to go
+ * on (`goOnText`), and exits 1 (`run.connection`, `run.storage`). Before the log exists it is `run.setup`.
  *
  * @throws {UsageError} As `validateRunLogOptions`, `rebindFlags` and `mergeInputs` do; for a rebind that
- *   `advance` refuses, its document printed first; for an input the flow doesn't declare (or an inbox); off a TTY, for missing required inputs; for a registered tool
- *   named `mcp`, as the tool set of MCP servers is.
+ *   `advance` refuses, its document printed first; for an input the flow doesn't declare (or an inbox); off
+ *   a TTY, for missing required inputs; for a registered tool named `mcp`, as the tool set of MCP servers
+ *   is.
  */
 export async function run(flowPath: string | undefined, options: RunOptions, io: CliIo): Promise<number> {
   const controller = new AbortController();
@@ -1218,9 +1237,11 @@ async function startRun(
   let flow: ComposedFlow;
   if (options.resume !== undefined) {
     let recorded: ComposedFlow | null;
+    let refusal: string | null;
     try {
       // `advance` compiles it again: it refuses a flow for a run with recorded files.
       recorded = await loadRecordedFlow(options.resume, { env: io.env });
+      refusal = programRunRefusal(options.resume);
     } catch (error) {
       if (error instanceof LoadError) {
         await renderDiagnostic(error.diagnostic, io.stderr, io.env);
@@ -1240,8 +1261,8 @@ async function startRun(
       const message = "this run is a yian chat's; yian run --resume can't continue it";
       return setupFailed(new YianRangeError(message));
     }
-    const mismatch = resumedFillId(options.fillId, recorded);
-    if (mismatch !== null) return setupFailed(new YianRangeError(mismatch));
+    refusal ??= resumedFillId(options.fillId, recorded);
+    if (refusal !== null) return setupFailed(new YianRangeError(refusal));
     flow = recorded;
   } else {
     const loaded = await loadFlowFile(flowPath!, io, { engineTrace, fills: options });

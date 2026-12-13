@@ -231,8 +231,9 @@ await runFlow(flow, { cases }, { log, env, connections });
   run on the user's. To use the user's, leave `connections` out.
 - A path with no file is an empty store: a mistyped one runs on the keys in `env`.
 - The log doesn't hold your store, only that you gave one, so pass it to `advance` again: without it,
-  an unfinished run is refused with a `RangeError` and its log is left as it was. The run finds its logins
-  there by their ids, wherever the file is now.
+  an unfinished run is refused with a `RangeError` and its log is left as it was. So is its
+  `yian run --resume`, which would run on the user's logins. The run finds its logins there by their ids,
+  wherever the file is now.
 - Pass it to `defaultEmbed(env, { connections })` too. A run given `connections` refuses a memory
   whose `defaultEmbed` was made without them. An embed function of your own isn't checked.
 - [`ChildFlows`](#child-flows) requires `connections`, for every child. For the user's store, pass
@@ -1067,7 +1068,7 @@ A run started with `beforeToolCall`, or moved on by an `advance` with it, is gat
 `run_started` or `run_resumed` records `gated: true`. `advance` of an unfinished gated run without
 the hook throws a `RangeError` before it appends anything: `run log <log> is gated: a host checked
 its tool calls with beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
-`yian run --resume` passes no hook, so it refuses a gated run and leaves its log as it was.
+`yian run --resume` passes no hook, so it refuses an unfinished gated run and leaves its log as it was.
 `inspectRun`, `pendingCalls`, `agentCalls`, `agentCall` and `yian status` read any log.
 
 ## Child flows

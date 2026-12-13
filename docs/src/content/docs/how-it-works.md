@@ -296,8 +296,9 @@ A resume does this:
 | `running` | Another process holds the lock | Refuses |
 
 A run a host gated (`gated: true` in `run_started` or `run_resumed`) resumes only with the host's
-[`beforeToolCall`](/embedding/#gate-tool-calls) hook. `yian run --resume` has none, so it refuses
-any unfinished gated run.
+[`beforeToolCall`](/embedding/#gate-tool-calls) hook, one given its own connections (`own_connections`) only
+with some, and one held to a list of them (`limited_connections`) only when told which it may use.
+`yian run --resume` gives none of these, so it refuses any such run that hasn't ended.
 
 ### What comes from the log, and what you give again
 

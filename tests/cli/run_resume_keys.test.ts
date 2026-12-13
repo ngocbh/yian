@@ -14,7 +14,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallStarted, NodeStarted, type RunEvent } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { lockFile, realScheduler } from "../../src/platform.ts";
-import { runFlow } from "../../src/run.ts";
+import { advance, inspectRun, type RunFlowOptions, runFlow, send } from "../../src/run.ts";
 import { pending } from "../../src/tools/context.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
@@ -170,10 +170,9 @@ function expire(): void {
   expect(readFileSync(auth, "utf8")).not.toBe(saved);
 }
 
-/** Save the API key connection `name` of `provider`, its key `key-of-<name>`. */
-async function saveNamed(name: string, provider = "openai"): Promise<void> {
-  const credentials = new ApiKeyCredentials(`key-of-${name}`);
-  await new ConnectionStore(null, { env }).add(name, { provider, credentials, model: "gpt-5.5" });
+/** Save the API key connection `name` of `provider`, its key `key-of-<name>`, by default where the command reads it. */
+async function saveNamed(name: string, provider = "openai", store = new ConnectionStore(null, { env })): Promise<void> {
+  await store.add(name, { provider, credentials: new ApiKeyCredentials(`key-of-${name}`), model: "gpt-5.5" });
 }
 
 /** The flow, its agent asking for the connection `work`. */
@@ -801,17 +800,21 @@ test("a run and its resume each check, run and embed on the store the environmen
     return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
   };
   const log = join(tmp, "run.jsonl");
-  await nameTheStoreOnce();
-  const fresh = await withFetch(model, () => command(["run", flow, "--log", log, "--quiet"]));
-  expect([fresh.code, fresh.stdout], fresh.output).toEqual([0, "written offline\n"]);
-  expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
-
+  const fresh = (path: string) => withFetch(model, () => command(["run", flow, "--log", path, "--quiet"]));
+  await fresh(log);
   // The same run, cut off before its first node.
   const cut = join(tmp, "cut.jsonl");
   const lines = readFileSync(log, "utf8").split("\n");
   const started = lines.findIndex((line) => line !== "" && JSON.parse(line).kind === "node_started");
   expect(started).toBeGreaterThan(0);
   writeFileSync(cut, `${lines.slice(0, started).join("\n")}\n`, { mode: 0o600 });
+
+  keys.length = 0;
+  await nameTheStoreOnce();
+  const again = await fresh(join(tmp, "again.jsonl"));
+  expect([again.code, again.stdout], again.output).toEqual([0, "written offline\n"]);
+  expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
+
   keys.length = 0;
   Object.defineProperty(vars, "YIAN_AUTH_FILE", { value: own, configurable: true });
   await nameTheStoreOnce();
@@ -1070,5 +1073,100 @@ describe("--rebind", () => {
     expect(fresh.code, fresh.output).toBe(0);
     const result = await withFetch(noModel, () => rebound(log, ["work=home"]));
     expect([result.code, result.stdout, reached], result.output).toEqual([0, "written offline\n", []]);
+  });
+});
+
+/** A flow whose agent, on the connection `work`, waits for a line first. */
+const HEARS = `id: hears
+name: hears
+input:
+  lines: !Inbox(str)
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.lines}"}}
+  write: {kind: agent, runs_after: [heard], prompt: go, output: !str , llm_config: {connection: work}}
+output: \${write.output}
+`;
+
+/** What `run_started` and `run_resumed` hold only for a program's run. */
+const MARKS = /"(gated|own_connections|limited_connections)"/;
+
+describe("a run that belongs to a program", () => {
+  /** The program's own saved connections. */
+  const own = () => new ConnectionStore(join(tmp, "own", "auth.json"));
+
+  /** Record a run of `HEARS` that waits for its line, started with `given`. The person has a `work` of their own. */
+  async function programRun(given: Partial<RunFlowOptions>): Promise<string> {
+    await saveNamed("work");
+    await saveNamed("work", "openai", own());
+    const log = join(tmp, "program.jsonl");
+    const result = await runFlow(await loadFlow(HEARS), {}, { log, env, ...given });
+    expect(result.status).toBe("waiting");
+    expect(readFileSync(log, "utf8")).toMatch(MARKS);
+    return log;
+  }
+
+  const gate = () => undefined;
+  test.each<[string, () => Partial<RunFlowOptions>]>([
+    ["checks its tool calls", () => ({ beforeToolCall: gate })],
+    ["gave it its own connections", () => ({ connections: own() })],
+    ["limits the connections it may use", () => ({ allowConnections: ["work"] })],
+    [
+      "checks its tool calls, and gave it its own connections, and limits the connections it may use",
+      () => ({ beforeToolCall: gate, connections: own(), allowConnections: ["work"] }),
+    ],
+  ])("that %s isn't resumed, whatever is asked, and keeps its log", async (what, given) => {
+    const log = await programRun(given());
+    const before = readFileSync(log);
+    const refusal = `this run belongs to a program, which ${what}; resume it from that program`;
+    const calls: [string[], ((input: FakeInput) => void)?][] = [
+      [["--quiet"]],
+      [["--quiet", "--rebind", "work=work"]],
+      // Where another run would open a chat.
+      [[], (input) => void input.write("hi\r")],
+    ];
+    for (const [args, keys] of calls) {
+      const result = await withFetch(noModel, () => command(["run", "--resume", log, ...args], keys));
+      expect([result.code, result.prompts, reached]).toEqual([1, 0, []]);
+      expect(result.output).toEndWith(`resume failed: ${refusal}`);
+    }
+    const json = await withFetch(noModel, () => command(["run", "--resume", log, "--json"]));
+    expect([json.code, JSON.parse(json.stdout)]).toEqual([1, errorDocument("run.setup", refusal)]);
+    expect(readFileSync(log)).toEqual(before);
+  });
+
+  test("isn't resumed either once a program's advance has limited it, and gives its result once it has ended", async () => {
+    await saveNamed("work");
+    const log = join(tmp, "program.jsonl");
+    await runFlow(await loadFlow(HEARS), {}, { log, env });
+    expect(readFileSync(log, "utf8")).not.toMatch(MARKS);
+    await send(log, "lines", "a", { env });
+    const lost = { log, env, allowConnections: ["work"], onEvent: (event: RunEvent) => {
+      if (event instanceof ModelCallStarted) throw new Error("host interruption");
+    } };
+    await expect(withFetch(fakeModel, () => advance(lost))).rejects.toThrow("host interruption");
+    const refused = await withFetch(noModel, () => resume(log));
+    expect([refused.code, refused.output]).toEqual([1, expect.stringContaining("which limits the connections it may use;")]);
+
+    expect((await withFetch(fakeModel, () => advance({ log, env, allowConnections: ["work"] }))).status).toBe("succeeded");
+    const ended = await withFetch(noModel, () => resume(log));
+    expect([ended.code, ended.stdout]).toEqual([0, "written offline\n"]);
+  });
+
+  test.each([true, false])("is never one that `yian run` started, also with YIAN_AUTH_FILE set: %p", async (set) => {
+    if (!set) delete vars["YIAN_AUTH_FILE"];
+    await saveNamed("work");
+    const log = join(tmp, "own.jsonl");
+    const flow = flowFile(tmp, "openai", HEARS);
+    const marks = () => readFileSync(log, "utf8").match(MARKS);
+    const started = await command(["run", flow, "--connection", "work", "--log", log, "--quiet"]);
+    expect([started.code, marks()], started.output).toEqual([0, null]);
+    await send(log, "lines", "a", { env });
+    // Once as it would go on, and once from a stop, which writes `run_resumed`.
+    rmSync(new ConnectionStore(null, { env }).path!);
+    expect((await withFetch(noModel, () => resume(log))).code).toBe(1);
+    await saveNamed("work");
+    const resumed = await withFetch(fakeModel, () => command(["run", "--resume", log, "--rebind", "work=work", "--quiet"]));
+    expect([resumed.code, resumed.stdout, marks()], resumed.output).toEqual([0, "written offline\n", null]);
+    expect(authorizations).toEqual(["Bearer key-of-work"]);
   });
 });

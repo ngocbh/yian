@@ -176,9 +176,11 @@ that matches the run's flow id.
   with work left was started with an MCP server its flow names, and no config enables it now, the
   resume names it, stops with exit 1 and leaves the log as it was. Servers the flow reaches only
   through `mcp` may come and go: an agent that starts after the resume is offered those read then.
-- A run a host gated with [`beforeToolCall`](/embedding/#gate-tool-calls) resumes only with that
-  hook, which `yian run` doesn't have: `--resume` stops with exit 1, also when it resumes as a
-  terminal chat, and leaves the log as it was.
+- A run that belongs to a program goes on only there: one whose program checks its tool calls with
+  [`beforeToolCall`](/embedding/#gate-tool-calls), gave it
+  [its own connections](/embedding/#pass-your-own-connections) or
+  [limits the ones](/embedding/#limit-the-connections) it may use. `--resume` stops with exit 1, also when it
+  would resume as a terminal chat, and leaves the log as it was. Once the run has ended, it prints the result.
 
 ### Waiting runs
 

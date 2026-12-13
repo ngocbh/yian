@@ -791,6 +791,63 @@ test(
   TIMEOUT,
 );
 
+test.each([true, false])(
+  "a flow the chat started isn't a program's run: `yian run --resume` goes on with it, also with YIAN_AUTH_FILE set: %p",
+  async (set) => {
+    const environment = (name: string) => (set && name === "YIAN_AUTH_FILE" ? join(tmp, "own", "auth.json") : homeOnly(name));
+    const { path } = new ConnectionStore(null, { env: environment });
+    await seedLogin(environment, { provider: "xai", key: "chat-key", model: "grok-4.3" });
+    const without = readFileSync(path);
+    await new ConnectionStore(path).add("work", { provider: "xai", credentials: new ApiKeyCredentials("work-key"), model: "grok-4" });
+    const saved = readFileSync(path);
+    const two = `id: two
+name: two
+nodes:
+  a: {kind: agent, prompt: hi, llm_config: {connection: work}}
+  b: {kind: agent, depends_on: [a], prompt: hi, llm_config: {connection: work}}
+output: "\${b.output}"
+`;
+    writeFileSync(join(root, "two.yaml"), two);
+    const { io, stdin, stderr, screen } = chatIo({ tty: true, environment });
+    const runs = join(home, ".yian", "runs");
+    const child = () => join(runs, readdirSync(runs).find((name) => name.endsWith("-r1")) ?? "none", "log.jsonl");
+    let started = false;
+    await withFetch(
+      ({ headers, body }) => {
+        // Its login is lost before its second agent starts.
+        if (headers.get("authorization") === "Bearer work-key") writeFileSync(path, without, { mode: 0o600 });
+        if (started || body["tools"] === undefined) return chatText("ok");
+        started = true;
+        return chatTool("flows_start", JSON.stringify({ flow: "two.yaml", inputs: {} }));
+      },
+      async () => {
+        const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, { deps: { models: undefined } });
+        await until(() => screen().includes("You:"));
+        stdin.write(`run two${ENTER}`);
+        await until(() => screen().includes("Run two.yaml"));
+        stdin.write(ENTER);
+        await until(() => existsSync(child()) && inspectRun(child()).status === "stopped");
+        stdin.write(`/exit${ENTER}`);
+        expect((await chatting).code).toBe(0);
+      },
+    );
+    expect(stderr()).toContain(`  then continue with: yian run --resume ${child()}\n`);
+
+    writeFileSync(path, saved, { mode: 0o600 });
+    const again = chatIo({ environment });
+    const sent = await withFetch(
+      () => chatText("went on"),
+      async (requests) => {
+        expect(await main(["run", "--resume", child(), "--quiet"], again.io), again.stderr()).toBe(0);
+        return requests;
+      },
+    );
+    expect([again.stdout(), sent.map(({ headers }) => headers.get("authorization"))]).toEqual(["went on\n", ["Bearer work-key"]]);
+    expect(readFileSync(child(), "utf8")).not.toMatch(/"(gated|own_connections|limited_connections)"/);
+  },
+  TIMEOUT,
+);
+
 test(
   "the banner on a terminal shows the login of the store its environment named first",
   async () => {

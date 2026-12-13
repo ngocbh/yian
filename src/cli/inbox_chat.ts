@@ -87,6 +87,7 @@ import {
   indexRun,
   isSetupError,
   mergeInputs,
+  programRunRefusal,
   needsMcp,
   readGrantedSkills,
   rebindFlags,
@@ -1616,8 +1617,8 @@ const TYPIST: Author = Object.freeze({ kind: "user", name: CHAT_PERSON });
 
 /**
  * Return the recorded flow of the run at `options.resume` when the chat could take it, else `null`:
- * on a TTY, not under `json`, with no FLOW or fresh-run flag, for a run that started and hasn't
- * ended. Writes nothing.
+ * on a TTY, not under `json`, with no FLOW or fresh-run flag, for a run that started, hasn't
+ * ended and isn't a program's. Writes nothing.
  */
 async function resumedChatFlow(
   flowPath: string | undefined,
@@ -1633,6 +1634,7 @@ async function resumedChatFlow(
   try {
     const { status } = inspectRun(options.resume!);
     if (status === "succeeded" || status === "failed" || status === "cancelled" || status === "unstarted") return null;
+    if (programRunRefusal(options.resume!) !== null) return null;
     flow = await loadRecordedFlow(options.resume!, { env: io.env });
   } catch {
     return null;

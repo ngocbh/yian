@@ -851,6 +851,38 @@ describe("a key in place of a connection's name is refused without showing it", 
     expect(error.message).not.toContain("planted");
     expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
   });
+
+  const PICKS = (config: string) =>
+    `id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: "return 'm'"}\n  a: {kind: agent, prompt: hi, llm_config: ${config}}\noutput: \${a.output}\n`;
+  const picked = async (rig: Rig, config: string, connection: unknown) => {
+    const models = recording(rig.env, answers("ok"));
+    const flow = await loadFlow(PICKS(config));
+    return runFlow(flow, {}, { log: rig.log, env: rig.env, llmConfig: { connection }, models });
+  };
+
+  test.each([KEY, `env:${KEY}`, `Token ${KEY}`, "gsk-planted-9876", 7, { name: KEY }].map((name) => [name]))(
+    "%j from the host, to an agent whose config has a value, so the log would hold it",
+    async (name) => {
+      const rig = new Rig({ XAI_API_KEY: "gsk-planted-9876" });
+      await rig.save("work", "sk-a");
+      for (const config of ['{model: "${pick.output}"}', '{connection: work, model: "${pick.output}"}']) {
+        const error = (await rejected(picked(rig, config, name))) as Error;
+        expect(error).toBeInstanceOf(RangeError);
+        expect(error.message).toMatch(/^Agent 'a': An? (env: )?connection name/);
+        expect(error.message).not.toContain("planted");
+        expect(existsSync(rig.log)).toBe(false);
+      }
+    },
+  );
+
+  test("the host's isn't an agent's that inherits nothing, and no record holds it", async () => {
+    for (const config of ["{inherit: false, connection: work}", '{inherit: false, connection: work, model: "${pick.output}"}']) {
+      const rig = new Rig();
+      await rig.save("work", "sk-a");
+      expect((await picked(rig, config, KEY)).output).toBe("ok");
+      expect(readFileSync(rig.log, "utf8")).not.toContain("planted");
+    }
+  });
 });
 
 describe("a key yian holds, though it could be a name, is refused as one without showing it", () => {
@@ -905,6 +937,56 @@ describe("a key yian holds, though it could be a name, is refused as one without
       expect(JSON.stringify(rig.records().filter(({ kind }) => /stopped|failed/.test(kind)))).not.toContain(key);
       expect(rig.records().map(({ kind }) => kind)).not.toContain("run_stopped");
     });
+  });
+
+  const HEAD = "id: f\nname: f\n";
+  const PICK = `  pick: {kind: code, output: !str , code: "return 'm'"}\n`;
+  const BODY = (config: string) => `    description: d\n    nodes:\n      n: {kind: agent, prompt: hi, llm_config: ${config}}\n    output: \${n.output}\n`;
+  const WORK = "{connection: work}";
+  // Each ends with the place the message names.
+  test.each<[string, (name: string) => string, string]>([
+    [
+      "an agent's, whose config has a value",
+      (name) => `${HEAD}nodes:\n${PICK}  a: {kind: agent, prompt: hi, llm_config: {connection: ${name}, model: "\${pick.output}"}}\noutput: \${a.output}\n`,
+      "node 'a' llm_config.connection",
+    ],
+    [
+      "a flow's, whose agent has its own",
+      (name) => `${HEAD}llm_config: {connection: ${name}}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: ${WORK}}\noutput: \${a.output}\n`,
+      "flow llm_config.connection",
+    ],
+    [
+      "a flow's, beside a value",
+      (name) => `${HEAD}input: {m: !str m}\nllm_config: {connection: ${name}, model: "\${input.m}"}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: ${WORK}}\noutput: \${a.output}\n`,
+      "flow llm_config.connection",
+    ],
+    [
+      "a flow's, whose agent inherits nothing",
+      (name) => `${HEAD}llm_config: {connection: ${name}}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: {inherit: false, connection: work}}\noutput: \${a.output}\n`,
+      "flow llm_config.connection",
+    ],
+    [
+      "a called flow's, whose agent has its own",
+      (name) => `${HEAD}defs:\n  kid:\n    llm_config: {connection: ${name}}\n${BODY(WORK)}nodes:\n  a: {kind: call, call: kid}\noutput: \${a.output}\n`,
+      "flow llm_config.connection in 'a'",
+    ],
+    [
+      "a flow's that an agent has as a tool",
+      (name) => `${HEAD}defs:\n  kid:\n    llm_config: {connection: ${name}}\n${BODY(WORK)}nodes:\n  a: {kind: agent, prompt: hi, llm_config: ${WORK}, tools: [kid]}\noutput: \${a.output}\n`,
+      "flow llm_config.connection in 'a/kid'",
+    ],
+  ])("as %s: the log would hold the flow's text", async (_, text, place) => {
+    const rig = new Rig({ DEEPSEEK_API_KEY: "gsk-ab12cd34ef56gh78" });
+    await rig.save("work", "sk-a");
+    const start = async (name: string) =>
+      runFlow(await loadFlow(text(name)), {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) });
+    for (const name of ["gsk-ab12cd34ef56gh78", "x-gsk-ab12cd34ef56gh78-y"]) {
+      const error = (await rejected(start(name))) as Error;
+      expect([error instanceof RangeError, error.message]).toEqual([true, `${place}: ${REFUSED}`]);
+      expect(existsSync(rig.log)).toBe(false);
+    }
+    // A name no connection has is none of this check's, where another is used.
+    if (!text("nope").includes("pick")) expect((await start("nope")).output).toBe("ok");
   });
 
   test("a connection that has the name is used, and a short key is only looked for as the whole name", async () => {

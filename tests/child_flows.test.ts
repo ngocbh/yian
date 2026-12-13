@@ -467,6 +467,26 @@ output: \${write.output}
   TIMEOUT,
 );
 
+test("a child isn't started with a key in place of a connection's name, and no log holds it", async () => {
+  const PICKS =
+    "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'm'\"}\n" +
+    '  a: {kind: agent, prompt: hi, llm_config: {model: "${pick.output}"}}\noutput: ${a.output}\n';
+  const children = childRuns({ llmConfig: { connection: "sk-planted-0123456789" } });
+  const refused = async () => {
+    const error = await chat(children).start(await flow(PICKS), {}).then(() => null, (thrown: unknown) => thrown as Error);
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error!.message).toStartWith("Agent 'a': A connection name can't look like an API key");
+    expect(error!.message).not.toContain("planted");
+  };
+  await refused();
+  children.setLlmConfig({ connection: "env:sk-planted-0123456789" });
+  await expect(refused()).rejects.toThrow("An env: connection names a provider key variable");
+  const logs = join(root, "runs");
+  for (const name of existsSync(logs) ? readdirSync(logs) : []) {
+    expect(readFileSync(join(logs, name), "utf8")).not.toContain("planted");
+  }
+});
+
 test(
   "a child started after setLlmConfig runs on the layer it set",
   async () => {

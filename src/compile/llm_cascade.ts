@@ -20,6 +20,7 @@ import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
 import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
 import { mergeLlmConfig } from "../llm_clients/config.ts";
 import type { ConnectionView } from "../llm_clients/connection.ts";
+import { checkRequestedName } from "../llm_clients/connection_settings.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../llm_clients/layers.ts";
 import {
   agentLabel,
@@ -483,20 +484,23 @@ function resolveFlow(
     inputs: RunInputs;
   },
 ): void {
-  const { path, inputs } = scope;
+  const { view, path, inputs } = scope;
   const flowLayer = mergeLlmConfig(runStartFlowLayer(flow, path.length === 0, inputs), parentConfig);
+  checkWrittenName(flow.flowLlmConfig, view, agentLabel(`${FLOW_SUBJECT}.connection`, pathKey(path))!);
 
   for (const [nodeId, node] of flow.nodes) {
     const nodePath = [...path, nodeId];
     if (node instanceof AgentNode) {
       const key = pathKey(nodePath);
       const label = agentLabel(node.llmConfigLabel, pathKey(path));
+      const subject = label ?? `node ${reprText(key)} llm_config`;
+      checkWrittenName(node.ownLlmConfig, view, fieldWhere(subject, ["connection"]));
       const carried = flow.wiring.get(nodeId)?.get(LLM_CONFIG_KEY) ?? null;
       if (carried !== null && (path.length > 0 || !readsOnlyInputs(carried))) {
         // Its own layers resolve when it runs; only the layers below them are known now, and recorded.
-        const { connection } = parentConfig;
-        if (node.llmInherit && typeof connection === "string") scope.view?.refuseKey(connection);
-        setField(scope.callTime as ValueRecord, key, (node.llmInherit ? copied(parentConfig) : {}) as Value);
+        const base = node.llmInherit ? copied(parentConfig) : {};
+        checkName(base["connection"], view, label ?? `Agent ${reprText(key)}`);
+        setField(scope.callTime as ValueRecord, key, base as Value);
         node.llmConfig = null;
       } else {
         let authored: Config;
@@ -507,7 +511,7 @@ function resolveFlow(
         } else {
           authored = resolveCarried(carried, node, parentConfig, { path: key, label, inputs });
         }
-        const config = resolveAgentConfig(authored, { view: scope.view, path: key, label });
+        const config = resolveAgentConfig(authored, { view, path: key, label });
         node.llmConfig = copied(config);
         setField(scope.effective as ValueRecord, key, copied(config) as Value);
       }
@@ -521,6 +525,32 @@ function resolveFlow(
 }
 
 const FLOW_SUBJECT = "flow llm_config";
+
+/**
+ * Check the connection name that `layer`, a flow's or an agent's as written, holds as a literal: the run's log
+ * holds the flow's text, so a key there would show, whatever a layer above says (`checkName`).
+ */
+function checkWrittenName(layer: unknown, view: ConnectionView | null, subject: string): void {
+  const written = layer instanceof ValueTemplate ? layer.value : layer;
+  const name = isRecord(written) ? written["connection"] : null;
+  // A value is checked once it is known.
+  if (!valueLeaves(layer).some(([field]) => field[0] === "connection")) checkName(name, view, subject);
+}
+
+/**
+ * Throw `RangeError`, its message starting with `subject`, unless `name` is unset or one a run can request
+ * (`checkRequestedName`), and no key (`ConnectionView.refuseKey`).
+ */
+function checkName(name: unknown, view: ConnectionView | null, subject: string): void {
+  if (name === undefined || name === null) return;
+  try {
+    const requested = checkRequestedName(name);
+    view?.refuseKey(requested);
+  } catch (error) {
+    if (error instanceof RangeError) throw new YianRangeError(`${subject}: ${error.message}`, { cause: error });
+    throw error;
+  }
+}
 
 /**
  * Return a flow's layer as its agents inherit it at run start.

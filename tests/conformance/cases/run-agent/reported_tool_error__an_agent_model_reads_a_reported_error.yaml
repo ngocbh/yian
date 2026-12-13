@@ -132,13 +132,20 @@ expect:
     - worker
     - n: 3
       step:
+        kind: calls_started
+        calls: [0]
+        reply: 2
+  - - node_step
+    - worker
+    - n: 4
+      step:
         kind: tool_result
         output: no such file
         call_id: c0
         is_error: true
   - - node_step
     - worker
-    - n: 4
+    - n: 5
       step:
         connection: null
         finish: null
@@ -158,17 +165,17 @@ expect:
     - value: the file is missing
   - - pool_commit
     - worker
-    - {key: worker.new_messages, steps: [10, 11, 12]}
+    - {key: worker.new_messages, steps: [10, 12, 13]}
   - - node_succeeded
     - worker
-    - {commit: 13, messages: 14}
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: the file is missing
   - - node_succeeded
     - __end__
-    - {commit: 17}
+    - {commit: 18}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -211,13 +218,13 @@ expect:
       node_id: worker
       provider: openai
       purpose: chat
-      n: 4
+      n: 5
   - - ModelCallFinished
     - model: test-model
       node_id: worker
       provider: openai
       purpose: chat
-      n: 4
+      n: 5
   - - NodeSucceeded
     - node_id: worker
       output: the file is missing
@@ -241,13 +248,13 @@ expect:
     final: false
     key: text
     node_id: worker
-    n: 4
+    n: 5
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: worker
-    n: 4
+    n: 5
     index: 1
   tool_calls:
     read_file:

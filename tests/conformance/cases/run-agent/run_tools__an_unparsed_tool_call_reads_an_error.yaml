@@ -105,13 +105,20 @@ expect:
     - agent
     - n: 4
       step:
+        kind: calls_started
+        calls: [1]
+        reply: 2
+  - - node_step
+    - agent
+    - n: 5
+      step:
         kind: tool_result
         output: found x
         call_id: call-2
         is_error: false
   - - node_step
     - agent
-    - n: 5
+    - n: 6
       step:
         connection: null
         finish: null
@@ -132,17 +139,17 @@ expect:
   - - pool_commit
     - agent
     - key: agent.new_messages
-      steps: [10, 11, 12, 13]
+      steps: [10, 11, 13, 14]
   - - node_succeeded
     - agent
-    - {commit: 14, messages: 15}
+    - {commit: 15, messages: 16}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 19}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -171,9 +178,9 @@ expect:
   - - ToolCallFinished
     - {node_id: agent, n: 2, call_index: 1, tool_call_id: call-2, name: lookup, result: found x}
   - - ModelCallStarted
-    - {node_id: agent, n: 5, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: agent, n: 6, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: agent, n: 5, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: agent, n: 6, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - {node_id: agent, output: done, interrupted: false}
   - - NodeStarted

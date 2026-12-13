@@ -183,22 +183,33 @@ expect:
   - - node_step
     - writer
     - n: 3
-      step: {call_id: call-a, is_error: false, kind: tool_result, output: found:a}
+      step: {kind: calls_started, calls: [0, 1], reply: 2}
   - - node_step
     - writer
     - n: 4
-      step: {call_id: call-b, is_error: false, kind: tool_result, output: found:b}
+      step: {call_id: call-a, is_error: false, kind: tool_result, output: found:a}
   - - node_step
     - writer
     - n: 5
       step:
         kind: tool_result
-        output: saved:c
-        call_id: call-c
+        output: found:b
+        call_id: call-b
         is_error: false
   - - node_step
     - writer
     - n: 6
+      step:
+        kind: calls_started
+        calls: [2]
+        reply: 2
+  - - node_step
+    - writer
+    - n: 7
+      step: {call_id: call-c, is_error: false, kind: tool_result, output: saved:c}
+  - - node_step
+    - writer
+    - n: 8
       step:
         connection: null
         finish: null
@@ -218,17 +229,17 @@ expect:
     - value: all done
   - - pool_commit
     - writer
-    - {key: writer.new_messages, steps: [10, 11, 12, 13, 14]}
+    - {key: writer.new_messages, steps: [10, 12, 13, 15, 16]}
   - - node_succeeded
     - writer
-    - {commit: 15, messages: 16}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: all done
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 21}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -301,13 +312,13 @@ expect:
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 6
+      n: 8
   - - ModelCallFinished
     - model: claude-test
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 6
+      n: 8
   - - NodeSucceeded
     - node_id: writer
       output: all done
@@ -331,13 +342,13 @@ expect:
     final: false
     key: text
     node_id: writer
-    n: 6
+    n: 8
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: writer
-    n: 6
+    n: 8
     index: 1
   tool_calls:
     lookup:

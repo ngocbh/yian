@@ -1,7 +1,7 @@
 # One reply calls the plain `note` and the resumable `save`, both concurrency safe, so they run
-# together and `note`'s result is written first. Under `--crash-sweep`, a cut after the reply
-# leaves calls with no result: the resume closes `note` `crashed` and sends `save` again. A cut
-# after note's result leaves only `save`, which took its entry before the cut: the stub answers
+# together and `note`'s result is written first. Under `--crash-sweep`, a cut after their
+# `calls_started` step leaves both cut off: the resume closes `note` `crashed` and sends `save` again.
+# A cut after note's result leaves only `save`, which took its entry before the cut: the stub answers
 # the call sent again from what it gave then.
 kind: run
 flow: |
@@ -111,10 +111,18 @@ expect:
   - - node_step
     - writer
     - n: 3
-      step: {call_id: c1, is_error: false, kind: tool_result, output: noted:a}
+      step: {kind: calls_started, calls: [0, 1], reply: 2}
   - - node_step
     - writer
     - n: 4
+      step:
+        kind: tool_result
+        output: noted:a
+        call_id: c1
+        is_error: false
+  - - node_step
+    - writer
+    - n: 5
       step:
         kind: tool_result
         output: saved:b
@@ -122,7 +130,7 @@ expect:
         is_error: false
   - - node_step
     - writer
-    - n: 5
+    - n: 6
       step:
         connection: null
         finish: null
@@ -143,14 +151,14 @@ expect:
   - - pool_commit
     - writer
     - key: writer.new_messages
-      steps: [10, 11, 12, 13]
+      steps: [10, 12, 13, 14]
   - - node_succeeded
     - writer
-    - {commit: 14, messages: 15}
+    - {commit: 15, messages: 16}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 19}

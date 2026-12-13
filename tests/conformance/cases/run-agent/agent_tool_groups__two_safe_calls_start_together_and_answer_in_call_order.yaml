@@ -148,10 +148,18 @@ expect:
   - - node_step
     - writer
     - n: 3
-      step: {call_id: call-a, is_error: false, kind: tool_result, output: found:a}
+      step: {kind: calls_started, calls: [0, 1], reply: 2}
   - - node_step
     - writer
     - n: 4
+      step:
+        kind: tool_result
+        output: found:a
+        call_id: call-a
+        is_error: false
+  - - node_step
+    - writer
+    - n: 5
       step:
         kind: tool_result
         output: found:b
@@ -159,7 +167,7 @@ expect:
         is_error: false
   - - node_step
     - writer
-    - n: 5
+    - n: 6
       step:
         connection: null
         finish: null
@@ -179,17 +187,17 @@ expect:
     - value: both found
   - - pool_commit
     - writer
-    - {key: writer.new_messages, steps: [10, 11, 12, 13]}
+    - {key: writer.new_messages, steps: [10, 12, 13, 14]}
   - - node_succeeded
     - writer
-    - {commit: 14, messages: 15}
+    - {commit: 15, messages: 16}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: both found
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 19}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -247,13 +255,13 @@ expect:
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 5
+      n: 6
   - - ModelCallFinished
     - model: claude-test
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 5
+      n: 6
   - - NodeSucceeded
     - node_id: writer
       output: both found
@@ -277,13 +285,13 @@ expect:
     final: false
     key: text
     node_id: writer
-    n: 5
+    n: 6
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: writer
-    n: 5
+    n: 6
     index: 1
   tool_calls:
     lookup:

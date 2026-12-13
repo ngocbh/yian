@@ -1,5 +1,5 @@
 # An AGENT calls the resumable `save` once, then answers. A serial run expecting `output`, so
-# `--crash-sweep` cuts it after every record: a cut between the reply's model_call and save's
+# `--crash-sweep` cuts it after every record: a cut between save's `calls_started` step and its
 # tool_result leaves the call with no result, and the resume sends it again rather than closing
 # it `crashed`, so every resume ends as this run does.
 kind: run
@@ -93,13 +93,20 @@ expect:
     - writer
     - n: 3
       step:
+        kind: calls_started
+        calls: [0]
+        reply: 2
+  - - node_step
+    - writer
+    - n: 4
+      step:
         kind: tool_result
         output: saved:a
         call_id: c1
         is_error: false
   - - node_step
     - writer
-    - n: 4
+    - n: 5
       step:
         connection: null
         finish: null
@@ -120,14 +127,14 @@ expect:
   - - pool_commit
     - writer
     - key: writer.new_messages
-      steps: [10, 11, 12]
+      steps: [10, 12, 13]
   - - node_succeeded
     - writer
-    - {commit: 13, messages: 14}
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 17}
+    - {commit: 18}

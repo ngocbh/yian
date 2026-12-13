@@ -90,17 +90,36 @@ expect:
       - research
       - n: 3
         step:
-          kind: tool_result
-          output: X1
-          call_id: c1
-          is_error: false
+          kind: calls_started
+          calls: [0]
+          reply: 2
     - - node_step
       - research
       - n: 4
-        step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {q: x}, id: c2, name: lookup, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: c5c443f570114d6b2143a1e1a41a442c6fded5db5c112949a379461ee5d56fff, response_id: null, usage: null}
+        step: {kind: tool_result, output: X1, call_id: c1, is_error: false}
     - - node_step
       - research
       - n: 5
+        step:
+          kind: model_call
+          output:
+            format: yian.message.v1
+            parts:
+              - arguments: {q: x}
+                id: c2
+                name: lookup
+                type: tool_call
+            role: assistant
+          connection: null
+          finish: null
+          model: gpt-5.5
+          purpose: chat
+          request_sha256: c5c443f570114d6b2143a1e1a41a442c6fded5db5c112949a379461ee5d56fff
+          response_id: null
+          usage: null
+    - - node_step
+      - research
+      - n: 6
         step:
           kind: tool_result
           output: Tool-call limit reached (2 turns). No more tool calls will run; give your final answer now.
@@ -108,7 +127,7 @@ expect:
           is_error: true
     - - node_step
       - research
-      - n: 6
+      - n: 7
         step:
           connection: null
           finish: null
@@ -129,17 +148,17 @@ expect:
     - - pool_commit
       - research
       - key: research.new_messages
-        steps: [10, 11, 12, 13, 14]
+        steps: [10, 12, 13, 14, 15]
     - - node_succeeded
       - research
-      - {commit: 15, messages: 16}
+      - {commit: 16, messages: 17}
     - [node_started, __end__]
     - - pool_commit
       - __end__
       - {value: x is X1}
     - - node_succeeded
       - __end__
-      - {commit: 19}
+      - {commit: 20}
   events:
     - [RunStarted]
     - - NodeStarted
@@ -164,22 +183,22 @@ expect:
     - - ToolCallFinished
       - {node_id: research, n: 2, call_index: 0, tool_call_id: c1, name: lookup, result: X1}
     - - ModelCallStarted
-      - {node_id: research, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
+      - {node_id: research, n: 5, purpose: chat, provider: openai, model: gpt-5.5}
     - - ModelCallFinished
-      - {node_id: research, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
+      - {node_id: research, n: 5, purpose: chat, provider: openai, model: gpt-5.5}
     - - ToolCallStarted
       - node_id: research
-        n: 4
+        n: 5
         call_index: 0
         tool_call_id: c2
         name: lookup
         arguments: {q: x}
     - - ToolCallFinished
-      - {node_id: research, n: 4, call_index: 0, tool_call_id: c2, name: lookup, error: tool_limit}
+      - {node_id: research, n: 5, call_index: 0, tool_call_id: c2, name: lookup, error: tool_limit}
     - - ModelCallStarted
-      - {node_id: research, n: 6, purpose: chat, provider: openai, model: gpt-5.5}
+      - {node_id: research, n: 7, purpose: chat, provider: openai, model: gpt-5.5}
     - - ModelCallFinished
-      - {node_id: research, n: 6, purpose: chat, provider: openai, model: gpt-5.5}
+      - {node_id: research, n: 7, purpose: chat, provider: openai, model: gpt-5.5}
     - - NodeSucceeded
       - {node_id: research, output: x is X1, interrupted: false}
     - - NodeStarted

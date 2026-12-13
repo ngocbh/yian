@@ -1,4 +1,4 @@
-# `save` is resumable. The crash cuts the agent after its reply's model_call (record 10), once
+# `save` is resumable. The crash cuts the agent after its call's `calls_started` step (record 11), once
 # `save` ran but before its tool_result was written. The resumed agent sends the call again under
 # the same call id (r1/writer/2/0), attempt 2, instead of closing it `crashed`; the stub answers
 # the call id it already answered with the same entry, as an idempotent tool would.
@@ -42,7 +42,7 @@ host:
           role: assistant
           parts:
           - {type: text, text: done}
-  crash_after_record: 10
+  crash_after_record: 11
 expect:
   output: {status: succeeded, output: done}
   tool_calls:
@@ -110,6 +110,13 @@ expect:
         request_sha256: bf0473b589bfcd5e9978f2abf632a0d658ba810e929b6b93bb30e2cb4e3f1a9f
         response_id: null
         usage: null
+  - - node_step
+    - writer
+    - n: 3
+      step:
+        calls: [0]
+        kind: calls_started
+        reply: 2
   - - run_resumed
     - null
     - num_workers: 0
@@ -117,11 +124,18 @@ expect:
   - [node_started, writer]
   - - node_step
     - writer
-    - n: 3
+    - n: 4
       step: {kind: llm_config, effective_llm_config: {model: claude-test, provider: anthropic}, layered_llm_config: null}
   - - node_step
     - writer
-    - n: 4
+    - n: 5
+      step:
+        kind: calls_started
+        calls: [0]
+        reply: 2
+  - - node_step
+    - writer
+    - n: 6
       step:
         kind: tool_result
         output: saved:a
@@ -129,7 +143,7 @@ expect:
         is_error: false
   - - node_step
     - writer
-    - n: 5
+    - n: 7
       step:
         connection: null
         finish: null
@@ -150,14 +164,14 @@ expect:
   - - pool_commit
     - writer
     - key: writer.new_messages
-      steps: [10, 14, 15]
+      steps: [10, 16, 17]
   - - node_succeeded
     - writer
-    - {commit: 16, messages: 17}
+    - {commit: 18, messages: 19}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 20}
+    - {commit: 22}

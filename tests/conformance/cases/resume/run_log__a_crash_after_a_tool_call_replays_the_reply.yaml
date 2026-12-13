@@ -1,4 +1,4 @@
-# The agent's first reply calls lookup, whose result is written (record 11); its second call is
+# The agent's first reply calls lookup, whose result is written (record 12); its second call is
 # made and lost when the crash refuses its model_call. The resumed agent replays the first reply
 # and lookup's recorded result without calling the model or the tool, then makes the second call
 # again under the same step number (3).
@@ -42,7 +42,7 @@ host:
             format: yian.message.v1
             role: assistant
             parts: [{type: text, text: found X1}]
-  crash_after_record: 11
+  crash_after_record: 12
 expect:
   output: {status: succeeded, output: found X1}
   tool_calls:
@@ -90,23 +90,24 @@ expect:
           request_sha256: 2a88ec7e550ecf7decec738ef550bce3f635cab265c5ff8bb506f4183b7e3b8d
           response_id: null
           usage: null
-    - [node_step, research, {n: 3, step: {call_id: c1, is_error: false, kind: tool_result, output: X1}}]
+    - [node_step, research, {n: 3, step: {kind: calls_started, calls: [0], reply: 2}}]
+    - [node_step, research, {n: 4, step: {call_id: c1, is_error: false, kind: tool_result, output: X1}}]
     - [run_resumed, null, {num_workers: 0, retry_node_ids: [research]}]
     - [node_started, research]
     - - node_step
       - research
-      - n: 4
+      - n: 5
         step:
           kind: llm_config
           effective_llm_config: {model: gpt-5.5, provider: openai}
           layered_llm_config: null
-    - [node_step, research, {n: 5, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: found X1, type: text}], role: assistant}, purpose: chat, request_sha256: c5c443f570114d6b2143a1e1a41a442c6fded5db5c112949a379461ee5d56fff, response_id: null, usage: null}}]
+    - [node_step, research, {n: 6, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: found X1, type: text}], role: assistant}, purpose: chat, request_sha256: c5c443f570114d6b2143a1e1a41a442c6fded5db5c112949a379461ee5d56fff, response_id: null, usage: null}}]
     - [pool_commit, research, {value: found X1}]
-    - [pool_commit, research, {key: research.new_messages, steps: [10, 11, 15]}]
-    - [node_succeeded, research, {commit: 16, messages: 17}]
+    - [pool_commit, research, {key: research.new_messages, steps: [10, 12, 16]}]
+    - [node_succeeded, research, {commit: 17, messages: 18}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: found X1}]
-    - [node_succeeded, __end__, {commit: 20}]
+    - [node_succeeded, __end__, {commit: 21}]
   stream:
-    - {chunk: found X1, final: false, key: text, node_id: research, n: 5, index: 0}
-    - {chunk: '', final: true, key: text, node_id: research, n: 5, index: 1}
+    - {chunk: found X1, final: false, key: text, node_id: research, n: 6, index: 0}
+    - {chunk: '', final: true, key: text, node_id: research, n: 6, index: 1}

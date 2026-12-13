@@ -391,61 +391,62 @@ expect:
     - [node_started, chat#1/answered/reply]
     - [node_step, chat#1/answered/reply, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
     - [node_step, chat#1/answered/reply, {n: 2, step: {kind: model_call, connection: null, finish: null, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {}, id: call-1, name: hold, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 252ec52fe7f3ae8d7c6e559c711ff7e4e96b8dd7142fbf9f07e6643a22284913, response_id: null, usage: null}}]
-    - [node_step, chat#1/answered/reply, {n: 3, step: {call_id: r1/chat#1/answered/reply/2/0, index: 0, kind: pending, reply: 2, tool: hold, tool_call_id: call-1}}]
+    - [node_step, chat#1/answered/reply, {n: 3, step: {kind: calls_started, reply: 2, calls: [0]}}]
+    - [node_step, chat#1/answered/reply, {n: 4, step: {call_id: r1/chat#1/answered/reply/2/0, index: 0, kind: pending, reply: 2, tool: hold, tool_call_id: call-1}}]
     - [node_waiting, chat#1/answered/reply, {call_ids: [r1/chat#1/answered/reply/2/0], steer_inbox: owner_messages}]
     - [run_waiting, null, {node_ids: [chat#1/answered/reply]}]
-    - [node_step, chat#1/answered/reply, {n: 4, step: {call_id: call-1, is_error: false, kind: tool_result, output: yes}}]
+    - [node_step, chat#1/answered/reply, {n: 5, step: {call_id: call-1, is_error: false, kind: tool_result, output: yes}}]
     - [node_woken, chat#1/answered/reply]
-    - [node_step, chat#1/answered/reply, {n: 5, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
-    - [node_step, chat#1/answered/reply, {n: 6, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: The owner said yes., type: text}], role: assistant}, purpose: chat, request_sha256: 885011c3f8c158f16577d410322ddb57f71b99a69638d52d24c272aebcdc989d, response_id: null, usage: null}}]
+    - [node_step, chat#1/answered/reply, {n: 6, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, chat#1/answered/reply, {n: 7, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: The owner said yes., type: text}], role: assistant}, purpose: chat, request_sha256: 885011c3f8c158f16577d410322ddb57f71b99a69638d52d24c272aebcdc989d, response_id: null, usage: null}}]
     - [pool_commit, chat#1/answered/reply, {value: The owner said yes.}]
-    - [pool_commit, chat#1/answered/reply, {key: chat#1/answered/reply.new_messages, steps: [83, 87, 90]}]
-    - [node_succeeded, chat#1/answered/reply, {commit: 91, messages: 92}]
+    - [pool_commit, chat#1/answered/reply, {key: chat#1/answered/reply.new_messages, steps: [83, 88, 91]}]
+    - [node_succeeded, chat#1/answered/reply, {commit: 92, messages: 93}]
     - [node_started, chat#1/answered/__end__]
-    - [pool_commit, chat#1/answered/__end__, {from: {chat#1/answered/__start__: 77, chat#1/answered/reply.new_messages: 92}, key: chat#1/answered}]
-    - [node_succeeded, chat#1/answered/__end__, {commit: 95}]
+    - [pool_commit, chat#1/answered/__end__, {from: {chat#1/answered/__start__: 77, chat#1/answered/reply.new_messages: 93}, key: chat#1/answered}]
+    - [node_succeeded, chat#1/answered/__end__, {commit: 96}]
     - [node_started, chat#1/__end__]
     - - pool_commit
       - chat#1/__end__
-      - from: {chat#1/compacted: 67, chat#1/heard: 72, chat#1/answered: 95}
+      - from: {chat#1/compacted: 67, chat#1/heard: 72, chat#1/answered: 96}
     - - node_succeeded
       - chat#1/__end__
-      - {commit: 98}
+      - {commit: 99}
     - [node_started, chat~2]
     - - pool_commit
       - chat~2
-      - from: {chat#1/__end__: 98}
+      - from: {chat#1/__end__: 99}
         key: chat#2/__start__
     - - node_expanded
       - chat~2
       - {prune_ids: [chat#1/__end__, chat#1/__start__, chat#1/answered, chat#1/compacted, chat#1/heard, chat#1/route, chat~2]}
     - [node_started, chat#2/__start__]
-    - [node_succeeded, chat#2/__start__, {commit: 101}]
+    - [node_succeeded, chat#2/__start__, {commit: 102}]
     - [node_started, chat#2/compacted]
-    - [pool_commit, chat#2/compacted, {from: {chat#2/__start__: 101}, key: chat#2/compacted/__start__}]
+    - [pool_commit, chat#2/compacted, {from: {chat#2/__start__: 102}, key: chat#2/compacted/__start__}]
     - [node_expanded, chat#2/compacted, {prune_ids: []}]
     - [node_started, chat#2/heard]
     - [node_waiting, chat#2/heard, {call_ids: [r1/chat#2/heard], waits: [{call_id: r1/chat#2/heard, inbox: owner_messages, mode: all, tool: take}]}]
     - [node_started, chat#2/compacted/__start__]
-    - [node_succeeded, chat#2/compacted/__start__, {commit: 106}]
+    - [node_succeeded, chat#2/compacted/__start__, {commit: 107}]
     - [node_started, chat#2/compacted/over]
     - [node_routed, chat#2/compacted/over, {handle: '#else'}]
     - [node_started, chat#2/compacted/__end__]
-    - [pool_commit, chat#2/compacted/__end__, {from: {chat#2/compacted/__start__: 106}, key: chat#2/compacted}]
-    - [node_succeeded, chat#2/compacted/__end__, {commit: 115}]
+    - [pool_commit, chat#2/compacted/__end__, {from: {chat#2/compacted/__start__: 107}, key: chat#2/compacted}]
+    - [node_succeeded, chat#2/compacted/__end__, {commit: 116}]
     - [run_waiting, null, {node_ids: [chat#2/heard]}]
     - [inbox_closed, null, {inbox: owner_messages}]
     - [node_woken, chat#2/heard]
     - [pool_commit, chat#2/heard, {closed: true, events: [], inbox: owner_messages}]
-    - [node_succeeded, chat#2/heard, {commit: 120}]
+    - [node_succeeded, chat#2/heard, {commit: 121}]
     - [node_started, chat#2/route]
     - [node_routed, chat#2/route, {handle: '#else'}]
     - [node_started, chat#2/__end__]
-    - [pool_commit, chat#2/__end__, {from: {chat#2/compacted: 115, chat#2/heard: 120}}]
-    - [node_succeeded, chat#2/__end__, {commit: 125}]
+    - [pool_commit, chat#2/__end__, {from: {chat#2/compacted: 116, chat#2/heard: 121}}]
+    - [node_succeeded, chat#2/__end__, {commit: 126}]
     - [node_started, chat~3]
-    - [pool_commit, chat~3, {from: {chat#2/__end__: 125}, key: chat}]
-    - [node_succeeded, chat~3, {commit: 128}]
+    - [pool_commit, chat~3, {from: {chat#2/__end__: 126}, key: chat}]
+    - [node_succeeded, chat~3, {commit: 129}]
     - [node_started, __end__]
     - - pool_commit
       - __end__
@@ -477,4 +478,4 @@ expect:
           summary: ''
     - - node_succeeded
       - __end__
-      - {commit: 131}
+      - {commit: 132}

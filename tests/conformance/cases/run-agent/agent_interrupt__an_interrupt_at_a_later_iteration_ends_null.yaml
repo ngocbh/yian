@@ -109,6 +109,13 @@ expect:
         request_sha256: b7d9caa4b04860d9400ab6dbcf24314a6f33bc70850cb5d4333791714d0c2ca6
         response_id: null
         usage: null
+  - - node_step
+    - chat
+    - n: 3
+      step:
+        calls: [0]
+        kind: calls_started
+        reply: 2
   - - pool_commit
     - __start__
     - {key: __start__.notes, value: too late}
@@ -118,26 +125,26 @@ expect:
       nodes: [chat]
   - - node_step
     - chat
-    - n: 3
+    - n: 4
       step: {call_id: call-1, is_error: false, kind: tool_result, output: found}
   - - node_step
     - chat
-    - n: 4
-      step: {by: 12, kind: interrupted}
+    - n: 5
+      step: {by: 13, kind: interrupted}
   - - pool_commit
     - chat
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [10, 13, 14]}
+    - {key: chat.new_messages, steps: [10, 14, 15]}
   - - node_succeeded
     - chat
-    - {commit: 15, messages: 16}
+    - {commit: 16, messages: 17}
   - [node_started, __end__]
   - - pool_commit
     - __end__
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 20}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -169,7 +176,7 @@ expect:
       tool_call_id: call-1
       n: 2
   - - InboxSent
-    - {inbox: notes, seq: 11}
+    - {inbox: notes, seq: 12}
   - - Interrupted
     - inbox: notes
       nodes: [chat]

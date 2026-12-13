@@ -254,13 +254,14 @@ function startTitle(file: string, draft: boolean, requester: string | null): str
 }
 
 /**
- * The resolved path of each CODE reference file of `flow` and the flows it uses, sorted: each
- * resolved in its flow's folder, as the CODE worker resolves it. The files those import aren't
- * among them.
+ * The resolved path of each file `flow` and the flows it uses run code from, sorted: a CODE
+ * reference's, resolved in its flow's folder as the CODE worker resolves it, and a tool module's.
+ * The files those import aren't among them.
  */
 function codeFiles(flow: ComposedFlow): string[] {
   const files = new Set<string>();
   for (const [, node] of staticNodes(flow)) {
+    for (const { path } of node.toolModules()) files.add(path);
     // Read kind-blind, as the run boundary reads a grant: only a CODE node has these fields.
     const code = node as { mode?: unknown; code?: unknown; baseDir?: unknown };
     if (node.kind !== "code" || code.mode !== "reference" || typeof code.code !== "string") continue;
@@ -272,8 +273,8 @@ function codeFiles(flow: ComposedFlow): string[] {
 
 /**
  * The sha256 of everything that runs when `flow` starts: its flow files (`text`, the root's, and
- * each file it was loaded from), the bytes of each of its CODE reference `files` (or why one
- * can't be read), and `can`, what the approval card says it can do.
+ * each file it was loaded from), the bytes of each of its code `files` (or why one can't be read),
+ * and `can`, what the approval card says it can do.
  */
 function startDigest(flow: ComposedFlow, text: string, files: readonly string[], can: readonly string[]): string {
   const hash = createHash("sha256").update(text).update("\0");
@@ -297,8 +298,8 @@ function startDigest(flow: ComposedFlow, text: string, files: readonly string[],
 /**
  * What the flow `flow` can do, over its own nodes and the flows it uses: the node kinds, the
  * tools its TOOL nodes call, the tools its agents are granted, which of the chat's MCP `servers`
- * they reach, the skills its agents are granted, and whether it runs code, with the files its CODE
- * references import (`files`, as shown); one line each, for the approval card.
+ * they reach, the skills its agents are granted, and whether it runs code, with the `files` it runs
+ * it from (`codeFiles`, as shown); one line each, for the approval card.
  */
 function capabilities(flow: ComposedFlow, files: readonly string[], servers: readonly string[]): string[] {
   const kinds = new Set<string>();
@@ -306,7 +307,9 @@ function capabilities(flow: ComposedFlow, files: readonly string[], servers: rea
   const granted = new Set<string>();
   // The tools and tool groups the nodes name: a server by its key, or all of them by the set's.
   const wanted = new Set<string>();
+  let modules = false;
   for (const [, node] of staticNodes(flow)) {
+    modules ||= node.toolModules().length > 0;
     // Every flow has its start and end; they do nothing to approve.
     if (node.kind !== "start" && node.kind !== "end") kinds.add(node.kind);
     const call = node.hostToolCall();
@@ -332,12 +335,21 @@ function capabilities(flow: ComposedFlow, files: readonly string[], servers: rea
     lines.push(`MCP servers it can reach: ${listed(new Set(reached))} (their calls aren't approved one by one)`);
   }
   if (skills.size > 0) lines.push(`skills its agents get: ${listed(skills)}`);
-  if (kinds.has("code")) {
+  const code = [...(kinds.has("code") ? ["CODE nodes"] : []), ...(modules ? ["tool modules"] : [])];
+  if (code.length > 0) {
     const named = files.length > 0 ? `; files: ${files.join(", ")}` : "";
-    lines.push(`runs code on this machine (CODE nodes${named})`);
+    lines.push(`runs code on this machine (${code.join(" and ")}${named})`);
     lines.push("an approval for this chat doesn't cover changes to the files the code imports");
   }
   return lines;
+}
+
+/**
+ * `text`, a line of the card, kept to one line: each control character in it, or other that ends a
+ * line, as its code point (`\u{a}`). A flow's names can hold one, and could forge a line otherwise.
+ */
+function oneLine(text: string): string {
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, (char) => `\\u{${char.charCodeAt(0).toString(16)}}`);
 }
 
 /**
@@ -408,15 +420,15 @@ function chatStart(
       if (approved.get(real) === digest) return null;
       // A draft is on no disk for the user to read, so the card shows all of it.
       const answer = await host.approve({
-        title: startTitle(file, draft, requester),
+        title: oneLine(startTitle(file, draft, requester)),
         body: [
           `Starts ${draft ? "the draft " : ""}${file} in the background.`,
           `inputs: ${cutStatusText(JSON.stringify(inputs))}`,
           ...can,
           ...memoryLine(marked),
-        ].join("\n"),
+        ].map(oneLine).join("\n"),
         diff: draft
-          ? unifiedDiff("", text, { oldLabel: "/dev/null", newLabel: `${file} (draft)` })
+          ? unifiedDiff("", text, { oldLabel: "/dev/null", newLabel: oneLine(`${file} (draft)`) })
           : null,
         choices: START_CHOICES,
         signal,

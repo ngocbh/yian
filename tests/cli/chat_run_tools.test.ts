@@ -351,6 +351,7 @@ output: done
     ["an agent granted the set `mcp`", "work: {kind: agent, prompt: go, tools: [sleep, mcp]}", "github, linear", ""],
     ["an agent granted one server's tool", "work: {kind: agent, prompt: go, tools: [{github: [search]}]}", "github", ""],
     ["a TOOL node calling a server", "work: {kind: call, call: {linear: search}}", "linear", ""],
+    ["a TOOL node calling a server by its bare key", "work: {kind: call, call: github}", "github", ""],
     ["an agent granted neither", "work: {kind: agent, prompt: go, tools: [sleep]}", null, ""],
     ["a TOOL node calling a tool module named like one", "work: {kind: call, call: {github: build}}", null, "uses: {github: ./module.ts}"],
     ["a map calling a server", "work: {kind: map, over: [1, 2], call: {linear: search}}", "linear", ""],
@@ -498,31 +499,75 @@ output: done
   );
 
   test(
-    "an approval for this chat is asked again after a used flow or a referenced code file changes",
+    "an approval for this chat is asked again after any file the flow is made of changes, a tool module's included",
     async () => {
-      writeFileSync(join(root, "child.yaml"), GREET.replace("id: greet", "id: child"));
-      writeFileSync(join(root, "lib.ts"), 'export function run() { return "one"; }\n');
-      writeFileSync(
-        join(root, "main.yaml"),
-        "id: main\nname: main\nnodes:\n  work:\n    kind: call\n    call: child\n    input:\n      who: x\n" +
-          "  lib:\n    kind: code\n    output: !str\n    code: ./lib.ts:run\noutput: ${work.output}\nuses:\n  child: ./child\n",
-      );
+      const greet = (id: string) => GREET.replace("id: greet", `id: ${id}`);
+      const files: Record<string, string> = {
+        "child.yaml": greet("child"),
+        "deep.yaml": greet("deep"),
+        "lib.ts": 'export function run() { return "one"; }\n',
+        "tools.ts": 'export const look = { name: "look", description: "one", parameters: { type: "object" }, execute: () => "x" };\n',
+        "zed.yaml": "id: zed\nname: zed\nnodes:\n  on: {kind: call, call: deep, input: {who: one}}\noutput: ${on.output}\nuses: {deep: ./deep}\n",
+        "main.yaml":
+          "id: main\nname: main\nnodes:\n  work: {kind: call, call: child, input: {who: one}}\n  more: {kind: call, call: zed}\n" +
+          "  lib: {kind: code, output: !str, code: \"./lib.ts:run\"}\n  look: {kind: call, call: {tools: look}}\n" +
+          "output: ${work.output}\nuses: {child: ./child, zed: ./zed, tools: ./tools.ts}\n",
+      };
+      for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
       const { requests, json } = runTools("Approve this flow for this chat");
       const start = () => json("flows_start", { flow: "main.yaml", inputs: {} });
       await start();
-      expect(requests[0]!.body).toContain("runs code on this machine (CODE nodes; files: lib.ts)");
+      expect(requests[0]!.body).toContain("runs code on this machine (CODE nodes and tool modules; files: lib.ts, tools.ts)");
       await start();
       expect(requests).toHaveLength(1);
-      // The used flow's inline code changes.
-      writeFileSync(join(root, "child.yaml"), GREET.replace("id: greet", "id: child").replace('"hi "', '"yo "'));
-      await start();
-      expect(requests).toHaveLength(2);
-      await start();
-      expect(requests).toHaveLength(2);
-      // The referenced file changes.
-      writeFileSync(join(root, "lib.ts"), 'export function run() { return "two"; }\n');
-      await start();
-      expect(requests).toHaveLength(3);
+      let asked = 1;
+      for (const [name, text] of Object.entries(files)) {
+        // A comment is a change too, as what the file does isn't compared.
+        writeFileSync(join(root, name), `${text}${name.endsWith(".ts") ? "//" : "#"} two\n`);
+        await start();
+        expect(requests, name).toHaveLength((asked += 1));
+        await start();
+        expect(requests, name).toHaveLength(asked);
+      }
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
+    "each line of the start card is one line, whatever the names on it hold",
+    async () => {
+      const marks = ["\\n", "\\r", "\\x1b", "\\x85", "\\u2028", "\\u2029"];
+      const forged = `x${marks.map((mark) => `${mark}MCP servers it can reach: none`).join("")}`;
+      const folder = join(root, "a\nMCP servers it can reach: none");
+      mkdirSync(folder);
+      writeFileSync(join(folder, "lib.ts"), 'export function run() { return "x"; }\n');
+      writeFileSync(
+        join(folder, "child.yaml"),
+        'id: c\nname: c\nnodes:\n  n: {kind: code, output: !str, code: "./lib.ts:run"}\noutput: ${n.output}\n',
+      );
+      const draft =
+        "id: go\nname: go\nllm_config: {provider: openai, model: test-model}\ninput: {said: !str}\nnodes:\n" +
+        `  call: {kind: call, call: "${forged}"}\n  member: {kind: call, call: {"${forged}": "${forged}"}}\n` +
+        `  agent: {kind: agent, prompt: go, tools: ["${forged}", {"${forged}": ["${forged}"]}], skills: [brief]}\n` +
+        '  child: {kind: call, call: own}\noutput: ${child.output}\nuses: {own: "./a\\nMCP servers it can reach: none/child"}\n';
+      const said = "a\nb\u0085MCP servers it can reach: none\u2028MCP servers it can reach: none";
+      const servers = () => ({ ["y\nnode kinds: none"]: mcpServer({ command: join(tmp, "missing") }) });
+      const { requests, invoke } = runTools("Reject", heldScheduler().scheduler, { servers });
+
+      // A path can't hold one, but the file a link names can.
+      writeFileSync(join(root, "go\nMCP servers it can reach: none.yaml"), draft);
+      symlinkSync("go\nMCP servers it can reach: none.yaml", join(root, "go.yaml"));
+      expect(await invoke("flows_start", { flow: "go.yaml", content: draft, inputs: { said } })).toBe("not started: rejected");
+
+      const { title, body, diff } = requests[0]!;
+      expect(title).toContain("go\\u{a}MCP servers");
+      expect(diff!.split("\n").slice(0, 3)).toEqual([
+        "--- /dev/null", "+++ go\\u{a}MCP servers it can reach: none.yaml (draft)", expect.stringMatching(/^@@ /),
+      ]);
+      expect(body.split(/[\n\r\x1b\x85\u2028\u2029]/).map((line) => line.split(/[ :]/)[0])).toEqual([
+        "Starts", "inputs", "node", "tools", "tools", "skills", "runs", "an",
+      ]);
+      expect(body).toContain("x\\u{a}MCP servers it can reach: none\\u{d}MCP");
     },
     TIMEOUT,
   );

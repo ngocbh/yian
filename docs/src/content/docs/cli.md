@@ -693,7 +693,8 @@ A name is 1 to 32 lowercase letters, digits and hyphens.
 | `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)) |
 | `--json` | | Print one document, or JSON lines with `--login device` |
 
-- No flag takes a key or a header's value: they come from a variable or a hidden prompt.
+- No flag takes a key or a header's value: they come from a variable or a hidden prompt. An endpoint or
+  a `--header` that contains the key is refused, as run logs show both.
 - The model is checked before anything is saved: the endpoint lists it, or it answers one short
   prompt. Until then the login is in a private folder beside the saved file, which is removed even
   when the check fails or is stopped. If the process is killed, a sign-in an hour later removes it,

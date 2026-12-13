@@ -3134,6 +3134,18 @@ describe("auth provider setup", () => {
     expect(c.store.get("vllm")?.headerNames).toEqual(["X-G"]);
   });
 
+  test("the key itself in the endpoint or a header's name is refused, and never shown", async () => {
+    const c = checks();
+    Object.assign(c.env, { ANTHROPIC_API_KEY: "sk-pasted-key", GW_TOKEN: "g" });
+    const header = await runAuth(c, "anthropic", { header: ["sk-pasted-key=GW_TOKEN"], model: "m1" });
+    expect(header).toMatchObject({ code: 1, out: "", err: expect.stringMatching(/^A --header contains the API key/) });
+    c.env["ANTHROPIC_BASE_URL"] = "https://gw.example/sk-pasted-key";
+    const endpoint = await runAuth(c, "anthropic", { model: "m1" });
+    expect(endpoint).toMatchObject({ code: 1, out: "", err: expect.stringMatching(/^The endpoint contains the API key/) });
+    expect(header.output + endpoint.output).not.toContain("sk-pasted-key");
+    expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
+  });
+
   // Listing failure text is scrubbed of header values.
   test("the listing failure text is scrubbed of header values", async () => {
     const c = checks();
@@ -3741,6 +3753,44 @@ describe("connection add", () => {
         rmSync(join(tmp, "auth"), { recursive: true });
       }
     }
+  });
+
+  const IN_ENDPOINT = "The endpoint contains the API key, which run logs would show; leave the key out of it\n";
+  const IN_HEADER =
+    "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
+    "prompt or in a variable\n";
+  test.each<[string, string[], Record<string, string>, string]>([
+    ["--endpoint", ["xai", "--endpoint", `https://gw.example/${PASTED}/v1`], {}, IN_ENDPOINT],
+    ["--endpoint's host", ["xai", "--endpoint", `https://${PASTED}.gw.example/v1`], {}, IN_ENDPOINT],
+    ["openai's --endpoint", ["openai", "--method", "api_key", "--endpoint", `https://gw.example/${PASTED}`], {}, IN_ENDPOINT],
+    ["azure's --endpoint", ["azure", "--endpoint", `https://r.example/x${PASTED}`], { OPENAI_API_VERSION: "v" }, IN_ENDPOINT],
+    ["the endpoint's variable", ["anthropic"], { ANTHROPIC_BASE_URL: `https://gw.example/${PASTED}` }, IN_ENDPOINT],
+    ["openai's endpoint variable", ["openai", "--method", "api_key"], { OPENAI_BASE_URL: `https://gw.example/${PASTED}` }, IN_ENDPOINT],
+    ["a header's name", ["openai", "--method", "api_key", "--header", `${PASTED}=GATEWAY`], { GATEWAY: "g" }, IN_HEADER],
+    ["a name to prompt for", ["xai", "--header", "X-A=GATEWAY", "--header", `x-${PASTED}`], { GATEWAY: "g" }, IN_HEADER],
+    ["a header's variable", ["xai", "--header", `X-A=${PASTED}`], { [PASTED]: "g" }, IN_HEADER],
+  ])("the key itself in %s is refused before anything is sent, and never shown", async (_, argv, env, message) => {
+    const model = argv[0] === "openai" ? "gpt-test" : "m1";
+    for (const prompted of [false, true]) {
+      for (const also of [[], ["--json"]]) {
+        const c = adding({ ...env, ...(prompted ? {} : { KEY: PASTED }) });
+        const { terminal } = fakeTerminal(prompted ? [PASTED] : []);
+        const key = prompted ? [] : ["--api-key-env", "KEY"];
+        const { code, out, err } = await c.add([...argv, ...key, "--model", model, ...also], { terminal });
+        expect([code, also.length > 0 ? `${JSON.parse(out).error.message}\n` : err]).toEqual([1, message]);
+        expect(out + err).not.toContain(PASTED);
+        expect([c.fake.listings, c.service.calls, c.chat.built]).toEqual([[], [], []]);
+        expect([existsSync(c.path), loginFolders(c.path)]).toEqual([false, []]);
+        rmSync(join(tmp, "auth"), { recursive: true });
+      }
+    }
+  });
+
+  test("another key than the one in the endpoint is none of this check's", async () => {
+    const c = adding({ KEY: "private-key" });
+    c.fake.models = ["m1"];
+    const result = await c.add(["xai", "--endpoint", `https://gw.example/${PASTED}/v1`, "--api-key-env", "KEY", "--model", "m1"]);
+    expect(result).toMatchObject({ code: 0, err: "" });
   });
 
   test.each<[string, string[], Record<string, string>, string]>([

@@ -404,6 +404,22 @@ async function headers(
   return asAuthError("Invalid --header: ", () => validateHeaders(values, provider));
 }
 
+/**
+ * Throw if `endpoint` or a `--header` option of `specs` contains `key`, pasted there by mistake: run logs
+ * hold a connection's endpoint and its headers' names. Messages never say where in the text.
+ */
+function checkKeyApart(key: string, endpoint: string, specs: readonly string[]): void {
+  if (endpoint.includes(key)) {
+    throw new AuthError("The endpoint contains the API key, which run logs would show; leave the key out of it");
+  }
+  if (specs.some((spec) => spec.includes(key))) {
+    throw new AuthError(
+      "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
+        "prompt or in a variable",
+    );
+  }
+}
+
 /** Start a program that opens a URL; `spawn` by default. */
 type Launch = (
   command: string,
@@ -723,6 +739,7 @@ async function openaiLogin(
     endpoint = signInEndpoint("openai", true, ctx.io.env, options.endpoint);
     // A required key is never null.
     const key = (await apiKey("openai", [options.apiKeyEnv ?? "OPENAI_API_KEY"], ctx))!;
+    checkKeyApart(key, endpoint, options.header);
     const values = await headers(sources, "openai", ctx);
     const apiCredentials = new ApiKeyCredentials(key, values);
     credentials = apiCredentials;
@@ -907,6 +924,7 @@ async function providerLogin(
     key = await apiKey(provider, variables, ctx, { optional });
   }
   endpoint = signInEndpoint(provider, key !== null, ctx.io.env, endpoint);
+  if (key !== null) checkKeyApart(key, endpoint, options.header);
   const values = await headers(sources, provider, ctx);
   let models: readonly string[] | null = null;
   if (provider === "azure") {

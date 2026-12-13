@@ -63,7 +63,7 @@ pass.
 Every case runs in a new temporary directory, the *case directory*:
 
 - `flow` is written to `flow.yaml`, and each `files` entry to
-  its relative path with mode 0600; `fixtures/` is a copy of `tests/conformance/fixtures/`. The case
+  its relative path, without `..`, with mode 0600; `fixtures/` is a copy of `tests/conformance/fixtures/`. The case
   directory, and every directory the runner makes for `files`, is 0700 (yian's auth store refuses
   anything others can read; its own checks are pinned by unit tests, not by cases). A CODE
   reference resolves relative to the file that holds it, so `flow.yaml`, or a
@@ -75,13 +75,14 @@ Every case runs in a new temporary directory, the *case directory*:
 - yian's own variables come only from `env` (every kind but `cli`, below): every `YIAN_*`
   variable and every variable whose name ends in `_API_KEY`, `_BASE_URL`, `_ENDPOINT` or
   `_API_VERSION` is unset first, and `YIAN_AUTH_FILE` names a file in the case directory that
-  doesn't exist, unless `env` sets them. Values in `env` are text.
+  doesn't exist, unless `env` sets them. Values in `env` are text. A `run` or `resume` case can't set
+  `YIAN_AUTH_FILE`: its saved connections are `host.connections`'.
 - **Values keep their kinds.** A runner hands case values to yian as yian values
   with the kinds the case file gives them: `inputs`, stub tool results, human answers,
   `value`, `values` and `item`. yian takes `inputs`, a tool result and an answer through host
   intake, as it takes any host's, so a whole float reaches it as an int: `2.0` is the int `2`
   (`2.5` stays a float).
-- **Secrets** are written as `<key:N>` (N a number) in `run`, `env`, `host`, `stdin` and
+- **Secrets** are written as `<key:N>` (N a number) in `run`, `env`, `host`, `resume`, `stdin` and
   `http`. The runner replaces each with the text `sk-conformance-N` and fails the case
   if one appears in the trace, events, stream, tool calls, output, the raised error's message,
   stdout, stderr or a run log file.
@@ -155,6 +156,10 @@ The resume binds each `host.memory` input to a new instance on the same folder, 
 `resume.memory` says, by input: `null` binds nothing, and `{id: <identity>}` binds a memory of that
 identity and the entry's type (a FileMemory for an input with no entry) in a folder of its own,
 made before the resume.
+
+`resume.connections`, in the form of `host.connections`, which it needs, saves these connections
+in place of those ones before the resume (`{}`: none is left). A connection that keeps its `id` is
+the same one, whatever its name or key; another `id` under the same name is a connection added again.
 
 ### `expr`
 
@@ -450,6 +455,14 @@ A case can't hold code, so its host is declared under `host`.
   the same folders, as a host restarted between them would. The run's log, output, events and
   errors must never hold a memory's folder, as given or with symlinks resolved; the runner fails
   the case if one does.
+- **`connections`**: the host's saved connections, `{<name>: {id: <int>, provider, model, key,
+  headers: {<name>: <text>}, endpoint, organization, project, default: true}}` (`id`, from 1,
+  `provider` and `model` required; `headers` needs `key`, and `key` and each header are `<key:N>`).
+  They are saved in the case directory,
+  in order, as `yian connection add` saves them, so the first one is the default unless another says
+  `default: true`, and the run's model access, and the resume's, has that store. A connection's
+  recorded id is `c_` and `id` in 32 digits. A model is then built as yian builds it, which reads
+  its connection, before the script replaces it. Without `connections` nothing is saved.
 - **`crash_after_record`**: `resume` cases only (above).
 
 `expect.gate_calls` lists the hook's checks in order, each `{tool, call_id, node, source,

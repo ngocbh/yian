@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -42,10 +43,12 @@ import {
   trace,
 } from "./runner.ts";
 import type { Case, CaseContext, Kind, KindRunner } from "./runner.ts";
+import { besideDecoys } from "../helpers/decoy_store.ts";
 import { lintSchema, loadSchema, validate } from "../helpers/schema.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { current, forget, read, reload } from "../../src/defaults.ts";
 import { Failure } from "../../src/diagnostics.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import {
   decodeRecord,
   encodeRecord,
@@ -61,6 +64,7 @@ import {
   RunCancelledRecord,
   RunFailedRecord,
   RunLogSchemaError,
+  type RunStartedRecord,
   RunWaitingRecord,
   SCHEMA_VERSION,
 } from "../../src/runtime/log.ts";
@@ -210,6 +214,9 @@ describe("checkCase", () => {
     [`${LOAD}env: 1`, "`env` must be a mapping"],
     [`${LOAD}env: {A: 1}`, "`env` values must be text"],
     [`${LOAD}files: {a: 1}`, "`files` values must be text"],
+    [`${LOAD}files: {../a.yaml: x}`, "`files`: `../a.yaml` must be a relative path without `..`"],
+    [`${RUN}files: {lib/../../a.yaml: x}`, "`files`: `lib/../../a.yaml` must be a relative path without `..`"],
+    [`${RUN}files: {/a.yaml: x}`, "`files`: `/a.yaml` must be a relative path without `..`"],
     ["kind: load\nflow: 1\nexpect: {load: ok}", "`flow` must be text"],
     ["kind: fingerprint\nflow: x\nother: 1\nexpect: {fingerprint: same}", "`other` must be text"],
     [`${CLI}stdin: 1`, "`stdin` must be text"],
@@ -2565,3 +2572,135 @@ describe("background calls in golden logs and the trace", () => {
   });
 });
 
+
+describe("`host.connections` and `resume.connections`", () => {
+  const made: string[] = [];
+  afterEach(() => {
+    for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  const WORK = "{id: 1, provider: openai, model: gpt-5.5, key: <key:1>}";
+  const HOME = "{id: 2, provider: anthropic, model: claude-opus-4-8, key: <key:2>, default: true}";
+
+  /**
+   * A case of one AGENT `chat` that names no provider or model and replies `reply` (null: makes no
+   * call), on the saved connections `connections`, with `more` after its `host`'s other keys.
+   */
+  const caseText = (connections: string, more: string, kind = "run", reply: string | null = "done") =>
+    `kind: ${kind}\nflow: |\n  id: f\n  name: f\n  nodes:\n    chat: {kind: agent, prompt: Go.}\n  output: \${chat.output}\n` +
+    "run: {run_id: r1, num_workers: 0}\n" +
+    `host:\n  connections: ${connections}\n` +
+    (reply === null ? "" : `  models: {chat: {agent: [{reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ${reply}}]}}]}}\n`) + more;
+  const DONE = "expect: {output: {status: succeeded, output: done}}\n";
+  /** The resume of a run cut as `chat` started, on the connections `connections`. */
+  const resumed = (connections: string, expected = DONE, reply: string | null = "done") =>
+    caseText(`{work: ${WORK}}`, `  crash_after_record: 7\nresume: {connections: ${connections}}\n${expected}`, "resume", reply);
+  const FAULT = "expect: {raises: {class: ConnectionFault, message: x}}\n";
+
+  /** Run the case `text` beside stores it must not reach; return its folder. */
+  async function runCase(text: string): Promise<string> {
+    const case_ = prepare(checkCase(readCase(text)));
+    return besideDecoys({}, async () => {
+      const { HOME, YIAN_AUTH_FILE, PATH } = process.env;
+      const ctx = setUp(case_, join(tmpdir(), "none"), { HOME, YIAN_AUTH_FILE, PATH });
+      made.push(ctx.dir);
+      await RUNNERS[case_["kind"] as Kind]!(case_, ctx);
+      return ctx.dir;
+    });
+  }
+
+  test("a run is on the case's default connection, saved in the case's folder", async () => {
+    const dir = await runCase(caseText(`{work: ${WORK}, home: ${HOME}}`, DONE));
+    const path = join(dir, "auth.json");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const { connections, default: named, providerDefaults } = new ConnectionStore(path).read();
+    expect(connections.map(({ name, id }) => [name, id])).toEqual([
+      ["home", "c_00000000000000000000000000000002"],
+      ["work", "c_00000000000000000000000000000001"],
+    ]);
+    expect([named, { ...providerDefaults }]).toEqual(["home", { openai: "work", anthropic: "home" }]);
+    const started = readRunLog(join(dir, "run.jsonl"))[0]!.record as RunStartedRecord;
+    expect(started.effectiveLlmByStaticPath["chat"]).toMatchObject({
+      provider: "anthropic", model: "claude-opus-4-8",
+      _connection: { source: "store", credential_id: "c_00000000000000000000000000000002", store_path: path },
+    });
+  });
+
+  test("an entry sets everything a connection holds but its secret's owner", async () => {
+    const entry = "{id: 12, provider: openai, model: gpt-5.5, key: <key:1>, headers: {X-Team: <key:2>}, " +
+      "endpoint: \"https://api.example.com/v1\", organization: org-1, project: proj-1}";
+    const local = "{id: 13, provider: ollama, model: qwen3}";
+    const dir = await runCase(caseText(`{work: ${entry}, local: ${local}}`, DONE));
+    expect(new ConnectionStore(join(dir, "auth.json")).list()).toEqual([
+      expect.objectContaining({ name: "local", id: "c_00000000000000000000000000000013", provider: "ollama", method: "none" }),
+      expect.objectContaining({
+        name: "work", id: "c_00000000000000000000000000000012", method: "api_key", endpoint: "https://api.example.com/v1",
+        organization: "org-1", project: "proj-1", headerNames: ["X-Team"],
+      }),
+    ]);
+  });
+
+  test("without saved connections a run reads the environment, never the account's", async () => {
+    const nothing = "Agent 'chat' has no provider or model";
+    await expect(runCase(caseText("{}", DONE))).rejects.toThrow(nothing);
+    await expect(runCase(caseText("{}", DONE).replace("  connections: {}\n", ""))).rejects.toThrow(nothing);
+  });
+
+  test("a resume finds the connections `resume.connections` gives, or the same ones", async () => {
+    await runCase(resumed("{}").replace("resume: {connections: {}}\n", ""));
+    // A key's rotation and a new name keep the connection.
+    await runCase(resumed("{other: {id: 1, provider: openai, model: gpt-5.5, key: <key:3>}}"));
+    const gone = "The saved openai connection this run uses is gone";
+    await expect(runCase(resumed("{}", FAULT, null))).rejects.toThrow(gone);
+    const another = "{openai: {id: 2, provider: openai, model: gpt-5.5, key: <key:1>}}";
+    await expect(runCase(resumed(another, FAULT, null))).rejects.toThrow("The saved openai connection this run uses changed");
+  });
+
+  test("a key of either in the log fails the case", async () => {
+    // The flow's own text, which holds no key as far as the runner knows.
+    const told = (text: string, key: string) => text.replace("${chat.output}", key);
+    await expect(runCase(told(caseText(`{work: ${WORK}}`, DONE), "sk-conformance-1"))).rejects.toThrow(
+      "secret sk-conformance-1 appears in the run log",
+    );
+    const rotated = resumed("{work: {id: 1, provider: openai, model: gpt-5.5, key: <key:3>}}");
+    await expect(runCase(told(rotated, "sk-conformance-3"))).rejects.toThrow("secret sk-conformance-3 appears in the run log");
+  });
+
+  test.each([
+    ["{work: {provider: openai, model: m}}", "`host.connections.work.id` is required"],
+    ["{work: {id: 1, model: m}}", "`host.connections.work.provider` is required"],
+    ["{work: {id: 1, provider: openai}}", "`host.connections.work.model` is required"],
+    ["{work: {id: 0, provider: openai, model: m}}", "`host.connections.work.id` must be an int from 1"],
+    ["{work: {id: 1, provider: openai, model: m}, home: {id: 1, provider: xai, model: m}}", "`host.connections.home.id` is another connection's"],
+    ["{work: {id: 1, provider: openai, model: m, api_key: k}}", "unknown key `host.connections.work.api_key`"],
+    ["{work: {id: 1, provider: openai, model: m, headers: {A: b}}}", "`host.connections.work.headers` needs a `key`"],
+    ["{work: {id: 1, provider: openai, model: 3}}", "`host.connections.work.model` must be text"],
+    ["{work: {id: 1, provider: openai, model: m, key: sk-1}}", "`host.connections.work.key` must be `<key:N>`"],
+    ["{work: {id: 1, provider: openai, model: m, key: \"<key:1> \"}}", "`host.connections.work.key` must be `<key:N>`"],
+    ["{work: {id: 1, provider: openai, model: m, key: <key:1>, headers: {A: <key:2>, B: b}}}", "`host.connections.work.headers` values must be `<key:N>`"],
+    ["{work: {id: 1, provider: openai, model: m, default: yes}}", "`host.connections.work.default` must be true or false"],
+    ["[work]", "`host.connections` must be a mapping"],
+  ])("`host.connections: %s` is refused", (connections, message) => {
+    expect(() => checkCase(readCase(caseText(connections, DONE)))).toThrow(message);
+  });
+
+  test("`resume.connections` replaces `host.connections`, so it needs them", () => {
+    const text = resumed("{work: {id: 1}}");
+    expect(() => checkCase(readCase(text))).toThrow("`resume.connections.work.provider` is required");
+    const shown = resumed("{work: {id: 1, provider: openai, model: m, key: sk-1}}");
+    expect(() => checkCase(readCase(shown))).toThrow("`resume.connections.work.key` must be `<key:N>`");
+    const alone = resumed("{}").replace(/ {2}connections: .*\n/, "");
+    expect(() => checkCase(readCase(alone))).toThrow("`resume.connections` needs `host.connections`");
+  });
+
+  test("a run or resume case doesn't say where its store is", () => {
+    for (const path of ["", "auth.json", "/home/ada/.config/yian/auth.json"]) {
+      for (const text of [caseText(`{work: ${WORK}}`, DONE), resumed("{}")]) {
+        expect(() => checkCase(readCase(text))).not.toThrow();
+        expect(() => checkCase(readCase(`${text}env: {YIAN_AUTH_FILE: "${path}"}\n`))).toThrow(
+          "`env.YIAN_AUTH_FILE`: a `run` or `resume` case's store is in its own folder",
+        );
+      }
+    }
+  });
+});

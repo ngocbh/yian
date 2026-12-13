@@ -80,7 +80,8 @@ import { type Author, MemoryBase, type MemoryContract, type MemorySession } from
 import { FileMemory } from "../../src/memory/file.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
 import { checkModelConfig, resolveModelConfig } from "../../src/llm_clients/connection.ts";
-import type { ModelAccess } from "../../src/llm_clients/factory.ts";
+import { ApiKeyCredentials, type ConnectionFields, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { defaultModelAccess, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import {
   constructorNames,
   evalExpr,
@@ -244,11 +245,12 @@ const ALL_EXPECT_KEYS: ReadonlySet<string> = new Set(
 const RUN_KEYS: ReadonlySet<string> = new Set([
   "run_id", "num_workers", "llm_config", "context",
 ]);
-const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate"]);
+const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate", "connections"]);
 // Host keys the format reserves and this runner doesn't support yet.
 const RESERVED_HOST_KEYS: readonly string[] = ["skills"];
 const HOST_KEYS: ReadonlySet<string> = new Set([
   "tools", "human", "jitter", "models", "stop", "sends", "memory", "gate", "resumable_tools", "background",
+  "connections",
   ...RESERVED_HOST_KEYS,
 ]);
 const RESUME_HOST_KEYS: ReadonlySet<string> = new Set([...HOST_KEYS, "crash_after_record"]);
@@ -268,7 +270,7 @@ const TEXT_KEYS: ReadonlySet<string> = new Set([
   "flow", "other", "files", "stdin", "read", "http",
 ]);
 const SECRET_KEYS: ReadonlySet<string> = new Set([
-  "run", "env", "host", "stdin", "http",
+  "run", "env", "host", "resume", "stdin", "http",
 ]);
 const SECRET = /<key:([0-9]+)>/g;
 const ENV_SUFFIXES: readonly string[] = ["_API_KEY", "_BASE_URL", "_ENDPOINT", "_API_VERSION"];
@@ -907,6 +909,7 @@ function checkHost(value: Value | undefined, kind: Kind): void {
   checkStop(get(host, "stop", {}));
   checkSends(get(host, "sends", []), kind);
   checkGate(get(host, "gate", {}));
+  checkConnections("host.connections", get(host, "connections", {}));
   const resumable = get(host, "resumable_tools", []);
   if (!Array.isArray(resumable) || resumable.some((name) => typeof name !== "string")) {
     throw new Error("`host.resumable_tools` must be a list of tool names");
@@ -927,6 +930,36 @@ function checkHost(value: Value | undefined, kind: Kind): void {
     )
   ) {
     throw new Error("`host.jitter` must be a list of numbers in [0, 1)");
+  }
+}
+
+/** The text fields of a saved connection in a case; only the first two are required. */
+const CONNECTION_TEXT: readonly string[] = ["provider", "model", "key", "endpoint", "organization", "project"];
+
+/** Throw unless `value`, at `where`, is `host.connections` or `resume.connections`: names to connections. */
+function checkConnections(where: string, value: Value | undefined): void {
+  const ids = new Set<Value>();
+  for (const [name, entry] of Object.entries(mapping(where, value))) {
+    const at = `${where}.${name}`;
+    const connection = keys(at, entry, new Set(["id", ...CONNECTION_TEXT, "headers", "default"]), {
+      required: ["id", "provider", "model"],
+    });
+    const id = connection["id"]!;
+    if (typeof id !== "bigint" || id < 1n) throw new Error(`\`${at}.id\` must be an int from 1`);
+    if (ids.has(id)) throw new Error(`\`${at}.id\` is another connection's`);
+    ids.add(id);
+    for (const key of CONNECTION_TEXT) {
+      if (typeof get(connection, key, "") !== "string") throw new Error(`\`${at}.${key}\` must be text`);
+    }
+    const headers = mapping(`${at}.headers`, get(connection, "headers", {}));
+    if (Object.hasOwn(connection, "headers") && !Object.hasOwn(connection, "key")) {
+      throw new Error(`\`${at}.headers\` needs a \`key\``);
+    }
+    // Any other text is a secret that no check looks for in what the run writes.
+    const isSecret = (text: Value) => typeof text === "string" && /^<key:[0-9]+>$/.test(text);
+    if (Object.hasOwn(connection, "key") && !isSecret(connection["key"]!)) throw new Error(`\`${at}.key\` must be \`<key:N>\``);
+    if (!Object.values(headers).every(isSecret)) throw new Error(`\`${at}.headers\` values must be \`<key:N>\``);
+    if (typeof get(connection, "default", false) !== "boolean") throw new Error(`\`${at}.default\` must be true or false`);
   }
 }
 
@@ -1068,11 +1101,10 @@ export function checkCase(case_: Case): Case {
   if (!Array.isArray(args) || args.some((item) => typeof item !== "string")) {
     throw new Error("`args` must be a list of text");
   }
-  for (const key of ["env", "files"]) {
-    if (Object.values(mapping(key, get(case_, key, {}))).some((text) => typeof text !== "string")) {
-      throw new Error(`\`${key}\` values must be text`);
-    }
+  if (Object.values(mapping("env", get(case_, "env", {}))).some((text) => typeof text !== "string")) {
+    throw new Error("`env` values must be text");
   }
+  checkFiles("files", get(case_, "files", {}));
   for (const key of TEXT_KEYS) {
     if (["files", "http"].includes(key)) continue;
     if (typeof get(case_, key, "") !== "string") {
@@ -1107,6 +1139,17 @@ export function checkCase(case_: Case): Case {
   }
   if (Object.hasOwn(case_, "host")) checkHost(case_["host"], kind);
   checkMemoryUse(case_, expect);
+  if ((kind === "run" || kind === "resume") && Object.hasOwn(get(case_, "env", {}) as Case, "YIAN_AUTH_FILE")) {
+    // Any other path could be a real login's.
+    throw new Error("`env.YIAN_AUTH_FILE`: a `run` or `resume` case's store is in its own folder (`host.connections`)");
+  }
+  const resumed = get(case_, "resume", {}) as Case;
+  if (Object.hasOwn(resumed, "connections")) {
+    checkConnections("resume.connections", resumed["connections"]);
+    if (!Object.hasOwn(get(case_, "host", {}) as Case, "connections")) {
+      throw new Error("`resume.connections` needs `host.connections`, which it replaces");
+    }
+  }
   // Both were checked as mappings above when present.
   const run = get(case_, "run", {}) as Case;
   if (kind === "resume") {
@@ -2411,6 +2454,43 @@ interface Host {
   release: () => void;
 }
 
+/** The store of the `run` or `resume` case in folder `dir`: named by the folder, not by the environment. */
+function caseStore(dir: string): ConnectionStore {
+  return new ConnectionStore(join(dir, "auth.json"));
+}
+
+/** Save `connections`, a case's `host.connections` or `resume.connections`, as the only ones of its store in `dir`. */
+async function saveConnections(connections: Case, dir: string): Promise<void> {
+  const store = caseStore(dir);
+  rmSync(store.path, { force: true });
+  for (const [name, entry] of Object.entries(connections) as [string, Case][]) {
+    const { id, key, headers, default: makeDefault, ...fields } = entry;
+    const credentials = key === undefined ? null : new ApiKeyCredentials(key as string, headers as Record<string, string>);
+    const { connection } = await store.add(name, { credentials, ...fields } as unknown as ConnectionFields, {
+      makeDefault: makeDefault === true,
+    });
+    // The store mints a random id, and a run records it: the case's takes its place.
+    const text = readFileSync(store.path, "utf8");
+    writeFileSync(store.path, text.replaceAll(connection.id, `c_${String(id).padStart(32, "0")}`));
+  }
+}
+
+/**
+ * Return `access` on the saved connections of `store`. Yian's own model is built first and left
+ * unused, so a start reads its connection's credential, and fails, as it does outside a case.
+ */
+function onStore(access: ModelAccess, store: ConnectionStore): ModelAccess {
+  const own = defaultModelAccess(access.env, { connections: store });
+  return {
+    env: access.env,
+    connections: store,
+    createModel: async (config, options) => {
+      await own.createModel(config, options);
+      return access.createModel(config, options);
+    },
+  };
+}
+
 /**
  * Return the case's host: each stub tool call is recorded and takes its script's next entry, as
  * each ask (a TOOL `ask` or an agent's `ask_user`) takes the next `host.human` answer of its node,
@@ -2676,7 +2756,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
   const count = (label: string) => taken.filter((item) => item.label === label).length;
   const scripted = scriptedModels(take, problems, inbox, count, crashed);
   // Installed even without `host.models`, so an unscripted model call never reaches a provider.
-  const models: ModelAccess = {
+  const scriptedAccess: ModelAccess = {
     env,
     createModel: (config, { nodeId }) => {
       // The script replaces only the provider: the config is resolved and checked as yian's own
@@ -2686,6 +2766,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
       return scripted(validated.provider!, validated.model!, nodeId, validated.structuredOutput ?? "native");
     },
   };
+  const models = Object.hasOwn(spec, "connections") ? onStore(scriptedAccess, caseStore(dirname(log))) : scriptedAccess;
 
   const check: Host["check"] = ({ overruns = new Set(), left = new Map(), kept = () => true } = {}) => {
     const failing = problems.filter(({ overrun }) => overrun === undefined || !overruns.has(overrun));
@@ -3357,7 +3438,7 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
   const runArguments = runOptions<RunFlowOptions>(run, RUN_OPTIONS);
   let start = () => runFlow(flow, { ...inputs, ...memories.bind() }, { ...runArguments, ...hooks, ...signal });
   // Each `advance` binds the memories again, as a host does; a case without them passes none.
-  const { memory: resumeMemory, gate: _gate, ...resumeArgs } = resume;
+  const { memory: resumeMemory, gate: _gate, connections: resumeConnections, ...resumeArgs } = resume;
   const binds = Object.hasOwn(spec, "memory") || resumeMemory !== undefined;
   let bound = () => (binds ? { memory: memories.bind() } : {});
   const roots: [string, string][] = [...memories.roots];
@@ -3376,6 +3457,7 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
   const waitingSends = Object.hasOwn(spec, "sends") && (sends.length > 0 || all.length === 0);
   inbox.armed = true;
   untouch(spec, log);
+  if (Object.hasOwn(spec, "connections")) await saveConnections(spec["connections"] as Case, ctx.dir);
   try {
     if (case_["kind"] === "resume") {
       await cutFirstRun(log, scripted, spec, () => start(), stop);
@@ -3390,6 +3472,7 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
       }
       events.length = 0;
       chunks.length = 0;
+      if (resumeConnections !== undefined) await saveConnections(resumeConnections as Case, ctx.dir);
       const resumed = await resumeMemories(case_, memories, folders);
       roots.push(...resumed.roots);
       if (binds) bound = () => ({ memory: resumed.bind() });

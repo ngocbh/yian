@@ -1,0 +1,107 @@
+# An AGENT that names no provider or model runs on the saved connections' default, with its model,
+# and not on the first one saved. Neither key appears in a record, event or result.
+kind: run
+flow: |
+  id: saved
+  name: saved
+  nodes:
+    chat: {kind: agent, prompt: hi}
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    work: {id: 1, provider: openai, model: gpt-5.5, key: <key:1>}
+    home: {id: 2, provider: anthropic, model: claude-opus-4-8, key: <key:2>, default: true}
+  models:
+    chat:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ok}]}
+expect:
+  output: {status: succeeded, output: ok}
+  trace:
+  - - run_started
+    - null
+    - effective_llm_by_static_path:
+        chat:
+          _connection:
+            endpoint: null
+            method: api_key
+            source: store
+          model: claude-opus-4-8
+          provider: anthropic
+      num_workers: 0
+  - - pool_commit
+    - __start__
+    - {key: system.now}
+  - - pool_commit
+    - __start__
+    - {key: system.run_id, value: r1}
+  - - pool_commit
+    - __start__
+    - {key: system.today}
+  - - pool_commit
+    - __start__
+    - value: {}
+  - [node_started, __start__]
+  - - pool_commit
+    - __start__
+    - value: {}
+  - - node_succeeded
+    - __start__
+    - {commit: 6}
+  - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        finish: null
+        kind: model_call
+        model: claude-opus-4-8
+        output:
+          format: yian.message.v1
+          parts:
+          - {text: ok, type: text}
+          role: assistant
+        purpose: chat
+        request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06
+        response_id: null
+        usage: null
+  - - pool_commit
+    - chat
+    - {value: ok}
+  - - pool_commit
+    - chat
+    - key: chat.new_messages
+      steps: [9]
+  - - node_succeeded
+    - chat
+    - {commit: 10, messages: 11}
+  - [node_started, __end__]
+  - - pool_commit
+    - __end__
+    - {value: ok}
+  - - node_succeeded
+    - __end__
+    - {commit: 14}
+  events:
+  - [RunStarted]
+  - - NodeStarted
+    - {node_id: __start__}
+  - - NodeSucceeded
+    - node_id: __start__
+      output: {}
+      interrupted: false
+  - - NodeStarted
+    - {node_id: chat}
+  - - ModelCallStarted
+    - {node_id: chat, n: 1, purpose: chat, provider: anthropic, model: claude-opus-4-8}
+  - - ModelCallFinished
+    - {node_id: chat, n: 1, purpose: chat, provider: anthropic, model: claude-opus-4-8}
+  - - NodeSucceeded
+    - {node_id: chat, output: ok, interrupted: false}
+  - - NodeStarted
+    - {node_id: __end__}
+  - - NodeSucceeded
+    - {node_id: __end__, output: ok, interrupted: false}
+  - - RunSucceeded
+    - {output: ok}

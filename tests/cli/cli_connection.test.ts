@@ -4186,6 +4186,7 @@ describe("connection remove", () => {
       `Removed the saved connections in ${path}\nRuns now use the keys in your environment: ` +
         "env:GOOGLE_API_KEY, env:AZURE_OPENAI_API_KEY, env:XAI_API_KEY\n",
     );
+    expect((await call("remove", "--all")).out).toBe(`There was no file ${path} to remove\n`);
   });
 
   test("takes either a NAME or --all", async () => {
@@ -4321,7 +4322,7 @@ describe("what yian connection says runs use", () => {
           seed = (seed * 1103515245 + 12345) % 2147483648;
           return Math.floor((seed / 2147483648) * n);
         };
-        for (let round = 0; round < 12; round++) {
+        for (let round = 0; round < 20; round++) {
           const c = adding({ ...set, KEY: "private-key" });
           c.fake.models = ["m1"];
           const history: string[][] = [];
@@ -4363,6 +4364,26 @@ describe("what yian connection says runs use", () => {
     },
     30_000,
   );
+
+  test("one command puts right both a default that isn't its provider's and a connection that isn't used", async () => {
+    const c = adding({ KEY: "private-key" });
+    const add = (name: string, provider: string) =>
+      c.add([name, "--provider", provider, "--api-key-env", "KEY", "--model", "m1"]);
+    const call = (...argv: string[]) => connection(argv, fakeIo({ env: c.env }), c.deps);
+    for (const [name, provider] of [["a", "xai"], ["b", "xai"], ["c", "anthropic"], ["d", "anthropic"]]) await add(name!, provider!);
+    await call("default", "b", "--provider-only");
+    const fails = "Runs that name no provider fail, as the default connection 'a' isn't xai's default; fix it with ";
+    expect((await add("a", "xai")).out).toEndWith(
+      `Runs on xai use its default connection 'b', not 'a'\n${fails}\`yian connection default a\`\n`,
+    );
+    expect((await add("d", "anthropic")).out).toEndWith(
+      `Runs on anthropic use its default connection 'c', not 'd'\n${fails}\`yian connection default d\`\n`,
+    );
+    expect((await call("default", "d")).out).toBe("Default connection: d\n");
+    // No command changes a default that a variable names.
+    c.env["YIAN_DEFAULT_CONNECTION"] = "d";
+    expect((await add("b", "xai")).out).toEndWith("Default connection: d\n");
+  });
 
   test("a default variable that overrides the saved default is named, never its invalid value", async () => {
     const { env, call } = await threeConnections({ YIAN_DEFAULT_CONNECTION: "claude" });

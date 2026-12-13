@@ -43,9 +43,10 @@ bun tests/conformance/runner.ts --crash-sweep                    # also cut and 
 
 The runner prints a `FAIL` line for each failing case and exits 1 when any case fails.
 
-A change to what a run records rewrites many cases at once. `llm_config_steps.ts <commit>` checks
-one such change, an `llm_config` step at each agent start: it lists the files that differ from
-`<commit>` in any other way, which are the ones to read.
+A change to what a run records rewrites many cases at once. `llm_config_steps.ts <commit> [<file>...]`
+checks one such change, an `llm_config` step at each agent start. It lists the files that differ from
+`<commit>` in any other way (`DIFFERS`) and those it can't judge (`READ`), and fails until each of them is
+named as one you read.
 
 ## Adding a case
 

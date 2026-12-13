@@ -4,16 +4,16 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { parse, stringify } from "yaml";
 
 import { SCHEMA_VERSION } from "../../src/runtime/log.ts";
 import { logJson } from "../../src/typesys/json.ts";
-import { difference, main } from "./llm_config_steps.ts";
+import { compare, main } from "./llm_config_steps.ts";
 
 type Json = Record<string, unknown>;
 type Line = [kind: string, payload: Json];
@@ -134,10 +134,14 @@ function* changes(value: unknown, at = ""): Generator<[what: string, changed: un
   else yield [`${at} another value`, typeof value === "string" ? `${value}x` : value === null ? "x" : !value];
 }
 
-/** Whether the texts compare as the same; a text the script can't read isn't. */
-function same(...args: Parameters<typeof difference>): boolean {
+/** The first way in which the texts differ, or `null`. */
+const difference = (...args: Parameters<typeof compare>) => compare(...args).differs;
+
+/** Whether the texts compare as the same; texts the script can't read or judge don't. */
+function same(...args: Parameters<typeof compare>): boolean {
   try {
-    return difference(...args) === null;
+    const { differs, unclear } = compare(...args);
+    return differs === null && unclear === null;
   } catch {
     return false;
   }
@@ -159,6 +163,7 @@ const configOf = (line: Line) => stepOf(line)["effective_llm_config"] as Json;
 describe("a golden log", () => {
   test("with only its inserted steps, connection fields and numbers changed is the same", () => {
     expect(planted(() => {})).toBeNull();
+    expect(same(LOG, oldLog, log(NEW, SCHEMA_VERSION), [WORK])).toBe(true);
   });
 
   test("on no connection holds nulls", () => {
@@ -250,29 +255,97 @@ describe("a golden log", () => {
     ]);
   });
 
-  test("may start an agent without its step when its inputs fail, or a wake honors an interrupt", () => {
-    const run = (chat: Json): Line => ["run_started", { effective_llm_by_static_path: { chat }, num_workers: 0 }];
+  describe("at a start", () => {
+    const run = (workers = 0): Line => ["run_started", { effective_llm_by_static_path: { chat: CHAT }, num_workers: workers }];
     const started: Line = ["node_started", { node_id: "chat" }];
     const failed: Line = ["node_failed", { failure: { code: "x" }, node_id: "chat" }];
     const woken: Line = ["node_woken", { node_id: "chat" }];
-    const unbound = { kind: "llm_config", effective_llm_config: { ...CHAT, _connection: null }, layered_llm_config: null };
-    const call = { connection: null };
-    const verdict = (old: Line[], now: Line[]) => difference(LOG, log(old, SCHEMA_VERSION - 1), log(now, SCHEMA_VERSION));
+    const resumed: Line = ["run_resumed", { num_workers: 0, retry_node_ids: ["chat"] }];
+    const interrupt: Line = ["interrupted", { inbox: "notes", nodes: ["chat"] }];
+    const other: Line = ["pool_commit", { key: "notes", node_id: "__start__", value: "x" }];
+    const bind = (n: number) =>
+      step("chat", n, { kind: "llm_config", effective_llm_config: { ...CHAT, _connection: null }, layered_llm_config: null });
+    const asks = (n: number, now = true) => step("chat", n, reply("asks", now ? { connection: null } : {}));
+    const honors = (n: number, by: number) => step("chat", n, { kind: "interrupted", by });
+    const verdict = (old: Line[], now: Line[]) => {
+      const { differs, unclear } = compare(LOG, log(old, SCHEMA_VERSION - 1), log(now, SCHEMA_VERSION));
+      return differs ?? (unclear === null ? "same" : `READ ${unclear}`);
+    };
 
-    expect(verdict([run(CHAT), started, failed], [run(CHAT), started, failed])).toBeNull();
-    const waited = [
-      run(CHAT), started, step("chat", 1, reply("asks")), step("chat", 2, { kind: "pending", reply: 1 }), woken,
-    ];
-    const bindsFirst = [
-      run(CHAT), started, step("chat", 1, unbound), step("chat", 2, reply("asks", call)), step("chat", 3, { kind: "pending", reply: 2 }), woken,
-    ];
-    const honored = (n: number) => step("chat", n, { kind: "interrupted", by: 0 });
-    expect(verdict([...waited, honored(3)], [...bindsFirst, honored(4)])).toBeNull();
-    // The reply a pending call is of is counted as its own step is.
-    const stale = bindsFirst.with(4, step("chat", 3, { kind: "pending", reply: 1 }));
-    expect(verdict([...waited, honored(3)], [...stale, honored(4)])).toContain('["reply"] = "1, an llm_config step"');
-    // Inputs are read once, so a later start that fails has recorded its step.
-    expect(verdict([...waited, failed], [...bindsFirst, failed])).toContain('[6]["payload"] comes first after a start of chat');
+    test("an interrupt that waits for an agent with no model call comes before its step", () => {
+      const old = [run(), started, interrupt, honors(1, 2)];
+      expect(verdict(old, [run(), started, interrupt, honors(1, 2)])).toBe("same");
+      expect(verdict(old, [run(), started, interrupt, bind(1), honors(2, 2)])).toContain(
+        '[4]["payload"] honors an interrupt that waited when the start of chat bound its config',
+      );
+      // One that came once it had bound didn't wait.
+      expect(verdict(old, [run(), started, bind(1), interrupt, honors(2, 3)])).toBe("same");
+      // A cut start's step isn't a model call.
+      expect(verdict([run(), started, resumed, interrupt, started, honors(1, 3)], [run(), started, bind(1), resumed, interrupt, started, honors(2, 4)])).toBe("same");
+      expect(
+        verdict([run(), started, resumed, interrupt, started, honors(1, 3)], [run(), started, bind(1), resumed, interrupt, started, bind(2), honors(3, 4)]),
+      ).toContain('[7]["payload"] honors an interrupt that waited when the start of chat bound its config');
+    });
+
+    test("once the agent recorded a model call, its step comes before the interrupt", () => {
+      const old = [run(), started, asks(1, false), interrupt, woken, honors(2, 3)];
+      expect(verdict(old, [run(), started, bind(1), asks(2), interrupt, woken, bind(3), honors(4, 4)])).toBe("same");
+      expect(verdict(old, [run(), started, bind(1), asks(2), interrupt, woken, honors(3, 4)])).toContain(
+        '[6]["payload"] comes first after a start of chat, which records no llm_config step',
+      );
+    });
+
+    test("grouped by node, an interrupt after the step may have waited", () => {
+      const text = (entries: Json[][]) => `kind: run\nrun: {num_workers: 2}\nexpect: {trace: ${JSON.stringify(entries)}}\n`;
+      const first = ["run_started", null, run(2)[1]] as unknown as Json[];
+      const entry = (line: Line) => [line[0], "chat", Object.fromEntries(Object.entries(line[1]).filter(([key]) => key !== "node_id"))] as unknown as Json[];
+      const honor = (n: number, by: number) => entry(honors(n, by));
+      const old = text([first, ["node_started", "chat"] as unknown as Json[], honor(1, 9)]);
+      const bindOne = entry(step("chat", 1, { kind: "llm_config", effective_llm_config: CHAT, layered_llm_config: null }));
+      expect(compare(CASE, old, text([first, ["node_started", "chat"] as unknown as Json[], honor(1, 9)]))).toEqual({ differs: null, unclear: null });
+      const bound = compare(CASE, old, text([first, ["node_started", "chat"] as unknown as Json[], bindOne, honor(2, 9)]));
+      expect(bound.differs).toBeNull();
+      expect(bound.unclear).toBe('["expect"]["trace"][3][2] honors an interrupt that may have waited when the start of chat bound its config');
+    });
+
+    test("a first start that fails is one to read, with or without its step", () => {
+      const why = 'READ [2]["payload"] fails chat at its first start, which may or may not have bound its config';
+      expect(verdict([run(), started, failed], [run(), started, failed])).toBe(why);
+      expect(verdict([run(), started, failed], [run(), started, bind(1), failed])).toBe(why.replace("[2]", "[3]"));
+      // One that called its model bound first, and inputs are read once, so a later start records its step.
+      expect(verdict([run(), started, asks(1, false), failed], [run(), started, bind(1), asks(2), failed])).toBe("same");
+      const old = [run(), started, asks(1, false), woken, failed];
+      expect(verdict(old, [run(), started, bind(1), asks(2), woken, bind(3), failed])).toBe("same");
+      expect(verdict(old, [run(), started, bind(1), asks(2), woken, failed])).toContain('[5]["payload"] comes first after a start of chat');
+    });
+
+    test("with nothing recorded after it, it is one to read, unless the run was cut right there", () => {
+      const why = "is the last record of a start of chat, which may or may not have bound its config";
+      expect(verdict([run(), started, other], [run(), started, other])).toBe(`READ [1]["payload"] ${why}`);
+      expect(verdict([run(), started, other], [run(), started, bind(1), other])).toBe(`READ [2]["payload"] ${why}`);
+      const after = [started, bind(1), asks(2)];
+      const old = [started, asks(1, false)];
+      expect(verdict([run(), started, other, resumed, ...old], [run(), started, other, resumed, ...after])).toBe(`READ [1]["payload"] ${why}`);
+      expect(verdict([run(), started, resumed, ...old], [run(), started, resumed, ...after])).toBe("same");
+      expect(verdict([run(), started], [run(), started, bind(1)])).toBe("same");
+      // A resumed run may end without starting the node again.
+      expect(verdict([run(), started, resumed, other], [run(), started, resumed, other])).toBe("same");
+      expect(verdict([run(), started, resumed, other], [run(), started, bind(1), resumed, other])).toBe("same");
+    });
+
+    test("without workers the step comes straight after it, or a host's send did", () => {
+      const old = [run(), started, other, asks(1, false)];
+      expect(verdict(old, [run(), started, other, bind(1), asks(2)])).toBe(`READ [3]["payload"] doesn't come straight after the start of chat`);
+      expect(verdict(old, [run(), started, bind(1), other, asks(2)])).toBe("same");
+      expect(verdict([run(2), ...old.slice(1)], [run(2), started, other, bind(1), asks(2)])).toBe("same");
+    });
+
+    test("the reply a pending call is of is counted as its own step is", () => {
+      const pending = (n: number, of: number) => step("chat", n, { kind: "pending", reply: of });
+      const old = [run(), started, asks(1, false), pending(2, 1)];
+      expect(verdict(old, [run(), started, bind(1), asks(2), pending(3, 2)])).toBe("same");
+      expect(verdict(old, [run(), started, bind(1), asks(2), pending(3, 1)])).toContain('["reply"] = "1, an llm_config step"');
+    });
   });
 
   test("binds an agent to a connection of its own provider", () => {
@@ -440,6 +513,7 @@ describe("a case", () => {
     ["an event's model", "[ModelCallStarted, {model: gpt-5.5", "[ModelCallStarted, {model: gpt-5", '["model"] = "gpt-5"'],
     ["an event's connection", "[ModelCallStarted, {model: gpt-5.5,", "[ModelCallStarted, {model: gpt-5.5, connection: {name: work, id: c_1},", '["connection"]["id"] = "c_1"'],
     ["an event's number", "[ModelCallStarted, {model: gpt-5.5, n: 5", "[ModelCallStarted, {model: gpt-5.5, n: 4", '["n"] = "4, an llm_config step"'],
+    ["an int made a float", "final: false, index: 0,", "final: false, index: 0.0,", '["stream"][0]["index"] = 0.0'],
     ["an event's seq", "seq: 9", "seq: 10", '["seq"] = 8'],
     ["a chunk", "{chunk: ok", "{chunk: no", '["chunk"] = "no"'],
     ["a chunk's number", "key: text, n: 5", "key: text, n: 3", '["stream"][0]["n"] = 2'],
@@ -499,55 +573,91 @@ describe("a case", () => {
   });
 });
 
-test("the command compares each case a commit's checkout changed, and names the added and deleted ones", () => {
-  const root = mkdtempSync(join(tmpdir(), "yian-llm-config-steps-"));
-  try {
-    const git = (...args: string[]) =>
-      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", ...args], {
-        cwd: root, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-      });
-    const write = (path: string, text: string) => {
-      const file = join(root, "tests", "conformance", "cases", path);
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, text);
-    };
+describe("the command", () => {
+  let root: string;
+  let base: string;
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", ...args], {
+      cwd: root, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    });
+  const at = (path: string) => join(root, "tests", "conformance", "cases", path);
+  const write = (path: string, text: string) => {
+    mkdirSync(dirname(at(path)), { recursive: true });
+    writeFileSync(at(path), text);
+  };
+  /** The exit code and the lines of the command with `read` files named, run in `cwd`. */
+  const run = (read: readonly string[] = [], cwd = root): [code: number, ...lines: string[]] => {
+    const lines: string[] = [];
+    const code = main([base, ...read], { cwd, write: (line) => lines.push(line) });
+    return [code, ...lines];
+  };
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "yian-llm-config-steps-"));
     git("init", "-q");
-    write(CASE, oldCase);
+    for (const path of [CASE, "resume/b_case.yaml", "resume/kept.yaml"]) write(path, oldCase);
     write(LOG, oldLog);
-    write("resume/kept.yaml", oldCase);
-    write("resume/gone.yaml", oldCase);
     git("add", ".");
     git("commit", "-qm", "old");
-    const base = git("rev-parse", "HEAD").trim();
+    base = git("rev-parse", "HEAD").trim();
     write(CASE, newCase);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  test("compares each case a commit's checkout changed, from any folder", () => {
+    expect(run()).toEqual([0, `same ${CASE}`, "1 changed: 1 same, 0 read, 0 left to read"]);
+    expect(run([], dirname(at(LOG)))).toEqual(run());
+    expect(run([], join(root, "tests"))).toEqual(run());
+  });
+
+  test("fails for a file that differs or that it can't read, until the caller read it", () => {
     write(LOG, log(NEW, SCHEMA_VERSION));
-    write("resume/added.yaml", newCase);
-    rmSync(join(root, "tests", "conformance", "cases", "resume", "gone.yaml"));
-    git("add", "tests/conformance/cases/resume/added.yaml");
-
-    const lines: string[] = [];
-    expect(main([base], { root, write: (line) => lines.push(line) })).toBe(1);
-    expect(lines).toEqual([
-      "same resume/a_case.yaml",
-      "added resume/added.yaml",
-      "deleted resume/gone.yaml",
-      'DIFFERS run-agent/a_case.log.jsonl\n  - [0]["payload"]["effective_llm_by_static_path"]["chat"]["connection"] is missing\n' +
-        '  + [0]["payload"]["effective_llm_by_static_path"]["chat"]["connection"] = "work"',
-      "2 changed: 1 same, 1 differs",
-    ]);
-
-    rmSync(join(root, "tests", "conformance", "cases", LOG));
-    write(LOG, oldLog);
-    lines.length = 0;
-    expect(main([base], { root, write: (line) => lines.push(line) })).toBe(0);
-    expect(lines.at(-1)).toBe("1 changed: 1 same, 0 differ");
-
+    const differs = `${LOG}\n  - [0]["payload"]["effective_llm_by_static_path"]["chat"]["connection"] is missing\n` +
+      '  + [0]["payload"]["effective_llm_by_static_path"]["chat"]["connection"] = "work"';
+    expect(run()).toEqual([1, `same ${CASE}`, `DIFFERS ${differs}`, "2 changed: 1 same, 0 read, 1 left to read"]);
+    expect(run([LOG])).toEqual([0, `same ${CASE}`, `DIFFERS (read) ${differs}`, "2 changed: 1 same, 1 read, 0 left to read"]);
     write(LOG, "not a log\n");
-    expect(main([base], { root, write: (line) => lines.push(line) })).toBe(1);
-    expect(lines.at(-2)).toStartWith("DIFFERS run-agent/a_case.log.jsonl\n  can't be compared: ");
-    expect(main([], { root, write: (line) => lines.push(line) })).toBe(2);
-    expect(lines.at(-1)).toContain("usage:");
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+    expect(run()[2]).toStartWith(`DIFFERS ${LOG}\n  can't be compared: `);
+    expect(run()[0]).toBe(1);
+  });
+
+  test("fails for a file it can't judge, until the caller read it", () => {
+    const fails = (schema: number) =>
+      log([["run_started", { effective_llm_by_static_path: { chat: CHAT }, num_workers: 0 }], ["node_started", { node_id: "chat" }], ["node_failed", { node_id: "chat" }]], schema);
+    write(LOG, fails(SCHEMA_VERSION - 1));
+    git("commit", "-qam", "older");
+    base = git("rev-parse", "HEAD").trim();
+    write(LOG, fails(SCHEMA_VERSION));
+    const why = `${LOG}\n  [2]["payload"] fails chat at its first start, which may or may not have bound its config`;
+    expect(run()).toEqual([1, `READ ${why}`, "1 changed: 0 same, 0 read, 1 left to read"]);
+    expect(run([LOG])).toEqual([0, `READ (read) ${why}`, "1 changed: 0 same, 1 read, 0 left to read"]);
+  });
+
+  test("fails for an added, deleted, renamed or replaced file, until the caller read it", () => {
+    write("resume/added.yaml", newCase);
+    git("mv", "tests/conformance/cases/resume/b_case.yaml", "tests/conformance/cases/resume/c_case.yaml");
+    rmSync(at(LOG));
+    rmSync(at("resume/kept.yaml"));
+    symlinkSync("a_case.yaml", at("resume/kept.yaml"));
+    const left = ["resume/added.yaml", "resume/b_case.yaml", "resume/c_case.yaml", "resume/kept.yaml", LOG];
+    const why = ["is new", "is gone", "is new", "is now a link, or no longer one", "is gone"];
+    expect(run()).toEqual([1, `same ${CASE}`, ...left.map((name, i) => `READ ${name}\n  ${why[i]}`), "6 changed: 1 same, 0 read, 5 left to read"]);
+    expect(run(left).at(0)).toBe(0);
+    for (const name of left) expect(run(left.filter((other) => other !== name)).at(0)).toBe(1);
+  });
+
+  test("fails when nothing changed, or when the caller read a file that needed no reading", () => {
+    expect(run([CASE])).toEqual([1, `same ${CASE}`, `${CASE} was read, but it is the same`, "1 changed: 1 same, 0 read, 0 left to read"]);
+    write(CASE, oldCase);
+    expect(run()).toEqual([1, "0 changed: 0 same, 0 read, 0 left to read"]);
+    expect(run([CASE])).toEqual([1, `${CASE} was read, but it didn't change`, "0 changed: 0 same, 0 read, 0 left to read"]);
+  });
+
+  test("needs a commit", () => {
+    const lines: string[] = [];
+    expect(main([], { cwd: root, write: (line) => lines.push(line) })).toBe(2);
+    expect(main([base, "--all"], { cwd: root, write: (line) => lines.push(line) })).toBe(2);
+    expect(lines[0]).toContain("usage:");
+    expect(() => main(["nope"], { cwd: root, write: () => {} })).toThrow();
+  });
 });

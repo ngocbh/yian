@@ -3,13 +3,17 @@
  * them: every agent start records an `llm_config` step, and runs record connections in a new form.
  * So a reviewer reads only the files that changed in some other way:
  *
- *     bun tests/conformance/llm_config_steps.ts <commit>
+ *     bun tests/conformance/llm_config_steps.ts <commit> [<file>...]
+ *
+ * The files it names are those the caller read: the ones that changed in another way, and the ones this
+ * can't judge. It fails for any other that isn't the same, and for one that didn't need reading.
  *
  * It brings both texts to one form, and names the first line that still differs. In the new text it
  * checks each thing the change adds against what the rest of the run says, then leaves it out:
  *
  * - the `llm_config` step that comes first at each start of a static agent, which must hold the
- *   config the run start recorded for the agent;
+ *   config the run start recorded for the agent. Only a start that finds an interrupt waiting has
+ *   none, when the agent has recorded no model call;
  * - the connection fields: an `llm_config` step's `_connection` and `connection` and a call-time
  *   one's `layered_llm_config`, the run start's `connection`, and the `connection` of a `model_call`
  *   step and of its events, which must be the one its start is on;
@@ -46,6 +50,8 @@ interface Side {
   readonly connections: readonly Case[];
   /** What the checks of the new text found. */
   readonly problems: string[];
+  /** What in the new text could be right or wrong, and the text doesn't show which. */
+  readonly unclear: string[];
 }
 
 const isRecord = (value: Value | undefined): value is Case =>
@@ -112,20 +118,38 @@ function without(inserted: readonly number[], value: Value): Value {
 
 /**
  * Check what the change added to the run of `entries`, take it out of their data (in the old text,
- * the old connection records) and return the numbers of its inserted steps. `nulls` is whether the
- * text shows a `null` field of a config, as a log does and a trace doesn't.
+ * the old connection records) and return the numbers of its inserted steps.
+ *
+ * @param options.nulls Whether the text shows a `null` field of a config, as a log does and a trace doesn't.
+ * @param options.ordered Whether `entries` are in log order, so an entry's place is its seq.
+ * @param options.serial Whether the run has no workers, so only a host's sends and interrupts come
+ *   between a node's start and its first record.
  */
-function normalRun(entries: readonly Entry[], side: Side, nulls: boolean): Numbers {
+function normalRun(
+  entries: readonly Entry[],
+  side: Side,
+  { nulls, ordered, serial }: { nulls: boolean; ordered: boolean; serial: boolean },
+): Numbers {
   const inserted = new Set<number>();
   const steps = new Map<string, number[]>();
   const calls = new Map<string, Value>();
   const started = entries.find(({ kind }) => kind === "run_started");
   const configs = (started?.data["effective_llm_by_static_path"] ?? {}) as Case;
-  // The connection of each agent's latest start, and the starts that have recorded no step yet.
+  // The connection of each agent's latest start, the starts that have recorded nothing yet, and those
+  // that have recorded only their config, each with the place of that.
   const on = new Map<string, Case | null>();
-  const fresh = new Set<string>();
-  // Each node's last step so far.
+  const fresh = new Map<string, number>();
+  const bound = new Map<string, number>();
+  // Each node's last step so far, and the nodes that have recorded a model call.
   const last = new Map<string, bigint>();
+  const called = new Set<string>();
+  // Nothing more is recorded of these starts. A cut right there says why; other records after it don't.
+  const ended = (starts: ReadonlyMap<string, number>, end: number) => {
+    for (const [node, seq] of starts) {
+      if (!Object.hasOwn(configs, staticPathOf(node)) || (ordered && seq === end - 1)) continue;
+      side.unclear.push(`${entries[seq]!.at} is the last record of a start of ${node}, which may or may not have bound its config`);
+    }
+  };
   // A connection serves only the agents of its provider.
   const named = (name: Value | undefined, { provider }: Case) =>
     side.connections.find((known) => known["name"] === name && known["provider"] === provider) ?? null;
@@ -138,25 +162,42 @@ function normalRun(entries: readonly Entry[], side: Side, nulls: boolean): Numbe
   } else for (const config of Object.values(configs) as Case[]) delete config["_connection"];
   for (const [seq, { kind, node, data, at }] of entries.entries()) {
     // A resume starts each node again that was running, so no step after it belongs to a start before it.
-    if (kind === "run_resumed") fresh.clear();
+    if (kind === "run_resumed") {
+      for (const starts of [fresh, bound]) {
+        ended(starts, seq);
+        starts.clear();
+      }
+    }
     if (node === null) continue;
     if (kind === "node_started" || kind === "node_woken") {
-      fresh.add(node);
+      fresh.set(node, seq);
+      bound.delete(node);
       continue;
     }
+    const startedAt = fresh.get(node);
     const isFirst = fresh.delete(node);
+    const configAt = bound.get(node);
+    bound.delete(node);
     const path = staticPathOf(node);
     const recorded = Object.hasOwn(configs, path) ? (configs[path] as Case) : null;
     const step = kind === "node_step" ? (data["step"] as Case) : null;
-    // An agent's first start may fail on its inputs, and one that finds an interrupt waiting may
-    // honor it, before it records its config.
-    const excused = (kind === "node_failed" && !last.has(node)) || step?.["kind"] === "interrupted";
-    if (side.isNew && isFirst && recorded !== null && step?.["kind"] !== "llm_config" && !excused) {
+    // An agent's first start may fail on its inputs, before it records its config, or on its prompt, after.
+    const failed = kind === "node_failed" && (isFirst ? !last.has(node) : configAt !== undefined && last.get(node) === 1n);
+    if (failed && recorded !== null) side.unclear.push(`${at} fails ${node} at its first start, which may or may not have bound its config`);
+    // An interrupt that waits for an agent with no model call is honored before anything else.
+    const honored = step?.["kind"] === "interrupted" && !called.has(node);
+    if (side.isNew && isFirst && recorded !== null && step?.["kind"] !== "llm_config" && !failed && !honored) {
       side.problems.push(`+ ${at} comes first after a start of ${node}, which records no llm_config step`);
+    }
+    if (side.isNew && honored && configAt !== undefined) {
+      if (!ordered) side.unclear.push(`${at} honors an interrupt that may have waited when the start of ${node} bound its config`);
+      else if ((step["by"] as bigint) < configAt) side.problems.push(`+ ${at} honors an interrupt that waited when the start of ${node} bound its config`);
     }
     if (step === null) continue;
     const n = (last.get(node) ?? 0n) + 1n;
     last.set(node, n);
+    if (step["kind"] === "model_call") called.add(node);
+    if (step["kind"] === "llm_config") bound.set(node, seq);
     const where = `${at}["step"]`;
     if (!side.isNew) {
       if (step["kind"] === "llm_config") delete (step["effective_llm_config"] as Case)["_connection"];
@@ -182,6 +223,7 @@ function normalRun(entries: readonly Entry[], side: Side, nulls: boolean): Numbe
         take(side, at, data, "n", n);
         inserted.add(seq);
         steps.set(node, [...(steps.get(node) ?? []), Number(n)]);
+        if (serial && startedAt !== seq - 1) side.unclear.push(`${at} doesn't come straight after the start of ${node}`);
       }
       continue;
     }
@@ -192,6 +234,7 @@ function normalRun(entries: readonly Entry[], side: Side, nulls: boolean): Numbe
       take(side, where, step, "connection", call);
     }
   }
+  for (const starts of [fresh, bound]) ended(starts, entries.length);
   if (side.isNew) for (const config of Object.values(configs) as Case[]) delete config["connection"];
   const seqs = [...inserted];
   return {
@@ -260,7 +303,8 @@ function normalLog(text: string, side: Side, at: string): Value {
     const node = (data["node_id"] ?? (data["failure"] as Case | undefined)?.["node_id"] ?? null) as string | null;
     return { kind: record["kind"] as string, node, data, at: `${at}[${seq}]["payload"]` };
   });
-  const numbers = normalRun(entries, side, true);
+  const serial = entries.every(({ data }) => (data["num_workers"] ?? 0n) === 0n);
+  const numbers = normalRun(entries, side, { nulls: true, ordered: true, serial });
   for (const seq of numbers.inserted) {
     // A golden log masks every time, so the rest of a record is what the one before it holds.
     const rest = { ...records[seq - 1], kind: "node_step", payload: { node_id: entries[seq]!.node } };
@@ -287,14 +331,14 @@ function normalCase(text: string, side: Side): Value {
   const entries = trace.map(([kind, node, data], seq): Entry => {
     return { kind: kind as string, node: node as string | null, data: (data ?? {}) as Case, at: `["expect"]["trace"][${seq}][2]` };
   });
-  const run = normalRun(entries, side, false);
-  for (const seq of run.inserted) {
-    check(side, `["expect"]["trace"][${seq}]`, trace[seq], ["node_step", entries[seq]!.node, {}]);
-  }
   const args = { ...(value["run"] as Case | undefined), ...(value["resume"] as Case | undefined) };
   // Without workers a trace is in log order, so an entry's place is its seq. With them it is grouped
   // by node, and a seq it holds can't be counted from it.
   const serial = args["num_workers"] === 0n;
+  const run = normalRun(entries, side, { nulls: false, ordered: serial, serial });
+  for (const seq of run.inserted) {
+    check(side, `["expect"]["trace"][${seq}]`, trace[seq], ["node_step", entries[seq]!.node, {}]);
+  }
   const numbers: Numbers = serial ? run : { ...run, seq: (seq) => seq };
   renumber(entries.filter((_, seq) => !run.inserted.has(seq)), numbers);
   expect["trace"] = trace.filter((_, seq) => !run.inserted.has(seq));
@@ -320,65 +364,91 @@ function normalCase(text: string, side: Side): Value {
   return renumberCalls(value, (args["run_id"] ?? "<id:1>") as string, numbers);
 }
 
+/** What `compare` found: the first way in which the texts differ, and what it can't judge; `null` for none. */
+interface Comparison {
+  readonly differs: string | null;
+  readonly unclear: string | null;
+}
+
 /**
- * Return the first way in which `current`, the text of the conformance file `path` (a case or a
- * golden log), differs from `old`, its text before the change, but for the change; `null` for none.
- * A line it names counts records without the inserted ones, and the line of a failed check with them.
+ * Compare `current`, the text of the conformance file `path` (a case or a golden log), with `old`, its
+ * text before the change, up to the change. A line of the first difference counts records without the
+ * inserted ones, and a line of a check with them.
  *
  * @param connections The connections `current`'s runs may bind, each as an `llm_config` step records
  *   it (its `_connection`); by default none, so every connection it records must be `null`.
  * @throws Error when a text can't be read: a case's YAML, or a log whose records aren't in order.
  */
-export function difference(path: string, old: string, current: string, connections: readonly Case[] = []): string | null {
+export function compare(path: string, old: string, current: string, connections: readonly Case[] = []): Comparison {
   const normal = (text: string, side: Side) => {
     return flat("", path.endsWith(".jsonl") ? normalLog(text, side, "") : normalCase(text, side));
   };
-  const problems: string[] = [];
-  const sides = [
-    normal(old, { isNew: false, connections, problems: [] }),
-    normal(current, { isNew: true, connections, problems }),
-  ] as const;
-  return problems[0] ?? firstDifference(...sides);
+  const before: Side = { isNew: false, connections, problems: [], unclear: [] };
+  const after: Side = { isNew: true, connections, problems: [], unclear: [] };
+  const found = firstDifference(normal(old, before), normal(current, after));
+  return { differs: after.problems[0] ?? found, unclear: after.unclear[0] ?? null };
 }
 
 /** The folder the command compares, from the repository's root. */
 const CASES = "tests/conformance/cases/";
 
+/** What a file is that isn't a changed one, by git's letter for it. */
+const OTHER: Readonly<Record<string, string>> = { A: "is new", D: "is gone", T: "is now a link, or no longer one" };
+
 /**
- * Compare each case and golden log that differs from its text at the commit `args` names, writing a
- * line for each, and for an added or deleted one, which it can't compare. Return the exit code: 0
- * when each compared file is the same but for the change, 1 when one differs, 2 for wrong usage.
+ * Compare each case and golden log that differs from its text at a commit, writing a line for each:
+ * `same`, `DIFFERS` or, for one it can't judge, `READ`. An added, deleted or replaced file is one to
+ * read; a renamed one is both.
+ *
+ * @param args The commit, then the files under `cases/` the caller read.
+ * @param options.cwd A folder in the repository (default the process's).
+ * @returns The exit code: 0 when every changed file is the same but for the change, or was read; 1 when one
+ *   is neither, when nothing changed, or when the caller names a file that is the same or didn't change;
+ *   2 for wrong usage.
  */
 export function main(
   args: readonly string[],
-  { root = process.cwd(), write = console.log }: { root?: string; write?: (line: string) => void } = {},
+  { cwd = process.cwd(), write = console.log }: { cwd?: string; write?: (line: string) => void } = {},
 ): number {
-  if (args.length !== 1 || args[0]!.startsWith("-")) {
-    write("usage: bun tests/conformance/llm_config_steps.ts <commit>");
+  const [commit, ...read] = args;
+  if (commit === undefined || args.some((arg) => arg.startsWith("-"))) {
+    write("usage: bun tests/conformance/llm_config_steps.ts <commit> [<file read>...]");
     return 2;
   }
-  const git = (...command: string[]) => execFileSync("git", command, { cwd: root, encoding: "utf8", maxBuffer: 2 ** 28 });
-  const changed = git("diff", "--name-status", "--no-renames", args[0]!, "--", CASES).split("\n").filter((line) => line !== "");
-  let [compared, differing] = [0, 0];
-  for (const line of changed) {
-    const [status, path] = line.split("\t") as [string, string];
+  const git = (folder: string, ...command: string[]) =>
+    execFileSync("git", command, { cwd: folder, encoding: "utf8", maxBuffer: 2 ** 28 });
+  const root = git(cwd, "rev-parse", "--show-toplevel").replace(/\n$/, "");
+  const listed = (...command: string[]) => git(root, ...command, "-z", "--", CASES).split("\0").slice(0, -1);
+  const changed = new Map(listed("ls-files", "--others", "--exclude-standard").map((path) => [path, "A"]));
+  const fields = listed("diff", "--name-status", "--no-renames", commit);
+  for (let i = 0; i < fields.length; i += 2) changed.set(fields[i + 1]!, fields[i]!);
+
+  const unread = new Set(read);
+  const count = { same: 0, read: 0, left: 0 };
+  for (const [path, status] of [...changed].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const name = path.slice(CASES.length);
-    if (status !== "M") {
-      write(`${status === "A" ? "added" : "deleted"} ${name}`);
+    let found: Comparison;
+    if (status !== "M") found = { differs: null, unclear: OTHER[status] ?? `has git's status ${status}` };
+    else {
+      try {
+        found = compare(name, git(root, "show", `${commit}:${path}`), readFileSync(join(root, path), "utf8"));
+      } catch (error) {
+        found = { differs: `can't be compared: ${(error as Error).message}`, unclear: null };
+      }
+    }
+    const why = found.differs ?? found.unclear;
+    if (why === null) {
+      count.same += 1;
+      write(`same ${name}`);
       continue;
     }
-    let found: string | null;
-    try {
-      found = difference(name, git("show", `${args[0]}:${path}`), readFileSync(join(root, path), "utf8"));
-    } catch (error) {
-      found = `can't be compared: ${(error as Error).message}`;
-    }
-    compared += 1;
-    if (found !== null) differing += 1;
-    write(found === null ? `same ${name}` : `DIFFERS ${name}\n  ${found.replaceAll("\n", "\n  ")}`);
+    const wasRead = unread.delete(name);
+    count[wasRead ? "read" : "left"] += 1;
+    write(`${found.differs === null ? "READ" : "DIFFERS"}${wasRead ? " (read)" : ""} ${name}\n  ${why.replaceAll("\n", "\n  ")}`);
   }
-  write(`${compared} changed: ${compared - differing} same, ${differing} ${differing === 1 ? "differs" : "differ"}`);
-  return differing === 0 ? 0 : 1;
+  for (const name of unread) write(`${name} was read, but it ${changed.has(CASES + name) ? "is the same" : "didn't change"}`);
+  write(`${changed.size} changed: ${count.same} same, ${count.read} read, ${count.left} left to read`);
+  return changed.size > 0 && count.left === 0 && unread.size === 0 ? 0 : 1;
 }
 
 // True when Bun or Node runs this file; false under a test runner.

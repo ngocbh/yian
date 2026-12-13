@@ -969,6 +969,16 @@ describe("set members of FunctionTools", () => {
     await expectRequestsRebuild(log, env);
   });
 
+  test("a tool from an older copy of yian, without the fields added since, is listed as one that declares none of them", async () => {
+    const { name, description, parametersJsonSchema, execute } = noted("read");
+    const older = { [Symbol.for("yian.function_tool")]: true, name, description, parametersJsonSchema, execute } as unknown as FunctionTool;
+    const model = new ScriptedModel([callReply(["notes_read", {}, "c1"]), textReply("done")], CONFIG);
+    const log = freshLog();
+    const result = await runFlow(await loadFlow(worker("mcp")), {}, { log, tools: notes(older), models: serving(model) });
+    expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "read ran" }]);
+    expect(steps<ToolListing>(log, "tools_listed")[0]!.tools).toEqual([{ name, description, parameters: parametersJsonSchema, resumable: false, background: null }]);
+  });
+
   test("a key names one group, an array's or a server's, and a grant that names an array reaches it", async () => {
     const never = mcpServer({ command: "/never/started" });
     const tools = {
@@ -1032,12 +1042,17 @@ describe("set members of FunctionTools", () => {
 
   test("a label is checked only for an agent that may use it: one with background tools, of the tools it is granted", async () => {
     const tools = notes(noted("read"), noted("sync", label("the user")));
+    // A run whose other agent has background tools; this one only reads an inbox.
+    const beside = reading("mcp")
+      .replace("    background_tools: true\n", "")
+      .replace("\noutput: $", "\n  other: {kind: agent, prompt: go, steer_inbox: '${input.m}', background_tools: true, depends_on: [worker]}\noutput: $");
     for (const [flow, names] of [
       [worker("mcp"), ["notes_read", "notes_sync"]],
+      [beside, ["notes_read", "notes_sync"]],
       [reading("mcp").replace("background_tools: true", "background_tools: false"), ["notes_read", "notes_sync"]],
       [reading("{notes: [read]}"), ["notes_read"]],
     ] as const) {
-      const model = new ScriptedModel([textReply("done")], CONFIG);
+      const model = new ScriptedModel([textReply("done"), textReply("done")], CONFIG);
       const result = await runFlow(await loadFlow(flow), {}, { log: freshLog(), tools, models: serving(model) });
       expect([result.failure, toolNames(model, 0).filter((name) => !name.startsWith("background_"))]).toEqual([null, [...names]]);
     }

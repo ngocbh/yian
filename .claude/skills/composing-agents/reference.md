@@ -261,7 +261,9 @@ inbox. Each turn:
    calls `compact_history.yaml`, which folds older turns into the summary once the history
    passes a budget.
 2. A condition `case` sends a non-empty `events` to `answered`, a `call` of `respond`.
-3. In `respond`, the agent `reply` reads the history as a list `prompt:`, takes the inbox as
+3. In `respond`, the agent `reply` has a list `prompt:`: the summary, the history, then what was
+   said. A model wrote the summary, so it goes as data, never in `system_prompt:`: one JSON string
+   in a user message, under a sentence that says whose it is. `reply` takes the inbox as
    `steer_inbox:` and has `output: !Optional(str)`; the def's `output:` is
    `${[input.said + reply.new_messages]}`, this turn as one list.
 4. The turn returns `history: ${compacted.output.history + (answered.output :- [])}` and

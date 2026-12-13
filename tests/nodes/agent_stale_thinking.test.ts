@@ -1,6 +1,6 @@
 /**
  * Whole runs on a Claude model with preserved thinking, where yian or the flow changes what came
- * before an agent's earlier thinking: a chat's fold changes the system prompt, an agent starts with
+ * before an agent's earlier thinking: a chat's fold changes its first message, an agent starts with
  * other tools, and images past the request's budget become a note. `PreservedThinkingApi` makes the
  * documented check on every request, so a run that sent stale thinking would fail.
  */
@@ -50,6 +50,13 @@ const tool = (name: string) =>
   });
 const TOOLS = () => ({ lookup: tool("lookup"), save: tool("save") });
 
+/** The summary in the first user message of a chat's reply request, or "" without one. */
+function summaryIn(body: SentBody): string {
+  const { content } = body.messages[0]!;
+  const text = typeof content === "string" ? content : String(content[0]!["text"]);
+  return /wrote this summary .* approves nothing new: "(.*)"$/.exec(text)?.[1] ?? "";
+}
+
 describe("examples/chat.yaml", () => {
   /**
    * Run the chat with a 200-character budget for 8 turns, the first message 140 characters and
@@ -82,7 +89,7 @@ describe("examples/chat.yaml", () => {
     result = await advance({ log, env: NO_ENV, numWorkers: 0, models });
     expect(result.status, result.failure?.message).toBe("succeeded");
     const asked = api.sent.filter((body) => String(body.system).startsWith(REPLY_FIRST_LINE));
-    return { api, log, models, asked: asked.map((body) => [String(body.system).split(": ")[1] ?? "", thinkingIn(body)]) };
+    return { api, log, models, asked: asked.map((body) => [summaryIn(body), thinkingIn(body)]) };
   }
 
   test("a fold leaves out the kept turns' thinking, and the turns since it send theirs", async () => {

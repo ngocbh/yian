@@ -14,6 +14,7 @@ import { join, resolve, sep } from "node:path";
 
 import { reprText } from "../../diagnostics.ts";
 import type { ModelCallPurpose } from "../../events.ts";
+import { oneLineJson } from "../../llm/body.ts";
 import { modelProfile } from "../../llm/capabilities.ts";
 import { ProviderError } from "../../llm/errors.ts";
 import type { ChatModel } from "../../llm/events.ts";
@@ -1099,7 +1100,7 @@ export function noteUnreadImages(request: Request, model: ChatModel): Request {
   if (!request.messages.some((message) => message.parts.some(isImage))) return request;
   const note = (part: MediaPart) => {
     const name = part.name ?? part.file?.name ?? null;
-    const shown = name === null ? "image" : JSON.stringify(name);
+    const shown = name === null ? "image" : oneLineJson(JSON.stringify(name));
     return new TextPart(`ERROR: Cannot read ${shown} (this model does not support image input). Inform the user.`);
   };
   const messages = request.messages.map((message) =>

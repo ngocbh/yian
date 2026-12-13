@@ -31,7 +31,7 @@ import { createHash } from "node:crypto";
 
 import { YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject, JsonValue } from "../../typesys/json.ts";
-import { encodeBody, escapeAuthorTags, mergeRequestBody, withAuthorWrapper } from "../body.ts";
+import { encodeBody, escapeAuthorTags, mergeRequestBody, oneLineJson, withAuthorWrapper } from "../body.ts";
 import { modelProfile } from "../capabilities.ts";
 import { type ErrorKind, kindForStatus, ProviderError } from "../errors.ts";
 import {
@@ -645,7 +645,7 @@ function toolResult(part: Part): JsonObject {
 function resultText(part: Part): JsonObject {
   if (!(part instanceof ToolResultPart)) throw new YianTypeError(wrongPart(PROTOCOL, part, "tool"));
   const outcome = part.isError ? "failed" : "returned";
-  const content = encodeBody(part.content, "a tool result");
+  const content = oneLineJson(encodeBody(part.content, "a tool result"));
   return textBlock(escapeAuthorTags(`The tool ${part.name} (call id ${toolId(part.callId)}) ${outcome}: ${content}`));
 }
 
@@ -654,7 +654,7 @@ function resultText(part: Part): JsonObject {
  * arguments as compact JSON, escaped as a result's text is.
  */
 function callText(part: ToolCallPart): string {
-  const args = encodeBody(part.arguments ?? {}, "a tool call's arguments");
+  const args = oneLineJson(encodeBody(part.arguments ?? {}, "a tool call's arguments"));
   return escapeAuthorTags(`Called the tool ${part.name} (call id ${toolId(part.id)}) with ${args}.`);
 }
 

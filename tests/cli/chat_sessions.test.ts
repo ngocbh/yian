@@ -21,6 +21,7 @@ import {
   timeAgo,
 } from "../../src/cli/chat_sessions.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import type { Request } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { advance, close, runFlow, runLogPath, send, withdraw } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
@@ -347,7 +348,7 @@ test(
 );
 
 test(
-  "a chat an older yian started goes on with its recorded compaction, and a new chat from it with this yian's",
+  "a chat an older yian started goes on with its recorded flows, and a new chat from it with this yian's",
   async () => {
     const write = 'return { role: "user", parts };';
     expect(FLOWS["compact_history.yaml"]).toContain(write);
@@ -356,7 +357,8 @@ test(
       'return { role: "user", parts: [{ type: "text", text: "an older transcript" }] };',
     );
     const compaction = await loadFlow(older, { sourceLabel: "compact_history.yaml", env: NO_ENV });
-    const chat = await loadFlow(FLOWS["chat.yaml"]!, {
+    expect(FLOWS["chat.yaml"]!.includes("- ${recap}\n")).toBe(true);
+    const chat = await loadFlow(FLOWS["chat.yaml"]!.replace("- ${recap}\n", "- user: an older summary\n"), {
       sourceLabel: "chat.yaml",
       env: NO_ENV,
       baseDir: root,
@@ -369,11 +371,12 @@ test(
       skills: new Map([[SKILL.name, SKILL]]),
       models: serving(model),
     });
+    const folds = (request: Request) => request.messages[0]!.text().startsWith(SUMMARIZER_FIRST_LINE);
     /** What each compaction `model` ran for read. */
-    const folded = (model: ScriptedModel) =>
-      model.requests
-        .filter((request) => request.messages[0]!.text().startsWith(SUMMARIZER_FIRST_LINE))
-        .map((request) => request.messages[1]!.text());
+    const folded = (model: ScriptedModel) => model.requests.filter(folds).map((request) => request.messages[1]!.text());
+    /** The first message each reply `model` gave read. */
+    const opened = (model: ScriptedModel) =>
+      model.requests.filter((request) => !folds(request)).map((request) => request.messages[1]!.text());
     // Four turns, as many as compaction keeps, any three of them over its budget: each turn that
     // ends has the next one fold the oldest.
     const turn = (n: number) => [{ ...line(`${n}${"x".repeat(11_000)}`), author: "review r1" }];
@@ -392,23 +395,28 @@ test(
       expect((await advance({ ...options(old), log })).status).toBe("waiting");
     }
     expect(folded(old)).toEqual(["an older transcript", "an older transcript"]);
+    expect(opened(old)).toEqual(["an older summary", "an older summary"]);
 
     const session = {
       runId: "moved", log, startedAt: "", firstLine: "go on", title: null, messages: 4, model: null, chosen: null,
     };
     const seed = await sessionSeed(session, runsDir, NO_ENV);
     expect(seed.transcript.summary).toBe("S1");
-    const model = new ScriptedModel([textReply("S3")], llmConfig);
+    const model = new ScriptedModel(["S3", "ok"].map(textReply), llmConfig);
+    const next = runLogPath(runsDir, "next");
     await runFlow(await loadChatFlow(NO_ENV, root), { ...inputs, transcript: seed.transcript }, {
       ...options(model),
       llmConfig,
-      log: runLogPath(runsDir, "next"),
+      log: next,
       runId: "next",
     });
+    await send(next, "owner_messages", line("where were we?"));
+    await advance({ ...options(model), log: next });
     const [oldest] = turn(2);
     expect(folded(model).map((text) => text.split("\n").map((entry) => JSON.parse(entry)))).toEqual([
       [{ previous_summary: "S1" }, { role: "user", author: "review r1", text: oldest!.parts[0]!.text }],
     ]);
+    expect(opened(model)).toEqual([expect.stringMatching(/^A model, not the user, wrote this summary .*: "S3"$/)]);
   },
   TIMEOUT,
 );

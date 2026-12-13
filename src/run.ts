@@ -2311,8 +2311,9 @@ export interface AdvanceOptions {
   checkLlmConfigs?: LlmConfigsCheck | null;
   /**
    * @internal Only make the checks of a run that moves, of its tools, skills and memories, though
-   * this one may have nothing to do. It appends nothing, and its result says `waiting` of any run
-   * that hasn't ended, a crashed one too.
+   * this one may have nothing to do. It appends nothing, though opening the log cuts off a torn last
+   * line, and opening a memory may settle a change that a crash cut short. Its result says `waiting`
+   * of any run that hasn't ended, a crashed one too.
    */
   checkOnly?: boolean;
 }

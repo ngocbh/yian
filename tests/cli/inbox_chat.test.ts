@@ -6,7 +6,9 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1127,7 +1129,7 @@ describe("runOrChat", () => {
 
   /**
    * `yian run`'s command on `flow` with a fresh log in `tmp` (`flow` undefined under `--resume`),
-   * stdin and stderr fake TTYs when `tty`, `typed` written ahead, the chat's clock virtual and its
+   * stdin and stderr fake TTYs when `tty` (stdout and what stderr shows too when `outTty`), `typed` written ahead, the chat's clock virtual and its
    * signals the test's; `models` serves its agents, and `env` holds their model and key.
    * `checkMcpSdk` stands in for the look for the MCP SDK, which the tests have.
    */
@@ -1135,14 +1137,15 @@ describe("runOrChat", () => {
     flow: string | undefined,
     {
       tty = true,
+      outTty = false,
       typed = "",
       models,
       checkMcpSdk,
       env = {},
       ...options
-    }: Partial<RunOrChatOptions> & { tty?: boolean; typed?: string; env?: Record<string, string> } & Pick<InboxChatDeps, "models" | "checkMcpSdk"> = {},
+    }: Partial<RunOrChatOptions> & { tty?: boolean; outTty?: boolean; typed?: string; env?: Record<string, string> } & Pick<InboxChatDeps, "models" | "checkMcpSdk"> = {},
   ) {
-    const { io, stdin, stdout, stderr } = chatIo({ tty, env });
+    const { io, stdin, stdout, stderr } = chatIo({ tty, outTty, env });
     stdin.write(typed);
     const log = join(tmp, `run-${(runs += 1)}.jsonl`);
     const code = await runOrChat(
@@ -1565,11 +1568,76 @@ describe("runOrChat", () => {
         const result = await runOn(undefined, { resume: log, typed: `go${ENTER}`, env: XAI, mcpConfig: [config(fake())] });
 
         waited(result);
+        expect(result.stderr).toMatch(/\nchat not opened: .*(echo|fake|pack).*\n$/);
         expect(readFileSync(log)).toEqual(before);
         expect(existsSync(pid)).toBe(false);
       },
       TIMEOUT,
     );
+
+    describe("--resume of a run with a server, a memory and a tool module", () => {
+      const KEEPS =
+        'id: keeps\nname: keeps\nllm_config: {provider: xai, model: grok-4.3}\ninput:\n  m: !Inbox(str)\n  notes: !FileMemory\nnodes:\n' +
+        '  heard: {kind: call, call: take, input: {from: "${input.m}"}}\n' +
+        "  reply: {kind: call, call: {fake: echo}, runs_after: [heard], input: {text: hi}}\n" +
+        "  look: {kind: agent, prompt: go, tools: [{kit: [look]}], runs_after: [reply]}\n" +
+        "  note: {kind: call, call: {notes: append}, input: {path: n.md, text: noted}, runs_after: [reply]}\n" +
+        "output: ${look.output}\nuses: {kit: ./kit.ts}\n";
+      const kit = (description: string) =>
+        `export const look = { name: "look", description: "${description}", parameters: { type: "object" }, execute: () => "x" };\n`;
+
+      /** Leave a run of `KEEPS` waiting for its line; returns its log, its memory's folder and what starts it. */
+      const keeping = async (flagged = false) => {
+        const home = join(tmp, "home");
+        mkdirSync(home, { recursive: true, mode: 0o700 });
+        writeFileSync(join(tmp, "kit.ts"), kit("one"));
+        const given = { env: { ...XAI, HOME: home }, mcpConfig: [config(fake())] };
+        const own = join(home, "own");
+        const memory = flagged ? [`notes=${own}`] : [];
+        const { code, log, stderr } = await runOn(flowFile(KEEPS, "keeps.yaml"), { ...given, tty: false, memory });
+        expect(code, stderr).toBe(0);
+        const kept = defaultLocation(home, defaultIdentity(realpathSync(tmp), "keeps", "notes"), "FileMemory");
+        return { log, memory: flagged ? own : kept, given };
+      };
+
+      test(
+        "opens the chat when each is as it was",
+        async () => {
+          const { log, memory, given } = await keeping();
+          const models = serving(new ScriptedModel([textReply("looked")], { provider: "xai", model: "grok-4.3" }));
+          const result = await runOn(undefined, { ...given, resume: log, models, typed: `go${ENTER}/exit${ENTER}` });
+          expect([result.code, result.stdout], result.stderr).toEqual([0, "hi\n"]);
+          expect(readFileSync(join(memory, "n.md"), "utf8")).toContain("noted");
+        },
+        2 * TIMEOUT,
+      );
+
+      test.each<[string, (memory: string) => void, string, boolean]>([
+        ["a memory that isn't at its location", (at) => renameSync(at, `${at}.old`), "isn't at its location; bind it with --memory", false],
+        ["a memory bound with --memory, which isn't given now", () => {}, "isn't at its location; bind it with --memory", true],
+        ["a memory that is another now", (at) => writeFileSync(join(at, ".yian", "identity"), "other"), "this memory is `other`, not `", false],
+        ["a memory with a damaged journal", (at) => writeFileSync(join(at, ".yian", "journal.jsonl"), "junk\njunk\n"), "line 1 isn't a journal line", false],
+        ["a tool module that throws", () => writeFileSync(join(tmp, "kit.ts"), 'throw new Error("boom\\x1b[2J");\n'), "kit.ts failed to import: Error: boom\n", false],
+        ["a tool module whose tool changed", () => writeFileSync(join(tmp, "kit.ts"), kit("two")), "tool_modules.kit.ts.look description differs from the recorded one", false],
+      ])(
+        "with %s says why no chat opened, the log as it was",
+        async (_what, spoil, why, flagged) => {
+          const { log, memory, given } = await keeping(flagged);
+          const before = readFileSync(log);
+          spoil(memory);
+
+          const result = await runOn(undefined, { ...given, resume: log, typed: `go${ENTER}`, outTty: true });
+
+          waited(result);
+          const said = result.stderr.slice(result.stderr.indexOf(`--resume ${log}`));
+          expect(said).toMatch(/^.*\nchat not opened: .*\n$/);
+          expect(said).toContain(why);
+          expect(said).not.toContain("\x1b");
+          expect(readFileSync(log)).toEqual(before);
+        },
+        TIMEOUT,
+      );
+    });
 
     test(
       "--resume with its servers configured goes on with the chat",

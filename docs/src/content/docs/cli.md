@@ -218,6 +218,7 @@ chat, `yian run` exits once the run returns, and the calls still running end wit
 next resume treats them the same way.
 
 A chat that stops prints `continue with: yian run --resume LOG`; run it on a terminal to go on.
+When the run can't go on, say because one of its memories was moved, the command says why.
 
 ### Memory
 

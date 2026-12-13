@@ -1552,7 +1552,8 @@ export async function inboxChat(
  * With `resume`, the chat a stop left in that log goes on (`inboxChat` with `resume`) under the
  * same conditions, judged on the flow the log recorded, and when no fresh-run flag is given;
  * a run that has ended or never started, one that would refuse to go on with the tools `run` gives
- * it (`goesOn`), or a log that can't be read, goes to `run` to report.
+ * it (`resumeRefusal`), or a log that can't be read, goes to `run` to report. `run` only says of a
+ * waiting run that it waits, so why it would refuse is then printed here.
  *
  * The chat's start-up comes before `run` sets anything up, so the two never share the terminal,
  * the signals or stderr.
@@ -1567,7 +1568,14 @@ export async function runOrChat(
   deps: InboxChatDeps = {},
 ): Promise<number> {
   if (options.resume !== undefined) {
-    if (!(await chatsOnResume(flowPath, options, io))) return run(flowPath, options, io);
+    const flow = await resumedChatFlow(flowPath, options, io);
+    if (flow === null) return run(flowPath, options, io);
+    const refusal = needsMcp(flow) ? await resumeRefusal(flow, options, io) : null;
+    if (refusal !== null) {
+      const code = await run(flowPath, options, io);
+      if (code === 0) await io.stderr.write(`chat not opened: ${forTerminal(refusal, io.stderr)}\n`);
+      return code;
+    }
     const { inbox, numWorkers, engineTrace, resume, mcpConfig, memory, fillId } = options;
     const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, mcpConfig, memory, fillId };
     return inboxChat(undefined, resumeOptions, io, deps, { by: TYPIST });
@@ -1584,39 +1592,44 @@ export async function runOrChat(
 const TYPIST: Author = Object.freeze({ kind: "user", name: CHAT_PERSON });
 
 /**
- * Whether `runOrChat` goes on with the chat recorded at `options.resume`: on a TTY, not under
- * `json`, with no FLOW or fresh-run flag, for a run that started and hasn't ended whose recorded
- * flow the chat could take. Writes nothing.
+ * Return the recorded flow of the run at `options.resume` when the chat could take it, else `null`:
+ * on a TTY, not under `json`, with no FLOW or fresh-run flag, for a run that started and hasn't
+ * ended. Writes nothing.
  */
-async function chatsOnResume(flowPath: string | undefined, options: RunOrChatOptions, io: CliIo): Promise<boolean> {
-  if (flowPath !== undefined || options.json || !atTerminal(io)) return false;
+async function resumedChatFlow(
+  flowPath: string | undefined,
+  options: RunOrChatOptions,
+  io: CliIo,
+): Promise<ComposedFlow | null> {
+  if (flowPath !== undefined || options.json || !atTerminal(io)) return null;
   const fresh = [options.inputs, options.log, options.provider, options.model, options.embedding, options.fillFile];
   const lists = [options.inputValues, options.fill ?? []];
-  if (fresh.some((value) => value !== undefined) || lists.some((list) => list.length > 0)) return false;
+  if (fresh.some((value) => value !== undefined) || lists.some((list) => list.length > 0)) return null;
   let flow: ComposedFlow | null;
   try {
     const { status } = inspectRun(options.resume!);
-    if (status === "succeeded" || status === "failed" || status === "cancelled" || status === "unstarted") return false;
+    if (status === "succeeded" || status === "failed" || status === "cancelled" || status === "unstarted") return null;
     flow = await loadRecordedFlow(options.resume!, { env: io.env });
   } catch {
-    return false;
+    return null;
   }
-  if (flow === null) return false;
+  if (flow === null) return null;
   const count = lineInboxes(flow).length;
-  if (options.inbox !== undefined ? count === 0 : count !== 1) return false;
-  return !needsMcp(flow) || (await goesOn(flow, options, io));
+  return (options.inbox !== undefined ? count > 0 : count === 1) ? flow : null;
 }
 
 /**
- * Whether the run recorded at `options.resume`, whose `flow` names tools yian doesn't have, takes the
- * tools `run` would give it, by the checks `advance` makes before it moves a run. They may be a
- * program's, which no command has: a line typed to such a run would be in its log, and the run then
- * refused. A configured server that is missing is no refusal here: the chat names it. Writes nothing.
+ * Why the run recorded at `options.resume`, whose `flow` names tools yian doesn't have, would refuse
+ * the tools, skills and memories `run` would give it, by the checks `advance` makes before it moves a
+ * run, or `null`. The tools may be a program's, which no command has: a line typed to such a run
+ * would be in its log, and the run then refused. A configured server that is missing is no refusal
+ * here: the chat names it. It appends nothing to the log, but as any resume does, it cuts off a last
+ * line that a crash left torn, and a memory it opens settles a change that one cut short.
  */
-async function goesOn(flow: ComposedFlow, options: RunOrChatOptions, io: CliIo): Promise<boolean> {
+async function resumeRefusal(flow: ComposedFlow, options: RunOrChatOptions, io: CliIo): Promise<string | null> {
   const log = options.resume!;
   const { env } = io;
-  // What is wrong is reported by what comes next, the chat or `run`.
+  // What else there is to say is said by what comes next, the chat or `run`.
   const silent: CliIo = { ...io, stderr: { write: async () => {} } };
   const check = async () => {
     const servers = runServers(flow, options.mcpConfig, env, silent, log);
@@ -1632,9 +1645,9 @@ async function goesOn(flow: ComposedFlow, options: RunOrChatOptions, io: CliIo):
   };
   try {
     await withWarnings(() => {}, check);
-    return true;
-  } catch {
-    return false;
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
   }
 }
 

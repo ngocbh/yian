@@ -407,6 +407,11 @@ const CALLABLE_RULE =
   "a model's tool names take letters, digits, `_` and `-`, start with a letter or `_`, " +
   "and are at most 64 characters";
 
+/** Whether a model can call a tool it sees as `visible`. */
+export function isCallableName(visible: string): boolean {
+  return CALLABLE_NAME.test(visible);
+}
+
 /**
  * Refuse a granted tool whose visible name a model can't call: a group or tool name with other
  * characters, or a `<group>_<tool>` past 64 characters.
@@ -416,7 +421,7 @@ const CALLABLE_RULE =
  */
 export function checkVisibleNames(granted: readonly GrantedTool[]): void {
   for (const tool of granted) {
-    if (CALLABLE_NAME.test(tool.visible)) continue;
+    if (isCallableName(tool.visible)) continue;
     const place =
       tool.group === null ? `tool \`${tool.tool}\`` : `group \`${tool.group}\`'s \`${tool.tool}\``;
     let fix: string;

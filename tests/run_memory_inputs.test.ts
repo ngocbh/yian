@@ -152,7 +152,7 @@ test("hostInputs takes an instance or, for an Optional memory, null, and leaves 
   );
 });
 
-test("a memory input named like a host tool group fails at run start", async () => {
+test("a memory input named like a host tool, tool group or tool set fails at run start", async () => {
   const text = FLOW.replace("    prompt: ", "    tools: [lessons]\n    prompt: ");
   const memory = new FakeMemory();
   const tool = new FunctionTool({
@@ -171,6 +171,9 @@ test("a memory input named like a host tool group fails at run start", async () 
   // Also one the run would open on first use.
   await expect(run(text, { question: "q", lessons: memory }, { tools: { lessons: unstarted() } })).rejects.toThrow(
     "AGENT node 'answer': `lessons` is both a memory input and a tool group of this run; rename one",
+  );
+  await expect(run(text, { question: "q", lessons: memory }, { tools: { lessons: toolGroups({}) } })).rejects.toThrow(
+    "AGENT node 'answer': `lessons` is both a memory input and a tool set of this run; rename one",
   );
   expect(memory.opens).toBe(0);
 });

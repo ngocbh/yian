@@ -1769,6 +1769,7 @@ export class RunServers {
   readonly #holders: ReadonlyMap<string, { readonly server: McpServer; readonly place: string | null }>;
   /** Every server passed unopened, a key's holder or not. */
   readonly #unopened: readonly { readonly key: string; readonly place: string | null; readonly server: McpServer }[];
+  readonly #members: readonly MemberServer[];
   /** The members the host opened. */
   readonly #hostOpened: ReadonlySet<McpServer>;
   readonly #token: string;
@@ -1798,6 +1799,7 @@ export class RunServers {
     const held = [...top, ...members.filter(({ holder }) => holder)];
     this.#holders = new Map(held.map(({ key, place, server }) => [key, { place, server }]));
     this.#unopened = [...top, ...members.filter(({ hostOpened }) => !hostOpened)];
+    this.#members = members;
     this.#hostOpened = new Set(members.filter(({ hostOpened }) => hostOpened).map(({ server }) => server));
     this.#token = token;
     this.#listings = listings;
@@ -1837,6 +1839,11 @@ export class RunServers {
   /** The keys that name one of these servers, the top-level ones first, in `tools` order. */
   get keys(): readonly string[] {
     return [...this.#holders.keys()];
+  }
+
+  /** The keys in the tool set `set`, in its order. Each names its server there when that is its `place`. */
+  members(set: string): readonly string[] {
+    return this.#members.filter(({ place }) => place === set).map(({ key }) => key);
   }
 
   /**

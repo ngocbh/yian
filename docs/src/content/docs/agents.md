@@ -325,6 +325,7 @@ server. Each entry grants one of these:
 | `ask_user` | One tool | `ask_user` |
 | `github` | A whole group | `github_search`, `github_create_issue`, ... |
 | `{github: [search]}` | Some tools of a group | `github_search` |
+| `mcp` | Every server in a program's [tool set](/embedding/#tool-sets) | `github_search`, `notes_read`, ... |
 
 - A group's tools show as `<group>_<tool>`, so two groups may each have a `search`.
 - A bare tool name, such as `search`, finds a group's tool when only one group has it, and keeps
@@ -333,8 +334,11 @@ server. Each entry grants one of these:
 - The run fails before it starts when a granted name is missing or held by two groups, a group
   lacks a listed tool, or two granted tools would show one name.
 - It also fails when a node names `search` bare, which is another group's tool, and a node of the
-  same flow names `{search: [query]}`, a server in a [tool set](/embedding/#tool-sets). Name the tool
-  as `{toolbox: [search]}`.
+  same flow names `{search: [query]}`, a server in a tool set. Name the tool as
+  `{toolbox: [search]}`.
+- One key names one group. A server of a granted tool set is left out, with a line in the system
+  prompt, when its key names another entry of the run's tools, or when the agent's own list uses its
+  key or a name one of its tools would show under ([the details](/embedding/#tool-sets)).
 
 | Where tools come from | How |
 |---|---|
@@ -444,8 +448,8 @@ The file uses the `mcpServers` format other MCP clients use:
   `call: {github: search}`) starts on first use: when an agent that grants it starts, or when a
   TOOL node calls it. A server nothing reaches never starts. The run lists each server's tools
   once, records them in its log and keeps that list.
-- A host program may pass servers in a [tool set](/embedding/#tool-sets). Name each by its own key,
-  as here.
+- A host program may pass servers in a [tool set](/embedding/#tool-sets). Grant them all by the set's
+  key, or name one by its own, as here.
 - A bare tool name, as `call: search` or a grant of `search`, starts the servers before the run,
   in file order, until one lists it, then stops those the flow doesn't use. So name the server
   when one is slow to start or does something when it starts.

@@ -1263,7 +1263,7 @@ async function startRun(
         if (banner !== null) await io.stderr.write(banner);
       }
       const onEvent = reporter === null ? null : (event: RunEvent) => reporter.handle(event);
-      const live = reporter === null ? null : leftOutServers((line) => reporter.warn(line));
+      const live = reporter === null ? null : leftOutServers((line) => reporter.warn(line))();
       /**
        * Print `log`, then start the run with `start`. With `runDir`, the run folder this command made
        * for `log`, the folder is removed when the command ends before the run created the log in it.

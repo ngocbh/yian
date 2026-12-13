@@ -16,7 +16,7 @@ import type { Env } from "../defaults.ts";
 import { reprText, shellQuote } from "../diagnostics.ts";
 import { type LeftOutReason, type ToolOffer, TOOLS_OFFERED_STEP } from "../nodes/contracts.ts";
 import { homeDir, isSystemError, warn as platformWarn } from "../platform.ts";
-import { LiveChannel } from "../runtime/live.ts";
+import { LiveChannel, type LiveFrame } from "../runtime/live.ts";
 import { decodeRecord, NodeStepRecord } from "../runtime/log.ts";
 import { groupText, type McpServer, type McpServerOptions, mcpServer } from "../tools/mcp.ts";
 import { registeredTools, RESERVED_TOOL_NAMES } from "../tools/registry.ts";
@@ -102,17 +102,16 @@ function sameFailure(one: string, other: string): boolean {
 }
 
 /**
- * Return the live channel for a run, or for every move of a chat, that has `say` tell the user of each MCP
+ * Return what gives a run its live channel, one for all its moves, that has `say` tell the user of each MCP
  * server an agent didn't get, and why, as the run records it (`tools_offered`): a failed start in the words
- * of the log. Each way a server fails to start (`sameFailure`), and each other reason, is told once, a failed
- * start again after an agent got the server.
+ * of the log. Each way a server fails to start (`sameFailure`), and each other reason, is told once over all
+ * the runs given one, a chat's and its flows', a failed start again after an agent got the server.
  */
-export function leftOutServers(say: (line: string) => void): LiveChannel {
+export function leftOutServers(say: (line: string) => void): () => LiveChannel {
   // The failed starts told of each server, dropped once an agent got it.
   const failures = new Map<string, string[]>();
   const told = new Set<string>();
-  const live = new LiveChannel();
-  live.subscribe((frame) => {
+  const hear = (frame: LiveFrame) => {
     if (frame.type !== "record" || !frame.line.includes(TOOLS_OFFERED_STEP)) return;
     const { record } = decodeRecord(frame.line);
     if (!(record instanceof NodeStepRecord) || record.step["kind"] !== TOOLS_OFFERED_STEP) return;
@@ -135,8 +134,12 @@ export function leftOutServers(say: (line: string) => void): LiveChannel {
       told.add(key);
       say(failureLine(`an agent doesn't get the tools of ${server}: ${FIXES[reason]}`));
     }
-  });
-  return live;
+  };
+  return () => {
+    const live = new LiveChannel();
+    live.subscribe(hear);
+    return live;
+  };
 }
 
 /** Builds the configured servers, by name, new and not yet open: each `runFlow` and `advance` takes its own. */

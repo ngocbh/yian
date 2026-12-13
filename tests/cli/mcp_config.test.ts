@@ -18,6 +18,7 @@ import type { Env } from "../../src/defaults.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { LEFT_OUT_REASONS } from "../../src/nodes/contracts.ts";
 import { runFlow } from "../../src/run.ts";
+import type { LiveChannel } from "../../src/runtime/live.ts";
 import { MemoryRunLog, NodeStepRecord } from "../../src/runtime/log.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { McpServer, mcpServer, type McpServerSpec } from "../../src/tools/mcp.ts";
@@ -527,7 +528,7 @@ describe("what is said of the servers an agent didn't get", () => {
     mcpServer({ command: process.execPath, args: ["-e", `process.stderr.write(${JSON.stringify(lines.join("\n"))}); process.exit(1)`] });
 
   /** Run one agent granting `grants`, given `tools`, on `live`. */
-  async function start(live: ReturnType<typeof leftOutServers>, tools: Record<string, ToolEntry>, grants = "mcp") {
+  async function start(live: LiveChannel, tools: Record<string, ToolEntry>, grants = "mcp") {
     const flow = await loadFlow(
       "id: f\nname: f\nllm_config: {provider: openai, model: test-model}\n" +
         `nodes:\n  worker: {kind: agent, prompt: go, tools: [${grants}]}\noutput: \${worker.output}\n`,
@@ -537,12 +538,12 @@ describe("what is said of the servers an agent didn't get", () => {
   }
 
   /** Append to a log under `live` an agent's offer with `leftOut` and `groups`. */
-  const offer = (live: ReturnType<typeof leftOutServers>, leftOut: Value[], groups: Value[] = []) =>
+  const offer = (live: LiveChannel, leftOut: Value[], groups: Value[] = []) =>
     live.wrap(new MemoryRunLog("r")).append(new NodeStepRecord("a", 1, { kind: "tools_offered", sets: {}, groups, left_out: leftOut }));
 
   test("each way a server fails to start is said once, and again after it worked", async () => {
     const said: string[] = [];
-    const live = leftOutServers((line) => void said.push(line));
+    const live = leftOutServers((line) => void said.push(line))();
     const turn = async (server: McpServer) => {
       await start(live, { mcp: toolGroups({ git: server }) });
       return said.splice(0);
@@ -560,7 +561,7 @@ describe("what is said of the servers an agent didn't get", () => {
 
   test("a server that exits at once is said once, however yian found out, whatever time it writes", () => {
     const said: string[] = [];
-    const live = leftOutServers((line) => void said.push(line));
+    const live = leftOutServers((line) => void said.push(line))();
     const fails = (error: string) => {
       offer(live, [{ group: "git", place: "mcp", source: "mcp", reason: "didnt_start", error }]);
       return said.splice(0).length;
@@ -575,9 +576,24 @@ describe("what is said of the servers an agent didn't get", () => {
     expect([hangs, closed(""), late(""), closed(""), hangs, late("")].map(fails)).toEqual([1, 1, 1, 0, 0, 0]);
   });
 
+  test("the runs of one chat share what was said", () => {
+    const said: string[] = [];
+    const newLive = leftOutServers((line) => void said.push(line));
+    const gone = { group: "git", place: "mcp", source: "mcp", reason: "didnt_start", error: "no such server" };
+    const left = [gone, { ...gone, group: "gh", reason: "name_clash", error: null }];
+    const one = newLive();
+    offer(one, left);
+    const other = newLive();
+    for (const live of [other, one]) offer(live, left);
+    expect(said).toHaveLength(2);
+    offer(other, [], [{ group: "git", place: "mcp", source: "mcp", digest: "0" }]);
+    offer(one, [gone]);
+    expect(said).toEqual([expect.stringContaining("'git'"), expect.stringContaining("'gh'"), said[0]]);
+  });
+
   test("what the server wrote is on the one line, its controls escaped, and the middle of a long text left to the log", async () => {
     const said: string[] = [];
-    const live = leftOutServers((line) => void said.push(line));
+    const live = leftOutServers((line) => void said.push(line))();
     const wrote = exits("\x1b[2J\x1b]0;title\x07red", "", "\ttab\u2028next\u202elast\x85end");
     await start(live, { mcp: toolGroups({ git: wrote, long: exits(`start ${"x".repeat(2_000)} end`) }) });
     expect(said).toHaveLength(2);
@@ -588,7 +604,7 @@ describe("what is said of the servers an agent didn't get", () => {
 
   test("a server left out for its names is said once, with what to do; one the agent got at another place isn't", async () => {
     const said: string[] = [];
-    const live = leftOutServers((line) => void said.push(line));
+    const live = leftOutServers((line) => void said.push(line))();
     const own = tool({ name: "git", description: "Mine.", parameters: { type: "object" }, execute: () => "" });
     for (let turn = 0; turn < 2; turn++) await start(live, { git: own, mcp: toolGroups({ git: named("search") }) }, "git, mcp");
     expect(said).toEqual([
@@ -603,7 +619,7 @@ describe("what is said of the servers an agent didn't get", () => {
 
   test("each reason a log may give has a line that names the server", () => {
     const said: string[] = [];
-    const live = leftOutServers((line) => void said.push(line));
+    const live = leftOutServers((line) => void said.push(line))();
     const left = LEFT_OUT_REASONS.map((reason, at) => ({
       group: `s${at}`, place: "mcp", source: reason === "not_passed" ? null : "mcp", reason, error: reason === "didnt_start" ? "no such server" : null,
     }));

@@ -50,6 +50,7 @@ import {
   type WaitInfo,
   withdraw,
 } from "../run.ts";
+import type { LiveChannel } from "../runtime/live.ts";
 import {
   type InboxClosedRecord,
   iterRunRecords,
@@ -192,6 +193,8 @@ export interface InboxChatHost {
    * of unopened MCP servers, which belong to one call. Absent, the servers `yian run` would pass.
    */
   callTools?: () => Readonly<Record<string, ToolEntry>>;
+  /** The run's live channel; absent, one that warns of the servers an agent doesn't get, unless `quiet`. */
+  live?: LiveChannel;
   /**
    * The sends the host makes to the inbox itself, such as its child runs' reports. `subscribe`
    * calls its listener with each once it is in the log, or once it is held, and returns what ends
@@ -1032,7 +1035,7 @@ export async function inboxChat(
     };
     const shared = {
       onEvent,
-      live: options.quiet === true ? null : leftOutServers(configWarning(io)),
+      live: host.live ?? (options.quiet === true ? null : leftOutServers(configWarning(io))()),
       onStream: view === null ? null : (chunk: StreamChunk) => view.onStream(chunk),
       // Read at each `...shared`, so each call gets servers of its own.
       get tools() {

@@ -78,6 +78,7 @@ import { type ChatCommandOutcome, inboxChat, type InboxChatHost, type InboxNews 
 import {
   checkMcpSetName,
   configWarning,
+  leftOutServers,
   loadMcpConfig,
   MCP_SET,
   McpConfigError,
@@ -872,6 +873,8 @@ export async function chat(
     return rootSkills;
   };
   const servers = await chatServers(env, out, deps.checkMcpSdk ?? checkMcpSdk);
+  // Shared, so a server the chat has told of isn't told again for a flow it starts.
+  const newLive = leftOutServers(configWarning(out));
   const scheduler = deps.scheduler ?? realScheduler;
   const choices = deps.modelChoices ?? (() => loginModels(plainIo, deps.auth));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.
@@ -910,6 +913,7 @@ export async function chat(
       skillsFor,
       consoleFile: consoleFileFor(fresh.path),
       servers,
+      live: newLive,
       ...deps.children,
     });
     // Told each report sent to the chat's log, which moves the run to read it, or held.
@@ -1038,6 +1042,7 @@ export async function chat(
           skills: new Map([[skill.name, skill]]),
           tools,
           callTools: () => ({ [MCP_SET]: toolGroups(servers()) }),
+          live: newLive(),
           queue: CHAT_QUEUE,
           news: {
             subscribe: (heard) => {

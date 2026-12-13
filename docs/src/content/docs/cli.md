@@ -395,7 +395,8 @@ It also has the `composing-agents` skill, yian's guide to writing flows.
 [package MCP needs](/agents/#mcp-servers) isn't installed, the chat prints a warning and goes on
 without your servers. A server that doesn't start, or is named like one of the assistant's own
 tools, is left out: the chat prints [a warning](#skills-and-mcp-servers), and the assistant gets a
-note.
+note. The chat also warns of a server that an agent of a flow it starts doesn't get, unless it has
+said so already.
 
 ### Approvals
 

@@ -1623,7 +1623,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
   when no MCP config has one the run started with. It passes one tool set, `mcp`, so it can't resume
   a run that grants another.
 - When the tools differ from an earlier start's, some Claude models get the history
-  [without its thinking](/agents/#a-list-prompt).
+  [without its thinking](/agents/#thinking-in-a-history).
 
 ## Inspect runs
 
@@ -1661,7 +1661,7 @@ its outcome until its agent records the closer, which a cancelled run's agent ne
 More outcomes may come, so show one you don't know as it is.
 
 `agentCall` rebuilds the request from the log, and `digestMismatch` says whether it differs from the
-one that was sent. When it can't rebuild it, `request` is `null` and `unrebuilt` says why:
+one the run made. When it can't rebuild it, `request` is `null` and `unrebuilt` says why:
 
 | `unrebuilt` | The call |
 |---|---|
@@ -1673,6 +1673,11 @@ one that was sent. When it can't rebuild it, `request` is `null` and `unrebuilt`
 
 yian records all that `skill`, `tool`, `offer` and `steps` need, so a log without it was edited or
 damaged. More reasons may come, so show one you don't know as it is.
+
+`request` is the request before yian writes it for the provider, so the model may have read less than
+it lists. `reasoning` parts go only to a provider
+[that takes them back](/agents/#thinking-in-a-history), and an image may have gone as a
+[short note](/agents/#a-list-prompt). The view marks neither.
 
 `nodeView(log, nodeId, attempt, { env, codeRoot })` reads one attempt of a node of any kind,
 `attempt` counting its starts from 1 (a resume that restarts a node starts the next). A grown

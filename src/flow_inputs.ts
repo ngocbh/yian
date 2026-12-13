@@ -1,9 +1,9 @@
 /**
  * A flow's inputs as a host sees them before it starts a run: their JSON Schema (`inputSchema`),
  * `runFlow`'s check of a run's inputs made with no log and no run (`checkInputs`), so a host can
- * refuse a bad start before it makes anything of its own, the inputs a model gave with each user
- * message in them signed by who gave them (`signInputs`), and the memory tools the flow can call on
- * each memory input (`memoryUses`), so a host can hold a flow to its own policy on a memory.
+ * refuse a bad start before it makes anything of its own, the inputs a model or a person gave with
+ * each user message in them signed by who gave them (`signInputs`), and the memory tools the flow can
+ * call on each memory input (`memoryUses`), so a host can hold a flow to its own policy on a memory.
  *
  * `checkInputs` takes the inputs as `runFlow` takes them (`boundaryInputs`), checks the memory
  * instances as a run does before it opens them (`checkBindings`), and binds the inputs with START's
@@ -97,13 +97,29 @@ export interface CheckInputsOptions {
   memoriesBoundLater?: boolean;
 }
 
-/** `signInputs` options. */
-export interface SignInputsOptions {
-  /**
-   * Who gave the inputs: the label each user message in them is signed with, one `labelRefusal`
-   * takes that reads as none of `people`.
-   */
-  author: string;
+/**
+ * `signInputs` options: who gave the inputs, as whom each user message in them is signed, and how they
+ * are read. A model gave them as `author`; one of the run's people did as `person`.
+ */
+export type SignInputsOptions = SignerOptions &
+  (
+    | {
+        /** The model's label, one `labelRefusal` takes that reads as none of `people`. */
+        author: string;
+        person?: undefined;
+      }
+    | {
+        /**
+         * The person, one of `people` as spelled there, whose name `labelRefusal` takes. Only who the
+         * host itself knows gave the inputs: never a name a model or a flow gave.
+         */
+        person: string;
+        author?: undefined;
+      }
+  );
+
+/** What `signInputs` takes whoever gave the inputs. */
+interface SignerOptions {
   /** The run's people, as `runFlow`'s `background.people` gives them; `null` (the default) for `["the user"]`. */
   people?: readonly string[] | null;
   /**
@@ -260,10 +276,11 @@ export async function checkInputs(
 
 /**
  * Return `inputs`, which a run of `flow` is to start with, as a new record with each user message in
- * them signed by `options.author`, as a child flow's start signs its owner's model's (`ChildFlows`).
- * Call it on the inputs a model gave, before `checkInputs` and `runFlow`: unsigned, a user message
- * there reaches the flow's agents as their own user's. Not on `checkInputs`' result, whose defaults,
- * the flow's own, it would sign too.
+ * them signed by `options.author`, as a child flow's start signs its owner's model's (`ChildFlows`),
+ * or by `options.person`, as a message that person sends the run's inbox is.
+ * Call it on the inputs a model or a person gave, before `checkInputs` and `runFlow`: unsigned, a user
+ * message there reaches the flow's agents as their own user's. Not on `checkInputs`' result, whose
+ * defaults, the flow's own, it would sign too.
  *
  * Each input is read through its declared type. A user `Message` with no author is signed where the
  * type allows an author, and a `{role: user, text}` message becomes a signed `Message` where the type
@@ -281,10 +298,10 @@ export async function checkInputs(
  *
  * @param options See `SignInputsOptions`.
  * @throws SigningRefused For a message or an input refused, with its `code` and its `path` in `inputs`.
- * @throws TypeError when `flow` isn't a `ComposedFlow`, the author isn't a string, or `people` isn't
- *   a list of names.
- * @throws RangeError when `flow` is a library, or `labelRefusal` refuses the author, or it reads as
- *   one of `people` (`labelsAlike`).
+ * @throws TypeError when `flow` isn't a `ComposedFlow`, the author or the person isn't a string, both
+ *   are given, or `people` isn't a list of names.
+ * @throws RangeError when `flow` is a library, or `labelRefusal` refuses the author or the person, or
+ *   the author reads as one of `people` (`labelsAlike`), or the person isn't one of them.
  * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
  */
 export function signInputs(
@@ -293,17 +310,30 @@ export function signInputs(
   options: SignInputsOptions,
 ): Record<string, unknown> {
   checkFlow(flow, "signInputs");
-  const author = checkedLabel(options.author, "an author");
-  const { people = null } = options;
-  const names = isList(people) && people.every((name) => typeof name === "string" && name !== "");
-  if (people !== null && !names) throw new YianTypeError("people must be a list of names");
-  const person = (people ?? DEFAULT_PEOPLE).find((each) => labelsAlike(author, each) !== null);
-  if (person !== undefined) throw new YianRangeError(`an author ${reprText(author)} reads as the person ${reprText(person)}`);
+  const label = signerOf(options);
   return withEnv(options.env ?? processEnv, () => {
     const levels = current().maxValueNesting;
     if (isRecord(inputs)) refuseDeeper(flow, inputs, levels);
-    return inputsSignedBy(flow, inputs, author, levels) as Record<string, unknown>;
+    return inputsSignedBy(flow, inputs, label, levels) as Record<string, unknown>;
   });
+}
+
+/** The label `signInputs` signs with: the author's, which no person has, or the person's. Throws as it does. */
+function signerOf({ author, person, people = null }: SignInputsOptions): string {
+  if (author !== undefined && person !== undefined) {
+    throw new YianTypeError("signInputs takes an author or a person, not both");
+  }
+  const label = person === undefined ? checkedLabel(author, "an author") : checkedLabel(person, "a person");
+  const names = isList(people) && people.every((name) => typeof name === "string" && name !== "");
+  if (people !== null && !names) throw new YianTypeError("people must be a list of names");
+  const listed = people ?? DEFAULT_PEOPLE;
+  if (person !== undefined) {
+    if (!listed.includes(label)) throw new YianRangeError(`${reprText(label)} isn't one of the run's people`);
+    return label;
+  }
+  const alike = listed.find((each) => labelsAlike(label, each) !== null);
+  if (alike !== undefined) throw new YianRangeError(`an author ${reprText(label)} reads as the person ${reprText(alike)}`);
+  return label;
 }
 
 /**

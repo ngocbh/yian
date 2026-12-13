@@ -331,10 +331,22 @@ try {
 
 `signInputs(flow, inputs, { author, people, env })` returns a new record with each user message in
 the inputs signed by `author`, read through each input's declared type as a
-[child flow's start](#child-flows) reads its owner's model's, as Who sent it says. It throws a
-`SigningRefused` for inputs it won't pass, with its `code` and its `path` in the inputs. Its message
-says why and where, for the model. It looks for each code in every input before the next, in this
-order:
+[child flow's start](#child-flows) reads its owner's model's, as Who sent it says.
+
+When one of the run's people gives the inputs, as in a form, sign them as that person, with
+`person` in place of `author`:
+
+```ts check=fragment
+const inputs = signInputs(flow, formInputs, { person: "lan", people: ["lan", "mai"] });
+```
+
+The flow's agents then hear those messages from `lan`, as they hear a message `lan` sends the run's
+inbox. Take the person from your own sign-in, never from the inputs or from anything a model or a
+flow wrote: yian can't tell who gave them.
+
+It throws a `SigningRefused` for inputs it won't pass, a person's like a model's, with its `code` and
+its `path` in the inputs. Its message says why and where, for whoever gave them. It looks for each
+code in every input before the next, in this order:
 
 | Code | What it refuses |
 |---|---|
@@ -354,12 +366,14 @@ or `tool_result` (at that item). A model that passes one forges the agent's own 
 
 - `author` is a label `labelRefusal` takes, as a child's label is, that reads as none of `people`
   (`labelsAlike`); another throws.
+- `person` is one of `people`, spelled the same, and a label `labelRefusal` takes; another throws,
+  and so does giving both `author` and `person`.
 - `people` are the run's, as you give `runFlow` in `background.people` (default `["the user"]`).
 - `env` is the one you give `runFlow`: the walk reads as many levels as that run takes.
 - A memory input, an input the flow doesn't declare, and inputs that aren't a record come back as
   given, for `runFlow` to bind or refuse.
-- Sign the model's inputs, not what `checkInputs` returns: that holds the flow's defaults, which
-  are the flow's own words, and they would be signed as `author`'s too.
+- Sign the inputs as given, not what `checkInputs` returns: that holds the flow's defaults, which
+  are the flow's own words, and they would be signed too.
 
 `memoryUses(flow)` says, without a run, what the flow can do with each memory input, such as
 `{notes: {tools: ["append", "read"], writes: true}}`: the [memory tools](/memory/#memory-tools) an

@@ -1,0 +1,17 @@
+# Another provider's connection of that name stays, and nothing is sent.
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "me", "provider_defaults": {"openai": "me", "anthropic": "claude"}, "connections": {
+      "me": {"provider": "openai", "method": "subscription", "model": "gpt-b",
+             "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
+             "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
+                             "expires_at": 4102444800, "account_id": "acct-1"}},
+      "claude": {"provider": "anthropic", "method": "api_key", "model": "claude-a",
+                 "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "endpoint": "https://api.anthropic.com",
+                 "credentials": {"api_key": "fake-key"}}}}
+env: {XAI_API_KEY: "<key:1>"}
+args: [connection, add, claude, --provider, xai, --model, grok, --auth-file, auth.json, --json]
+expect:
+  exit: 1
+  json: {format: yian.cli.v1, error: {code: connection.failed}}

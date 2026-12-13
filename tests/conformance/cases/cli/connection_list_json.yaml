@@ -1,0 +1,33 @@
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "me", "provider_defaults": {"openai": "me", "anthropic": "claude"}, "connections": {
+      "me": {"provider": "openai", "method": "subscription", "model": "gpt-b",
+             "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
+             "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
+                             "expires_at": 4102444800, "account_id": "acct-1"}},
+      "claude": {"provider": "anthropic", "method": "api_key", "model": "claude-a",
+                 "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "endpoint": "https://api.anthropic.com",
+                 "credentials": {"api_key": "fake-key"}}}}
+env: {YIAN_DEFAULT_MODEL: gpt-x, AZURE_OPENAI_API_KEY: "<key:1>"}
+args: [connection, list, --auth-file, auth.json, --json]
+expect:
+  exit: 0
+  json:
+    format: yian.cli.v1
+    connections:
+      - {name: me, id: c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, provider: openai, method: subscription,
+         endpoint: "https://chatgpt.com/backend-api/codex", model: gpt-b, organization: null,
+         project: null, header_names: []}
+      - {name: claude, id: c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, provider: anthropic, method: api_key,
+         endpoint: "https://api.anthropic.com", model: claude-a, organization: null, project: null,
+         header_names: []}
+      - {name: "env:OLLAMA_BASE_URL", id: env_a645b51c8267cbaa6b75c16b78a4a4c4, provider: ollama, method: none,
+         endpoint: "http://localhost:11434", model: null, organization: null, project: null, header_names: []}
+      - {name: "env:VLLM_BASE_URL", id: env_2aae43efa67fb7b75e264e608e6ee1cf, provider: vllm, method: none,
+         endpoint: "http://localhost:8000/v1", model: null, organization: null, project: null, header_names: []}
+    default: me
+    provider_defaults: {openai: me, anthropic: claude}
+    default_embedding: null
+    unusable: [{name: "env:AZURE_OPENAI_API_KEY"}]
+    overrides: [YIAN_DEFAULT_MODEL]

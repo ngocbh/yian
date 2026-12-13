@@ -1,0 +1,31 @@
+# The same endpoint written another way keeps the id, so the document is known whole.
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "me", "provider_defaults": {"openai": "me", "anthropic": "claude"}, "connections": {
+      "me": {"provider": "openai", "method": "subscription", "model": "gpt-b",
+             "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
+             "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
+                             "expires_at": 4102444800, "account_id": "acct-1"}},
+      "claude": {"provider": "anthropic", "method": "api_key", "model": "claude-a",
+                 "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "endpoint": "https://api.anthropic.com",
+                 "credentials": {"api_key": "fake-key"}}}}
+env: {CLAUDE_KEY: "<key:1>"}
+args: [connection, add, claude, --provider, anthropic, --api-key-env, CLAUDE_KEY, --model, claude-a,
+       --endpoint, "https://API.anthropic.com:443/", --auth-file, auth.json, --json]
+http:
+  - request: {method: GET, url: "https://api.anthropic.com/v1/models?limit=1000", headers: {x-api-key: "<key:1>"}}
+    response: {status: 200, json: {data: [{id: claude-a}], has_more: false}}
+expect:
+  exit: 0
+  stderr: "Using the anthropic key in CLAUDE_KEY\n"
+  json:
+    format: yian.cli.v1
+    connection: {name: claude, id: c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, provider: anthropic, method: api_key,
+                  endpoint: "https://api.anthropic.com", model: claude-a, organization: null, project: null,
+                  header_names: []}
+    replaced: true
+    kept_id: true
+    key_changed: true
+    default: me
+    provider_defaults: {openai: me, anthropic: claude}

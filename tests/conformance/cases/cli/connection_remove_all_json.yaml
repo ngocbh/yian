@@ -1,0 +1,9 @@
+# The way out of a version 1 store, which every other command refuses.
+kind: cli
+files:
+  auth.json: '{"version": 1, "default_provider": null, "providers": {}}'
+args: [connection, remove, --all, --auth-file, auth.json, --json]
+expect:
+  exit: 0
+  json: {format: yian.cli.v1, ok: true}
+  exists: {auth.json: false}

@@ -44,8 +44,9 @@ export {
   LLMConfig,
   type LLMProvider,
   SUPPORTED_LLM_PROVIDERS,
+  validateEndpoint,
 } from "./config.ts";
-export { callCredentials, scrubCallCredentials } from "./connection.ts";
+export { callCredentials, type Connections, scrubCallCredentials } from "./connection.ts";
 export type { Embed, Embedder, EmbeddingModel } from "../llm/embeddings.ts";
 export {
   chatModelFromConfig,

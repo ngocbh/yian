@@ -912,6 +912,11 @@ describe("a key yian holds, though it could be a name, is refused as one without
     await rig.save("work-box", "sk-a");
     Object.assign(rig.vars, { VLLM_API_KEY: "work-box", DEEPSEEK_API_KEY: "dummy", AZURE_OPENAI_API_KEY: "token-abc123" });
     expect((await run(rig, ", llm_config: {connection: work-box}")).output).toBe("ok");
+    const fromHost = { log: `${rig.log}.host`, llmConfig: { connection: "work-box" } };
+    expect((await run(rig, ', llm_config: {model: "${pick.output}"}', fromHost, { c: "m" })).output).toBe("ok");
+    rig.vars["YIAN_DEFAULT_CONNECTION"] = "work-box";
+    expect((await run(rig, "", { log: `${rig.log}.default` })).output).toBe("ok");
+    delete rig.vars["YIAN_DEFAULT_CONNECTION"];
     const missing = async (name: string) => ((await rejected(run(new Rig(rig.vars), `, llm_config: {connection: ${name}}`))) as Error).message;
     expect(await missing("my-dummy")).toContain("there is no connection 'my-dummy'");
     for (const name of ["dummy", "token-abc123", "my-token-abc123-x"]) expect(await missing(name)).toContain(REFUSED);

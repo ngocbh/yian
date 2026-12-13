@@ -1124,8 +1124,12 @@ describe("ConnectionStore", () => {
           "connection rename`",
       ]);
     }
-    const error = await rejected(store.add("sk-other", openaiKey()));
-    expect(error.message).toBe("A connection name can't look like an API key; pick a short name of your own");
+    // No name like it can be given now, a copy's neither.
+    const copy = new ConnectionStore(join(tmp, "copy", "auth.json"));
+    for (const giving of [store.add("sk-other", openaiKey()), store.rename("sk-team", "sk-other"), copy.addFrom(store, "sk-team")]) {
+      expect((await rejected(giving)).message).toBe("A connection name can't look like an API key; pick a short name of your own");
+    }
+    expect((await copy.addFrom(store, "sk-team", { as: "team" })).connection.name).toBe("team");
     expect(await store.rename("sk-team", "team")).toMatchObject({ name: "team", id: ID_A });
     expect(resolveModelConfig({}, { store, env: () => undefined })).toMatchObject({ connection: "team" });
     saveAs("sk-team", "private-key");

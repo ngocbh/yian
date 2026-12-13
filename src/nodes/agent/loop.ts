@@ -227,8 +227,8 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     () => (ctx.scheduler ?? realScheduler).now(),
     ctx.runDir ?? null,
     (error) => {
-      const { env, connections: store } = ctx.models;
-      return scrubCallCredentials(error, ctx.llmConfig, { env, store, sent: sentCredentials(ctx) });
+      const { env, connections } = ctx.models;
+      return scrubCallCredentials(error, ctx.llmConfig, { env, connections, sent: sentCredentials(ctx) });
     },
     ctx.nodeId,
   );

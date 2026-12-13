@@ -9,7 +9,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
@@ -204,26 +204,36 @@ test("a store connection's secrets come from the store given, whatever path it r
   mkdirSync(join(home, "own"), { mode: 0o700 });
   const own = join(home, "own", "auth.json");
   const other = await seedLogin(own, { ...login, key: "sk-own-anthropic" });
-  for (const store of [own, new ConnectionStore(own)]) {
-    expect(callCredentials(pinned(), { env, store })).toEqual([]);
-    expect(callCredentials(pinned({ credential_id: other }), { env, store })).toEqual(["sk-own-anthropic"]);
-    expect(callCredentials(login, { env, store })).toEqual(["sk-own-anthropic"]);
+  for (const connections of [own, new ConnectionStore(own)]) {
+    expect(callCredentials(pinned(), { env, connections })).toEqual([]);
+    expect(callCredentials(pinned({ credential_id: other }), { env, connections })).toEqual(["sk-own-anthropic"]);
+    expect(callCredentials(login, { env, connections })).toEqual(["sk-own-anthropic"]);
+    expect(scrubCallCredentials("sk-own-anthropic", login, { env, connections })).toBe("[REDACTED]");
   }
   vars.set("ANTHROPIC_API_KEY", "sk-env-anthropic");
-  expect(callCredentials(pinned(), { env, store: false })).toEqual([]);
-  expect(callCredentials(login, { env, store: false })).toEqual(["sk-env-anthropic"]);
+  expect(callCredentials(pinned(), { env, connections: false })).toEqual([]);
+  expect(callCredentials(login, { env, connections: false })).toEqual(["sk-env-anthropic"]);
 });
 
-test("a null `store` is refused, and a scrub still hides what the environment and the route sent", async () => {
+test("null `connections` are refused, and a scrub then reads no store but hides what was sent", async () => {
   await seedLogin(env, { provider: "openai", key: "sk-saved-openai", model: "m" });
-  vars.set("ANTHROPIC_API_KEY", "sk-env-anthropic");
-  const store = null as unknown as false;
-  const config = { provider: "anthropic", model: "c" };
-  expect(() => callCredentials(config, { env, store })).toThrow(TypeError);
-  const text = "sent sk-env-anthropic and sk-sent-anthropic";
-  expect(scrubCallCredentials(text, config, { env, store, sent: ["sk-sent-anthropic"] })).toBe(
-    "sent [REDACTED] and [REDACTED]",
-  );
+  vars.set("OPENAI_API_KEY", "sk-env-openai");
+  const connections = null as unknown as false;
+  const config = { provider: "openai", model: "m" };
+  expect(() => callCredentials(config, { env, connections })).toThrow(TypeError);
+  const secrets = spyOn(ConnectionStore.prototype, "secrets");
+  const read = spyOn(ConnectionStore.prototype, "read");
+  try {
+    const text = "sent sk-env-openai and sk-sent-openai";
+    expect(scrubCallCredentials(text, config, { env, connections, sent: ["sk-sent-openai"] })).toBe(
+      "sent [REDACTED] and [REDACTED]",
+    );
+    // The user's saved key isn't this host's to look up.
+    expect([read.mock.calls, secrets.mock.calls]).toEqual([[], []]);
+  } finally {
+    read.mockRestore();
+    secrets.mockRestore();
+  }
 });
 
 test("a provider in another case, which no call takes, lists its key variable and its saved login", async () => {

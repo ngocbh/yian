@@ -1100,8 +1100,8 @@ export async function connectionCredentials(
  * credentials in first-seen order, possibly none.
  *
  * `config` is an `LLMConfig` or a record of yian values; `null` and `undefined` resolve like `{}`.
- * A `store` connection sends its saved secret, read from `store` (as `connectionStore` takes it,
- * default the store `env` names) as stored now, without refresh: its key and header values, or its
+ * A `store` connection sends its saved secret, read from the saved connections of `connections`
+ * (`connectionStore`) as stored now, without refresh: its key and header values, or its
  * subscription tokens and account id, expired ones too. Otherwise (an
  * `environment` or `legacy_environment` connection, or none) the client reads the first set
  * variable of `apiKeyEnvNames` (for Google, `GOOGLE_API_KEY` then `GEMINI_API_KEY`).
@@ -1115,16 +1115,16 @@ export async function connectionCredentials(
  *
  * Throws `RangeError` only for a config that sets a credential field, such as `api_key`
  * (`credentialFieldError`): no call takes it, so leaving its value off the list would let it show.
- * Throws `TypeError` for a `store` that `connectionStore` refuses.
+ * Throws `TypeError` for `connections` that `connectionStore` refuses.
  */
 export function callCredentials(
   config: unknown,
-  options: { env?: Env; store?: Connections } = {},
+  options: { env?: Env; connections?: Connections } = {},
 ): readonly string[] {
   const refused = credentialFieldError(config);
   if (refused !== null) throw new YianRangeError(refused[1]);
   const { env = processEnv } = options;
-  return listedCredentials(config, env, connectionStore(options.store, env));
+  return listedCredentials(config, env, connectionStore(options.connections, env));
 }
 
 /**
@@ -1200,19 +1200,19 @@ function listedCredentials(config: unknown, env: Env, store: ConnectionStore | f
  * credential field has that field's value redacted too.
  *
  * `sent` is what the route's auth reported sending, which may no longer be what is stored: a key
- * rotated during the call is another one there. `env` and `store` are read only as `callCredentials`
- * reads them; a `store` it would refuse counts as none.
+ * rotated during the call is another one there. `env` and `connections` are read only as
+ * `callCredentials` reads them; `connections` it would refuse count as `false`.
  */
 export function scrubCallCredentials<T>(
   error: T,
   config: unknown,
-  options: { env?: Env; store?: Connections; sent?: Iterable<string> } = {},
+  options: { env?: Env; connections?: Connections; sent?: Iterable<string> } = {},
 ): T {
   try {
     const { env = processEnv } = options;
     let store: ConnectionStore | false | undefined = false;
     try {
-      store = connectionStore(options.store, env);
+      store = connectionStore(options.connections, env);
     } catch {}
     const keys = [...listedCredentials(config, env, store), ...credentialFieldValues(config)];
     // A throwing `sent` must not drop the config's credentials from the scrub.

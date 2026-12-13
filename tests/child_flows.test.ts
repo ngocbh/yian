@@ -65,6 +65,8 @@ import { pending, ToolContext } from "../src/tools/context.ts";
 import { ReportedToolError } from "../src/tools/errors.ts";
 import type { BeforeToolCall, GatedCall, GateDecision } from "../src/tools/gate.ts";
 import { type FunctionTool, tool } from "../src/tools/function_tools.ts";
+import { mcpServer } from "../src/tools/mcp.ts";
+import { registerTool, TOOL_REGISTRY, toolGroups } from "../src/tools/registry.ts";
 import { BackgroundDetached, isBackgroundCancelled } from "../src/tools/background.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
 import { renderValuePath, TypedValue } from "../src/typesys/values.ts";
@@ -86,6 +88,7 @@ import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
 import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
+import { namedOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
 
@@ -1269,6 +1272,152 @@ describe("owners", () => {
     },
     TIMEOUT,
   );
+
+  describe("the host's tools", () => {
+    /** An agent granted the host's set, then, once a message comes, another. */
+    const SERVED = `id: served
+name: served
+llm_config: {provider: openai, model: test-model}
+input: {m: !Inbox(str)}
+nodes:
+  first: {kind: agent, tools: [mcp], prompt: hi}
+  heard: {kind: call, depends_on: [first], call: take, input: {from: "\${input.m}", take: one}}
+  then: {kind: agent, depends_on: [heard], tools: [mcp], prompt: more}
+output: \${then.output}
+`;
+    /** The set \`mcp\` of one unopened server \`notes\`, whose tools are \`tools\`. */
+    const notes = (version: string, ...tools: string[]) => ({ mcp: toolGroups({ notes: mcpServer({ ...namedOptions(...tools), version }) }) });
+    /** The names of the tools in each request of \`model\`. */
+    const offers = (model: ScriptedModel) => model.requests.map((request) => request.tools!.map(({ name }) => name));
+
+    test(
+      "are built for each pass of a child, from its run id, so an agent that starts is offered what the host holds then",
+      async () => {
+        let set = () => notes("v1", "read");
+        const passes: string[] = [];
+        const model = new ScriptedModel(["ok", "done"].map((text) => textReply(text)), OPENAI);
+        const children = childRuns({
+          models: serving(model),
+          tools: (runId) => {
+            passes.push(runId);
+            return set();
+          },
+        });
+        await chat(children).start(await flow(SERVED), {});
+        const waiting = await settled(children, "r1");
+        expect([waiting.status, passes]).toEqual(["waiting", [`${CHAT}-r1`]]);
+        set = () => notes("v2", "read", "write");
+        await children.message("r1", "m", "go");
+        expect(await settled(children, "r1", waiting.seq)).toMatchObject({ status: "succeeded", output: "done" });
+        expect([offers(model), passes]).toEqual([[["notes_read"], ["notes_read", "notes_write"]], [`${CHAT}-r1`, `${CHAT}-r1`]]);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "are each pass's own, so two children's servers may be open at once; one server given to both is refused",
+      async () => {
+        const model = new ScriptedModel(["a", "b", "c"].map((text) => textReply(text)), OPENAI);
+        let tools = () => notes("v1", "read");
+        const children = childRuns({ models: serving(model), tools: () => tools() });
+        const served = await flow(SERVED);
+        // Neither start waits for the other's agent, which opens its server first.
+        await Promise.all([chat(children).start(served, {}), chat(children).start(served, {})]);
+        expect([(await settled(children, "r1")).status, (await settled(children, "r2")).status]).toEqual(["waiting", "waiting"]);
+        expect(offers(model)).toEqual([["notes_read"], ["notes_read"]]);
+        const one = notes("v1", "read");
+        tools = () => one;
+        await chat(children).start(served, {});
+        await expect(chat(children).start(served, {})).rejects.toThrow("was given to another run");
+        expect((await settled(children, "r3")).status).toBe("waiting");
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "reach a child a model starts with the group's start, whose calls the gate sees by their server's key",
+      async () => {
+        const model = new ScriptedModel([callReply(["notes_read", {}, "c1"]), textReply("ok")], OPENAI);
+        const asked: GatedCall[] = [];
+        const children = childRuns({
+          models: serving(model),
+          tools: () => notes("v1", "read"),
+          beforeToolCall: (call) => void asked.push(call),
+        });
+        const tools = childFlows(chat(children), { start: starting({ served: await flow(SERVED) }).start });
+        expect(await call(tools, "start", { flow: "served", inputs: {} })).toMatchObject({ run: "r1" });
+        expect((await settled(children, "r1")).status).toBe("waiting");
+        expect(asked.map(({ tool, source }) => [tool, source])).toEqual([["notes_read", { kind: "mcp", server: "notes", tool: "read" }]]);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "come before the registered ones, and after the child's own, at every pass",
+      async () => {
+        const said = (name: string, by: string) =>
+          tool({ name, description: `By ${by}.`, parameters: { type: "object" }, execute: () => by });
+        const names = ["shout", "look", "echo"];
+        const given = (by: string, count: number): Record<string, FunctionTool> =>
+          Object.fromEntries(names.slice(0, count).map((name) => [name, said(name, by)]));
+        for (const [name, entry] of Object.entries(given("the registry", 3))) registerTool(name, entry);
+        try {
+          const turn = () => callReply(...names.map((name): [string, JsonObject, string] => [name, {}, name]));
+          const model = new ScriptedModel([turn(), textReply("ok"), turn(), textReply("ok")], OPENAI);
+          const children = childRuns({ models: serving(model), tools: () => given("the host", 2) });
+          const text = SERVED.replaceAll("[mcp]", `[${names.join(", ")}]`);
+          const own = given("the start", 1);
+          const { log } = await chat(children).start(await flow(text), {}, { tools: own });
+          const { seq } = await settled(children, "r1");
+          own["shout"] = given("a later hand", 1)["shout"]!;
+          await children.message("r1", "m", "go");
+          expect((await settled(children, "r1", seq)).status).toBe("succeeded");
+          const results = readRunLog(log).flatMap(({ record }) =>
+            record instanceof NodeStepRecord && record.step["kind"] === "tool_result" ? [record.step["output"]] : [],
+          );
+          const each = ["the start", "the host", "the registry"];
+          expect(results).toEqual([...each, ...each]);
+        } finally {
+          for (const name of names) TOOL_REGISTRY.delete(name);
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "that can't be built refuse a start, which leaves nothing behind, and fail a child that had started",
+      async () => {
+        let failing = true;
+        const children = childRuns({
+          models: serving(new ScriptedModel([textReply("ok")], OPENAI)),
+          tools: () => {
+            if (failing) throw new Error("no servers");
+            return notes("v1", "read");
+          },
+          memories: {
+            bind: () => ({}),
+            drift: () => "",
+            scrub: (error) => new Error(`scrubbed: ${(error as Error).message}`),
+          },
+        });
+        const served = await flow(SERVED);
+        await expect(chat(children).start(served, {})).rejects.toThrow("scrubbed: no servers");
+        expect([readdirSync(join(root, "runs")), children.live()]).toEqual([[], []]);
+        failing = false;
+        await chat(children).start(served, {});
+        const { seq, log } = await settled(children, "r1");
+        failing = true;
+        await children.message("r1", "m", "go");
+        expect(await settled(children, "r1", seq)).toMatchObject({
+          status: "failed",
+          note: "couldn't move the run: scrubbed: no servers",
+        });
+        // Its run still waits: another call can move it on.
+        expect(inspectRun(log).status).toBe("waiting");
+      },
+      TIMEOUT,
+    );
+  });
 
   test(
     "wait returns at once once the run moved past what was seen, else at the timeout on the driver's clock",

@@ -981,6 +981,11 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   `<owner's run id>-r<n>`. Pass `tools` as a function of the child's run id to give it tools that
   act as that run, such as an owner of its own. A new driver passes over an id whose run folder an
   earlier process left, but it doesn't know that child: it neither drives nor reaches it.
+- **Tools.** A child gets the registered tools, those the driver's option `tools` returns and those
+  its `start` passes; of two with one name, the later one. The driver calls `tools(runId)` before each
+  `runFlow` and `advance` it makes, for the children a model starts too. So a [tool set](#tool-sets)
+  it returns may hold other members each time, with unopened servers built anew, as children run at
+  once. Its other tools stay the same, as for any `advance`.
 - **Labels.** Labels name who speaks, and you supply them; yian keeps them from passing for one
   another.
   - An owner's `label` is the agent's name (`yian-chat`), and `people` are the people who act

@@ -90,6 +90,7 @@ import {
   staticNodes,
   updateRunIndex,
 } from "../run.ts";
+import { iterRunRecords, type RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
@@ -829,6 +830,29 @@ export function needsMcp(flow: ComposedFlow): boolean {
   return namesUnknown(toolIds, grants, knownToolIds());
 }
 
+/** Return the MCP servers the run in `log` was started with and opens on first use, by name. */
+function startedServers(log: string): readonly string[] {
+  for (const { envelope } of iterRunRecords(log, { kinds: ["run_started"] })) {
+    return (envelope.record as RunStartedRecord).perStart.groups;
+  }
+  return [];
+}
+
+/**
+ * Return the error refusing a resume that has work left when no MCP config read enables `missing`,
+ * servers the run was started with: `advance` would go on without them.
+ */
+function missingServers(missing: readonly string[]): YianRangeError {
+  const names = missing.map((name) => reprText(name));
+  const one = names.length === 1;
+  const servers = one ? `server ${names[0]}` : `servers ${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  const [configs, them] = one ? ["config that has it", "it"] : ["configs that have them", "them"];
+  return new YianRangeError(
+    `this run was started with MCP ${servers}, which no MCP config read now enables; pass the ${configs} with ` +
+      `--mcp-config FILE, or add ${them} to ~/.yian/mcp.json, and resume again`,
+  );
+}
+
 /**
  * @internal Run `body` with the configured MCP servers `flow` needs, and close every server in
  * `servers` when it settles.
@@ -1108,13 +1132,13 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * printed and exits 1. The log is `log`, else `~/.yian/runs/<run id>/log.jsonl` in a fresh folder.
  * A succeeded run prints its output on stdout, as text; a failed one prints its diagnostic on
  * stderr and exits 1. A run that ends waiting prints `run waiting: <node> (<tool>), ...` and the
- * `yian run --resume <log>` that continues it on stderr and exits 0; a cancelled one prints
- * `run cancelled` and exits 1 (`run.cancelled`). An inbox input is never asked for or supplied. A
- * host failure (a bad option value, a log that can't be created, an MCP server that doesn't start,
- * the missing MCP SDK) prints `run failed: <message>` on stderr, and when no started server
- * supplies a needed tool the missing ids and the other failed servers on the lines below, and
- * exits 1. A `--log` another process created after it was checked is the usage error of one that
- * was there before.
+ * `yian run --resume <log>` that continues it, with the same `--mcp-config` files, on stderr and
+ * exits 0; a cancelled one prints `run cancelled` and exits 1 (`run.cancelled`). An inbox input is
+ * never asked for or supplied. A host failure (a bad option value, a log that can't be created, an
+ * MCP server that doesn't start, the missing MCP SDK) prints `run failed: <message>` on stderr, and
+ * when no started server supplies a needed tool the missing ids and the other failed servers on the
+ * lines below, and exits 1. A `--log` another process created after it was checked is the usage
+ * error of one that was there before.
  *
  * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`),
  * never a file on disk, and its skills and MCP config are read as for a fresh run; then the log
@@ -1126,7 +1150,9 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * stdin; a missing, changed or declined key, a run whose key came from a host, or a saved login
  * that no longer resolves prints its message and exits 1 (`run.setup`). A host failure, an empty,
  * damaged or locked log included, prints `resume failed: <message>`. A finished log prints its
- * recorded outcome and appends nothing.
+ * recorded outcome and appends nothing. A run with work left is refused, before anything is
+ * appended, when the configs read don't enable every MCP server it was started with and opens on
+ * first use: `advance` would go on without one.
  *
  * Under `json`, stdout holds one
  * document: the output (`status: "succeeded"`), the failure (`status: "failed"`), the waits and
@@ -1323,6 +1349,14 @@ async function startRun(
         }
         await writeWarnings();
       }
+      // A resume goes on only with every server its run was started with. None of the others opens
+      // to look for a missing one: its name is a server's, not a tool's.
+      const started = options.resume === undefined ? [] : startedServers(options.resume);
+      const missing = started.filter((name) => !Object.hasOwn(servers, name));
+      for (const name of missing) {
+        toolIds.delete(name);
+        grants.delete(name);
+      }
       if (!quiet) {
         const banner = flowBanner(flow, io.stderr, io.env);
         if (banner !== null) await io.stderr.write(banner);
@@ -1373,7 +1407,13 @@ async function startRun(
           terminal: io.stdin.isTTY === true ? terminal : null,
           signal: controller.signal,
         };
-        const checkLlmConfigs = resumeKeyCheck(keyContext);
+        const checkKeys = resumeKeyCheck(keyContext);
+        // `advance` calls it before it appends, and only for a run that has work left: one that has
+        // finished, or still waits, needs no server and prints where it stands.
+        const checkLlmConfigs: LlmConfigsCheck = (configs, selected) => {
+          if (missing.length > 0) throw missingServers(missing);
+          return checkKeys(configs, selected);
+        };
         return startLogged(log, (tools) =>
           advance({
             log,
@@ -1462,7 +1502,7 @@ async function startRun(
   }
   if (result.status === "waiting") {
     if (json) await printJson(waitingDocument(result), io.stdout);
-    else await io.stderr.write(waitingText(result));
+    else await io.stderr.write(waitingText(result, options.mcpConfig));
     return 0;
   }
   if (result.status === "cancelled") return cancelled();
@@ -1490,10 +1530,22 @@ export function waitingDocument(result: RunResult): Record<string, JsonValue> {
   return { status: "waiting", waits, wake_at: wakeAt(result.waits) };
 }
 
-/** @internal Return the text a waiting result prints on stderr: what it waits on and how to go on. */
-export function waitingText(result: RunResult): string {
+/**
+ * @internal Return the text a waiting result prints on stderr: what it waits on and the command
+ * that goes on (`resumeCommand`).
+ */
+export function waitingText(result: RunResult, mcpConfig: readonly string[] = []): string {
   const waits = result.waits.map((wait) => `${wait.node} (${wait.tool})`).join(", ");
-  return `run waiting: ${waits}\ncontinue with: yian run --resume ${shellQuote(result.log!)}\n`;
+  return `run waiting: ${waits}\ncontinue with: ${resumeCommand(result.log!, mcpConfig)}\n`;
+}
+
+/**
+ * @internal Return the command that continues the run in `log`, to paste in a shell: with the
+ * `--mcp-config` files this command was given, as the resume needs the run's servers again.
+ */
+export function resumeCommand(log: string, mcpConfig: readonly string[]): string {
+  const configs = mcpConfig.map((path) => ` --mcp-config ${shellQuote(path)}`).join("");
+  return `yian run --resume ${shellQuote(log)}${configs}`;
 }
 
 /** A loaded flow's input in a `yian check` result. */

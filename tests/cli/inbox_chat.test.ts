@@ -27,7 +27,8 @@ import { type CliIo, HostStop, UsageError, type Writer } from "../../src/cli/uti
 import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, type Request as ModelRequest, TextPart } from "../../src/llm/messages.ts";
 import { FileLockError, lockFile, virtualScheduler } from "../../src/platform.ts";
-import { advance, backgroundCalls, cancel, disposeBackground, inspectRun, readRunIndex, send, withdraw } from "../../src/run.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
+import { advance, backgroundCalls, cancel, disposeBackground, inspectRun, readRunIndex, runFlow, send, withdraw } from "../../src/run.ts";
 import {
   InboxClosedRecord,
   InboxWithdrawnRecord,
@@ -43,6 +44,7 @@ import {
 import type { ToolContext } from "../../src/tools/context.ts";
 import { defaultIdentity, defaultLocation } from "../../src/cli/memory_bind.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
+import { mcpServer } from "../../src/tools/mcp.ts";
 import { ToolModuleThread } from "../../src/tools/module_thread.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { backgroundModule } from "../helpers/background_module.ts";
@@ -1224,6 +1226,53 @@ describe("runOrChat", () => {
       expect(result.stdout).toBe("");
       expect(result.stderr).toContain("TOOL node 'fetch' names tool 'fake', which isn't in this run's tools");
       expect(result.stderr).not.toContain("session ended");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "--resume on a terminal of a run started with an MCP server goes to run, which needs its config",
+    async () => {
+      const heard = '  heard: {kind: call, call: take, input: {from: "${input.m}"}}\n';
+      const tool = "  fetch: {kind: call, call: {fake: echo}, runs_after: [heard], input: {text: hi}}\n";
+      const flow = `id: m\nname: m\ninput: {m: !Inbox(str)}\nnodes:\n${heard}${tool}output: \${fetch.output}\n`;
+      const log = join(tmp, "mcp.jsonl");
+      // Never opened: the run waits before the call.
+      const tools = { fake: mcpServer({ command: join(tmp, "missing"), label: "fake" }) };
+      expect((await runFlow(await loadFlow(flow), {}, { log, tools, env: NO_ENV })).status).toBe("waiting");
+      await send(log, "m", "go", { env: NO_ENV });
+      const before = readFileSync(log);
+
+      const result = await runOn(undefined, { resume: log, typed: BYE });
+
+      expect([result.code, result.stdout]).toEqual([1, ""]);
+      expect(result.stderr).toContain("resume failed: this run was started with MCP server 'fake', which no MCP config");
+      expect(result.stderr).not.toContain("session ended");
+      expect(readFileSync(log)).toEqual(before);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the command to go on with names the --mcp-config files given, of a chat that ends waiting or is stopped, resumed or not",
+    async () => {
+      const mcpConfig = [join(tmp, "a.json"), join(tmp, "my servers.json")];
+      const named = `--mcp-config ${mcpConfig[0]} --mcp-config '${mcpConfig[1]}'`;
+      const flow = flowFile(TWO_INBOXES, "two.yaml");
+      const ended = await runOn(flow, { inbox: "messages", typed: BYE, mcpConfig });
+      expect(ended.stderr).toEndWith(`run waiting: other (take)\ncontinue with: yian run --resume ${ended.log} ${named}\n`);
+
+      /** Stop the chat with SIGTERM at its first prompt. */
+      const stopped = async (log: string, chatting: ReturnType<typeof runOn>) => {
+        await until(() => existsSync(log) && records(log).at(-1) instanceof RunWaitingRecord && signals.listenerCount("SIGTERM") > 0);
+        signals.emit("SIGTERM");
+        const { code, stderr } = await chatting;
+        expect(code).toBe(130);
+        expect(stderr).toEndWith(`continue with: yian run --resume ${log} ${named} --inbox messages\n`);
+      };
+      const log = join(tmp, `run-${runs + 1}.jsonl`);
+      await stopped(log, runOn(flow, { inbox: "messages", mcpConfig }));
+      await stopped(log, runOn(undefined, { resume: log, inbox: "messages", mcpConfig }));
     },
     TIMEOUT,
   );

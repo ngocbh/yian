@@ -235,6 +235,30 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
     expect(await connectionsOf({ provider: "xai", model: "m" })).toEqual([["xai", null, false]]);
   });
 
+  /** An agent whose model is known only when it runs, so a run's start leaves its connection to it. */
+  const lateAgent = () =>
+    loadFlow(
+      "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'm'\"}\n" +
+        "  a: {kind: agent, prompt: hi, llm_config: {model: '${pick.output}'}}\noutput: ${a.output}\n",
+      { env: base },
+    );
+
+  test("a default connection that is missing is said to be the default", async () => {
+    vars.set("YIAN_DEFAULT_CONNECTION", "team");
+    const flow = await lateAgent();
+    const error = thrown(() => agentConnections(flow, {}, { env: base }));
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "team" });
+    expect(error.message).toStartWith("the default connection 'team' is missing");
+  });
+
+  test("no key is asked for an agent whose provider isn't known before it runs", async () => {
+    const flow = await lateAgent();
+    expect(agentConnections(flow, {}, { env: base })).toEqual([]);
+    const terminal = fakeTerminal("typed");
+    await ensureProviderKeys(flow, {}, {}, { env: new CommandEnv(base), terminal });
+    expect(terminal.prompts).toEqual([]);
+  });
+
   test("ensureProviderKeys passes when the key is present", async () => {
     conftestDefaults();
     vars.set("OPENAI_API_KEY", "sk-present");

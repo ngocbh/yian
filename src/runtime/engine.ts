@@ -1214,8 +1214,8 @@ export class FlowEngine {
         onFault: (original) => void this.#fail(original),
       });
     } catch (error) {
-      // Recorded as it is raised, while its node is in flight; one whose flow call's scope ended has
-      // its outcome dropped.
+      // Recorded as it is raised, while its node is in flight. One whose flow call's scope ended a
+      // moment ago can still bring its fault here; its outcome is dropped.
       if (error instanceof ConnectionFault && state.inFlight.has(nodeId)) this.#stop("connection", error, nodeId);
       throw error;
     } finally {

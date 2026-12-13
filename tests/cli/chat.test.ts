@@ -811,6 +811,23 @@ test(
 );
 
 test(
+  "the banner on a terminal shows the login of the provider --provider names, not the default one's",
+  async () => {
+    // The environment's default is an xai key.
+    const tokens = { accessToken: "at", refreshToken: "rt", expiresAt: 4_000_000_000, accountId: "account" };
+    await seedLogin(env, { provider: "openai", tokens, model: "gpt-5.5", makeDefault: false });
+    const { io, stdin, screen } = chatIo({ tty: true });
+    io.stdout = { ...io.stdout, isTTY: true };
+    const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, { options: { provider: "openai" } });
+    await until(() => screen().includes("yian chat"));
+    stdin.write(`/exit${ENTER}`);
+    expect((await chatting).code).toBe(0);
+    expect(screen()).toMatch(/openai\/gpt-5\.5.* \(ChatGPT login\)/);
+  },
+  TIMEOUT,
+);
+
+test(
   "a child's new default memory is noted by identity; its folder reaches neither the log nor the model",
   async () => {
     writeFileSync(

@@ -5719,7 +5719,7 @@ type RecordScan = {
   crashed: Map<string, number>;
   /** The sequence of the last `RunStopped` since the last `RunResumed`, or `null`. */
   lastStop: number | null;
-  /** What the last `RunStopped` of the last segment says, or `null`. */
+  /** What the last `RunStopped` says, or `null`; a run resumed since isn't `stopped`. */
   stop: RunStop | null;
   /** Where the records leave the run (`scanStatus`; with a replay, the reducer's result first). */
   status: Exclude<RunStatus, "running">;
@@ -5768,8 +5768,7 @@ function scanRunRecords(envelopes: Iterable<RecordEnvelope>): RecordScan {
     if (record instanceof NodeFailedRecord) nodeFailure ??= record.failure;
     else if (record instanceof NodeRoutedRecord) unreachable ??= record.terminalFailure;
     else if (record instanceof RunFailedRecord) runFailure ??= record.failure;
-    if (record instanceof RunResumedRecord) stop = null;
-    else if (record instanceof RunStoppedRecord) {
+    if (record instanceof RunStoppedRecord) {
       stop = { reason: record.reason, connection: record.connection?.name ?? null, code: record.connection?.code ?? null };
     }
   }

@@ -461,6 +461,11 @@ The file uses the `mcpServers` format other MCP clients use:
 - A server may share its name with one of its own tools, as a server keyed `fetch` that lists
   `fetch` does. `tools: [fetch]` then grants the whole server, `{fetch: [fetch]}` just the tool,
   and a TOOL node's `call: fetch` calls the tool, or fails if the server doesn't offer it.
+- OpenAI, Azure, Google and GLM take at most 128 tools in a request, and xAI 1,000. With those, a
+  server granted whole whose tools would pass the limit is left out; keep the ones you need with
+  `tools`, or name them: `{github: [search]}`. `YIAN_MAX_AGENT_TOOLS` sets another limit.
+- A tool that providers refuse for its schema is left out alone, and so is one the server lists
+  twice (see [Embedding](/embedding/#tools-and-skills)).
 - A model sees a server's tools as `<server>_<tool>`, so name servers with letters, digits, `_`
   and `-`. A server with a name a model can't call, or one past 64 characters, is left out of what
   `mcp` grants, and fails the start of an agent that names it.

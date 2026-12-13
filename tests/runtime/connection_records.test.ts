@@ -135,6 +135,45 @@ describe("an llm_config step", () => {
   });
 });
 
+describe("a model_call step", () => {
+  const [work, play] = [connection("1"), connection("2", { name: "play" })];
+  const call = (called: unknown) => ({ kind: "model_call", purpose: "chat", connection: called });
+  const CALLED = { name: "work", id: work.id };
+
+  test("names the connection its start bound, as the start requested it, or none", () => {
+    const { log, state } = running();
+    commitPrepared(log, state, prepareNodeStep(state, "a", configStep({ ...work, name: "office" })));
+    for (const called of [CALLED, null, CALLED]) commitPrepared(log, state, prepareNodeStep(state, "a", call(called)));
+    // The next start of the node bound another one.
+    commitPrepared(log, state, prepareNodeStep(state, "a", configStep(play, "play")));
+    expect(() => prepareNodeStep(state, "a", call(CALLED))).toThrow("another connection than its start bound");
+    commitPrepared(log, state, prepareNodeStep(state, "a", call({ name: "play", id: play.id })));
+  });
+
+  test.each<[string, unknown]>([
+    ["another name", { ...CALLED, name: "play" }],
+    ["another id", { ...CALLED, id: play.id }],
+    ["no id", { name: "work" }],
+    ["a field of its own", { ...CALLED, endpoint: work.endpoint }],
+    ["a text", "work"],
+  ])("with %s is refused", (_, called) => {
+    const { log, state } = running();
+    commitPrepared(log, state, prepareNodeStep(state, "a", configStep(work)));
+    const refused = new RangeError("a model_call step of node 'a' holds another connection than its start bound");
+    expect(() => prepareNodeStep(state, "a", call(called))).toThrow(refused);
+    commitPrepared(log, state, prepareNodeStep(state, "a", call(CALLED)));
+    expect(() => prepareNodeStep(state, "a", call(called))).toThrow(refused);
+  });
+
+  test("names none when its start bound none", () => {
+    const { log, state } = running();
+    commitPrepared(log, state, prepareNodeStep(state, "a", configStep(null)));
+    expect(() => prepareNodeStep(state, "a", call(CALLED))).toThrow("another connection than its start bound");
+    commitPrepared(log, state, prepareNodeStep(state, "a", call(null)));
+    expect(() => prepareNodeStep(state, "b", call(CALLED))).toThrow("another connection than its start bound");
+  });
+});
+
 describe("a stop for a connection", () => {
   const fault: StoppedConnection = { name: "work", code: "provider.connection_changed", provider: "openai", nodeId: "a" };
 

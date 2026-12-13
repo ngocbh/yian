@@ -15,6 +15,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { localTypes } from "../compile/declared_types.ts";
 import { expansionDigest } from "../compile/manifest.ts";
@@ -4873,8 +4874,8 @@ function validateRunWaiting(state: RunState, record: RunWaitingRecord): void {
  * by a resume (`retried`), and be its next step. A `pending` step registers a host call; a
  * `tool_result` for a registered call answers it. A node that isn't running records only a host's
  * `tool_result` answering one of its open calls, or a `released` step naming one of its holds. An
- * agent records no `model_call` or honor while one of its calls is released. Only a step a host
- * call writes holds `by` (`hostWritten`).
+ * agent records no `model_call` or honor while one of its calls is released, and a `model_call` names
+ * no connection its start didn't bind. Only a step a host call writes holds `by` (`hostWritten`).
  */
 function validateNodeStep(state: RunState, record: NodeStepRecord): void {
   const nodeId: unknown = record.nodeId;
@@ -4903,6 +4904,7 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
   } else if (step["kind"] === "model_call") {
     // The agent settles every call the host released before it moves on or honors an interrupt.
     requireNoReleased(state, nodeId, "a model_call step");
+    validateCalledConnection(state, nodeId, step);
   } else if (step["kind"] === "interrupted") {
     requireNoReleased(state, nodeId, "an interrupted step");
     validateInterruptedStep(state, nodeId, step);
@@ -5035,6 +5037,29 @@ function validateConfigStep(state: RunState, nodeId: string, step: Readonly<Json
 function boundConnection(step: Readonly<JsonObject>): { name: string; connection: Connection } | null {
   const { _connection: connection, connection: name } = step["effective_llm_config"] as JsonObject;
   return connection === null ? null : { name: name as string, connection: connection as unknown as Connection };
+}
+
+/**
+ * Require a `model_call` step that says which connection it used to name the one its start bound: the
+ * name the node's latest `llm_config` step requested, and that connection's id.
+ */
+function validateCalledConnection(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  const called = step["connection"] ?? null;
+  if (called === null) return;
+  // An earlier call of the start was checked, so a long start isn't walked again for each call.
+  const prior = (state.nodeSteps.get(nodeId) ?? []).findLast(
+    (each) => each["kind"] === LLM_CONFIG_STEP || (each["kind"] === "model_call" && (each["connection"] ?? null) !== null),
+  );
+  let used: unknown = null;
+  if (prior?.["kind"] === LLM_CONFIG_STEP) {
+    const bound = boundConnection(prior);
+    used = bound && { name: bound.name, id: bound.connection.id };
+  } else if (prior !== undefined) {
+    used = prior["connection"];
+  }
+  if (!isDeepStrictEqual(called, used)) {
+    throw new YianRangeError(`a model_call step of node ${reprText(nodeId)} holds another connection than its start bound`);
+  }
 }
 
 /**

@@ -358,10 +358,15 @@ test("a start whose log holds a call but not the connection it used is refused, 
   const records = rig.records();
   const called = records.findIndex(({ payload }) => payload["step"]?.kind === "model_call");
   const kept = records.slice(0, called + 1).filter(({ payload }) => payload["step"]?.kind !== "llm_config");
-  kept.at(-1)!.payload["n"] = 1;
-  writeFileSync(rig.log, kept.map((record, seq) => `${JSON.stringify({ ...record, seq })}\n`).join(""));
-  const error = (await rejected(advance({ log: rig.log, env: rig.env, models }))) as Error;
-  expect(error.message).toBe(
+  const call = kept.at(-1)!.payload;
+  call["n"] = 1;
+  const resumed = async () => {
+    writeFileSync(rig.log, kept.map((record, seq) => `${JSON.stringify({ ...record, seq })}\n`).join(""));
+    return ((await rejected(advance({ log: rig.log, env: rig.env, models }))) as Error).message;
+  };
+  expect(await resumed()).toContain("a model_call step of node 'a0' holds another connection than its start bound");
+  call["step"].connection = null;
+  expect(await resumed()).toBe(
     "node 'a0' llm_config: an earlier start recorded a model call but no connection; resume the run with the flow and yian " +
       "version that started it",
   );

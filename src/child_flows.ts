@@ -11,7 +11,8 @@
  * the driver, which runs one more pass once the current one ends. A note of a child's background
  * call nudges it too. Nothing else wakes a waiting run at its `wakeAt`, so between passes the
  * driver sleeps until then. A child whose connection is lost, or whose saved logins can't be read, is
- * `stopped`, not `failed`: its log can go on, so the driver rests until the next nudge tries again.
+ * `stopped`, not `failed`: its log can go on, so the driver rests until the next nudge tries again, or the
+ * host names another connection for it (`rebind`).
  *
  * Every status a child publishes carries the replies and memory notes no reader has marked read
  * (`markRead`), so a reader that falls behind loses none; asks are always the run's open ones.
@@ -129,6 +130,7 @@ import {
   PoolCommitRecord,
   recordTimeMs,
 } from "./runtime/log.ts";
+import { rebindEntries, RebindRefused } from "./runtime/rebind.ts";
 import { seqList, wakeAt } from "./runtime/waits.ts";
 import type { Skill } from "./skills/catalog.ts";
 import { DEFAULT_PEOPLE } from "./tools/background.ts";
@@ -686,6 +688,11 @@ export interface LiveChild {
   readonly hostOnly: readonly string[];
 }
 
+/** A rebind of a child's connections the host waits for, as `ChildFlows.rebind` was given it. */
+interface Rebinding extends PromiseWithResolvers<ChildStatus> {
+  readonly entries: Readonly<Record<string, string>>;
+}
+
 /** A `next` call waiting for a status numbered after `after`. */
 interface Waiter {
   readonly after: number;
@@ -725,6 +732,8 @@ interface Child {
   status: ChildStatus;
   /** What stops it, with the seq of the first status that said so; `null` once it moves. */
   stopped: { readonly stop: ChildStop; readonly seq: number } | null;
+  /** The rebinds the host asked for that no pass has made yet, oldest first. */
+  readonly rebinds: Rebinding[];
   readonly waiters: Set<Waiter>;
   /** Set by a nudge: the driver runs one more pass before it rests. */
   dirty: boolean;
@@ -895,6 +904,9 @@ function listedName(flow: ComposedFlow, name: string | undefined): string {
 
 /** The terminal statuses: no pass follows them. */
 const ENDED: ReadonlySet<ChildStatus["status"]> = new Set(["succeeded", "failed", "cancelled"]);
+
+/** Why nothing moves a child after `dispose`. */
+const DISPOSED = "the runs were disposed";
 
 /** `n` background calls, in words. */
 function backgroundCount(n: number): string {
@@ -1472,7 +1484,7 @@ export class ChildFlows {
   ): Promise<StartedChild> {
     const { name, skills, project } = given;
     const check = () => {
-      if (this.#disposed) throw new Error("the runs were disposed");
+      if (this.#disposed) throw new Error(DISPOSED);
       signal?.throwIfAborted();
     };
     check();
@@ -1540,6 +1552,7 @@ export class ChildFlows {
         memory,
         status: { run: id, status: "running", log, seq },
         stopped: null,
+        rebinds: [],
         waiters: new Set(),
         dirty: false,
         rest: null,
@@ -1665,6 +1678,32 @@ export class ChildFlows {
     const child = this.#child(id);
     child.dirty = true;
     child.rest?.abort();
+  }
+
+  /**
+   * Move child `id` on with another connection for each name in `rebind`, as `advance`'s `rebind` does: at
+   * once when it rests, else once its current pass ends. Returns its status: `running` once a `stopped` one
+   * goes on, else the one the pass leaves, `stopped` for another lost connection included. One made after
+   * `dispose` changes nothing, as a note says. Only the host can rebind: no owner, and so no model, has it.
+   *
+   * @throws {RangeError} When no child has the id.
+   * @throws {RebindRefused} When the rebind can't be done; the child is left as it was.
+   * @throws {TypeError} When `rebind` isn't a plain object of strings.
+   */
+  async rebind(id: string, rebind: Readonly<Record<string, string>>): Promise<ChildStatus> {
+    const child = this.#child(id);
+    const entries = Object.fromEntries(rebindEntries(rebind));
+    if (this.#disposed) return this.#unmoved(child);
+    if (!this.#driving(child)) return child.status;
+    const rebinding = { entries, ...Promise.withResolvers<ChildStatus>() };
+    child.rebinds.push(rebinding);
+    this.nudge(id);
+    return rebinding.promise;
+  }
+
+  /** `child`'s status with a note that `dispose` left it as it is. */
+  #unmoved(child: Child): ChildStatus {
+    return { ...child.status, note: DISPOSED };
   }
 
   /**
@@ -2003,7 +2042,7 @@ export class ChildFlows {
       return { ...child.status, note };
     };
     // Its runs are left as they were, to resume later.
-    if (this.#disposed) return refuse("disposed", "the runs were disposed");
+    if (this.#disposed) return refuse("disposed", DISPOSED);
     try {
       const refused = options.refusal?.() ?? null;
       if (refused !== null) return refuse(refused.reason, refused.note);
@@ -2056,6 +2095,8 @@ export class ChildFlows {
   ): Promise<void> {
     const { env, models = null, scheduler, memories, tools: hostTools, beforeToolCall = null, advance: move = advance } = this.#options;
     const llmConfig = this.#llmConfig;
+    // The rebind the current pass makes, settled by the first of: the run going on, its refusal, the pass's end.
+    let rebinding: Rebinding | null = null;
     const onEvent = (event: RunEvent) => {
       // A pass refused before the run moved has no event.
       child.stopped = null;
@@ -2063,7 +2104,10 @@ export class ChildFlows {
         child.started = true;
         started.resolve();
       }
-      if (event instanceof RunResumed && child.status.status === "stopped") this.#running(child);
+      if (event instanceof RunResumed && child.status.status === "stopped") {
+        this.#running(child);
+        rebinding?.resolve(child.status);
+      }
       // An interrupted reply succeeds with null when its output is `Optional(...)`.
       if (isReply(event) && !event.interrupted && event.output !== null) {
         child.fresh.push({ kind: "reply", text: writeAsText(event.output as Value) });
@@ -2130,13 +2174,28 @@ export class ChildFlows {
           wake = next === spent ? null : next;
         } catch (error) {
           const stop = child.started && !child.halt.signal.aborted ? stopOf(error) : null;
-          if (stop === null) throw error;
-          this.#stopped(child, stop, memories.scrub(error, child.memory));
+          if (stop !== null) this.#stopped(child, stop, memories.scrub(error, child.memory));
+          else if (rebinding !== null && error instanceof RebindRefused) {
+            rebinding.reject(memories.scrub(error, child.memory));
+            // The refused pass did nothing, so one without the rebind does the rest of what it was for.
+            child.dirty = true;
+          } else throw error;
         }
+        rebinding?.resolve(child.status);
         if (await this.#rest(child, wake)) spent = wake;
         if (child.halt.signal.aborted) return;
+        rebinding = child.rebinds.shift() ?? null;
+        const rebind = rebinding?.entries ?? null;
         pass = () =>
-          move({ log: child.log, ...this.#deliveryOptions(child), tools: passTools(), live, ...common, memory: child.memory });
+          move({
+            log: child.log,
+            ...this.#deliveryOptions(child),
+            tools: passTools(),
+            live,
+            ...common,
+            memory: child.memory,
+            rebind,
+          });
       }
     } catch (thrown) {
       // A memory's open may name its folder or store.
@@ -2157,16 +2216,17 @@ export class ChildFlows {
     } finally {
       // A run that never started leaves no folder behind.
       removeEmptyDir(dirname(child.log));
+      for (const left of [rebinding, ...child.rebinds]) left?.resolve(this.#disposed ? this.#unmoved(child) : child.status);
       this.#release(child);
     }
   }
 
   /**
    * Rest until a nudge, the child's halt or `wake` (a record time; `null` waits for a nudge only),
-   * at once when a nudge came during the pass. Returns whether `wake` ended it.
+   * at once when a nudge came during the pass or a rebind is left to make. Returns whether `wake` ended it.
    */
   async #rest(child: Child, wake: string | null): Promise<boolean> {
-    if (child.dirty) {
+    if (child.dirty || child.rebinds.length > 0) {
       child.dirty = false;
       return false;
     }

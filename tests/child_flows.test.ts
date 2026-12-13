@@ -36,6 +36,7 @@ import {
   disposeBackground,
   inspectRun,
   pendingCalls,
+  RebindRefused,
   release,
   RunBusyError,
   type RunResult,
@@ -60,6 +61,7 @@ import {
   PoolCommitRecord,
   readRunLog,
   type RunLog,
+  RunResumedRecord,
 } from "../src/runtime/log.ts";
 import { LiveChannel } from "../src/runtime/live.ts";
 import { Skill } from "../src/skills/catalog.ts";
@@ -90,7 +92,7 @@ import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
 import { answers, ConnectionRig, keyOf } from "./helpers/connection_rig.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
-import { callReply, NO_ENV, recording, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
+import { callReply, NO_ENV, recording, rejected, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { namedOptions, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
@@ -6151,13 +6153,14 @@ describe("a child whose connection is lost", () => {
   /**
    * TALK started by a model's owner on the saved connection `work`, its first message answered. `lose` removes the
    * login and returns what puts it back; `say` sends the child a message and returns the status it settles in.
+   * The child may use the connections `allow` names, by default all.
    */
-  async function talking(options: Given = {}) {
+  async function talking(allow: readonly string[] | null = null) {
     const rig = new ConnectionRig(join(root, "host"));
     await rig.save("work", "sk-a");
     const log = await boss();
-    const models = recording(rig.env, answers("ok"));
-    const children = childRuns({ env: rig.env, models, ...options });
+    const models = { ...recording(rig.env, answers("ok")), allow };
+    const children = childRuns({ env: rig.env, models });
     const owner = reporting(children, log);
     const tools = childFlows(owner);
     const started = await owner.start(await flow(TALK), {});
@@ -6271,6 +6274,154 @@ describe("a child whose connection is lost", () => {
         },
       );
       expect(warnings).toEqual([expect.stringContaining(join(root, "host"))]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "goes on with the connection the host names in its place, one its list allows, and keeps no other rebind",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const { rig, log, models, children, started, say, lose } = await talking(["work", "work-2", "grok"]);
+          const second = await rig.save("work-2", "sk-b");
+          await rig.save("other", "sk-c");
+          await rig.save("grok", "sk-d", { provider: "xai" });
+          await lose();
+          const stopped = await say("one");
+          await reported(log, 2);
+          const text = readFileSync(started.log, "utf8");
+
+          // Each is refused with `advance`'s code, and the child is as it was.
+          for (const [target, code] of [["other", "rebind.target"], ["sk-pasted", "rebind.target"], ["grok", "rebind.provider"]] as const) {
+            const refused = (await rejected(children.rebind("r1", { work: target }))) as RebindRefused;
+            expect([refused.name, refused.code]).toEqual(["RebindRefused", code]);
+            expect(refused.message).not.toContain("sk-pasted");
+          }
+          const misnamed = (await rejected(children.rebind("r1", { "sk pasted": "work-2" }))) as RebindRefused;
+          expect(misnamed.code).toBe("rebind.name");
+          expect(await rejected(children.rebind("r1", { work: 2 } as never))).toBeInstanceOf(TypeError);
+          expect({ ...children.status("r1"), seq: 0 }).toEqual({ ...stopped, seq: 0 });
+          expect(readFileSync(started.log, "utf8")).toBe(text);
+
+          const moving = await children.rebind("r1", { work: "work-2" });
+          expect([moving.status, moving.stop]).toEqual(["running", undefined]);
+          expect(await settled(children, "r1", moving.seq)).toMatchObject({ status: "waiting", replies: ["ok"] });
+          expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-b"]);
+          const { rebound } = readRunLog(started.log).flatMap(({ record }) => (record instanceof RunResumedRecord && record.rebound ? [record] : []))[0]!;
+          expect(rebound["work"]!.id).toBe(second);
+
+          // Lost in its turn, it is the one the stop names beside the run's own name for it.
+          await rig.store.remove("work-2");
+          const stop = { code: "provider.connection_missing", connection: "work", standsFor: "work-2" };
+          const note = MISSING.replace("'work'", "'work', now 'work-2',");
+          expect(await say("two")).toMatchObject({ status: "stopped", stop, note });
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rebind that leaves another name out returns the child still stopped, by that name",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")) });
+          for (const name of ["a", "b", "c"]) await rig.save(name, `sk-${name}`);
+          const asks = (name: string) => `  ${name}: {kind: agent, depends_on: [go], prompt: hi, llm_config: {connection: ${name}}}\n`;
+          const go = '  go: {kind: call, call: ask, input: {prompt: "Go?"}, output: !str}\n';
+          const { log } = await chat(children).start(await flow(`id: two\nname: two\nnodes:\n${go}${asks("a")}${asks("b")}output: "\${a.output}\${b.output}"\n`), {});
+          const { asks: asked } = await settled(children, "r1");
+          for (const name of ["a", "b"]) await rig.store.remove(name);
+          await children.answer("r1", asked![0]!.call, "yes");
+          const { stop } = await settled(children, "r1");
+          const [first, other] = stop?.code !== "storage" && stop?.connection === "a" ? ["a", "b"] : ["b", "a"];
+          const { length } = readRunLog(log);
+          expect(await children.rebind("r1", { [first!]: "c" })).toMatchObject({ status: "stopped", stop: { connection: other } });
+          expect(readRunLog(log)).toHaveLength(length);
+          expect((await children.rebind("r1", { a: "c", b: "c" })).status).toBe("running");
+          expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "okok" });
+          expect(await children.rebind("r1", { a: "b" })).toEqual(children.status("r1"));
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rebind that is refused loses nothing else the child was to do: a message, its timer",
+    async () => {
+      const rig = new ConnectionRig(join(root, "host"));
+      for (const name of ["work", "work-2"]) await rig.save(name, `sk-${name}`);
+      const { scheduler, open } = heldScheduler();
+      const models = recording(rig.env, answers("ok"));
+      // A pass that is done stays so, unseen, while `held` is set.
+      let held: Promise<void> | null = null;
+      const move: typeof advance = async (options) => {
+        const result = await advance(options);
+        await held;
+        return result;
+      };
+      const children = childRuns({ env: rig.env, models, scheduler, advance: move });
+      const owner = chat(children);
+      const talk = await owner.start(await flow(TALK), {});
+      await settled(children, "r1");
+
+      const { promise, resolve: release } = Promise.withResolvers<void>();
+      held = promise;
+      await owner.message("r1", "messages", "one");
+      await until(() => inspectRun(talk.log).status === "waiting" && models.requests.length === 1);
+      await owner.message("r1", "messages", "two");
+      const refused = rejected(children.rebind("r1", { work: "nope" }));
+      release();
+      expect(await refused).toBeInstanceOf(RebindRefused);
+      await until(() => children.status("r1").replies?.length === 2);
+
+      // Asked together, each is made in turn.
+      const rebinds = [rejected(children.rebind("r1", { work: "nope" })), children.rebind("r1", { work: "work-2" })];
+      expect(await Promise.all(rebinds)).toMatchObject([expect.any(RebindRefused), { status: "waiting" }]);
+      await owner.message("r1", "messages", "three");
+      await until(() => children.status("r1").replies?.length === 3);
+      expect(models.requests.map(keyOf)).toEqual(["sk-work", "sk-work", "sk-work-2"]);
+
+      const nap = `  nap: {kind: call, call: sleep, depends_on: [a], input: {for: "1m"}}\n`;
+      const start = "id: nap\nname: nap\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: {connection: work}}\n";
+      await owner.start(await flow(`${start}${nap}output: \${a.output}\n`, "nap.yaml"), {});
+      const waits = { status: "waiting", wake_at: "2026-01-01T00:01:00.000Z" };
+      expect(await settled(children, "r2")).toMatchObject(waits);
+      expect(await children.rebind("r2", { work: "work-2" })).toMatchObject(waits);
+      expect(await rejected(children.rebind("r2", { work: "nope" }))).toBeInstanceOf(RebindRefused);
+      open();
+      await until(() => children.status("r2").status === "succeeded");
+      expect(await children.rebind("r2", { work: "work" })).toEqual(children.status("r2"));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rebind that `dispose` comes before leaves the child as it is, and says so",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const { rig, children, started, say, lose } = await talking();
+          await rig.save("work-2", "sk-b");
+          await lose();
+          await say("one");
+          const text = readFileSync(started.log, "utf8");
+          const note = "the runs were disposed";
+          const pending = children.rebind("r1", { work: "work-2" });
+          const left = children.dispose();
+          expect(await pending).toMatchObject({ status: "stopped", note });
+          expect(await left).toMatchObject([{ kind: "stopped" }]);
+          expect(await children.rebind("r1", { work: "work-2" })).toMatchObject({ status: "stopped", note });
+          expect(readFileSync(started.log, "utf8")).toBe(text);
+        },
+      );
     },
     TIMEOUT,
   );

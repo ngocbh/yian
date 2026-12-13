@@ -980,7 +980,7 @@ export class ResumeKeyError extends Error {
   override name = "ResumeKeyError";
 }
 
-/** The resume key checks' arguments: the key check's, and the stop. */
+/** The resume key checks' arguments: the key check's, with the stop. */
 interface ResumeKeyContext extends KeyCheckContext {
   signal: AbortSignal;
 }
@@ -1061,12 +1061,14 @@ async function resumeEnvKey(
  * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
  *   prompt, or a recorded saved or OpenAI connection can no longer resolve its credentials.
  * @throws {RangeError} As `connectionCredentials` does, for invalid connection metadata.
- * @throws The signal's reason when the stop closes a prompt.
+ * @throws The signal's reason when the stop closes a prompt or ends the wait for a saved login another
+ *   process is refreshing.
  */
 async function checkResumeCredentials(
   effective: Readonly<Record<string, AgentConfig>>,
   context: ResumeKeyContext,
 ): Promise<void> {
+  const { signal } = context;
   const connections: [string, Connection][] = [];
   const providers: string[] = [];
   for (const config of Object.values(effective)) {
@@ -1088,7 +1090,7 @@ async function checkResumeCredentials(
   }
   for (const [provider, connection] of connections) {
     try {
-      await connectionCredentials(connection, provider, { env: context.env.read, store: context.connections });
+      await connectionCredentials(connection, provider, { env: context.env.read, store: context.connections, signal });
     } catch (error) {
       if (!(error instanceof AuthError)) throw error;
       throw new ResumeKeyError(error instanceof StorageError ? resumeAdvice(error) : error.message, { cause: error });

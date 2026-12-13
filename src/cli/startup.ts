@@ -257,10 +257,12 @@ export function cliLayer(flags: { provider?: string | undefined; model?: string 
   return layer;
 }
 
-/** A key check's arguments: the key prompt's, and the saved connections the run will get. */
+/** A key check's arguments: the key prompt's, the saved connections the run will get, and the stop. */
 export interface KeyCheckContext extends PromptContext {
   /** By default, those of the store `env` names. */
   connections?: ConnectionStore | false;
+  /** Ends the wait for a saved login another process is refreshing. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -269,8 +271,8 @@ export interface KeyCheckContext extends PromptContext {
  * missing key or a failed saved login, write the message to `io.stderr` and return it as a
  * `run.setup` `Diagnostic` (the command then exits 1).
  *
- * @throws `context.signal`'s reason once it aborted: a key prompt the stop closed is the stop, not
- *   a missing key.
+ * @throws `context.signal`'s reason once it aborted: a key prompt or a wait the stop ended is the
+ *   stop, not a missing key.
  * @throws Any other error `ensureProviderKeys` throws.
  */
 export async function preflightKeys(
@@ -278,7 +280,7 @@ export async function preflightKeys(
   layer: Readonly<Record<string, string>>,
   supplied: Readonly<Record<string, unknown>>,
   io: CliIo,
-  context: KeyCheckContext & { signal?: AbortSignal },
+  context: KeyCheckContext,
 ): Promise<Diagnostic | null> {
   try {
     await ensureProviderKeys(flow, layer, supplied, context);
@@ -445,6 +447,7 @@ export function agentConnections(
  * @throws {RangeError} As `agentConnections` and `connectionCredentials` do.
  * @throws {TypeError} As `agentConnections` does, for inputs that can't be coerced.
  * @throws {Error} A system error when a saved login can't be read.
+ * @throws `context.signal`'s reason once it aborted a wait for a saved login.
  */
 export async function ensureProviderKeys(
   flow: ComposedFlow,
@@ -452,10 +455,10 @@ export async function ensureProviderKeys(
   supplied: Readonly<Record<string, unknown>>,
   context: KeyCheckContext,
 ): Promise<void> {
-  const [env, store] = [context.env.read, context.connections];
+  const [env, store, signal] = [context.env.read, context.connections, context.signal];
   for (const [provider, connection] of agentConnections(flow, cliCfg, { inputs: supplied, env, store })) {
     if (connection !== null && connection.source === "store") {
-      await connectionCredentials(connection, provider, { env, store });
+      await connectionCredentials(connection, provider, { env, store, signal });
     } else {
       await ensureEnvKey(provider, context);
     }

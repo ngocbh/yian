@@ -9,10 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { main } from "../../src/cli/index.ts";
-import type { CliIo } from "../../src/cli/utils.ts";
+import { type CliIo, HostStop } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { type RunEvent, NodeStarted } from "../../src/events.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { lockFile, realScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
@@ -159,8 +160,8 @@ function resume(log: string, keys?: (input: FakeInput) => void) {
   return command(["run", "--resume", log, "--quiet"], keys);
 }
 
-/** Run the CLI with `args`, stdin a fake TTY given `keys` when set. */
-async function command(args: string[], keys?: (input: FakeInput) => void) {
+/** Run the CLI with `args`, stdin a fake TTY given `keys` when set, until `stop`. */
+async function command(args: string[], keys?: (input: FakeInput) => void, stop?: AbortSignal) {
   const chunks: string[] = [];
   const stdout: string[] = [];
   const output = new FakeOutput();
@@ -173,6 +174,7 @@ async function command(args: string[], keys?: (input: FakeInput) => void) {
     stdin: input,
     stderrStream: output,
     env,
+    stop,
   };
   const code = await main(args, io);
   // Each prompt takes the terminal once, setting raw mode on and then off.
@@ -224,6 +226,35 @@ test("resume with a changed key exits before writing", async () => {
   expect(readFileSync(log)).toEqual(before);
   expect(reached).toEqual([]);
 });
+
+test.each(["a run", "its resume"])("a stop ends %s whose key check waits on another process's refresh", async (which) => {
+  const tokens = { accessToken: "access", refreshToken: "refresh", expiresAt: 1, accountId: "account" };
+  const id = await seedLogin(env, { provider: "openai", tokens, model: "gpt-5.5" });
+  const flow = flowFile();
+  const log = await unfinishedLog(flow, { envVar: null });
+  const before = readFileSync(log);
+  const args = which === "a run" ? ["run", flow, "--log", join(tmp, "new.jsonl"), "--input", "topic=x"] : ["run", "--resume", log];
+  // As another process holds it while its refresh request is out.
+  const holder = lockFile(`${vars["YIAN_AUTH_FILE"]}.${id}.lock`, { private: true });
+  const stop = new AbortController();
+  try {
+    const result = withFetch(noModel, () => command([...args, "--quiet"], undefined, stop.signal));
+    // Long enough for the check to find the lock held and wait for its next try.
+    await realScheduler.sleep(500);
+    const stopped = performance.now();
+    stop.abort(new HostStop("SIGINT"));
+    const { code, output } = await result;
+    expect(code, output).toBe(130);
+    expect(output).toContain("cancelled by user");
+    // The wait for the lock would last 30 s.
+    expect(performance.now() - stopped).toBeLessThan(5_000);
+  } finally {
+    holder.release();
+  }
+  expect(reached).toEqual([]);
+  expect(existsSync(join(tmp, "new.jsonl"))).toBe(false);
+  expect(readFileSync(log)).toEqual(before);
+}, 10_000);
 
 test("resume prompts for a missing key on a tty", async () => {
   const flow = flowFile();

@@ -177,6 +177,8 @@ const ALLOWED: Record<string, string> = {
   "platform.ts: BUSY_RETRY_MS": "sleep between a call's few tries on a busy file lock",
   "cli/index.ts: ORPHAN_EXIT_MS":
     "fixed wait before a run --json child whose parent died exits, standing in for the second signal",
+  "cli/index.ts: REFRESH_MS":
+    "fixed wait of a second signal for a run --json child's token refresh, whose request ends by itself sooner",
   // Provider contracts.
   "llm/errors.ts: MAX_RETRY_AFTER_SECONDS": "provider retry-after cap, as openai's",
   "llm/errors.ts: OVERFLOW_RETRY_AFTER": "one past the retry-after cap, so an overflowing delay is refused",

@@ -21,6 +21,7 @@ import type { Socket } from "node:net";
 import { constants } from "node:os";
 
 import { DefaultsError, read, withEnv } from "../defaults.ts";
+import { onRefreshes } from "../llm_clients/auth/refreshes.ts";
 import { compiled, onPipeEnd, VERSION, withWarnings } from "../platform.ts";
 import { showForTerminal } from "./sanitize.ts";
 import {
@@ -30,6 +31,7 @@ import {
   flush,
   forTerminal,
   helpText,
+  holdForRefresh,
   HostStop,
   type OptionSpec,
   type ParsedArgs,
@@ -38,6 +40,7 @@ import {
   printJson,
   processIo,
   relay,
+  STOP_SIGNALS,
   streamWriter,
   UsageError,
   usageError,
@@ -882,17 +885,25 @@ function isRunJson(args: readonly string[]): boolean {
 /**
  * Run `args` in a child of this runtime marked `JSON_CHILD`, whose fd 1 is this process's fd 2,
  * copy its fd 3 to stdout, and exit as it did. The child's fd 4 is a pipe this process holds open
- * and never writes to, so its end tells the child this process died without forwarding a stop.
+ * and never writes to, so its end tells the child this process died without forwarding a stop; the
+ * child writes `REFRESHING` to it as it sends a token's refresh, and `SAVED` once the new token is saved.
  *
  * The first SIGINT, SIGTERM or SIGHUP is forwarded as SIGUSR2 (except on Windows), a signal no
  * terminal sends, so a group Ctrl-C (which the child gets too) and the forwarded stop are one
- * stop; the second kills the child and exits 130. A child that died by SIGUSR2, before its
- * listener was on, exits 130. When the child can't start, or stdout fails other than by a closed
- * pipe (once the child has ended), it prints the error and exits 1.
+ * stop; the second kills the child and exits 130, once the child has saved a token's refresh it has
+ * out, as it says on its fd 4. A child that died by SIGUSR2, before its listener was on, exits 130.
+ * When the child can't start, or stdout fails other than by a closed pipe (once the child has ended),
+ * it prints the error and exits 1.
  */
 async function runJsonParent(args: readonly string[]): Promise<never> {
   const io = processIo();
   let stops = 0;
+  let refreshing = false;
+  // A run whose synchronous tool blocks its loop never takes the forwarded stop.
+  const end = () => {
+    child.kill("SIGKILL");
+    process.exit(130);
+  };
   // Listeners run from the event loop, after the synchronous `spawn` below has set `child`.
   const onStop = () => {
     stops += 1;
@@ -902,17 +913,27 @@ async function runJsonParent(args: readonly string[]): Promise<never> {
       if (process.platform !== "win32") child.kill("SIGUSR2");
       return;
     }
-    // A run whose synchronous tool blocks its loop never takes the forwarded stop.
-    child.kill("SIGKILL");
-    process.exit(130);
+    if (stops > 2) return;
+    // A turn later, once what the child wrote before this signal is read.
+    setTimeout(() => {
+      if (refreshing) setTimeout(end, REFRESH_MS);
+      else end();
+    }, 0);
   };
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   // On before the spawn, so a stop during it isn't the default action; it reaches the child after.
   for (const name of signals) process.on(name, onStop);
   const command = childCommand(args, compiled);
   const child = spawn(process.execPath, command, { stdio: ["inherit", 2, "inherit", "pipe", "pipe"] });
+  const lifeline = child.stdio[LIFELINE_FD] as Socket | null;
   // A process the run started may hold the lifeline's other end; the child's exit is its end.
-  child.once("exit", () => (child.stdio[LIFELINE_FD] as Socket | null)?.destroy());
+  child.once("exit", () => lifeline?.destroy());
+  lifeline?.on("data", (bytes) => {
+    refreshing = bytes.at(-1) === REFRESHING;
+    if (!refreshing && stops > 1) end();
+  });
+  // A child killed as it writes resets it; the child's exit is what counts.
+  lifeline?.on("error", () => {});
   child.on("error", (error) => {
     // Once started, only a failed `kill` errors, and the run goes on.
     if (child.pid !== undefined) return;
@@ -936,15 +957,21 @@ async function runJsonParent(args: readonly string[]): Promise<never> {
     process.exit(1);
   }
   if (code !== null) process.exit(code);
-  if (signal === "SIGUSR2") process.exit(130);
+  // After a second stop, it is the child that took it first.
+  if (signal === "SIGUSR2" || stops > 1) process.exit(130);
   for (const name of signals) process.off(name, onStop);
   process.kill(process.pid, signal!);
   // Reached only when the signal doesn't end this process.
   process.exit(128 + constants.signals[signal!]);
 }
 
-/** The `run --json` child's descriptor whose end means the parent died. */
+/** The `run --json` child's descriptor whose end means the parent died, and where it says it refreshes a token. */
 const LIFELINE_FD = 4;
+/** What the child writes there as a token's refresh goes out, and once no new token is unsaved. */
+const REFRESHING = 1;
+const SAVED = 0;
+/** How long a second stop waits for the child's refresh: its request ends within 30 s. */
+const REFRESH_MS = 35_000;
 /** How long the child of a dead parent waits for its run to stop before it exits anyway. */
 const ORPHAN_EXIT_MS = 5000;
 
@@ -952,21 +979,31 @@ const ORPHAN_EXIT_MS = 5000;
  * Run `args` as the `run --json` child: `main` with `stdout` writing to fd 3, and `CliIo.stop`
  * aborted with a `HostStop("SIGINT")` by the SIGUSR2 the parent forwards, or by the end of fd 4
  * when the parent died without forwarding one (SIGKILL, say). Then, as a second signal would, a
- * run that hasn't stopped within `ORPHAN_EXIT_MS` is ended by exiting. Return the exit code.
+ * run that hasn't stopped within `ORPHAN_EXIT_MS` is ended by exiting, after a token's refresh that is
+ * out. Return the exit code.
  */
 async function runJsonChild(args: readonly string[]): Promise<number> {
   // First, so a stop during start-up is kept until `run` links it.
   const forwarded = abortOnSignal("SIGUSR2", new HostStop("SIGINT"));
+  const { saved } = holdForRefresh({ signals: [...STOP_SIGNALS, "SIGUSR2"] });
+  onRefreshes((out) => {
+    try {
+      writeSync(LIFELINE_FD, Uint8Array.of(out ? REFRESHING : SAVED));
+    } catch {
+      // The parent is gone.
+    }
+  });
   const orphaned = new AbortController();
   onPipeEnd(LIFELINE_FD, () => {
     orphaned.abort(new HostStop("SIGINT"));
-    setTimeout(() => process.exit(130), ORPHAN_EXIT_MS).unref();
+    setTimeout(() => void saved().then(() => process.exit(130)), ORPHAN_EXIT_MS).unref();
   });
   const stop = AbortSignal.any([forwarded, orphaned.signal]);
   const stdout = streamWriter(createWriteStream("", { fd: 3 }));
   const io: CliIo = { ...processIo(), stdout, stop };
   const code = await main(args, io);
   await flush(io);
+  await saved();
   return code;
 }
 
@@ -979,9 +1016,12 @@ export async function runEntry(): Promise<never> {
   // The explicit exits end a run whose tool left a timer pending.
   if (args[0] === JSON_CHILD) process.exit(await runJsonChild(args.slice(1)));
   if (isRunJson(args)) await runJsonParent(args);
+  const { saved } = holdForRefresh();
   const io = processIo();
   const code = await main(args, io);
   await flush(io);
+  // A chat that stops at once leaves its flows' runs, which may be refreshing a token.
+  await saved();
   process.exit(code);
 }
 

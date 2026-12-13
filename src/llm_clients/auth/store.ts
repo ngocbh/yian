@@ -35,6 +35,7 @@ import {
   OAuthCredentials,
   SavedConnection,
 } from "./common.ts";
+import { refreshSent } from "./refreshes.ts";
 
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
@@ -51,11 +52,6 @@ type Outcome = { credentials: Credentials } | { error: unknown } | { stopped: tr
 // Refreshes in flight in this process, keyed by store path, connection id and requested name, so
 // parallel callers share one refresh and a joiner only receives the connection it pinned.
 const flights = new Map<string, Promise<Outcome>>();
-
-/** Whether this process is refreshing a token, or waits for another process that is. */
-export function refreshing(): boolean {
-  return flights.size > 0;
-}
 
 /**
  * Start the refresh flight `key` running `locked`, registered until it settles. It ends `stopped`
@@ -1328,15 +1324,16 @@ export class ConnectionStore {
     const [connection, saved] = pinned(this.#file.snapshot(this.#parse) ?? emptyStore(), id, name);
     if (fresh(saved)) return { connection, credentials: saved };
     // Set just before a refresh request goes out: from then on a stop is a failure, not a restart.
-    let sent = false;
+    let sent: (() => void) | null = null;
     const sending = () => {
-      sent = true;
+      sent ??= refreshSent();
     };
-    const locked = () => this.#refreshed(connection, name, { refresh, signal, scheduler, fresh, sending });
+    const locked = () =>
+      this.#refreshed(connection, name, { refresh, signal, scheduler, fresh, sending }).finally(() => sent?.());
     // Without a refresh the locked section only returns a fresh token or fails: nothing to share.
     if (refresh === undefined) return { connection, credentials: await locked() };
     const key = [this.path, id, name].join("\0");
-    const stopped = (error: unknown) => !sent && signal?.aborted === true && error === signal.reason;
+    const stopped = (error: unknown) => sent === null && signal?.aborted === true && error === signal.reason;
     for (;;) {
       const existing = flights.get(key);
       const outcome = await (existing === undefined ? lead(key, locked, stopped) : joined(existing, signal));

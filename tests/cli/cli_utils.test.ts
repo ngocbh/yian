@@ -19,6 +19,7 @@ import {
   flush,
   forTerminal,
   helpText,
+  holdForRefresh,
   HostStop,
   JSON_FORMAT,
   MissingKeyError,
@@ -34,6 +35,7 @@ import {
   type Writer,
 } from "../../src/cli/utils.ts";
 import { type Env, forget } from "../../src/defaults.ts";
+import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { reprText } from "../../src/diagnostics.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { caseText } from "../helpers/declarations.ts";
@@ -629,6 +631,111 @@ describe("stopOnSignals", () => {
     target.emit("SIGTERM");
     expect(controller.signal.reason).toBe(first);
     expect(listeners(target)).toEqual([0, 0, 0]);
+  });
+});
+
+describe("holdForRefresh", () => {
+  /** A guard over a fake process, whose second passes when `second` is called. */
+  function guarded() {
+    const target = new EventEmitter();
+    const [ends, lines]: [string[], string[]] = [[], []];
+    const sleeps: PromiseWithResolvers<void>[] = [];
+    const sleep = (ms: number, signal?: AbortSignal) => {
+      expect(ms).toBe(1_000);
+      const slept = Promise.withResolvers<void>();
+      signal!.addEventListener("abort", () => slept.reject(signal!.reason));
+      sleeps.push(slept);
+      return slept.promise;
+    };
+    const { saved, off } = holdForRefresh({
+      target,
+      end: (signal) => void ends.push(signal),
+      say: (line) => void lines.push(line),
+      scheduler: { now: () => 0, sleep },
+    });
+    const second = async () => {
+      for (const slept of sleeps.splice(0)) slept.resolve();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    return { target, ends, lines, saved, off, second, sleeps };
+  }
+  const names = (target: EventEmitter) => target.eventNames().length;
+
+  test("a signal nobody takes waits for the save, then ends the process as it would have", async () => {
+    const { target, ends, lines, second, off } = guarded();
+    try {
+      expect(names(target)).toBe(0);
+      const [first, other] = [refreshSent(), refreshSent()];
+      target.emit("SIGTERM");
+      target.emit("SIGINT");
+      await second();
+      first();
+      first();
+      expect([ends, lines]).toEqual([[], ["Waiting for a token's refresh, so the new token is saved; it can take up to 30 s"]]);
+      other();
+      // The first that came, once, and with no listener left to take it.
+      expect([ends, names(target)]).toEqual([["SIGTERM"], 0]);
+      refreshSent()();
+      expect([ends, lines.length]).toEqual([["SIGTERM"], 1]);
+    } finally {
+      off();
+    }
+  });
+
+  test("one a command takes is the command's: only the second waits", async () => {
+    const { target, ends, off } = guarded();
+    try {
+      const controller = new AbortController();
+      stopOnSignals(controller, target);
+      const done = refreshSent();
+      target.emit("SIGINT");
+      expect(controller.signal.aborted).toBe(true);
+      done();
+      expect(ends).toEqual([]);
+      const again = refreshSent();
+      target.emit("SIGINT");
+      again();
+      expect(ends).toEqual(["SIGINT"]);
+    } finally {
+      off();
+    }
+  });
+
+  test("it says what it waits for a second after a stop, taken or not, and only while a refresh is out", async () => {
+    const { target, lines, second, off, sleeps } = guarded();
+    try {
+      target.on("SIGINT", () => {});
+      const done = refreshSent();
+      expect(sleeps).toEqual([]);
+      target.emit("SIGINT");
+      target.emit("SIGINT");
+      expect(sleeps).toHaveLength(1);
+      done();
+      await second();
+      expect(lines).toEqual([]);
+      target.emit("SIGINT");
+      expect(sleeps).toEqual([]);
+    } finally {
+      off();
+    }
+  });
+
+  test("`saved` waits for what is out, and says so after a second", async () => {
+    const { lines, saved, second, off, sleeps } = guarded();
+    try {
+      await saved();
+      expect(sleeps).toEqual([]);
+      const done = refreshSent();
+      let over = false;
+      const waited = saved().then(() => (over = true));
+      await second();
+      expect([over, lines.length]).toEqual([false, 1]);
+      done();
+      await waited;
+    } finally {
+      off();
+    }
   });
 });
 

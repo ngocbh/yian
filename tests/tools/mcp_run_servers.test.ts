@@ -159,6 +159,13 @@ test("a server's listing is reused under its version and filter, and a new versi
     expect(next.listing("gh")).toBeNull();
     expect(next.listed("gh", "mcp", digest)).toEqual([ECHO]);
   }
+  // A set's member goes by the same key, wherever its set is.
+  const inSet = (other: ReturnType<typeof opts>) => new RunServers([], "run-test", held, [member("mcp", "gh", mcpServer(other))]);
+  expect(inSet(opts("v1", ["merge"])).reuseKey("gh")).toEqual({ group: "gh", version: "v1", allow: null, deny: ["merge"] });
+  expect(inSet(opts("v1", ["merge"])).listing("gh")).toEqual({ digest, tools: [ECHO] });
+  for (const other of [opts("v2", ["merge"]), opts(undefined, ["merge"]), opts("v1")]) expect(inSet(other).listing("gh")).toBeNull();
+  const allowed = member("mcp", "gh", mcpServer({ command: "never-started", tools: { allow: ["echo"] } }));
+  expect(new RunServers([], "run-test", held, [allowed]).reuseKey("gh")).toEqual({ group: "gh", version: null, allow: ["echo"], deny: null });
 });
 
 test("a listing's digest is the SHA-256 of its tools as the log writes them, so 1 and 1.0 hash alike", () => {
@@ -427,6 +434,12 @@ test(
     try {
       const servers = new RunServers([], "run-test", NO_LISTINGS, [member("mcp", "gh", server, { hostOpened: true })]);
       expect(servers.claim()).toBeNull();
+      // Nor when it isn't its key's holder.
+      const shadowed = [member("mcp", "gh", server, { hostOpened: true, holder: false })];
+      const other = new RunServers([["gh", mcpServer({ command: "never-started" })]], "run-test", NO_LISTINGS, shadowed);
+      expect(other.claim()).toBeNull();
+      await other.close();
+      expect([server.isOpen, server.openedByRun]).toEqual([true, false]);
       const specs = await servers.list("gh");
       expect(specs.map(({ name }) => name).slice(0, 2)).toEqual(["echo", "add"]);
       const tools = new ToolSet({ gh: servers.tools("gh", [ECHO, bare("bad_request")]) });

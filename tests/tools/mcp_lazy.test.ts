@@ -1547,6 +1547,8 @@ output: \${worker.output}
       `AGENT node 'worker' grants unknown tool or group 'echo'; tool groups in this run: [toolbox, fake]${hint}\`{fake: [echo]}\``,
     );
     expect(await refusal(toolFlow("echo", "{text: hi}"))).toEndWith(`${hint}\`{fake: echo}\``);
+    const two = { one: fake("one", file), mcp: toolGroups({ two: fake("two", file) }) };
+    expect(((await rejected(run(await agentFlow("echo"), two))) as Error).message).toEndWith(`${hint}\`{<group>: [echo]}\``);
     expect(pids(file)).toEqual([]);
   });
 
@@ -1610,6 +1612,7 @@ output: \${worker.output}
   for (const [what, grants, calls, message] of [
     ["one agent", { a: "search, {search: [query]}" }, {}, `AGENT node 'a' ${split} and ${whole}`],
     ["two agents", { a: "search", b: "{search: [query]}" }, {}, `AGENT node 'a' ${split}, and AGENT node 'b' grants ${whole}`],
+    ["two agents, one of them both", { b: "{search: [query]}", a: "search, {search: [query]}" }, {}, `AGENT node 'a' ${split} and ${whole}`],
     [
       "an agent and a TOOL node",
       { a: "search" },

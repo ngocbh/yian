@@ -41,7 +41,7 @@ import { isToolGroups, type ToolEntry, toolGroups, type ToolGroups, ToolSet } fr
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { PreservedThinkingApi, signedThinking, textBlock, thinkingIn, toolUse } from "../helpers/anthropic_stub.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
-import { NodeStartedRecord, NodeStepRecord, readRunLog, type RunRecord } from "../../src/runtime/log.ts";
+import { NodeStartedRecord, NodeStepRecord, readRunLog, type RunRecord, type RunStartedRecord } from "../../src/runtime/log.ts";
 import { gated } from "../helpers/gate.ts";
 import { badForeignSets, expectClosed, hostEnv, killMarkers, namedOptions, pids, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
 import { Crash, rejected, userText } from "../helpers/run_state_fixtures.ts";
@@ -1306,6 +1306,28 @@ test(
   },
   SLOW,
 );
+
+test("a set's member only an agent or only a TOOL node names is recorded as a top-level one, so an advance without it goes on", async () => {
+  const perStart = (log: string) => (readRunLog(log)[0]!.record as RunStartedRecord).perStart;
+  const named = { sets: [], groups: ["fake"] };
+  const [first, second] = [fake(), fake()];
+  const log = join(dir, "agent.jsonl");
+  const chat = await chatFlow("{fake: [whoami]}");
+  expect((await run(chat, {}, { log, tools: { mcp: toolGroups({ fake: first[0] }) } })).status).toBe("waiting");
+  expect(perStart(log)).toEqual(named);
+  const model = new ScriptedModel([answer()]);
+  await say(log, chat, "go", { tools: {}, models: serving(model) });
+  expect(toolsOf(model)).toEqual([[]]);
+
+  const toolLog = join(dir, "tool.jsonl");
+  const flow = await toolChat("{fake: whoami}", "", 0);
+  expect((await run(flow, {}, { log: toolLog, tools: { mcp: toolGroups({ fake: second[0] }) } })).status).toBe("waiting");
+  expect(perStart(toolLog)).toEqual(named);
+  await send(toolLog, "m", userText("go"), { env: hostEnv(dir) });
+  const result = await resume(flow, { log: toolLog, tools: {} });
+  expect([result.status, result.failure!.message]).toEqual(["failed", "tool group 'fake' isn't available now"]);
+  expect([first, second].flatMap(([, marker]) => pids(marker))).toEqual([]);
+});
 
 test(
   "a bare grant of a recorded name isn't answered by a static group's tool after its server moves into a set",

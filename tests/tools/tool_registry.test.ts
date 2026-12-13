@@ -1151,6 +1151,15 @@ describe("toolGroups", () => {
     const set = new Foreign();
     expect(isToolGroups(set)).toBe(true);
     expect(new ToolSet({ mcp: set }).isSet("mcp")).toBe(true);
+    for (const members of [undefined, null, [server("github")], "github"]) {
+      expect(isToolGroups(Object.assign(Object.create(Foreign.prototype), { members }))).toBe(false);
+    }
+    const thrower = Object.defineProperty(Object.create(Foreign.prototype), "members", {
+      get() {
+        throw new Error("unreadable");
+      },
+    });
+    expect(isToolGroups(thrower)).toBe(false);
   });
 
   test("a member keyed __proto__ is a member", () => {

@@ -60,6 +60,7 @@ import {
   defaultEmbedding,
   envConnectionId,
 } from "../llm_clients/connection.ts";
+import { VectorDBMemory } from "../memory/vectordb.ts";
 import { checkInputNames } from "../nodes/binding.ts";
 import { type Parameter, TOOLS_OFFERED_STEP, type ToolOffer } from "../nodes/contracts.ts";
 import {
@@ -112,6 +113,7 @@ import {
 import {
   accountHome,
   bindMemories,
+  type CliMemory,
   type CreatedMemory,
   createdLine,
   driftNote,
@@ -950,6 +952,11 @@ export class ResumeKeyError extends Error {
 /** The resume key checks' arguments: the key check's, with the stop. */
 interface ResumeKeyContext extends KeyCheckContext {
   signal: AbortSignal;
+  /**
+   * Whether the run has a memory that embeds: then every lost login refuses the resume, as a search without
+   * its own fails the run for good. Can go once a lost login stops a search's run, as it does an agent's.
+   */
+  embeds: boolean;
 }
 
 /**
@@ -960,20 +967,21 @@ interface ResumeKeyContext extends KeyCheckContext {
  * @param bound The environment connection the run bound, read from the one variable of `envVars`; `null`
  *   when it bound none yet, in which case any non-empty key passes. Off a terminal, or set to another key,
  *   `advance` says what is wrong with it, if an agent needs it now.
- * @throws {ResumeKeyError} No key is set for a run that bound none, with no terminal; or a prompt is declined
- *   or left empty `current().maxKeyPrompts` times, or gets another key than the one the run bound.
+ * @throws {ResumeKeyError} No key is set, with no terminal, for a run that bound none or whose memory embeds;
+ *   or a prompt is declined or left empty `current().maxKeyPrompts` times, or gets another key than the one
+ *   the run bound.
  * @throws The signal's reason when the stop closes the prompt.
  */
 async function resumeEnvKey(
   provider: string,
   envVars: readonly string[],
   bound: Connection | null,
-  { env, terminal, signal }: ResumeKeyContext,
+  { env, terminal, signal, embeds }: ResumeKeyContext,
 ): Promise<void> {
   if (envVars.some((name) => env.read(name))) return;
   const envVar = envVars[0]!;
   if (terminal === null) {
-    if (bound !== null) return;
+    if (bound !== null && !embeds) return;
     const unset = envVars.map((name) => `$${name}`).join(" or ");
     throw new ResumeKeyError(
       `provider ${reprText(provider)} needs an API key but ${unset} is not set; set it and resume again`,
@@ -1009,11 +1017,12 @@ async function resumeEnvKey(
  * connection a started agent bound then resolves what its calls send (`connectionCredentials`), so a sign-in
  * that no longer works fails here instead of failing the run at its next model call. A connection that is
  * gone or another one now is left to `advance`, which refuses the resume only for the agents it would
- * start now.
+ * start now; with `context.embeds` it is refused here.
  *
  * @param effective The recorded effective model map, keyed by static agent path, with the config
  *   each started agent recorded, which holds the connection it bound.
- * @throws {ResumeKeyError} As `resumeEnvKey` does, or a subscription can't be refreshed.
+ * @throws {ResumeKeyError} As `resumeEnvKey` does, or a subscription can't be refreshed; with
+ *   `context.embeds`, a connection is gone or another one now.
  * @throws {StorageError} The saved connections can't be read.
  * @throws The signal's reason when the stop closes a prompt or ends the wait for a saved login another
  *   process is refreshing.
@@ -1044,7 +1053,7 @@ async function checkResumeCredentials(
     try {
       await connectionCredentials(bound, { env, store, signal: context.signal });
     } catch (error) {
-      if (error instanceof ConnectionFault) continue;
+      if (error instanceof ConnectionFault && !context.embeds) continue;
       if (!(error instanceof AuthError) || isStorageError(error)) throw error;
       throw new ResumeKeyError(error.message, { cause: error });
     }
@@ -1053,10 +1062,14 @@ async function checkResumeCredentials(
 
 /**
  * @internal Return the `checkLlmConfigs` a resume from the CLI passes to `advance`:
- * `checkResumeCredentials` with `context`.
+ * `checkResumeCredentials` with `context`, for a run bound to the memories `memory`.
  */
-export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
-  return (effective) => checkResumeCredentials(effective, context);
+export function resumeKeyCheck(
+  context: Omit<ResumeKeyContext, "embeds">,
+  memory: Readonly<Record<string, CliMemory>>,
+): LlmConfigsCheck {
+  const embeds = Object.values(memory).some((each) => each instanceof VectorDBMemory);
+  return (effective) => checkResumeCredentials(effective, { ...context, embeds });
 }
 
 /**
@@ -1332,7 +1345,7 @@ async function startRun(
           terminal: io.stdin.isTTY === true ? terminal : null,
           signal: controller.signal,
         };
-        const checkKeys = resumeKeyCheck(keyContext);
+        const checkKeys = resumeKeyCheck(keyContext, memory);
         // `advance` calls it before it appends, and only for a run that has work left: one that has
         // finished, or still waits, needs no server and prints where it stands.
         const checkLlmConfigs: LlmConfigsCheck = (configs) => {

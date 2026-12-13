@@ -952,6 +952,78 @@ describe("a run that a lost connection stops", () => {
   });
 });
 
+/** An agent, which may wait an hour in its tool, beside a search of a VectorDB memory once a line comes. */
+const SEARCHES = `id: searches
+name: searches
+input:
+  lines: !Inbox(str)
+  cases: !VectorDBMemory
+defs:
+  slow:
+    description: Waits.
+    nodes:
+      nap: {kind: call, call: sleep, input: {for: 1h}}
+      woke: {kind: code, depends_on: [nap], output: !str , code: return "slept"}
+    output: \${woke.output}
+nodes:
+  write: {kind: agent, prompt: hi, tools: [slow], output: !str , llm_config: LLM_CONFIG}
+  heard: {kind: call, call: take, input: {from: "\${input.lines}"}}
+  found: {kind: call, depends_on: [heard], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${write.output}
+`;
+
+describe("a resume without the login of an agent", () => {
+  const ON_KEY = '{connection: "env:OPENAI_API_KEY", model: offline-model}';
+  const setKey = () => void Object.assign(vars, { OPENAI_API_KEY: "sk-fake" });
+  const unsetKey = async () => void delete vars["OPENAI_API_KEY"];
+  test.each([
+    ["waits, on a key", true, ON_KEY, setKey, unsetKey],
+    ["has finished, on a key", false, ON_KEY, setKey, unsetKey],
+    ["waits, on a saved login", true, "{connection: work}", () => {}, () => new ConnectionStore(null, { env }).remove("work")],
+  ] as const)("that %s is refused while a memory's search is due, which would end the run", async (_, waits, llm, set, lose) => {
+    if (llm !== ON_KEY) await saveNamed("work");
+    set();
+    const slow = { type: "function_call", id: "fc_1", call_id: "c1", name: "slow", arguments: "{}" };
+    const calls = sse([
+      ["response.output_item.added", { output_index: 0, item: { ...slow, arguments: "" } }],
+      ["response.output_item.done", { output_index: 0, item: slow }],
+      ["response.completed", { response: { id: "resp_1", status: "completed", output: [slow] } }],
+    ]);
+    let searches = 0;
+    const model: FakeFetch = async (input, init) => {
+      if (String(input instanceof Request ? input.url : input).endsWith("/embeddings")) {
+        searches++;
+        return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+      }
+      return waits ? new Response(calls, { headers: { "content-type": "text/event-stream" } }) : fakeModel(input, init);
+    };
+    const log = join(tmp, "run.jsonl");
+    const flow = flowFile(tmp, "", SEARCHES.replace("LLM_CONFIG", llm));
+    const first = await withFetch(model, () => command(["run", flow, "--embedding", "openai/small", "--log", log, "--quiet"]));
+    expect(first.output).toContain("run waiting: ");
+    await send(log, "lines", "a", { env });
+    const saved = existsSync(vars["YIAN_AUTH_FILE"]!) ? readFileSync(vars["YIAN_AUTH_FILE"]!) : null;
+    await lose();
+    const before = readFileSync(log);
+
+    // At a terminal it goes on as a chat, which asks for a key: none is typed.
+    for (const keys of [undefined, (input: FakeInput) => void input.write("\x04")]) {
+      const refused = await withFetch(noModel, () => command(["run", "--resume", log], keys));
+      expect([refused.code, reached], refused.output).toEqual([1, []]);
+      const why = keys === undefined ? "$OPENAI_API_KEY is not set" : "chat stopped";
+      expect(refused.output).toContain(llm === ON_KEY ? why : "connection 'work' this run uses is gone");
+      expect(readFileSync(log)).toEqual(before);
+    }
+
+    set();
+    if (saved !== null) writeFileSync(vars["YIAN_AUTH_FILE"]!, saved);
+    const result = await withFetch(model, () => resume(log));
+    expect([result.code, searches], result.output).toEqual([0, 1]);
+    if (waits) expect(result.output).toContain("run waiting: write");
+    else expect(result.stdout).toBe("written offline\n");
+  });
+});
+
 test("resume on a sign-in that was revoked says to sign in again, before it writes", async () => {
   await seedLogin(env, { provider: "openai", tokens: { ...EXPIRED, expiresAt: LATER }, model: "gpt-5.5" });
   const log = await unfinishedLog(flowFile(), { envVar: null });

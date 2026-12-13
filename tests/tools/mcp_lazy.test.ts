@@ -1951,6 +1951,66 @@ output: \${worker.output}
     }, SLOW);
   });
 
+  describe("a member a set grant reaches is left out when one of its tools would show under a longer key the agent reaches", () => {
+    const clash = (key: string) => [`mcp/${key}`, "mcp", "name_clash", true];
+    /** The tools the one agent of `flow` is shown with `tools`, its prompt, and its offer. */
+    const start = async (flow: ComposedFlow, tools: Record<string, ToolEntry>) => {
+      const log = join(dir, "run.jsonl");
+      const model = new ScriptedModel([answer()]);
+      expect((await run(flow, tools, { log, models: serving(model) })).failure).toBeNull();
+      return { ...sent(model, 0), ...offerOf(log) };
+    };
+
+    const good = () => named("search", "merge");
+    for (const [what, gitHub, shown, left] of [
+      ["is listed", good, ["git_hub_search", "git_hub_merge"], []],
+      ["doesn't start", () => broken("SECRET-LABEL"), [], [["mcp/git_hub", "mcp", "didnt_start", false]]],
+      ["filters that tool out", () => mcpServer({ ...namedOptions("search", "merge"), tools: { deny: ["search"] } }), ["git_hub_merge"], []],
+      ["has no such tool", () => named("merge"), ["git_hub_merge"], []],
+    ] as [string, () => McpServer, string[], unknown[]][]) {
+      for (const order of ["first", "last"]) {
+        test(`another member, the ${order} of the two, which ${what}`, async () => {
+          // `git`'s `hub_search` would show as `git_hub_search`, as `git_hub`'s `search` does.
+          const git = { git: named("status", "hub_search") };
+          const set = order === "first" ? { git_hub: gitHub(), ...git } : { ...git, git_hub: gitHub() };
+          const { tools, groups, left: out } = await start(await agentFlow("mcp"), { mcp: toolGroups(set) });
+          const started = shown.length > 0;
+          expect([tools.toSorted(), groups]).toEqual([shown.toSorted(), started ? ["mcp/git_hub"] : []]);
+          expect(new Set<unknown>(out)).toEqual(new Set([clash("git"), ...left]));
+        }, SLOW);
+      }
+    }
+
+    test("a server or a static group it names, a set's member left out for its key, and a memory, one left null too", async () => {
+      const flow = await loadFlow(
+        "id: own\nname: own\nllm_config: {provider: openai, model: test-model}\ninput: {a_note: !Optional(FileMemory)}\n" +
+          "nodes:\n  worker: {kind: agent, prompt: go, tools: [a_note, {b_top: [echo]}, {c_box: [find]}, mcp]}\noutput: ${worker.output}\n",
+      );
+      const tools = {
+        b_top: named("echo"),
+        c_box: [hostTool("find")],
+        other: toolGroups({ d_far: named("echo") }),
+        mcp: toolGroups({ a: named("note_x"), b: named("top_x"), c: named("box_x"), d: named("far_x"), d_far: named("echo"), ok: named("echo") }),
+      };
+      const { tools: shown, groups, left } = await start(flow, tools);
+      expect([shown, groups]).toEqual([["b_top_echo", "c_box_find", "ok_echo"], ["null/b_top", "mcp/ok"]]);
+      expect(left).toEqual(["a", "b", "c", "d", "d_far"].map(clash));
+    }, SLOW);
+
+    test("but not for a server or group it doesn't reach, a tool's whole name or a shorter key, and a server it names keeps its tools", async () => {
+      const tools = {
+        a_far: named("echo"),
+        b_tool: hostTool("b_tool"),
+        toolbox: [hostTool("c_find")],
+        d_box: [hostTool("find")],
+        mcp: toolGroups({ a: named("far_x"), b: named("tool_x"), c: named("find_x"), d: named("early", "box_x"), d_e: named("x") }),
+        named: toolGroups({ e: named("f_x"), e_f: named("y") }),
+      };
+      const { tools: shown, left } = await start(await agentFlow("b_tool, c_find, e, mcp, named"), tools);
+      expect([shown, left]).toEqual([["b_tool", "c_find", "e_f_x", "a_far_x", "b_tool_x", "c_find_x", "d_early", "d_box_x", "d_e_x", "e_f_y"], []]);
+    }, SLOW);
+  });
+
   test(
     "a set grant reaches only the members this call passes: not the user's MCP servers, nor a registered tool",
     async () => {

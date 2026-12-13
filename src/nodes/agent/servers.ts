@@ -257,7 +257,8 @@ export async function bindToolGroups(
     return bound;
   }
   if (servers === null) return bound;
-  const reached = perStartGroups(grants, tools, options.own ?? new Set());
+  const ownNames = options.own ?? new Set<string>();
+  const reached = perStartGroups(grants, tools, ownNames);
   checkSplitGrants(grants, reached.groups, tools, options.nodeId);
   if (reached.groups.length === 0 && reached.sets.length === 0) return bound;
   // The servers the run hasn't listed under their version and filter open together, unless an
@@ -275,6 +276,9 @@ export async function bindToolGroups(
   const offered: OfferedGroup[] = [];
   // The names the agent's other tools show under, which a set's member leaves to them.
   const shown = new Set(reached.sets.length === 0 ? [] : expandGrants(reached.others, tools.scopes()).map(({ visible }) => visible));
+  // The names the agent grants or reaches that show tools as `<name>_<tool>`, offered or not.
+  const staticGroups = grants.map(grantName).filter((name) => tools.groups.includes(name));
+  const prefixes = [...ownNames, ...staticGroups, ...reached.groups.map(({ key }) => key)];
   for (const [index, { key, place, direct, grants: named, left }] of reached.groups.entries()) {
     const leaveOut = (reason: LeftOutReason, error: string | null = null) => {
       leftOut.push({ group: key, place, source: reason === "not_passed" ? servers.listedSource(key) : "mcp", reason, error });
@@ -311,7 +315,7 @@ export async function bindToolGroups(
       steps?.record({ kind: TOOLS_LISTED_STEP, ...step } as unknown as ValueRecord);
       servers.noteListing(step);
     }
-    const clash = direct ? null : refusedNames(key, listing.tools, shown);
+    const clash = direct ? null : refusedNames(key, listing.tools, shown, prefixes);
     if (clash !== null) {
       leaveOut(clash);
       continue;
@@ -353,15 +357,22 @@ function untilInterrupted<T>(listing: Promise<T>, interrupt: AbortSignal | undef
 
 /**
  * Why a tool set's member `key` can't be offered for the names its tools `specs` would show under:
- * one yian reserves, one a model can't call, or one in `shown`, which another of the agent's tools
- * has; `null` when it can.
+ * one yian reserves, one a model can't call, one in `shown`, which another of the agent's tools has,
+ * or one under a longer name of `prefixes`, as `git`'s `hub_search` is under `git_hub`: were that
+ * group left out, `git` would answer for it. `null` when it can.
  */
-function refusedNames(key: string, specs: readonly RecordedTool[], shown: ReadonlySet<string>): LeftOutReason | null {
+function refusedNames(
+  key: string,
+  specs: readonly RecordedTool[],
+  shown: ReadonlySet<string>,
+  prefixes: readonly string[],
+): LeftOutReason | null {
+  const longer = prefixes.filter((prefix) => prefix.startsWith(`${key}_`));
   for (const { name } of specs) {
     const visible = visibleToolName(key, name);
     if (reservedShownError("tool", key, name) !== null) return "reserved_name";
     if (!isCallableName(visible)) return "bad_name";
-    if (shown.has(visible)) return "name_clash";
+    if (shown.has(visible) || longer.some((prefix) => visible.startsWith(`${prefix}_`))) return "name_clash";
   }
   return null;
 }

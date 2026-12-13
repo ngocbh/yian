@@ -1516,6 +1516,38 @@ test(
 );
 
 test(
+  "a server added at advance takes the names under its key from a shorter key at the next start, though it doesn't start, and from no invocation in progress",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_resume_nested
+name: mcp_resume_nested
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [ask_user, mcp]}
+  after: {kind: agent, prompt: go, runs_after: [worker], tools: [mcp]}
+output: \${worker.output}
+`);
+    const ask_user = () => pending();
+    const git = () => ({ git: server("hub_search"), ok: server("echo") });
+    const first = new ScriptedModel([calling(["ask_user", { question: "Go on?" }])]);
+    expect((await run(flow, {}, { log, tools: { ask_user, mcp: toolGroups(git()) }, models: serving(first) })).status).toBe("waiting");
+    await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
+
+    const model = new ScriptedModel([calling(["git_hub_search", {}]), answer(), calling(["git_hub_search", {}]), answer("later")]);
+    const dead = mcpServer({ command: join(dir, "no-such-command"), label: "SECRET-LABEL" });
+    const result = await resume(flow, { log, tools: { ask_user, mcp: toolGroups({ ...git(), git_hub: dead }) }, models: serving(model) });
+    expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+    const offer = ["ask_user", "git_hub_search", "ok_echo"];
+    expect([toolsOf(first), toolsOf(model)]).toEqual([[offer], [offer, offer, ["ok_echo"], ["ok_echo"]]]);
+    expect(stepsOf(log, "tool_result").slice(1).map((step) => step["output"])).toEqual(["hub_search ran", "Unavailable tool: git_hub_search"]);
+    expect(offersOf(log)).toEqual([[["mcp/git", "mcp/ok"], []], [["mcp/ok"], ["mcp/git", "mcp/git_hub"]]]);
+    await expectRebuilt(log);
+  },
+  SLOW,
+);
+
+test(
   "a member added at advance is no part of the invocation in progress, and is offered to the next start; a member moved to another set is unavailable to it, the host unasked",
   async () => {
     const log = join(dir, "run.jsonl");

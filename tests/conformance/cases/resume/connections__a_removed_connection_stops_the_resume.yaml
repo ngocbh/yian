@@ -1,0 +1,57 @@
+# A run whose connection was removed while it was down doesn't resume on another one.
+kind: resume
+flow: |
+  id: saved
+  name: saved
+  nodes:
+    chat: {kind: agent, prompt: hi}
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    openai: {id: 1, provider: openai, model: gpt-5.5, key: <key:1>}
+  # Record 7 is __start__'s success: the run is cut before chat starts.
+  crash_after_record: 7
+resume:
+  connections:
+    work: {id: 2, provider: openai, model: gpt-5.5, key: <key:2>}
+expect:
+  raises:
+    class: ConnectionFault
+    message: "The saved openai connection this run uses is gone; restore it to resume this run, or run `yian connection add openai` and start a new run"
+  trace:
+  - - run_started
+    - null
+    - effective_llm_by_static_path:
+        chat:
+          _connection:
+            endpoint: https://api.openai.com/v1
+            method: api_key
+            source: store
+          model: gpt-5.5
+          provider: openai
+      num_workers: 0
+  - - pool_commit
+    - __start__
+    - {key: system.now}
+  - - pool_commit
+    - __start__
+    - {key: system.run_id, value: r1}
+  - - pool_commit
+    - __start__
+    - {key: system.today}
+  - - pool_commit
+    - __start__
+    - value: {}
+  - [node_started, __start__]
+  - - pool_commit
+    - __start__
+    - value: {}
+  - - node_succeeded
+    - __start__
+    - {commit: 6}
+  - - run_resumed
+    - null
+    - num_workers: 0
+      retry_node_ids: []
+  - [node_started, chat]

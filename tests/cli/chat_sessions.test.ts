@@ -4,10 +4,11 @@
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { FLOWS } from "../../src/cli/bundled.ts";
 import { loadChatFlow } from "../../src/cli/chat.ts";
 import {
   chatOf,
@@ -24,7 +25,7 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { advance, close, runFlow, runLogPath, send, withdraw } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
-import { NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply } from "../helpers/run_state_fixtures.ts";
 
 const TIMEOUT = 20_000;
 
@@ -341,6 +342,73 @@ test(
     const session = { runId: "old", log, startedAt: "", firstLine: "hi", title: null, messages: 1, model: null, chosen: null };
     const seed = await sessionSeed(session, runsDir, NO_ENV);
     expect(seed.transcript).toEqual({ summary: "", history: [["hi"]] });
+  },
+  TIMEOUT,
+);
+
+test(
+  "a chat an older yian started goes on with its recorded compaction, and a new chat from it with this yian's",
+  async () => {
+    const write = 'return { role: "user", parts };';
+    expect(FLOWS["compact_history.yaml"]).toContain(write);
+    const older = FLOWS["compact_history.yaml"]!.replace(
+      write,
+      'return { role: "user", parts: [{ type: "text", text: "an older transcript" }] };',
+    );
+    const compaction = await loadFlow(older, { sourceLabel: "compact_history.yaml", env: NO_ENV });
+    const chat = await loadFlow(FLOWS["chat.yaml"]!, {
+      sourceLabel: "chat.yaml",
+      env: NO_ENV,
+      baseDir: root,
+      childResolver: async () => compaction,
+    });
+    const llmConfig = { provider: "xai", model: "grok-4.3" };
+    const options = (model: ScriptedModel) => ({
+      env: NO_ENV,
+      tools: stubs(),
+      skills: new Map([[SKILL.name, SKILL]]),
+      models: serving(model),
+    });
+    /** What each compaction `model` ran for read. */
+    const folded = (model: ScriptedModel) =>
+      model.requests
+        .filter((request) => request.messages[0]!.text().startsWith(SUMMARIZER_FIRST_LINE))
+        .map((request) => request.messages[1]!.text());
+    // Four turns, as many as compaction keeps, any three of them over its budget: each turn that
+    // ends has the next one fold the oldest.
+    const turn = (n: number) => [{ ...line(`${n}${"x".repeat(11_000)}`), author: "review r1" }];
+    const inputs = { flow: null, focus: null, title: "A chat" };
+
+    const started = runLogPath(runsDir, "started");
+    const transcript = { summary: "", history: [1, 2, 3, 4].map(turn) };
+    const waits = new ScriptedModel([], llmConfig);
+    await runFlow(chat, { ...inputs, transcript }, { ...options(waits), llmConfig, log: started, runId: "started" });
+    // In another folder, going on reads the flow from the log, as another process does.
+    const log = runLogPath(runsDir, "moved");
+    cpSync(join(started, ".."), join(log, ".."), { recursive: true });
+    const old = new ScriptedModel(["ok", "S1", "ok", "S2"].map(textReply), llmConfig);
+    for (const each of ["go on", "and on"]) {
+      await send(log, "owner_messages", line(each));
+      expect((await advance({ ...options(old), log })).status).toBe("waiting");
+    }
+    expect(folded(old)).toEqual(["an older transcript", "an older transcript"]);
+
+    const session = {
+      runId: "moved", log, startedAt: "", firstLine: "go on", title: null, messages: 4, model: null, chosen: null,
+    };
+    const seed = await sessionSeed(session, runsDir, NO_ENV);
+    expect(seed.transcript.summary).toBe("S1");
+    const model = new ScriptedModel([textReply("S3")], llmConfig);
+    await runFlow(await loadChatFlow(NO_ENV, root), { ...inputs, transcript: seed.transcript }, {
+      ...options(model),
+      llmConfig,
+      log: runLogPath(runsDir, "next"),
+      runId: "next",
+    });
+    const [oldest] = turn(2);
+    expect(folded(model).map((text) => text.split("\n").map((entry) => JSON.parse(entry)))).toEqual([
+      [{ previous_summary: "S1" }, { role: "user", author: "review r1", text: oldest!.parts[0]!.text }],
+    ]);
   },
   TIMEOUT,
 );

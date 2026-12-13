@@ -352,7 +352,7 @@ so a quick Esc then Enter queues the line: add `set -sg escape-time 10` to `~/.t
 
 What you do yourself, such as choosing a model with `/model`, reaches the assistant as your action,
 signed `the user`. It starts no reply: the assistant reads it with your next message, and a
-compaction keeps who did what.
+compaction keeps who said and did what.
 
 ### What the assistant can do
 

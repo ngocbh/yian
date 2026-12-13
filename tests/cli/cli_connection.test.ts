@@ -4468,7 +4468,7 @@ describe("connection check", () => {
 });
 
 describe("a stop while a token is refreshed", () => {
-  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to 30 s\n";
+  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
   const tokens = (turn: number, expiresAt = 1) =>
     new OAuthCredentials({ accessToken: `private-${turn}`, refreshToken: `private-r${turn}`, expiresAt, accountId: "private-acct" });
 
@@ -4616,17 +4616,22 @@ describe("a stop while a token is refreshed", () => {
     }
   }, 30_000);
 
-  test("a second signal ends a run --json whose loop is blocked, as by a synchronous tool, once its token is saved", async () => {
+  test.each(["before", "after"])("a second signal ends a run --json whose loop is blocked, as by a synchronous tool, once its token is saved: signals %s the save", async (when) => {
     const store = await expired();
     const block = "onRefreshes((out) => out || queueMicrotask(() => { for (;;); }));";
     const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};\n${block}`;
     const { child, ended, asked, waits, answer, close } = await refreshedBy(store, runOf("--json"), preload);
     try {
       await asked;
+      if (when === "after") {
+        answer();
+        while ((await savedToken(store)) === "private-1") await soon();
+        await soon();
+      }
       child.kill("SIGTERM");
       await soon();
       child.kill("SIGTERM");
-      await waits;
+      if (when === "before") await waits;
       answer();
       expect(await ended).toEqual([130, null]);
       expect(await savedToken(store)).toBe("private-2");
@@ -4637,11 +4642,12 @@ describe("a stop while a token is refreshed", () => {
 
   test("a second signal ends a run --json whose process never says the token is saved, once the parent has waited its time", async () => {
     const store = await expired();
-    // Its loop blocked with the refresh out, and the parent's 35 s cut to 1.5 s.
+    // Its loop blocked with the refresh out, and the parent's wait, longer than the answer's 30 s and the
+    // file lock's 30 s, cut to 1.5 s.
     const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};
       const later = globalThis.setTimeout;
       onRefreshes((out) => out && later(() => { for (;;); }, 50));
-      globalThis.setTimeout = (run, ms, ...rest) => later(run, ms === 35_000 ? 1_500 : ms, ...rest);`;
+      globalThis.setTimeout = (run, ms, ...rest) => later(run, ms > 60_000 ? 1_500 : ms, ...rest);`;
     const { child, ended, asked, close } = await refreshedBy(store, runOf("--json"), preload);
     try {
       await asked;
@@ -4719,6 +4725,30 @@ describe("a stop while a token is refreshed", () => {
       answer();
       for (let i = 0; i < 200 && (await savedToken(store)) === "private-1"; i++) await new Promise((resolve) => setTimeout(resolve, 20));
       expect(await savedToken(store)).toBe("private-2");
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test.each<[string, () => string[]]>([
+    ["run", () => runOf()],
+    ["run --json", () => runOf("--json")],
+    ["connection check", () => ["connection", "check", "me"]],
+  ])("a token that can't be saved after a stop is said: yian %s", async (_, args) => {
+    const store = await expired();
+    const { child, ended, streams, asked, answer, close } = await refreshedBy(store, args());
+    try {
+      await asked;
+      child.kill("SIGTERM");
+      await soon();
+      child.kill("SIGTERM");
+      await soon();
+      writeFileSync(store.path, "{");
+      answer();
+      await ended;
+      expect(streams.err.split("\n").filter((line) => line.includes("token"))).toEqual([
+        expect.stringMatching(/^The new token couldn't be saved \(.*auth\.json.*\); you may need to sign in again$/),
+      ]);
     } finally {
       close();
     }

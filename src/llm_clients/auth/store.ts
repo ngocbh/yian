@@ -35,7 +35,7 @@ import {
   OAuthCredentials,
   SavedConnection,
 } from "./common.ts";
-import { refreshSent } from "./refreshes.ts";
+import { LOCK_TIMEOUT_MS, refreshSent } from "./refreshes.ts";
 
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
@@ -393,7 +393,7 @@ class PrivateFile {
       env = processEnv,
       scheduler = realScheduler,
       signal,
-      lockTimeoutMs = 30_000,
+      lockTimeoutMs = LOCK_TIMEOUT_MS,
       refreshMarginMs = 60_000,
     } = options;
     const home = () => homeDir(env);
@@ -1324,12 +1324,20 @@ export class ConnectionStore {
     const [connection, saved] = pinned(this.#file.snapshot(this.#parse) ?? emptyStore(), id, name);
     if (fresh(saved)) return { connection, credentials: saved };
     // Set just before a refresh request goes out: from then on a stop is a failure, not a restart.
-    let sent: (() => void) | null = null;
+    let sent: ((error?: unknown) => void) | null = null;
     const sending = () => {
       sent ??= refreshSent();
     };
-    const locked = () =>
-      this.#refreshed(connection, name, { refresh, signal, scheduler, fresh, sending }).finally(() => sent?.());
+    const locked = async () => {
+      try {
+        const kept = await this.#refreshed(connection, name, { refresh, signal, scheduler, fresh, sending });
+        sent?.();
+        return kept;
+      } catch (error) {
+        sent?.(error);
+        throw error;
+      }
+    };
     // Without a refresh the locked section only returns a fresh token or fails: nothing to share.
     if (refresh === undefined) return { connection, credentials: await locked() };
     const key = [this.path, id, name].join("\0");

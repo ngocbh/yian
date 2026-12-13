@@ -14,6 +14,7 @@ import { openaiIdHeaders, validateHeaders } from "../connection_settings.ts";
 import { OPENAI_API_ENDPOINT, SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
 import { type ApiKeyCredentials, AuthError, HttpResponse, isVisibleText, OAuthCredentials } from "./common.ts";
 import { request as httpRequest } from "./http.ts";
+import { ANSWER_TIMEOUT_MS } from "./refreshes.ts";
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const ISSUER = "https://auth.openai.com";
@@ -267,7 +268,7 @@ export class OpenAIAuth {
   constructor(
     options: { request?: AuthRequest; scheduler?: Scheduler; signal?: AbortSignal; requestTimeoutMs?: number } = {},
   ) {
-    const { requestTimeoutMs = 30_000 } = options;
+    const { requestTimeoutMs = ANSWER_TIMEOUT_MS } = options;
     if (typeof requestTimeoutMs !== "number" || !Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
       throw new YianRangeError("Invalid authentication request timeout");
     }

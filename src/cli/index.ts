@@ -21,7 +21,7 @@ import type { Socket } from "node:net";
 import { constants } from "node:os";
 
 import { DefaultsError, read, withEnv } from "../defaults.ts";
-import { onRefreshes } from "../llm_clients/auth/refreshes.ts";
+import { ANSWER_TIMEOUT_MS, LOCK_TIMEOUT_MS, onRefreshes } from "../llm_clients/auth/refreshes.ts";
 import { compiled, onPipeEnd, VERSION, withWarnings } from "../platform.ts";
 import { showForTerminal } from "./sanitize.ts";
 import {
@@ -970,8 +970,11 @@ const LIFELINE_FD = 4;
 /** What the child writes there as a token's refresh goes out, and once no new token is unsaved. */
 const REFRESHING = 1;
 const SAVED = 0;
-/** How long a second stop waits for the child's refresh: its request ends within 30 s. */
-const REFRESH_MS = 35_000;
+/**
+ * How long a second stop waits for the child's refresh: its answer, then the save's wait for the store's lock, and
+ * 5 s more. One that starts as another is saved, as no run does, may be lost: the parent ends the child at `SAVED`.
+ */
+const REFRESH_MS = ANSWER_TIMEOUT_MS + LOCK_TIMEOUT_MS + 5_000;
 /** How long the child of a dead parent waits for its run to stop before it exits anyway. */
 const ORPHAN_EXIT_MS = 5000;
 

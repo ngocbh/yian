@@ -34,6 +34,7 @@ import {
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
+import { onRefreshes, refreshSaved } from "../../src/llm_clients/auth/refreshes.ts";
 import {
   type ConnectionFields,
   ConnectionStore,
@@ -1502,6 +1503,31 @@ describe("ConnectionStore credentials", () => {
       const error = await rejected(store.credentials(connection.id, { name: "me", refresh: async () => result as never }));
       expect(error.message).toBe(message);
       expect(stored("me")["access_token"]).toBe("old");
+    }
+  });
+
+  test("a refresh is out until its token is saved, or can't be, and then says why", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: [boolean, unknown][] = [];
+    const off = onRefreshes((out, failure) => void seen.push([out, failure]));
+    try {
+      const fetched = (refresh: () => Promise<OAuthCredentials>) => store.credentials(connection.id, { name: "me", refresh });
+      const refused = new AuthError("the server refused it");
+      expect(await rejected(fetched(async () => Promise.reject(refused)))).toBe(refused);
+      expect([refreshSaved(), seen.splice(0)]).toEqual([null, [[true, undefined], [false, refused]]]);
+      const damaged = await rejected(fetched(async () => {
+        fs.writeFileSync(file, "{");
+        return oauth("new", "new-refresh", 5000);
+      }));
+      expect(damaged).toBeInstanceOf(StorageError);
+      expect([refreshSaved(), seen.splice(0)]).toEqual([null, [[true, undefined], [false, damaged]]]);
+      await store.delete();
+      const { connection: next } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+      await store.credentials(next.id, { name: "me", refresh: async () => oauth("new", "new-refresh", 5000) });
+      expect([refreshSaved(), seen]).toEqual([null, [[true, undefined], [false, undefined]]]);
+    } finally {
+      off();
     }
   });
 

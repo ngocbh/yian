@@ -292,8 +292,9 @@ With `--json`, killing `yian` in a way it can't catch (SIGKILL, an out-of-memory
 run too; if it hasn't stopped 5 seconds later, its process ends and the run reads `crashed`.
 
 While an OpenAI sign-in's token is being refreshed, the process ends only once the new token is
-saved, as losing it would lose the sign-in. That can take up to 30 s, and a line on stderr says so.
-This holds for every command, `yian chat` among them.
+saved, as losing it would lose the sign-in. That can take up to a minute, and a line on stderr says
+so. If the new token can't be saved, another line says why; you may need to sign in again. This
+holds for every command, `yian chat` among them.
 
 ## yian chat
 
@@ -729,8 +730,8 @@ model isn't asked, so a host that lists its models to anyone, such as OpenRouter
 key works. `--model` checks another model. A failed check exits 1.
 
 It saves nothing, except the new token when an OpenAI sign-in is due for a refresh. If you press
-Ctrl-C during the refresh, `check` ends once the new token is saved, which can take up to 30 s. A
-second Ctrl-C doesn't end it sooner. `check` takes `--auth-file` and `--json` too.
+Ctrl-C during the refresh, `check` ends once the new token is saved, which can take up to a
+minute. A second Ctrl-C doesn't end it sooner. `check` takes `--auth-file` and `--json` too.
 
 ### The default connection
 

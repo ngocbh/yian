@@ -6,27 +6,36 @@
  * its process on a signal, as the `yian` command does, waits for them.
  */
 
+/** How long the sign-in server has to answer a request, in milliseconds. */
+export const ANSWER_TIMEOUT_MS = 30_000;
+/** How long a store waits for a lock, in milliseconds: the file's, to save a new token, counts from its answer. */
+export const LOCK_TIMEOUT_MS = 30_000;
+
 let unsaved = 0;
 let saved = Promise.withResolvers<void>();
-const watchers = new Set<(out: boolean) => void>();
+// Why the first that failed of those out together did, or `undefined`.
+let failure: unknown;
+const watchers = new Set<(out: boolean, failure?: unknown) => void>();
 
 /**
- * Count a refresh as out, just before its request is sent. Call what it returns once the new token is saved
- * or the refresh failed; a later call does nothing.
+ * Count a refresh as out, just before its request is sent. Call what it returns once the new token is saved,
+ * or with the error when it failed; a later call does nothing.
  */
-export function refreshSent(): () => void {
+export function refreshSent(): (error?: unknown) => void {
   unsaved += 1;
   if (unsaved === 1) {
     saved = Promise.withResolvers<void>();
+    failure = undefined;
     for (const watcher of watchers) watcher(true);
   }
   let over = false;
-  return () => {
+  return (error) => {
     if (over) return;
     over = true;
+    failure ??= error;
     unsaved -= 1;
     if (unsaved > 0) return;
-    for (const watcher of watchers) watcher(false);
+    for (const watcher of watchers) watcher(false, failure);
     saved.resolve();
   };
 }
@@ -36,8 +45,11 @@ export function refreshSaved(): Promise<void> | null {
   return unsaved === 0 ? null : saved.promise;
 }
 
-/** Call `watcher` with `true` as a refresh goes out with none before it, and with `false` once none is. Returns its remover. */
-export function onRefreshes(watcher: (out: boolean) => void): () => void {
+/**
+ * Call `watcher` with `true` as a refresh goes out with none before it, and with `false` once none is, and with the
+ * error when one of them failed. Returns its remover.
+ */
+export function onRefreshes(watcher: (out: boolean, failure?: unknown) => void): () => void {
   watchers.add(watcher);
   return () => void watchers.delete(watcher);
 }

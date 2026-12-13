@@ -261,7 +261,7 @@ export function stopOnSignals(
  * A stop signal still goes to the command that listens for it. One that nobody takes, as the second that ends
  * a run at once, waits for the save, then ends the process as it would have (`end`). When a refresh isn't over a
  * second after a signal of `signals`, or while the command is ending (`refreshWait`, `saved`), a line (`say`) says
- * what the process waits for.
+ * what the process waits for. If the new token then isn't saved, another says why, as a stopped command may not.
  *
  * @returns `saved`, to await before the process exits by itself; `refreshWait`, the command's `CliIo.refreshWait`,
  *   which holds until `saved` is called or it is called again; and `off`, which ends the holding.
@@ -287,7 +287,7 @@ export function holdForRefresh({
   const wait = () => {
     if (waiting !== null) return;
     waiting = new AbortController();
-    const line = "Waiting for a token's refresh, so the new token is saved; it can take up to 30 s";
+    const line = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute";
     void scheduler.sleep(1_000, waiting.signal).then(() => print(line), () => {});
   };
   const listeners = signals.map((signal) => {
@@ -303,11 +303,15 @@ export function holdForRefresh({
     waiting?.abort();
     waiting = null;
   };
-  const unwatch = onRefreshes((out) => {
+  const unwatch = onRefreshes((out, failure) => {
     if (out) {
       for (const [signal, listener] of listeners) target.prependListener(signal, listener);
       if (ending) wait();
       return;
+    }
+    if (waiting !== null && failure !== undefined) {
+      const why = stripControls(failure instanceof Error ? failure.message : String(failure));
+      print(`The new token couldn't be saved (${why}); you may need to sign in again`);
     }
     release();
     const signal = held;

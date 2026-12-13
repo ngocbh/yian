@@ -27,6 +27,7 @@ import {
   type ParsedArgs,
   parseCommand,
   printJson,
+  STOP_SIGNALS,
   stopOnSignals,
   streamWriter,
   stripControls,
@@ -672,7 +673,7 @@ describe("holdForRefresh", () => {
       await second();
       first();
       first();
-      expect([ends, lines]).toEqual([[], ["Waiting for a token's refresh, so the new token is saved; it can take up to 30 s"]]);
+      expect([ends, lines]).toEqual([[], ["Waiting for a token's refresh, so the new token is saved; it can take up to a minute"]]);
       other();
       // The first that came, once, and with no listener left to take it.
       expect([ends, names(target)]).toEqual([["SIGTERM"], 0]);
@@ -680,6 +681,44 @@ describe("holdForRefresh", () => {
       expect([ends, lines.length]).toEqual([["SIGTERM"], 1]);
     } finally {
       off();
+    }
+  });
+
+  test.each(STOP_SIGNALS)("%s waits for the save", (signal) => {
+    const { target, ends, off } = guarded();
+    try {
+      const done = refreshSent();
+      target.emit(signal);
+      expect(ends).toEqual([]);
+      done();
+      expect(ends).toEqual([signal]);
+    } finally {
+      off();
+    }
+  });
+
+  test.each<[string, (guard: ReturnType<typeof guarded>) => unknown, number]>([
+    ["a signal ends the process", ({ target }) => target.emit("SIGINT"), 1],
+    ["a command that a signal stopped ends", ({ target }) => target.on("SIGINT", () => {}).emit("SIGINT"), 1],
+    ["the process waits for it at its end", ({ saved }) => saved(), 1],
+    ["nothing waits for it: its caller says so", () => {}, 0],
+  ])("a token that isn't saved is said when %s", (_, wait, said) => {
+    const guard = guarded();
+    try {
+      const [first, other] = [refreshSent(), refreshSent()];
+      wait(guard);
+      first(new Error("the disk is full\x1b[2J"));
+      expect(guard.lines).toEqual([]);
+      other();
+      const line = "The new token couldn't be saved (the disk is full); you may need to sign in again";
+      expect(guard.lines).toEqual(Array(said).fill(line));
+      // The next one is saved.
+      const next = refreshSent();
+      wait(guard);
+      next();
+      expect(guard.lines).toHaveLength(said);
+    } finally {
+      guard.off();
     }
   });
 
@@ -739,7 +778,8 @@ describe("holdForRefresh", () => {
       const next = refreshSent();
       await second();
       expect([lines.length, drawn.length]).toEqual([0, 2]);
-      next();
+      next(new Error("the disk is full"));
+      expect([lines.length, drawn.splice(2)]).toEqual([0, [expect.stringContaining("the disk is full")]]);
       ending();
       expect(sleeps).toEqual([]);
       // A chat that goes on from another calls it again: it isn't ending yet.

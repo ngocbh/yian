@@ -36,7 +36,7 @@ import { childCommand, main } from "../../src/cli/index.ts";
 import { LICENSES } from "../../src/cli/licenses.ts";
 import { userMcpConfig } from "../../src/cli/mcp_config.ts";
 import { defaultSkillRoots } from "../../src/compose/skills.ts";
-import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import {
   abortOnSignal,
   type CliIo,
@@ -608,6 +608,54 @@ describe("main", () => {
       expect([await main(argv, io), stdout()]).toEqual([2, ""]);
       expect(stderr()).toEndWith(`Error: ${message}\n`);
       expect(stderr()).not.toContain(key);
+    }
+  });
+
+  test("yian run and yian chat never show an argument that may be a key: shaped as one, one yian has, or a key variable's", async () => {
+    const flow = join(tmp, "flow.yaml");
+    writeFileSync(flow, "id: f\n");
+    const auth = join(tmp, "auth.json");
+    const saved = "saved-login-secret-55";
+    await new ConnectionStore(auth).add("xai", { provider: "xai", credentials: new ApiKeyCredentials(saved), model: "grok" });
+    const env = { OPENAI_API_KEY: "env-held-secret-77", YIAN_AUTH_FILE: auth };
+    const shaped = "sk-proj-AbCdEf0123456789";
+    const extra = "Got an unexpected extra argument; a key is never read from the command line";
+    const missing = "Invalid value for 'FLOW': there is no such file; a key is never read from the command line";
+    for (const [argv, message, shown] of [
+      [["run", flow, "--provider", "openai", shaped], extra, shaped],
+      [["run", flow, "--model", "gpt-5", env.OPENAI_API_KEY], extra, env.OPENAI_API_KEY],
+      [["run", flow, "OPENAI_API_KEY=typed-into-argv"], extra, "typed-into-argv"],
+      [["run", flow, `x=${saved}`], extra, saved],
+      [["chat", flow, shaped], extra, shaped],
+      [["run", shaped], missing, shaped],
+      [["chat", env.OPENAI_API_KEY], missing, env.OPENAI_API_KEY],
+      [["run", saved], missing, saved],
+      [["run", "--resume", env.OPENAI_API_KEY], missing.replace("'FLOW'", "'--resume'"), env.OPENAI_API_KEY],
+    ] as const) {
+      const { io, stdout, stderr } = testIo(env);
+      expect([await main(argv, io), stdout()]).toEqual([2, ""]);
+      expect(stderr()).toEndWith(`Error: ${message}\n`);
+      expect(stderr()).not.toContain(shown);
+    }
+    // Logins that can't be read may hold any argument.
+    writeFileSync(auth, "not json");
+    const { io, stderr } = testIo(env);
+    expect(await main(["run", flow, "plain-word"], io)).toBe(2);
+    expect(stderr()).toEndWith(`Error: ${extra}\n`);
+  });
+
+  test("yian run and yian chat name an extra argument given without a connection, with a hint for a forgotten -i", async () => {
+    const flow = join(tmp, "flow.yaml");
+    writeFileSync(flow, "id: f\n");
+    const named = "Got unexpected extra argument(s)";
+    for (const [argv, message] of [
+      [["run", flow, "topic=x", "--provider", "xai"], `${named} (topic=x); give an input with -i, as -i k=v`],
+      [["run", flow, "other.yaml"], `${named} (other.yaml)`],
+      [["chat", flow, "topic=x"], `${named} (topic=x)`],
+    ] as const) {
+      const { io, stderr } = testIo();
+      expect(await main(argv, io)).toBe(2);
+      expect(stderr()).toEndWith(`Error: ${message}\n`);
     }
   });
 

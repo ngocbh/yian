@@ -452,9 +452,18 @@ describe("parseCommand", () => {
   test("an extra positional", () => {
     expect(usage(RUN, [flow, "x"])).toBe("Got unexpected extra argument(s) (x)");
     expect(usage(RUN, [flow, "x", "y"])).toBe("Got unexpected extra argument(s) (x y)");
-    expect(usage({ ...RUN, hidesExtra: true }, [flow, "x", "y"])).toBe(
-      "Got an unexpected extra argument; a key is never read from the command line",
-    );
+    const hidden = "Got an unexpected extra argument; a key is never read from the command line";
+    expect(usage({ ...RUN, hidesExtra: true }, [flow, "x", "y"])).toBe(hidden);
+    const some: CommandSpec = { ...RUN, hidesExtra: ["log"] };
+    expect(usage(some, [flow, "x"])).toBe("Got unexpected extra argument(s) (x)");
+    expect(usage(some, [flow, "x", "--log", "y"])).toBe(hidden);
+    // Nor is one that looks like a key shown, or a path that isn't there.
+    const key = "sk-proj-AbCdEf0123456789";
+    expect(usage(RUN, [flow, key])).toBe(hidden);
+    expect(usage(RUN, [flow, `x=${key}`])).toBe(hidden);
+    const none = "there is no such file; a key is never read from the command line";
+    expect(usage(RUN, [key])).toBe(`Invalid value for 'FLOW': ${none}`);
+    expect(usage(RUN, [flow, "--resume", key])).toBe(`Invalid value for '--resume': ${none}`);
   });
 
   test("an unknown option, a missing value, a value on a boolean", () => {

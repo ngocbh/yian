@@ -236,6 +236,12 @@ describe("YIAN_MAX_TEXT_CHARS", () => {
     expect(messageOf("str([s])", { s: "a\\" }, { maxTextChars: 6 })).toBe(
       `expression function 'str' failed: str() ${over(6)}`,
     );
+    // A line break JSON leaves as it is takes its six characters in `render_as_json`, and one in `str`.
+    expect(evaluate("render_as_json(s)", { s: "\u2028" }, { maxTextChars: 8 })).toBe('"\\u2028"');
+    expect(messageOf("render_as_json(s)", { s: "\u2028" }, { maxTextChars: 7 })).toEndWith(over(7));
+    // Called by itself, under the same cap, it stops too: nothing else checks the text it wrote.
+    expect(() => TEMPLATE_FNS.get("render_as_json")!.call("\u2028", 2n)).toThrow(`render_as_json() ${over(7)}`);
+    expect(evaluate("str([s])", { s: "\u2028" }, { maxTextChars: 5 })).toBe('["\u2028"]');
     // Each level writes the one below as a quoted text, doubling its backslashes.
     let expr = "s";
     for (let i = 0; i < 40; i++) expr = `render_as_json([${expr}], 0)`;

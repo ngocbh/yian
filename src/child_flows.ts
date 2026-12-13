@@ -148,6 +148,7 @@ import {
   isInboxType,
   isMemoryType,
   isRecord,
+  quoteAsJson,
   type Type,
   typeEquals,
   TypedValue,
@@ -931,7 +932,7 @@ export function childEvent(status: ChildStatus, heard: readonly HeardSend[] = []
   if (status.status === "running") return null;
   // Each clause is its verb and what follows it, which starts with a space when it isn't empty.
   const clauses: [string, string][] = [];
-  const quote = (value: unknown) => writeAsJson((value ?? null) as Value);
+  const quote = (value: unknown) => quoteAsJson((value ?? null) as Value);
   const listed = (items: readonly string[], all = "its status shows all") => {
     const more = items.length - LIST_ITEMS;
     return [...items.slice(0, LIST_ITEMS), ...(more > 0 ? [`(${more} more; ${all})`] : [])].join(", ");

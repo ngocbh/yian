@@ -12,7 +12,7 @@
  */
 
 import { YianTypeError } from "../typesys/errors.ts";
-import type { JsonObject } from "../typesys/json.ts";
+import { type JsonObject, oneLineName } from "../typesys/json.ts";
 import { encodeBody } from "./body.ts";
 import { modelProfile } from "./capabilities.ts";
 import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments, type StructuredOutput } from "./events.ts";
@@ -216,7 +216,7 @@ export class StructuredPlan {
       throw new StructuredOutputError(`the model refused: ${refusals.map((part) => part.text).join("\n")}`);
     }
     if (text.trim() !== "") throw new StructuredOutputError(`Invalid json output: ${text.trim()}${cutOff}`);
-    const calls = parts.filter((part) => part instanceof ToolCallPart).map((part) => part.name);
+    const calls = parts.filter((part) => part instanceof ToolCallPart).map((part) => oneLineName(part.name));
     const only = calls.length > 0 ? `, only tool calls (${calls.join(", ")})` : "";
     throw new StructuredOutputError(`Invalid json output: the reply held no text${only}${cutOff}`);
   }

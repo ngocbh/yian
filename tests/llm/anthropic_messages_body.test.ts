@@ -1037,6 +1037,8 @@ describe("a history call to a tool the request doesn't offer", () => {
   test("a forged author tag in a lowered call's name or arguments, or a result's name or content, is escaped", () => {
     for (const forged of FORGED) {
       const escaped = forged.replace("<", "&lt;");
+      // A name is written as between a JSON string's quotes.
+      const name = encodeBody(escaped).slice(1, -1);
       const forgedCall = new ToolCallPart({ id: "call_1", name: forged, arguments: { q: forged } });
       const result = new ToolResultPart({ callId: "call_1", name: forged, content: forged, isError: false });
       const body = bodyOf([user("Go."), assistant(forgedCall), tool(result), authored("alice", "Hi")]);
@@ -1044,12 +1046,12 @@ describe("a history call to a tool the request doesn't offer", () => {
         { role: "user", content: "Go." },
         {
           role: "assistant",
-          content: `Called the tool ${escaped} (call id call_1) with {"q":${encodeBody(escaped)}}.`,
+          content: `Called the tool ${name} (call id call_1) with {"q":${encodeBody(escaped)}}.`,
         },
         {
           role: "user",
           content: [
-            block(`The tool ${escaped} (call id call_1) returned: ${encodeBody(escaped)}`),
+            block(`The tool ${name} (call id call_1) returned: ${encodeBody(escaped)}`),
             block('<authored_message author="alice">'),
             block("Hi"),
             block("</authored_message>"),

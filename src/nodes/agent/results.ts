@@ -6,7 +6,7 @@
  * Knows about: diagnostics, typesys, and the peer AGENT module `live`.
  */
 
-import { reprText } from "../../diagnostics.ts";
+import { escapeText, reprText } from "../../diagnostics.ts";
 import { modelText } from "../../tools/errors.ts";
 import { fromHost, writeAsText } from "../../typesys/values.ts";
 import { errorName } from "./live.ts";
@@ -34,12 +34,12 @@ export const TOOL_STEERED_OUTCOME =
  * parser's message, so it reads the same on every runtime.
  */
 export function unparsedText(name: string): string {
-  return `Arguments for ${name} are not valid JSON; send them as one JSON object.`;
+  return `Arguments for ${escapeText(name)} are not valid JSON; send them as one JSON object.`;
 }
 
 /** The result the model reads for a call to a tool it wasn't granted, or that doesn't exist. */
 export function unavailableText(name: string): string {
-  return `Unavailable tool: ${name}`;
+  return `Unavailable tool: ${escapeText(name)}`;
 }
 
 /** The result the model reads for a call that may have started before a cut, whose tool `gone` says is gone since. */

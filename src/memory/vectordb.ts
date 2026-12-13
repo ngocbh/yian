@@ -55,6 +55,7 @@ import {
   firstChars,
   type Held,
   isObject,
+  LINE_BREAK,
   listed,
   locked,
   lstatOrNull,
@@ -704,7 +705,7 @@ function liveCount(db: Sqlite): number {
 
 /** Return `text` as one entry of the recall: its later lines indented under the first. */
 function recallLine(id: number, text: string): string {
-  return `[${id}] ${text.replaceAll("\n", "\n  ")}`;
+  return `[${id}] ${text.split(LINE_BREAK).join("\n  ")}`;
 }
 
 /**

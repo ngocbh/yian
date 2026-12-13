@@ -57,7 +57,7 @@
  *              nodes/contracts, skills, tools, typesys, peer AGENT modules.
  */
 
-import { reprText } from "../../diagnostics.ts";
+import { escapeText, reprText } from "../../diagnostics.ts";
 import { ReplayDegraded } from "../../events.ts";
 import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
@@ -2167,7 +2167,7 @@ function identityOf(turn: ToolTurn, call: ToolCallPart, index: number): ToolCall
 }
 
 /**
- * Throw `TypeCheckError` if two of a reply's tool calls share an id, or a tool call's arguments
+ * @internal Throw `TypeCheckError` if two of a reply's tool calls share an id, or a tool call's arguments
  * nest too deep.
  *
  * Results are paired with their calls by id, so calls sharing one couldn't be told apart (the
@@ -2177,14 +2177,14 @@ function identityOf(turn: ToolTurn, call: ToolCallPart, index: number): ToolCall
  * JSON, or that passes the received value bound before it nests too deep, is left to the invalid
  * call's own handling.
  */
-function rejectInvalidReply(reply: Message): void {
+export function rejectInvalidReply(reply: Message): void {
   const names = new Map<string, string>();
   for (const part of reply.parts) {
     if (!(part instanceof ToolCallPart)) continue;
     const first = names.get(part.id);
     if (first !== undefined) {
       throw new TypeCheckError(
-        `the reply has two tool calls with id ${reprText(part.id)} (${first} and ${part.name}); ` +
+        `the reply has two tool calls with id ${reprText(part.id)} (${escapeText(first)} and ${escapeText(part.name)}); ` +
           "each tool call in a reply needs its own id",
       );
     }

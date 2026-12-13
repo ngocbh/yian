@@ -154,6 +154,15 @@ export function escapeText(text: string): string {
 }
 
 /**
+ * Return `text` on one line: each run of whitespace and line breaks as one space, and none at its
+ * ends. For a text whose words matter and not its spacing, such as a description in a list.
+ */
+export function onOneLine(text: string): string {
+  // `\s` has every line break but U+0085 and the separators U+001C to U+001F.
+  return text.split(/[\s\x1c-\x1f\x85]+/).filter((part) => part !== "").join(" ");
+}
+
+/**
  * Return `text` as `reprText` writes it between its quotes: escaping `quote` and the backslash, or
  * neither when `quote` is `null`, and each character CPython doesn't count as printable.
  */

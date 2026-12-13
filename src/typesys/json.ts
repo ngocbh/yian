@@ -543,6 +543,22 @@ export function eventBytes(value: unknown): number {
 }
 
 /**
+ * Return JSON `text` as one line, for a message a model reads: the line breaks JSON leaves as they
+ * are in a string, U+0085, U+2028 and U+2029, as `\u` escapes. It reads back as the same value.
+ */
+export function oneLineJson(text: string): string {
+  return text.replace(/[\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/**
+ * Return `name`, a name or a path, for a place inside a line where quotes would change what it shows:
+ * as `oneLineJson` writes it between a JSON string's quotes.
+ */
+export function oneLineName(name: string): string {
+  return oneLineJson(JSON.stringify(name)).slice(1, -1);
+}
+
+/**
  * Freeze `root` and every container in it, in place, and return it.
  *
  * `root` must be a fresh value `parseJson` returned, so it is a tree of plain containers; nothing

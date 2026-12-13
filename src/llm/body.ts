@@ -14,7 +14,7 @@
  */
 
 import { YianTypeError } from "../typesys/errors.ts";
-import type { JsonObject, JsonValue } from "../typesys/json.ts";
+import { type JsonObject, type JsonValue, oneLineJson } from "../typesys/json.ts";
 import {
   ActionPart,
   copyJson,
@@ -163,14 +163,6 @@ function quote(text: string, at: number, what: string): string {
   // The escaped prefix, less its closing quote, ends where the surrogate would be written.
   const position = at + JSON.stringify(text.slice(0, i)).length - 1;
   throw new YianTypeError(`${what} has an unpaired surrogate at position ${position}`);
-}
-
-/**
- * Return JSON `text` as one line, for a message a model reads: the line breaks JSON leaves as they
- * are in a string, U+0085, U+2028 and U+2029, as `\u` escapes. It reads back as the same value.
- */
-export function oneLineJson(text: string): string {
-  return text.replace(/[\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** The tag name of the wrapper that carries a user message's author. */

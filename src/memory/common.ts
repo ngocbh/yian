@@ -20,7 +20,7 @@ import {
 } from "../platform.ts";
 import { ReportedToolError } from "../tools/errors.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
-import type { JsonObject } from "../typesys/json.ts";
+import { type JsonObject, oneLineName } from "../typesys/json.ts";
 import { type Applied, type Author, AUTHOR_KINDS, isAuthorKind, MemoryBusyError } from "./base.ts";
 
 /**
@@ -266,9 +266,12 @@ export function openRegular(path: string, flags: number, mode?: number): number 
   });
 }
 
-/** Return `path` in backticks for a message, a control character escaped. */
+/** A line break, as a model may read one: `\n`, `\r\n`, `\r` and the others Unicode names. */
+export const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+
+/** Return `path` in backticks for a message, its control characters and line breaks escaped. */
 export function shown(path: string): string {
-  return `\`${JSON.stringify(path).slice(1, -1)}\``;
+  return `\`${oneLineName(path)}\``;
 }
 
 /** Return the sha256 hex digest of `data`. */

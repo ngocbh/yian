@@ -21,7 +21,7 @@ import { FunctionTool } from "../tools/function_tools.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import type { RecordedMemoryTool } from "../typesys/memory.ts";
-import { fromHost, type MemoryRef, writeAsText } from "../typesys/values.ts";
+import { fromHost, type MemoryRef, quoteAsJson } from "../typesys/values.ts";
 import { type Applied, type Author, memoryErrorKind, type MemorySession } from "./base.ts";
 
 /**
@@ -140,6 +140,6 @@ function sessionError(input: string, ctx: ToolContext, error: unknown, read: str
 /** Return the text the caller reads for a refused change: its reason, then the current state, if any. */
 function refusalText(input: string, refused: Extract<Applied, { ok: false }>): string {
   if (refused.current === null) return refused.reason;
-  const current = writeAsText(fromHost(refused.current, `memory ${reprText(input)} current state`));
+  const current = quoteAsJson(fromHost(refused.current, `memory ${reprText(input)} current state`));
   return `${refused.reason}\ncurrent: ${current}`;
 }

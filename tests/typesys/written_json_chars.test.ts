@@ -1,12 +1,12 @@
 /**
- * `writtenJsonChars` gives the characters (code points) `writeAsJson` writes, without writing
- * them, for every indent and every kind of value, escapes and astral characters included.
+ * `writtenJsonChars` gives the characters (code points) `writeAsJson` or `quoteAsJson` writes, without
+ * writing them, for every indent and every kind of value, escapes and astral characters included.
  */
 
 import { expect, test } from "bun:test";
 
 import { FileRef, InboxRef, type Value } from "../../src/typesys/index.ts";
-import { codePointCount, writeAsJson, writtenJsonChars } from "../../src/typesys/values.ts";
+import { codePointCount, quoteAsJson, writeAsJson, writtenJsonChars } from "../../src/typesys/values.ts";
 
 const TEXTS = [
   "",
@@ -16,6 +16,7 @@ const TEXTS = [
   "\u0000\u0001\u001f\u007f",
   "héllo 😀 🎉",
   "  ",
+  "next\u0085line \u2028 and \u2029",
   "lone \ud800 high and \udc00 low",
   "\ud83d",
 ];
@@ -36,7 +37,7 @@ const VALUES: Value[] = [
   [],
   {},
   [1n, "two", [3.5, [null, {}]], []],
-  { a: 1n, "b c": ["x", { d: [] }], [TEXTS[3]!]: TEXTS[2]!, "😀": {} },
+  { a: 1n, "b c": ["x", { d: [] }], [TEXTS[3]!]: TEXTS[2]!, "😀": {}, "\u0085": "\u2028" },
   new FileRef({ uri: "s3://b/k", mime: "text/plain", name: 'n"1' }),
   [new FileRef({ uri: "f" }), { inbox: new InboxRef("notes") }],
   TEXTS,
@@ -45,6 +46,7 @@ const VALUES: Value[] = [
 test.each([null, 0, 1, 2, 10])("the count matches the text written with indent %p", (indent) => {
   for (const value of VALUES) {
     expect(writtenJsonChars(value, indent)).toBe(codePointCount(writeAsJson(value, indent)));
+    expect(writtenJsonChars(value, indent, true)).toBe(codePointCount(quoteAsJson(value, indent)));
   }
 });
 

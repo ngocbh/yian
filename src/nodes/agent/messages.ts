@@ -15,7 +15,7 @@
  * Knows about: llm (messages), diagnostics, typesys.
  */
 
-import { reprText } from "../../diagnostics.ts";
+import { escapeText, reprText } from "../../diagnostics.ts";
 import {
   ActionPart,
   MediaPart,
@@ -449,7 +449,7 @@ export function checkModelConversation(messages: readonly ConversationMessage[])
   const open = new Map<string, { name: string; index: number }>();
   const unanswered = (before: string): ConversationError => {
     const [id, call] = open.entries().next().value!;
-    return new ConversationError(call.index, `tool call ${reprText(id)} (${call.name}) has no result before ${before}`);
+    return new ConversationError(call.index, `tool call ${reprText(id)} (${escapeText(call.name)}) has no result before ${before}`);
   };
   messages.forEach((message, index) => {
     const allowed = ROLE_PARTS.get(message.role);

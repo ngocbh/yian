@@ -20,7 +20,7 @@
  */
 
 import { current } from "../defaults.ts";
-import { compareCodeUnits, reprText } from "../diagnostics.ts";
+import { compareCodeUnits, onOneLine, reprText } from "../diagnostics.ts";
 import { LOAD_SKILL } from "../skills/tool.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { type JsonObject, parseJson } from "../typesys/json.ts";
@@ -30,6 +30,7 @@ import {
   fromHost,
   isRecord,
   jsTypeName,
+  quoteAsJson,
   renderValuePath,
   toHost,
   TypeCheckError,
@@ -460,7 +461,7 @@ export function normalizeOptions(value: unknown): string[] | null {
   const seen = new Set<string>();
   for (const item of value) {
     if (typeof item !== "string") continue;
-    let label = item.split(/\s+/).filter((part) => part !== "").join(" ");
+    let label = onOneLine(item);
     // Code points, not UTF-16 units.
     const chars = Array.from(label);
     if (chars.length > caps.maxQuestionOptionChars) {
@@ -1644,15 +1645,15 @@ function checkArguments(
     const path = scope === null ? "" : ` on its ${scope} invocation path`;
     const allowed = Object.keys(properties).sort(compareCodeUnits);
     throw new YianRangeError(
-      `tool ${name} received unsupported argument(s) ${writeAsText(unsupported)}${path}; ` +
-        `allowed: ${writeAsText(allowed)}`,
+      `tool ${name} received unsupported argument(s) ${quoteAsJson(unsupported)}${path}; ` +
+        `allowed: ${quoteAsJson(allowed)}`,
     );
   }
   const required = Object.hasOwn(schema, "required") ? schema.required : undefined;
   const missing = (Array.isArray(required) ? required : []).filter(
     (key): key is string => typeof key === "string" && !Object.hasOwn(payload, key),
   );
-  if (missing.length > 0) throw new YianRangeError(`tool ${name} is missing required argument(s) ${writeAsText(missing)}`);
+  if (missing.length > 0) throw new YianRangeError(`tool ${name} is missing required argument(s) ${quoteAsJson(missing)}`);
   for (const [key, value] of Object.entries(payload)) {
     const prop = Object.hasOwn(properties, key) ? properties[key] : extraSchema;
     if (prop === undefined) continue;

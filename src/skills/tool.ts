@@ -1,7 +1,7 @@
 /** The built-in `load_skill` tool and the system-message skill listing. */
 
 import { current } from "../defaults.ts";
-import { compareCodeUnits, reprText } from "../diagnostics.ts";
+import { compareCodeUnits, onOneLine, reprText } from "../diagnostics.ts";
 import { ToolSpec } from "../llm/messages.ts";
 import { valueRepr } from "../typesys/values.ts";
 import { type Skill, SkillError, readSkillFile } from "./catalog.ts";
@@ -31,7 +31,7 @@ export function systemPromptWithSkills(base: string, skills: readonly Skill[]): 
   const limit = current().maxSkillDescriptionChars;
   const lines = [base, "", LISTING_HEADER];
   for (const skill of [...skills].sort((a, b) => compareCodeUnits(a.name, b.name))) {
-    let description = skill.description.split(/\s+/).filter(Boolean).join(" ");
+    let description = onOneLine(skill.description);
     const points = Array.from(description);
     if (points.length > limit) description = points.slice(0, limit - 1).join("") + "…";
     lines.push(`- ${skill.name}: ${description}`);

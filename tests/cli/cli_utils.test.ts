@@ -423,6 +423,9 @@ describe("parseCommand", () => {
   test("an extra positional", () => {
     expect(usage(RUN, [flow, "x"])).toBe("Got unexpected extra argument(s) (x)");
     expect(usage(RUN, [flow, "x", "y"])).toBe("Got unexpected extra argument(s) (x y)");
+    expect(usage({ ...RUN, hidesExtra: true }, [flow, "x", "y"])).toBe(
+      "Got an unexpected extra argument; a key is never read from the command line",
+    );
   });
 
   test("an unknown option, a missing value, a value on a boolean", () => {

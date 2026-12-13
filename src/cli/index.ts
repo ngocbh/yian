@@ -54,6 +54,11 @@ interface Command {
 
 const JSON_HELP = "Print one yian.cli.v1 JSON document on stdout.";
 const JSON_OPTION: OptionSpec = { name: "json", type: "boolean", help: JSON_HELP };
+const AUTH_FILE_OPTION: OptionSpec = {
+  name: "auth-file",
+  type: "string",
+  help: "Auth file to use instead of $YIAN_AUTH_FILE or ~/.config/yian/auth.json.",
+};
 
 /** `yian memory`'s two ways to name a memory: `FLOW NAME`, an input's default, or `--at PATH`. */
 const MEMORY_FLOW: PositionalSpec = {
@@ -336,11 +341,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           type: "boolean",
           help: "Delete the provider's saved login; without a provider, delete the whole --auth-file.",
         },
-        {
-          name: "auth-file",
-          type: "string",
-          help: "Auth file to use instead of $YIAN_AUTH_FILE or ~/.config/yian/auth.json.",
-        },
+        AUTH_FILE_OPTION,
         {
           name: "json",
           type: "boolean",
@@ -353,6 +354,106 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
     load: async () => {
       const { auth } = await import("./connection.ts");
       return auth;
+    },
+  },
+  "connection add": {
+    spec: {
+      name: "connection add",
+      summary: "Sign in to a provider and save the login as a named connection.",
+      positionals: [{ name: "name", help: "The connection's name: lowercase letters, digits and hyphens." }],
+      hidesExtra: true,
+      options: [
+        { name: "provider", type: "string", help: "Provider to sign in to; defaults to NAME when it is one." },
+        {
+          name: "method",
+          type: "string",
+          help: "api_key, subscription (openai) or none (ollama and vllm); prompts when openai needs one.",
+        },
+        { name: "login", type: "string", help: "Subscription sign-in: browser or device (for SSH)." },
+        {
+          name: "model",
+          type: "string",
+          help: "Default model (azure: the deployment name); prompts when omitted.",
+        },
+        {
+          name: "endpoint",
+          type: "string",
+          help: "URL its calls go to; defaults to the provider's base-URL variable, else its own endpoint.",
+        },
+        { name: "organization", type: "string", help: "OpenAI API key only: organization id sent with each request." },
+        { name: "project", type: "string", help: "OpenAI API key only: project id sent with each request." },
+        {
+          name: "header",
+          type: "string",
+          multiple: true,
+          help:
+            "Extra request header, such as a gateway token, saved with the key; repeatable. " +
+            "NAME=VARIABLE reads the value from that environment variable, NAME alone from a hidden prompt.",
+        },
+        {
+          name: "api-key-env",
+          type: "string",
+          help: "Environment variable holding the API key; defaults to the provider's own, else a hidden prompt.",
+        },
+        { name: "default", type: "boolean", help: "Make it the default connection, and its provider's." },
+        AUTH_FILE_OPTION,
+        {
+          name: "json",
+          type: "boolean",
+          help: "Print yian.cli.v1 JSON on stdout: one document, or JSON lines with --login device.",
+        },
+      ],
+    },
+    load: async () => {
+      const { connectionAdd } = await import("./connection.ts");
+      return connectionAdd;
+    },
+  },
+  "connection list": {
+    spec: {
+      name: "connection list",
+      summary: "List the saved connections and the ones the environment's keys make, with the defaults marked.",
+      positionals: [],
+      options: [AUTH_FILE_OPTION, JSON_OPTION],
+    },
+    load: async () => {
+      const { connectionList } = await import("./connection.ts");
+      return connectionList;
+    },
+  },
+  "connection remove": {
+    spec: {
+      name: "connection remove",
+      summary: "Remove a saved connection, or the whole store.",
+      positionals: [{ name: "name", help: "The connection to remove.", optional: true }],
+      options: [
+        {
+          name: "all",
+          type: "boolean",
+          help: "Remove the whole store file, every connection in it, even one that can't be read.",
+        },
+        AUTH_FILE_OPTION,
+        JSON_OPTION,
+      ],
+    },
+    load: async () => {
+      const { connectionRemove } = await import("./connection.ts");
+      return connectionRemove;
+    },
+  },
+  "connection default": {
+    spec: {
+      name: "connection default",
+      summary: "Make a saved connection the default, and its provider's.",
+      positionals: [{ name: "name", help: "The connection to make the default." }],
+      options: [
+        { name: "provider-only", type: "boolean", help: "Make it only its provider's default." },
+        AUTH_FILE_OPTION,
+      ],
+    },
+    load: async () => {
+      const { connectionDefault } = await import("./connection.ts");
+      return connectionDefault;
     },
   },
   check: {
@@ -639,6 +740,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
 /** The groups by name, each with its one-line summary. */
 export const GROUPS: Readonly<Record<string, string>> = {
   config: "Check an llm_config layer, or set the default embedding model.",
+  connection: "Add, list, choose the default among, or remove named provider logins.",
   memory: "List the memories flows keep, and show or change one.",
   skills: "Check skill directories.",
 };

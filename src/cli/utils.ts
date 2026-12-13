@@ -306,6 +306,8 @@ export interface CommandSpec {
   summary: string;
   positionals: PositionalSpec[];
   options: OptionSpec[];
+  /** Leave an extra argument out of the message that refuses it: here it may be a pasted key. */
+  hidesExtra?: boolean;
 }
 
 /** An option's value: absent, a string, a flag, a number, or a list of them for a repeatable one. */
@@ -516,6 +518,9 @@ export function parseCommand(spec: CommandSpec, argv: readonly string[]): Parsed
   }
 
   if (rest.length > 0) {
+    if (spec.hidesExtra) {
+      throw new UsageError("Got an unexpected extra argument; a key is never read from the command line");
+    }
     throw new UsageError(`Got unexpected extra argument(s) (${rest.join(" ")})`);
   }
   return { help: false, args, options: result };

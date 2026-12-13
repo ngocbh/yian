@@ -276,10 +276,19 @@ try {
 `signInputs(flow, inputs, { author, people, env })` returns a new record with each user message in
 the inputs signed by `author`, read through each input's declared type as a
 [child flow's start](#child-flows) reads its owner's model's, as Who sent it says. It throws a
-`SigningRefused` for a message it won't pass, with its `code` and its `path` in the inputs:
-`signed_message` for one that already carries an author or an action part, `forged_message` for
-one that only a run makes, and `unsigned_message` for a user message the type takes but can't sign,
-or an input that nests deeper than `env`'s limit. Its message names both, for the model.
+`SigningRefused` for inputs it won't pass, with its `code` and its `path` in the inputs. Its message
+says why and where, for the model. It looks for each code in every input before the next, in this
+order:
+
+| Code | What it refuses |
+|---|---|
+| `too_deep` | An input that nests deeper than `env`'s limit, so it can't be read for messages |
+| `signed_message` | A message that already carries an author or an action part |
+| `forged_message` | A message that only a run makes |
+| `unsigned_message` | A user message the type takes but can't sign, or that would nest past the limit once signed |
+
+So `unsigned_message` means that none of the flow's inputs holds a signed or a forged message.
+`too_deep` says nothing about the messages in any input.
 
 A message only a run makes is any record, whatever its declared type (`Message`, a dict, `object`,
 `Any`, a record), at any depth, whose `role` is `assistant`, `tool` or `system` and that holds a

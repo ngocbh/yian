@@ -70,6 +70,7 @@ import {
   signedAs,
   SigningRefused,
   signedRefusal,
+  type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
 import type { ModelAccess } from "./llm_clients/factory.ts";
@@ -443,8 +444,11 @@ export interface PressOptions {
  */
 export type PressUnrecorded = DeliveryRefusal | "no_inbox" | "wrong_log" | "busy" | "failed";
 
-/** Why the driver refused a delivery: the run's refusal, or its own. */
-type ChildRefusal = DeliveryRefusal | "disposed" | "signed_message" | "unsigned_message" | "forged_message" | "held_call";
+/**
+ * Why the driver refused a delivery: the run's refusal, or its own. Never `too_deep`, which is
+ * `signInputs`' alone: the child refuses an answer that nests too deep, as `invalid_value`.
+ */
+type ChildRefusal = DeliveryRefusal | SigningRefusal | "disposed" | "held_call";
 
 /** What a press did. */
 export interface Pressed<R> {

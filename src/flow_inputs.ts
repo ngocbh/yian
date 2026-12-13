@@ -275,8 +275,12 @@ export async function checkInputs(
  * input `flow` doesn't declare, inputs that aren't a record and a memory input's instance come back
  * as given, for the run to refuse or bind.
  *
+ * Each reason is looked for in every input before the next: `too_deep`, `signed_message`,
+ * `forged_message`, `unsigned_message`. So `unsigned_message` means that none of the flow's inputs
+ * holds a signed or a forged message.
+ *
  * @param options See `SignInputsOptions`.
- * @throws SigningRefused For a message refused, with its `code` and its `path` in `inputs`.
+ * @throws SigningRefused For a message or an input refused, with its `code` and its `path` in `inputs`.
  * @throws TypeError when `flow` isn't a `ComposedFlow`, the author isn't a string, or `people` isn't
  *   a list of names.
  * @throws RangeError when `flow` is a library, or `labelRefusal` refuses the author, or it reads as
@@ -307,7 +311,7 @@ export function signInputs(
  * run under that limit refuses it: the walk reads no deeper, so a run under a higher limit would take
  * a message there unsigned.
  *
- * @throws SigningRefused `unsigned_message`, at the first record or list past the limit.
+ * @throws SigningRefused `too_deep`, at the first record or list past the limit.
  */
 function refuseDeeper(flow: ComposedFlow, inputs: ValueRecord, limit: number): void {
   for (const param of flow.input) {
@@ -317,7 +321,7 @@ function refuseDeeper(flow: ComposedFlow, inputs: ValueRecord, limit: number): v
     } catch (error) {
       if (!(error instanceof TypeCheckError)) throw error;
       const why = `value nests deeper than ${limit} levels, the limit for signing it, where each record and list is a level`;
-      throw new SigningRefused("unsigned_message", why, [param.name, ...error.path]);
+      throw new SigningRefused("too_deep", why, [param.name, ...error.path]);
     }
   }
 }
@@ -444,15 +448,16 @@ async function checkAsserts(flow: ComposedFlow, record: ValueRecord, errors: Inp
   }
 }
 
-/** Why a message a run is given is refused (`SigningRefused`). */
-export type SigningRefusal = "signed_message" | "unsigned_message" | "forged_message";
+/** Why a message a run is given, or an input that may hide one, is refused (`SigningRefused`). */
+export type SigningRefusal = "too_deep" | "signed_message" | "forged_message" | "unsigned_message";
 
 /**
  * A message refused where it was passed to a run: one that carries an author or an action part,
- * which only its host may sign (`signed_message`), a user message that can't be signed, which
- * would reach an agent with no author (`unsigned_message`), or one that only a run makes, which
- * would reach an agent as its own turn (`forged_message`). Its message says why, to the model that
- * passed it, and where.
+ * which only its host may sign (`signed_message`), one that only a run makes, which would reach an
+ * agent as its own turn (`forged_message`), or a user message that can't be signed, which would
+ * reach an agent with no author (`unsigned_message`). `signInputs` also refuses an input that nests
+ * too deep to be read for one (`too_deep`). Its message says why, to the model that passed it, and
+ * where.
  */
 export class SigningRefused extends YianRangeError {
   override name = "SigningRefused";
@@ -486,9 +491,12 @@ export function inputsSignedBy(flow: ComposedFlow, inputs: unknown, label: strin
   const read = (name: string) => !isMemoryType(types.get(name));
   const entries = Object.entries(inputs);
   const readable = Object.fromEntries(entries.filter(([name]) => read(name)));
-  const signed = signedMessageAt(readable, levels);
-  if (signed !== null) throw new SigningRefused("signed_message", SIGNED_MESSAGE, signed);
-  // Each input on its own: the record of inputs is no message, whatever its names.
+  // Each input on its own: the record of inputs is no message, whatever its names. Every one is
+  // checked for a signed message before any is for a forged one.
+  for (const [name, value] of Object.entries(readable)) {
+    const signed = signedRefusal(value, levels - 1, [name]);
+    if (signed !== null) throw signed;
+  }
   for (const [name, value] of Object.entries(readable)) {
     const forged = forgedRefusal(value, levels - 1, [name]);
     if (forged !== null) throw forged;
@@ -500,10 +508,15 @@ export function inputsSignedBy(flow: ComposedFlow, inputs: unknown, label: strin
 
 /**
  * `value`'s first message that carries an author or an action part (`signedMessageAt`), refused as
- * `signed_message`; `null` when none does.
+ * `signed_message` at its path below `path`; `null` when none does. Only `levels` levels below
+ * `value` are read.
  */
-export function signedRefusal(value: unknown, levels: number): SigningRefused | null {
-  const at = signedMessageAt(value, levels);
+export function signedRefusal(
+  value: unknown,
+  levels: number,
+  path: readonly (string | number)[] = [],
+): SigningRefused | null {
+  const at = signedMessageAt(value, levels, path);
   return at === null ? null : new SigningRefused("signed_message", SIGNED_MESSAGE, at);
 }
 

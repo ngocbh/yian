@@ -255,11 +255,11 @@ try {
 }
 ```
 
-`addFrom(other, name, { as, makeDefault, sameProvider })` saves the connection as `add` does, under
-`as` or the same name, and returns the same. With `sameProvider`, it refuses to replace another
-provider's connection. It waits for a refresh of the login in progress, in any process, and copies
-the new tokens. A subscription's copies share one refresh token, so don't use the temporary one
-again.
+`addFrom(other, name, { as, makeDefault })` saves the connection as `add` does, under `as` or the
+same name, and returns the same. Both replace a connection of that name, unless it is another
+provider's: then they throw. `addFrom` waits for a refresh of the login in progress, in any process,
+and copies the new tokens. A subscription's copies share one refresh token, so don't use the
+temporary one again.
 
 ### Check inputs before a run
 

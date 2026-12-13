@@ -865,7 +865,6 @@ describe("ConnectionStore", () => {
     ["another organization", first, { ...first, organization: "org-2" }, "new"],
     ["another project", first, { ...first, project: "proj-2" }, "new"],
     ["other header names", first, { ...base, credentials: key("sk-1", { "X-Other": "t1" }) }, "new"],
-    ["another provider", first, { provider: "xai", credentials: key("sk-1"), model: "grok" }, "new"],
     [
       "another method",
       { provider: "vllm", credentials: key("sk-1"), model: "m" },
@@ -909,20 +908,33 @@ describe("ConnectionStore", () => {
     });
   }
 
-  test("sameProvider refuses to replace another provider's connection, writing nothing", async () => {
+  test("add refuses to replace another provider's connection, writing nothing", async () => {
     const store = new ConnectionStore(file);
-    const { connection, replaced } = await store.add("work", openaiKey(), { sameProvider: true });
+    const { connection, replaced } = await store.add("work", openaiKey());
     expect(replaced).toBeNull();
-    expect((await store.add("work", subscription(), { sameProvider: true })).replaced).toEqual(connection);
+    expect((await store.add("work", subscription())).replaced).toEqual(connection);
     const before = fs.readFileSync(file);
     const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" };
-    const error = await rejected(store.add("work", claude, { sameProvider: true, makeDefault: true }));
-    expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toBe(
-      "'work' is a connection of openai; remove it first, or save this one under another name with " +
-        "`yian connection add NAME --provider anthropic`",
-    );
+    for (const options of [{}, { makeDefault: true }]) {
+      const error = await rejected(store.add("work", claude, options));
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe(
+        "'work' is a connection of openai; remove it first, or save this one under another name",
+      );
+    }
     expect(fs.readFileSync(file)).toEqual(before);
+  });
+
+  test("a name removed and added again under another provider is a new connection, with a new id", async () => {
+    const store = new ConnectionStore(file);
+    const { connection: first } = await store.add("work", openaiKey());
+    await store.remove("work");
+    const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" };
+    const { connection, replaced, keptId } = await store.add("work", claude);
+    expect([replaced, keptId, connection.provider]).toEqual([null, false, "anthropic"]);
+    expect(connection.id).toMatch(/^c_[0-9a-f]{32}$/);
+    expect(connection.id).not.toBe(first.id);
+    expect(pointers(store)).toEqual(["work", { anthropic: "work" }]);
   });
 
   test("a provider's first connection is its default, the first of all the store's, and makeDefault both", async () => {
@@ -933,9 +945,6 @@ describe("ConnectionStore", () => {
     expect(pointers(store)).toEqual(["work", { openai: "work", anthropic: "claude" }]);
     await store.add("me", subscription(), { makeDefault: true });
     expect(pointers(store)).toEqual(["me", { openai: "me", anthropic: "claude" }]);
-    // Replaced by another provider's connection, it stops being openai's default, and none is promoted.
-    await store.add("me", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant-2"), model: "c" });
-    expect(pointers(store)).toEqual(["me", { anthropic: "claude" }]);
   });
 
   test("remove clears the pointers that named the connection and says which, never promoting another", async () => {
@@ -1863,7 +1872,7 @@ describe("ConnectionStore addFrom", () => {
     expect(fs.readFileSync(unsaved.path)).toEqual(before);
 
     await unsaved.add("box", { provider: "ollama", credentials: null, model: "llama3" });
-    expect((await rejected(real.addFrom(unsaved, "box", { as: "work", sameProvider: true }))).message).toContain(
+    expect((await rejected(real.addFrom(unsaved, "box", { as: "work" }))).message).toContain(
       "'work' is a connection of openai",
     );
     await real.addFrom(unsaved, "box");

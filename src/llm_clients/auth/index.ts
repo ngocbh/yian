@@ -30,7 +30,6 @@ export {
 export { type AuthRequest, type AuthRequestOptions, OpenAIAuth } from "./openai.ts";
 export {
   type AddedConnection,
-  type AddOptions,
   type ConnectionFields,
   ConnectionStore,
   type ConnectionStoreOptions,

@@ -3258,9 +3258,7 @@ describe("a login checked before it is saved", () => {
     expect(setup.store.get("anthropic")?.model).toBe("unlisted");
   });
 
-  const TAKEN =
-    "'anthropic' is a connection of openai; remove it first, or save this one under another name with " +
-    "`yian connection add NAME --provider anthropic`\n";
+  const TAKEN = "'anthropic' is a connection of openai; remove it first, or save this one under another name\n";
 
   test("another provider's connection of that name is refused before anything is sent", async () => {
     const setup = staged();

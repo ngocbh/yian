@@ -942,7 +942,7 @@ async function checkAndSave(
       const problem = await modelAnswers(unsaved, name, io, deps, signal);
       if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
     }
-    return await store.addFrom(unsaved, name, { makeDefault, sameProvider: true });
+    return await store.addFrom(unsaved, name, { makeDefault });
   } finally {
     try {
       fs.rmSync(folder, { recursive: true, force: true });

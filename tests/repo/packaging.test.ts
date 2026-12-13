@@ -286,6 +286,7 @@ const NAMES: Record<string, string[]> = {
     "HttpResponse",
     "OAuthCredentials",
     "ApiKeyCredentials",
+    "waitForRefreshes",
   ],
   // Imported for its side effect, as a bundling host's compile entry; its named exports are internal.
   "./code-worker": [],

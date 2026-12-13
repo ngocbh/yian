@@ -35,7 +35,7 @@ import {
   OAuthCredentials,
   SavedConnection,
 } from "./common.ts";
-import { LOCK_TIMEOUT_MS, refreshSent } from "./refreshes.ts";
+import { ANSWER_TIMEOUT_MS, LOCK_TIMEOUT_MS, refreshSaved, refreshSent } from "./refreshes.ts";
 
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
@@ -139,6 +139,49 @@ export class StorageError extends AuthError {
  */
 export function isStorageError(error: unknown): error is StorageError {
   return error instanceof StorageError;
+}
+
+/** How a host's wait for token refreshes ended (`waitForRefreshes`). */
+export interface RefreshWait {
+  /** `saved`: nothing is lost; `failed`: a new token wasn't saved; `timed_out`: a refresh isn't over yet. */
+  readonly status: "saved" | "failed" | "timed_out";
+  /** Why the first that `failed` did, safe to show to anyone: it names no token and no path. Else `null`. */
+  readonly error: string | null;
+}
+
+/**
+ * Wait until every token refresh this process has sent, for any store, is over: its new token saved, or failed.
+ *
+ * A subscription's server may replace the old token as soon as it is asked, so a host that ends its process
+ * meanwhile loses the sign-in. Await this before you do, with the runs stopped, so that no refresh follows.
+ * Resolves at once when none is out, and after a minute at most, the longest an answer and its save take. Never
+ * rejects.
+ *
+ * @param options.scheduler The clock of that minute; default `realScheduler`.
+ */
+export async function waitForRefreshes({ scheduler = realScheduler }: { scheduler?: Scheduler } = {}): Promise<RefreshWait> {
+  let out = refreshSaved();
+  if (out === null) return { status: "saved", error: null };
+  const over = new AbortController();
+  const limit = scheduler.sleep(ANSWER_TIMEOUT_MS + LOCK_TIMEOUT_MS, over.signal);
+  const late = limit.catch(() => {}).then(() => true);
+  let failure: unknown;
+  for (; out !== null; out = refreshSaved()) {
+    const saved = out.then((error) => {
+      failure ??= error;
+      return false;
+    });
+    if (await Promise.race([saved, late])) return { status: "timed_out", error: null };
+  }
+  over.abort();
+  return failure === undefined ? { status: "saved", error: null } : { status: "failed", error: refreshFailure(failure) };
+}
+
+/** Why a refresh failed with `error`, with no path, which a storage fault may name, and no text yian didn't write. */
+function refreshFailure(error: unknown): string {
+  if (error instanceof StorageError) return error.retryable ? error.message : accessError().message;
+  if (error instanceof AuthError) return error.message;
+  return error instanceof Error ? error.name : typeof error;
 }
 
 /** Throw unless `credentials` is `null` or exactly an `ApiKeyCredentials` or `OAuthCredentials`. */

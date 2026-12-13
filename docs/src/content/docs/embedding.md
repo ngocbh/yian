@@ -16,7 +16,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
-| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
+| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file), `waitForRefreshes` (what to await [before you end the process](#end-the-process)); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
 | `@ngocbh/yian/code-worker` | Import it only for its side effect, as a bundle entry (see [Bundling](#bundling)) |
 
 On Bun each import loads the TypeScript source; on Node it loads the built JavaScript. The event
@@ -1736,6 +1736,35 @@ for (let done = false; !done; ) {
   settings. A resume refuses `YIAN_*` values that differ from the recorded ones.
 - `signal` stops `runFlow` or `advance`. An already-aborted signal rejects before anything is
   created.
+
+### End the process
+
+Before you end the process, stop the runs and await `waitForRefreshes()`. A subscription's server
+may replace the old token as soon as yian asks for a new one, so a process that ends before the new
+one is saved loses the sign-in.
+
+```ts check=fragment
+import { waitForRefreshes } from "@ngocbh/yian/llm_clients";
+
+let ending = false;
+process.on("SIGTERM", async () => {
+  if (ending) return; // `once` instead would let a second signal end the process at once
+  ending = true;
+  stop.abort(new Error("stopped by SIGTERM")); // the `signal` of every run
+  const slow = setTimeout(() => console.error("Waiting for a new token to be saved"), 1_000);
+  const { status, error } = await waitForRefreshes();
+  clearTimeout(slow);
+  if (status !== "saved") console.error(`You may need to sign in again: ${error ?? "no answer in time"}`);
+  process.exit(143);
+});
+```
+
+It covers every `ConnectionStore` in the process and never rejects. It resolves at once when no token
+is being refreshed, and after a minute at most, so give the process that long. `status` is:
+
+- `saved`: nothing is lost.
+- `failed`: a new token wasn't saved. `error` says why, and names no token and no path.
+- `timed_out`: a refresh isn't over yet.
 
 ## Label speakers for an outside agent
 

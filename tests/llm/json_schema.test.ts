@@ -2,7 +2,8 @@
  * Tests for the structured-output schema transforms in `src/llm/json_schema.ts`: `hasOpenSchema`,
  * `functionTool`, `constAsEnum`, `strictJsonSchema`, `moveAzureKeywords` and
  * `anthropicOutputSchema`, checked against recorded results (LangChain's, openai's and
- * anthropic's among them) for the schemas `typeToSchema` emits, and on hand-written schemas.
+ * anthropic's among them) for the schemas `typeToSchema` emits, and on hand-written schemas; and
+ * `withinAnthropicGrammarLimits`, counting a request's strict schemas against Anthropic's limits.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -16,6 +17,7 @@ import {
   hasOpenSchema,
   moveAzureKeywords,
   strictJsonSchema,
+  withinAnthropicGrammarLimits,
 } from "../../src/llm/json_schema.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
 
@@ -1840,6 +1842,75 @@ describe("anthropicOutputSchema", () => {
       type: "integer",
       description: "{minimum: 1}",
     });
+  });
+});
+
+describe("withinAnthropicGrammarLimits", () => {
+  const STR: JsonObject = { type: "string" };
+  const UNION: JsonObject = { anyOf: [{ type: "string" }, { type: "null" }] };
+  /** An object of `count` properties named `<prefix><i>`, each `schema`, `required` listing them when `required`. */
+  const object = (prefix: string, count: number, schema: JsonObject, required: boolean): JsonObject => {
+    const names = Array.from({ length: count }, (_, i) => `${prefix}${i}`);
+    return {
+      type: "object",
+      properties: Object.fromEntries(names.map((name) => [name, schema])),
+      required: required ? names : [],
+      additionalProperties: false,
+    };
+  };
+
+  test("24 optional parameters pass and 25 don't; a required one doesn't count", () => {
+    expect(withinAnthropicGrammarLimits([object("o", 24, STR, false)])).toBe(true);
+    expect(withinAnthropicGrammarLimits([object("o", 25, STR, false)])).toBe(false);
+    expect(withinAnthropicGrammarLimits([object("r", 100, STR, true)])).toBe(true);
+  });
+
+  test("optional parameters count in nested objects, array items and $defs", () => {
+    const nested = (count: number): JsonObject => ({
+      $defs: { def: object("d", 8, STR, false) },
+      type: "object",
+      properties: {
+        inner: object("i", 8, STR, false),
+        list: { type: "array", items: object("l", count, STR, false) },
+        ref: { $ref: "#/$defs/def" },
+      },
+      required: ["inner", "list", "ref"],
+      additionalProperties: false,
+    });
+    expect(withinAnthropicGrammarLimits([nested(8)])).toBe(true);
+    expect(withinAnthropicGrammarLimits([nested(9)])).toBe(false);
+  });
+
+  test("16 union types pass and 17 don't, as anyOf or a type array, required or not", () => {
+    expect(withinAnthropicGrammarLimits([object("u", 16, UNION, true)])).toBe(true);
+    expect(withinAnthropicGrammarLimits([object("u", 17, UNION, true)])).toBe(false);
+    expect(withinAnthropicGrammarLimits([object("u", 17, { type: ["string", "null"] }, true)])).toBe(false);
+  });
+
+  test("a union counts wherever it sits below the root: array items and $defs too", () => {
+    const schema = (count: number): JsonObject => {
+      const base = object("u", count, UNION, true);
+      return {
+        $defs: { pick: UNION },
+        ...base,
+        properties: { ...(base["properties"] as JsonObject), list: { type: "array", items: UNION } },
+        required: [...(base["required"] as string[]), "list"],
+      };
+    };
+    // The properties, the list's items and the definition: 14 + 1 + 1 = 16, then 17.
+    expect(withinAnthropicGrammarLimits([schema(14)])).toBe(true);
+    expect(withinAnthropicGrammarLimits([schema(15)])).toBe(false);
+  });
+
+  test("a root with anyOf isn't a parameter", () => {
+    expect(withinAnthropicGrammarLimits([{ anyOf: [object("u", 16, UNION, true), STR] }])).toBe(true);
+  });
+
+  test("the limits are for all the schemas together", () => {
+    expect(withinAnthropicGrammarLimits([object("a", 12, STR, false), object("b", 12, STR, false)])).toBe(true);
+    expect(withinAnthropicGrammarLimits([object("a", 12, STR, false), object("b", 13, STR, false)])).toBe(false);
+    expect(withinAnthropicGrammarLimits([object("a", 8, UNION, true), object("b", 8, UNION, true)])).toBe(true);
+    expect(withinAnthropicGrammarLimits([object("a", 8, UNION, true), object("b", 9, UNION, true)])).toBe(false);
   });
 });
 

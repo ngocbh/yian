@@ -1,7 +1,8 @@
 /**
  * Tests for `src/llm/structured.ts`, choosing how a structured call is sent and reading the JSON
  * object from the reply: `structuredTarget`, `planStructured` (one test per row of the selection
- * table, first match wins) and the forced tool on Anthropic; a plan's `apply` to a
+ * table, first match wins), the tools a model with preserved thinking keeps after a tool loop, and
+ * the forced tool on Anthropic; a plan's `apply` to a
  * request, its `instruction` and `correction` texts, and `parse` of tool and text replies, with
  * `parseObjectReply`; `StructuredOutputError` and `MissingToolCallError`; and that `typeToSchema`
  * emits the schema copies used here.
@@ -35,6 +36,7 @@ import {
   TextPart,
   ToolCallPart,
   ToolResultPart,
+  ToolSpec,
 } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { Gemini } from "../../src/llm/protocols/gemini.ts";
@@ -167,6 +169,17 @@ const REC = SCHEMAS["corpus:Rec"]!;
 const BOUNDED = SCHEMAS["corpus:Bounded"]!;
 const OPEN = SCHEMAS["corpus:Open"]!;
 const UNION = SCHEMAS["corpus:Union"]!;
+
+/** A record schema titled `Record` of `count` fields, each `field`, all of them required when `required`. */
+function wide(count: number, field: JsonObject, required: boolean): JsonObject {
+  const names = Array.from({ length: count }, (_, i) => `f${i}`);
+  return {
+    properties: Object.fromEntries(names.map((name) => [name, field])),
+    required: required ? names : [],
+    title: "Record",
+    type: "object",
+  };
+}
 
 /** Return a target on OpenAI's Responses with `fields` over it. */
 function target(fields: Partial<StructuredTarget> = {}): StructuredTarget {
@@ -369,10 +382,32 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
     expectSame(fields(plan), want({ strategy: "unforced_tool", tools: [{ schema: REC, strict: null }] }));
   });
 
+  test("row 5: Fable and Mythos 5.2, which refuse a forced tool, get an unforced one", () => {
+    for (const model of ["claude-fable-5-2", "claude-mythos-5-2"]) {
+      const plan = planStructured(anthropic(model, null), REC);
+      expectSame(fields(plan), want({ strategy: "unforced_tool", tools: [{ schema: REC, strict: null }] }));
+    }
+  });
+
   test("thinking disabled falls to rows 4 and 5", () => {
     const block: JsonObject = { thinking: { type: "disabled" } };
     expect(planStructured(anthropic("claude-opus-4-8", block), OPEN).strategy).toBe("forced_tool");
     expect(planStructured(anthropic("claude-opus-5-5", block), OPEN).strategy).toBe("unforced_tool");
+  });
+
+  test("row 2: under thinking, a closed schema past the grammar limits goes as an unforced tool too", () => {
+    const block: JsonObject = { thinking: { type: "adaptive" } };
+    const union: JsonObject = { anyOf: [{ type: "string" }, { type: "null" }] };
+    for (const [within, over] of [
+      [wide(24, { type: "string" }, false), wide(25, { type: "string" }, false)],
+      [wide(16, union, true), wide(17, union, true)],
+    ]) {
+      const format = { schema: anthropicOutputSchema(within!) };
+      const opus = anthropic("claude-opus-4-8", block);
+      expectSame(fields(planStructured(opus, within!)), want({ strategy: "json_schema", format }));
+      const tools = [{ schema: over!, strict: null }];
+      expectSame(fields(planStructured(opus, over!)), want({ strategy: "unforced_tool", tools }));
+    }
   });
 
   test("a thinking value that is not an object is not thinking", () => {
@@ -408,6 +443,121 @@ describe("planStructured: Anthropic Messages (rows 2-5)", () => {
       { role: "assistant", content: [{ type: "tool_use", id: "call_1", name: "github_search", input: { q: "x" } }] },
       { role: "user", content: [{ type: "tool_result", content: "issue 7", tool_use_id: "call_1", is_error: false }] },
     ]);
+  });
+});
+
+describe("planStructured: row 1b, after a tool loop on a model with preserved thinking", () => {
+  // The models that check each thinking block sent back against the tools before it.
+  const PRESERVED = [
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ];
+  const LOOKUP = new ToolSpec({
+    name: "lookup",
+    description: "Look a topic up.",
+    parameters: { properties: { topic: { type: "string" } }, required: ["topic"], type: "object" },
+  });
+  const anthropic = (model: string, fields: Partial<StructuredTarget> = {}) =>
+    target({ provider: "anthropic", model, protocol: "anthropic_messages", ...fields });
+
+  /** The `fields` of a plan that sends the loop's `LOOKUP` turned off, beside the schema `options` give. */
+  function keeping(options: Parameters<typeof want>[0]): unknown {
+    const { description, name, parameters, strict } = LOOKUP;
+    return { ...(want(options) as object), tools: [{ name, description, parameters, strict }], toolChoice: "none" };
+  }
+
+  for (const model of PRESERVED) {
+    test(`${model}: a closed schema goes as the output format, beside the loop's tools turned off`, () => {
+      const plan = planStructured(anthropic(model), REC, [LOOKUP]);
+      expectSame(fields(plan), keeping({ strategy: "json_schema", format: { schema: anthropicOutputSchema(REC) } }));
+    });
+  }
+
+  test("an open schema, which the output format can't take, goes in the prompt beside them", () => {
+    for (const key of ["corpus:Open", "open_schema_test:object", "open_schema_test:Any", "corpus:Dict"]) {
+      const schema = SCHEMAS[key]!;
+      const plan = planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP]);
+      expectSame(fields(plan), keeping({ strategy: "prompt", name: schema["title"] as string }));
+    }
+  });
+
+  test("structured_output: prompt keeps them too", () => {
+    const plan = planStructured(anthropic("claude-opus-5-5", { structuredOutput: "prompt" }), REC, [LOOKUP]);
+    expectSame(fields(plan), keeping({ strategy: "prompt" }));
+  });
+
+  test("whatever thinking the block sets, the loop's tools stay", () => {
+    for (const thinking of [{ type: "adaptive" }, { type: "between_tools" }, { type: "disabled" }]) {
+      const plan = planStructured(anthropic("claude-sonnet-5-5", { block: { thinking } }), REC, [LOOKUP]);
+      expectSame(fields(plan), keeping({ strategy: "json_schema", format: { schema: anthropicOutputSchema(REC) } }));
+    }
+  });
+
+  test("with no tools sent before, the rows below decide as they did", () => {
+    const opus = anthropic("claude-opus-5-5");
+    const tools = [{ schema: REC, strict: null }];
+    expectSame(fields(planStructured(opus, REC, [])), want({ strategy: "unforced_tool", tools }));
+    const adaptive = anthropic("claude-opus-5-5", { block: { thinking: { type: "adaptive" } } });
+    const format = { schema: anthropicOutputSchema(REC) };
+    expectSame(fields(planStructured(adaptive, REC, [])), want({ strategy: "json_schema", format }));
+  });
+
+  test("a model without preserved thinking, or another route, gets only the schema's tool", () => {
+    const targets = [
+      anthropic("claude-opus-5"),
+      anthropic("claude-opus-4-8"),
+      anthropic("claude-sonnet-4-5", { block: { thinking: { type: "enabled", budget_tokens: 1024n } } }),
+      target({ provider: "openai", model: "claude-opus-5-5", protocol: "openai_chat" }),
+      target(),
+    ];
+    for (const each of targets) {
+      expectSame(fields(planStructured(each, REC, [LOOKUP])), fields(planStructured(each, REC)));
+    }
+  });
+
+  test("a schema past Anthropic's grammar limits goes in the prompt beside them", () => {
+    const opus = anthropic("claude-opus-5-5");
+    const union: JsonObject = { anyOf: [{ type: "string" }, { type: "null" }] };
+    // 24 optional fields, then 25; 16 required fields with a union type, then 17.
+    for (const [within, over] of [
+      [wide(24, { type: "string" }, false), wide(25, { type: "string" }, false)],
+      [wide(16, union, true), wide(17, union, true)],
+    ]) {
+      const format = { schema: anthropicOutputSchema(within!) };
+      expectSame(fields(planStructured(opus, within!, [LOOKUP])), keeping({ strategy: "json_schema", format }));
+      expectSame(fields(planStructured(opus, over!, [LOOKUP])), keeping({ strategy: "prompt" }));
+    }
+  });
+
+  test("a record of 17 Optional(str) fields goes in the prompt", () => {
+    const fields17 = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`f${i}`, "Optional(str)"]));
+    const schema = typeToSchema(typeFor("Wide", readTypedefs({ Wide: fields17 })))!;
+    expect(planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP]).strategy).toBe("prompt");
+  });
+
+  test("a strict tool sent before counts toward the limits; one that isn't strict doesn't", () => {
+    const schema = wide(20, { type: "string" }, false);
+    const tool = (strict: boolean | null) =>
+      new ToolSpec({ name: "save", description: "Save.", parameters: wide(5, { type: "string" }, false), strict });
+    expect(planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP, tool(true)]).strategy).toBe("prompt");
+    expect(planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP, tool(null)]).strategy).toBe("json_schema");
+  });
+
+  test("apply sends the loop's tools with tool_choice none, and the messages as they were", () => {
+    const messages = [new Message({ role: "user", parts: [new TextPart("rate it")] })];
+    for (const schema of [REC, OPEN]) {
+      const plan = planStructured(anthropic("claude-opus-5-5"), schema, [LOOKUP]);
+      const applied = plan.apply(new Request({ messages }));
+      expect([...applied.tools]).toEqual([LOOKUP]);
+      expect(applied.toolChoice).toBe("none");
+      expect(applied.outputFormat).toBe(plan.outputFormat);
+      expect(applied.messages).toEqual(messages);
+    }
   });
 });
 
@@ -958,7 +1108,8 @@ describe("StructuredPlan: parse a text reply", () => {
     test.each(invalid)(`${strategy}: %s is invalid`, (_label, text) => {
       const error = thrown(() => plan.parse(reply([new TextPart(text)])));
       expect(error.constructor).toBe(StructuredOutputError);
-      expect(error.message).toBe(`Invalid json output: ${text.trim()}`);
+      const shown = text.trim() === "" ? "the reply held no text" : text.trim();
+      expect(error.message).toBe(`Invalid json output: ${shown}`);
     });
   }
 
@@ -999,6 +1150,19 @@ describe("StructuredPlan: parse a text reply", () => {
   test.each(textPlans)("%s: a refusal beside valid JSON gives the value", (_strategy, plan) => {
     const parts = [new RefusalPart("I can't help with that."), new TextPart('{"answer": "x"}')];
     expect(plan.parse(reply(parts))).toEqual({ answer: "x" });
+  });
+
+  test.each(textPlans)("%s: a reply with only tool calls names them", (_strategy, plan) => {
+    const parts = [
+      new ToolCallPart({ id: "c1", name: "lookup", arguments: { topic: "a" } }),
+      new ToolCallPart({ id: "c2", name: "save", arguments: {} }),
+    ];
+    expect(thrown(() => plan.parse(reply(parts))).message).toBe(
+      "Invalid json output: the reply held no text, only tool calls (lookup, save)",
+    );
+    expect(thrown(() => plan.parse(reply(parts.slice(0, 1), "length"))).message).toBe(
+      "Invalid json output: the reply held no text, only tool calls (lookup); the reply was cut off at the token limit",
+    );
   });
 
   test.each(textPlans)("%s: tool calls are ignored", (_strategy, plan) => {

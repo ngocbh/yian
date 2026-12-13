@@ -2,9 +2,10 @@
  * Pure JSON Schema transforms for structured output.
  *
  * Each function reads a schema as `typeToSchema` emits it (or one written by hand) and returns
- * what a route sends: whether the schema has an open part, the forced tool LangChain builds from
- * it, or the schema rewritten for a provider's subset. `planStructured` reads the open part to pick
- * a structured call's route, and the Responses adapter to send a tool whose `strict` is unset with
+ * what a route sends: whether the schema has an open part or stays within Anthropic's grammar
+ * limits, the forced tool LangChain builds from it, or the schema rewritten for a provider's
+ * subset. `planStructured` reads the open part and the limits to pick a structured call's route,
+ * and the Responses adapter reads the open part to send a tool whose `strict` is unset with
  * `strict: false`. None changes its input. Ints in a schema are `bigint`s and floats numbers, so
  * numbers are compared as JSON values, never across kinds.
  * Some transforms are ported from the provider SDKs and langchain-core; each such function names
@@ -189,9 +190,9 @@ export function constAsEnum(schema: JsonObject): JsonObject {
 }
 
 /**
- * Return the subschemas `constAsEnum` and `moveAzureKeywords` visit under `node`: the values of
- * `properties` and `$defs`, the `items` and `additionalProperties` objects, and the members of
- * `prefixItems`, `anyOf`, `oneOf` and `allOf`.
+ * Return the subschemas `constAsEnum`, `moveAzureKeywords` and `withinAnthropicGrammarLimits`
+ * visit under `node`: the values of `properties` and `$defs`, the `items` and
+ * `additionalProperties` objects, and the members of `prefixItems`, `anyOf`, `oneOf` and `allOf`.
  */
 function childSchemas(node: JsonObject): JsonValue[] {
   const children: JsonValue[] = [];
@@ -367,6 +368,41 @@ export function moveAzureKeywords(schema: JsonObject): JsonObject | null {
     stack.push(...childSchemas(node));
   }
   return moved ? result : null;
+}
+
+// Anthropic's explicit limits on the strict schemas of one request ("Schema complexity limits").
+const ANTHROPIC_MAX_OPTIONAL = 24;
+const ANTHROPIC_MAX_UNIONS = 16;
+
+/**
+ * Return whether `schemas`, the strict schemas of one Anthropic request (its output format and its
+ * strict tools' parameters), stay within the explicit limits of Anthropic's structured output,
+ * summed over all of them: at most 24 optional parameters, and at most 16 with a union type.
+ *
+ * An optional parameter is a key of an object's `properties` its `required` doesn't list. A union
+ * is a subschema below a root with an `anyOf` or a `type` array: a parameter's, an array's
+ * `items` or a `$defs` entry. Every subschema `childSchemas` reaches counts once, where it is
+ * written, not once per `$ref` to it. The API has further limits it doesn't publish, so a schema
+ * within these can still be refused.
+ *
+ * @param schemas The JSON schemas, sent as they are; only read.
+ */
+export function withinAnthropicGrammarLimits(schemas: readonly JsonObject[]): boolean {
+  let optional = 0;
+  let unions = 0;
+  const stack: [JsonValue, boolean][] = schemas.map((schema) => [schema, true]);
+  while (stack.length > 0) {
+    const [node, root] = stack.pop()!;
+    if (!isPlainObject(node)) continue;
+    if (!root && (Array.isArray(node["anyOf"]) || Array.isArray(node["type"]))) unions += 1;
+    const properties = node["properties"];
+    if (isPlainObject(properties)) {
+      const required = Array.isArray(node["required"]) ? node["required"] : [];
+      optional += Object.keys(properties).filter((key) => !required.includes(key)).length;
+    }
+    for (const child of childSchemas(node)) stack.push([child, false]);
+  }
+  return optional <= ANTHROPIC_MAX_OPTIONAL && unions <= ANTHROPIC_MAX_UNIONS;
 }
 
 /** The string formats Anthropic's structured output accepts. */

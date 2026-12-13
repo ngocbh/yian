@@ -156,7 +156,7 @@ import {
   unparsedText,
 } from "./results.ts";
 import { foldSteps, type SteerRender, steerMessages, steerValues } from "./messages.ts";
-import type { StructuredTarget } from "../../llm/structured.ts";
+import { keepsSentTools, type StructuredTarget } from "../../llm/structured.ts";
 import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, typeToSchema } from "./structured.ts";
 
 /**
@@ -241,10 +241,13 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     retry,
     steps,
   };
-  /** The structured call's checked value, or the honor of an interrupt that cut it. */
-  const structured = async (): Promise<Output | Interrupted> => {
+  /**
+   * The structured call's checked value, or the honor of an interrupt that cut it. `tools` are the
+   * tools the earlier requests sent.
+   */
+  const structured = async (tools: readonly ToolSpec[]): Promise<Output | Interrupted> => {
     try {
-      return new Output(await generateStructured(model, messages, ctx.outputType!, structuredOptions));
+      return new Output(await generateStructured(model, messages, ctx.outputType!, { ...structuredOptions, tools }));
     } catch (error) {
       if (error instanceof ReplyInterrupted) return honor(ctx, steps);
       throw error;
@@ -273,7 +276,7 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     // before it is honored, leaving the steers queued.
     if (interruptRequested(interrupt, steps)) return honor(ctx, steps);
     for (const values of steerReads(steps, ctx.steerInbox)) messages.push(...steerMessages(values, steerOptions));
-    return await structured();
+    return await structured([]);
   }
 
   const skills = new Map(ctx.skills.map((skill) => [skill.name, skill]));
@@ -302,7 +305,7 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   const digests = new RequestDigest();
   /** The answer: the structured call's value, or the last reply's visible text. */
   const answer = async (): Promise<Output | Interrupted> =>
-    schema !== null ? await structured() : new Output(reply!.text());
+    schema !== null ? await structured(bound) : new Output(reply!.text());
 
   while (true) {
     checkStopped(ctx);
@@ -505,12 +508,13 @@ function steerReads(steps: AgentSteps, inbox: SteerInbox | undefined): (readonly
  * Replies and tool results join the conversation in step order, as the live loop added them; a
  * `skipped` result is sent too. Steer steps add their messages where they were read; a steer step
  * without its values fails the check. Structured calls are rebuilt by
- * `rebuildStructuredRequests`. The steps are grouped as `foldSteps` groups them; steps of another
- * kind are skipped.
+ * `rebuildStructuredRequests`, with the chat requests' tools when chat calls came before them. The
+ * steps are grouped as `foldSteps` groups them; steps of another kind are skipped.
  *
  * @param steps The invocation's steps across its starts.
  * @param options `messages` are the system message and the prompt's messages; `tools` the specs
- *   every chat request carries, `null` when they can't be rebuilt (no chat request then matches);
+ *   every chat request carries, `null` when they can't be rebuilt (no chat request then matches,
+ *   nor a structured one after them on a model that keeps them, `keepsSentTools`);
  *   `structured` gives what the structured calls read their plan off (`structuredTarget`) and the
  *   output type, or `null` when it can't (no structured request then matches); `renderSteer` is the
  *   agent's steer render, which steer steps render through as the live loop did.
@@ -533,6 +537,8 @@ export async function rebuildStepRequests(
   let digestOk = true;
   const { exchanges, open } = foldSteps(steps);
   const turns = [...exchanges, open];
+  // Whether a chat call came before: the structured call then sent its tools.
+  let chatted = false;
   for (const [turn, exchange] of turns.entries()) {
     for (const { step } of exchange.steers) {
       let values: readonly unknown[];
@@ -550,19 +556,24 @@ export async function rebuildStepRequests(
       if (step["purpose"] !== "chat") {
         const rest = [...exchange.attempts.slice(at), ...turns.slice(turn + 1).flatMap((later) => later.attempts)];
         const structured = await options.structured();
-        if (structured === null) {
+        // A structured call after chat calls sent their tools on a model that keeps them, so it
+        // can't be rebuilt without them; an agent with only a structured call sent none.
+        if (structured === null || (chatted && options.tools === null && keepsSentTools(structured.target))) {
           for (const later of rest) requests.set(later.n - 1, { request: null, digestOk: false });
           return { requests, digestOk: false };
         }
+        const sent = chatted ? (options.tools ?? []) : [];
         const rebuilt = rebuildStructuredRequests(
           structured.target,
           messages,
           structured.typ,
+          sent,
           rest.map((later) => later.step),
         );
         rebuilt.requests.forEach((request, index) => requests.set(rest[index]!.n - 1, request));
         return { requests, digestOk: digestOk && rebuilt.digestOk };
       }
+      chatted = true;
       const request = options.tools === null ? null : new Request({ messages, tools: options.tools });
       const digest = request === null ? null : digests.digest(request);
       const matched = digest !== null && step["request_sha256"] === digest;

@@ -261,6 +261,17 @@ $ yian run extract.yaml --input text="Ada loved the new release."
   `llm_config:`: the schema then goes in the prompt as a JSON instruction.
 - When the conversation ends on the model's own reply, such as after tool calls, yian adds a user
   message asking for the final answer in the required format before the structured request.
+- On Claude Fable and Mythos 5.1 and 5.2, and Claude Opus, Sonnet and Haiku 5.5, an agent with
+  tools or skills keeps its tools in the structured request, with `tool_choice: none`, whether or
+  not the model called any. These models check the thinking sent back against the tools before it.
+  A request with other tools gets a 400 on Fable 5.2, Mythos 5.2 and Mythos 5.1; on the other four
+  it may get a 400, or the model reads thinking written for other tools.
+- That request asks for the answer with a JSON-schema format. It asks in the prompt instead when
+  the output holds a `dict`, `object` or `Any` anywhere, such as `list(Any)` or a record with a
+  `dict` field, or when the schema has more than 24 optional fields, or more than 16 union types
+  such as `Optional(str)` among its fields and list items. Anthropic's format refuses those.
+  Elsewhere on Anthropic with thinking, a schema past those limits goes as a tool that isn't
+  strict, as a `dict` does.
 - A `date` or `datetime` field tells the model the [form](/types/) yian accepts, such as
   `2026-10-14` or `2026-10-14T10:30:00Z`.
 - A reply that doesn't fit stays in the conversation, followed by a correction naming the
@@ -270,7 +281,8 @@ $ yian run extract.yaml --input text="Ada loved the new release."
 - An `int` takes a whole number the model writes as a float, such as `2.0`.
 - A `dict(str, V)` asks for an object with any keys, and checks each value as a `V`. Strict
   schema modes can't take it, as they can't take `object` or `Any`, so on Azure, OpenAI's
-  Responses API and Anthropic with thinking it goes as a tool that isn't strict.
+  Responses API and Anthropic with thinking it goes as a tool that isn't strict. On the Claude
+  models above, an agent with tools or skills asks for it in the prompt.
 - A record reply keeps only the fields its type declares, and drops any other field without a
   correction. A [union](/types/#unions) member is stricter: a field it, or a record inside it,
   doesn't declare gets a correction and another try.

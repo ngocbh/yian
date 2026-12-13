@@ -28,6 +28,11 @@ export interface ModelProfile {
   readonly schemaAsTool: boolean;
   /** Whether the route sends an image part to this model. */
   readonly imageInput: boolean;
+  /**
+   * Anthropic Messages: whether the model checks each thinking block sent back against the
+   * `system`, `tools` and messages before it (preserved thinking's prefix check).
+   */
+  readonly preservedThinking: boolean;
 }
 
 /** A model's profile when no row matches it. */
@@ -38,6 +43,7 @@ const DEFAULT_PROFILE: ModelProfile = Object.freeze({
   reasoningSplit: false,
   schemaAsTool: false,
   imageInput: false,
+  preservedThinking: false,
 });
 
 const ANTHROPIC = "anthropic_messages";
@@ -128,11 +134,33 @@ const ROWS: readonly Row[] = Object.freeze([
     ["claude-fable-5", "claude-mythos-5", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5-5"].map(prefix),
     { inPlaceSystem: true },
   ),
-  // Models the Messages API refuses a forced tool choice for.
+  // Models the Messages API refuses a forced tool choice for (Anthropic's "Define tools" page).
   ...rows(
     ANTHROPIC,
-    ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-mythos-5-1"].map(prefix),
+    [
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-fable-5-1",
+      "claude-mythos-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+    ].map(prefix),
     { namedToolChoice: false },
+  ),
+  // The models with preserved thinking, which run the prefix check on thinking sent back
+  // (Anthropic's "Prefix checks on thinking blocks" page).
+  ...rows(
+    ANTHROPIC,
+    [
+      "claude-fable-5-2",
+      "claude-mythos-5-2",
+      "claude-fable-5-1",
+      "claude-mythos-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+    ].map(prefix),
+    { preservedThinking: true },
   ),
   // Claude 3 and later take images (models.dev `modalities.input`). The flag is set only where the
   // route's adapter sends an image, and an unknown model stays without it, so a host refuses an

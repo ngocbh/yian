@@ -181,6 +181,8 @@ const ALLOWED: Record<string, string> = {
   "llm/executor.ts: MAX_RETRY_DELAY_SECONDS": "longest model retry backoff, as openai's",
   "llm/capabilities.ts: ROWS": "per-model API quirks, such as Anthropic's max_tokens per model, a provider contract",
   "llm/capabilities.ts: DEFAULT_PROFILE": "Anthropic's max_tokens for other models, a provider contract",
+  "llm/json_schema.ts: ANTHROPIC_MAX_OPTIONAL": "Anthropic's limit on a request's strict schemas, a provider contract",
+  "llm/json_schema.ts: ANTHROPIC_MAX_UNIONS": "Anthropic's limit on a request's strict schemas, a provider contract",
 };
 
 // Files whose int literals are all outside the scan's scope.

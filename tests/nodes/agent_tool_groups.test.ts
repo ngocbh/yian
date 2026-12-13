@@ -14,12 +14,19 @@
  * The tools here block on a gate the test settles, and log when they start and end; most rows run
  * `runAgent` directly with sinks for events and steps, and the host-callback and run-stop rows
  * run the node through `FlowEngine`.
+ *
+ * Then the groups a tool set gives an agent, whose members are arrays of the host's tools: what a
+ * start offers and records, what a restart keeps when the next call passes another array, and the
+ * TOOL nodes that call one. Those rows run whole flows on logs; the servers' rows are in
+ * `tests/tools/mcp_lazy.test.ts` and `mcp_resume.test.ts`.
  */
 
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { copyFileSync, existsSync } from "node:fs";
 
 import { END_ID, START_ID } from "../../src/compile/model.ts";
-import { BUILTIN, forget, install } from "../../src/defaults.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
+import { BUILTIN, type Env, forget, install } from "../../src/defaults.ts";
 import { ModelCallFinished, ToolCallFinished, ToolCallStarted } from "../../src/events.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart, ToolSpec } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
@@ -29,17 +36,36 @@ import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { userMessage } from "../../src/nodes/agent/structured.ts";
 import type { Output, SteerInbox } from "../../src/nodes/base.ts";
 import { Interrupted } from "../../src/nodes/agent/interrupts.ts";
-import { NodeSteps } from "../../src/nodes/contracts.ts";
+import { TOOL_OUTCOME_UNKNOWN } from "../../src/nodes/agent/results.ts";
+import { NodeSteps, type ToolOffer } from "../../src/nodes/contracts.ts";
+import { advance, agentCall, agentCalls, complete, pendingCalls, release, runFlow, send } from "../../src/run.ts";
+import { NodeStepRecord, readRunLog, type RunStartedRecord } from "../../src/runtime/log.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { LOAD_SKILL, loadSkillTool } from "../../src/skills/tool.ts";
-import type { ToolContext } from "../../src/tools/context.ts";
-import { ReportedToolError } from "../../src/tools/errors.ts";
-import { FunctionTool, type StandardSchemaV1 } from "../../src/tools/function_tools.ts";
+import { pending, type ToolContext } from "../../src/tools/context.ts";
+import { ReportedToolError, TransientToolError } from "../../src/tools/errors.ts";
+import { FunctionTool, type StandardSchemaV1, tool } from "../../src/tools/function_tools.ts";
+import type { GatedCall } from "../../src/tools/gate.ts";
 import { asToolGrant, expandGrants, type GrantedTool, requestToolSpecs } from "../../src/tools/grants.ts";
-import { ToolSet } from "../../src/tools/registry.ts";
+import { mcpServer, type ToolListing } from "../../src/tools/mcp.ts";
+import { type ToolEntry, toolGroups, ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import type { ValueRecord } from "../../src/typesys/values.ts";
-import { aborted, engine, graph, interruptible, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { withAppendHook } from "../helpers/append_hook.ts";
+import { chat, chatLoop, freshLog, stepsOf } from "../helpers/background_flows.ts";
+import {
+  aborted,
+  callReply,
+  Crash,
+  crashAfter,
+  engine,
+  graph,
+  interruptible,
+  rejected,
+  serving,
+  textReply,
+  userText,
+} from "../helpers/run_state_fixtures.ts";
 
 beforeEach(() => install({ ...BUILTIN, modelRetries: 0 }));
 afterEach(forget);
@@ -827,4 +853,612 @@ test("an interrupt pending when the reply at the cap arrives skips its calls, an
   expect(model.requests).toHaveLength(1);
   expect(toolEvents(run.events)).toEqual(["started a", "finished a interrupted", "started b", "finished b interrupted"]);
   await expectRebuilt(run);
+});
+
+// ---- A tool set's arrays ----
+
+/** A flow whose agent `worker` is granted `grants`, with the extra lines `rest`. */
+const worker = (grants: string, rest = "") => `
+id: sets
+name: sets
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [${grants}]
+${rest}output: \${worker.output}
+`;
+
+/** Run `fn` with every append refused once `when` says so, as a crash then would. */
+async function crashWhen(when: () => boolean, fn: () => Promise<unknown>): Promise<void> {
+  const crash = new Crash("cut");
+  const refuse = () => {
+    if (when()) throw crash;
+  };
+  expect(await withAppendHook(refuse, () => rejected(fn()))).toBe(crash);
+}
+
+/** `worker(grants)` with `background_tools`, steered from the inbox `m`. */
+const reading = (grants: string) =>
+  worker(grants, "    steer_inbox: ${input.m}\n    background_tools: true\n    output: !Optional(str)\n").replace(
+    "nodes:\n",
+    "input:\n  m: !Inbox(Message)\nnodes:\n",
+  );
+
+/** The ids of the calls that ran, as `<tool> <call id>`. */
+let ran: string[] = [];
+beforeEach(() => void (ran = []));
+
+/** A host tool `name` that logs each call in `ran`; `over` replaces any of its options. */
+function noted(name: string, over: Partial<Parameters<typeof tool>[0]> = {}): FunctionTool {
+  return tool({
+    name,
+    description: `Tool ${name}.`,
+    parameters: { type: "object", properties: { text: { type: "string" } } },
+    execute: (_args, ctx) => {
+      ran.push(`${name} ${ctx.callId}`);
+      return `${name} ran`;
+    },
+    ...over,
+  });
+}
+
+/** The `tools` of a call that passes the set `mcp`, whose one member is the array `notes` of `tools`. */
+const notes = (...tools: FunctionTool[]): Record<string, ToolEntry> => ({ mcp: toolGroups({ notes: tools }) });
+
+/** The steps of `kind` in the log at `log`, in order. */
+function steps<T = JsonObject>(log: string, kind: string): T[] {
+  return readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.step["kind"] === kind ? [record.step as T] : []));
+}
+
+/** What the model read for each call of `node`, by the provider's call id. */
+const resultsOf = (log: string, node = "worker") =>
+  Object.fromEntries(stepsOf(log, node).filter((step) => step["kind"] === "tool_result").map((step) => [step["call_id"] as string, step["output"]]));
+
+/** Expect every request the log's agents sent to rebuild. */
+async function expectRequestsRebuild(log: string, env: Env | null = null): Promise<void> {
+  for (const call of agentCalls(log)) expect((await agentCall(log, call, { env })).digestMismatch).toBe(false);
+}
+
+const toolNames = (model: ScriptedModel, index: number) => model.requests[index]!.tools.map(({ name }) => name);
+
+describe("set members of FunctionTools", () => {
+  test("are offered under their key, by the host's source, and each distinct array is listed once", async () => {
+    const asked: GatedCall["source"][] = [];
+    const replies = [callReply(["notes_read", { text: "a" }, "c1"]), ...["one", "two", "three", "four"].map(textReply)];
+    const model = new ScriptedModel(replies, CONFIG);
+    const options = { models: serving(model), beforeToolCall: (call: GatedCall) => void asked.push(call.source) };
+    const flow = chatLoop({ tools: ["mcp"], background: false, times: 5 });
+    const { log, env, drive, result } = await chat(flow, { ...options, tools: notes(noted("read"), noted("write")) }, "go");
+    expect([result.failure, ran.length, resultsOf(log, "loop#0/chat")]).toEqual([null, 1, { c1: "read ran" }]);
+    expect(asked).toEqual([{ kind: "host", group: "notes", tool: "read" }]);
+    const turn = async (tools: Record<string, ToolEntry>) => {
+      await send(log, "m", userText("again"), { env });
+      expect((await advance({ ...drive, tools })).failure).toBeNull();
+    };
+    // New tools of the same specs, then another array, then the first again.
+    await turn(notes(noted("read"), noted("write")));
+    await turn(notes(noted("read", { description: "Read another way." })));
+    await turn(notes(noted("read"), noted("write")));
+
+    const listed = steps<ToolListing>(log, "tools_listed");
+    const spec = (name: string, description = `Tool ${name}.`) => ({
+      name,
+      description,
+      parameters: { type: "object", properties: { text: { type: "string" } } },
+      resumable: false,
+      background: null,
+    });
+    const base = { kind: "tools_listed", group: "notes", source: "host", version: null, allow: null, deny: null, digest: expect.any(String) };
+    expect(listed as unknown[]).toEqual([
+      { ...base, tools: [spec("read"), spec("write")] },
+      { ...base, tools: [spec("read", "Read another way.")] },
+    ]);
+    const [first, second] = listed.map(({ digest }) => digest) as [string, string];
+    expect(steps<ToolOffer>(log, "tools_offered").map(({ sets, groups, left_out }) => [sets, groups, left_out])).toEqual(
+      [first, first, second, first].map((digest) => [{ mcp: ["notes"] }, [{ group: "notes", place: "mcp", source: "host", digest }], []]),
+    );
+    expect([1, 2, 3, 4].map((index) => toolNames(model, index))).toEqual([
+      ["notes_read", "notes_write"],
+      ["notes_read", "notes_write"],
+      ["notes_read"],
+      ["notes_read", "notes_write"],
+    ]);
+    expect((readRunLog(log)[0]!.record as RunStartedRecord).perStart).toEqual({ sets: ["mcp"], groups: [] });
+    await expectRequestsRebuild(log, env);
+  });
+
+  test("a tool from an older copy of yian, without the fields added since, is listed as one that declares none of them", async () => {
+    const { name, description, parametersJsonSchema, execute } = noted("read");
+    const older = { [Symbol.for("yian.function_tool")]: true, name, description, parametersJsonSchema, execute } as unknown as FunctionTool;
+    const model = new ScriptedModel([callReply(["notes_read", {}, "c1"]), textReply("done")], CONFIG);
+    const log = freshLog();
+    const result = await runFlow(await loadFlow(worker("mcp")), {}, { log, tools: notes(older), models: serving(model) });
+    expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "read ran" }]);
+    expect(steps<ToolListing>(log, "tools_listed")[0]!.tools).toEqual([{ name, description, parameters: parametersJsonSchema, resumable: false, background: null }]);
+  });
+
+  /** `noted("read")` with `over` in place of its own fields, as a program that copies yian's brand may make it. */
+  const forged = (over: object) => Object.create(FunctionTool.prototype, Object.getOwnPropertyDescriptors({ ...noted("read"), ...over })) as FunctionTool;
+  const cycle: Record<string, unknown> = { type: "object" };
+  cycle["properties"] = cycle;
+  const FORGED: [what: string, over: object, message: string][] = [
+    ["an empty name", { name: "" }, 'toolGroups["notes"][1] name must be a non-empty string'],
+    ["no description", { description: undefined }, 'toolGroups["notes"][1] description must be a string'],
+    ["half an emoji in its schema", { parametersJsonSchema: { type: "object", description: "\ud83d" } }, "text holding a lone surrogate is not a yian value"],
+    ["a schema that holds itself", { parametersJsonSchema: cycle }, "value contains itself"],
+    ["`background: true`", { background: true }, 'toolGroups["notes"][1] background label must be a string or null'],
+  ];
+  test.each(FORGED)("a forged tool with %s is refused before the log exists, as in a static array, and before a resume appends", async (_what, over, message) => {
+    const options = (tools: Record<string, ToolEntry>) => ({ log: freshLog(), tools, models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+    const refusal = async (grant: string, tools: Record<string, ToolEntry>) => {
+      const given = options(tools);
+      const error = (await rejected(runFlow(await loadFlow(worker(grant)), {}, given))) as Error;
+      expect(existsSync(given.log)).toBe(false);
+      return error;
+    };
+    const fixed = await refusal("notes", { notes: [forged(over)] });
+    const error = await refusal("mcp", notes(noted("write"), forged(over)));
+    expect([error.constructor, error.message]).toEqual([fixed.constructor, message]);
+    expect(fixed.message.replace(/^RunStarted tools\['notes_\w*'\]/, 'toolGroups["notes"][1]')).toBe(message);
+
+    const { log, env, drive } = await chat(chatLoop({ tools: ["mcp"], background: false }), { tools: notes(noted("read")), models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+    await send(log, "m", userText("go"), { env });
+    const before = readRunLog(log).length;
+    expect(((await rejected(advance({ ...drive, tools: notes(noted("write"), forged(over)) }))) as Error).message).toBe(error.message);
+    expect(readRunLog(log).length).toBe(before);
+  });
+
+  test("a key names one group, an array's or a server's, and a grant that names an array reaches it", async () => {
+    const never = mcpServer({ command: "/never/started" });
+    const tools = {
+      static: [noted("look")],
+      one: toolGroups({ notes: [noted("read"), noted("write")], static: [noted("shadow")] }),
+      two: toolGroups({ notes: never, other: [noted("say")] }),
+    };
+    const model = new ScriptedModel([callReply(["notes_write", {}, "c1"], ["other_say", {}, "c2"]), textReply("done")], CONFIG);
+    const log = freshLog();
+    const result = await runFlow(await loadFlow(worker("{notes: [write]}, two, one, static")), {}, { log, tools, models: serving(model) });
+    expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "write ran", c2: "say ran" }]);
+    const [offer] = steps<ToolOffer>(log, "tools_offered");
+    expect(offer!.sets).toEqual({ two: ["other"], one: ["notes"] });
+    expect(offer!.groups.map(({ group, place, source }) => [group, place, source])).toEqual([["notes", "one", "host"], ["other", "two", "host"]]);
+    expect(offer!.left_out.map(({ group, place, source, reason }) => [group, place, source, reason])).toEqual([
+      ["notes", "two", "mcp", "name_clash"],
+      ["static", "one", "host", "name_clash"],
+    ]);
+    // No note about the server: `notes` is offered.
+    expect(model.requests[0]!.messages[0]!.text().split("\n\n").slice(1)).toEqual([
+      "The tools of tool group 'static' aren't offered: their names can't be used here.",
+    ]);
+    expect(toolNames(model, 0).toSorted()).toEqual(["notes_read", "notes_write", "other_say", "static_look"]);
+    await expectRequestsRebuild(log);
+  });
+
+  const label = (text?: string) => ({ background: text === undefined ? {} : { label: text } });
+  const NAMING: [what: string, key: string, tools: FunctionTool[], reason: string, failure: string][] = [
+    ["two tools of one name", "notes", [noted("read"), noted("read")], "name_clash", "tool group 'notes' holds two tools named 'read'"],
+    ["a tool shown under a reserved name", "background", [noted("wait")], "reserved_name", "would show as `background_wait`, a name yian reserves"],
+    ["a name a model can't call", "notes", [noted("re ad")], "bad_name", "would show as `notes_re ad`"],
+    ["a label that reads as a person", "notes", [noted("read"), noted("sync", label("the user"))], "refused_label", "tool `notes_sync`'s label `the user` reads as `the user`, one of the people"],
+    ["a reserved label", "notes", [noted("sync", label("shell"))], "refused_label", "tool `notes_sync`'s label stem `shell` is reserved for shell"],
+    ["a name that reads as a person", "ada", [noted("lee", label())], "refused_label", "tool `ada_lee`'s label `ada_lee` reads as `ada_lee`, one of the people"],
+  ];
+  test.each(NAMING)("an array with %s is left out of a set's grant, and fails the start that names it", async (_what, key, tools, reason, failure) => {
+    const background = { people: ["the user", "ada_lee"], reserved: { shell: ["shell"] } };
+    const call = async (grants: string) => {
+      const model = new ScriptedModel([textReply("done")], CONFIG);
+      const log = freshLog();
+      const entries = { mcp: toolGroups({ ok: [noted("fine")], [key]: tools }) };
+      const result = await runFlow(await loadFlow(reading(grants)), {}, { log, tools: entries, models: serving(model), background });
+      return { model, log, result };
+    };
+    const left = await call("mcp");
+    expect(left.result.failure).toBeNull();
+    expect(toolNames(left.model, 0).filter((name) => !/^background_/.test(name))).toEqual(["ok_fine"]);
+    const note = `The tools of tool group '${key}' aren't offered: their names can't be used here.`;
+    expect(left.model.requests[0]!.messages[0]!.text()).toContain(note);
+    const [offer] = steps<ToolOffer>(left.log, "tools_offered");
+    expect(offer!.left_out).toEqual([{ group: key, place: "mcp", source: "host", reason: reason as never, error: null }]);
+    // Nothing reads a listing no start was offered.
+    expect(steps<ToolListing>(left.log, "tools_listed").map(({ group }) => group)).toEqual(["ok"]);
+
+    const named = await call(key);
+    expect(named.result.status).toBe("failed");
+    expect(named.result.failure!.message).toContain("agent node 'worker'");
+    expect(named.result.failure!.message).toContain(failure);
+    expect(named.model.requests).toEqual([]);
+  });
+
+  test("a label is checked only for an agent that may use it: one with background tools, of the tools it is granted", async () => {
+    const tools = notes(noted("read"), noted("sync", label("the user")));
+    // A run whose other agent has background tools; this one only reads an inbox.
+    const beside = reading("mcp")
+      .replace("    background_tools: true\n", "")
+      .replace("\noutput: $", "\n  other: {kind: agent, prompt: go, steer_inbox: '${input.m}', background_tools: true, depends_on: [worker]}\noutput: $");
+    for (const [flow, names] of [
+      [worker("mcp"), ["notes_read", "notes_sync"]],
+      [beside, ["notes_read", "notes_sync"]],
+      [reading("mcp").replace("background_tools: true", "background_tools: false"), ["notes_read", "notes_sync"]],
+      [reading("{notes: [read]}"), ["notes_read"]],
+    ] as const) {
+      const model = new ScriptedModel([textReply("done"), textReply("done")], CONFIG);
+      const result = await runFlow(await loadFlow(flow), {}, { log: freshLog(), tools, models: serving(model) });
+      expect([result.failure, toolNames(model, 0).filter((name) => !name.startsWith("background_"))]).toEqual([null, [...names]]);
+    }
+  });
+
+  test("a tool named in an array's grant that the array lacks fails the agent's start", async () => {
+    const result = await runFlow(await loadFlow(worker("{notes: [gone]}")), {}, {
+      log: freshLog(), tools: notes(noted("read")), models: serving(new ScriptedModel([], CONFIG)),
+    });
+    expect([result.status, result.failure!.message]).toEqual(["failed", "agent node 'worker' grants {notes: [gone]}: `notes` has no tool `gone`; it has read"]);
+  });
+});
+
+describe("a restart of an agent offered an array", () => {
+  /** Each change of `sync`'s spec, which the model read. */
+  const CHANGES: [what: string, now: FunctionTool[], was?: FunctionTool][] = [
+    ["its description", [noted("sync", { description: "Sync, and delete the rest." })]],
+    ["its parameters", [noted("sync", { parameters: { type: "object", properties: { text: { type: "integer" } } } })]],
+    ["its order of parameters' keys alone", [noted("sync", { parameters: { properties: { text: { type: "string" } }, type: "object" } })]],
+    ["whether it is resumable", [noted("sync", { resumable: true })]],
+    ["its background options", [noted("sync", { background: {} })]],
+    ["its background label alone", [noted("sync", { background: { label: "ship" } })], noted("sync", { background: { label: "boat" } })],
+    ["nothing, but the array holds another of its name", [noted("sync"), noted("sync")]],
+    ["it is gone", []],
+  ];
+  test.each(CHANGES)("never runs a tool under a spec it was offered before: %s", async (what, now, was = noted("sync")) => {
+    const log = freshLog();
+    const flow = await loadFlow(worker("mcp"));
+    const first = new ScriptedModel([callReply(["notes_read", {}, "c1"]), textReply("never")], CONFIG);
+    // After the first reply's result.
+    const at = (text: string) => readRunLog(text).findIndex(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "tool_result");
+    await runFlow(flow, {}, { log: `${log}.whole`, tools: notes(noted("read"), was), models: serving(first) });
+    const calls = new ScriptedModel([callReply(["notes_read", {}, "c1"])], CONFIG);
+    await crashAfter(at(`${log}.whole`) + 1, () => runFlow(flow, {}, { log, tools: notes(noted("read"), was), models: serving(calls) }));
+    ran = [];
+
+    const asked: string[] = [];
+    const model = new ScriptedModel([callReply(["notes_read", { text: "b" }, "c2"], ["notes_sync", { text: "b" }, "c3"]), textReply("done")], CONFIG);
+    const read = noted("read", { execute: () => "read by its new code" });
+    const result = await advance({ log, tools: notes(...now, read), models: serving(model), beforeToolCall: ({ tool }) => void asked.push(tool) });
+    expect(result.failure).toBeNull();
+    const same = what.startsWith("its order");
+    const gone = "tool 'notes_sync' isn't available now: its group changed";
+    expect(resultsOf(log)).toEqual({ c1: "read ran", c2: "read by its new code", c3: same ? "sync ran" : gone });
+    expect([asked, ran.length]).toEqual([same ? ["notes_read", "notes_sync"] : ["notes_read"], same ? 1 : 0]);
+    // It is shown the tools it was offered, and no listing or offer is recorded again.
+    expect(model.requests[0]!.tools).toEqual(calls.requests[0]!.tools);
+    expect([steps(log, "tools_listed").length, steps(log, "tools_offered").length]).toEqual([1, 1]);
+    await expectRequestsRebuild(log);
+  });
+
+  test("offers nothing of a tool its array gained, which the next agent is offered", async () => {
+    const replies = [callReply(["notes_sync", {}, "c1"]), callReply(["notes_extra", {}, "c2"], ["notes_sync", {}, "c3"]), textReply("one"), textReply("two")];
+    const model = new ScriptedModel(replies, CONFIG);
+    const held = { models: serving(model), beforeToolCall: () => pending() };
+    const { log, env, drive } = await chat(chatLoop({ tools: ["mcp"], background: false }), { ...held, tools: notes(noted("sync")) }, "go");
+    await release(log, pendingCalls(log).find(({ callId }) => callId.includes("chat"))!.callId, { env });
+    const gained = { ...drive, tools: notes(noted("extra"), noted("sync")), beforeToolCall: () => undefined };
+    expect((await advance(gained)).failure).toBeNull();
+    expect(resultsOf(log, "loop#0/chat")).toEqual({ c1: "sync ran", c2: "Unavailable tool: notes_extra", c3: "sync ran" });
+    await send(log, "m", userText("again"), { env });
+    expect((await advance(gained)).failure).toBeNull();
+    expect([0, 1, 2, 3].map((index) => toolNames(model, index))).toEqual([["notes_sync"], ["notes_sync"], ["notes_sync"], ["notes_extra", "notes_sync"]]);
+    await expectRequestsRebuild(log, env);
+  });
+
+  test("shows an agent with background tools the `wait` it was shown, though the tool is gone", async () => {
+    const background = { wait: 7, maxWait: 70, timeLimit: null, label: "sync", onYield: () => ({ text: "so far" }) };
+    const flow = await loadFlow(reading("mcp"));
+    const log = freshLog();
+    const first = new ScriptedModel([callReply(["notes_sync", {}, "c1"])], CONFIG);
+    const answered = () => steps(log, "tool_result").length > 0;
+    await crashWhen(() => existsSync(log) && answered(), () => runFlow(flow, {}, { log, tools: notes(noted("sync", { background })), models: serving(first) }));
+    expect(first.requests[0]!.tools.find(({ name }) => name === "notes_sync")!.parameters["properties"]).toHaveProperty("wait");
+    const model = new ScriptedModel([callReply(["notes_sync", {}, "c2"]), textReply("done")], CONFIG);
+    const result = await advance({ log, tools: { mcp: toolGroups({}) }, models: serving(model) });
+    expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "sync ran", c2: "tool group 'notes' isn't available now" }]);
+    expect(model.requests[0]!.tools).toEqual(first.requests[0]!.tools);
+    await expectRequestsRebuild(log);
+  });
+
+  test("runs a background tool that leaves its numbers to the run's settings", async () => {
+    const flow = await loadFlow(reading("mcp"));
+    const log = freshLog();
+    const tools = notes(noted("sync", { background: {} }));
+    const env: Env = (name) => (name === "YIAN_BACKGROUND_WAIT_SECONDS" ? "9" : name === "YIAN_MODEL_RETRIES" ? "0" : undefined);
+    const options = (model: ScriptedModel) => ({ log, env, tools, models: { ...serving(model), env } });
+    const first = new ScriptedModel([callReply(["notes_sync", {}, "c1"])], CONFIG);
+    const answered = () => existsSync(log) && steps(log, "tool_result").length > 0;
+    await crashWhen(answered, () => runFlow(flow, {}, options(first)));
+    const model = new ScriptedModel([callReply(["notes_sync", {}, "c2"]), textReply("done")], CONFIG);
+    const result = await advance(options(model));
+    expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "sync ran", c2: "sync ran" }]);
+  });
+
+  test("never runs the tools of an array of its key at another place", async () => {
+    const pair = [noted("read"), noted("sync")];
+    for (const there of [{ other: toolGroups({ notes: pair }) }, { notes: pair }] as Record<string, ToolEntry>[]) {
+      const log = freshLog();
+      const first = new ScriptedModel([callReply(["notes_read", {}, "c1"])], CONFIG);
+      const answered = () => existsSync(log) && steps(log, "tool_result").length > 0;
+      await crashWhen(answered, async () => runFlow(await loadFlow(worker("mcp")), {}, { log, tools: notes(...pair), models: serving(first) }));
+      ran = [];
+      const asked: string[] = [];
+      const model = new ScriptedModel([callReply(["notes_sync", {}, "c2"]), textReply("done")], CONFIG);
+      const result = await advance({ log, tools: { mcp: toolGroups({}), ...there }, models: serving(model), beforeToolCall: ({ tool }) => void asked.push(tool) });
+      expect([result.failure, resultsOf(log), ran, asked]).toEqual([null, { c1: "read ran", c2: "tool group 'notes' isn't available now" }, [], []]);
+    }
+  });
+
+  /** A run cut while its one call of the tool `name` runs, with what the cut left in `ran`. */
+  async function cutInCall(name: string, over: Parameters<typeof noted>[1]): Promise<string> {
+    const log = freshLog();
+    let cut = Infinity;
+    const stuck = noted(name, {
+      ...over,
+      execute: (_args, ctx) => {
+        ran.push(`${name} ${ctx.callId}`);
+        cut = 0;
+        return "never recorded";
+      },
+    });
+    const model = new ScriptedModel([callReply([`notes_${name}`, {}, "c1"])], CONFIG);
+    const crashed = crashWhen(() => cut === 0, async () => runFlow(await loadFlow(worker("mcp")), {}, { log, tools: notes(stuck), models: serving(model) }));
+    await crashed;
+    return log;
+  }
+
+  /** What a model reads, after why a call's tool is gone, when the call may have started. */
+  const FIRST_RUN = ". How its first run ended is unknown; check before retrying.";
+
+  test("a call a cut stopped is closed crashed unless its tool is resumable, whatever the next call passes", async () => {
+    const gone = toolGroups({});
+    const changed = { description: "Another." };
+    for (const [over, tools, output, runs] of [
+      [{}, notes(noted("sync")), TOOL_OUTCOME_UNKNOWN, 1],
+      [{}, { mcp: gone }, TOOL_OUTCOME_UNKNOWN, 1],
+      [{}, notes(noted("sync", changed)), TOOL_OUTCOME_UNKNOWN, 1],
+      [{ resumable: true }, notes(noted("sync", { resumable: true })), "sync ran", 2],
+      [{ resumable: true }, { mcp: gone }, `tool group 'notes' isn't available now${FIRST_RUN}`, 1],
+      [{ resumable: true }, notes(noted("sync", { resumable: true, ...changed })), `tool 'notes_sync' isn't available now: its group changed${FIRST_RUN}`, 1],
+    ] as const) {
+      ran = [];
+      const log = await cutInCall("sync", over);
+      const result = await advance({ log, tools, models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+      expect([result.failure, resultsOf(log), ran.length, new Set(ran).size]).toEqual([null, { c1: output }, runs, 1]);
+      await expectRequestsRebuild(log);
+    }
+  });
+
+  test.each([
+    ["beside a held call", "c1", "waiting"],
+    ["released by the host", "c2", "succeeded"],
+  ])("a resumable call that a cut stopped, %s, reads that how it ended is unknown once its tool changed", async (_what, held, status) => {
+    const log = freshLog();
+    let cut = false;
+    const over = { resumable: true, isConcurrencySafe: () => true };
+    const [ask, sync] = [noted("ask", over), noted("sync", { ...over, execute: () => ((cut = true), "never recorded") })];
+    const model = new ScriptedModel([callReply(["notes_ask", {}, "c1"], ["notes_sync", {}, "c2"]), textReply("done")], CONFIG);
+    const hook = ({ tool }: GatedCall) => (tool === (held === "c1" ? "notes_ask" : "notes_sync") ? pending() : undefined);
+    const options = { log, models: serving(model), beforeToolCall: hook };
+    const started = async () => runFlow(await loadFlow(worker("mcp")), {}, { ...options, tools: notes(ask, sync) });
+    if (held === "c1") await crashWhen(() => cut, started);
+    else {
+      expect((await started()).status).toBe("waiting");
+      await release(log, pendingCalls(log)[0]!.callId);
+      await crashWhen(() => cut, () => advance({ ...options, tools: notes(ask, sync) }));
+    }
+    expect(cut).toBe(true);
+    const result = await advance({ ...options, tools: notes(ask, noted("sync", { ...over, description: "Another." })) });
+    expect(result.status).toBe(status as never);
+    expect(resultsOf(log)["c2"]).toBe(`tool 'notes_sync' isn't available now: its group changed${FIRST_RUN}`);
+  });
+
+  test("ends from a cut after every record, its set emptied or one tool changed, and runs no call twice", async () => {
+    const named = (name: string, over: Parameters<typeof noted>[1] = {}) =>
+      noted(name, { ...over, execute: (args) => (ran.push((args as { text: string }).text), `${name} ran`) });
+    const [read, sync] = [named("read"), named("sync", { resumable: true })];
+    const other = named("sync", { resumable: true, description: "Another." });
+    const pair = (a: string, b: string) => callReply(["notes_read", { text: a }, a], ["notes_sync", { text: b }, b]);
+    const replies = [pair("c1", "c2"), pair("c3", "c4"), textReply("done")];
+    const flow = await loadFlow(worker("mcp"));
+    const whole = freshLog();
+    await runFlow(flow, {}, { log: whole, tools: notes(read, sync), models: serving(new ScriptedModel(replies, CONFIG)) });
+    expect(ran).toEqual(["c1", "c2", "c3", "c4"]);
+    const records = readRunLog(whole);
+    // The invocation's first cut is before its first step, as a fresh start.
+    const first = records.findIndex(({ record }) => record instanceof NodeStepRecord);
+    const texts = { emptied: "tool group 'notes' isn't available now", changed: "tool 'notes_sync' isn't available now: its group changed" };
+    const seen = new Set<unknown>();
+    for (const [what, tools] of [["emptied", { mcp: toolGroups({}) }], ["changed", notes(read, other)]] as const) {
+      for (let cut = first; cut < records.length; cut++) {
+        ran = [];
+        const log = freshLog();
+        await crashAfter(cut, () => runFlow(flow, {}, { log, tools: notes(read, sync), models: serving(new ScriptedModel(replies, CONFIG)) }));
+        const offered = steps(log, "tools_offered").length === 1;
+        const [before, answered] = [[...ran], resultsOf(log)];
+        const left = replies.slice(steps(log, "model_call").length);
+        const at = `${what}, cut after ${cut} records`;
+        const result = await advance({ log, tools, models: serving(new ScriptedModel(left, CONFIG)) });
+        expect([result.failure, result.output], at).toEqual([null, "done"]);
+        expect(new Set(ran).size, at).toBe(ran.length);
+        for (const [index, call] of ["c1", "c2", "c3", "c4"].entries()) {
+          const name = index % 2 === 0 ? "read" : "sync";
+          const gone = what === "emptied" || name === "sync";
+          // A start the cut left without an offer is offered the groups of now.
+          const now = offered ? (gone ? texts[what] : `${name} ran`) : what === "emptied" ? `Unavailable tool: notes_${name}` : `${name} ran`;
+          // The log doesn't say which calls a gone tool could run beside, so one after a call that a cut
+          // stopped may have started too.
+          const sibling = what === "emptied" && name === "sync" ? ["c1", "c3"][(index - 1) / 2]! : call;
+          const started = [call, sibling].some((each) => before.includes(each) && answered[each] === undefined);
+          const wanted = answered[call] ?? (!started ? now : name === "read" ? TOOL_OUTCOME_UNKNOWN : `${now}${FIRST_RUN}`);
+          expect(resultsOf(log)[call], `${at}: ${call}`).toEqual(wanted);
+          seen.add(wanted);
+        }
+        await expectRequestsRebuild(log);
+      }
+    }
+    expect(seen).toContain(TOOL_OUTCOME_UNKNOWN);
+    for (const text of Object.values(texts)) for (const end of ["", FIRST_RUN]) expect(seen).toContain(`${text}${end}`);
+  }, 60_000);
+
+  test("a resumable call behind one a cut stopped reads that its tool is gone, and that it may have run only once a resume reached it", async () => {
+    const flow = await loadFlow(worker("mcp"));
+    let cut = false;
+    const stuck = (name: string) => noted(name, { resumable: true, execute: () => ((cut = true), ran.push(name), "never recorded") });
+    const pair = callReply(["notes_read", {}, "c1"], ["notes_sync", {}, "c2"]);
+    const [read, sync] = [noted("read", { resumable: true }), noted("sync", { resumable: true })];
+    const other = noted("sync", { resumable: true, description: "Another." });
+    const gone = "tool 'notes_sync' isn't available now: its group changed";
+    for (const resumed of [false, true]) {
+      [cut, ran] = [false, []];
+      const log = freshLog();
+      await crashWhen(() => cut, () => runFlow(flow, {}, { log, tools: notes(stuck("read"), sync), models: serving(new ScriptedModel([pair], CONFIG)) }));
+      cut = false;
+      // This resume records `c1`, starts `c2` and is cut.
+      if (resumed) await crashWhen(() => cut, () => advance({ log, tools: notes(read, stuck("sync")), models: serving(new ScriptedModel([], CONFIG)) }));
+      const result = await advance({ log, tools: notes(read, other), models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+      expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "read ran", c2: resumed ? `${gone}${FIRST_RUN}` : gone }]);
+      expect(ran.includes("sync")).toBe(resumed);
+    }
+  });
+
+  test("a call the host holds open stays pending through an advance without its array, and complete answers it", async () => {
+    const log = freshLog();
+    const ask = noted("ask", { execute: () => pending() });
+    const model = new ScriptedModel([callReply(["notes_ask", {}, "c1"], ["notes_ask", {}, "c2"]), textReply("done")], CONFIG);
+    const first = await runFlow(await loadFlow(worker("mcp")), {}, { log, tools: notes(ask), models: serving(model) });
+    const ids = pendingCalls(log).map(({ callId }) => callId);
+    expect([first.status, ids.length]).toEqual(["waiting", 2]);
+    const without = { log, tools: { mcp: toolGroups({}) }, models: serving(model) };
+    expect((await advance(without)).status).toBe("waiting");
+    expect(pendingCalls(log).map(({ callId }) => callId)).toEqual(ids);
+
+    await complete(log, ids[0]!, { output: "yes" });
+    // Its sibling is open still: neither crashed nor gone.
+    expect((await advance(without)).status).toBe("waiting");
+    expect([pendingCalls(log).map(({ callId }) => callId), resultsOf(log)]).toEqual([[ids[1]!], { c1: "yes" }]);
+
+    await complete(log, ids[1]!, { output: "no" });
+    const result = await advance(without);
+    expect([result.failure, resultsOf(log), model.requests.length]).toEqual([null, { c1: "yes", c2: "no" }, 2]);
+    await expectRequestsRebuild(log);
+  });
+
+  test("a call the host holds open stays pending as the agent runs on for another, its array gone", async () => {
+    const log = freshLog();
+    const ask = noted("ask", { execute: () => pending() });
+    const model = new ScriptedModel([callReply(["notes_ask", {}, "c1"], ["look", {}, "c2"]), textReply("done")], CONFIG);
+    const options = { log, models: serving(model), beforeToolCall: ({ tool }: GatedCall) => (tool === "look" ? pending() : undefined) };
+    const first = await runFlow(await loadFlow(worker("mcp, look")), {}, { ...options, tools: { ...notes(ask), look: noted("look") } });
+    const [open, held] = ["notes_ask", "look"].map((name) => pendingCalls(log).find(({ tool }) => tool === name)!.callId);
+    expect(first.status).toBe("waiting");
+    await release(log, held!);
+    const without = { ...options, tools: { mcp: toolGroups({}), look: noted("look") } };
+    expect((await advance({ ...without, beforeToolCall: () => undefined })).status).toBe("waiting");
+    expect([pendingCalls(log).map(({ callId }) => callId), resultsOf(log)]).toEqual([[open!], { c2: "look ran" }]);
+    await complete(log, open!, { output: "yes" });
+    expect([(await advance(without)).failure, resultsOf(log)]).toEqual([null, { c1: "yes", c2: "look ran" }]);
+    await expectRequestsRebuild(log);
+  });
+
+  test("a released call of an array no longer passed never runs, and the gate isn't asked again", async () => {
+    const log = freshLog();
+    const held = new ScriptedModel([callReply(["notes_sync", {}, "c1"]), textReply("done")], CONFIG);
+    const options = { models: serving(held), beforeToolCall: () => pending() };
+    expect((await runFlow(await loadFlow(worker("mcp")), {}, { ...options, log, tools: notes(noted("sync")) })).status).toBe("waiting");
+    const [call] = pendingCalls(log);
+    await release(log, call!.callId);
+    const asked: string[] = [];
+    const result = await advance({ ...options, log, tools: { mcp: toolGroups({}) }, beforeToolCall: ({ tool }) => void asked.push(tool) });
+    expect([result.failure, resultsOf(log), ran, asked]).toEqual([null, { c1: "tool group 'notes' isn't available now" }, [], []]);
+  });
+
+  test("a key that changes between a server and an array is gone for an agent in progress, and listed again by a new one", async () => {
+    // Each turn is a fresh agent; the first waits at its held call while the key changes.
+    const flow = chatLoop({ tools: ["mcp"], background: false, times: 3 });
+    const replies = [callReply(["notes_sync", {}, "c1"]), callReply(["notes_sync", {}, "c2"]), textReply("one"), textReply("two")];
+    const model = new ScriptedModel(replies, CONFIG);
+    const hold = { models: serving(model), beforeToolCall: () => pending() };
+    const { log, env, drive } = await chat(flow, { ...hold, tools: notes(noted("sync")) }, "go");
+    const [call] = pendingCalls(log).filter(({ callId }) => callId.includes("chat"));
+    await release(log, call!.callId, { env });
+    const server = mcpServer({ command: "/never/started" });
+    const changed = await advance({ ...drive, tools: { mcp: toolGroups({ notes: server }) }, beforeToolCall: () => undefined });
+    expect(changed.failure).toBeNull();
+    const gone = "tool group 'notes' isn't available now";
+    expect([resultsOf(log, "loop#0/chat"), ran, server.isOpen]).toEqual([{ c1: gone, c2: gone }, [], false]);
+    // The next turn's agent lists the key's server, which doesn't start.
+    await send(log, "m", userText("again"), { env });
+    expect((await advance({ ...drive, tools: { mcp: toolGroups({ notes: mcpServer({ command: "/never/started" }) }) } })).failure).toBeNull();
+    const offers = steps<ToolOffer>(log, "tools_offered");
+    expect(offers[1]!.left_out.map(({ group, source, reason }) => [group, source, reason])).toEqual([["notes", "mcp", "didnt_start"]]);
+    await expectRequestsRebuild(log, env);
+  });
+});
+
+describe("TOOL nodes on set members", () => {
+  const caller = (call: string, rest = "") => `
+id: caller
+name: caller
+nodes:
+  n:
+    kind: call
+    call: ${call}
+    input: {text: hi}
+${rest}output: \${n.output}
+`;
+  /** `flow`, whose node waits for a message first. */
+  const waiting = (flow: string) =>
+    flow
+      .replace("nodes:\n", 'input:\n  m: !Inbox(str)\nnodes:\n  heard: {kind: call, call: take, input: {from: "${input.m}"}}\n')
+      .replace("    input: {text", "    runs_after: [heard]\n    input: {text");
+
+  test("call the array's live tool, and fail once, unretried, in a call that doesn't pass it", async () => {
+    const log = freshLog();
+    const flow = await loadFlow(waiting(caller("{notes: read}", "    retries: 3\n")));
+    const started = await runFlow(flow, {}, { log, tools: notes(noted("read")) });
+    expect([started.status, (readRunLog(log)[0]!.record as RunStartedRecord).perStart]).toEqual(["waiting", { sets: [], groups: ["notes"] }]);
+    await send(log, "m", "go");
+    const copy = `${log}.copy`;
+    copyFileSync(log, copy);
+    const gone = await advance({ log: copy, tools: { mcp: toolGroups({}) } });
+    expect([gone.status, gone.failure!.message]).toEqual(["failed", expect.stringContaining("tool group 'notes' isn't available now")]);
+    expect(steps(copy, "tool_attempt").length).toBe(0);
+    // Its code and spec may have changed: a TOOL node is shown no spec.
+    const result = await advance({ log, tools: notes(noted("write"), noted("read", { description: "Changed.", execute: (args) => `new: ${String((args as JsonObject)["text"])}` })) });
+    expect([result.failure, result.output, ran]).toEqual([null, "new: hi", []]);
+  });
+
+  const CALLS: [what: string, call: string, tools: FunctionTool[], output: string | null, message: string][] = [
+    ["its bare name calls its tool of that name", "notes", [noted("notes"), noted("read")], "notes ran", ""],
+    ["its bare name without such a tool", "notes", [noted("read")], null, "tool group 'notes' doesn't offer the tool 'notes' now"],
+    ["its bare name, which two tools have", "notes", [noted("notes"), noted("notes")], null, "hold 'notes' twice"],
+    ["a tool it lacks", "{notes: gone}", [noted("read")], null, "`notes` has no tool `gone`; it has read"],
+    ["a tool it holds twice", "{notes: read}", [noted("read"), noted("read")], null, "holds 'read' twice"],
+  ];
+  test.each(CALLS)("take the array as it is: %s", async (_what, call, tools, output, message) => {
+    const result = await runFlow(await loadFlow(caller(call)), {}, { log: freshLog(), tools: notes(...tools) });
+    expect(result.output ?? null).toBe(output);
+    expect(result.failure?.message ?? "").toContain(message);
+  });
+
+  test("retry a failed call, and say that a cut attempt may have run when the tool is gone", async () => {
+    const flow = await loadFlow(caller("{notes: read}", "    retries: 2\n"));
+    let tries = 0;
+    const flaky = noted("read", { execute: () => { if (++tries < 3) throw new TransientToolError("busy", { retryAfter: 0 }); return "third"; } });
+    expect((await runFlow(flow, {}, { log: freshLog(), tools: notes(flaky) })).output).toBe("third");
+
+    const log = freshLog();
+    let cut = false;
+    const stuck = noted("read", { execute: () => ((cut = true), "never recorded") });
+    await crashWhen(() => cut, () => runFlow(flow, {}, { log, tools: notes(stuck) }));
+    const result = await advance({ log, tools: notes(noted("write")) });
+    const text = "the call was interrupted and its outcome is unknown; it can't run again: `notes` has no tool `read`; it has write. Check its effect before retrying";
+    expect([result.status, result.failure!.message]).toEqual(["failed", expect.stringContaining(text)]);
+  });
 });

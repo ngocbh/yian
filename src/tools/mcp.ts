@@ -1736,26 +1736,33 @@ function keyedError(error: unknown, names: readonly string[], key: string): unkn
   return copy;
 }
 
-/** @internal An MCP server in a tool set (`toolGroups`) of a run's `tools`, as the run splits it off. */
-export interface MemberServer {
+/** @internal A group in a tool set (`toolGroups`) of a run's `tools`, as the run splits it off. */
+export interface MemberGroup {
   readonly key: string;
   /** The key of its set. */
   readonly place: string;
-  readonly server: McpServer;
+  /** Its MCP server, or its array of the host's tools. */
+  readonly group: McpServer | readonly FunctionTool[];
   /** Whether `key` names it in the call: no top-level entry and no earlier set's member has that key. */
   readonly holder: boolean;
-  /** Whether the host opened it: the run uses it as it is, and never claims, opens or closes it. */
+  /** Whether it is a server the host opened: the run uses it as it is, and never claims, opens or closes it. */
   readonly hostOpened: boolean;
 }
 
+/** @internal Where the tools of `group` come from, as its listing says. */
+export function sourceOfGroup(group: MemberGroup["group"]): ListingSource {
+  return isMcpServer(group) ? "mcp" : "host";
+}
+
 /**
- * @internal The MCP servers one segment of a run resolves at each agent's start: those a host
+ * @internal The groups one segment of a run resolves at each agent's start: the MCP servers a host
  * passed unopened, which the segment opens on first use under the run's token and closes when it
- * ends (`close`), and those in its tool sets, some of which the host opened; and the run's
- * listings, those its log holds and those the segment's agents record.
+ * ends (`close`), and the members of its tool sets, servers, some of which the host opened, and
+ * arrays of the host's tools; and the run's listings, those its log holds and those the segment's
+ * agents record.
  *
- * A key names one server in a call, its holder: a top-level entry, else the member of the first
- * set that has the key. Every method that takes a key means its holder, so a member that isn't one
+ * A key names one group in a call, its holder: a top-level entry, else the member of the first
+ * set that has the key. Every method that takes a key means its holder, so a server that isn't one
  * is never opened; the run claims it all the same (`claim`), so no other run is given any of these
  * servers until the segment ends.
  *
@@ -1765,12 +1772,12 @@ export interface MemberServer {
  * TOOL node's attempt, starts the server again.
  */
 export class RunServers {
-  /** The server each key names, with its place: `null` at the top level, else its set's key. */
-  readonly #holders: ReadonlyMap<string, { readonly server: McpServer; readonly place: string | null }>;
+  /** The group each key names, with its place: `null` at the top level, else its set's key. */
+  readonly #holders: ReadonlyMap<string, { readonly group: MemberGroup["group"]; readonly place: string | null }>;
   /** Every server passed unopened, a key's holder or not. */
   readonly #unopened: readonly { readonly key: string; readonly place: string | null; readonly server: McpServer }[];
-  readonly #members: readonly MemberServer[];
-  /** The members the host opened. */
+  readonly #members: readonly MemberGroup[];
+  /** The members' servers the host opened. */
   readonly #hostOpened: ReadonlySet<McpServer>;
   readonly #token: string;
   #listings: RunListings;
@@ -1787,20 +1794,21 @@ export class RunServers {
    * @param servers The unopened top-level servers by `tools` key, each its key's holder.
    * @param token The run's ownership token, which `openForRun` takes.
    * @param listings The listings the run recorded.
-   * @param members The servers in the call's tool sets, in `tools` order.
+   * @param members The groups in the call's tool sets, in `tools` order.
    */
   constructor(
     servers: Iterable<readonly [string, McpServer]>,
     token: string,
     listings: RunListings = NO_LISTINGS,
-    members: readonly MemberServer[] = [],
+    members: readonly MemberGroup[] = [],
   ) {
     const top = [...servers].map(([key, server]) => ({ key, place: null, server }));
-    const held = [...top, ...members.filter(({ holder }) => holder)];
-    this.#holders = new Map(held.map(({ key, place, server }) => [key, { place, server }]));
-    this.#unopened = [...top, ...members.filter(({ hostOpened }) => !hostOpened)];
+    const inSets = members.flatMap(({ key, place, group, hostOpened }) => (isMcpServer(group) ? [{ key, place, server: group, hostOpened }] : []));
+    const held = [...top.map(({ key, server }) => ({ key, place: null, group: server })), ...members.filter(({ holder }) => holder)];
+    this.#holders = new Map(held.map(({ key, place, group }) => [key, { place, group }]));
+    this.#unopened = [...top, ...inSets.filter(({ hostOpened }) => !hostOpened)];
     this.#members = members;
-    this.#hostOpened = new Set(members.filter(({ hostOpened }) => hostOpened).map(({ server }) => server));
+    this.#hostOpened = new Set(inSets.filter(({ hostOpened }) => hostOpened).map(({ server }) => server));
     this.#token = token;
     this.#listings = listings;
   }
@@ -1828,30 +1836,49 @@ export class RunServers {
   }
 
   /**
-   * Where the server `key` names sits in the call's `tools`: `null` for a top-level entry, else its
-   * set's key; `undefined` when `key` names none of these servers, as when a tool or an array
+   * Where the group `key` names sits in the call's `tools`: `null` for a top-level entry, else its
+   * set's key; `undefined` when `key` names none of these groups, as when a top-level tool or array
    * holds it.
    */
   place(key: string): string | null | undefined {
     return this.#holders.get(key)?.place;
   }
 
-  /** The keys that name one of these servers, the top-level ones first, in `tools` order. */
+  /** Where the tools of the group `key` names come from; `null` when it names none of these groups. */
+  source(key: string): ListingSource | null {
+    const held = this.#holders.get(key);
+    return held === undefined ? null : sourceOfGroup(held.group);
+  }
+
+  /** The tools of the array `key` names, as this call passes them; none when it names no array. */
+  hostTools(key: string): readonly FunctionTool[] {
+    const group = this.#holders.get(key)?.group;
+    return group === undefined || isMcpServer(group) ? [] : group;
+  }
+
+  /** The MCP server `key` names, or `undefined`. */
+  #server(key: string): McpServer | undefined {
+    const group = this.#holders.get(key)?.group;
+    return isMcpServer(group) ? group : undefined;
+  }
+
+  /** The keys that name one of these groups, the top-level ones first, in `tools` order. */
   get keys(): readonly string[] {
     return [...this.#holders.keys()];
   }
 
-  /** The keys in the tool set `set`, in its order. Each names its server there when that is its `place`. */
-  members(set: string): readonly string[] {
-    return this.#members.filter(({ place }) => place === set).map(({ key }) => key);
+  /** The groups in the tool set `set`, in its order. */
+  members(set: string): readonly MemberGroup[] {
+    return this.#members.filter(({ place }) => place === set);
   }
 
   /**
    * The listing the run recorded of the server under `key` under the server's version and filter,
-   * which an agent's start takes without opening it; `null` before one.
+   * which an agent's start takes without opening it; `null` before one, and for an array, which a
+   * start reads.
    */
   listing(key: string): { readonly digest: string; readonly tools: readonly RecordedTool[] } | null {
-    if (!this.#holders.has(key)) return null;
+    if (this.#server(key) === undefined) return null;
     const { group, version, allow, deny } = this.reuseKey(key);
     const reuse = reuseId(group, version, { allow, deny });
     if (!Object.hasOwn(this.#listings.reuse, reuse)) return null;
@@ -1859,12 +1886,15 @@ export class RunServers {
     return { digest, tools: this.listed(key, "mcp", digest)! };
   }
 
-  /** The key the server under `key` reuses a listing under: `key`, the server's version and its filter. */
+  /**
+   * The key the server under `key` reuses a listing under: `key`, the server's version and its
+   * filter, which an array has none of.
+   */
   reuseKey(key: string): Pick<ToolListing, "group" | "version" | "allow" | "deny"> {
-    const { server } = this.#holders.get(key)!;
-    // `??`: a server from an older copy of yian has no version or filter.
-    const { allow, deny } = server.toolFilter ?? { allow: null, deny: null };
-    return { group: key, version: server.version ?? null, allow, deny };
+    const server = this.#server(key);
+    // `??`: nor does a server from an older copy of yian.
+    const { allow, deny } = server?.toolFilter ?? { allow: null, deny: null };
+    return { group: key, version: server?.version ?? null, allow, deny };
   }
 
   /** Whether the filter of the server under `key` keeps the tool `name`. */
@@ -1927,7 +1957,7 @@ export class RunServers {
    * @throws The signal's reason once it aborts.
    */
   open(key: string, signal?: AbortSignal, options: { remember?: boolean } = {}): Promise<McpServer> {
-    const server = this.#holders.get(key)?.server;
+    const server = this.#server(key);
     if (server === undefined) return Promise.reject(notHeldError(key));
     if (this.#opened.has(server) || this.#hostOpened.has(server)) return Promise.resolve(server);
     const remember = options.remember === true;
@@ -1956,7 +1986,7 @@ export class RunServers {
    * returned as is.
    */
   keyed(key: string, error: unknown): unknown {
-    const server = this.#holders.get(key)?.server;
+    const server = this.#server(key);
     if (server === undefined) return error;
     const name = `MCP server '${server.label}'`;
     return keyedError(error, [name, server.scrubbedText(name)], key);
@@ -1996,9 +2026,10 @@ export class RunServers {
     options: { place?: string | null; signal?: AbortSignal; hostFault?: (error: unknown) => unknown } = {},
   ): FunctionTool[] {
     const { place = this.place(key), signal, hostFault = (error: unknown) => error } = options;
-    const held = this.#holders.has(key) && this.place(key) === place;
+    const holder = this.place(key) === place ? this.#server(key) : undefined;
+    const held = holder !== undefined;
     // `??`: a server from an older copy of yian has no `concurrencySafe`.
-    const safe = (held ? this.#holders.get(key)!.server.concurrencySafe : null) ?? false;
+    const safe = holder?.concurrencySafe ?? false;
     return specs.map(({ name, description, parameters }) => {
       const marked = safe === true || (safe !== false && safe.includes(name));
       return new FunctionTool({
@@ -2019,7 +2050,7 @@ export class RunServers {
             // server its host closed has none.
             const listed = server.tools.find((tool) => tool.name === name);
             if (listed === undefined) {
-              throw new McpToolError(notOfferedText(key, name));
+              throw new McpToolError(notOfferedText("mcp", key, name));
             }
             return await listed.execute(args, ctx);
           } catch (error) {
@@ -2045,9 +2076,14 @@ function notHeldError(key: string): RangeError {
   return new YianRangeError(`no MCP server ${reprText(key)} opens on first use`);
 }
 
-/** The text of a refused call of the tool `name`, which the server under `key` doesn't offer now. */
-export function notOfferedText(key: string, name: string): string {
-  return `MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`;
+/** How a text a model reads names the group `key`: by its key, never a server's label; `null` for one never listed. */
+export function groupText(source: ListingSource | null, key: string): string {
+  return `${source === "mcp" ? "MCP server" : "tool group"} ${reprText(key)}`;
+}
+
+/** The text of a refused call of the tool `name`, which the group `key` doesn't offer now. */
+export function notOfferedText(source: ListingSource | null, key: string, name: string): string {
+  return `${groupText(source, key)} doesn't offer the tool ${reprText(name)} now`;
 }
 
 /**

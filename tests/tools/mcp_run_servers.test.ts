@@ -24,12 +24,12 @@ import {
   McpToolError,
   canonicalListing,
   listingDigest,
-  type MemberServer,
+  type MemberGroup,
   NO_LISTINGS,
   RunServers,
   withListing,
 } from "../../src/tools/mcp.ts";
-import type { RecordedTool } from "../../src/tools/function_tools.ts";
+import { FunctionTool, type RecordedTool } from "../../src/tools/function_tools.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import { expectClosed, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 
@@ -382,8 +382,8 @@ test(
 );
 
 /** A member of the set `place` under `key`, its key's holder and not the host's, unless `rest` says otherwise. */
-function member(place: string, key: string, server: McpServer, rest: Partial<MemberServer> = {}): MemberServer {
-  return { key, place, server, holder: true, hostOpened: false, ...rest };
+function member(place: string, key: string, group: MemberGroup["group"], rest: Partial<MemberGroup> = {}): MemberGroup {
+  return { key, place, group, holder: true, hostOpened: false, ...rest };
 }
 
 test(
@@ -459,6 +459,26 @@ test(
   },
   SLOW,
 );
+
+test("an array in a set holds its key as a server does, and is never claimed, opened or listed as one", async () => {
+  const read = new FunctionTool({ name: "read", description: "Read.", parametersJsonSchema: { type: "object" }, execute: () => "" });
+  const hidden = mcpServer({ command: "/never/started" });
+  const members = [member("mcp", "notes", [read]), member("other", "notes", hidden, { holder: false })];
+  const servers = new RunServers([], "run-test", NO_LISTINGS, members);
+  expect([servers.keys, servers.place("notes"), servers.source("notes"), servers.source("none")]).toEqual([["notes"], "mcp", "host", null]);
+  expect([servers.hostTools("notes"), servers.hostTools("none")]).toEqual([[read], []]);
+  expect([servers.members("mcp"), servers.members("other")]).toEqual([[members[0]!], [members[1]!]]);
+  expect([servers.listing("notes"), servers.reuseKey("notes")]).toEqual([null, { group: "notes", version: null, allow: null, deny: null }]);
+  // The server its key doesn't name is claimed all the same, and never opens.
+  expect(servers.claim()).toBeNull();
+  expect(hidden.claimForRun("another-run")).toBe("given");
+  for (const use of [servers.open("notes"), servers.list("notes")]) {
+    expect((await rejection(use)).message).toBe("no MCP server 'notes' opens on first use");
+  }
+  const error = new Error("as it is");
+  expect(servers.keyed("notes", error)).toBe(error);
+  await servers.close();
+});
 
 test("stand-ins for a place their key's holder isn't at never reach it", async () => {
   const server = mcpServer({ command: "/never/started", concurrencySafe: true });

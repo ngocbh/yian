@@ -1,11 +1,12 @@
 /**
- * The tool groups an AGENT binds when it starts: the MCP servers its grants name, or reach through a
- * tool set they name, that its run opens on first use or holds in a set (`RunServers`). One key names
- * one group, so a set's member under a name another entry of the call or the agent's grants use is
- * left out (`perStartGroups`). A fresh invocation takes each one's listing
- * the run recorded under the server's version and filter, or lists it now; a server that doesn't
- * start is left out, and a line of the system prompt says so. An invocation in progress keeps its
- * offer, and a call of a tool that is gone is refused.
+ * The tool groups an AGENT binds when it starts (`RunServers`): the MCP servers its run opens on
+ * first use that its grants name, and the tool sets' members, servers and arrays of the host's
+ * tools, that they name or reach through a set. One key names one group, so a set's member under a
+ * name another entry of the call or the agent's grants use is left out (`perStartGroups`). A fresh
+ * invocation takes an array's tools as they are, and a server's listing the run recorded under its
+ * version and filter, or lists it now; a server that doesn't start is left out, and a line of the
+ * system prompt says so. An invocation in progress keeps its offer, and a call of a tool that is
+ * gone, or that an array holds changed, is refused (`offeredGroups`).
  *
  * Two steps record this (`TOOLS_LISTED_STEP`, `TOOLS_OFFERED_STEP`). `tools_listed` holds one
  * listing, the first time the run takes it; the reducer keeps every listing for the rest of the
@@ -13,15 +14,35 @@
  * one left out with why, for the host: the model reads only yian's note. A later start of the
  * invocation, and a rebuilt request, read the offer back.
  *
- * Knows about: diagnostics, nodes/base, nodes/contracts, tools (the run's servers, their listings,
- * grants, sources and reserved names) and typesys.
+ * Knows about: defaults, diagnostics, nodes/base, nodes/contracts, tools (the run's groups, their
+ * listings, grants, sources, reserved names and background labels) and typesys.
  */
 
+import { current, type Defaults } from "../../defaults.ts";
 import { reprText } from "../../diagnostics.ts";
-import type { FunctionTool, RecordedTool } from "../../tools/function_tools.ts";
+import { type BackgroundLabels, toolLabelRefusal } from "../../tools/background.ts";
+import { FunctionTool, type RecordedTool, recordedTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
-import { asToolGrant, expandGrants, grantName, isCallableName, nodeScopeKey, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
-import { canonicalListing, McpSdkMissingError, notOfferedText, type ToolListing } from "../../tools/mcp.ts";
+import {
+  asToolGrant,
+  expandGrants,
+  grantName,
+  isCallableName,
+  nodeScopeKey,
+  type SourcedNodeScope,
+  type ToolGrant,
+  visibleToolName,
+} from "../../tools/grants.ts";
+import {
+  canonicalListing,
+  groupText,
+  listingDigest,
+  type ListingSource,
+  McpSdkMissingError,
+  notOfferedText,
+  sourceOfGroup,
+  type ToolListing,
+} from "../../tools/mcp.ts";
 import { reservedShownError, type ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import type { ValueRecord } from "../../typesys/values.ts";
@@ -56,8 +77,10 @@ export interface BoundGroups {
 /** A group an agent's grants reach that the run resolves at each agent start, as a fresh start finds it. */
 interface PerStartGroup {
   readonly key: string;
-  /** Where its server sits in the call's `tools`: `null` at the top level, else its set's key. */
+  /** Where it sits in the call's `tools`: `null` at the top level, else its set's key. */
   readonly place: string | null;
+  /** Where its tools come from; for one the call doesn't pass, as the run last listed it, `null` when it never did. */
+  readonly source: ListingSource | null;
   /** Whether a grant names the group itself, not only a tool set that holds it. */
   readonly direct: boolean;
   /** The grants the loop expands for it: those that name it, and its own name for a set that holds it. */
@@ -88,19 +111,19 @@ function perStartGroups(
     const key = grantName(grant);
     const now = tools.perStart(key, grant.kind === "name");
     if (now === null) continue;
-    const left = now === "passed" ? null : "not_passed";
-    if (!direct.has(key)) direct.set(key, { key, place: servers.place(key) ?? null, direct: true, grants: [], left });
+    const [source, left] = now === "passed" ? [servers.source(key), null] : [servers.listedSource(key), "not_passed" as const];
+    if (!direct.has(key)) direct.set(key, { key, place: servers.place(key) ?? null, source, direct: true, grants: [], left });
     direct.get(key)!.grants.push(grant);
   }
   const sets = host.map(grantName).filter((name) => tools.isSet(name));
   const used = new Set([...own, ...host.map(grantName)]);
   const members: PerStartGroup[] = [];
   for (const set of sets) {
-    for (const key of servers.members(set)) {
-      const holder = servers.place(key) === set;
+    for (const { key, group, holder } of servers.members(set)) {
       const named = holder ? direct.get(key) : undefined;
+      const left = holder && !used.has(key) ? null : "name_clash";
       if (named !== undefined) named.grants.push(asToolGrant(key));
-      else members.push({ key, place: set, direct: false, grants: [asToolGrant(key)], left: holder && !used.has(key) ? null : "name_clash" });
+      else members.push({ key, place: set, source: sourceOfGroup(group), direct: false, grants: [asToolGrant(key)], left });
     }
   }
   const others = grants.filter((grant) => !direct.has(grantName(grant)) && !sets.includes(grantName(grant)));
@@ -145,8 +168,7 @@ export function offerNotes(
   { groups, leftOut }: Pick<BoundGroups, "leftOut"> & { readonly groups: { has(key: string): boolean } },
 ): string {
   const notes = leftOut.filter(({ group }) => !groups.has(group)).map(({ group, source, reason }) => {
-    const what = source === "mcp" ? `MCP server ${reprText(group)}` : `tool group ${reprText(group)}`;
-    return `The tools of ${what} aren't offered: ${NOTES[reason]}.`;
+    return `The tools of ${groupText(source, group)} aren't offered: ${NOTES[reason]}.`;
   });
   return [prompt, ...notes].join("\n\n");
 }
@@ -186,16 +208,112 @@ function checkSplitGrants(
   }
 }
 
+/** The groups a start binds, as they are added; `offer`'s sets and the groups it left out to begin with. */
+function newBinding(offer: ToolOffer | null) {
+  return {
+    groups: new Map<string, readonly FunctionTool[]>(),
+    sources: new Map<string, ToolSource>(),
+    sets: new Map<string, readonly string[]>(Object.entries(offer?.sets ?? {})),
+    unavailable: new Map<string, string>(),
+    leftOut: [...(offer?.left_out ?? [])],
+    unlisted: new Set<string>(),
+  } satisfies BoundGroups;
+}
+
+/** Add the group `key` of `source` to `bound`, with `own`, its tools. */
+function addGroup(bound: ReturnType<typeof newBinding>, key: string, source: ListingSource, own: readonly FunctionTool[]): void {
+  bound.groups.set(key, own);
+  for (const { name } of own) {
+    const from: ToolSource = source === "mcp" ? { kind: "mcp", server: key, tool: name } : { kind: "host", group: key, tool: name };
+    bound.sources.set(nodeScopeKey(key, name), from);
+  }
+}
+
+/** A missing SDK found by a call's open is the host's setup, which rejects the run. */
+const hostFault = (error: unknown) => (error instanceof McpSdkMissingError ? new CapabilityFault(error) : error);
+
+/** `own`, a node's scope, with the groups `bound` holds. */
+export function withBoundGroups(own: SourcedNodeScope<FunctionTool>, bound: BoundGroups): SourcedNodeScope<FunctionTool> {
+  return {
+    ...own,
+    groups: new Map([...own.groups, ...bound.groups]),
+    sources: new Map([...own.sources, ...bound.sources]),
+    unavailable: bound.unavailable,
+  };
+}
+
 /**
- * Bind the groups `grants` reach of the run's servers, top-level or in a tool set, and return their
- * tools. An invocation in progress keeps its recorded offer, and nothing opens: a tool of a server
- * the call doesn't pass, or passes at another place or with a filter that drops it, is offered as
- * before, but `unavailable`. A fresh one takes, for each server (`perStartGroups`), the listing the
- * run recorded under the server's version and filter, or else opens the server now, together with the
- * others, and records its listing (`tools_listed`), or, when it doesn't start, leaves it out (naming
- * it by its key), as it does one the call doesn't pass, and a set's member whose key or tools' names
- * the agent can't be shown; then records its offer (`tools_offered`), unless it names no server and
- * no set. A server whose open failed earlier in the segment isn't started again: the start reads
+ * Return the groups a recorded `offer` names, with the tools of their recorded listings, as this
+ * call of the run passes them; nothing opens. An array's tool is the live one while the array holds
+ * one tool of its name, of the recorded spec. Every other tool this call can't reach is a stand-in
+ * of the recorded spec, `unavailable`: one of a group the call doesn't pass, or passes at another
+ * place or as the other kind, one a server's filter drops, and one its array holds changed, twice
+ * or no longer.
+ *
+ * @param tools The run's tool set, bound to the run.
+ * @param defaults The run's settings, which an array's recorded tools resolved theirs against.
+ */
+export function offeredGroups(offer: ToolOffer, tools: ToolSet, defaults: Defaults): BoundGroups {
+  const bound = newBinding(offer);
+  const servers = tools.servers!;
+  for (const { group, place, source, digest } of offer.groups) {
+    // The reducer refuses an offer that names no listing.
+    const specs = servers.listed(group, source, digest)!;
+    // A group of that name at another place, as a top-level server now in a set, isn't the one offered.
+    const passed = servers.place(group) === place && servers.source(group) === source;
+    const lose = (name: string, why: string) =>
+      bound.unavailable.set(nodeScopeKey(group, name), passed ? why : `${groupText(source, group)} isn't available now`);
+    if (source === "mcp") {
+      addGroup(bound, group, source, servers.tools(group, specs, { place, signal: tools.signal, hostFault }));
+      for (const { name } of specs) if (!passed || !servers.keeps(group, name)) lose(name, notOfferedText(source, group, name));
+      continue;
+    }
+    const live = passed ? servers.hostTools(group) : [];
+    const own = specs.map((spec) => {
+      const [now, ...others] = live.filter(({ name }) => name === spec.name);
+      if (now !== undefined && others.length === 0 && listingDigest([recordedTool(now, defaults)]) === listingDigest([spec])) return now;
+      lose(spec.name, `tool ${reprText(visibleToolName(group, spec.name))} isn't available now: its group changed`);
+      return goneTool(spec);
+    });
+    addGroup(bound, group, source, own);
+  }
+  return bound;
+}
+
+/** A stand-in for the array's tool `spec` records, which this call doesn't pass: the model is shown it as before. */
+function goneTool({ name, description, parameters, resumable, background }: RecordedTool): FunctionTool {
+  return new FunctionTool({
+    name,
+    description,
+    parametersJsonSchema: parameters,
+    resumable,
+    background:
+      background === null
+        ? null
+        : {
+            wait: background.wait_s,
+            maxWait: background.max_wait_s,
+            timeLimit: background.time_limit_s,
+            label: background.label,
+            onYield: background.on_yield ? () => ({}) : null,
+          },
+    // The agent's loop refuses a call of it before it gets here.
+    execute: () => {
+      throw new YianRangeError(`tool ${reprText(name)} isn't available now`);
+    },
+  });
+}
+
+/**
+ * Bind the groups `grants` reach that the run resolves at each agent start, its unopened servers
+ * and its tool sets' members, and return their tools. An invocation in progress keeps its recorded
+ * offer (`offeredGroups`). A fresh one takes each group's listing (`perStartGroups`): an array's
+ * tools as this call passes them; or, for a server, the listing the run recorded under its version
+ * and filter, or else the one it gives now, opened together with the others. A server that doesn't
+ * start is left out (naming it by its key), as are a group the call doesn't pass and a set's member
+ * whose key, tools' names or labels the agent can't be shown. The start records each listing the
+ * run doesn't hold (`tools_listed`), then its offer (`tools_offered`), unless it names no such group
+ * and no set. A server whose open failed earlier in the segment isn't started again: the start reads
  * that failure. A host interrupt ends the wait: the servers not listed yet are left unlisted, and
  * nothing more is recorded.
  *
@@ -207,73 +325,46 @@ function checkSplitGrants(
  * @param options.own The names the agent's grants give its own tools (memories, flows, libraries,
  *   tool modules), which come before any group of the run.
  * @param options.interrupt The agent's steer inbox's interrupt, when it reads one.
- * @throws RangeError naming the agent when a tool of a server its grants name would show under a name
- *   yian reserves, or as `checkSplitGrants` throws.
- * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed, or
- *   carrying a RangeError when the invocation was offered an array of the host's tools, which only
- *   a later version binds.
+ * @param options.labels Whom the agent's background calls may not sign as; absent for an agent that
+ *   runs every call to its end.
+ * @throws RangeError naming the agent as `checkShownNames` and `checkNamedTools` throw for a group
+ *   its grants name, and as `checkSplitGrants` throws.
+ * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed.
  * @throws The run's stop reason once it stops; what `steps.record` throws.
  */
 export async function bindToolGroups(
   grants: readonly ToolGrant[],
   tools: ToolSet,
   steps: NodeSteps | undefined,
-  options: { nodeId: string; own?: ReadonlySet<string>; interrupt?: AbortSignal | undefined },
+  options: {
+    nodeId: string;
+    own?: ReadonlySet<string>;
+    interrupt?: AbortSignal | undefined;
+    labels?: BackgroundLabels | undefined;
+  },
 ): Promise<BoundGroups> {
-  const groups = new Map<string, readonly FunctionTool[]>();
-  const sources = new Map<string, ToolSource>();
-  const unavailable = new Map<string, string>();
-  const unlisted = new Set<string>();
   const { servers, signal } = tools;
+  const { nodeId, labels } = options;
   const offer = recordedOffer(steps?.prior ?? []);
-  const sets = new Map(Object.entries(offer?.sets ?? {}));
-  const leftOut: LeftOutGroup[] = [...(offer?.left_out ?? [])];
-  const bound = { groups, sources, sets, unavailable, leftOut, unlisted };
-  // A missing SDK found by a call's open is the host's setup, which rejects the run.
-  const hostFault = (error: unknown) => (error instanceof McpSdkMissingError ? new CapabilityFault(error) : error);
-  const offerGroup = (key: string, place: string | null, specs: readonly RecordedTool[]) => {
-    const own = servers!.tools(key, specs, { place, signal, hostFault });
-    groups.set(key, own);
-    for (const { name } of own) sources.set(nodeScopeKey(key, name), { kind: "mcp", server: key, tool: name });
-  };
   if (offer !== null) {
-    for (const { group, place, source, digest } of offer.groups) {
-      if (source !== "mcp") {
-        throw new CapabilityFault(
-          new YianRangeError(
-            `agent node ${reprText(options.nodeId)} was offered tool group ${reprText(group)}, an array of the host's ` +
-              "tools, which this version of yian can't offer again; resume the run with the version that started it",
-          ),
-        );
-      }
-      // The reducer refuses an offer that names no listing.
-      const specs = servers!.listed(group, source, digest)!;
-      checkShownNames(group, specs, options.nodeId);
-      offerGroup(group, place, specs);
-      // A server of that name at another place, as a top-level one now in a set, isn't the one offered.
-      const passed = servers!.place(group) === place;
-      for (const { name } of specs) {
-        if (passed && servers!.keeps(group, name)) continue;
-        const text = passed ? notOfferedText(group, name) : `MCP server ${reprText(group)} isn't available now`;
-        unavailable.set(nodeScopeKey(group, name), text);
-      }
-    }
+    const bound = offeredGroups(offer, tools, current());
+    for (const [key, own] of bound.groups) checkShownNames(key, own, nodeId);
     return bound;
   }
+  const bound = newBinding(null);
   if (servers === null) return bound;
   const ownNames = options.own ?? new Set<string>();
   const reached = perStartGroups(grants, tools, ownNames);
-  checkSplitGrants(grants, reached.groups, tools, options.nodeId);
+  checkSplitGrants(grants, reached.groups, tools, nodeId);
   if (reached.groups.length === 0 && reached.sets.length === 0) return bound;
   // The servers the run hasn't listed under their version and filter open together, unless an
   // interrupt is pending already.
+  const unread = ({ key, source, left }: PerStartGroup) => left === null && source === "mcp" && servers.listing(key) === null;
   const opened =
     options.interrupt?.aborted === true
       ? null
       : await untilInterrupted(
-          Promise.allSettled(
-            reached.groups.map(({ key, left }) => (left === null && servers.listing(key) === null ? servers.list(key, signal) : null)),
-          ),
+          Promise.allSettled(reached.groups.map((group) => (unread(group) ? servers.list(group.key, signal) : null))),
           options.interrupt,
         );
   signal?.throwIfAborted();
@@ -286,21 +377,19 @@ export async function bindToolGroups(
   const isGroup = (name: string) => tools.scopes().some((scope) => scope.group(name) !== null);
   const unbound = [...ownNames].filter((name) => !names.includes(name));
   const prefixes = [...names.filter(isGroup), ...unbound, ...reached.groups.map(({ key }) => key)];
-  for (const [index, { key, place, direct, grants: named, left }] of reached.groups.entries()) {
-    const leaveOut = (reason: LeftOutReason, error: string | null = null) => {
-      leftOut.push({ group: key, place, source: reason === "not_passed" ? servers.listedSource(key) : "mcp", reason, error });
-    };
-    if (left !== null) {
-      leaveOut(left);
+  for (const [index, { key, place, source, direct, grants: named, left }] of reached.groups.entries()) {
+    const leaveOut = (reason: LeftOutReason, error: string | null = null) => bound.leftOut.push({ group: key, place, source, reason, error });
+    if (left !== null || source === null) {
+      leaveOut(left ?? "not_passed");
       continue;
     }
     // Another agent of the run may have recorded the listing while this one waited.
-    let listing = servers.listing(key);
-    const listed = listing !== null;
+    const reused = servers.listing(key);
+    let listing = source === "mcp" ? reused : canonicalListing(servers.hostTools(key).map((tool) => recordedTool(tool, current())));
     if (listing === null) {
       const outcome = opened?.[index];
       if (outcome === undefined) {
-        unlisted.add(key);
+        bound.unlisted.add(key);
         continue;
       }
       if (outcome.status === "rejected") {
@@ -310,35 +399,36 @@ export async function bindToolGroups(
       }
       listing = canonicalListing(outcome.value!);
     }
-    if (direct) checkShownNames(key, listing.tools, options.nodeId);
-    if (!listed) {
-      const step: ToolListing = {
-        ...servers.reuseKey(key),
-        source: "mcp",
-        digest: listing.digest,
-        // A new version or filter that lists the same tools records them once.
-        tools: servers.listed(key, "mcp", listing.digest) === null ? listing.tools : null,
-      };
+    const { digest, tools: specs } = listing;
+    const granted = new Set(named.flatMap((grant) => (grant.kind === "group" ? grant.tools : specs.map(({ name }) => name))));
+    if (direct) {
+      checkShownNames(key, specs, nodeId);
+      checkNamedTools(key, specs, nodeId, granted, labels);
+    }
+    const refused = direct ? null : refusedNames(key, specs, shown, prefixes, labels);
+    const held = servers.listed(key, source, digest) !== null;
+    // A server's listing is kept though it is left out, so it isn't opened again; an array is read at each start.
+    if (source === "mcp" ? reused === null : refused === null && !held) {
+      // A new version or filter that lists the same tools records them once.
+      const step: ToolListing = { ...servers.reuseKey(key), source, digest, tools: held ? null : specs };
       steps?.record({ kind: TOOLS_LISTED_STEP, ...step } as unknown as ValueRecord);
       servers.noteListing(step);
     }
-    const clash = direct ? null : refusedNames(key, listing.tools, shown, prefixes);
-    if (clash !== null) {
-      leaveOut(clash);
+    if (refused !== null) {
+      leaveOut(refused);
       continue;
     }
-    for (const grant of named) {
-      for (const name of grant.kind === "group" ? grant.tools : listing.tools.map((tool) => tool.name)) shown.add(visibleToolName(key, name));
-    }
-    offered.push({ group: key, place, source: "mcp", digest: listing.digest });
-    offerGroup(key, place, listing.tools);
+    for (const name of granted) shown.add(visibleToolName(key, name));
+    offered.push({ group: key, place, source, digest });
+    addGroup(bound, key, source, source === "mcp" ? servers.tools(key, specs, { place, signal, hostFault }) : servers.hostTools(key));
   }
   for (const set of reached.sets) {
-    sets.set(set, servers.members(set).filter((key) => servers.place(key) === set && groups.has(key)));
+    const members = servers.members(set).filter(({ key, holder }) => holder && bound.groups.has(key));
+    bound.sets.set(set, members.map(({ key }) => key));
   }
   // An interrupt the agent honors before any model call leaves the invocation fresh.
-  if (unlisted.size === 0) {
-    const offer: ToolOffer = { sets: Object.fromEntries(sets), groups: offered, left_out: leftOut };
+  if (bound.unlisted.size === 0) {
+    const offer: ToolOffer = { sets: Object.fromEntries(bound.sets), groups: offered, left_out: bound.leftOut };
     steps?.record({ kind: TOOLS_OFFERED_STEP, ...offer } as unknown as ValueRecord);
   }
   return bound;
@@ -362,37 +452,70 @@ function untilInterrupted<T>(listing: Promise<T>, interrupt: AbortSignal | undef
   });
 }
 
+/** Why a tool shown as `visible` can't sign its background calls, or `null` when it can, or moves none. */
+function labelRefusal(visible: string, background: RecordedTool["background"], labels: BackgroundLabels | undefined): string | null {
+  return labels === undefined || background === null ? null : toolLabelRefusal(background.label ?? visible, visible, labels);
+}
+
 /**
- * Why a tool set's member `key` can't be offered for the names its tools `specs` would show under:
- * one yian reserves, one a model can't call, one in `shown`, which another of the agent's tools has,
- * or one under a longer name of `prefixes`, as `git`'s `hub_search` is under `git_hub`: were that
- * group left out, `git` would answer for it. `null` when it can.
+ * Why a tool set's member `key` can't be offered for what its tools `specs` would show under: a
+ * name yian reserves, one a model can't call, one in `shown`, which another of the agent's tools
+ * has, one that two of them share, or one under a longer name of `prefixes`, as `git`'s `hub_search`
+ * is under `git_hub`: were that group left out, `git` would answer for it; or for a label its
+ * background calls can't sign. `null` when it can.
  */
 function refusedNames(
   key: string,
   specs: readonly RecordedTool[],
   shown: ReadonlySet<string>,
   prefixes: readonly string[],
+  labels: BackgroundLabels | undefined,
 ): LeftOutReason | null {
+  const taken = new Set(shown);
   const longer = prefixes.filter((prefix) => prefix.startsWith(`${key}_`));
-  for (const { name } of specs) {
+  for (const { name, background } of specs) {
     const visible = visibleToolName(key, name);
     if (reservedShownError("tool", key, name) !== null) return "reserved_name";
     if (!isCallableName(visible)) return "bad_name";
-    if (shown.has(visible) || longer.some((prefix) => visible.startsWith(`${prefix}_`))) return "name_clash";
+    if (taken.has(visible) || longer.some((prefix) => visible.startsWith(`${prefix}_`))) return "name_clash";
+    if (labelRefusal(visible, background, labels) !== null) return "refused_label";
+    taken.add(visible);
   }
   return null;
 }
 
 /**
- * Refuse a server's tool a model would see under a name yian reserves, as a built-in would take
+ * Refuse a group's tool a model would see under a name yian reserves, as a built-in would take
  * its calls.
  *
- * @throws RangeError naming the agent, the server and the tool.
+ * @throws RangeError naming the agent, the group and the tool.
  */
-function checkShownNames(key: string, specs: readonly RecordedTool[], nodeId: string): void {
+function checkShownNames(key: string, specs: readonly { readonly name: string }[], nodeId: string): void {
   for (const { name } of specs) {
     const reserved = reservedShownError("tool", key, name);
     if (reserved !== null) throw new YianRangeError(`agent node ${reprText(nodeId)}: ${reserved}`);
+  }
+}
+
+/**
+ * Refuse a group an agent's grants name that holds two tools of one name, as an array may, or a
+ * tool in `granted` whose background calls would sign with a label the run refuses, as run start
+ * refuses one of the run's own (`checkBackgroundLabels`).
+ *
+ * @throws RangeError naming the agent and the tool.
+ */
+function checkNamedTools(
+  key: string,
+  specs: readonly RecordedTool[],
+  nodeId: string,
+  granted: ReadonlySet<string>,
+  labels: BackgroundLabels | undefined,
+): void {
+  const names = new Set<string>();
+  for (const { name, background } of specs) {
+    const twice = names.has(name) ? `tool group ${reprText(key)} holds two tools named ${reprText(name)}` : null;
+    const why = twice ?? (granted.has(name) ? labelRefusal(visibleToolName(key, name), background, labels) : null);
+    if (why !== null) throw new YianRangeError(`agent node ${reprText(nodeId)}: ${why}`);
+    names.add(name);
   }
 }

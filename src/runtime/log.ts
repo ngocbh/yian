@@ -220,7 +220,7 @@ export interface RunStartedFields {
 /**
  * What a flow resolves per agent start, as `run_started` records it when the run begins: the set
  * keys its static agents grant, and the names they grant directly or its TOOL nodes call that
- * were groups bound per start (an MCP server the run opens on first use).
+ * were groups bound per start (an MCP server the run opens on first use, or a group in a tool set).
  */
 export interface PerStart {
   readonly sets: readonly string[];

@@ -659,7 +659,8 @@ lock, before it moves the run:
   [`beforeToolCall`](#gate-tool-calls) hook the call is asked about again, with `attempt` above 1
   and no `scopes`, and a host stop meanwhile is the stop. With no hook, a tool that sets
   `refuseUngated` isn't run again.
-  - A refusal (the hook's, `refuseUngated`, or arguments that no longer pass) settles it `failed`:
+  - A refusal (the hook's, `refuseUngated`, arguments that no longer pass, or a
+    [tool set](#leave-a-server-out) that no longer has the tool it was offered) settles it `failed`:
     its end note says ``The host refused to resume it after a restart: …. How its first run ended
     is unknown; check before retrying.``
   - A hold (`pending()`) can't wait for a call that may have run: it gets a lost note.
@@ -1461,29 +1462,31 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
 
 ### Tool sets
 
-`toolGroups({ github, linear })` passes several MCP servers as one `tools` entry, such as the
-servers one person turned on:
+`toolGroups({ github, notes })` passes several tool groups as one `tools` entry, such as the ones
+one person turned on. A member is an MCP server or an array of your own tools:
 
 ```ts
-const servers = toolGroups({
+const groups = toolGroups({
   github: mcpServer({ url: "https://mcp.example.com/github", headers: { Authorization: `Bearer ${token}` } }),
-  notes: mcpServer({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", notes] }),
+  notes: [readNote, writeNote],
 });
-await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
+await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: groups } });
 ```
 
-- An agent grants the whole set by its key, `tools: [mcp]`. Or it names one server by its own key,
-  as a top-level one: `github` or `{github: [search]}`. `{mcp: [github]}` is refused. Either way a
-  tool shows as `github_search`, and `beforeToolCall` reads its server's key, never the set's.
-- A key names one server in a call: the top-level entry of that key, else the first set's in
+- An agent grants the whole set by its key, `tools: [mcp]`. Or it names one member by its own key,
+  as a top-level group: `github` or `{github: [search]}`. `{mcp: [github]}` is refused. Either way a
+  tool shows as `github_search`, and `beforeToolCall` reads its member's key, never the set's.
+- A key names one group in a call: the top-level entry of that key, else the first set's member in
   `tools` order. No other server under that key opens.
-- A granted set's server is left out, and never opens, when its key names another entry of the call,
-  or when the agent's `tools:` use that name for something else, such as `search` for `toolbox`'s
-  tool. It is also left out when one of its tools would show under a name that another of the agent's
-  tools has, that yian reserves or that a model can't call. A line of the system prompt says so, unless
-  the agent is offered another server under that key, and the server's `left_out` entry in the
-  `tools_offered` step has the `reason` `name_clash`, `reserved_name` or `bad_name`. When the agent
-  names the server itself, such a tool name fails the agent's start instead.
+- A granted set's member is left out, and a server never opens, when its key names another entry of
+  the call, or when the agent's `tools:` use that name for something else, such as `search` for
+  `toolbox`'s tool. It is also left out when one of its tools would show under a name that another of
+  the agent's tools has, that yian reserves or that a model can't call; when an array holds two tools
+  of one name; or when an agent with [`background_tools`](/agents/#background-calls) couldn't sign a
+  tool's background calls with its label. A line of the system prompt says so, unless the agent is
+  offered another group under that key, and the member's `left_out` entry in the `tools_offered` step
+  has the `reason` `name_clash`, `reserved_name`, `bad_name` or `refused_label`. When the agent names
+  the member itself, such a tool fails the agent's start instead.
 - The names under a longer key belong to that key's group, even when it is a server that doesn't start.
   So beside `google_drive`, a `google` server with a `drive_search` tool is left out too: give it
   another key, or name it in the agent's `tools:`.
@@ -1495,18 +1498,20 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
   unchecked.
 - Pass a set an agent grants to each `advance` too, or the resume is refused. It may be empty:
   `toolGroups({})`.
-- A bare name finds a static group's tool before a set's server of that key. `runFlow` refuses a
-  flow that also names the server as a group, such as `search` beside `{search: [query]}`, in the
+- A bare name finds a static group's tool before a set's member of that key. `runFlow` refuses a
+  flow that also names the member as a group, such as `search` beside `{search: [query]}`, in the
   same node or another: name the tool as `{toolbox: [search]}`.
-- A set is fixed for one call, and the next may pass other servers. A server you pass unopened
-  belongs to one call at a time, so build new ones for each `runFlow` and `advance`. One you
-  opened yourself is used as it is, and stays open; name it by its key or grant the set, as a bare
-  name doesn't reach its tools there.
+- A set is fixed for one call, and the next may pass other members, or another array under the same
+  key. An agent that starts is offered what the set holds now, and one already running
+  [keeps its offer](#leave-a-server-out).
+- A server you pass unopened belongs to one call at a time, so build new ones for each `runFlow` and
+  `advance`. One you opened yourself is used as it is, and stays open; name it by its key or grant
+  the set, as a bare name doesn't reach its tools there.
 - The run lists a server once and reuses the list for every later server with the same key, `version`
   and `tools` filter. So give two servers that take turns under one key, such as one person's and
   their team's `github`, each its own `version`.
-- A member that isn't an MCP server is a `TypeError`. A key yian reserves, such as `ask`, is a
-  `RangeError`.
+- A member that is neither an MCP server nor an array of `FunctionTool`s is a `TypeError`. A key yian
+  reserves, such as `ask`, is a `RangeError`.
 
 ### Leave a server out
 
@@ -1517,7 +1522,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | Who needs it | What happens |
 |---|---|
 | An agent that starts | It gets none of the server's tools, and a line of its system prompt says the server isn't available now. Its `tools_offered` step lists the server in `left_out`, with the `reason` `not_passed` |
-| An agent already running | It keeps the tools it was offered, so its requests don't change. A call to one reads `MCP server 'github' isn't available now` |
+| An agent already running | Its requests still show the tools it was offered. A call to one reads `MCP server 'github' isn't available now` |
 | A TOOL node that calls it | It fails with `tool group 'github' isn't available now`, and `retries:` doesn't call it again |
 
 - A server the run opens on first use may move between the top level and a tool set, or from one set
@@ -1527,11 +1532,21 @@ leave out a server the run opens on first use, such as one a person turned off, 
   own flow, library, module or memory has the server's key.
 - A running agent also keeps a tool that the server's `tools` filter drops. A call to it reads
   `MCP server 'github' doesn't offer the tool 'x' now`.
-- In both cases the call is refused before its arguments are checked and before `beforeToolCall`
-  is asked, and no server starts for it.
-- An agent that starts with a tool set is offered the servers the set holds now. It reads no line
+- An array in a tool set may be left out the same way; a text about one says `tool group 'notes'`.
+  It may also hold other tools. A running agent runs a tool as this call passes it while its
+  description, parameters, `resumable` and `background` are those the agent was offered. A call to
+  one that changed or is gone reads `tool 'notes_read' isn't available now: its group changed`. The
+  agent's requests show that tool as it was offered, but with its schema's keys in sorted order.
+- In each case the call is refused before its arguments are checked and before `beforeToolCall`
+  is asked, and no server starts for it. A call you hold open with `pending()` isn't refused: it
+  waits for your `complete`.
+- A [background call](#after-a-restart) of an array's `resumable` tool re-attaches after a restart
+  only while the array holds the tool as it was offered. Otherwise its end note says the host refused
+  to resume it.
+- An agent that starts with a tool set is offered the members the set holds now. It reads no line
   about one that left the set. An agent already running isn't offered one added since.
-- A call that a crash cut off may have run. The model reads that its outcome is unknown. A TOOL
+- A call that a crash cut off may have run. The model reads that its outcome is unknown, also after
+  the refusal of a `resumable` call whose tool changed or is gone. A TOOL
   node's failure says the same when the server no longer takes the call, with why. When the server
   doesn't start again, the failure lists the cut attempt as `unfinished`.
 - Pass a server an agent grants unopened each time, or in a tool set. An `advance` that has work to

@@ -42,6 +42,11 @@ export function unavailableText(name: string): string {
   return `Unavailable tool: ${name}`;
 }
 
+/** The result the model reads for a call that may have started before a cut, whose tool `gone` says is gone since. */
+export function goneSinceText(gone: string): string {
+  return `${gone}. How its first run ended is unknown; check before retrying.`;
+}
+
 /** The result the model reads for each tool call of a reply at the tool-call cap of `cap` turns. */
 export function toolLimitText(cap: number): string {
   const turns = cap === 1 ? "1 turn" : `${cap} turns`;

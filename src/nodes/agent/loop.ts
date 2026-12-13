@@ -156,6 +156,7 @@ import {
 import {
   type CloserReason,
   closerResult,
+  goneSinceText,
   reportedText,
   SKIPPED_TOOL_RESULT,
   TOOL_INTERRUPTED_OUTCOME,
@@ -687,7 +688,7 @@ interface PlannedCall {
   readonly index: number;
   /**
    * The call's yian id, which a `pending` step names; `undefined` outside a run, for `load_skill`,
-   * or for a call refused before its tool.
+   * or for a call refused before its tool, but one whose tool this call of the run can't reach.
    */
   readonly callId: string | undefined;
   /** When an `ask_user` call times out (a record time), from the model's `timeout`; else `null`. */
@@ -728,6 +729,8 @@ interface PlannedCall {
   readonly invoke: (signal: AbortSignal, background?: BackgroundContext | null) => Promise<unknown>;
   /** What the model reads for a call in background mode refused at the cap (`capRefusal`). */
   readonly capped?: string;
+  /** Why this call of the run can't reach its tool (`ToolSet.unavailable`), for a call refused for that. */
+  readonly gone?: string;
   /** The agent's background calls as the call reaches them, whose claims lapse as it settles; `null` without. */
   readonly claims?: CallClaims | null;
 }
@@ -914,8 +917,11 @@ async function replayCalls(
     const check = await checkCall(turn, call, index, attemptSince);
     if ("error" in check) return await failCall(turn, call, index, check.error);
     // Only a call nothing registered is placed: one the run registered has a pending step.
-    if (ran === null && !joins(check.safe) && by !== null && !mayHaveRun(call, by)) return skipFrom(turn, index);
-    const written = await answerUnrecorded(turn, check.planned);
+    const joined = ran === null && joins(check.safe);
+    if (ran === null && !joined && by !== null && !mayHaveRun(call, by)) return skipFrom(turn, index);
+    // Outside that group only an earlier resume can have started it, which had reached it.
+    const started = joined || (reached !== null && resumesSince(reached) > 0);
+    const written = await answerUnrecorded(turn, started ? onceStarted(check.planned) : check.planned);
     // A later start that pended the call reached the next one already.
     if (written !== null && laterPending === null) reached = written;
   }
@@ -996,7 +1002,7 @@ async function replayHeldCalls(turn: ToolTurn, holds: ReplyHolds): Promise<boole
     }
     const check = await checkCall(turn, call, index, answerBefore(holds, index));
     if ("error" in check) return await failCall(turn, call, index, check.error);
-    await answerUnrecorded(turn, check.planned);
+    await answerUnrecorded(turn, onceStarted(check.planned));
   }
   return false;
 }
@@ -1037,6 +1043,12 @@ async function answerUnrecorded(turn: ToolTurn, planned: PlannedCall): Promise<n
   }
   pushToolMessage(turn, call, settled.output, settled.isError);
   return turn.steps.lastWritten();
+}
+
+/** `planned`, a call that may have started before a cut: when its tool is gone since, the model reads that too. */
+function onceStarted(planned: PlannedCall): PlannedCall {
+  const { gone } = planned;
+  return gone === undefined ? planned : { ...planned, invoke: () => Promise.reject(new ReportedToolError(goneSinceText(gone))) };
 }
 
 /** Close `call` `crashed`, its outcome unknown, and append its message; return the closer's `n`. */
@@ -1152,7 +1164,7 @@ async function runReleased(turn: ToolTurn, holds: ReplyHolds): Promise<ReadonlyM
     if (check === undefined) continue;
     if (interrupted && fresh(released)) skipped.push(index);
     else if ("error" in check) await faultCall(turn, turn.calls[index]!, index, check.error);
-    else running.push(check.planned);
+    else running.push(fresh(released) ? check.planned : onceStarted(check.planned));
   }
   await runGroup(turn, running, { interruptible: false, gated: false, texts });
   // Only now: a crash or stop at one of these records finds the calls this start must start started.
@@ -1366,7 +1378,9 @@ async function planCall(
     // alone. It counts as safe, so neither it nor a call after it that may have started reads as not
     // run; and for the cap as one that ran alone, so no call before it that ended counts as open.
     turn.unsafe.add(index);
-    return refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
+    const { planned, safe } = refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
+    // It keeps its id, by which a call the run holds open is waited for still (`answerUnrecorded`).
+    return { planned: { ...planned, gone, callId: agentCallId(turn, index) }, safe };
   }
   const resolved = toolset.resolve([ref])[0]!;
   // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
@@ -1437,7 +1451,7 @@ async function planCall(
   const capped = window === null || mode === "released" ? null : capRefusal(openAtCheck(turn, index, mode === "fresh"));
   if (capped !== null) {
     turn.capped.add(index);
-    const { planned } = refused(call, index, new ReportedToolError(capped), true) as { readonly planned: PlannedCall };
+    const { planned } = refused(call, index, new ReportedToolError(capped), true);
     return { planned: { ...planned, capped }, safe: true };
   }
   if (window !== null) {
@@ -1515,7 +1529,7 @@ function asksUser(source: ToolSource): boolean {
  * from the recorded reply alone (unparsed arguments, an ungranted name, the schema check), else
  * as its tool is.
  */
-function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean, safe = false): CallCheck {
+function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean, safe = false): { planned: PlannedCall; safe: boolean } {
   const invoke = () => Promise.reject(error);
   const planned = { call, index, callId: undefined, deadline: null, resumable, refused: true, window: null };
   const gate = { source: null, target: null, attempt: 1, interrupted: new AbortController(), steered: new AbortController() };

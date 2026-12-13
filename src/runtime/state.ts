@@ -399,8 +399,12 @@ export class RunState {
   readonly waits = new WaitsState();
   /** The run's background calls by handle, kept for the whole run. */
   readonly background = new BackgroundState();
-  /** The model's arguments of each open background call, by handle, which a re-attach after a restart needs; a scan has none. */
-  readonly reattach = new Map<string, Readonly<JsonObject>>();
+  /**
+   * What a re-attach after a restart needs of each open background call, by handle; a scan has none:
+   * the model's arguments, and what its agent was offered of the groups the run resolves at each
+   * agent start, `null` for none.
+   */
+  readonly reattach = new Map<string, { readonly args: Readonly<JsonObject>; readonly offer: ToolOffer | null }>();
   /** Each send's value by its seq, kept until its consumer settles. */
   readonly inboxEvents = new Map<number, TypedValue>();
   /** Who made each send whose call said, by its seq, kept as `inboxEvents` keeps its value. */
@@ -3614,8 +3618,8 @@ export function commitPrepared(log: RunLog, state: RunState, prepared: PreparedT
 
 /**
  * Keep, while it is open, the model's arguments of the call the yield `envelope` opened, as the
- * node's latest reply holds them, since a settled node forgets its reply; drop those of a call that
- * settled. A re-attach after a restart reads them.
+ * node's latest reply holds them, and the offer its agent recorded, since a settled node forgets
+ * its steps; drop those of a call that settled. A re-attach after a restart reads them.
  */
 function keepReattach(state: RunState, { seq, record }: { readonly seq: number; readonly record: RunRecord }): void {
   for (const handle of state.reattach.keys()) if (state.background.calls.get(handle)?.state !== "open") state.reattach.delete(handle);
@@ -3624,10 +3628,13 @@ function keepReattach(state: RunState, { seq, record }: { readonly seq: number; 
   const call = state.background.calls.get(handle);
   if (call?.yieldSeq !== seq || call.state !== "open") return;
   const at = latestReply(state, record.nodeId);
-  const reply = at === null ? null : state.nodeSteps.get(record.nodeId)?.[at - 1]?.["output"];
+  const steps = state.nodeSteps.get(record.nodeId) ?? [];
+  const reply = at === null ? null : steps[at - 1]?.["output"];
   const parts = isRecord(reply) && Array.isArray(reply["parts"]) ? reply["parts"] : [];
   const part = parts.find((each): each is JsonObject => isRecord(each) && each["type"] === "tool_call" && each["id"] === record.step["call_id"]);
-  if (part !== undefined && isRecord(part["arguments"])) state.reattach.set(handle, part["arguments"] as JsonObject);
+  if (part === undefined || !isRecord(part["arguments"])) return;
+  const offer = steps.find((step) => step["kind"] === TOOLS_OFFERED_STEP);
+  state.reattach.set(handle, { args: part["arguments"] as JsonObject, offer: (offer as unknown as ToolOffer | undefined) ?? null });
 }
 
 /**

@@ -50,9 +50,10 @@ export function foreignSet(members: Record<string, unknown>): ToolGroups {
 export function badForeignSets(): [ToolGroups, typeof TypeError | typeof RangeError, string][] {
   const server = () => mcpServer({ command: "/never/started", label: "SECRET-LABEL" });
   const read = tool({ name: "read", description: "Read.", parameters: { type: "object" }, execute: () => "" });
-  const got = `toolGroups["fake"]: a tool set's member must be an MCP server, got `;
+  const got = `toolGroups["fake"]: a tool set's member must be an MCP server or an array of FunctionTools, got `;
   return [
-    [foreignSet({ fake: [read] }), TypeError, `${got}Array`],
+    [foreignSet({ fake: [read, "a kind of tool a later yian takes"] }), TypeError, 'toolGroups["fake"][1] must be a FunctionTool, got string'],
+    [foreignSet({ fake: { later: [read] } }), TypeError, `${got}Object`],
     [foreignSet({ fake: read }), TypeError, `${got}FunctionTool`],
     [foreignSet({ fake: null }), TypeError, `${got}object`],
     [foreignSet({ fake: toolGroups({ fake: server() }) }), TypeError, `toolGroups["fake"]: a tool set can't hold another set`],

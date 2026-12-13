@@ -1107,16 +1107,28 @@ describe("toolGroups", () => {
   const server = (label: string) => mcpServer({ command: "/never/started", label });
   /** `toolGroups` of members its type would refuse. */
   const looseGroups = (members: unknown) => toolGroups(members as Record<string, McpServer>);
+  const kinds = "a tool set's member must be an MCP server or an array of FunctionTools, got ";
 
   const REFUSED: [string, () => unknown, typeof TypeError | typeof RangeError, string][] = [
-    ["an array", () => [server("a")], TypeError, "toolGroups takes an object of MCP servers by key, got Array"],
-    ["a Map", () => new Map([["a", server("a")]]), TypeError, "toolGroups takes an object of MCP servers by key, got Map"],
-    ["null", () => null, TypeError, "toolGroups takes an object of MCP servers by key, got object"],
-    ["a server", () => server("a"), TypeError, "toolGroups takes an object of MCP servers by key, got McpServer"],
+    ["an array", () => [server("a")], TypeError, "toolGroups takes an object of tool groups by key, got Array"],
+    ["a Map", () => new Map([["a", server("a")]]), TypeError, "toolGroups takes an object of tool groups by key, got Map"],
+    ["null", () => null, TypeError, "toolGroups takes an object of tool groups by key, got object"],
+    ["a server", () => server("a"), TypeError, "toolGroups takes an object of tool groups by key, got McpServer"],
     ["an empty key", () => ({ "": server("a") }), TypeError, "toolGroups: a member's key must be a non-empty string"],
-    ["a string", () => ({ a: "npx" }), TypeError, 'toolGroups["a"]: a tool set\'s member must be an MCP server, got string'],
-    ["a tool", () => ({ a: tool("a") }), TypeError, 'toolGroups["a"]: a tool set\'s member must be an MCP server, got FunctionTool'],
-    ["an array of tools", () => ({ a: [tool("b")] }), TypeError, 'toolGroups["a"]: a tool set\'s member must be an MCP server, got Array'],
+    ["a string", () => ({ a: "npx" }), TypeError, `toolGroups["a"]: ${kinds}string`],
+    ["a tool", () => ({ a: tool("a") }), TypeError, `toolGroups["a"]: ${kinds}FunctionTool`],
+    ["an array holding another thing", () => ({ a: [tool("b"), () => "c"] }), TypeError, 'toolGroups["a"][1] must be a FunctionTool, got function'],
+    ["an array holding a hole", () => ({ a: [, tool("b")] }), TypeError, 'toolGroups["a"][0] must be a FunctionTool, got undefined'],
+    ["an array holding a server", () => ({ a: [server("b")] }), TypeError, 'toolGroups["a"][0] is an MCP server; pass it as its own member, which becomes its group'],
+    ["an array holding a set", () => ({ a: [toolGroups({})] }), TypeError, 'toolGroups["a"][0] is a tool set; pass it as its own tools entry'],
+    ...["name", "description", "background"].map((field): [string, () => unknown, typeof TypeError, string] => {
+      const half = field === "background" ? { background: { label: "\ud83d" } } : { [field]: "\ud83d" };
+      const given = { name: "c", description: "C.", parametersJsonSchema: { type: "object" }, execute: () => 1, ...half };
+      const named = field === "name" ? "'\\ud83d'" : "'c'";
+      const message = `toolGroups["a"]: tool ${named} has an unpaired surrogate in its name, description or label`;
+      return [`an array holding a tool with half an emoji in its ${field}`, () => ({ a: [tool("b"), new FunctionTool(given)] }), TypeError, message];
+    }),
+    ["an array under a reserved key", () => ({ ask: [tool("b")] }), RangeError, 'toolGroups["ask"]: the name is reserved by yian: '],
     ["another set", () => ({ a: toolGroups({}) }), TypeError, 'toolGroups["a"]: a tool set can\'t hold another set'],
     ...["take", "sleep", "ask", "ask_user", "load_skill", "background_wait"].map(
       (key): [string, () => unknown, typeof RangeError, string] => [
@@ -1141,6 +1153,21 @@ describe("toolGroups", () => {
     expect([Object.isFrozen(set), Object.isFrozen(set.members)]).toEqual([true, true]);
     expect([isToolGroups(set), set instanceof ToolGroups, isToolGroups({ members: {} }), isToolGroups(null)]).toEqual([true, true, false, false]);
     expect(Object.keys(toolGroups({}).members)).toEqual([]);
+  });
+
+  test("an array of tools is a member: a frozen copy, each tool once", () => {
+    const [read, write, late] = [tool("read"), tool("write"), tool("late")];
+    const notes = [read, write, read];
+    const set = toolGroups({ notes, github: server("github"), none: [] });
+    notes.push(late);
+    expect(Object.keys(set.members)).toEqual(["notes", "github", "none"]);
+    expect(set.members["notes"]).toEqual([read, write]);
+    expect([Object.isFrozen(set.members["notes"]), set.members["none"]]).toEqual([true, []]);
+    // Its tools' names are checked when an agent is offered them, as a server's are.
+    const other = tool("read");
+    expect(toolGroups({ notes: [read, other, tool("take")] }).members["notes"]).toHaveLength(3);
+    const tools = new ToolSet({ mcp: set });
+    expect([tools.isSet("mcp"), tools.groups, tools.toolIds]).toEqual([true, [], []]);
   });
 
   test("a set from another copy of yian is read by its brand", () => {

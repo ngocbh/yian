@@ -9,6 +9,7 @@ import { BUILTIN, forget, install } from "../../src/defaults.ts";
 import { ExpressionError } from "../../src/expr/expressions.ts";
 import { MediaPart, TextPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { messageAt } from "../../src/nodes/agent/messages.ts";
 import { type AgentPrompt, AgentNode, type PromptItem } from "../../src/nodes/agent/node.ts";
 import { type NodeCaps, Output } from "../../src/nodes/base.ts";
 import { Parameter } from "../../src/nodes/contracts.ts";
@@ -171,6 +172,45 @@ test.each([
   // A value read as a `Message` says why it didn't fit.
   if (label === "a Message whose part doesn't fit") expect((error as Error).message).toContain("; ");
   expect(models.built).toBe(0);
+});
+
+test("every value a splice reads as a message is one `messageAt` finds, so a flow tool's arguments hold none", () => {
+  const given = (key: string, values: readonly unknown[]) => [{}, ...values.map((value) => ({ [key]: value }))];
+  const part = (type: string, fields: object) => ({ type, ...fields });
+  const file = { uri: "media/a.png", mime: "image/png", name: null };
+  const call = { id: "c1", name: "ask_user" };
+  const parts = [
+    [], "hi", null, {}, [null],
+    [part("text", { text: "hi" })],
+    [part("reasoning", { text: "hi" })],
+    [part("refusal", { text: "hi" })],
+    [part("media", { mime: "image/png", file })],
+    [part("action", { tool: "approve" })],
+    [part("tool_call", call)],
+    [part("tool_result", { call_id: "c1", name: "ask_user", content: "Yes" })],
+  ];
+  const read = new Set<string>();
+  for (const role of given("role", ["user", "assistant", "tool", "system", "editor", "User", " user", "", null, ["user"], 1n])) {
+    for (const text of given("text", ["hi", "", null, 1n, ["hi"]])) {
+      for (const listed of given("parts", parts)) {
+        for (const other of [{}, { author: null }, { author: "boss" }, { protocol: "p", provider_payload: {} }, { at: "9:00" }]) {
+          const value = { ...other, ...listed, ...text, ...role };
+          let error = "";
+          try {
+            renderPrompt(agent(CHAT), { history: value, message: "again" }, null);
+          } catch (thrown) {
+            if (!(thrown instanceof ExpressionError)) throw thrown;
+            error = thrown.message;
+          }
+          // A splice refuses any other value; a message may still break a rule of the conversation.
+          if (error.includes("${history} must be a message")) continue;
+          expect({ value, at: messageAt(value, 0) }).toEqual({ value, at: [] });
+          read.add(`${(value as { role?: unknown }).role} ${"text" in value ? "text" : "parts"}`);
+        }
+      }
+    }
+  }
+  expect([...read].sort()).toEqual(["assistant parts", "assistant text", "tool parts", "user parts", "user text"]);
 });
 
 test("a rendered list ending in an assistant message fails the node", async () => {

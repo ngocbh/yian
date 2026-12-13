@@ -625,7 +625,8 @@ export interface ModelAccess {
   readonly connections?: ConnectionStore | false;
   /**
    * The names of the only connections a run may bind, saved or `env:`; `null` or absent for all. A start whose
-   * connection isn't listed under its current name finds it missing.
+   * connection isn't listed under its current name finds it missing. Read again at each start, so don't
+   * change it during a run.
    */
   readonly allow?: readonly string[] | null;
   /**

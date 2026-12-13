@@ -34,6 +34,7 @@ import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { freezeParsed, type JsonObject, logJson, oneLineName, parseJson } from "../typesys/json.ts";
 import {
   buildValueAs,
+  cutText,
   fromHost,
   isRecord,
   jsonPart,
@@ -2010,7 +2011,8 @@ export class RunServers {
       const callable = isCallableName(visibleToolName(key, "a"));
       for (const { name, description, parametersJsonSchema: parameters } of server.tools) {
         if (callable && !isCallableName(visibleToolName(key, name))) {
-          refuse(name, `a model can't call it as ${reprText(visibleToolName(key, server.hostText(name)))}`);
+          // Cut, as a server may list thousands of names of many KB, and `tool` beside it holds the name.
+          refuse(name, `a model can't call it as ${reprText(cutText(visibleToolName(key, server.hostText(name)), 100))}`);
           continue;
         }
         const text = logJson(parameters);

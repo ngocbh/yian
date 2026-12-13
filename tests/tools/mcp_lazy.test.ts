@@ -988,6 +988,15 @@ test.each([
   await expectClosed(server);
 }, SLOW);
 
+test("a long name no model can call is cut in why it is refused, as a server may list thousands", async () => {
+  const log = join(dir, "run.jsonl");
+  const server = listingServer("fake", [listedAs("ok"), listedAs("n".repeat(5000))]);
+  await run(await agentFlow("fake"), { fake: server }, { log, models: serving(new ScriptedModel([answer()])) });
+  const { refused } = stepsOf(log, "tools_listed")[0]![1] as unknown as { refused: { error: string }[] };
+  expect(refused.map(({ error }) => error)).toEqual([`a model can't call it as 'fake_${"n".repeat(95)}… (4905 more characters)'`]);
+  await expectClosed(server);
+}, SLOW);
+
 test("a TOOL node that calls a tool yian can't use fails once, and the failure alone says why", async () => {
   const log = join(dir, "run.jsonl");
   const server = listingServer("SECRET-LABEL", MIXED);

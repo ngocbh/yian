@@ -72,6 +72,7 @@ import { gateTool, handClock } from "./helpers/inbox_fixtures.ts";
 import { wordEmbed } from "./helpers/memory_fakes.ts";
 import { processChatFlow, processEnv } from "./helpers/yian-host-api-child-hold.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
+import { movingCwd } from "./helpers/moving_cwd.ts";
 import {
   anthropicText,
   callReply,
@@ -1403,6 +1404,18 @@ nodes:
 output: \${a.output}
 `;
 
+  /** An agent, a search of the memory `cases`, and another agent. */
+  const RECALL = `id: recall
+name: recall
+input:
+  cases: !VectorDBMemory
+nodes:
+  a: {kind: agent, prompt: hi, llm_config: {provider: openai, model: gpt-5.5}}
+  found: {kind: call, depends_on: [a], call: {cases: search}, input: {query: bravo, k: 1}}
+  b: {kind: agent, depends_on: [found], prompt: hi, llm_config: {provider: openai, model: gpt-5.5}}
+output: \${b.output}
+`;
+
   test("without `connections` a run keeps the store its environment named first", async () => {
     const [own, other] = [ownPath(), ownPath()];
     await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
@@ -1475,6 +1488,49 @@ output: \${a.output}
         expect(sent.map(keyOf)).toEqual([OWN_KEY]);
       }),
     );
+  });
+
+  test("a relative path names the file it named at the call, wherever the process goes since", async () => {
+    const root = mkdtempSync(join(ROOT, "cwd-"));
+    const logins = {
+      login: { provider: "openai", key: OWN_KEY, model: "gpt-5.5" },
+      other: { provider: "openai", key: "sk-other", model: "gpt-5.5" },
+    };
+    const requests = await besideDecoys({}, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        const flow = await loadFlow(RECALL, { env: runEnv });
+        const log = join(root, "log.jsonl");
+        const memory = (connections: string) =>
+          new yian.VectorDBMemory({
+            path: join(root, "cases.db"),
+            embedding: { provider: "openai", model: "small" },
+            embed: defaultEmbed(runEnv, { connections }),
+          });
+        const stop = (event: RunEvent) => {
+          if (event instanceof NodeStarted && event.nodeId === "found") throw new Error("host stopped");
+        };
+        const run = (connections: string) =>
+          rejected(runFlow(flow, { cases: memory(connections) }, { log, env: runEnv, connections, onEvent: stop }));
+        expect(((await movingCwd(root, logins, run)) as Error).message).toBe("host stopped");
+        const result = await movingCwd(root, logins, (connections) =>
+          advance({ log, env: runEnv, connections, memory: { cases: memory(connections) } }),
+        );
+        expect(result.status, result.failure?.message).toBe("succeeded");
+        await movingCwd(root, logins, async (connections) => {
+          const models = defaultModelAccess(runEnv, { connections });
+          await null;
+          const plain = await runFlow(await loadFlow(PLAIN, { env: runEnv }), {}, { env: runEnv, models });
+          expect(plain.status, plain.failure?.message).toBe("succeeded");
+        });
+        return sent;
+      }),
+    );
+    expect(requests.map((sent) => [new URL(sent.url).pathname, keyOf(sent)])).toEqual([
+      ["/v1/responses", OWN_KEY],
+      ["/v1/embeddings", OWN_KEY],
+      ["/v1/responses", OWN_KEY],
+      ["/v1/responses", OWN_KEY],
+    ]);
   });
 
   test("a failed call shows no secret of the store it used", async () => {

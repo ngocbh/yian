@@ -55,6 +55,8 @@ import { getKnownModels, getModelOptions, isKnownModel, MODEL_OPTIONS } from "..
 import { listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import { type Send, virtualScheduler } from "../../src/platform.ts";
+import { movingCwd } from "../helpers/moving_cwd.ts";
+import { recorder, responsesText } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { testNode } from "../helpers/test_node.ts";
 
@@ -362,6 +364,21 @@ test("what a config's model is comes from the `connections` given, with no crede
     credentials.mockRestore();
     secrets.mockRestore();
   }
+});
+
+test("a subscription's model reads its tokens from the file a relative path named at the build", async () => {
+  const subscription = (accessToken: string) => ({
+    provider: "openai",
+    model: "gpt-5.5",
+    tokens: { accessToken, refreshToken: "refresh", expiresAt: 4_000_000_000, accountId: "account" },
+  });
+  const { requests, send } = recorder(responsesText("ok"));
+  const logins = { login: subscription("at-own"), other: subscription("at-other") };
+  const model = await movingCwd(home, logins, (connections) =>
+    chatModelFromConfig({ provider: "openai", model: "gpt-5.5" }, { env, connections, send }),
+  );
+  await collect(model.stream(HI));
+  expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer at-own"]);
 });
 
 test("structured_output takes only native or prompt, and dumps when set", () => {

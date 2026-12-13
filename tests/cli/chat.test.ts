@@ -540,6 +540,26 @@ test(
 );
 
 test(
+  "the banner on a terminal shows the login of the store its environment named first",
+  async () => {
+    const [own, other] = [join(tmp, "own", "auth.json"), join(tmp, "other", "auth.json")];
+    await seedLogin(own, { provider: "xai", key: "own-key", model: "grok-4.3" });
+    await seedLogin(other, { provider: "anthropic", key: "other-key", model: "claude" });
+    let asked = 0;
+    const environment = (name: string) =>
+      name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : other) : homeOnly(name);
+    const { io, stdin, screen } = chatIo({ tty: true, environment });
+    io.stdout = { ...io.stdout, isTTY: true };
+    const chatting = runChat(io, new AnsweringModel(() => textReply("")));
+    await until(() => screen().includes("yian chat"));
+    stdin.write(`/exit${ENTER}`);
+    expect((await chatting).code).toBe(0);
+    expect(screen()).toMatch(/xai\/grok-4\.3.* \(API key\)/);
+  },
+  TIMEOUT,
+);
+
+test(
   "a child's new default memory is noted by identity; its folder reaches neither the log nor the model",
   async () => {
     writeFileSync(

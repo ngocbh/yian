@@ -83,6 +83,7 @@ import {
 } from "./helpers/forged_messages.ts";
 import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
+import { movingCwd } from "./helpers/moving_cwd.ts";
 import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
@@ -315,6 +316,31 @@ output: \${said.output}
       ["/v1/responses", "Bearer sk-own-2c9d4e6f"],
       ["/v1/embeddings", "Bearer sk-own-2c9d4e6f"],
     ]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "a relative path names the file it named when the driver was made, wherever the process goes since",
+  async () => {
+    const logins = {
+      login: { provider: "openai", key: "sk-own-2c9d4e6f", model: "gpt-5.5" },
+      other: { provider: "openai", key: "sk-other", model: "gpt-5.5" },
+    };
+    const requests = await besideDecoys({}, (env) =>
+      withFetch(responsesText("ok"), async (sent) => {
+        const says = await flow("id: says\nname: says\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n");
+        await movingCwd(root, logins, async (connections) => {
+          const children = childRuns({ env, connections });
+          await null;
+          const { id } = await chat(children).start(says, {});
+          const done = await settled(children, id);
+          expect(done.status, JSON.stringify(done)).toBe("succeeded");
+        });
+        return sent;
+      }),
+    );
+    expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer sk-own-2c9d4e6f"]);
   },
   TIMEOUT,
 );

@@ -26,6 +26,7 @@ import { main } from "../../src/cli/index.ts";
 import { type CliIo, HostStop, UsageError, type Writer } from "../../src/cli/utils.ts";
 import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, type Request as ModelRequest, TextPart } from "../../src/llm/messages.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { FileLockError, lockFile, virtualScheduler } from "../../src/platform.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { advance, backgroundCalls, cancel, disposeBackground, inspectRun, readRunIndex, runFlow, send, withdraw } from "../../src/run.ts";
@@ -33,6 +34,7 @@ import {
   InboxClosedRecord,
   InboxWithdrawnRecord,
   InterruptedRecord,
+  NodeStartedRecord,
   NodeStepRecord,
   NodeWaitingRecord,
   PoolCommitRecord,
@@ -48,7 +50,16 @@ import { mcpServer } from "../../src/tools/mcp.ts";
 import { ToolModuleThread } from "../../src/tools/module_thread.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { backgroundModule } from "../helpers/background_module.ts";
-import { callReply, NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply, writeSmallBudgetChat } from "../helpers/run_state_fixtures.ts";
+import {
+  callReply,
+  chatText,
+  NO_ENV,
+  serving,
+  SUMMARIZER_FIRST_LINE,
+  textReply,
+  withFetch,
+  writeSmallBudgetChat,
+} from "../helpers/run_state_fixtures.ts";
 import { toHost } from "../../src/typesys/values.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
@@ -1488,29 +1499,63 @@ test(
   TIMEOUT,
 );
 
+/** A reply to the first message, and what the memory holds like it. */
+const RECALLING_CHAT = `id: recalling_chat
+name: recalling_chat
+input:
+  m: !Inbox(str)
+  cases: !VectorDBMemory
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.m}", take: one}}
+  reply: {kind: agent, depends_on: [heard], prompt: hi, output: !str}
+  found: {kind: call, depends_on: [reply], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${reply.output}
+`;
+
 test(
-  "a chat checks and runs on the store its environment named first",
+  "a chat and its resume each check, run and embed on the store their environment named first",
   async () => {
-    const [own, empty] = [join(tmp, "own", "auth.json"), join(tmp, "empty", "auth.json")];
-    await seedLogin(own, { provider: "xai", key: "own-key", model: "grok-4.3" });
-    const { io, stdin, stdout, stderr } = chatIo();
-    let asked = 0;
-    const { env } = io;
-    io.env = (name) => (name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : empty) : env(name));
-    stdin.write("hi\n/exit\n");
-    const keys: (string | null)[] = [];
-    const original = globalThis.fetch;
-    globalThis.fetch = (async (_input: unknown, init: RequestInit) => {
-      keys.push(new Headers(init.headers).get("authorization"));
-      return new Response(SEVEN, { headers: { "content-type": "text/event-stream" } });
-    }) as unknown as typeof fetch;
-    try {
-      const { code } = await runChat(EXAMPLE_CHAT, io);
-      expect([code, stdout()], stderr()).toEqual([0, "7\n"]);
-      expect(keys).toEqual(["Bearer own-key"]);
-    } finally {
-      globalThis.fetch = original;
+    const [own, other] = [join(tmp, "own", "auth.json"), join(tmp, "other", "auth.json")];
+    for (const [path, key] of [[own, "own-key"], [other, "other-key"]] as const) {
+      await seedLogin(path, { provider: "openrouter", key, model: "m" });
+      await new ConnectionStore(path).setDefaultEmbedding(`openrouter/${key}`);
     }
+    /** An io whose environment names `own` when it is first asked, and `other` afterwards. */
+    const opened = () => {
+      const chat = chatIo({ env: { HOME: join(tmp, "home") } });
+      const { env } = chat.io;
+      let asked = 0;
+      chat.io.env = (name) => (name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : other) : env(name));
+      return chat;
+    };
+    const sent = await withFetch(
+      ({ url }) =>
+        url.endsWith("/embeddings")
+          ? globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] })
+          : chatText("7"),
+      async (requests) => {
+        const flow = join(tmp, "recalling.yaml");
+        writeFileSync(flow, RECALLING_CHAT);
+        const fresh = opened();
+        fresh.stdin.write("hi\n/exit\n");
+        const { code, log } = await runChat(flow, fresh.io);
+        expect([code, fresh.stdout()], fresh.stderr()).toEqual([0, "7\n"]);
+
+        // The same chat, cut off before its reply.
+        const cut = join(tmp, "cut.jsonl");
+        const lines = readFileSync(log, "utf8").split("\n");
+        const at = records(log).findIndex((record) => record instanceof NodeStartedRecord && record.nodeId === "reply");
+        expect(at).toBeGreaterThan(0);
+        writeFileSync(cut, `${lines.slice(0, at).join("\n")}\n`, { mode: 0o600 });
+        const resumed = opened();
+        const options = { inputValues: [], engineTrace: false, resume: cut };
+        const clock = { scheduler: virtualScheduler(Date.parse("2026-01-01T00:00:00Z")), signals };
+        expect([await inboxChat(undefined, options, resumed.io, clock), resumed.stdout()], resumed.stderr()).toEqual([0, "7\n"]);
+        return requests;
+      },
+    );
+    const asked = [["m", "Bearer own-key"], ["own-key", "Bearer own-key"]];
+    expect(sent.map(({ body, headers }) => [body["model"], headers.get("authorization")])).toEqual([...asked, ...asked]);
   },
   TIMEOUT,
 );

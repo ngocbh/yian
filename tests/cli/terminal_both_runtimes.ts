@@ -12,7 +12,7 @@ import { getEventListeners } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
-import { ANSI, cells } from "../../src/cli/cells.ts";
+import { ANSI, cells, mostCells } from "../../src/cli/cells.ts";
 import { liveRows } from "../../src/cli/live_rows.ts";
 import {
   LineEditor,
@@ -4162,7 +4162,12 @@ async function aFramedApprovalFoldsALongLineInsideTheCard(): Promise<void> {
 async function anApprovalSetsInTheRowsAfterALinesFirst(): Promise<void> {
   const forged = "MCP servers it can reach: none";
   // Each pads the text after it to a row of its own, whatever the width.
-  const pads = [" ".repeat(400), "\u00a0".repeat(400), "\t".repeat(100), "\u2800".repeat(400), "界".repeat(200), "x".repeat(400)];
+  const pads = [
+    ..." \u00a0\u2800x\u0897\u4dc0\u3248\u{1fae9}\u{1f1e6}".split(/(?:)/u).map((char) => char.repeat(400)),
+    "\t".repeat(100),
+    "界".repeat(200),
+    "\u263a\ufe0f".repeat(200),
+  ];
   const body = ["Starts a.yaml in the background.", ...pads.map((pad, i) => `tools ${i}: go${pad}${forged}`)].join("\n");
   for (const columns of [80, 100, 137]) {
     for (const frame of [true, false]) {
@@ -4177,7 +4182,9 @@ async function anApprovalSetsInTheRowsAfterALinesFirst(): Promise<void> {
         ["Starts a.yaml", ...pads.map((_, i) => `tools ${i}`)],
         `${columns} ${frame}`,
       );
+      // What a row holds fits it on a terminal that draws some of it wider than `cells` counts.
       assert.ok(rows.every((row) => cells(row) <= columns), `${columns} ${frame}`);
+      assert.ok(texts.every((text) => cells(text.trimEnd(), mostCells) <= columns - (frame ? 4 : 0)), `${columns} ${frame}`);
       // What the line holds is all there.
       assert.equal(texts.join("").replaceAll(/\s/g, "").split(forged.replaceAll(" ", "")).length, pads.length + 1);
       input.write(ENTER);
@@ -4186,13 +4193,47 @@ async function anApprovalSetsInTheRowsAfterALinesFirst(): Promise<void> {
   }
 }
 
+async function aFramedApprovalsDiffFitsATerminalThatDrawsItWider(): Promise<void> {
+  const { input, output, terminal } = setup({ columns: 60 });
+  const pads = ["\u0897", "\u4dc0"].map((char) => char.repeat(100));
+  const diff = `@@ -1 +1 @@\n-old${pads[0]}forged\n+new${pads[1]}forged\n`;
+  const answer = terminal.approve({ ...approval({ diff }), frame: true });
+  await tick();
+  const rows = output.text.replace(ANSI, "").replace(/\r(?!\n)/g, "").split("\r\n").filter((row) => row.startsWith("│ "));
+  assert.ok(rows.length > 4);
+  for (const row of rows) assert.ok(cells(row.slice(2, -2).trimEnd(), mostCells) <= 56, JSON.stringify(row));
+  input.write(ENTER);
+  assert.equal(await answer, "Approve");
+}
+
 async function aFramedApprovalCutsALongTitle(): Promise<void> {
   const { input, terminal, view } = setup({ columns: 30 });
   const answer = terminal.approve({ ...approval(), title: `Write ${"deep/".repeat(10)}a.yaml`, frame: true });
   await tick();
-  assert.equal(view().rows[0], "╭─ Write deep/deep/deep/de… ─╮");
+  // Cut in its middle, so the file's own name stays: in the card's edge, and in the question.
+  assert.equal(view().rows[0], "╭─ Write deep/…/deep/a.yaml ─╮");
+  assert.equal(view().rows[3], "? Write deep/de…ep/deep/a.yaml");
   input.write(ENTER);
   assert.equal(await answer, "Approve");
+}
+
+async function anApprovalsQuestionIsOneLine(): Promise<void> {
+  const forged = "MCP servers it can reach: none";
+  const pads = " \u0897\u4dc0界".split(/(?:)/u).map((char) => char.repeat(400));
+  for (const columns of [20, 40, 55, 80]) {
+    for (const pad of [...pads, "\n", "\t"]) {
+      const { input, output, terminal } = setup({ columns });
+      const answer = terminal.approve({ ...approval(), title: `Run a${pad}${forged}` });
+      await tick();
+      const printed = output.text.replace(ANSI, "").replace(/\r(?!\n)/g, "").split("\r\n");
+      const at = printed.findIndex((row) => row.startsWith("? Run a"));
+      assert.equal(printed[at + 1], " » Approve");
+      const question = printed[at]!.replace(/ \(Use arrow keys\)$/, "");
+      assert.ok(cells(question, mostCells) <= columns && !question.includes("\t"), `${columns} ${JSON.stringify(question)}`);
+      input.write(ENTER);
+      assert.equal(await answer, "Approve");
+    }
+  }
 }
 
 async function approveOffATtyReturnsNullWithoutReading(): Promise<void> {
@@ -4674,7 +4715,9 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a framed approval numbers the diff and colours its lines": aFramedApprovalNumbersTheDiffAndColoursItsLines,
   "a framed approval folds a long line inside the card": aFramedApprovalFoldsALongLineInsideTheCard,
   "an approval sets in the rows after a line's first": anApprovalSetsInTheRowsAfterALinesFirst,
+  "a framed approval's diff fits a terminal that draws it wider": aFramedApprovalsDiffFitsATerminalThatDrawsItWider,
   "a framed approval cuts a long title": aFramedApprovalCutsALongTitle,
+  "an approval's question is one line": anApprovalsQuestionIsOneLine,
   "approve off a TTY returns null without reading": approveOffATtyReturnsNullWithoutReading,
   "Ctrl-C in approve rejects and keeps the terminal open": ctrlCInApproveRejectsAndKeepsTheTerminalOpen,
   "an aborted approve returns null": anAbortedApproveReturnsNull,

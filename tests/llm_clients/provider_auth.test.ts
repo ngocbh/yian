@@ -492,7 +492,7 @@ describe("ConnectionFault", () => {
       .toEqual(["ConnectionFault", "provider.connection_missing", "work", "openai", ID_A, null]);
     expect(missing.message).toBe(
       "connection 'work' this run uses is gone; put back the login file that held it (a login added again is another " +
-        "connection), or start a new run",
+        'connection), or rebind it: advance({ rebind: { work: "<connection>" } })',
     );
     const changed = new ConnectionFault({
       code: "provider.connection_changed",
@@ -503,15 +503,18 @@ describe("ConnectionFault", () => {
     expect([changed.provider, changed.recordedId, changed.currentId]).toEqual([null, ID_A, ID_B]);
     expect(changed.message).toBe(
       "connection 'work-2' this run uses changed since the run bound it; put back the login file that held it (a login " +
-        "added again is another connection), or start a new run",
+        'added again is another connection), or rebind it: advance({ rebind: { "work-2": "<connection>" } })',
     );
     const environment = new ConnectionFault({ code: "provider.connection_missing", connection: "env:OPENAI_API_KEY" });
     expect(environment.message).toBe(
-      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY and its endpoint as they were, or start " +
-        "a new run",
+      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY and its endpoint as they were, or rebind " +
+        'it: advance({ rebind: { "env:OPENAI_API_KEY": "<connection>" } })',
     );
     const server = new ConnectionFault({ code: "provider.connection_missing", connection: "env:VLLM_BASE_URL" });
-    expect(server.message).toBe("connection 'env:VLLM_BASE_URL' this run uses is gone; set VLLM_BASE_URL as it was, or start a new run");
+    expect(server.message).toBe(
+      "connection 'env:VLLM_BASE_URL' this run uses is gone; set VLLM_BASE_URL as it was, or rebind " +
+        'it: advance({ rebind: { "env:VLLM_BASE_URL": "<connection>" } })',
+    );
   });
 
   test("refuses a name that isn't a connection's and an unknown code, echoing neither", () => {

@@ -136,10 +136,11 @@ test("only the final log-only runtime and run API remain", () => {
     random: true,
     models: true,
     background: true,
+    rebind: true,
     checkLlmConfigs: true,
     checkOnly: true,
   };
-  expect(Object.keys(advanceOptions)).toHaveLength(23);
+  expect(Object.keys(advanceOptions)).toHaveLength(24);
   expect(run.advance.length).toBe(1);
 
   const result = new run.RunResult({ input: {}, status: "succeeded", runId: "r1", log: null });
@@ -181,6 +182,7 @@ test("the package root exports exactly its documented root list plus ToolAttempt
     cancel: run.cancel,
     pendingCalls: run.pendingCalls,
     nodeView: run.nodeView,
+    RebindRefused: run.RebindRefused,
     RunBusyError: run.RunBusyError,
     DeliveryRefused: run.DeliveryRefused,
     Failure,

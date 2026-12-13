@@ -295,7 +295,8 @@ function faultMessage(code: ConnectionFaultCode, connection: string): string {
   const fix = variable !== null
     ? `set ${variable} ${values}`
     : "put back the login file that held it (a login added again is another connection)";
-  return `connection '${connection}' this run uses ${what}; ${fix}, or start a new run`;
+  const key = /^[A-Za-z_]\w*$/.test(connection) ? connection : JSON.stringify(connection);
+  return `connection '${connection}' this run uses ${what}; ${fix}, or rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
 }
 
 /**
@@ -303,10 +304,11 @@ function faultMessage(code: ConnectionFaultCode, connection: string): string {
  * out.
  *
  * It is a host fault, not a failure: the run stays resumable, and goes on once the host restores
- * the connection. `connection` is the name the run requested it by; `provider` the faulted start's
- * provider, when known; `recordedId` the id the run bound, if any; `currentId` the id the name has
- * now, if any. `message` defaults to one for a name the run bound, which says what puts that connection
- * back; like any given, it never holds a path or a secret. Throws
+ * the connection or rebinds its name (`advance`'s `rebind`). `connection` is the name the run
+ * requested it by; `provider` the faulted start's provider, when known; `recordedId` the id the run
+ * bound, if any; `currentId` the id the name has now, if any. `message` defaults to one for a name
+ * the run bound, which says what puts that connection back; like any given, it never holds a path
+ * or a secret. Throws
  * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
  * (`checkRequestedName`), so a value pasted by mistake never shows.
  */

@@ -1245,10 +1245,8 @@ export class AgentNode extends Node {
    * Return the model config a start binds now, and the layers of a call-time agent's, else `null`;
    * nothing is recorded.
    *
-   * A static agent binds the config run start gave it, and a call-time one its layers as they just
-   * resolved. A start that runs again binds the connection name, provider and model its last step
-   * asked for, whatever the defaults are now. `bindStart` then finds the connection among those there
-   * are now, and checks it is the one the run bound that name to before.
+   * What it asks for is `startAsks`'s. `bindStart` then finds the connection among those there are now,
+   * and checks it is the one the run bound that name to before.
    *
    * @throws CapabilityFault, which is the host's to fix and leaves the run resumable: carrying a
    *   ConnectionFault when the connection is gone or changed, a StorageError when the saved
@@ -1258,7 +1256,7 @@ export class AgentNode extends Node {
    */
   private startConfig(
     inputs: Readonly<Record<string, unknown>>,
-    { prior, boundConnections, connections }: Omit<StartCheck, "interrupted">,
+    { prior, boundConnections, connections }: StartCheck,
   ): { readonly config: Record<string, unknown>; readonly layered: Record<string, unknown> | null } {
     const { callTime } = this;
     const path = callTime?.path ?? staticPathOf(this.id);
@@ -1277,23 +1275,37 @@ export class AgentNode extends Node {
     if (last !== null && logJson(last["layered_llm_config"] ?? null) !== logJson(layered)) {
       throw refuse("recorded config differs from the recomputed one");
     }
-    const asked = { ...(this.recordedLlmConfig(prior) ?? layered ?? this.llmConfig) };
-    delete asked["_connection"];
     try {
-      return { config: bindStart(asked, connections(), boundConnections, { path, label: this.llmConfigLabel, callTime }), layered };
+      return { config: bindStart(this.startAsks(inputs, prior), connections(), boundConnections, { path, label: this.llmConfigLabel, callTime }), layered };
     } catch (error) {
       throw credentialFault(error);
     }
   }
 
   /**
-   * Bind the connection a start would (`startConfig`), recording nothing. One that ends on an interrupt
-   * before it binds (`honorUnstarted`) needs none.
+   * Return the config a start binds: a static agent's is the one run start gave it, and a call-time one's
+   * its layers as they just resolved. A start that runs again asks for the connection name, provider and
+   * model its last step asked for, whatever the defaults are now.
+   */
+  private startAsks(inputs: Readonly<Record<string, unknown>>, prior: StartCheck["prior"]): Record<string, unknown> {
+    const layered = this.callTime === null ? null : (inputs[LLM_CONFIG_KEY] as Record<string, unknown>);
+    const asked = { ...(this.recordedLlmConfig(prior) ?? layered ?? this.llmConfig) };
+    delete asked["_connection"];
+    return asked;
+  }
+
+  /** The config the start binds (`startAsks`). One that ends on an interrupt before it binds (`honorUnstarted`) asks for none. */
+  override askedConfig(inputs: Readonly<Record<string, unknown>>, prior: StartCheck["prior"], interrupted: boolean): Readonly<Record<string, unknown>> | null {
+    if (interrupted && !prior.some((step) => step["kind"] === "model_call")) return null;
+    return this.startAsks(inputs, prior);
+  }
+
+  /**
+   * Bind the connection a start would (`startConfig`), recording nothing.
    *
    * @throws As `startConfig` does.
    */
   override checkStart(inputs: Readonly<Record<string, unknown>>, start: StartCheck): void {
-    if (start.interrupted && !start.prior.some((step) => step["kind"] === "model_call")) return;
     this.startConfig(inputs, start);
   }
 

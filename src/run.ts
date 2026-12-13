@@ -11,10 +11,11 @@
  *
  * Its names are the `yian/run` entry's, which `run_entry.ts` re-exports: it exports `runFlow`,
  * `advance` and `RunResult`, and re-exports the types of their `beforeToolCall` hook
- * (`tools/gate.ts`). Hosts reach a run by its log through
- * `send`, `withdraw`, `complete`, `release`, `close`, `interrupt`, `cancel` and `pendingCalls`;
- * their errors are `RunBusyError` and the re-exported `DeliveryRefused` (`runtime/state.ts`). For
- * hosts that show runs it also exports `inspectRun`, which reads where a run log stands, and
+ * (`tools/gate.ts`) and `RebindRefused`, why `advance` can't rebind a connection
+ * (`runtime/rebind.ts`). Hosts reach a run by its log through `send`, `withdraw`, `complete`,
+ * `release`, `close`, `interrupt`, `cancel` and `pendingCalls`; their errors are `RunBusyError` and
+ * the re-exported `DeliveryRefused` (`runtime/state.ts`). For hosts that show runs it also exports
+ * `inspectRun`, which reads where a run log stands, and
  * `staticNodes`, which names each node of a flow, and re-exports `staticPathOf` (`nodes/ids.ts`),
  * the lock-free readers `iterRunRecords`, `iterRunRecordsBackwards` (newest first) and
  * `runRecordAt` (one record by seq), `RunLogChangedError`,
@@ -112,6 +113,7 @@ import {
   type AgentConfig,
   blockProblem,
   checkModelConfig,
+  type Connection,
   type Connections,
   connectionsOption,
   type ConnectionView,
@@ -120,7 +122,7 @@ import {
   requestedNow,
   splitModelConfig,
 } from "./llm_clients/connection.ts";
-import { defaultModelAccess, embedsOnEnvironment, givenConnections, isOwnStore, type ModelAccess } from "./llm_clients/factory.ts";
+import { accessView, defaultModelAccess, embedsOnEnvironment, givenConnections, isOwnStore, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
@@ -176,10 +178,11 @@ import {
 } from "./runtime/background_owner.ts";
 import type { NoteLimits } from "./runtime/background_notes.ts";
 import { type LooseCall, owedNote, type PickUp } from "./runtime/background_reconcile.ts";
-import { checkStarts, type DeliveryOp, FlowEngine, prepareDelivery, resumedAttemptEvents } from "./runtime/engine.ts";
+import { checkStarts, type DeliveryOp, FlowEngine, nextStarts, prepareDelivery, resumedAttemptEvents } from "./runtime/engine.ts";
 import { LiveChannel } from "./runtime/live.ts";
 import { type MemoryBinding, memoryBindings, type MemoryDrift, RunMemories } from "./runtime/memories.ts";
 import { bindStarted } from "./runtime/eval_node.ts";
+import { rebindEntries, RebindRefused, reboundConfigs, reboundConnections } from "./runtime/rebind.ts";
 import {
   BackgroundCancelledRecord,
   BackgroundSettledRecord,
@@ -387,6 +390,7 @@ export type {
   GateDecision,
   ToolSource,
 } from "./tools/gate.ts";
+export { type RebindRefusal, RebindRefused } from "./runtime/rebind.ts";
 export { DeliveryRefused, type DeliveryRefusal } from "./runtime/state.ts";
 export {
   readRunIndex,
@@ -2191,8 +2195,8 @@ function recordedSkills(flow: CompiledFlow, skills: ReadonlyMap<string, Skill> |
 /**
  * @internal A check of the recorded model configs before a resume appends anything (the CLI's
  * credential check). It gets a copy of the recorded effective map plus each started agent's recorded
- * config keyed by its node id. A throw, or a rejection of the promise it returns, stops the resume
- * and appends nothing.
+ * config keyed by its node id, each on the connection its name stands for now (`reboundConfigs`). A
+ * throw, or a rejection of the promise it returns, stops the resume and appends nothing.
  */
 export type LlmConfigsCheck = (configs: Record<string, AgentConfig>) => unknown;
 
@@ -2280,6 +2284,16 @@ export interface AdvanceOptions {
    * here, or sends another way now.
    */
   connections?: Connections;
+  /**
+   * The connection each name the run asks for stands for from now on, by its name among the saved and
+   * environment connections: `{ work: "work-2" }`, or `{ work: "work" }` for one added again. A name can be
+   * rebound once an agent has bound it, or when one about to start asks for it; the connection must have the
+   * provider and method of the one it replaces, and fit the config of each agent that asks for the name. The
+   * log records the new ones with this resume (`RunResumed.rebound`), so a later `advance` needs no `rebind`.
+   * An entry that gives the connection the run has already changes nothing, so the same call is safe to make
+   * again. Refused, with nothing appended, by a `RebindRefused`.
+   */
+  rebind?: Readonly<Record<string, string>> | null;
   /** For tests: as `runFlow`'s `models`. */
   models?: ModelAccess | null;
   /** As `runFlow`'s, checked again on each resume; the log doesn't hold it. */
@@ -2375,6 +2389,7 @@ export interface AdvanceOptions {
  *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
  * @throws ConnectionFault when the connection of an agent it would start or wake is gone or another one
  *   now, with nothing appended; or of one it starts later, recorded as a stop.
+ * @throws RebindRefused (a RangeError) when `rebind` can't be done, with its `code`; nothing is appended.
  * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
@@ -2402,6 +2417,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
     const split = checkDriveOptions(options, true);
     // Like the log, before the hold is awaited.
     const connections = givenConnections(options, env);
+    const rebinds = rebindEntries(options.rebind);
     if ("llmConfig" in options) {
       throw new YianRangeError(
         "advance takes no llmConfig: a run keeps the model settings its log recorded, and its provider's key comes " +
@@ -2448,6 +2464,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       checkMemoryEmbeds(memoryBound, connections);
       // A finished run opens no tools. Another process may have ended it: the calls it ran here stop.
       if (state.result !== null) {
+        if (rebinds.size > 0) throw new RebindRefused("rebind.finished", `the run of ${log} has finished, so it can't be rebound`);
         BACKGROUND.ownerOf(key)?.sawState(state.background, state.waits);
         return resultFromState(state, log, [], [], key);
       }
@@ -2470,17 +2487,16 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // A crash or a stop left work unfinished, or the last segment ended before its run_waiting.
       const crashed =
         state.inFlight.size > 0 || state.lastStopSequence !== null || state.waits.lastFrontier !== "run_waiting";
-      const forced = crashed || numWorkers !== state.numWorkers;
+      let forced = crashed || numWorkers !== state.numWorkers;
       const delivery = { env, flow: hostFlow };
       const background = segmentBackground(state, key, { log, delivery, scheduler, options: options.background ?? null });
       // The background calls no live owner minds, which the reconcile below takes up.
       const loose = background?.owner.loose(state.background) ?? [];
       const still = () =>
         !forced && state.ready.length === 0 && wakeableNodes(state.waits).length === 0 && dueTimeouts(state.waits, scheduler.now()).size === 0;
-      // Nothing can move: the run still waits, and nothing is appended.
-      if (!checkOnly && loose.length === 0 && still()) return resultFromState(state, log, [], [], key);
-      // A hooked segment of a run not gated yet records that it is from now on.
-      const resume = forced || (gate !== null && !state.gated);
+      const nothingMoves = () => loose.length === 0 && still();
+      // Nothing can move: the run still waits, and nothing is appended. A rebind is checked first.
+      if (!checkOnly && rebinds.size === 0 && nothingMoves()) return resultFromState(state, log, [], [], key);
       if (start.yianVersion !== VERSION) {
         warn(`run log ${log} was started by yian ${start.yianVersion}; resuming it with yian ${VERSION}`);
       }
@@ -2494,11 +2510,18 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         staticAgentLabels(flow.compiled),
         staticPathKeys(Object.keys(inFlight)),
       );
+      const starts = nextStarts(state, scheduler.now());
+      const rebound = reboundConnections(state, rebinds, () => accessView(models), starts);
+      const bound = new Map<string, Connection>([...state.connections, ...Object.entries(rebound)]);
       if (options.checkLlmConfigs != null) {
-        await options.checkLlmConfigs(recordedLlm);
+        await options.checkLlmConfigs(reboundConfigs(recordedLlm, bound));
       }
       // Before a record of this segment, its reconcile's included: an agent that can't go on yet cuts no other.
-      checkStarts(state, models, scheduler.now());
+      // Read after the check above, which may have asked the person for a key.
+      let view: ConnectionView | null | undefined;
+      checkStarts(starts, () => (view === undefined ? (view = accessView(models)) : view), bound);
+      if (Object.keys(rebound).length > 0) forced = true;
+      else if (!checkOnly && nothingMoves()) return resultFromState(state, log, [], [], key);
       // Skills need no server, so a changed one is refused before any server starts, as is a server
       // passed as something else.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));
@@ -2548,7 +2571,9 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         // A re-attach alone moves nothing.
         if (still()) return resultFromState(state, log, [], reopened.drift, key);
       }
-      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null }) : null;
+      // A hooked segment of a run not gated yet records that it is from now on.
+      const resume = forced || (gate !== null && !state.gated);
+      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null, rebound }) : null;
       const observers = prepared === null ? [] : commitPrepared(appender, state, prepared);
       const lead =
         prepared === null ? [] : [...observers, ...resumedAttemptEvents(state, prepared.record as RunResumedRecord)];

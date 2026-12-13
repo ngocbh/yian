@@ -7,7 +7,8 @@
  *   of a load refused because the flow is a flow template; `inspectTemplate`, with its `Place`,
  *   `TemplateHole` and `TemplateReport` (`compose/loader`), which lists a flow template's holes and
  *   who filled each;
- * - running: `runFlow` and `advance` (`run`), and the types of their `beforeToolCall` hook,
+ * - running: `runFlow` and `advance` (`run`), `RebindRefused`, with `RebindRefusal`, why a run's
+ *   connection can't be rebound (`runtime/rebind`), and the types of their `beforeToolCall` hook,
  *   `BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource` and `FlowCallScope`
  *   (`tools/gate`);
  * - a flow's inputs before a run: `inputSchema` and `checkInputs`, with `CheckInputsOptions`,
@@ -119,6 +120,8 @@ export {
   type NodeView,
   nodeView,
   pendingCalls,
+  type RebindRefusal,
+  RebindRefused,
   release,
   type ReleaseOptions,
   RunBusyError,

@@ -154,6 +154,8 @@ export {
   PoolCommitRecord,
   readRunIndex,
   readRunMedia,
+  type RebindRefusal,
+  RebindRefused,
   type RecordedMemoryTool,
   release,
   type ReleaseOptions,

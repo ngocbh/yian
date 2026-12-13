@@ -629,8 +629,6 @@ export function storageFault(error: unknown): unknown {
 export interface StartCheck {
   /** The steps the node's earlier starts recorded, in order. */
   readonly prior: readonly Readonly<Record<string, unknown>>[];
-  /** Whether the start would find an interrupt pending. */
-  readonly interrupted: boolean;
   /** The connections the run has bound so far, by requested name. */
   readonly boundConnections: ReadonlyMap<string, Connection>;
   /** Read the connections there are now (`accessView`); throws as `connectionView` does. */
@@ -1674,9 +1672,25 @@ export abstract class Node {
   }
 
   /**
-   * Check that a start of this node now would find what it needs outside the run, changing nothing:
-   * `advance` asks each node declaring `needsModels` it is about to start or wake, before it appends
-   * anything. An AGENT binds its connection; the base needs nothing.
+   * Return the model config a start of this node now would bind a connection for, or `null` when it would
+   * bind none, as the base does. `advance` asks each node declaring `needsModels` it is about to start or
+   * wake, before it appends anything.
+   *
+   * @param inputs The inputs the start would bind.
+   * @param prior The steps the node's earlier starts recorded, in order.
+   * @param interrupted Whether the start would find an interrupt pending.
+   */
+  askedConfig(
+    inputs: Readonly<Record<string, unknown>>,
+    prior: StartCheck["prior"],
+    interrupted: boolean,
+  ): Readonly<Record<string, unknown>> | null {
+    return null;
+  }
+
+  /**
+   * Check, changing nothing, that a start of this node now would find the connection it asks for
+   * (`askedConfig`).
    *
    * @param inputs The inputs the start would bind.
    * @throws What the start would throw.

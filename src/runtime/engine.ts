@@ -36,8 +36,7 @@ import {
   ToolCallFinished,
 } from "../events.ts";
 import { ConnectionFault } from "../llm_clients/auth/common.ts";
-import type { ConnectionView } from "../llm_clients/connection.ts";
-import { accessView, type ModelAccess } from "../llm_clients/factory.ts";
+import type { ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
 import {
   CapabilityFault,
@@ -45,11 +44,13 @@ import {
   Grow,
   isActionMessage,
   markerMessage,
+  type Node,
   type NodeBackground,
   type NodeMemories,
   Output,
   type Pending,
   Route,
+  type StartCheck,
   type SteerInbox,
 } from "../nodes/base.ts";
 import { BindingError, copyValue, type SourceResolver } from "../nodes/binding.ts";
@@ -391,30 +392,55 @@ function idleEvaluations(state: RunState, nodeId: string): ReadonlySet<number> {
   return new Set(began.filter((at, index) => index + 1 < began.length && !configs.some((seq) => seq > at && seq < began[index + 1]!)));
 }
 
+/** A start an engine would make at once, of a node that binds a connection. */
+export interface NextStart {
+  readonly nodeId: string;
+  readonly node: Node;
+  /** The inputs the start would bind. */
+  readonly inputs: Readonly<Record<string, unknown>>;
+  /** The steps the node's earlier starts recorded, in order. */
+  readonly prior: StartCheck["prior"];
+  /** The model config it asks a connection for (`Node.askedConfig`). */
+  readonly asked: Readonly<Record<string, unknown>>;
+}
+
 /**
- * Check, changing nothing, that each node an engine over `state` would start or wake at once finds what it
- * needs outside the run (`Node.checkStart`): those in flight, those ready, and the waiting ones whose calls
- * are settled, or past their deadline at `now`. So an agent whose connection is gone doesn't let the others
- * start or wake, only to be cut. A node whose inputs don't bind fails by itself, so it isn't checked.
- *
- * @param models The run's model access, whose connections are read once, if a start needs them.
- * @throws What a start would: a ConnectionFault, a StorageError, or a RangeError for a log whose agent's
- *   recorded config isn't its flow's.
+ * Return the starts an engine over `state` would make at once that bind a connection: of the nodes in flight,
+ * those ready, and the waiting ones whose calls are settled, or past their deadline at `now`. A node whose
+ * inputs don't bind fails by itself, so it isn't one.
  */
-export function checkStarts(state: RunState, models: ModelAccess, now: number): void {
+export function nextStarts(state: RunState, now: number): NextStart[] {
   const { waits: w, flow, pool } = state;
-  let view: ConnectionView | null | undefined;
-  const connections = () => (view === undefined ? (view = accessView(models)) : view);
+  const starts: NextStart[] = [];
   for (const nodeId of new Set([...state.inFlight, ...state.ready, ...wakeableNodes(w), ...dueTimeouts(w, now).keys()])) {
     const node = flow.nodes.get(nodeId)!;
     if (node.needsModels !== true) continue;
+    const prior = state.nodeSteps.get(nodeId) ?? [];
     try {
-      node.checkStart(bindStarted(node, flow, pool, state.wiringOverrides.get(nodeId) ?? null), {
-        prior: state.nodeSteps.get(nodeId) ?? [],
-        interrupted: startsInterrupted(state, nodeId),
-        boundConnections: state.connections,
-        connections,
-      });
+      const inputs = bindStarted(node, flow, pool, state.wiringOverrides.get(nodeId) ?? null);
+      const asked = node.askedConfig(inputs, prior, startsInterrupted(state, nodeId));
+      if (asked !== null) starts.push({ nodeId, node, inputs, prior, asked });
+    } catch (error) {
+      if (!(error instanceof BindingError)) throw error;
+    }
+  }
+  return starts;
+}
+
+/**
+ * Check, changing nothing, that each of `starts` finds its connection (`Node.checkStart`). So an agent whose
+ * connection is gone doesn't let the others start or wake, only to be cut. One whose config is refused fails by
+ * itself, so it passes.
+ *
+ * @param connections Reads the connections there are now.
+ * @param bound The connections the run has bound, by requested name.
+ * @throws What a start would: a ConnectionFault, a StorageError, or a RangeError for a log whose agent's
+ *   recorded config isn't its flow's.
+ */
+export function checkStarts(starts: readonly NextStart[], connections: StartCheck["connections"], bound: StartCheck["boundConnections"]): void {
+  for (const { node, inputs, prior } of starts) {
+    try {
+      node.checkStart(inputs, { prior, boundConnections: bound, connections });
     } catch (error) {
       if (error instanceof BindingError) continue;
       throw error instanceof CapabilityFault ? error.original : error;

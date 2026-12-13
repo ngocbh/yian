@@ -22,7 +22,7 @@ import { pending } from "../../src/tools/context.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { answers, ConnectionRig, keyOf } from "../helpers/connection_rig.ts";
-import { callReply, crashAfter, recording, rejected, sse, textReply } from "../helpers/run_state_fixtures.ts";
+import { callReply, crashAfter, recording, rejected, sse, textReply, toolReply } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-rebind-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -419,13 +419,28 @@ describe("refused, with the log as it was", () => {
     expect(await refused(rig, options, { other: "work" }, "rebind.unknown_name")).not.toContain(key);
   });
 
-  test("a finished run, and models that bind no connections", async () => {
+  test("a connection with no model, for an agent about to start that has none of its own", async () => {
+    const rig = new Rig({ OPENAI_API_KEY: "sk-b" });
+    for (const name of ["gone", "work"]) await rig.save(name, `sk-${name}`);
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
+    const flow = await flowOf(picks, `b: {kind: agent, prompt: hi, depends_on: [pick], llm_config: {connection: ${names[1]}}}`);
+    await rejected(runFlow(flow, {}, { ...options, onEvent: stopAfter("pick") }));
+    await rig.store.remove("gone");
+    expect(await refused(rig, options, { gone: "env:OPENAI_API_KEY" }, "rebind.model")).toBe(
+      "the run can't rebind 'gone' there: node 'b' sets no model, and that one has none; set YIAN_DEFAULT_MODEL, or the model of a saved connection",
+    );
+    const other = rig.text();
+    expect((await advance({ ...options, rebind: { gone: "work" } })).output).toBe("ok");
+    writeFileSync(rig.log, other);
+    rig.vars["YIAN_DEFAULT_MODEL"] = "gpt-y";
+    expect((await advance({ ...options, rebind: { gone: "env:OPENAI_API_KEY" } })).output).toBe("ok");
+    expect(options.models.requests.map(({ body }) => (body as Record<string, unknown>)["model"])).toEqual(["gpt-x", "gpt-y"]);
+  });
+
+  test("models that bind no connections", async () => {
     const { rig, options, models } = await answered(on());
     const { connections: _, ...own } = models;
     await refused(rig, { ...options, models: own }, { work: "work" }, "rebind.models");
-    expect((await advance(options)).status).toBe("succeeded");
-    await refused(rig, options, { work: "work" }, "rebind.finished");
-    expect((await advance({ ...options, rebind: {} })).status).toBe("succeeded");
   });
 
   test("a rebind of another form is the caller's mistake, which shows no value", async () => {
@@ -454,6 +469,74 @@ test("one entry that is refused stops them all, and a lost connection no entry c
   expect(await rejected(advance({ ...shared, rebind: { a: "c" } }))).toMatchObject({ code: "provider.connection_missing", connection: "b" });
   expect(two.text()).toBe(before);
   expect((await advance({ ...shared, rebind: { a: "c", b: "c" } })).status).toBe("succeeded");
+});
+
+// --- agents of a child flow ------------------------------------------------- //
+
+describe("an agent inside a node that has begun", () => {
+  /** A flow whose helper `sub` has `nodes`, its output `output`, and whose node \`c\` runs it as `run` says. */
+  const helper = (nodes: string[], run: string, output = "!str ${y.output}") =>
+    loadFlow(
+      `id: f\nname: f\ndefs:\n  sub:\n    description: a helper\n    input: {v: !str }\n    nodes:\n` +
+        `${nodes.map((node) => `      ${node}\n`).join("")}    output: ${output}\nnodes:\n  c: ${run}\noutput: \${c.output}\n`,
+    );
+  const pick = "pick: {kind: code, output: !str , code: \"return 'gone'\"}";
+  const x = "x: {kind: agent, prompt: hi, depends_on: [pick], llm_config: {connection: gone}}";
+  const y = "y: {kind: agent, prompt: hi, depends_on: [x], llm_config: {connection: gone, openai: {temperature: 0.5}}}";
+
+  /** Run `flow` until the node `after` ended and its agents' connection, `gone`, was removed, with others saved. */
+  async function begun(flow: Awaited<ReturnType<typeof helper>>, after: string, replies = answers("ok")) {
+    const rig = new Rig();
+    await rig.subscribe("chatgpt");
+    await rig.save("claude", "sk-c", { provider: "anthropic" });
+    for (const name of ["gone", "work"]) await rig.save(name, `sk-${name}`);
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, replies) };
+    expect(await rejected(runFlow(flow, {}, { ...options, onEvent: stopAfter(after) }))).toMatchObject({ message: "host stopped" });
+    await rig.store.remove("gone");
+    return { rig, options };
+  }
+
+  test.each([
+    ["a call", "{kind: call, call: sub, input: {v: z}}", "c/pick", "c/y"],
+    ["a map", '{kind: map, over: [p, q], parallel: false, call: sub, input: {v: "${item}"}}', "c#0/pick", "c/y"],
+    ["a loop", "{kind: loop, call: sub, input: {v: z}, times: 2}", "c#0/pick", "c/y"],
+    ["an agent whose tool is the flow", "{kind: agent, prompt: hi, tools: [sub], llm_config: {connection: work}}", "c/sub#0/pick", "c/sub/y"],
+  ])("%s is checked too, though it starts later", async (_, run, after, node) => {
+    const output = run.includes("loop") ? '{v: "${y.output}"}' : undefined;
+    const tool = run.includes("tools");
+    const { rig, options } = await begun(await helper([pick, x, y], run, output), after, (sent, count) =>
+      tool && count === 1 ? toolReply("sub", '{"v":"z"}') : answers("ok")(sent, count),
+    );
+    expect(await refused(rig, options, { gone: "chatgpt" }, "rebind.block")).toContain(`node '${node}'`);
+    const result = await advance({ ...options, rebind: { gone: "work" } });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+  });
+
+  test("one a later turn of a loop starts again, though this turn skipped it", async () => {
+    const gated = [
+      "pick: {kind: code, output: !bool , code: return true}",
+      "gate: {kind: case, cases: [{when: pick.output, then: x}], else: y}",
+      "x: {kind: agent, prompt: hi, llm_config: {connection: gone}}",
+      "y: {kind: agent, prompt: hi, llm_config: {connection: gone, openai: {temperature: 0.5}}}",
+    ];
+    const either = "${x.output :- y.output}";
+    const loop = await begun(await helper(gated, "{kind: loop, call: sub, input: {v: z}, times: 2}", `{v: "${either}"}`), "c#0/gate");
+    expect(await refused(loop.rig, loop.options, { gone: "chatgpt" }, "rebind.block")).toContain("node 'c/y'");
+    // In a call nothing starts it any more.
+    const call = await begun(await helper(gated, "{kind: call, call: sub, input: {v: z}}", `!str "${either}"`), "c/gate");
+    expect((await advance({ ...call.options, rebind: { gone: "chatgpt" } })).output).toBe("ok");
+  });
+
+  test("has the provider it sets checked, as one outside is", async () => {
+    const nodes = [
+      pick,
+      'x: {kind: agent, prompt: hi, llm_config: {connection: "${pick.output}"}}',
+      "y: {kind: agent, prompt: hi, depends_on: [x], llm_config: {connection: gone, provider: openai, model: gpt-x}}",
+    ];
+    const { rig, options } = await begun(await helper(nodes, "{kind: call, call: sub, input: {v: z}}"), "c/pick");
+    expect(await refused(rig, options, { gone: "claude" }, "rebind.provider")).toContain("node 'c/y' asks for provider openai");
+    expect((await advance({ ...options, rebind: { gone: "work" } })).output).toBe("ok");
+  });
 });
 
 test("an agent the run skipped no longer asks for the name", async () => {
@@ -500,7 +583,7 @@ describe("an Anthropic agent in the middle of its tool calls", () => {
     const { rig, options, callId } = await thinking("enabled");
     const message = await refused(rig, options, { work: "work" }, "rebind.thinking");
     expect(message).toContain("node 'a'");
-    expect(message).toContain("interrupt");
+    expect(message).toContain("Once that turn is interrupted it can be rebound, though Anthropic may still refuse its next one");
     await complete(rig.log, callId, { output: "yes" }, { env: rig.env });
     await refused(rig, options, { work: "work" }, "rebind.thinking");
     await interrupt(rig.log, "notes", { env: rig.env });
@@ -581,11 +664,20 @@ test("a crash at any record of a rebound resume: the same rebind goes on, record
   }
 });
 
-test("a run that was cancelled refuses a rebind, and its stop says nothing of it", async () => {
-  const { rig, options } = await answered([asking("a", "{connection: work}")]);
-  await cancel(rig.log, { env: rig.env });
-  await refused(rig, options, { work: "work" }, "rebind.finished");
-  expect(inspectRun(rig.log)).toMatchObject({ status: "cancelled", stop: null });
+test("a finished run has nothing to rebind: it gives its result, however it ended", async () => {
+  for (const end of ["succeeded", "cancelled"] as const) {
+    const { rig, options } = await answered([asking("a", "{connection: work}")]);
+    if (end === "cancelled") await cancel(rig.log, { env: rig.env });
+    else await advance(options);
+    const before = rig.text();
+    for (const rebind of [{ work: "work" }, { work: "nope" }] as Record<string, string>[]) {
+      expect((await advance({ ...options, rebind })).status).toBe(end);
+    }
+    // A form no run takes is still the caller's mistake.
+    expect(await rejected(advance({ ...options, rebind: ["work"] as never }))).toBeInstanceOf(TypeError);
+    expect(rig.text()).toBe(before);
+    expect(inspectRun(rig.log)).toMatchObject({ status: end, stop: null });
+  }
 });
 
 test.each([

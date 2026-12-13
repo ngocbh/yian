@@ -279,13 +279,17 @@ await advance({ log, env, connections, rebind: { work: "work-2" } });
 - The new one is named as your store or `env` names it now. For a login removed and added again as `work`,
   that is `{ work: "work" }`.
 - The log records it, so later calls need no `rebind`. Each agent that asks for the name goes on there with
-  its conversation so far: one that was cut reuses its recorded steps, and only its earlier
-  [thinking](/agents/#thinking-in-a-history) stays behind.
+  its conversation so far, and one that was cut reuses its recorded steps. Its earlier
+  [thinking](/agents/#thinking-in-a-history) stays behind, unless the new connection is the old login edited
+  by hand, with another endpoint for instance: that is still the same login, so its thinking goes there too.
 - If several names are lost, rebind them in one call: nothing is recorded until every agent about to start
   finds its connection.
-- An entry that changes nothing writes nothing, so after a crash you can make the same call again.
+- An entry that changes nothing writes nothing, and a finished run gives its result as without `rebind`, so
+  after a crash you can make the same call again.
 - yian doesn't check that the new connection serves the agents' models. Check that yourself: a model it lacks
-  fails the next call.
+  fails the next call. Nor can it check an agent that starts later and takes its connection from a value, such
+  as a node's output: if that agent sets no model and the new connection has none, as an `env:` one, the run
+  fails.
 
 A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
 was:
@@ -296,9 +300,9 @@ was:
 | `rebind.name` | No run can ask for a name like this one, or it is a key |
 | `rebind.target` | The new connection isn't there or can't be used. The message doesn't show the name you gave, in case it was a key |
 | `rebind.provider`, `rebind.method` | The new connection is another provider's, or logs in another way, such as with a key in place of a ChatGPT subscription |
+| `rebind.model` | An agent about to start sets no model, the new connection has none, as an `env:` one, and `YIAN_DEFAULT_MODEL` isn't set |
 | `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |
-| `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. [Interrupt](#interrupt-and-cancel) it, then rebind |
-| `rebind.finished` | The run has ended |
+| `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. Once you [interrupt](#interrupt-and-cancel) that turn it can be rebound, though Anthropic may still refuse its next one, whose history lacks that thinking |
 | `rebind.models` | You passed `models` of your own, which use no connections |
 
 ### Check inputs before a run

@@ -3,8 +3,8 @@
  * for stands for from now on. It is checked against everything of the run that asks for the name before
  * any of it is recorded (`RunResumed.rebound`).
  *
- * Knows about: compile/llm_cascade, diagnostics, llm_clients (connections), runtime (the state, the starts an
- *              advance makes), typesys.
+ * Knows about: compile/llm_cascade, diagnostics, llm_clients (connections), nodes/ids, runtime (the state, the
+ *              starts an advance makes), typesys.
  */
 
 import { inFlightLlmConfigs } from "../compile/llm_cascade.ts";
@@ -21,6 +21,7 @@ import {
   startName,
 } from "../llm_clients/connection.ts";
 import { isRequestedName } from "../llm_clients/connection_settings.ts";
+import { staticPathOf } from "../nodes/ids.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isRecord } from "../typesys/values.ts";
 import { NodeState } from "./common.ts";
@@ -29,13 +30,13 @@ import { type RunState, startsInterrupted } from "./state.ts";
 
 /** Why a rebind is refused. */
 export type RebindRefusal =
-  | "rebind.finished"
   | "rebind.models"
   | "rebind.name"
   | "rebind.unknown_name"
   | "rebind.target"
   | "rebind.provider"
   | "rebind.method"
+  | "rebind.model"
   | "rebind.block"
   | "rebind.thinking";
 
@@ -86,7 +87,7 @@ export function rebindEntries(rebind: unknown): ReadonlyMap<string, string> {
  * A name can be rebound once an agent has bound it, or when one of `starts` asks for it. The connection must
  * be of the provider and method the run bound the name to, so it fits each agent that started on it, and fit
  * every other config that asks for it: those of `starts`, and the ones run start fixed of agents that may
- * still start.
+ * still start. A config that a later agent gets from a value is known only as it starts.
  *
  * @param connections Reads the connections there are now; read only for an entry.
  * @param starts The starts this advance would make at once (`nextStarts`).
@@ -103,10 +104,11 @@ export function reboundConnections(
   if (view === null) throw new RebindRefused("rebind.models", "the models given to this run bind no connections, so none can be rebound");
   const started = Object.entries(inFlightLlmConfigs(state.flow.nodes, state.nodeSteps));
   const starting = starts.map(({ nodeId, asked }): Asking => ({ node: nodeId, name: askedName(view, asked), config: asked }));
+  const mayStart = laterStarts(state);
   const asking: Asking[] = [
     ...starting,
     ...Object.entries(state.effectiveLlmByStaticPath)
-      .filter(([path]) => mayStart(state, path))
+      .filter(([path]) => mayStart(path))
       .map(([node, config]) => ({ node, name: config["connection"] as string | null, config })),
   ];
   const known = new Set([...state.connections.keys(), ...starting.flatMap(({ name }) => name ?? [])]);
@@ -127,10 +129,15 @@ export function reboundConnections(
       if (wanted !== null && wanted !== given.provider) {
         throw refuse("rebind.provider", `node ${reprText(node)} asks for provider ${wanted}, and that one's is ${given.provider}`);
       }
+      const model = config["model"] ?? given.model ?? view.defaultModel;
+      if (model === null) {
+        const fix = "set YIAN_DEFAULT_MODEL, or the model of a saved connection";
+        throw refuse("rebind.model", `node ${reprText(node)} sets no model, and that one has none; ${fix}`);
+      }
       const on = { ...config, provider: given.provider };
-      const problem = blockRefusal(on, given, view.defaultModel);
+      const problem = blockRefusal({ ...on, model }, connectionRecord(given));
       // One that the provider's usual API refuses too isn't the rebind's to fix: its start fails by itself.
-      if (problem !== null && blockRefusal(on, bound, null) === null) {
+      if (problem !== null && blockRefusal(on, bound) === null) {
         throw refuse("rebind.block", blockProblem(`node ${reprText(node)} llm_config`, refusedBlock(on).slice(1), problem));
       }
     }
@@ -140,7 +147,8 @@ export function reboundConnections(
         throw refuse(
           "rebind.thinking",
           `node ${reprText(node)} is in the middle of its tool calls with Anthropic's manual thinking, which only the ` +
-            "connection that gave it takes back; interrupt that turn first",
+            "connection that gave it takes back. Once that turn is interrupted it can be rebound, though Anthropic may " +
+            "still refuse its next one",
         );
       }
     }
@@ -179,9 +187,13 @@ function askedName(view: ConnectionView, config: Readonly<Record<string, unknown
   }
 }
 
-/** Whether an agent at the static path `path` may still start: the top-level node it is in hasn't ended. */
-function mayStart(state: RunState, path: string): boolean {
-  return state.nodeState.get(path.split("/")[0]!) === NodeState.UNKNOWN;
+/**
+ * Return whether an agent at a static path may still start: it, or a node it is inside of, is undecided. A call,
+ * map or loop that has begun isn't, but its nodes are there now, with a loop's next turn under its own path.
+ */
+function laterStarts(state: RunState): (path: string) => boolean {
+  const undecided = new Set([...state.nodeState].flatMap(([id, now]) => (now === NodeState.UNKNOWN ? [staticPathOf(id)] : [])));
+  return (path) => path.split("/").some((_, i, segments) => undecided.has(segments.slice(0, i + 1).join("/")));
 }
 
 /** The refusal of `name`, which isn't one of `known`, the names the run can rebind. */
@@ -211,15 +223,10 @@ function targetOf(view: ConnectionView, name: string, target: string): NamedConn
   throw new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`);
 }
 
-/** Why `connection` refuses what `config` sets, on `defaultModel` when neither has a model; `null` when it takes it. */
-function blockRefusal(config: Readonly<Record<string, unknown>>, connection: NamedConnection | Connection | null, defaultModel: string | null): string | null {
-  const named = connection !== null && "headerNames" in connection ? connection : null;
+/** Why `connection` refuses what `config` sets; `null` when it takes it. */
+function blockRefusal(config: Readonly<Record<string, unknown>>, connection: Connection | null): string | null {
   try {
-    checkModelConfig({
-      ...config,
-      model: config["model"] ?? named?.model ?? defaultModel,
-      _connection: named === null ? connection : connectionRecord(named),
-    });
+    checkModelConfig({ ...config, _connection: connection });
     return null;
   } catch (error) {
     if (error instanceof RangeError) return error.message;

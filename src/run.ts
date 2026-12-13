@@ -182,7 +182,7 @@ import { checkStarts, type DeliveryOp, FlowEngine, nextStarts, prepareDelivery, 
 import { LiveChannel } from "./runtime/live.ts";
 import { type MemoryBinding, memoryBindings, type MemoryDrift, RunMemories } from "./runtime/memories.ts";
 import { bindStarted } from "./runtime/eval_node.ts";
-import { rebindEntries, RebindRefused, reboundConfigs, reboundConnections } from "./runtime/rebind.ts";
+import { rebindEntries, reboundConfigs, reboundConnections } from "./runtime/rebind.ts";
 import {
   BackgroundCancelledRecord,
   BackgroundSettledRecord,
@@ -2290,8 +2290,8 @@ export interface AdvanceOptions {
    * rebound once an agent has bound it, or when one about to start asks for it; the connection must have the
    * provider and method of the one it replaces, and fit the config of each agent that asks for the name. The
    * log records the new ones with this resume (`RunResumed.rebound`), so a later `advance` needs no `rebind`.
-   * An entry that gives the connection the run has already changes nothing, so the same call is safe to make
-   * again. Refused, with nothing appended, by a `RebindRefused`.
+   * An entry that gives the connection the run has already changes nothing, and a finished run ignores them, so
+   * the same call is safe to make again. Refused, with nothing appended, by a `RebindRefused`.
    */
   rebind?: Readonly<Record<string, string>> | null;
   /** For tests: as `runFlow`'s `models`. */
@@ -2464,7 +2464,6 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       checkMemoryEmbeds(memoryBound, connections);
       // A finished run opens no tools. Another process may have ended it: the calls it ran here stop.
       if (state.result !== null) {
-        if (rebinds.size > 0) throw new RebindRefused("rebind.finished", `the run of ${log} has finished, so it can't be rebound`);
         BACKGROUND.ownerOf(key)?.sawState(state.background, state.waits);
         return resultFromState(state, log, [], [], key);
       }

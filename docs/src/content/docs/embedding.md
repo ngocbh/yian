@@ -1728,8 +1728,9 @@ it lists:
 - `reasoning` parts go only to the connection they came from, and
   [not to every provider](/agents/#thinking-in-a-history). `request.reasoningLeftOut` says which didn't
   go, one entry per `reason`. Its `messages` are the places in `request.messages` of the messages that
-  lost some of their reasoning, or `null` for every message that holds some. The list is empty when all
-  of it went.
+  lost some of their reasoning, or `null` for every message that holds some. A message can be under
+  two reasons. The list is empty when all of it went, and also when your own `models` don't pass
+  `onReplayDegraded` on.
 - An image may have gone as a [short note](/agents/#a-list-prompt). The view doesn't mark it.
 
 | `reason` | Why the reasoning didn't go |
@@ -1737,7 +1738,7 @@ it lists:
 | `unsupported` | The provider never takes `reasoning` parts back. `messages` is `null` |
 | `other_model`, `other_account`, `other_provider`, `other_protocol` | Another model, connection, provider or API gave it |
 | `other_prefix` | Something before it changed, such as the system prompt, and the model checks that |
-| `nothing_after` | Its reply holds nothing else that could be sent |
+| `nothing_after` | Nothing that could be sent comes after it in its reply |
 | `unusable` | It holds nothing that can go back, as when it came without a signature or a flow set its `provider_payload` to null |
 | `malformed`, `unknown_field`, `unknown_version` | yian can't read its `provider_payload` |
 

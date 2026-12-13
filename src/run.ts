@@ -4187,7 +4187,8 @@ export interface AgentCallRequest {
   readonly messages: readonly MessageValue[];
   /**
    * The `reasoning` parts that the call's last attempt went without, by reason: the places in `messages` of
-   * those that lost some, or `null` for every one that holds some. Empty when the provider got them all.
+   * those that lost some, or `null` for every one that holds some. Empty when the provider got them all, or
+   * when a host's own `models` didn't say (`onReplayDegraded`).
    */
   readonly reasoningLeftOut: readonly { readonly reason: string; readonly messages: readonly number[] | null }[];
   /** The tools the model could call. */

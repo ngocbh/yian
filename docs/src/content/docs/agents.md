@@ -546,13 +546,14 @@ Promise, the call runs alone. Mark only tools whose calls don't depend on each o
 
 A tool's validators and `isConcurrencySafe` run before the host's
 [`beforeToolCall`](/embedding/#gate-tool-calls) check, which reads the model's arguments, not the
-validator's output. Keep both free of effects: a checked call may be refused and never run.
+validator's output. Keep both free of effects: a checked call may be refused and never run, or
+checked again by a resume.
 
-A tool that passes `ctx.callId` to its service as an idempotency key can set `resumable: true`.
-When a crash or a stop cuts off an agent's call to it before the result is recorded, the resumed
-agent sends the call again, with the same `ctx.callId`, instead of telling the model the outcome
-is unknown. A call of it in the background re-attaches after a restart the same way; work it keeps
-outside the process may run on when the call is aborted with `BackgroundDetached`, to be found
+A tool that passes `ctx.callId` to its service as an idempotency key can set `resumable: true`. When
+a crash or a stop cuts off an agent's call that had started, before its result is recorded, the
+resumed agent sends the call again, with the same `ctx.callId`, instead of telling the model the
+outcome is unknown. A call of it in the background re-attaches after a restart the same way; work it
+keeps outside the process may run on when the call is aborted with `BackgroundDetached`, to be found
 again by `ctx.callId` (see [Background calls' lifetime](/embedding/#background-calls-lifetime)).
 Leave it unset (`false`) for any tool that could act twice.
 

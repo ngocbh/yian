@@ -8,7 +8,8 @@
 // covered by cli_utils.test.ts and the `cli` cases; `yian connection` goes through its own spec.
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import fs, {
   chmodSync,
   existsSync,
@@ -20,9 +21,12 @@ import fs, {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   auth,
@@ -91,6 +95,12 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
+
+/** The files under `folder` that hold `text`, at any depth. */
+function filesWith(folder: string, text: string): string[] {
+  const found = readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+  return found.map((entry) => join(entry.parentPath, entry.name)).filter((path) => readFileSync(path).includes(text));
+}
 
 /** A writer collecting what it is given. */
 function sink() {
@@ -3217,6 +3227,67 @@ describe("a login checked before it is saved", () => {
     expect(readdirSync(setup.temporary)).toEqual([]);
     expect(setup.signals.eventNames()).toEqual([]);
   });
+
+  test("a stop removes the folder before it takes the listeners off, when a second signal ends the process", async () => {
+    const setup = staged();
+    setup.chat.hang = true;
+    const running = setup.signIn();
+    while (setup.chat.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    const left: number[] = [];
+    setup.signals.on("removeListener", () => left.push(filesWith(tmp, "private-key").length));
+    expect(filesWith(tmp, "private-key")).toHaveLength(1);
+    setup.signals.emit("SIGINT");
+    expect(left).toEqual([0, 0, 0]);
+    expect(await running).toMatchObject({ code: 1, err: `${CANCELLED}\n` });
+  });
+
+  test("a second signal, as soon as it can end the process, finds no login left", async () => {
+    // Lists one model, and never answers the prompt sent to another.
+    let asked = () => {};
+    const waiting = new Promise<void>((resolve) => (asked = resolve));
+    const server = createServer((request, response) => {
+      if (request.method === "GET") response.end('{"object": "list", "data": [{"id": "listed"}]}');
+      else asked();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const preload = join(tmp, "preload.mjs");
+    // Bun's process emits no `removeListener`.
+    writeFileSync(
+      preload,
+      "const off = process.off;\n" +
+        "process.off = function (name, listener) {\n" +
+        "  off.call(this, name, listener);\n" +
+        '  if (name === "SIGTERM") process.kill(process.pid, name);\n' +
+        "  return this;\n" +
+        "};\n",
+    );
+    const bun = process.versions.bun !== undefined;
+    const flags = bun ? ["--no-install", "--no-env-file", "--preload", preload] : ["--import", pathToFileURL(preload).href];
+    const bin = fileURLToPath(new URL("../../src/cli/bin.ts", import.meta.url));
+    const args = ["connection", "add", "work", "--provider", "vllm", "--api-key-env", "WORK_KEY", "--model", "unlisted"];
+    const env = {
+      PATH: process.env["PATH"],
+      HOME: tmp,
+      TMPDIR: tmp,
+      YIAN_AUTH_FILE: join(tmp, "auth", "auth.json"),
+      VLLM_BASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      WORK_KEY: "private-key",
+    };
+    const child = spawn(process.execPath, [...flags, bin, ...args], { cwd: tmp, env, stdio: "ignore", timeout: 20_000 });
+    const ended = once(child, "exit");
+    try {
+      await Promise.race([waiting, ended]);
+      expect([child.exitCode, filesWith(tmp, "private-key").length]).toEqual([null, 1]);
+      child.kill("SIGINT");
+      expect(await ended).toEqual([null, "SIGTERM"]);
+      expect(filesWith(tmp, "private-key")).toEqual([]);
+    } finally {
+      child.kill("SIGKILL");
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 30_000);
 
   test("a stop before the check writes the login nowhere", async () => {
     const setup = staged();

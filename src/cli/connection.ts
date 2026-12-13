@@ -960,6 +960,16 @@ async function checkAndSave(
         "a folder you can write to",
     );
   }
+  const remove = () => fs.rmSync(folder, { recursive: true, force: true });
+  // At once on a stop: a second signal can end the process before the `finally`.
+  const onStop = () => {
+    try {
+      remove();
+    } catch {
+      // The `finally` tries again and says so.
+    }
+  };
+  signal.addEventListener("abort", onStop, { once: true });
   try {
     const unsaved = new ConnectionStore(join(folder, "auth.json"), { env: io.env, signal });
     await unsaved.add(name, fields);
@@ -969,8 +979,9 @@ async function checkAndSave(
     }
     return await store.addFrom(unsaved, name, { makeDefault });
   } finally {
+    signal.removeEventListener("abort", onStop);
     try {
-      fs.rmSync(folder, { recursive: true, force: true });
+      remove();
     } catch (error) {
       await io.stderr.write(`Couldn't remove ${folder}, which may hold the login (${osReason(error as NodeJS.ErrnoException)}); delete it\n`);
     }

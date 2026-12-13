@@ -589,6 +589,17 @@ describe("stopOnSignals", () => {
     }
   });
 
+  test("what listens for the abort runs before the listeners go", () => {
+    const target = new EventEmitter();
+    const controller = new AbortController();
+    const during: number[][] = [];
+    controller.signal.addEventListener("abort", () => during.push(listeners(target)));
+    stopOnSignals(controller, target);
+    target.emit("SIGINT");
+    expect(during).toEqual([[1, 1, 1]]);
+    expect(listeners(target)).toEqual([0, 0, 0]);
+  });
+
   test("the disposer removes the listeners", () => {
     const target = new EventEmitter();
     const controller = new AbortController();

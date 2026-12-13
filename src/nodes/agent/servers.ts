@@ -109,24 +109,48 @@ const NOTES: Readonly<Record<LeftOutReason, string>> = {
 };
 
 /**
+ * Refuse grants whose bare name reaches a static group's tool while another names the group
+ * `named` holds of that key: the group, bound first, would answer the bare name with its whole
+ * listing. Run start refuses a flow that says so (`checkSplitNames`).
+ *
+ * @throws RangeError naming the agent, the group and the tool.
+ */
+function checkSplitGrants(
+  grants: readonly ToolGrant[],
+  named: ReadonlyMap<string, unknown>,
+  tools: ToolSet,
+  nodeId: string,
+): void {
+  for (const grant of grants) {
+    if (grant.kind !== "name" || !named.has(grant.name) || tools.perStart(grant.name, true) !== null) continue;
+    const { name } = grant;
+    const group = tools.scope().groupsHolding(name)[0]!;
+    throw new YianRangeError(
+      `agent node ${reprText(nodeId)} grants \`${name}\` as \`${group}\`'s tool and as a tool group of its own; ` +
+        `grant \`{${group}: [${name}]}\``,
+    );
+  }
+}
+
+/**
  * Bind the groups `grants` name of the run's servers, top-level or in a tool set, and return their
  * tools. An invocation in progress keeps its recorded offer, and nothing opens: a tool of a server
  * the call doesn't pass, or passes at another place or with a filter that drops it, is offered as
- * before, but `unavailable`. A fresh one
- * takes, for each server in grant order, the listing the run recorded under the server's version
- * and filter, or else opens the server now, together with the others, and records its listing
- * (`tools_listed`), or, when it doesn't start, leaves it out (naming it by its key), as it does one
- * the call doesn't pass; then records its offer (`tools_offered`), unless it names no server. A
- * server whose open failed earlier in the segment isn't started again: the start reads that
- * failure. A host interrupt ends the wait: the servers not listed yet are left unlisted, and nothing
- * more is recorded.
+ * before, but `unavailable`. A fresh one takes, for each server in grant order, the listing the run
+ * recorded under the server's version and filter, or else opens the server now, together with the
+ * others, and records its listing (`tools_listed`), or, when it doesn't start, leaves it out (naming
+ * it by its key), as it does one the call doesn't pass; then records its offer (`tools_offered`),
+ * unless it names no server. A server whose open failed earlier in the segment isn't started again:
+ * the start reads that failure. A host interrupt ends the wait: the servers not listed yet are left
+ * unlisted, and nothing more is recorded.
  *
  * @param grants The agent's grants of host tools and groups (`Node.grantedTools`).
  * @param tools The run's tool set, bound to the run; its servers are those it holds.
  * @param steps This invocation's steps; absent, nothing is read back or recorded.
  * @param options.nodeId The agent, which a refusal names.
  * @param options.interrupt The agent's steer inbox's interrupt, when it reads one.
- * @throws RangeError naming the agent when a server's tool would show under a name yian reserves.
+ * @throws RangeError naming the agent when a server's tool would show under a name yian reserves, or
+ *   as `checkSplitGrants` throws.
  * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed, or
  *   carrying a RangeError when the invocation was offered an array of the host's tools, which only
  *   a later version binds.
@@ -179,7 +203,9 @@ export async function bindToolGroups(
   }
   if (servers === null) return bound;
   const signal = tools!.signal;
-  const named = [...perStartGroups(grants, tools!)];
+  const groupsNamed = perStartGroups(grants, tools!);
+  checkSplitGrants(grants, groupsNamed, tools!, options.nodeId);
+  const named = [...groupsNamed];
   if (named.length === 0) return bound;
   // The servers the run hasn't listed under their version and filter open together, unless an
   // interrupt is pending already.

@@ -253,6 +253,7 @@ import {
   type GrantedTool,
   grantName,
   type GrantScope,
+  grantText,
   type NodeScope,
   nodeScope,
   reachedGroups,
@@ -2029,6 +2030,39 @@ function serverHint(name: string, tools: ToolSet, written: (server: string) => s
     "; a bare name never reaches a tool of a set member or of an MCP server the run opens on first use; " +
     `name its group, as \`${written(server)}\``
   );
+}
+
+/**
+ * Refuse a flow where one node's bare name reaches a static group's tool while a grant or a TOOL
+ * node's call names a tool set's member of the same key. An agent that does both would be given the
+ * member's whole listing for its bare name, as the groups it binds answer its grants first. Nor can
+ * two nodes: the run records each group it resolves per agent start by its name alone
+ * (`PerStart`), so at a resume the bare name would name the member too.
+ *
+ * @throws RangeError naming the nodes, the group and the tool.
+ */
+function checkSplitNames(flow: CompiledFlow, tools: ToolSet): void {
+  const uses = staticNodes(flow).flatMap(([nodeId, node]) => {
+    const granted = node.grantedTools().map((grant) => {
+      const [name, who] = [grantName(grant), `AGENT node ${reprText(nodeId)} grants`];
+      return { nodeId, who, name, bare: grant.kind === "name", written: grantText(grant), fix: (group: string) => `grant \`{${group}: [${name}]}\`` };
+    });
+    const call = node.hostToolCall();
+    if (call === null || call.module !== null) return granted;
+    const { group, toolId, site } = call;
+    const [name, who] = [group ?? toolId, `${toolNodeName(nodeId, call)} names`];
+    const fix = (holder: string) => `name \`${writtenTool(holder, toolId, site)}\``;
+    return [...granted, { nodeId, who, name, bare: group === null, written: writtenTool(group, toolId, site), fix }];
+  });
+  for (const { nodeId, who, name, bare, written, fix } of uses) {
+    if (!bare || tools.perStart(name, true) !== null || tools.perStart(name, false) === null) continue;
+    const groups = uses.filter((each) => !each.bare && each.name === name);
+    const other = groups.find((each) => each.nodeId === nodeId) ?? groups[0];
+    if (other === undefined) continue;
+    const group = tools.scope().groupsHolding(name)[0]!;
+    const and = other.nodeId === nodeId ? " and" : `, and ${other.who}`;
+    throw new YianRangeError(`${who} \`${written}\` as \`${group}\`'s tool${and} \`${other.written}\` as a tool group; ${fix(group)}`);
+  }
 }
 
 /**
@@ -4795,7 +4829,7 @@ function* streamedEnvelopes(log: string, maxLineBytes: number | null): Generator
  *   this run lacks, a tool of two groups by its bare name, a tool its group lacks, two tools that
  *   would show one name, a module tool that would show under a built-in's name, or `ask_user` with
  *   no handler; or a TOOL node names a tool or group this run lacks, a tool of two groups by its
- *   bare name, a tool group, or `ask` or `ask_user` with no handler.
+ *   bare name, a tool group, or `ask` or `ask_user` with no handler; or as `checkSplitNames` throws.
  */
 function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
   const memories = memoryInputNames(flow);
@@ -4893,6 +4927,7 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
       throw new YianRangeError(`${toolNodeName(nodeId, call)} names ${reason}`);
     }
   }
+  checkSplitNames(flow, tools);
 }
 
 /** Tool `name` of `group` as a node writes it: `{group: name}`, or `group.name` in a `call(...)`. */

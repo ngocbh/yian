@@ -1576,6 +1576,42 @@ output: \${worker.output}
     SLOW,
   );
 
+  /** A flow of the agents `grants` gives, by node, and of the TOOL nodes `calls` gives. */
+  const splitFlow = (grants: Record<string, string>, calls: Record<string, string> = {}) =>
+    loadFlow(
+      "id: split\nname: split\nllm_config: {provider: openai, model: test-model}\nnodes:\n" +
+        Object.entries(grants).map(([id, tools]) => `  ${id}: {kind: agent, prompt: go, tools: [${tools}]}\n`).join("") +
+        Object.entries(calls).map(([id, call]) => `  ${id}: {kind: call, call: ${call}}\n`).join("") +
+        `output: \${${[...Object.keys(grants), ...Object.keys(calls)][0]}.output}\n`,
+    );
+  const split = "grants `search` as `toolbox`'s tool";
+  const whole = "`{search: [query]}` as a tool group; grant `{toolbox: [search]}`";
+  for (const [what, grants, calls, message] of [
+    ["one agent", { a: "search, {search: [query]}" }, {}, `AGENT node 'a' ${split} and ${whole}`],
+    ["two agents", { a: "search", b: "{search: [query]}" }, {}, `AGENT node 'a' ${split}, and AGENT node 'b' grants ${whole}`],
+    [
+      "an agent and a TOOL node",
+      { a: "search" },
+      { t: "{search: query}" },
+      `AGENT node 'a' ${split}, and TOOL node 't' names \`{search: query}\` as a tool group; grant \`{toolbox: [search]}\``,
+    ],
+    [
+      "a TOOL node and an agent",
+      { a: "{search: [query]}" },
+      { t: "search" },
+      "TOOL node 't' names `search` as `toolbox`'s tool, and AGENT node 'a' grants `{search: [query]}` as a tool group; name `{toolbox: search}`",
+    ],
+  ] as const) {
+    test(`a bare name that reaches a static group's tool and a member's key named as a group, by ${what}, are refused at run start`, async () => {
+      const log = join(dir, "run.jsonl");
+      const server = named("query", "merge_pull_request");
+      const tools = { toolbox: [hostTool("search")], mcp: toolGroups({ search: server }) };
+      const error = (await rejected(run(await splitFlow(grants, calls), tools, { log }))) as Error;
+      expect([error instanceof RangeError, error.message]).toEqual([true, message]);
+      expect(existsSync(log)).toBe(false);
+    });
+  }
+
   test(
     "each form names its own when both are written as groups, and a bare name alone reaches the static group's tool",
     async () => {

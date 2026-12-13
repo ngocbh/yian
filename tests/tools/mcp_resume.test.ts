@@ -804,6 +804,25 @@ test("an invocation in progress finds its group where it was offered, at its key
   expect(pids(marker)).toEqual([]);
 });
 
+test("the start of an agent whose bare grant and group grant of one name reach two groups fails, naming it, before anything opens", async () => {
+  // Run start refuses these grants, so the start is driven alone.
+  const [server, marker] = fake();
+  const steps = new NodeSteps(1, [], () => {
+    throw new Error("nothing is recorded");
+  });
+  const grants = [asToolGrant("search"), { kind: "group", group: "search", tools: ["query"] }] as const;
+  const bind = (servers: RunServers, recorded: string[] | null) =>
+    bindToolGroups(grants, new ToolSet({ toolbox: [staticTool("search")] }).withServers(servers, recorded), steps, { nodeId: "reply" });
+  const member = new RunServers([], "r", NO_LISTINGS, [{ key: "search", place: "mcp", server, holder: true, hostOpened: false }]);
+  const message = "agent node 'reply' grants `search` as `toolbox`'s tool and as a tool group of its own; grant `{toolbox: [search]}`";
+  // At the run's start, and at an advance that first passes the name.
+  for (const recorded of [null, []]) {
+    const error = (await rejected(bind(member, recorded))) as Error;
+    expect([error instanceof RangeError, error.message]).toEqual([true, message]);
+  }
+  expect(pids(marker)).toEqual([]);
+});
+
 test("a grant stays when the group left out under its key isn't the one it names", () => {
   const grants = [asToolGrant("one"), { kind: "group", group: "one", tools: ["echo"] }, asToolGrant("two")] as const;
   const offered = { kept: new Set(["one"]), none: new Set<string>() };

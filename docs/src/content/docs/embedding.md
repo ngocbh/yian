@@ -223,16 +223,24 @@ await runFlow(flow, { cases }, { log, env, connections });
 
 - The run then never reads `YIAN_AUTH_FILE` or the auth file in the home folder. A provider your
   store has no login for still uses its key in `env`. `false` uses the keys in `env` alone.
-- `null` is a `TypeError`, so a host that finds no store of its own doesn't run on the user's.
+- `null` and `undefined` are a `TypeError`, so a host that looks up a store and finds none doesn't
+  run on the user's. To use the user's, leave `connections` out.
+- A path with no file is an empty store: a mistyped one runs on the keys in `env`.
 - The log doesn't hold your store, so pass it to `advance` again. The run finds its logins there by
   their ids, wherever the file is now.
-- `ChildFlows` takes it for every child. Pass it to `defaultEmbed(env, { connections })` and
-  `chatModelTakesImages(config, { env, connections })` too.
+- Pass it to `defaultEmbed(env, { connections })` too. A run given `connections` refuses a memory
+  whose `defaultEmbed` was made without them. An embed function of your own isn't checked.
+- [`ChildFlows`](#child-flows) requires `connections`, for every child. For the user's store, pass
+  `new ConnectionStore(null, { env })`, the one `env` names.
+- `chatModelTakesImages(config, { env, connections })` takes it as a run does.
 
 To check a login before you save it, add it to a store in a private temporary folder and pass that
 store to the check. Then copy it to your own:
 
 ```ts check=fragment
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ApiKeyCredentials, ConnectionStore } from "@ngocbh/yian/llm_clients";
 
 const folder = mkdtempSync(join(tmpdir(), "login-"));
@@ -942,6 +950,7 @@ import { ChildFlows, childFlows } from "@ngocbh/yian/run";
 
 const driver = new ChildFlows({
   codeRoot, logDir, env, scheduler, llmConfig: {}, skillsFor: () => null,
+  connections,                               // the ones the owner's run got
   preflight: () => {},                       // throws to refuse a start
   memories: { bind: () => ({}), drift: (d) => `${d.input} changed`, scrub: (error) => error },
 });

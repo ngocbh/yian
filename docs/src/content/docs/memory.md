@@ -219,7 +219,7 @@ Build it with the function that embeds, `defaultEmbed()` from `@ngocbh/yian/llm_
 the provider's `/embeddings` endpoint with your saved API-key login or key: `openai` or an
 OpenAI-compatible provider, such as `openrouter` or `vllm`. A host that passes a run its own
 [connections](/embedding/#pass-your-own-connections) gives `defaultEmbed(env, { connections })` the
-same.
+same, or the run refuses the memory.
 
 ```ts check=fragment
 import { VectorDBMemory } from "@ngocbh/yian";

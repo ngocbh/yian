@@ -155,7 +155,8 @@ matches the run's flow id.
 - Before it appends anything, the resume checks each provider key or saved login the run
   recorded. A missing key prompts in a terminal; a changed key, a login that was removed or now has
   another account or endpoint, or a key that came from a host stops the resume with exit 1 and leaves
-  the log as it was.
+  the log as it was. So does a login from another auth file: resume with the `YIAN_AUTH_FILE` the
+  run started with.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.

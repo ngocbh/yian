@@ -1,5 +1,6 @@
 # A structured agent at `max_tool_iterations: 1`: the reply at the cap runs no call, the next reply
-# is the last, and the agent then makes its structured call, which reads the cap's results.
+# is the last, and the agent then makes its structured call, which reads the cap's results, the
+# last reply and a user message asking for the final answer.
 kind: run
 flow: |
   id: cap-structured
@@ -136,7 +137,7 @@ expect:
           - {text: '{"value": 4}', type: text}
           role: assistant
         purpose: structured_native
-        request_sha256: 48b19d6a06705f8881ac28c2a7601927d393b76761ec680794e00a8675ab1276
+        request_sha256: df9f8c3558219273bc923fed8ec21bbc8db33470e23363701f4d7f589695bada
         response_id: null
         usage: null
   - - pool_commit

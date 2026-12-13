@@ -29,4 +29,5 @@ expect:
     crashed_attempts: {}
     ready: false
     wake_at: null
+    stop: null
     unread: []

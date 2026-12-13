@@ -25,6 +25,7 @@ expect:
     crashed_attempts: {}
     ready: true
     wake_at: null
+    stop: null
     unread:
       - {inbox: msgs, seq: 11, by: {kind: user, name: Ada}}
       - {inbox: msgs, seq: 12, by: null}

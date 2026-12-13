@@ -1635,11 +1635,11 @@ export async function check(
  * Report where the run recorded in the run log `log` stands (`inspectRun`), without appending to
  * it or taking its lock; returns the exit code. Without `log`, list the runs instead (`listRuns`).
  *
- * As text, a `status: <status>` line on stdout, then `in flight: <ids>` and `crashed attempts:
- * <id>=<n>` lines when there are any, each id showing its control characters on a terminal; with
- * `json`, one document with `status`, `in_flight` (in
- * start order), `crashed_attempts`, and for a waiting run `ready` and `wake_at` (`false` and
- * `null` otherwise). A log that isn't a readable run log (empty, damaged,
+ * As text, a `status: <status>` line on stdout, then `stopped by: <why>` for a stopped run, and
+ * `in flight: <ids>` and `crashed attempts: <id>=<n>` lines when there are any, each id showing its
+ * control characters on a terminal; with `json`, one document with `status`, `in_flight` (in
+ * start order), `crashed_attempts`, for a waiting run `ready` and `wake_at` (`false` and
+ * `null` otherwise), and for a stopped one `stop` (`null` otherwise). A log that isn't a readable run log (empty, damaged,
  * not a run log, unreadable), or the log of a `~/.yian/runs` folder named for another run (which
  * the run list shows unreadable), prints its message on stderr and exits 1 (`run.setup`).
  */
@@ -1663,19 +1663,20 @@ export async function status(log: string | undefined, { json }: { json: boolean 
     }
     return 1;
   }
-  const { status: runStatus, inFlight, crashedAttempts, ready, wakeAt, unread } = inspection;
+  const { status: runStatus, stop, inFlight, crashedAttempts, ready, wakeAt, unread } = inspection;
   if (json) {
     // `printJson` writes a number as a float and a `bigint` as an int.
     const counts = Object.fromEntries([...crashedAttempts].map(([node, n]) => [node, BigInt(n)]));
     const sends = unread.map(({ inbox, seq, by }) => ({ inbox, seq: BigInt(seq), by }));
     await printJson(
-      { status: runStatus, in_flight: inFlight, crashed_attempts: counts, ready, wake_at: wakeAt, unread: sends },
+      { status: runStatus, in_flight: inFlight, crashed_attempts: counts, ready, wake_at: wakeAt, stop, unread: sends },
       io.stdout,
     );
     return 0;
   }
   const shown = (node: string) => showForTerminal(node, io.stdout);
   let text = `status: ${runStatus}\n`;
+  if (stop !== null) text += `stopped by: ${stop.connection === null ? stop.reason : `connection ${stop.connection} (${stop.code})`}\n`;
   if (inFlight.length > 0) text += `in flight: ${inFlight.map(shown).join(", ")}\n`;
   if (crashedAttempts.size > 0) {
     const counts = [...crashedAttempts].map(([node, n]) => `${shown(node)}=${n}`);

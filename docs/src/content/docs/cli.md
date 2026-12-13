@@ -624,7 +624,11 @@ unread: notes 14 from user Ada, notes 15
 `unread` lists the messages no take or agent has read yet, which `withdraw` would take back: each
 one's inbox, seq and who sent it, when its send said. An ended run has none.
 
-With `--json`, the document has `unread` as `[{inbox, seq, by}]`, and also `ready` and `wake_at`.
+For a `stopped` run, `stopped by` says what stopped it: `signal`, `callback` (a host's own code), or
+the connection and how it failed, such as `connection work (provider.connection_missing)`.
+
+With `--json`, the document has `unread` as `[{inbox, seq, by}]`, `stop` as
+`{reason, connection, code}` (`null` for a run that isn't stopped), and also `ready` and `wake_at`.
 `ready` is `true` when a waiting node can wake now: every call it waits on is settled, a call a
 host's [`beforeToolCall`](/embedding/#gate-tool-calls) held is answered, closed or released, or an
 interrupt stops it. `wake_at` is the earliest deadline a waiting node waits on, or `null`. Once
@@ -898,7 +902,7 @@ command's keys).
 |---|---|
 | `yian run` | `status`, then `output` (succeeded), `failure` (failed), or `waits` and `wake_at` (waiting) |
 | `yian check` | `flows` |
-| `yian status LOG` | `status`, `in_flight`, `crashed_attempts`, `ready`, `wake_at`, `unread` |
+| `yian status LOG` | `status`, `in_flight`, `crashed_attempts`, `ready`, `wake_at`, `stop`, `unread` |
 | `yian status` | `runs` |
 | `yian memory list` | `memories` |
 | `yian memory show` | `identity`, `type`, `location`, `version`, `recall`, then `characters` and `files`, or a store's `count`, `retired` and, with `--all`, `items` |

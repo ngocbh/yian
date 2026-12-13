@@ -102,6 +102,7 @@ const listedTool = (
   callId,
   outcome,
   closed,
+  startedAt: outcome === "held" || outcome === "not_started" || closed === "skipped" || closed === "refused" ? null : expect.any(String),
   resultN,
   resultAt: resultN === null ? null : expect.any(String),
 });
@@ -1404,7 +1405,8 @@ test("an agent with a flow tool: its request lists the flow, and the flow's answ
       output: "hey!",
       isError: false,
       closed: null,
-      startedAt: null,
+      // Its flow's call starts at its `pending` step.
+      startedAt: stepAt(log, "helper", 3),
       note: null,
       held: false,
       releaseNote: null,
@@ -1527,28 +1529,68 @@ test("a call that asked for no tools lists none, nor does a failed call, whose n
   expect(agentCalls(failed.log)).toMatchObject([{ finish: null, toolCalls: [] }]);
 });
 
-test("a tool call a crash cut is pending, then an error closed crashed once the resume writes its closer", async () => {
+test("a tool call a crash cut is pending, then an error closed crashed once the resume writes its closer; one it cut before its start is not_started, then runs", async () => {
   const replies = () => [callReply(["lookup", { topic: "a" }, "call-a"]), textReply("done")];
   const uncut = await run(TOOLS, scripted(...replies()), { topic: "owls" }, { tools: toolsOf() });
-  // Cut right after its tool call's start, while it runs.
-  const k = readFileSync(uncut.log, "utf8").split("\n").findIndex((line) => line.includes('"calls_started"')) + 1;
-  const log = runLog();
-  await crashAfter(k, () => run(TOOLS, scripted(...replies()), { topic: "owls" }, { log, tools: toolsOf() }));
-  expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "pending")]]);
+  const cutOff = async (kind: string) => {
+    const log = runLog();
+    const k = readFileSync(uncut.log, "utf8").split("\n").findIndex((line) => line.includes(`"${kind}"`)) + 1;
+    await crashAfter(k, () => run(TOOLS, scripted(...replies()), { topic: "owls" }, { log, tools: toolsOf() }));
+    return log;
+  };
+  const resume = async (log: string) => {
+    const resumed = await advance({ log, models: serving(scripted(textReply("done"))), env: NO_ENV, tools: toolsOf() });
+    expect(resumed.status, resumed.failure?.message).toBe("succeeded");
+  };
+  const unstarted = await cutOff("model_call");
+  expect(listedTools(unstarted)).toEqual([[listedTool("lookup", "call-a", "not_started")]]);
+  expect((await agentCall(unstarted, { nodeId: "writer", n: 2 }, { env: NO_ENV })).toolResults).toMatchObject([{ output: null, startedAt: null }]);
+  await resume(unstarted);
+  expect(listedTools(unstarted)).toEqual([[listedTool("lookup", "call-a", "ok", 5)], []]);
 
-  const resumed = await advance({ log, models: serving(scripted(textReply("done"))), env: NO_ENV, tools: toolsOf() });
-  expect(resumed.status, resumed.failure?.message).toBe("succeeded");
+  // Cut right after its tool call's start, while it runs.
+  const log = await cutOff("calls_started");
+  expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "pending")]]);
+  expect(agentCalls(log)[0]!.toolCalls[0]!.startedAt).toBe(stepAt(log, "writer", 3));
+
+  await resume(log);
   expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "error", 5, "crashed")], []]);
+  // Its result says no time, so the start's own step does.
+  const { toolResults } = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  expect([agentCalls(log)[0]!.toolCalls[0]!.startedAt, toolResults[0]!.startedAt]).toEqual([stepAt(log, "writer", 3), stepAt(log, "writer", 3)]);
 });
 
-test("a call the host's check held is held until released, pending until it runs, then ok", async () => {
+test("a call sent again says when it last started, and no step of an earlier reply starts a later reply's call", async () => {
+  const log = runLog();
+  const parametersJsonSchema = { type: "object", properties: { topic: { type: "string" } }, required: ["topic"] };
+  const lookup = new FunctionTool({ name: "lookup", description: "Look up.", parametersJsonSchema, resumable: true, execute: () => "found" });
+  const replies = [callReply(["lookup", { topic: "a" }, "call-a"]), callReply(["lookup", { topic: "b" }, "call-b"])];
+  const tools = { ...toolsOf(), lookup };
+  /** Go on from the log's end for `more` records, the model giving `left`. */
+  const cutOff = async (more: number, left: typeof replies) => {
+    const k = [...iterRunRecords(log)].length + more;
+    await crashAfter(k, () => advance({ log, models: serving(scripted(...left)), env: NO_ENV, tools }));
+  };
+  const uncut = await run(TOOLS, scripted(...replies, textReply("done")), { topic: "owls" }, { tools });
+  const started = readFileSync(uncut.log, "utf8").split("\n").findIndex((line) => line.includes('"calls_started"')) + 1;
+  await crashAfter(started, () => run(TOOLS, scripted(...replies), { topic: "owls" }, { log, tools }));
+  // The resume's own record, the node's start, its config (step 4) and the call's second start.
+  await cutOff(4, replies.slice(1));
+  expect(agentCalls(log)[0]!.toolCalls[0]).toMatchObject({ outcome: "pending", startedAt: stepAt(log, "writer", 5) });
+  expect(stepAt(log, "writer", 5)).not.toBe(stepAt(log, "writer", 3));
+  // Its third start (step 7) and its result, then the next reply.
+  await cutOff(6, replies.slice(1));
+  expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "ok", 8)], [listedTool("lookup", "call-b", "not_started")]]);
+});
+
+test("a call the host's check held is held until released, not_started until it runs, then ok", async () => {
   const log = runLog();
   const models = serving(scripted(callReply(["lookup", { topic: "a" }, "call-a"]), textReply("done")));
   const options = { log, env: NO_ENV, tools: toolsOf(), models, beforeToolCall: () => pending() };
   expect((await runFlow(await loadFlow(TOOLS), { topic: "owls" }, options)).status).toBe("waiting");
   expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "held")]]);
   await release(log, pendingCalls(log)[0]!.callId, { env: NO_ENV });
-  expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "pending")]]);
+  expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "not_started")]]);
   const done = await advance(options);
   expect(done.status, done.failure?.message).toBe("succeeded");
   // Step 3 is the hold, step 4 its release, step 5 the resume's config and step 6 the call's start.

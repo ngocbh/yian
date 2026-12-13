@@ -151,6 +151,7 @@ import {
 } from "./nodes/base.ts";
 import { applyDefaults, BindingError, checkInputNames, coerceInputs, copyValue } from "./nodes/binding.ts";
 import {
+  CALLS_STARTED_STEP,
   type CallableHint,
   type HostToolCall,
   isExactly,
@@ -4190,14 +4191,16 @@ export interface AgentCallEntry {
  *   (`closed` says which). A call that a host interrupt or a steer stopped while it ran is an
  *   `error` with no `closed` word: the result the model read is the tool's.
  * - `held`: the host's `beforeToolCall` held it, and the host hasn't released or answered it.
- * - `pending`: no result is recorded yet. It runs, waits on its answer or was released, or a crash
- *   cut it before its result and no resume has settled it.
+ * - `pending`: it started, or its flow did, and no result is recorded yet. It runs or waits on its
+ *   answer, or a crash cut it before its result and no resume has settled it.
+ * - `not_started`: it hasn't started. It is being checked, waits for a call before it, or was
+ *   released and hasn't run yet.
  *
  * A call a host's `interrupt` or `cancel` closed keeps its outcome until its agent records the
  * closer, which a cancelled run's agent never does. The list is open: a later version may add
  * values, so show one you don't know as it is.
  */
-export type AgentToolOutcome = "ok" | "error" | "held" | "pending";
+export type AgentToolOutcome = "ok" | "error" | "held" | "pending" | "not_started";
 
 /** One tool call of an AGENT reply, as an `agentCalls` entry lists it. */
 export interface AgentToolCallEntry {
@@ -4212,6 +4215,8 @@ export interface AgentToolCallEntry {
    * `beforeToolCall` refused, else `null`.
    */
   readonly closed: string | null;
+  /** As `AgentToolResult.startedAt`. */
+  readonly startedAt: string | null;
   /** The `n` of its `tool_result` step; `null` without one. */
   readonly resultN: number | null;
   /** When its `tool_result` step was appended (the record's `at`); `null` without one. */
@@ -4292,7 +4297,10 @@ export interface AgentToolResult {
    * running the call, `refused` for a call the host's `beforeToolCall` refused, else `null`.
    */
   readonly closed: string | null;
-  /** When the call started; `null` for one that never ran, or without a result. */
+  /**
+   * When the call last started: as its result says, else as the step that says so was written (a
+   * flow call's own `pending` step); `null` for one that hasn't started.
+   */
   readonly startedAt: string | null;
   /** The note the host's `beforeToolCall` ran the call with, from the call's first record; else `null`. */
   readonly note: string | null;
@@ -4394,8 +4402,8 @@ export function agentCalls(log: string, options: { maxLineBytes?: number | null 
  * Each tool call of `reply`, a call's last `model_call` step, in call order, with how it stands:
  * its `tool_result` step from `results` (by call id), else whether a hold's `pending` step of the
  * node's `steps` (by the reply's `n` and the call's index) still holds it, with no `released` step
- * after; `ats` holds each step's record time. None when the step is a failure or a structured
- * call's: only a chat reply's tool calls run.
+ * after, else whether it started (`callStartedAt`); `ats` holds each step's record time. None when the
+ * step is a failure or a structured call's: only a chat reply's tool calls run.
  */
 function listedToolCalls(
   reply: NumberedStep,
@@ -4408,17 +4416,42 @@ function listedToolCalls(
   const calls = Message.fromJSON(output).parts.filter((part) => part instanceof ToolCallPart);
   return calls.map(({ name, id: callId }, index) => {
     const result = results.get(callId);
+    const startedAt = callStartedAt(reply.n, index, result, steps, ats);
     if (result !== undefined) {
       const outcome = result.step["is_error"] === true ? "error" : "ok";
       const closed = (result.step["closed"] as string | undefined) ?? null;
-      return { name, callId, outcome, closed, resultN: result.n, resultAt: ats[result.n - 1]! };
+      return { name, callId, outcome, closed, startedAt, resultN: result.n, resultAt: ats[result.n - 1]! };
     }
     const isHold = (step: ValueRecord) =>
       step["kind"] === "pending" && step["held"] === true && Number(step["reply"]) === reply.n && Number(step["index"]) === index;
     const hold = steps.find(isHold);
     const held = hold !== undefined && !steps.some((step) => step["kind"] === "released" && step["call_id"] === hold["call_id"]);
-    return { name, callId, outcome: held ? "held" : "pending", closed: null, resultN: null, resultAt: null };
+    const outcome = held ? "held" : startedAt === null ? "not_started" : "pending";
+    return { name, callId, outcome, closed: null, startedAt, resultN: null, resultAt: null };
   });
+}
+
+/**
+ * When call `index` of the reply of step `reply` last started (a record time): its `result`'s
+ * `started_at`, else the time of the last of the node's `steps` that starts it, a `calls_started` step
+ * naming it or its flow's `pending` step; `null` for one that hasn't started. `ats` holds each
+ * step's record time.
+ */
+function callStartedAt(
+  reply: number,
+  index: number,
+  result: NumberedStep | undefined,
+  steps: readonly ValueRecord[],
+  ats: readonly string[],
+): string | null {
+  const own = result?.step["started_at"];
+  if (typeof own === "string") return own;
+  const at = steps.findLastIndex((step) => {
+    if (Number(step["reply"]) !== reply) return false;
+    if (step["kind"] === CALLS_STARTED_STEP) return (step["calls"] as unknown[]).some((each) => Number(each) === index);
+    return step["kind"] === "pending" && step["flow"] === true && Number(step["index"]) === index;
+  });
+  return at === -1 ? null : ats[at]!;
 }
 
 /**
@@ -4537,7 +4570,7 @@ export async function agentCall(
     digestMismatch: request !== null && attempts.some((attempt) => rebuilt(attempt)?.digestOk !== true),
     attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!)),
     reply: output == null ? null : fromModelMessage(Message.fromJSON(output)),
-    toolResults: output == null ? [] : toolResults(Message.fromJSON(output), last.n, exchange.results, steps),
+    toolResults: output == null ? [] : toolResults(Message.fromJSON(output), last.n, exchange.results, steps, steps.map((_, i) => appended.get(i + 1)!)),
     usage: usageView(last.step["usage"]),
     finish: (last.step["finish"] as string | undefined) ?? null,
     // The honor is the node's last step, so it follows its last call.
@@ -5014,19 +5047,21 @@ function usageView(usage: unknown): AgentCallUsage | null {
 /**
  * Each tool call of `reply`, the reply of `model_call` step `n`, in call order, with its
  * `tool_result` step from `results` (by call id) and what the node's `steps` record of the host's
- * check: a run's note, a hold, and a release.
+ * check: a run's note, a hold, and a release. `ats` holds each step's record time.
  */
 function toolResults(
   reply: Message,
   n: number,
   results: StepExchange["results"],
   steps: readonly ValueRecord[],
+  ats: readonly string[],
 ): AgentToolResult[] {
   const pendings = steps.filter((step) => step["kind"] === "pending" && Number(step["reply"]) === n);
   return reply.parts
     .filter((part) => part instanceof ToolCallPart)
     .map((part, index) => {
-      const result = results.get(part.id)?.step;
+      const numbered = results.get(part.id);
+      const result = numbered?.step;
       // The call's first pending step, a hold's or its tool's, is its first record when it has one.
       const registered = pendings.find((step) => Number(step["index"]) === index);
       const released =
@@ -5040,7 +5075,7 @@ function toolResults(
         output: result === undefined ? null : (result["output"] as string),
         isError: result === undefined ? null : result["is_error"] === true,
         closed: (result?.["closed"] as string | undefined) ?? null,
-        startedAt: (result?.["started_at"] as string | null | undefined) ?? null,
+        startedAt: callStartedAt(n, index, numbered, steps, ats),
         note: ((registered ?? result)?.["note"] as string | undefined) ?? null,
         held: registered?.["held"] === true,
         releaseNote: (released?.["note"] as string | undefined) ?? null,

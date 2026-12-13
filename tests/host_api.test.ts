@@ -38,6 +38,7 @@ import { loadFlow } from "../src/compose/loader.ts";
 import { DefaultsMismatchError } from "../src/defaults.ts";
 import { CallClosed, NodeStarted, NodeSucceeded, NodeWaiting, type RunEvent, RunStarted, RunWaiting } from "../src/events.ts";
 import * as yian from "../src/index.ts";
+import type { Embed } from "../src/llm/embeddings.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import { ConnectionStore, defaultEmbed, defaultModelAccess, isStorageError } from "../src/llm_clients/index.ts";
 import {
@@ -1348,6 +1349,45 @@ output: \${second.output}
       expect(readFileSync(log, "utf8")).not.toMatch(/sk-/);
     },
   );
+
+  test("a run given connections refuses a memory that embeds on the environment's, as it starts and resumes", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
+    const folder = mkdtempSync(join(ROOT, "vector-"));
+    const refused =
+      "memory `cases` embeds on the environment's saved connections, and this run was given its own: " +
+      "make its embed with defaultEmbed(env, { connections })";
+    const requests = await besideDecoys({}, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        const memory = (embed: Embed) =>
+          new yian.VectorDBMemory({ path: join(folder, "cases.db"), embedding: { provider: "openai", model: "small" }, embed });
+        const forgotten = memory(defaultEmbed(runEnv));
+        const flow = await loadFlow(TWO_AGENTS, { env: runEnv });
+        const log = freshLog();
+        for (const connections of [own, new ConnectionStore(own), false] as const) {
+          const error = (await rejected(runFlow(flow, { cases: forgotten }, { log, env: runEnv, connections }))) as Error;
+          expect([error instanceof RangeError, error.message]).toEqual([true, refused]);
+        }
+        // Refused before the log and the memory are made.
+        expect([existsSync(log), readdirSync(folder)]).toEqual([false, []]);
+
+        // An embed of the host's own is its business.
+        const cases = memory(async (texts) => texts.map(() => new Float32Array([1, 0])));
+        const stop = (event: RunEvent) => {
+          if (event instanceof NodeStarted && event.nodeId === "second") throw new Error("host stopped");
+        };
+        await rejected(runFlow(flow, { cases }, { log, env: runEnv, connections: own, onEvent: stop }));
+        const before = readFileSync(log);
+        const resume = (from: typeof cases) => advance({ log, env: runEnv, connections: own, memory: { cases: from } });
+        expect(((await rejected(resume(forgotten))) as Error).message).toBe(refused);
+        expect(readFileSync(log).equals(before)).toBe(true);
+        expect((await resume(cases)).status).toBe("succeeded");
+        return sent;
+      }),
+    );
+    expect(requests.map(({ url }) => new URL(url).pathname)).toEqual(["/v1/responses", "/v1/messages"]);
+  });
 
   test("without `connections` the same run reaches the environment's store, and can't start here", async () => {
     const run = besideDecoys({}, async (runEnv) => {

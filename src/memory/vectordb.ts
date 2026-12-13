@@ -1201,6 +1201,11 @@ export class VectorDBMemory extends MemoryBase {
     });
   }
 
+  /** @internal The function it embeds with, if any. */
+  get embed(): Embed | undefined {
+    return this.#store.embed;
+  }
+
   /**
    * Open a session on the memory. With `create`, a missing store is made (0600, in a folder made
    * 0700 when missing) and records the identity, the embedding model and `itemType`, and the

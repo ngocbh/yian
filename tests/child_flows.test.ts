@@ -319,6 +319,15 @@ output: \${said.output}
   TIMEOUT,
 );
 
+test("a child given connections isn't started with a memory that embeds on the environment's", async () => {
+  const cases = new VectorDBMemory({ path: join(root, "cases.db"), embed: defaultEmbed(NO_ENV) });
+  const children = childRuns({ memories: { bind: () => ({ cases }), drift: () => "", scrub: (error) => error } });
+  const loaded = await flow("id: f\nname: f\ninput:\n  cases: !VectorDBMemory\nnodes:\n  a: {kind: call, call: {cases: search}, input: {query: q, k: 1}}\n");
+  await expect(chat(children).start(loaded, {})).rejects.toThrow(
+    "memory `cases` embeds on the environment's saved connections, and this run was given its own",
+  );
+});
+
 test("the driver needs connections or models, and refuses both", () => {
   const options = {
     codeRoot: root,

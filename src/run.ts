@@ -122,9 +122,10 @@ import {
   splitModelConfig,
   usedHostKey,
 } from "./llm_clients/connection.ts";
-import { defaultModelAccess, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
+import { defaultModelAccess, embedsOnEnvironment, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
+import { VectorDBMemory } from "./memory/vectordb.ts";
 import {
   type FoldedSteps,
   foldSteps,
@@ -1183,7 +1184,7 @@ export interface RunFlowOptions {
    * which leaves the environment's keys. Without the option, those of the store `env` names
    * (`YIAN_AUTH_FILE`, else the one in the home folder); a run given it never reads that store.
    * `null` and `undefined` are refused, so a host whose lookup of its store finds nothing doesn't use
-   * the user's by accident. Give a memory's `defaultEmbed` the same.
+   * the user's by accident. Give a memory's `defaultEmbed` the same: one made without them is refused.
    */
   connections?: Connections;
   /**
@@ -1253,7 +1254,8 @@ export interface BackgroundRunOptions {
  *   Proxy).
  * @throws RangeError when an input key names no declared input, or a memory input isn't given a
  *   `MemoryBase` instance; two instances hold one memory identity, or an instance's type isn't
- *   its input's; a memory grant's input is also a host tool or group of the run, or its tool
+ *   its input's; a memory's `defaultEmbed` was made without `connections` and the run was given
+ *   them; a memory grant's input is also a host tool or group of the run, or its tool
  *   shows under a name the node's host grants show; an AGENT grants a tool, group or
  *   skill this run lacks; a TOOL node names a tool this run lacks, or its inputs or output can't
  *   fit that tool's types; `llmConfig` or an agent's resolved model config is invalid or
@@ -1626,6 +1628,23 @@ function resumeBindings(
   return memoryBindings(params, memory);
 }
 
+/**
+ * Refuse a memory that would embed on the environment's saved connections in a run given its own.
+ *
+ * @throws RangeError naming the input of a `VectorDBMemory` whose `defaultEmbed` was made without
+ *   `connections`.
+ */
+function checkMemoryEmbeds(bindings: readonly MemoryBinding[], connections: Connections | undefined): void {
+  if (connections === undefined) return;
+  for (const { input, instance } of bindings) {
+    if (!(instance instanceof VectorDBMemory) || !embedsOnEnvironment(instance.embed)) continue;
+    throw new YianRangeError(
+      `memory \`${input}\` embeds on the environment's saved connections, and this run was given its own: ` +
+        "make its embed with defaultEmbed(env, { connections })",
+    );
+  }
+}
+
 /** A run's `RunStarted.call_time_llm`: the call-time agents' bases and the selection they bind from. */
 type CallTimeLlm = {
   selection: SelectionRecord;
@@ -1786,6 +1805,8 @@ async function startRun(
     // string conversion: a value crossing a CALL/MAP/LOOP edge is validated as is, and START stays
     // the authority for required/default handling and contract validation.
     const coerced = boundaryInputs(flow.input, inputs);
+    const memoryBound = memoryBindings(flow.input, inputs);
+    checkMemoryEmbeds(memoryBound, options.connections);
 
     // With an integral number as an int.
     const runLlmConfig = fromHost(options.llmConfig ?? {}, "llm_config");
@@ -1807,7 +1828,7 @@ async function startRun(
     checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow));
 
     // Last before the log: a memory read now is each memory's recall for the whole run.
-    memories = await RunMemories.open(memoryBindings(flow.input, inputs), {
+    memories = await RunMemories.open(memoryBound, {
       create: true,
       signal: signal ?? new AbortController().signal,
       hostTypes,
@@ -2263,12 +2284,13 @@ export interface AdvanceOptions {
  *   another run in progress, or a started call-time agent resolves to another config than the one it
  *   recorded (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`),
  *   before its model call. Also when a removed option (`apiKey`, `headers`, `learnable`) or
- *   `llmConfig` is given; when `memory` names an input that isn't a memory input, or gives an
- *   instance to one recorded null (checked for any run, finished or not); or, for an unfinished run,
- *   a memory it recorded isn't bound or isn't at its location, or differs from the recorded one.
- *   Also, before anything opens or is appended, for an unfinished gated run (one a `beforeToolCall`
- *   hook checked) advanced without a hook: `run log <log> is gated: a host checked its tool calls
- *   with beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
+ *   `llmConfig` is given; when `memory` names an input that isn't a memory input, gives an instance
+ *   to one recorded null, or gives one whose `defaultEmbed` was made without `connections` when the
+ *   run is given them (checked for any run, finished or not); or, for an unfinished run, a memory it
+ *   recorded isn't bound or isn't at its location, or differs from the recorded one. Also, before
+ *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked)
+ *   advanced without a hook: `run log <log> is gated: a host checked its tool calls with
+ *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
  * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
@@ -2339,6 +2361,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Checked before any early return, so a bad binding is never silently ignored.
       const recordedMemories = startMemories(flow.input, state);
       const memoryBound = resumeBindings(flow.input, options.memory ?? null, recordedMemories);
+      checkMemoryEmbeds(memoryBound, connections);
       // A finished run opens no tools. Another process may have ended it: the calls it ran here stop.
       if (state.result !== null) {
         BACKGROUND.ownerOf(key)?.sawState(state.background, state.waits);

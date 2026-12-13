@@ -739,11 +739,15 @@ export async function embedderFromConfig(
   });
 }
 
+/** Each `defaultEmbed` made without `connections`. */
+const ENVIRONMENT_EMBEDS = new WeakSet<Embed>();
+
 /**
  * Return the `Embed` that builds a client through `embedderFromConfig` with `env` (default
  * `processEnv`) and `connections` on every call, from that call's provider and model, so each call
  * reads the current saved login; the call's `signal` goes to the build and the requests. `send` and
- * `scheduler` go to each client. Give a run's memories the `connections` the run gets.
+ * `scheduler` go to each client. Give a run's memories the `connections` the run gets: a run given its
+ * own refuses a memory whose embed was made without them (`embedsOnEnvironment`).
  *
  * Throws `TypeError` for `connections` that `connectionStore` refuses.
  */
@@ -752,12 +756,19 @@ export function defaultEmbed(
   options: { connections?: Connections; send?: Send; scheduler?: Scheduler } = {},
 ): Embed {
   const connections = connectionStore(options, env);
-  return async (texts, config) => {
+  const embed: Embed = async (texts, config) => {
     const { signal } = config;
     // The whole config, so that a credential field beside the model is refused, not dropped.
     const embedder = await embedderFromConfig(config, { ...options, env, ...connectionsOption(connections), signal });
     return embedder(texts, { signal });
   };
+  if (connections === undefined) ENVIRONMENT_EMBEDS.add(embed);
+  return embed;
+}
+
+/** Return whether `embed` is a `defaultEmbed` on the environment's saved connections. */
+export function embedsOnEnvironment(embed: Embed | undefined): boolean {
+  return embed !== undefined && ENVIRONMENT_EMBEDS.has(embed);
 }
 
 /**

@@ -1895,7 +1895,7 @@ export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}
       if (!(failure instanceof ModelListError || failure instanceof AuthError)) throw failure;
       error = {
         code: timedOut ? "models.timeout" : "models.failed",
-        // The name isn't shown: it may be a pasted key.
+        // Without the name: the store's message has it, unless it could be a pasted key.
         message: `Couldn't list the connection's models: ${failure.message}`,
         status: failure.status === null ? null : BigInt(failure.status),
       };

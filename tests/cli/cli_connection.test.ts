@@ -41,6 +41,7 @@ import {
   models,
   openBrowser,
   providers,
+  signIn,
 } from "../../src/cli/connection.ts";
 import { COMMANDS } from "../../src/cli/index.ts";
 import {
@@ -1793,6 +1794,24 @@ describe("modelAnswers", () => {
       expect(fake.built.at(-1)!.config).toEqual({ provider, model: "m1" });
       expect(fake.built.at(-1)!.login).toEqual([null, endpoint, {}]);
     }
+  });
+
+  test("scrubs a subscription's tokens from the failure, one refreshed during the call too", async () => {
+    const store = new ConnectionStore(join(tmp, "auth", "auth.json"));
+    const save = (accessToken: string, refreshToken: string) =>
+      store.add("me", {
+        provider: "openai",
+        credentials: new OAuthCredentials({ accessToken, refreshToken, expiresAt: 4102444800, accountId: "acct-1" }),
+        model: "m1",
+      });
+    const { connection } = await save("private-old-at", "private-old-rt");
+    const chatModel = (async () => {
+      await save("private-new-at", "private-new-rt");
+      throw named("Echo", "private-old-at private-old-rt private-new-at private-new-rt");
+    }) as NonNullable<AuthDeps["chatModel"]>;
+    expect(await modelAnswers(store, connection, io(), { chatModel }, never)).toBe(
+      "Echo: [REDACTED] [REDACTED] [REDACTED] [REDACTED]",
+    );
   });
 
   // The real factory resolves the login, reading no store and no ambient key.
@@ -4330,6 +4349,27 @@ describe("connection check", () => {
     expect((await c.call(["work", PASTED])).err).not.toContain(PASTED);
     expect([c.fake.listings, c.chat.built, c.service.calls]).toEqual([[], [], []]);
   });
+});
+
+test("a sign-in for a host says what connection add does, its environment counted", async () => {
+  const said: string[] = [];
+  for (const host of [true, false]) {
+    const c = adding({ XAI_API_KEY: "private-x", VLLM_API_KEY: "private-v", YIAN_DEFAULT_PROVIDER: "vllm" });
+    const io = fakeIo({ env: c.env });
+    const { signal } = new AbortController();
+    if (host) {
+      const terminal = { askText: async () => null, askChoice: async () => "m1", close: () => {} };
+      expect(await signIn("xai", io.io, { terminal, deps: c.deps, signal })).toBe("m1");
+    } else {
+      expect((await connection(["add", "xai", "--model", "m1"], io, c.deps)).code).toBe(0);
+    }
+    expect(c.store.get("xai")).toMatchObject({ provider: "xai", method: "api_key", model: "m1" });
+    said.push(io.out());
+    rmSync(join(tmp, "auth"), { recursive: true });
+  }
+  // The host has asked whether to use the variable's key.
+  expect(said[1]).toBe(`Using the xai key in XAI_API_KEY\n${said[0]}`);
+  expect(said[0]).toContain("YIAN_DEFAULT_PROVIDER overrides the saved default 'xai'");
 });
 
 describe("a store yian connection can't change or read", () => {

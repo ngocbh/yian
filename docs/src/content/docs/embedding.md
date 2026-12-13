@@ -1453,8 +1453,9 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     again. Several can go in one [tool set](#tool-sets).
   - Change a server's `version` to have the run list it again: the next agent start lists a server
     whose `version` or `tools` filter is new to the run, and an agent already running keeps its
-    tools. It is a token you choose, 1 to 64 letters, digits, `.`, `_`, `:` or `-`. The log holds
-    it as given, so never build it from a secret. `server.version` gives it, or `null`.
+    tools. It is a token you choose, 1 to 64 letters, digits, `.`, `_`, `:` or `-`, such as a hash
+    of the server's definition without its secrets. The log holds it as given, so never build it
+    from a secret. `server.version` gives it, or `null`.
   - A server that doesn't start fails no run. An agent that grants it gets none of its tools, and
     a line of its system prompt says it didn't start; its `tools_offered` step keeps why. A call
     to it fails with `McpConnectError`, a call to one that dies, or that you closed mid-run, with
@@ -1534,9 +1535,7 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: groups } });
 - yian doesn't limit how many tools a server lists, nor check their schemas against what your model
   provider accepts. Give a server you don't control a `tools` filter.
 - The agents of a flow granted as a tool, of a `call:` child, and of a child run you pass the set to
-  may grant it too. `beforeToolCall` is asked about each call their models make, but not about a TOOL
-  node's, which the flow's author wrote: a flow that calls `{github: merge}` from a TOOL node runs it
-  unchecked.
+  may grant it too.
 - Pass a set an agent grants to each `advance` too, or the resume is refused. It may be empty:
   `toolGroups({})`.
 - A bare name finds a static group's tool before a set's member of that key. `runFlow` refuses a
@@ -1553,6 +1552,31 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: groups } });
   their team's `github`, each its own `version`.
 - A member that is neither an MCP server nor an array of `FunctionTool`s is a `TypeError`. A key yian
   reserves, such as `ask`, is a `RangeError`.
+
+### What yian guards
+
+Whatever a flow, a model or a server says:
+
+- **A run reaches only the groups you pass to the call.** A flow names a server by its key and can't
+  define one. `runFlow` and `advance` read no MCP config file.
+- **A resume gives a running agent nothing new.** A call to a group that is gone, or to a tool that
+  changed, never runs ([what it reads](#leave-a-server-out)).
+- **A server's command, URL and secrets stay with you.** A model reads its key, its tools, and its
+  errors with the secrets scrubbed. The log also holds its `version` and filter, and may name its
+  command's path or folder, only in fields that no model reads.
+- **`beforeToolCall` is asked about every call a model makes to a group's tool,** in any flow of the
+  run, under the key of the group that runs it. No group in a set answers for another entry's name,
+  or for one yian reserves.
+- **A listing is data.** yian checks the names in it, and a description reaches a model only as its
+  tool's.
+
+Three things are yours to guard:
+
+- A TOOL node's call isn't checked, as the flow's author wrote it: a flow that calls
+  `{github: merge}` from a TOOL node runs it without asking `beforeToolCall`.
+- What a server lists and answers reaches the model and the log as it is, so it may hold a secret or
+  instructions of its own.
+- A stdio server runs as your program's user, outside any sandbox.
 
 ### Leave a server out
 

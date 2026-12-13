@@ -1175,7 +1175,7 @@ describe("a session on a terminal", () => {
         `╭─ Run hello.yaml ${"─".repeat(41)}╮`,
         ...CARD.slice(0, 4).map(row),
         row("an approval for this chat doesn't cover changes to the"),
-        row("files the code imports"),
+        row("  files the code imports"),
         BOTTOM,
         "? Run hello.yaml Approve",
         // Of several fields, each takes at most half the row: the log's path is cut.
@@ -1200,8 +1200,8 @@ describe("a session on a terminal", () => {
       expect(rows).toEqual([
         "> You: run hello for Ada",
         ...CARD.slice(0, 4),
-        "an approval for this chat doesn't cover changes to the files",
-        " the code imports",
+        "an approval for this chat doesn't cover changes to the",
+        "  files the code imports",
         "? Run hello.yaml Approve",
         "hello ran and returned **Hi Ada**.",
         "> You: /exit",

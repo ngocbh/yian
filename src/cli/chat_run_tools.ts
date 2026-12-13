@@ -46,7 +46,7 @@ import type { Skill } from "../skills/catalog.ts";
 import type { ToolContext } from "../tools/context.ts";
 import { modelText, ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
-import { grantName, grantText, visibleToolName } from "../tools/grants.ts";
+import { grantName, grantText, type ToolGrant, visibleToolName } from "../tools/grants.ts";
 import { type ToolEntry, toolGroups } from "../tools/registry.ts";
 import {
   type ChatToolHost,
@@ -61,6 +61,7 @@ import {
 } from "./chat_tools.ts";
 import { type AuthoredGrant, AUTHOR_TOOLS, loadAuthorFlow, loadReviewFlow, REVIEW_TOOLS } from "./authoring.ts";
 import { loadConfinedText } from "./confined_load.ts";
+import { fit } from "./cells.ts";
 import { unifiedDiff } from "./diff.ts";
 import { MCP_SET, type NewServers } from "./mcp_config.ts";
 import {
@@ -76,6 +77,7 @@ import {
   withoutLocations,
 } from "./memory_bind.ts";
 import { loadReportFlow } from "./report_issue.ts";
+import { sanitize } from "./sanitize.ts";
 import { ensureProviderKeys } from "./startup.ts";
 import { CommandEnv } from "./utils.ts";
 
@@ -274,7 +276,8 @@ function codeFiles(flow: ComposedFlow): string[] {
 /**
  * The sha256 of everything that runs when `flow` starts: its flow files (`text`, the root's, and
  * each file it was loaded from), the bytes of each of its code `files` (or why one can't be read),
- * and `can`, what the approval card says it can do.
+ * and `can`, what the approval card says it can do. A name the card cuts is in the flow files, or
+ * the path of a code file, in full.
  */
 function startDigest(flow: ComposedFlow, text: string, files: readonly string[], can: readonly string[]): string {
   const hash = createHash("sha256").update(text).update("\0");
@@ -295,16 +298,26 @@ function startDigest(flow: ComposedFlow, text: string, files: readonly string[],
   return hash.update(can.join("\n")).digest("hex");
 }
 
+/** The cells a name takes on the start card; one longer is cut there. */
+const NAME_CELLS = 80;
+
+/** `name` as the start card shows it: on one line, its invisible characters shown, then cut to `NAME_CELLS`. */
+function shownName(name: string): string {
+  return fit(sanitize(oneLine(name), { sequences: "show" }), NAME_CELLS);
+}
+
 /**
  * What the flow `flow` can do, over its own nodes and the flows it uses: the node kinds, the
  * tools its TOOL nodes call, the tools its agents are granted, which of the chat's MCP `servers`
  * they reach, the skills its agents are granted, and whether it runs code, with the `files` it runs
- * it from (`codeFiles`, as shown); one line each, for the approval card.
+ * it from (`codeFiles`, relative to the chat's folder); one line each, for the approval card, which
+ * shows each name as `shownName` does.
  */
 function capabilities(flow: ComposedFlow, files: readonly string[], servers: readonly string[]): string[] {
   const kinds = new Set<string>();
   const called = new Set<string>();
-  const granted = new Set<string>();
+  // Each grant in full, with its text on the card: a group's tools are cut one by one.
+  const granted = new Map<string, string>();
   // The tools and tool groups the nodes name: a server by its key, or all of them by the set's.
   const wanted = new Set<string>();
   let modules = false;
@@ -318,7 +331,11 @@ function capabilities(flow: ComposedFlow, files: readonly string[], servers: rea
       if (call.module === null) wanted.add(call.group ?? call.toolId);
     }
     for (const grant of node.grantedTools()) {
-      granted.add(grantText(grant));
+      const shown: ToolGrant =
+        grant.kind === "name"
+          ? { ...grant, name: shownName(grant.name) }
+          : { ...grant, group: shownName(grant.group), tools: grant.tools.map(shownName) };
+      granted.set(grantText(grant), grantText(shown));
       wanted.add(grantName(grant));
     }
   }
@@ -326,18 +343,18 @@ function capabilities(flow: ComposedFlow, files: readonly string[], servers: rea
   for (const [, grant] of skillGrants(flow.compiled)) {
     for (const name of grant === "all" ? ["all the skills the run has"] : grant) skills.add(name);
   }
-  const listed = (names: ReadonlySet<string>) => Array.from(names).sort(compareCodeUnits).join(", ");
+  const listed = (names: Iterable<string>, text = shownName) => Array.from(names).sort(compareCodeUnits).map(text).join(", ");
   const lines = [`node kinds: ${listed(kinds) || "none"}`];
   if (called.size > 0) lines.push(`tools it calls: ${listed(called)}`);
-  if (granted.size > 0) lines.push(`tools its agents may call: ${listed(granted)}`);
+  if (granted.size > 0) lines.push(`tools its agents may call: ${listed(granted.keys(), (name) => granted.get(name)!)}`);
   const reached = servers.filter((name) => wanted.has(name) || wanted.has(MCP_SET));
   if (reached.length > 0) {
-    lines.push(`MCP servers it can reach: ${listed(new Set(reached))} (their calls aren't approved one by one)`);
+    lines.push(`MCP servers it can reach: ${listed(reached)} (their calls aren't approved one by one)`);
   }
   if (skills.size > 0) lines.push(`skills its agents get: ${listed(skills)}`);
   const code = [...(kinds.has("code") ? ["CODE nodes"] : []), ...(modules ? ["tool modules"] : [])];
   if (code.length > 0) {
-    const named = files.length > 0 ? `; files: ${files.join(", ")}` : "";
+    const named = files.length > 0 ? `; files: ${files.map(shownName).join(", ")}` : "";
     lines.push(`runs code on this machine (${code.join(" and ")}${named})`);
     lines.push("an approval for this chat doesn't cover changes to the files the code imports");
   }
@@ -414,15 +431,17 @@ function chatStart(
       // The user sees when a flow (a draft, say) would use a memory another flow made. Which one it
       // binds is part of what is approved; whether it exists yet isn't.
       const named = memories.map(({ input, identity }) => `${input} → ${identity}`);
-      const marked = memories.map(({ exists }, i) => `${named[i]} (${exists ? "existing" : "new"})`);
+      const marked = memories.map(
+        ({ input, identity, exists }) => `${shownName(input)} → ${shownName(identity)} (${exists ? "existing" : "new"})`,
+      );
       const memoryLine = (list: readonly string[]) => (list.length === 0 ? [] : [`memories: ${list.join(", ")}`]);
       const digest = startDigest(flow, text, files, [...can, ...memoryLine(named)]);
       if (approved.get(real) === digest) return null;
       // A draft is on no disk for the user to read, so the card shows all of it.
       const answer = await host.approve({
-        title: oneLine(startTitle(file, draft, requester)),
+        title: startTitle(shownName(file), draft, requester),
         body: [
-          `Starts ${draft ? "the draft " : ""}${file} in the background.`,
+          `Starts ${draft ? "the draft " : ""}${shownName(file)} in the background.`,
           `inputs: ${cutStatusText(JSON.stringify(inputs))}`,
           ...can,
           ...memoryLine(marked),

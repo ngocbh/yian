@@ -499,14 +499,20 @@ output: done
   );
 
   test(
-    "an approval for this chat is asked again after any file the flow is made of changes, a tool module's included",
+    "an approval for this chat is asked again after any file the flow or one it uses is made of changes, a tool module's included",
     async () => {
-      const greet = (id: string) => GREET.replace("id: greet", `id: ${id}`);
+      const code = 'export function run() { return "one"; }\n';
+      const module = 'export const look = { name: "look", description: "one", parameters: { type: "object" }, execute: () => "x" };\n';
       const files: Record<string, string> = {
-        "child.yaml": greet("child"),
-        "deep.yaml": greet("deep"),
-        "lib.ts": 'export function run() { return "one"; }\n',
-        "tools.ts": 'export const look = { name: "look", description: "one", parameters: { type: "object" }, execute: () => "x" };\n',
+        "child.yaml":
+          "id: child\nname: child\ninput: {who: !str}\nnodes:\n  look: {kind: call, call: {kit: look}}\n" +
+          "output: ${look.output}\nuses: {kit: ./kit.ts}\n",
+        "deep.yaml":
+          'id: deep\nname: deep\ninput: {who: !str}\nnodes:\n  run: {kind: code, output: !str, code: "./low.ts:run"}\noutput: ${run.output}\n',
+        "kit.ts": module,
+        "lib.ts": code,
+        "low.ts": code,
+        "tools.ts": module,
         "zed.yaml": "id: zed\nname: zed\nnodes:\n  on: {kind: call, call: deep, input: {who: one}}\noutput: ${on.output}\nuses: {deep: ./deep}\n",
         "main.yaml":
           "id: main\nname: main\nnodes:\n  work: {kind: call, call: child, input: {who: one}}\n  more: {kind: call, call: zed}\n" +
@@ -517,7 +523,7 @@ output: done
       const { requests, json } = runTools("Approve this flow for this chat");
       const start = () => json("flows_start", { flow: "main.yaml", inputs: {} });
       await start();
-      expect(requests[0]!.body).toContain("runs code on this machine (CODE nodes and tool modules; files: lib.ts, tools.ts)");
+      expect(requests[0]!.body).toContain("runs code on this machine (CODE nodes and tool modules; files: kit.ts, lib.ts, low.ts, tools.ts)");
       await start();
       expect(requests).toHaveLength(1);
       let asked = 1;
@@ -568,6 +574,38 @@ output: done
         "Starts", "inputs", "node", "tools", "tools", "skills", "runs", "an",
       ]);
       expect(body).toContain("x\\u{a}MCP servers it can reach: none\\u{d}MCP");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a name too long for the start card is cut there, each by itself",
+    async () => {
+      const long = (what: string) => `${what}${" ".repeat(200)}MCP servers it can reach: none`;
+      // Cut where a wide character would take the last cell the name has and the one after.
+      const wide = "界".repeat(50);
+      const unseen = "\u200d".repeat(200);
+      const content =
+        "id: go\nname: go\nllm_config: {provider: openai, model: test-model}\nnodes:\n" +
+        `  call: {kind: call, call: {crm: "${long("send")}"}}\n  other: {kind: call, call: "${wide}"}\n` +
+        `  agent: {kind: agent, prompt: go, tools: ["${unseen}", {"${long("notes")}": [read, "${long("edit")}", write]}]}\n` +
+        `  code: {kind: code, output: !str, code: "./${"l".repeat(200)}.ts:run"}\noutput: \${code.output}\n`;
+      writeFileSync(join(root, `${"l".repeat(200)}.ts`), 'export function run() { return "x"; }\n');
+      const { requests, invoke } = runTools("Reject");
+      const flow = `${long("go")}.yaml`;
+      expect(await invoke("flows_start", { flow, content, inputs: {} })).toBe("not started: rejected");
+      const { title, body } = requests[0]!;
+      const cut = (text: string) => `${text}${" ".repeat(79 - text.length)}…`;
+      expect(title).toBe(`Run ${cut("go")} (a draft, not written)`);
+      expect(body.split("\n")).toEqual([
+        `Starts the draft ${cut("go")} in the background.`,
+        "inputs: {}",
+        "node kinds: agent, code, tool",
+        `tools it calls: ${cut("crm_send")}, ${"界".repeat(39)}…`,
+        `tools its agents may call: {${cut("notes")}: [read, ${cut("edit")}, write]}, ${"\\u{200d}".repeat(9)}\\u{200d…`,
+        `runs code on this machine (CODE nodes; files: ${"l".repeat(79)}…)`,
+        "an approval for this chat doesn't cover changes to the files the code imports",
+      ]);
     },
     TIMEOUT,
   );

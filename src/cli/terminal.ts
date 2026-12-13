@@ -189,11 +189,22 @@ function plainOutput(output: Output): Output {
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
 /**
+ * `line` in rows of at most `width` cells, wrapped at its spaces (`wrapLine`), each after the first
+ * set in by two. So text padded up to a row's end, such as a name a model chose, never starts a row
+ * as a line of its own does.
+ */
+function hangingRows(line: string, width: number): string[] {
+  const rows = wrapLine(line, Math.max(1, width - 2));
+  return rows.map(([start, end], i) => (i === 0 ? "" : "  ") + line.slice(start, end));
+}
+
+/**
  * The lines of an approval's card, `columns` wide: a box titled `title` holding `body` and then
  * `diff` (a unified diff) without its `---`/`+++` header, each line numbered (an old line's number
  * for a `-` line, the new one's otherwise), `-` lines red and `+` lines green, a dim `⋯` between
  * hunks; a title too long for the edge is cut with `…`. Long lines wrap at their spaces inside the
- * box (`wrapLine`). The text is drawn as it is given: sanitize it first.
+ * box, the rows after a line's first set in (`hangingRows`, or past the line number). The text is
+ * drawn as it is given: sanitize it first.
  */
 export function diffCard(title: string, body: string, diff: string, columns: number): string[] {
   const inner = Math.max(1, columns - 4);
@@ -205,7 +216,8 @@ export function diffCard(title: string, body: string, diff: string, columns: num
       rows.push([part, codes === null ? part : style(codes, part)]);
     }
   };
-  if (body !== "") for (const line of body.replace(/\n$/, "").split("\n")) add(line, null);
+  const bodyLines = body === "" ? [] : body.replace(/\n$/, "").split("\n");
+  for (const row of bodyLines.flatMap((line) => hangingRows(line, inner))) rows.push([row, row]);
   const lines = diff === "" ? [] : diff.replace(/\n$/, "").split("\n").filter((line) => !/^(---|\+\+\+) /.test(line));
   // The widest line number, for the gutter.
   let widest = 1;
@@ -1769,16 +1781,14 @@ export class Terminal {
     // A sequence is shown, not dropped: what the user approves must not hide anything it holds.
     const shown = (text: string): string => sanitize(text, { sequences: "show" });
     const label = shown(request.title);
+    const texts = [request.body, request.diff ?? ""].map((text) => shown(text).replaceAll("\t", "    "));
+    const columns = columnsOf(this.#output);
     const card = request.frame
-      ? [
-          diffCard(
-            label,
-            shown(request.body).replaceAll("\t", "    "),
-            shown(request.diff ?? "").replaceAll("\t", "    "),
-            columnsOf(this.#output),
-          ).join("\n"),
-        ]
-      : [request.body, request.diff ?? ""].filter((text) => text !== "").map(shown);
+      ? diffCard(label, texts[0]!, texts[1]!, columns)
+      : texts
+          .filter((text) => text !== "")
+          .flatMap((text) => text.replace(/\n$/, "").split("\n"))
+          .flatMap((line) => hangingRows(line, columns));
     const titles = choices.map(shown);
     if (request.preselect !== undefined && !choices.includes(request.preselect)) {
       const named = JSON.stringify(request.preselect);
@@ -1790,7 +1800,7 @@ export class Terminal {
       ended = await this.#runTurn(
         signal,
         (run) => {
-          for (const text of card) this.#print(text.replace(/\n$/, "").split("\n"));
+          this.#print(card);
           return run(selectWidget({ label, titles, initial }));
         },
         { keepOpen: true },

@@ -377,7 +377,7 @@ describe("the test preload", () => {
     expect(home.startsWith(tmpdir())).toBe(true);
     expect(fs.readdirSync(home)).toEqual([]);
     expect(process.env.XDG_CONFIG_HOME).toBeUndefined();
-    const cleared = [...ENTRIES.map((each) => each.variable), "YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_MODEL"];
+    const cleared = [...ENTRIES.map((each) => each.variable), "YIAN_DEFAULT_CONNECTION", "YIAN_DEFAULT_MODEL"];
     expect(cleared.filter((name) => process.env[name] !== undefined)).toEqual([]);
     expect(process.env.YIAN_PRELOAD_LEAK).toBeUndefined();
     for (const before of seen) {
@@ -421,11 +421,11 @@ function oauthFor(accessToken: string, accountId = "acct"): OAuthCredentials {
 
 describe("connection names", () => {
   test("connection names follow the pattern", () => {
-    for (const name of ["a", "0", "work", "qwen-cn", "a--b", "a".repeat(32)]) {
+    for (const name of ["a", "0", "work", "qwen-cn", "a--b", "w".repeat(32), "task-sk-1"]) {
       expect(checkConnectionName(name)).toBe(name);
     }
     const refused: unknown[] = [
-      "a".repeat(33),
+      "w".repeat(33),
       "-a",
       "a-",
       "-",
@@ -448,6 +448,18 @@ describe("connection names", () => {
       expect(error).toBeInstanceOf(RangeError);
       // The name is never echoed, so no control character reaches a terminal or a log.
       expect(error.message).toBe(typeof name === "string" && name.startsWith("env:") ? RESERVED : NAME_RULE);
+    }
+  });
+
+  test.each([
+    ["an sk- key", "sk-ant-api03-lower"],
+    ["an Azure key, 32 hex digits", "0123456789abcdef0123456789abcdef"],
+    ["a key with a prefix", "my-0123456789abcdef0123"],
+  ])("a name shaped like %s is refused without showing it", (_, name) => {
+    for (const check of [checkConnectionName, checkRequestedName]) {
+      const error = thrown(() => check(name));
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toBe("A connection name can't look like an API key; pick a short name of your own");
     }
   });
 });
@@ -1012,6 +1024,28 @@ describe("ConnectionStore", () => {
       expect(error.message).toBe(message);
     }
     expect(store.get("team")).toEqual(renamed);
+  });
+
+  test("a name that is or holds the connection's own key is refused, in add and rename, without showing it", async () => {
+    const store = new ConnectionStore(file);
+    const keyed = (key: string) => ({ provider: "vllm", credentials: new ApiKeyCredentials(key), model: "m" });
+    const HOLDS = "A connection's name can't hold its API key; pick another name";
+    await store.add("gpu", keyed("rig-pass-7"));
+    const refusals = [
+      () => store.add("rig-pass-7", keyed("rig-pass-7")),
+      () => store.add("my-rig-pass-7", keyed("rig-pass-7")),
+      () => store.add("local", keyed("local")),
+      () => store.rename("gpu", "rig-pass-7"),
+      () => store.rename("gpu", "lab-rig-pass-7"),
+    ];
+    for (const refused of refusals) {
+      const error = await rejected(refused());
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe(HOLDS);
+    }
+    expect(store.list().map(({ name }) => name)).toEqual(["gpu"]);
+    // A key of a few letters, such as a local server's dummy one, is part of many names.
+    expect((await store.add("local-vllm", keyed("local"))).connection.name).toBe("local-vllm");
   });
 
   test("setDefault sets the provider's default, and the store's unless providerOnly", async () => {

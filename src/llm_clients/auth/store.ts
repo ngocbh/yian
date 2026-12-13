@@ -935,6 +935,17 @@ function savedName(name: unknown): string {
   }
 }
 
+/**
+ * Throw if `name` is or holds the API key saved under it, since names show in logs. A short key, such
+ * as a local server's dummy one, is refused only as the whole name, as it is part of many.
+ */
+function checkNameHidesNoKey(name: string, credentials: Credentials | null): void {
+  if (!(credentials instanceof ApiKeyCredentials)) return;
+  const { apiKey } = credentials;
+  if (name !== apiKey && (apiKey.length < 8 || !name.includes(apiKey))) return;
+  throw new AuthError("A connection's name can't hold its API key; pick another name");
+}
+
 /** Throw if `saved` is another provider's, so a connection of `provider` can't replace it. */
 export function checkReplaces(saved: SavedConnection, provider: string): void {
   if (saved.provider === provider) return;
@@ -1150,7 +1161,7 @@ export class ConnectionStore {
    * there is none; `makeDefault` makes it both.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
-   *   connection, the name is another provider's, or storage fails.
+   *   connection, the name holds its key or is another provider's, or storage fails.
    */
   async add(name: string, fields: ConnectionFields, options: { makeDefault?: boolean } = {}): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
@@ -1170,6 +1181,7 @@ export class ConnectionStore {
     if (!isUsableConnection(connection)) {
       throw new AuthError("This connection can't be saved: its provider can't use this credential or endpoint");
     }
+    checkNameHidesNoKey(name, credentials);
     return this.#edit((saved) => {
       const previous = saved.entries.get(name);
       let keptId = false;
@@ -1265,8 +1277,8 @@ export class ConnectionStore {
   /**
    * Rename the saved connection `from` to `to`, keeping its id, and move the defaults naming it.
    *
-   * @throws AuthError A name is invalid, `from` saves no connection, `to` saves one, or storage
-   *   fails.
+   * @throws AuthError A name is invalid, `from` saves no connection, `to` saves one or holds the
+   *   connection's key, or storage fails.
    */
   async rename(from: string, to: string): Promise<SavedConnection> {
     savedName(from);
@@ -1277,6 +1289,7 @@ export class ConnectionStore {
       if (saved.entries.has(to)) {
         throw new AuthError(`There is already a connection '${to}'; remove it or pick another name`);
       }
+      checkNameHidesNoKey(to, credentials);
       const renamed = new SavedConnection({ ...connection, name: to });
       saved.entries.delete(from);
       saved.entries.set(to, [renamed, credentials]);

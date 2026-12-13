@@ -156,13 +156,20 @@ export function openaiIdHeaders(organization: unknown, project: unknown): Record
 // A saved connection's name; `env:` names are the environment's key connections.
 const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 
+// What a pasted key that fits a name holds: an `sk-` prefix, or a run of hex digits, as Azure's 32.
+const KEY_SHAPED = /^sk-|[0-9a-f]{16}/;
+
 /**
  * Return `name` if it can name a saved connection: 1 to 32 lowercase letters, digits and hyphens,
- * starting and ending with a letter or digit. Throws `RangeError` otherwise, never echoing the
- * name; one starting with `env:`, the environment's key connections, gets its own message.
+ * starting and ending with a letter or digit, and not shaped like an API key, since names show in
+ * logs. Throws `RangeError` otherwise, never echoing the name; one starting with `env:`, the
+ * environment's key connections, gets its own message.
  */
 export function checkConnectionName(name: unknown): string {
-  if (typeof name === "string" && CONNECTION_NAME.test(name)) return name;
+  if (typeof name === "string" && CONNECTION_NAME.test(name)) {
+    if (!KEY_SHAPED.test(name)) return name;
+    throw new YianRangeError("A connection name can't look like an API key; pick a short name of your own");
+  }
   if (typeof name === "string" && name.startsWith("env:")) {
     throw new YianRangeError("Connection names starting with env: are reserved for environment keys");
   }

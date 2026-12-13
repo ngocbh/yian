@@ -173,6 +173,13 @@ function noDefault(commands: Commands): string {
   return `No default connection is saved; choose one with ${commands.setDefault("<name>")}\n`;
 }
 
+/** The line that offers a default when the store has none: one of its `connections`, or a new one if none can be. */
+function offerDefault(commands: Commands, connections: readonly SavedConnection[]): string {
+  if (connections.length === 0) return noneSaved(commands);
+  if (connections.some(isUsableConnection)) return noDefault(commands);
+  return `This yian can't use any saved connection; add one with ${commands.add("NAME")}\n`;
+}
+
 /** What a setup step reaches the outside through. */
 interface SetupContext {
   io: CliIo;
@@ -1132,6 +1139,7 @@ function runsNow(
   const now = afterChange(store, io);
   const state = now.read();
   const { connections, default: saved } = state;
+  const usable = connections.filter(isUsableConnection);
   const snapshot = runStart(now, env);
   if (typeof snapshot === "string") return snapshot;
   const used = usedOn(provider, state, env);
@@ -1150,15 +1158,16 @@ function runsNow(
     const failing = connections.find((each) => each.name === saved)!;
     const owner = failing.provider;
     let why = `the default connection '${saved}' isn't ${owner}'s default`;
-    let better = unused ? name : (state.providerDefaults[owner] ?? failing.name);
+    let fix = commands.setDefault(unused ? name : (state.providerDefaults[owner] ?? failing.name));
     if (!isUsableConnection(failing)) {
       why = `this yian can't use the default connection '${saved}'`;
-      better = removed || name === saved ? "<name>" : name;
+      fix = commands.setDefault(usable.some((each) => each.name === name) ? name : "<name>");
+      if (usable.length === 0) fix = commands.add("NAME --default");
     }
-    said = `Runs that name no provider fail, as ${why}; fix it with ${commands.setDefault(better)}\n`;
+    said = `Runs that name no provider fail, as ${why}; fix it with ${fix}\n`;
     fixes = true;
   } else if (unnamed === undefined) {
-    said = connections.length > 0 ? noDefault(commands) : noneSaved(commands);
+    said = offerDefault(commands, connections);
     fixes = true;
   } else {
     const named = usedOn(unnamed, state, env);
@@ -1181,7 +1190,7 @@ function runsNow(
     return `Runs on ${provider} use its default connection '${used}', not '${name}'${fix}\n${said}`;
   }
   if (removed && (used === null || used.startsWith("env:"))) {
-    const choose = !fixes && connections.some((each) => each.provider === provider);
+    const choose = !fixes && usable.some((each) => each.provider === provider);
     const fix = choose ? `; choose a saved one with ${commands.setProviderDefault("<name>")}` : "";
     return `Runs on ${provider} now ${usePhrase(used, env)}${fix}\n${said}`;
   }
@@ -1672,7 +1681,7 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
         if (state.providerDefaults[provider] === name) marks.push(`${provider} default`);
         said += line(connection, marks);
       }
-      if (state.default === null) said += noDefault(connectionCommands(o));
+      if (state.default === null) said += offerDefault(connectionCommands(o), state.connections);
       said += overrideNote(io.env);
     }
     if (found.length + environment.refused.size > 0) {

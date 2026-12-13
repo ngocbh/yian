@@ -4611,7 +4611,8 @@ describe("what yian connection says runs use", () => {
     const odd = { provider: "nosuch", method: "api_key", endpoint: "https://h", model: "m", credentials: { api_key: "k" } };
     const saved = { version: 2, connections: { odd: { id: `c_${"b".repeat(32)}`, ...odd } }, default: "odd", provider_defaults: {} };
     writeFileSync(c.path, JSON.stringify(saved), { mode: 0o600 });
-    const add = (name: string) => c.add([name, "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"]);
+    const add = (name: string, ...more: string[]) =>
+      c.add([name, "--provider", "xai", "--api-key-env", "KEY", "--model", "m1", ...more]);
     const call = async (...argv: string[]) => (await connection(argv, fakeIo({ env: c.env }), c.deps)).out;
     const fails = "Runs that name no provider fail, as this yian can't use the default connection 'odd'; fix it with ";
     expect((await add("a")).out).toEndWith(`${fails}\`yian connection default a\`\n`);
@@ -4619,6 +4620,36 @@ describe("what yian connection says runs use", () => {
     await add("b");
     expect(await call("remove", "b")).toBe(`Removed connection b\n${fails}\`yian connection default <name>\`\n`);
     expect(await call("default", "a")).toBe("Default connection: a\n");
+    // None left that it can use: only a new one helps.
+    await call("default", "odd");
+    const another = `${fails}\`yian connection add NAME --default\`\n`;
+    expect(await call("remove", "a")).toBe(`Removed connection a\nRuns on xai now have no connection\n${another}`);
+    expect(await call("default", "odd")).toBe(another);
+    expect((await add("a", "--default")).out).toEndWith("Default connection: a\n");
+  });
+
+  test("with no default, one this yian can't use isn't offered as one", async () => {
+    const c = adding({ KEY: "private-key", XAI_API_KEY: "private-env" });
+    // An older yian's, say: xai signs in with a key only.
+    const odd = { provider: "xai", method: "none", endpoint: "https://h", model: "m", credentials: null };
+    const saved = { version: 2, connections: { odd: { id: `c_${"b".repeat(32)}`, ...odd } }, default: null, provider_defaults: {} };
+    writeFileSync(c.path, JSON.stringify(saved), { mode: 0o600 });
+    const call = async (...argv: string[]) => (await connection(argv, fakeIo({ env: c.env }), c.deps)).out;
+    const add = "This yian can't use any saved connection; add one with `yian connection add NAME`\n";
+    expect(await call("list")).toContain(`endpoint https://h\n${add}`);
+    await c.add(["a", "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"]);
+    const key = "'env:XAI_API_KEY', the key in your environment";
+    expect(await call("remove", "a")).toBe(`Removed connection a\nRuns on xai now use ${key}\n${add}`);
+    // A default elsewhere, so the one command offered would be a choice for xai.
+    await c.add(["b", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "m1"]);
+    await c.add(["a", "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"]);
+    expect(await call("remove", "a")).toBe(`Removed connection a\nRuns on xai now use ${key}\n`);
+    // With one of another provider there to choose.
+    await call("remove", "b");
+    await c.add(["b", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "m1"]);
+    await c.add(["d", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "m1"]);
+    expect(await call("remove", "b")).toEndWith("No default connection is saved; choose one with `yian connection default <name>`\n");
+    expect(await call("list")).toContain("No default connection is saved; choose one with `yian connection default <name>`\n");
   });
 
   test("a default variable that overrides the saved default is named, never its invalid value", async () => {

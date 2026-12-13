@@ -346,19 +346,40 @@ output: done
     TIMEOUT,
   );
 
-  // Each row: a flow's node, the servers its card names, and what the flow uses.
+  // Each row: a flow's node, the servers its card names, and the rest of the flow.
   test.each([
-    ["an agent granted the set `mcp`", "work: {kind: agent, prompt: go, tools: [sleep, mcp]}", "github, linear", "{}"],
-    ["an agent granted one server's tool", "work: {kind: agent, prompt: go, tools: [{github: [search]}]}", "github", "{}"],
-    ["a TOOL node calling a server", "work: {kind: call, call: {linear: search}}", "linear", "{}"],
-    ["an agent granted neither", "work: {kind: agent, prompt: go, tools: [sleep]}", null, "{}"],
-    ["a TOOL node calling a tool module named like one", "work: {kind: call, call: {github: build}}", null, "{github: ./module.ts}"],
+    ["an agent granted the set `mcp`", "work: {kind: agent, prompt: go, tools: [sleep, mcp]}", "github, linear", ""],
+    ["an agent granted one server's tool", "work: {kind: agent, prompt: go, tools: [{github: [search]}]}", "github", ""],
+    ["a TOOL node calling a server", "work: {kind: call, call: {linear: search}}", "linear", ""],
+    ["an agent granted neither", "work: {kind: agent, prompt: go, tools: [sleep]}", null, ""],
+    ["a TOOL node calling a tool module named like one", "work: {kind: call, call: {github: build}}", null, "uses: {github: ./module.ts}"],
+    ["a map calling a server", "work: {kind: map, over: [1, 2], call: {linear: search}}", "linear", ""],
+    ["a branch calling a server", "no: !str no\n  work: {kind: case, cases: [{when: 1 == 1, then: call(linear.search)}], else: no}", "linear", ""],
+    ["a call(...) of a server in a binding", "work: {kind: agent, prompt: go, input: {found: call(github.search)}}", "github", ""],
+    [
+      "an agent granted a flow whose agent is granted the set",
+      "work: {kind: agent, prompt: go, tools: [triage]}",
+      "github, linear",
+      'defs:\n  triage: {description: T., nodes: {n: {kind: agent, prompt: go, tools: [mcp]}}, output: "${n.output}"}',
+    ],
+    [
+      "a TOOL node in the body of a map",
+      'work: {kind: map, over: [1, 2], call: each, input: {item: "${item}"}}',
+      "linear",
+      'defs:\n  each: {input: {item: !int}, nodes: {n: {kind: call, call: {linear: search}}}, output: "${n.output}"}',
+    ],
+    [
+      "an agent in the body of a loop",
+      "work: {kind: loop, call: turn, input: {done: false}, while: not done}",
+      "github",
+      "defs:\n  turn: {input: {done: !bool}, nodes: {n: {kind: agent, prompt: go, tools: [{github: [search]}]}}, output: {done: true}}",
+    ],
   ])(
     "the approval names the MCP servers the flow reaches: %s",
-    async (_, node, reached, uses) => {
+    async (_, node, reached, rest) => {
       writeFileSync(join(root, "module.ts"), backgroundModule(join(tmp, "flag")));
-      const head = `id: go\nname: go\nllm_config: {provider: openai, model: test-model}\nuses: ${uses}\n`;
-      writeFileSync(join(root, "go.yaml"), `${head}nodes:\n  ${node}\noutput: \${work.output}\n`);
+      const head = `id: go\nname: go\nllm_config: {provider: openai, model: test-model}\n`;
+      writeFileSync(join(root, "go.yaml"), `${head}nodes:\n  ${node}\noutput: \${work.output}\n${rest}\n`);
       const server = () => mcpServer({ command: join(tmp, "missing") });
       const { requests, invoke } = runTools("Reject", heldScheduler().scheduler, {
         servers: () => ({ linear: server(), github: server() }),

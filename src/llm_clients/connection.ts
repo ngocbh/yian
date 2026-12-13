@@ -51,7 +51,7 @@ import {
   SavedConnection,
 } from "./auth/common.ts";
 import { OpenAIAuth } from "./auth/openai.ts";
-import { ConnectionStore, StorageError, type StoredConnection } from "./auth/store.ts";
+import { ConnectionStore, sameStoreFile, StorageError, type StoredConnection } from "./auth/store.ts";
 import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
@@ -1026,7 +1026,8 @@ export interface ConnectionAccess {
  * `provider` is the provider of the config that carries `connection`; `signal` and `scheduler` go
  * to the store and the default refresh.
  *
- * Rejects with `AuthError` if the saved connection changed, was removed, or cannot be read, or an
+ * Rejects with `AuthError` if the saved connection changed, was removed, isn't in `store` because
+ * the run started on another, which it then says without its path, or cannot be read, or an
  * OpenAI key is missing or changed; with `RangeError` if the metadata is invalid for `provider`, or
  * it is a non-OpenAI `environment` connection.
  */
@@ -1044,13 +1045,17 @@ export async function connectionCredentials(
   const { env = processEnv, refresh, signal, scheduler } = options;
   const checked = validateConnection(connection, provider);
   if (checked.source === "store") {
+    const store = options.store ?? new ConnectionStore(null, { env });
     const changed = (missing: boolean, cause?: unknown) =>
       new AuthError(
-        `The saved ${provider} connection this run uses ${missing ? "is gone" : "changed"}; ` +
-          `run 'yian auth ${provider}' and start a new run`,
+        // `validateConnection` requires a saved connection's path.
+        store !== false && sameStoreFile(store.path, checked.store_path!)
+          ? `The saved ${provider} connection this run uses ${missing ? "is gone" : "changed"}; ` +
+            `run 'yian auth ${provider}' and start a new run`
+          : `This run started with another auth file, which has the saved ${provider} connection it uses; ` +
+            "resume it with that file, as YIAN_AUTH_FILE or `connections`",
         { cause },
       );
-    const store = options.store ?? new ConnectionStore(null, { env });
     if (store === false) throw changed(true);
     let stored: StoredConnection;
     try {

@@ -332,6 +332,35 @@ test("resume goes on with the saved login's new key", async () => {
   expect(authorizations).toEqual(["Bearer saved-key-2"]);
 });
 
+test.each([
+  ["a login of its own", "other-key"],
+  ["no login", null],
+])("resume under another auth file, with %s, says to use the run's, and the run goes on there", async (_, key) => {
+  const flow = flowFile();
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
+  const log = await unfinishedLog(flow, { envVar: null });
+  const own = vars["YIAN_AUTH_FILE"]!;
+  vars["YIAN_AUTH_FILE"] = join(tmp, "other", "auth.json");
+  if (key !== null) await seedLogin(env, { provider: "openai", key, model: "gpt-5.5" });
+  const before = readFileSync(log);
+
+  const result = await withFetch(noModel, () => resume(log));
+
+  expect(result.code, result.output).toBe(1);
+  expect(result.output).toContain(
+    "This run started with another auth file, which has the saved openai connection it uses; resume it with that file, " +
+      "as YIAN_AUTH_FILE or `connections`",
+  );
+  expect(result.output).not.toContain("yian auth");
+  expect(result.output).not.toContain(own);
+  expect(readFileSync(log)).toEqual(before);
+
+  vars["YIAN_AUTH_FILE"] = own;
+  const resumed = await withFetch(fakeModel, () => resume(log));
+  expect([resumed.code, resumed.stdout], resumed.output).toEqual([0, "written offline\n"]);
+  expect(authorizations).toEqual(["Bearer saved-key"]);
+});
+
 test("resume refuses a login saved since for another account", async () => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });

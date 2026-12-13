@@ -7,9 +7,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
@@ -896,7 +896,10 @@ test("a pinned connection is read from the store given, never from the file its 
   const id = await seedLogin(env, { ...login, key: "sk-recorded" });
   const recorded = connectionSnapshot({ env }).connections["anthropic"]!;
   expect(recorded).toEqual(storeConnection(id));
-  const gone = "The saved anthropic connection this run uses is gone; run 'yian auth anthropic' and start a new run";
+  // It says where the run can go on, without the path.
+  const elsewhere =
+    "This run started with another auth file, which has the saved anthropic connection it uses; resume it with that " +
+    "file, as YIAN_AUTH_FILE or `connections`";
 
   // The same store at another path: the id finds its connection, whatever path was recorded.
   mkdirSync(join(home, "moved"), { mode: 0o700 });
@@ -907,12 +910,28 @@ test("a pinned connection is read from the store given, never from the file its 
 
   // Another store doesn't have it, so nothing opens the recorded file.
   const empty = new ConnectionStore(join(home, "moved", "other.json"));
-  for (const store of [empty, false] as const) {
+  const another = new ConnectionStore(join(home, "moved", "another.json"));
+  await seedLogin(another.path, { ...login, key: "sk-another" });
+  for (const store of [empty, another, false] as const) {
     const error = await rejected(connectionCredentials(recorded, "anthropic", { env, store }));
-    expect([error instanceof AuthError, error.message]).toEqual([true, gone]);
+    expect([error instanceof AuthError, error.message]).toEqual([true, elsewhere]);
   }
   vars.set("YIAN_AUTH_FILE", empty.path);
-  expect((await rejected(connectionCredentials(recorded, "anthropic", { env }))).message).toBe(gone);
+  expect((await rejected(connectionCredentials(recorded, "anthropic", { env }))).message).toBe(elsewhere);
+});
+
+test("a pinned connection its own store lost is gone, through a linked folder too", async () => {
+  const id = await seedLogin(env, { provider: "anthropic", model: "m", key: "sk-recorded" });
+  await authStore().remove("anthropic");
+  // Above the store's own folder, which can't be a link.
+  symlinkSync(dirname(home), join(home, "link"));
+  const linked = new ConnectionStore(join(home, "link", relative(dirname(home), authStore().path)));
+  for (const store of [authStore(), linked]) {
+    const error = await rejected(connectionCredentials(storeConnection(id), "anthropic", { env, store }));
+    expect(error.message).toBe(
+      "The saved anthropic connection this run uses is gone; run 'yian auth anthropic' and start a new run",
+    );
+  }
 });
 
 test("a snapshot without a store gives the environment's connections alone", async () => {

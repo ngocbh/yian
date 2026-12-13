@@ -1449,7 +1449,7 @@ output: \${a.output}
     ]);
     expect([resumed.status, resumed.failure!.message]).toEqual([
       "failed",
-      expect.stringContaining("The saved openai connection this run uses is gone"),
+      expect.stringContaining("This run started with another auth file"),
     ]);
     expect(requests).toEqual([]);
   });

@@ -881,6 +881,18 @@ export interface CredentialsOptions {
   scheduler?: Scheduler;
 }
 
+/** Whether the store files at `a` and `b`, absolute paths, are one file, whatever links lead to their folders. */
+export function sameStoreFile(a: string, b: string): boolean {
+  // The file and its folder are never links themselves (`ConnectionStore`).
+  const real = (path: string) => join(fs.realpathSync(dirname(path)), basename(path));
+  try {
+    return a === b || real(a) === real(b);
+  } catch {
+    // A folder that isn't there holds no store.
+    return false;
+  }
+}
+
 /** A detached, nonsecret snapshot of a store. */
 export interface StoreState {
   /** The saved connections, in file order. */

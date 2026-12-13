@@ -1348,14 +1348,11 @@ async function startRun(
         }
         await writeWarnings();
       }
-      // A resume goes on only with every server its run was started with. None of the others opens
-      // to look for a missing one: its name is a server's, not a tool's.
+      // A resume goes on only with every server its run was started with. Without one it is refused
+      // or has no work left, so none of the others opens, even to look for a bare name's tool.
       const started = options.resume === undefined ? [] : startedServers(options.resume);
       const missing = started.filter((name) => !Object.hasOwn(servers, name));
-      for (const name of missing) {
-        toolIds.delete(name);
-        grants.delete(name);
-      }
+      if (missing.length > 0) servers = {};
       if (!quiet) {
         const banner = flowBanner(flow, io.stderr, io.env);
         if (banner !== null) await io.stderr.write(banner);

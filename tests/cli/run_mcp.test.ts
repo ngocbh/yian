@@ -17,7 +17,7 @@ import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { loadSkills } from "../../src/compose/skills.ts";
 import { YianRangeError, YianTypeError } from "../../src/typesys/errors.ts";
-import { runFlow, send } from "../../src/run.ts";
+import { advance, runFlow, send } from "../../src/run.ts";
 import { NodeStartedRecord, type RunRecord } from "../../src/runtime/log.ts";
 import { FunctionTool, tool } from "../../src/tools/function_tools.ts";
 import { McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
@@ -661,6 +661,47 @@ test(
     );
     expect(readFileSync(log)).toEqual(before);
     expect(existsSync(join(tmp, "b.pid"))).toBe(false);
+  },
+  SLOW,
+);
+
+test(
+  "a resume that lacks a server starts none of the others, whatever its flow calls by a bare name",
+  async () => {
+    // A host passed `whoami` as a server, for a bare name: `yian run` opens servers to look for its tool.
+    const text = AGENT_FLOW.replace("output:", "  call: {kind: call, call: whoami, runs_after: [worker]}\noutput:");
+    const files = { fake: marker("fake.pid"), whoami: marker("whoami.pid"), other: marker("other.pid") };
+    const server = (file: string) => mcpServer(stdio("--marker", file));
+    const env = (name: string) => (Object.hasOwn(XAI_AGENT, name) ? XAI_AGENT[name as keyof typeof XAI_AGENT] : NO_ENV(name));
+    const log = join(tmp, "host.jsonl");
+    const flow = await loadFlow(text);
+    const crash = new Error("simulated crash");
+    let past = false;
+    const freeze = (_log: unknown, record: RunRecord) => {
+      if (past) throw crash;
+      past = record instanceof NodeStartedRecord && record.nodeId === "worker";
+    };
+    const tools = { fake: server(files.fake), whoami: server(files.whoami) };
+    await expect(withAppendHook(freeze, () => runFlow(flow, {}, { log, tools, env }))).rejects.toBe(crash);
+    const before = readFileSync(log);
+    const starts = () => Object.values(files).map((file) => (existsSync(file) ? pids(file).length : 0));
+    const started = starts();
+    const rest = config(join(tmp, "rest.json"), { whoami: stdio("--marker", files.whoami), other: stdio("--marker", files.other) });
+
+    const refused = await run(["--mcp-config", rest], XAI_AGENT, log);
+
+    expect(refused.code, refused.output).toBe(1);
+    expect(refused.stderr).toContain("resume failed: this run was started with MCP server 'fake', which no MCP config read now enables");
+    expect(readFileSync(log)).toEqual(before);
+    expect(starts()).toEqual(started);
+    // Once it has finished, the same command prints its result, still starting none.
+    const ended = await answering(() => advance({ log, tools: { fake: server(files.fake), whoami: server(files.whoami) }, env }));
+    expect(ended.status, String(ended.failure?.message)).toBe("succeeded");
+    const all = starts();
+    const again = await run(["--mcp-config", rest], {}, log);
+    expect([again.code, lastLine(again.stdout)], again.output).toEqual([0, "done"]);
+    expect(starts()).toEqual(all);
+    await expectNoChildren(...Object.values(files).filter((file) => existsSync(file)));
   },
   SLOW,
 );

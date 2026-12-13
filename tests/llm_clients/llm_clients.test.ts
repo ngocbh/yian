@@ -49,6 +49,7 @@ import {
   chatModelTakesImages,
   chatModelTarget,
   DEDICATED_PROVIDERS,
+  resolveProviderAccess,
 } from "../../src/llm_clients/factory.ts";
 import { getKnownModels, getModelOptions, isKnownModel, MODEL_OPTIONS } from "../../src/llm_clients/model_catalog.ts";
 import { listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
@@ -348,9 +349,14 @@ test("what a config's model is comes from the `connections` given, with no crede
     expect(chatModelTarget(config, { env, connections: false }).subscription).toBe(false);
     expect(() => chatModelTakesImages({}, { env, connections: false })).toThrow("No model is set");
     expect(() => chatModelTakesImages(config, { env })).toThrow("is malformed");
-    expect(() => chatModelTakesImages(config, { env, connections: null as unknown as false })).toThrow(
-      "omit `connections` for the environment's store, or pass `false` for none",
-    );
+    for (const none of [null, undefined]) {
+      const refused = "omit `connections` for the environment's store, or pass `false` for none";
+      const options = { env, connections: none as unknown as false };
+      expect(() => chatModelTakesImages(config, options)).toThrow(refused);
+      expect(() => chatModelTarget(config, options)).toThrow(refused);
+      await expect(chatModelFromConfig(config, options)).rejects.toThrow(refused);
+      await expect(resolveProviderAccess(config, options)).rejects.toThrow(refused);
+    }
     expect([credentials.mock.calls, secrets.mock.calls]).toEqual([[], []]);
   } finally {
     credentials.mockRestore();

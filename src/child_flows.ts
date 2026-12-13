@@ -75,7 +75,7 @@ import {
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
 import type { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
-import type { Connections } from "./llm_clients/connection.ts";
+import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
 import { givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
@@ -1120,7 +1120,7 @@ export class ChildFlows {
   /**
    * @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does, or
    *   both `models` and `connections` are given.
-   * @throws {TypeError} When `options.connections` is `null`, or another value `runFlow` refuses.
+   * @throws {TypeError} When `options.connections` is a value `runFlow` refuses.
    */
   constructor(options: ChildFlowsOptions) {
     this.#options = options;
@@ -1970,7 +1970,7 @@ export class ChildFlows {
       signal: child.halt.signal,
       env,
       scheduler,
-      connections: this.#connections,
+      ...connectionsOption(this.#connections),
       models,
       beforeToolCall,
       background,

@@ -1273,9 +1273,9 @@ output: \${found.output}
 
 describe("connections: the saved connections a host passes", () => {
   const OWN_KEY = "sk-own-2c9d4e6f";
-  const NULL_REFUSED = "omit `connections` for the environment's store, or pass `false` for none";
-  /** Not a type a host may pass, as one whose lookup of its own store came back empty does. */
-  const NONE = null as unknown as false;
+  const REFUSED = "omit `connections` for the environment's store, or pass `false` for none";
+  /** Not stores: what a host passes whose lookup of its own store found nothing. */
+  const NONE = [null, undefined] as unknown as readonly false[];
 
   /** A folder for one store, as private as the store asks. */
   const ownPath = () => join(mkdtempSync(join(ROOT, "own-")), "auth.json");
@@ -1461,21 +1461,20 @@ output: \${a.output}
     expect(readFileSync(log, "utf8")).not.toMatch(/sk-own|sk-rotated|gw-own/);
   });
 
-  test("null is refused by every call that takes connections, before anything is read or written", async () => {
+  test.each(NONE)("`connections: %p` is refused, before anything is read or written", async (connections) => {
     const { log: waiting, flow } = await waitingChat();
     const before = readFileSync(waiting);
     const log = freshLog();
     await besideDecoys({}, async (runEnv) => {
       for (const refused of [
-        runFlow(chatFlow(), {}, { log, env: runEnv, connections: NONE }),
-        advance({ log: waiting, flow, env: runEnv, connections: NONE }),
+        runFlow(chatFlow(), {}, { log, env: runEnv, connections }),
+        advance({ log: waiting, flow, env: runEnv, connections }),
       ]) {
         const error = (await rejected(refused)) as Error;
-        expect([error instanceof TypeError, error.message]).toEqual([true, expect.stringContaining(NULL_REFUSED)]);
+        expect([error instanceof TypeError, error.message]).toEqual([true, expect.stringContaining(REFUSED)]);
       }
-      expect(() => defaultModelAccess(runEnv, { connections: NONE })).toThrow(NULL_REFUSED);
-      for (const other of ["", true, 5, {}, []]) {
-        expect(() => defaultModelAccess(runEnv, { connections: other as string })).toThrow(NULL_REFUSED);
+      for (const other of [connections, "", true, 5, {}, []]) {
+        expect(() => defaultModelAccess(runEnv, { connections: other as string })).toThrow(REFUSED);
       }
     });
     expect(existsSync(log)).toBe(false);
@@ -1487,7 +1486,7 @@ output: \${a.output}
     const before = readFileSync(waiting);
     const models = serving(new ScriptedModel([]));
     const log = freshLog();
-    for (const connections of [ownPath(), new ConnectionStore(ownPath()), false, NONE] as const) {
+    for (const connections of [ownPath(), new ConnectionStore(ownPath()), false, ...NONE] as const) {
       for (const refused of [
         runFlow(chatFlow(), {}, { log, env, models, connections }),
         advance({ log: waiting, flow, env, models, connections }),
@@ -1513,10 +1512,12 @@ output: \${a.output}
         const models = defaultModelAccess(runEnv, { connections: own });
         const result = await runFlow(flow, {}, { env: runEnv, models });
         expect(result.status, result.failure?.message).toBe("succeeded");
-        const broken = { ...models, connections: null as unknown as undefined };
-        expect(String(await rejected(runFlow(flow, {}, { env: runEnv, models: broken })))).toContain(
-          "models.connections must be a ConnectionStore or false",
-        );
+        for (const connections of NONE) {
+          const broken = { ...models, connections };
+          expect(String(await rejected(runFlow(flow, {}, { env: runEnv, models: broken })))).toContain(
+            "models.connections must be a ConnectionStore or false",
+          );
+        }
         return sent;
       }),
     );

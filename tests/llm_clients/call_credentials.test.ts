@@ -215,10 +215,10 @@ test("a store connection's secrets come from the store given, whatever path it r
   expect(callCredentials(login, { env, connections: false })).toEqual(["sk-env-anthropic"]);
 });
 
-test("null `connections` are refused, and a scrub then reads no store but hides what was sent", async () => {
+test.each([null, undefined])("`connections: %p` is refused, and a scrub then reads no store but hides what was sent", async (none) => {
   await seedLogin(env, { provider: "openai", key: "sk-saved-openai", model: "m" });
   vars.set("OPENAI_API_KEY", "sk-env-openai");
-  const connections = null as unknown as false;
+  const connections = none as unknown as false;
   const config = { provider: "openai", model: "m" };
   expect(() => callCredentials(config, { env, connections })).toThrow(TypeError);
   const secrets = spyOn(ConnectionStore.prototype, "secrets");

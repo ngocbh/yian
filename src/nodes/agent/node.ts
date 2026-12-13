@@ -22,7 +22,7 @@ import {
   resolveInRecord,
 } from "../../expr/expressions.ts";
 import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../../expr/template.ts";
-import { scrubCallCredentials } from "../../llm_clients/connection.ts";
+import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
 import { defaultModelAccess, type ModelAccess } from "../../llm_clients/factory.ts";
 import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
 import { structuredTarget } from "../../llm/structured.ts";
@@ -1204,7 +1204,7 @@ export class AgentNode extends Node {
       result = await runAgent(ctx);
     } catch (error) {
       // Providers may echo any credential the call sent; the failure record must not carry it.
-      throw scrubCallCredentials(error, config, { env, connections: models.connections, sent: sentCredentials(ctx) });
+      throw scrubCallCredentials(error, config, { ...connectionsOption(models.connections), env, sent: sentCredentials(ctx) });
     }
     if (!(result instanceof Interrupted)) return result;
     // An interrupted reply has no answer: null, which only an output that allows it takes. No

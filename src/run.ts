@@ -114,6 +114,7 @@ import {
   type Connections,
   type ConnectionSnapshot,
   connectionSnapshot,
+  connectionsOption,
   legacyConnectionConfig,
   legacyConnectionMap,
   refusedBlock,
@@ -1179,10 +1180,10 @@ export interface RunFlowOptions {
   random?: (() => number) | null;
   /**
    * The saved connections the run may use: a `ConnectionStore`, the path of one, or `false` for none,
-   * which leaves the environment's keys. Without it, those of the store `env` names
+   * which leaves the environment's keys. Without the option, those of the store `env` names
    * (`YIAN_AUTH_FILE`, else the one in the home folder); a run given it never reads that store.
-   * `null` is refused, so a host with no store of its own doesn't use the user's by accident. Give a
-   * memory's `defaultEmbed` the same.
+   * `null` and `undefined` are refused, so a host whose lookup of its store finds nothing doesn't use
+   * the user's by accident. Give a memory's `defaultEmbed` the same.
    */
   connections?: Connections;
   /**
@@ -1240,8 +1241,8 @@ export interface BackgroundRunOptions {
  *   Proxy included), `llmConfig` is a primitive or an array, a `tools` entry is malformed, `skills`
  *   isn't a `Map` of `Skill`s each keyed by its name, `completesCalls` isn't a boolean,
  *   `beforeToolCall` isn't a function or `null`, `scheduler` lacks `now` or `sleep`, `random` isn't
- *   a function, `models` lacks `env` or `createModel`, or `connections` is `null` or another value it
- *   doesn't take.
+ *   a function, `models` lacks `env` or `createModel`, or `connections` is set to a value it doesn't
+ *   take, `null` and `undefined` included.
  * @throws RangeError when `learnable`, `memory` or `parent`, a removed option, is given, or `flow`
  *   is a library (`libraryRunMessage`).
  * @throws RangeError when `models` and `connections` are both given.
@@ -1287,7 +1288,7 @@ export async function runFlow(
     const connections = givenConnections(options, env);
     checkStartOptions(options);
     const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
-    return await startRun(flow, inputs, { ...options, connections, skills }, split, runDefaults, env);
+    return await startRun(flow, inputs, { ...options, ...connectionsOption(connections), skills }, split, runDefaults, env);
   });
 }
 
@@ -1494,8 +1495,8 @@ function requireModels(models: unknown): void {
   if (models !== null && !(typeof access?.env === "function" && typeof access.createModel === "function")) {
     throw new YianTypeError("models must provide env(name) and createModel(config, options), or be null");
   }
-  const connections = access?.connections;
-  if (connections !== undefined && connections !== false && !(connections instanceof ConnectionStore)) {
+  if (access == null || !("connections" in access)) return;
+  if (access.connections !== false && !(access.connections instanceof ConnectionStore)) {
     throw new YianTypeError("models.connections must be a ConnectionStore or false; without it, the environment's is used");
   }
 }
@@ -1754,7 +1755,7 @@ async function startRun(
   const live = options.live ?? null;
   const { skills = null, context, completesCalls = false, signal = null } = options;
   const scheduler = options.scheduler ?? realScheduler;
-  const models = options.models ?? defaultModelAccess(env, { connections: options.connections });
+  const models = options.models ?? defaultModelAccess(env, options);
   let runServers: RunServers | null = null;
   let runModules: StartedToolModule[] = [];
   let memories: RunMemories | null = null;
@@ -2245,8 +2246,8 @@ export interface AdvanceOptions {
  * @throws TypeError when `flow` isn't a `ComposedFlow` or `null`, `signal` isn't an `AbortSignal`,
  *   `live` isn't a `LiveChannel`, `onEvent`, `onStream` or `onConsole` isn't a function, a `tools` entry is
  *   malformed, `completesCalls` isn't a boolean, `beforeToolCall` isn't a function or `null`,
- *   `skills`, `scheduler`, `random` or `models` is malformed, `connections` is `null` or another
- *   value it doesn't take, a worker count isn't an integer, a recorded carrier has the wrong type, or
+ *   `skills`, `scheduler`, `random` or `models` is malformed, `connections` is set to a value
+ *   `runFlow` refuses, a worker count isn't an integer, a recorded carrier has the wrong type, or
  *   `memory` isn't a record of `MemoryBase` instances (or `null`, for an Optional memory).
  * @throws ExpressionError as `runFlow`, for an unfinished run.
  * @throws RangeError when `models` and `connections` are both given.
@@ -2351,7 +2352,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
             "resume it with one (advance({ log, beforeToolCall }))",
         );
       }
-      const models = options.models ?? defaultModelAccess(env, { connections });
+      const models = options.models ?? defaultModelAccess(env, connectionsOption(connections));
       const numWorkers = options.numWorkers ?? state.numWorkers;
       // A crash or a stop left work unfinished, or the last segment ended before its run_waiting.
       const crashed =

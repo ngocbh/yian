@@ -35,7 +35,7 @@ import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
 import type { ConnectionStore } from "../llm_clients/auth/index.ts";
-import { defaultEmbedding } from "../llm_clients/connection.ts";
+import { connectionsOption, defaultEmbedding } from "../llm_clients/connection.ts";
 import { defaultEmbed, givenConnections } from "../llm_clients/factory.ts";
 import { splitReference } from "../nodes/code/worker.ts";
 import { isSystemError } from "../platform.ts";
@@ -163,7 +163,7 @@ export class ChatRuns extends ChildFlows {
     const store = givenConnections(options, env);
     super({
       ...options,
-      connections: store,
+      ...connectionsOption(store),
       codeRoot: root,
       preflight: (flow, llmConfig, inputs) =>
         ensureProviderKeys(flow, llmConfig, inputs, {
@@ -179,7 +179,7 @@ export class ChatRuns extends ChildFlows {
             note: told,
             project,
             memoryFlag: false,
-            embed: embed ?? defaultEmbed(env, { connections: store }),
+            embed: embed ?? defaultEmbed(env, connectionsOption(store)),
             defaultEmbedding: () => defaultEmbedding({ env, store }),
           });
         },

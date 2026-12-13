@@ -313,9 +313,11 @@ output: \${said.output}
   TIMEOUT,
 );
 
-test("the driver refuses null connections, and connections beside models", () => {
-  const connections = null as unknown as false;
-  expect(() => childRuns({ connections })).toThrow("omit `connections` for the environment's store, or pass `false`");
+test("the driver refuses connections that are null or undefined, and connections beside models", () => {
+  for (const none of [null, undefined]) {
+    const connections = none as unknown as false;
+    expect(() => childRuns({ connections })).toThrow("omit `connections` for the environment's store, or pass `false`");
+  }
   const models = serving(new ScriptedModel([]));
   expect(() => childRuns({ connections: false, models })).toThrow("models and connections can't be given together");
 });

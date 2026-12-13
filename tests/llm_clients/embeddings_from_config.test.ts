@@ -276,10 +276,10 @@ test("with `connections`, the store it names is read and the environment's never
   await expect(embedderFromConfig(config, { env, send })).rejects.toThrow("is malformed");
 });
 
-test("`connections: null` is refused, so a host with no store of its own never uses the user's", async () => {
+test.each([null, undefined])("`connections: %p` is refused, so a host whose store isn't found never uses the user's", async (none) => {
   await seedLogin(env, { provider: "openrouter", key: "or-user", model: "m" });
   const { requests, send } = recorder();
-  const connections = null as unknown as false;
+  const connections = none as unknown as false;
   const config = { provider: "openrouter", model: "e1" };
   const refused = "omit `connections` for the environment's store, or pass `false` for none";
   const error = await rejected(embedderFromConfig(config, { env, connections, send }));

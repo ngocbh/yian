@@ -144,22 +144,31 @@ export type Defaults = { provider?: string; model?: string };
 export type Connections = string | ConnectionStore | false;
 
 /**
- * Return the store `connections` gives, or `false`. Absent, it gives `undefined`: each call then uses
- * the store its `env` names.
+ * Return the store the `connections` of a call's `options` gives, or `false`. Without the option,
+ * return `undefined`: the call then uses the store its `env` names.
  *
- * @throws {TypeError} It is anything else. `null` isn't absent, so a host that finds no store of its
- *   own never uses the one in the user's home by accident.
+ * @throws {TypeError} It is anything else. Set to `null` or `undefined`, the option isn't absent, so
+ *   a host whose lookup of its own store finds nothing never uses the one in the user's home.
  */
 export function connectionStore(
-  connections: Connections | undefined,
+  options: { readonly connections?: Connections },
   env: Env = processEnv,
 ): ConnectionStore | false | undefined {
-  if (connections === undefined || connections === false || connections instanceof ConnectionStore) return connections;
+  if (!("connections" in options)) return undefined;
+  const { connections } = options;
+  if (connections === false || connections instanceof ConnectionStore) return connections;
   if (typeof connections === "string" && connections !== "") return new ConnectionStore(connections, { env });
   throw new YianTypeError(
     "connections must be a store's path, a ConnectionStore or false: omit `connections` for the environment's " +
       "store, or pass `false` for none",
   );
+}
+
+/** Return the option that passes on the `store` `connectionStore` returned: none for `undefined`. */
+export function connectionsOption(
+  store: ConnectionStore | false | undefined,
+): { connections?: ConnectionStore | false } {
+  return store === undefined ? {} : { connections: store };
 }
 
 /**
@@ -1124,7 +1133,7 @@ export function callCredentials(
   const refused = credentialFieldError(config);
   if (refused !== null) throw new YianRangeError(refused[1]);
   const { env = processEnv } = options;
-  return listedCredentials(config, env, connectionStore(options.connections, env));
+  return listedCredentials(config, env, connectionStore(options, env));
 }
 
 /**
@@ -1212,7 +1221,7 @@ export function scrubCallCredentials<T>(
     const { env = processEnv } = options;
     let store: ConnectionStore | false | undefined = false;
     try {
-      store = connectionStore(options.connections, env);
+      store = connectionStore(options, env);
     } catch {}
     const keys = [...listedCredentials(config, env, store), ...credentialFieldValues(config)];
     // A throwing `sent` must not drop the config's credentials from the scrub.

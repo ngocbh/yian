@@ -56,6 +56,7 @@ import {
   connectionCredentials,
   type Connections,
   type ConnectionSnapshot,
+  connectionsOption,
   connectionStore,
   keyIdentity,
   resolveModelConfig,
@@ -507,7 +508,7 @@ export async function resolveProviderAccess(
   } = {},
 ): Promise<Resolved> {
   const { env = processEnv, snapshot, scheduler, signal, savedKeys, recorded } = options;
-  const store = connectionStore(options.connections, env);
+  const store = connectionStore(options, env);
   const values = config instanceof LLMConfig
     ? config
     : (fromHost(config, "llm_config") as Record<string, unknown>);
@@ -597,8 +598,8 @@ export async function chatModelFromConfig(
   const { env = processEnv, send, scheduler, signal, onReplayDegraded } = options;
   const onWarning = options.onWarning ?? ((message: string) => warnOnce(WARNED, message));
   // Resolved once, so a relative path names one store for the build and every request after it.
-  const connections = connectionStore(options.connections, env);
-  const resolved = await resolveProviderAccess(config, { ...options, env, connections });
+  const connections = connectionStore(options, env);
+  const resolved = await resolveProviderAccess(config, { ...options, env, ...connectionsOption(connections) });
   const { provider, model, subscription } = resolved;
   const wiring: Wiring = { env, send, scheduler, onReplayDegraded, structuredOutput: resolved.structuredOutput };
   if (subscription !== null) {
@@ -639,7 +640,7 @@ export function chatModelTarget(
   options: { env?: Env; connections?: Connections; recorded?: boolean } = {},
 ): StructuredTarget {
   const { env = processEnv, recorded } = options;
-  const store = connectionStore(options.connections, env);
+  const store = connectionStore(options, env);
   const values = config instanceof LLMConfig ? config : (fromHost(config, "llm_config") as Record<string, unknown>);
   const [validated, connection] = checkModelConfig(resolveModelConfig(values, { env, store, recorded }));
   const provider = validated.provider!;
@@ -750,11 +751,11 @@ export function defaultEmbed(
   env: Env = processEnv,
   options: { connections?: Connections; send?: Send; scheduler?: Scheduler } = {},
 ): Embed {
-  const connections = connectionStore(options.connections, env);
+  const connections = connectionStore(options, env);
   return async (texts, config) => {
     const { signal } = config;
     // The whole config, so that a credential field beside the model is refused, not dropped.
-    const embedder = await embedderFromConfig(config, { ...options, env, connections, signal });
+    const embedder = await embedderFromConfig(config, { ...options, env, ...connectionsOption(connections), signal });
     return embedder(texts, { signal });
   };
 }
@@ -767,7 +768,7 @@ export interface ModelAccess {
   /** The environment model defaults and credentials are read from. */
   readonly env: Env;
   /** The saved connections a run binds and its models read, `false` for none; absent, the store `env` names. */
-  readonly connections?: ConnectionStore | false | undefined;
+  readonly connections?: ConnectionStore | false;
   /**
    * Build the chat model `config` (a record of host values) selects for node `nodeId`; `signal`
    * aborts any credential read the build makes, and the model calls `onReplayDegraded` with the
@@ -804,7 +805,7 @@ export function defaultModelAccess(
   env: Env = processEnv,
   options: { connections?: Connections } = {},
 ): ModelAccess {
-  let store = connectionStore(options.connections, env);
+  let store = connectionStore(options, env);
   const connections = () => (store ??= new ConnectionStore(null, { env }));
   const savedKeys: SavedKeys = new Map();
   return {
@@ -836,11 +837,11 @@ export function givenConnections(
   options: { readonly connections?: Connections; readonly models?: ModelAccess | null },
   env: Env,
 ): ConnectionStore | false | undefined {
-  if (options.connections !== undefined && (options.models ?? null) !== null) {
+  if ("connections" in options && (options.models ?? null) !== null) {
     throw new YianRangeError(
       "models and connections can't be given together: a model access has its own " +
         "(defaultModelAccess(env, { connections }))",
     );
   }
-  return connectionStore(options.connections, env);
+  return connectionStore(options, env);
 }

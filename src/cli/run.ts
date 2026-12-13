@@ -775,8 +775,7 @@ export function isSetupError(error: unknown): error is Error {
     error instanceof YianRangeError ||
     error instanceof AuthError ||
     error instanceof McpConnectError ||
-    // A lock file that is unsafe, not private or changed; a locked log is a plain `Error` over
-    // the lock's.
+    // A lock file that is unsafe, not private or changed; a locked log's error is over the lock's.
     error instanceof FileLockError ||
     (error instanceof Error && error.cause instanceof FileLockError) ||
     error instanceof McpSdkMissingError ||

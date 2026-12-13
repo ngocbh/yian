@@ -1079,7 +1079,7 @@ const BUSY_RETRIES = 3;
 const BUSY_RETRY_MS = 50;
 
 /**
- * Return what `take` returns, which takes a lock with `lockFile`, calling it again up to 3 more
+ * @internal Return what `take` returns, which takes a lock with `lockFile`, calling it again up to 3 more
  * times, 50 ms apart, while it throws the lock's busy error or an error over it. For a caller that
  * must hear soon of a lock another holder keeps, about a third of a second, but not of one that a
  * probe from another process keeps busy for a moment, as it can on a network disk. `take` must leave

@@ -836,6 +836,35 @@ describe("retryBusy", () => {
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
+  test("the tries are about 50 ms apart", async () => {
+    const busy = new FileLockError(file, "busy", "is locked");
+    const times: number[] = [];
+    const take = () => {
+      times.push(performance.now());
+      throw busy;
+    };
+    expect(await rejection(retryBusy(take))).toBe(busy);
+    // The shortest of the three gaps, as a loaded machine can make any one of them longer.
+    const gap = Math.min(...times.slice(1).map((time, i) => time - times[i]!));
+    expect(gap).toBeGreaterThan(40);
+    expect(gap).toBeLessThan(150);
+  });
+
+  test.if(runtime === "bun")("a process with nothing else to do stays alive until the last try", () => {
+    const script = `
+      const { FileLockError, retryBusy } = await import(${JSON.stringify(SOURCE_URL)});
+      let tries = 0;
+      const take = () => {
+        tries += 1;
+        if (tries < 4) throw new FileLockError("x", "busy", "is locked");
+        return tries;
+      };
+      void retryBusy(take).then((taken) => console.log("taken", taken));
+    `;
+    const result = spawnSync(process.execPath, ["-e", script], { cwd: ROOT, encoding: "utf8", timeout: 20_000 });
+    expect([result.stdout.trim(), result.status]).toEqual(["taken 4", 0]);
+  });
+
   test("an error over a busy lock's is tried again and thrown as it is; any other fails at once", async () => {
     const over = new Error("the log is locked", { cause: new FileLockError(file, "busy", "is locked") });
     for (const [error, tries] of [[over, 4], [new FileLockError(file, "unsafe", "is a folder"), 1], [new Error("no"), 1]] as const) {

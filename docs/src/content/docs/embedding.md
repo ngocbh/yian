@@ -415,7 +415,8 @@ started without one.
 Only one writer holds a log at a time. A call on a log another process holds, or an `advance` of
 a run your process is already moving, rejects with `RunBusyError`. A lock another process holds
 is tried 4 times first, for about a third of a second in all, since a process that only checks
-the lock can make it look busy for a moment. Aborting `signal` ends that wait at once. While a
+the lock can make it look busy for a moment. Aborting `signal` ends that wait at once, but a call
+first lets your process's earlier calls on that log finish, and reads an abort only then. While a
 run waits, its process keeps the run's state in memory, so the next call on the same log skips
 the replay. While the file is the one it left (same size, inode and modification time), the call
 doesn't read it either.

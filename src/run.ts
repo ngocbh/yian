@@ -943,8 +943,13 @@ function settledResult(log: string, call: BackgroundCall | undefined): string | 
  * @throws RunBusyError when another writer holds the lock; the log's other open errors.
  */
 function openLog(locator: string, clock: () => number, idle: IdleRun | null): JsonlRunLog {
+  return locked(locator, () => JsonlRunLog.resume(locator, { clock, known: idle }));
+}
+
+/** Return the log at `locator` that `open` takes the lock of, its busy error as a `RunBusyError`. */
+function locked(locator: string, open: () => JsonlRunLog): JsonlRunLog {
   try {
-    return JsonlRunLog.resume(locator, { clock, known: idle });
+    return open();
   } catch (error) {
     const cause = (error as Error | null)?.cause;
     if (cause instanceof FileLockError && cause.reason === "busy") throw new RunBusyError(locator, { cause });
@@ -1277,6 +1282,8 @@ export interface BackgroundRunOptions {
  * @throws RangeError naming the input when a memory refuses to open or snapshot, or an Error with
  *   the OS error's code when that failed (`RunMemories.open`).
  * @throws The signal's reason when it aborts.
+ * @throws RunBusyError when another holder has the lock of the new `log`; nothing is created, so the
+ *   run can be started again.
  * @throws Error (code `EEXIST`) when `log` names an existing path, and the `fs` error when the log
  *   can't be created, locked, written or synced. Once the run's result is in, a failure to close
  *   the log is a warning (`warn`), not an error, so the host never makes the run again.
@@ -1894,9 +1901,11 @@ async function startRun(
         // The file's real path, as `advance` resolves it: `create` makes a new regular file, so only
         // its folder can be a link.
         const real = join(realpathSync(dirname(locator)), basename(locator));
-        const created = JsonlRunLog.create(locator, canonicalRunId, { clock });
+        const created = locked(locator, () => JsonlRunLog.create(locator, canonicalRunId, { clock }));
         // In the tick that makes the file, so no other call here finds it unheld. `create` is
-        // exclusive, so an entry under this path is stale.
+        // exclusive, so an entry under this path is of a log that is gone: an idle run's, or a
+        // call's that still waits for that log's lock. Such a call finds this log when it tries
+        // again, and lands in this run if the lock is free by then.
         runHold = hold(real, null);
         return { opened: created, key: real };
       }, signal);

@@ -216,6 +216,18 @@ test("a host call that finds the lock held for a moment, as by another process's
   const started = freshLog();
   const run = await whileHeld(started, 3, () => runFlow(chatFlow(), {}, { log: started, env }));
   expect([(run.outcome as { status: string }).status, run.tries]).toEqual(["waiting", 4]);
+  // The others, on a run they have nothing to do for: each still tries the lock again.
+  const idle = await waitingChat();
+  for (const call of [
+    () => complete(idle.log, "nope", { output: "x" }, { env, flow }),
+    () => release(idle.log, "nope", { env, flow }),
+    () => interrupt(idle.log, "m", { env, flow }),
+    () => withdraw(idle.log, "m", { env, flow }),
+    () => cancelBackground(idle.log, "m", { env, flow }),
+  ]) {
+    const { outcome, tries } = await whileHeld(idle.log, 1, call);
+    expect([outcome instanceof RunBusyError, tries]).toEqual([false, 2]);
+  }
 });
 
 test("a call whose linked folder points elsewhere once it has the lock uses that run's state, and keeps none for the first", async () => {
@@ -284,7 +296,7 @@ test("a lock that stays held is reported after four tries, within a second, and 
     const { outcome, tries } = await whileHeld(at, Infinity, call);
     expect(performance.now() - started).toBeLessThan(1000);
     expect([(outcome as Error).message, tries]).toEqual([`run log ${at} is locked by another writer (is the run still active?)`, 4]);
-    expect([(outcome as Error).cause instanceof FileLockError, outcome instanceof RunBusyError]).toEqual([true, at === log]);
+    expect([(outcome as Error).cause instanceof FileLockError, outcome instanceof RunBusyError]).toEqual([true, true]);
   }
   expect(readFileSync(log).equals(before)).toBe(true);
   // So the run can be started at its path once the lock is free.
@@ -322,8 +334,10 @@ test("a call this process makes while another waits for the lock goes after it",
   expect(await sent).toBe((first.outcome as number) + 1);
 });
 
-test("a send made as a run's log is created goes to the run, not to its lock", async () => {
+test("a send made as a run's log is created, by another path, goes to the run, not to its lock", async () => {
   const log = freshLog();
+  const link = join(ROOT, `linked-${(logs += 1)}`);
+  symlinkSync(ROOT, link);
   const { create } = JsonlRunLog;
   let sent: Promise<unknown> = Promise.resolve(null);
   const spy = spyOn(JsonlRunLog, "create").mockImplementation((...args) => {
@@ -334,7 +348,7 @@ test("a send made as a run's log is created goes to the run, not to its lock", a
   const opens = spyOn(JsonlRunLog, "resume");
   const flow = chatFlow();
   try {
-    const result = await runFlow(flow, {}, { log, env });
+    const result = await runFlow(flow, {}, { log: join(link, basename(log)), env });
     expect(await sent).toEqual(expect.any(Number));
     // Even a send that waits for the lock would land once the run returns, so it must not have opened the log.
     expect(opens).not.toHaveBeenCalled();

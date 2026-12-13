@@ -1899,6 +1899,42 @@ test("jsonl create refuses a folder replaced once it has the lock, whose new log
   expectUnlocked(path.join(dir, "moved", "run.jsonl"));
 });
 
+test("jsonl create leaves a file another process makes after it has the lock as it is", () => {
+  const file = path.join(dir, "run.jsonl");
+  const real = fs.openSync;
+  const spy = spyOn(fs, "openSync").mockImplementation(((target: unknown, ...rest: unknown[]) => {
+    if (target === file) fs.writeFileSync(file, "theirs");
+    return Reflect.apply(real, fs, [target, ...rest]);
+  }) as typeof fs.openSync);
+  try {
+    expect(() => JsonlRunLog.create(file, "run")).toThrow(expect.objectContaining({ code: "EEXIST" }));
+  } finally {
+    spy.mockRestore();
+  }
+  expect(fs.readFileSync(file, "utf8")).toBe("theirs");
+  expectUnlocked(file);
+});
+
+test("jsonl resume refuses a log replaced while it takes the lock", () => {
+  const file = path.join(dir, "run.jsonl");
+  const other = path.join(dir, "other.jsonl");
+  baselineLog(file).close();
+  baselineLog(other).close();
+  const bytes = fs.readFileSync(other);
+  const real = fs.lstatSync;
+  const spy = spyOn(fs, "lstatSync").mockImplementation(((target: unknown, ...rest: unknown[]) => {
+    if (target === `${file}.lock` && fs.existsSync(other)) fs.renameSync(other, file);
+    return Reflect.apply(real, fs, [target, ...rest]);
+  }) as typeof fs.lstatSync);
+  try {
+    expectError(() => JsonlRunLog.resume(file), Error, `run log ${file} was replaced while being opened`);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(fs.readFileSync(file)).toEqual(bytes);
+  expectUnlocked(file);
+});
+
 test("jsonl resume refuses a log replaced after it was opened, and releases its lock", () => {
   const file = path.join(dir, "run.jsonl");
   const other = path.join(dir, "other.jsonl");

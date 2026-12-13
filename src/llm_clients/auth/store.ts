@@ -21,7 +21,7 @@ import {
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
-import { SUPPORTED_LLM_PROVIDERS } from "../config.ts";
+import { stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
@@ -791,12 +791,25 @@ function sameConnection(
 }
 
 /**
- * Whether `a` and `b` send the same way: the same provider, method, endpoint, organization,
- * project and header names. Their names, ids and models may differ.
+ * Whether `a` and `b` send the same way: the same provider, method, endpoint (`sameEndpoint`),
+ * organization, project and header names. Their names, ids and models may differ.
  */
 function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
-  const fields = ["provider", "method", "endpoint", "organization", "project"] as const;
-  return fields.every((key) => a[key] === b[key]) && a.headerNames.join("\n") === b.headerNames.join("\n");
+  const fields = ["provider", "method", "organization", "project"] as const;
+  return (
+    fields.every((key) => a[key] === b[key]) &&
+    sameEndpoint(a.endpoint, b.endpoint) &&
+    a.headerNames.join("\n") === b.headerNames.join("\n")
+  );
+}
+
+/**
+ * Whether calls to `a` and `b` go to the same place, however each is written: the case of the scheme
+ * and host, the scheme's own port and slashes at the end don't count.
+ */
+function sameEndpoint(a: string, b: string): boolean {
+  const called = (endpoint: string) => stripTrailingSlashes(URL.canParse(endpoint) ? new URL(endpoint).href : endpoint);
+  return called(a) === called(b);
 }
 
 /**
@@ -848,6 +861,15 @@ function found(saved: SavedConnections, name: string): Entry {
   return entry;
 }
 
+/** Throw if `saved` is a connection of another provider than `provider`, so one of it can't replace it. */
+export function checkReplaces(saved: SavedConnection, provider: string): void {
+  if (saved.provider === provider) return;
+  throw new AuthError(
+    `'${saved.name}' is a connection of ${saved.provider}; remove it first, or save this one under another ` +
+      `name with \`yian connection add NAME --provider ${provider}\``,
+  );
+}
+
 /** What `ConnectionStore.add` saves. */
 export interface ConnectionFields {
   provider: string;
@@ -860,6 +882,25 @@ export interface ConnectionFields {
   /** The OpenAI ids an `openai` API key sends. */
   organization?: string | null;
   project?: string | null;
+}
+
+/** How `ConnectionStore.add` saves a connection. */
+export interface AddOptions {
+  /** Make the connection the store's default and its provider's. */
+  makeDefault?: boolean;
+  /** Refuse to replace another provider's connection. */
+  sameProvider?: boolean;
+}
+
+/** What `ConnectionStore.add` saved. */
+export interface AddedConnection {
+  readonly connection: SavedConnection;
+  /** The connection of that name it replaced, if any. */
+  readonly replaced: SavedConnection | null;
+  /** Whether it has the replaced connection's id. */
+  readonly keptId: boolean;
+  /** Whether it kept the id with another API key or header value, which may mean another account. */
+  readonly keyChanged: boolean;
 }
 
 /** A saved connection and its secret, of one read. */
@@ -989,20 +1030,16 @@ export class ConnectionStore {
    * Save `name`, replacing any connection of that name.
    *
    * A replacement keeps the id when it has the same provider, method, endpoint, organization,
-   * project and header names and, for a subscription, the same account; then `keyChanged` says
-   * whether an API key or a header value changed, which may mean another account. Anything else
-   * mints a new id. The connection becomes its provider's default when the provider has none,
-   * and the store's when there is none; `makeDefault` makes it both. A connection replaced by
-   * another provider's stops being its old provider's default, and none takes its place.
+   * project and header names and, for a subscription, the same account. It then also keeps the
+   * endpoint as it was written, which a run may have recorded. Anything else mints a new id. The
+   * connection becomes its provider's default when the provider has none, and the store's when
+   * there is none; `makeDefault` makes it both. A connection replaced by another provider's stops
+   * being its old provider's default, and none takes its place; `sameProvider` refuses that.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
-   *   connection, or storage fails.
+   *   connection, `sameProvider` refuses, or storage fails.
    */
-  async add(
-    name: string,
-    fields: ConnectionFields,
-    options: { makeDefault?: boolean } = {},
-  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+  async add(name: string, fields: ConnectionFields, options: AddOptions = {}): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
     checkCredentialClass(credentials);
     const method = credentials === null ? "none" : credentials.method;
@@ -1024,8 +1061,9 @@ export class ConnectionStore {
       const previous = saved.entries.get(name);
       let keptId = false;
       let keyChanged = false;
+      if (options.sameProvider && previous !== undefined) checkReplaces(previous[0], provider);
       if (previous !== undefined && sameConnection(previous, connection, credentials)) {
-        connection = new SavedConnection({ ...settings, id: previous[0].id });
+        connection = new SavedConnection({ ...settings, endpoint: previous[0].endpoint, id: previous[0].id });
         keptId = true;
         keyChanged =
           credentials instanceof ApiKeyCredentials &&
@@ -1038,7 +1076,7 @@ export class ConnectionStore {
       saved.entries.set(name, [connection, credentials]);
       if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);
       if (options.makeDefault || saved.default === null) saved.default = name;
-      return { connection, keptId, keyChanged };
+      return { connection, replaced: previous?.[0] ?? null, keptId, keyChanged };
     }, true);
   }
 
@@ -1063,13 +1101,13 @@ export class ConnectionStore {
   async addFrom(
     other: ConnectionStore,
     name: string,
-    options: { as?: string; makeDefault?: boolean } = {},
-  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+    options: AddOptions & { as?: string } = {},
+  ): Promise<AddedConnection> {
     if (!(other instanceof ConnectionStore)) throw new YianTypeError("addFrom takes the ConnectionStore to copy from");
     if (sameStoreFile(other.path, this.path)) {
       throw new YianRangeError("addFrom copies a connection of another store; `rename` gives this one's another name");
     }
-    const { as = name, makeDefault } = options;
+    const { as = name, ...how } = options;
     savedName(name);
     savedName(as);
     const source = other.#file;
@@ -1088,21 +1126,23 @@ export class ConnectionStore {
     };
     const lock = { path: `${other.path}.${id}.lock`, signal };
     const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(copied, lock);
-    return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault });
+    return this.add(as, { provider, credentials, model, endpoint, organization, project }, how);
   }
 
   /**
    * Remove the saved connection `name`, and clear the store's default and its provider's when
-   * they name it; return which it cleared. No other connection takes their place.
+   * they name it; return the connection and which it cleared. No other one takes their place.
    *
    * @throws AuthError The name is invalid or saves no connection, or storage fails.
    */
-  async remove(name: string): Promise<{ default: boolean; providerDefault: boolean }> {
+  async remove(name: string): Promise<{ connection: SavedConnection; default: boolean; providerDefault: boolean }> {
     savedName(name);
     return this.#edit((saved) => {
-      const [{ provider }] = found(saved, name);
+      const [connection] = found(saved, name);
+      const { provider } = connection;
       saved.entries.delete(name);
       const cleared = {
+        connection,
         default: saved.default === name,
         providerDefault: saved.providerDefaults.get(provider) === name,
       };

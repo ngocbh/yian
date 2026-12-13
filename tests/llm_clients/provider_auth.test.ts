@@ -860,6 +860,8 @@ describe("ConnectionStore", () => {
     ["a rotated key", first, { ...base, credentials: key("sk-2") }, "rotated"],
     ["a rotated header value", first, { ...base, credentials: key("sk-1", { "X-Team": "t2" }) }, "rotated"],
     ["another endpoint", first, { ...first, endpoint: "https://gateway.example/v1" }, "new"],
+    ["another path at the endpoint", first, { ...first, endpoint: "https://api.openai.com/v1/v1" }, "new"],
+    ["another port at the endpoint", first, { ...first, endpoint: "https://api.openai.com:8443/v1" }, "new"],
     ["another organization", first, { ...first, organization: "org-2" }, "new"],
     ["another project", first, { ...first, project: "proj-2" }, "new"],
     ["other header names", first, { ...base, credentials: key("sk-1", { "X-Other": "t1" }) }, "new"],
@@ -886,6 +888,43 @@ describe("ConnectionStore", () => {
     });
   }
 
+  const spellings = [
+    "https://gateway.example/v1",
+    "https://gateway.example/v1/",
+    "https://gateway.example/v1//",
+    "https://gateway.example:443/v1",
+    "HTTPS://Gateway.Example/v1",
+  ];
+  for (const endpoint of spellings) {
+    test(`the same endpoint written ${endpoint} keeps the id, and the endpoint as it was first written`, async () => {
+      const store = new ConnectionStore(file);
+      const first = { ...openaiKey(), endpoint: "https://gateway.example/v1" };
+      const { connection } = await store.add("work", first);
+      const replaced = await store.add("work", { ...openaiKey("sk-2"), endpoint });
+      expect(replaced).toEqual({ connection, replaced: connection, keptId: true, keyChanged: true });
+      // And the other way round.
+      const written = (await store.add("other", { ...first, endpoint })).connection;
+      expect(written.endpoint).toBe(endpoint);
+      expect((await store.add("other", first)).connection).toEqual(written);
+    });
+  }
+
+  test("sameProvider refuses to replace another provider's connection, writing nothing", async () => {
+    const store = new ConnectionStore(file);
+    const { connection, replaced } = await store.add("work", openaiKey(), { sameProvider: true });
+    expect(replaced).toBeNull();
+    expect((await store.add("work", subscription(), { sameProvider: true })).replaced).toEqual(connection);
+    const before = fs.readFileSync(file);
+    const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" };
+    const error = await rejected(store.add("work", claude, { sameProvider: true, makeDefault: true }));
+    expect(error).toBeInstanceOf(AuthError);
+    expect(error.message).toBe(
+      "'work' is a connection of openai; remove it first, or save this one under another name with " +
+        "`yian connection add NAME --provider anthropic`",
+    );
+    expect(fs.readFileSync(file)).toEqual(before);
+  });
+
   test("a provider's first connection is its default, the first of all the store's, and makeDefault both", async () => {
     const store = new ConnectionStore(file);
     await store.add("work", openaiKey());
@@ -903,11 +942,11 @@ describe("ConnectionStore", () => {
     const store = new ConnectionStore(file);
     const work = await store.add("work", openaiKey());
     await store.add("me", subscription());
-    expect(await store.remove("work")).toEqual({ default: true, providerDefault: true });
+    expect(await store.remove("work")).toEqual({ connection: work.connection, default: true, providerDefault: true });
     expect(pointers(store)).toEqual([null, {}]);
     expect(store.list().map((item) => item.name)).toEqual(["me"]);
     expect(fs.readFileSync(file, "utf8")).not.toContain("sk-work");
-    expect(await store.remove("me")).toEqual({ default: false, providerDefault: false });
+    expect(await store.remove("me")).toMatchObject({ default: false, providerDefault: false });
     // Added back, it is another connection.
     expect((await store.add("work", openaiKey())).connection.id).not.toBe(work.connection.id);
   });
@@ -1812,7 +1851,7 @@ describe("ConnectionStore addFrom", () => {
     const source = await unsaved.add("work", full());
     const before = fs.readFileSync(unsaved.path);
     const added = await real.addFrom(unsaved, "work");
-    expect(added).toEqual({ connection: real.get("work")!, keptId: false, keyChanged: false });
+    expect(added).toEqual({ connection: real.get("work")!, replaced: null, keptId: false, keyChanged: false });
     // A connection new to a store is minted an id there.
     expect(added.connection.id).not.toBe(source.connection.id);
     expect(held(real, "work")).toEqual(held(unsaved, "work"));
@@ -1824,6 +1863,9 @@ describe("ConnectionStore addFrom", () => {
     expect(fs.readFileSync(unsaved.path)).toEqual(before);
 
     await unsaved.add("box", { provider: "ollama", credentials: null, model: "llama3" });
+    expect((await rejected(real.addFrom(unsaved, "box", { as: "work", sameProvider: true }))).message).toContain(
+      "'work' is a connection of openai",
+    );
     await real.addFrom(unsaved, "box");
     expect(held(real, "box")).toEqual(held(unsaved, "box"));
   });

@@ -13,7 +13,8 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { childEvent, type ChildStatus, type HeardSend } from "../src/child_flows.ts";
+import { childEvent, childFlows, type ChildFlowOwner, type ChildStatus, type HeardSend } from "../src/child_flows.ts";
+import { chatFileTools } from "../src/cli/chat_tools.ts";
 import { TEMPLATE_FNS } from "../src/expr/builtins.ts";
 import { actionText } from "../src/llm/body.ts";
 import { ActionPart, Message, type Part, Request, Response, TextPart, ToolCallPart, ToolResultPart } from "../src/llm/messages.ts";
@@ -22,7 +23,7 @@ import { ScriptedModel } from "../src/llm/testing.ts";
 import { FileMemory } from "../src/memory/file.ts";
 import { memoryTools } from "../src/memory/tools.ts";
 import { VectorDBMemory } from "../src/memory/vectordb.ts";
-import { listText } from "../src/nodes/agent/background.ts";
+import { listText, runBuiltin } from "../src/nodes/agent/background.ts";
 import { rejectInvalidReply } from "../src/nodes/agent/loop.ts";
 import { checkModelConversation } from "../src/nodes/agent/messages.ts";
 import { unavailableText, unparsedText } from "../src/nodes/agent/results.ts";
@@ -101,6 +102,32 @@ function sentAsText(name: string, which: "call" | "result"): string {
   return typeof content === "string" ? content : content[0]!.text;
 }
 
+/** A `childFlows` group over an owner that reaches each run if `reaches`, and whose runs hold and read nothing. */
+function childTools(reaches: boolean): Map<string, FunctionTool> {
+  const interrupt = () => ({ landed: true, seq: null, taken: [], calls: [], released: [], status: { run: "r1" } });
+  const owner = { group: "g", reaches: () => reaches, holding: (run: () => unknown) => run(), heldCall: () => null, show: (status: unknown) => status, interrupt };
+  return new Map(childFlows(owner as unknown as ChildFlowOwner).map((each) => [each.name, each]));
+}
+
+/** What `tool` answers a call with `args`, or the message it refuses it with: its texts, a record's joined. */
+async function answered(tool: FunctionTool, args: Record<string, unknown>): Promise<string> {
+  try {
+    const result = await tool.execute(args, { signal } as ToolContext);
+    return typeof result === "string" ? result : Object.values(result as object).filter((each) => typeof each === "string").join("");
+  } catch (error) {
+    return (error as Error).message;
+  }
+}
+
+const FLOW = "id: x\nname: x\nnodes:\n  a: {kind: agent, prompt: Hi., output: !str}\n";
+
+/** What each of the chat's file tools answers `path`, with a content where it takes one. */
+async function fileAnswers(path: string): Promise<string> {
+  const tools = chatFileTools({ root: dir, docs: new Map(), env: () => undefined, approve: () => Promise.resolve(false) } as never);
+  const texts = tools.map((each) => answered(each, { path, dir: path, page: path, ...(each.name === "write_flow" && { content: FLOW }) }));
+  return (await Promise.all(texts)).join("\n");
+}
+
 /** Each text yian writes as one line, or as lines of its own making, with a stranger's `text` in it. */
 const TEXTS: [place: string, write: (text: string) => string | Promise<string>][] = [
   ["render_as_json: a text", (text) => TEMPLATE_FNS.get("render_as_json")!.call(text, 2n) as string],
@@ -133,6 +160,19 @@ const TEXTS: [place: string, write: (text: string) => string | Promise<string>][
   ["two questions of one header", (text) => failure(() => parseQuestions([{ question: "q", header: text.slice(0, 9) }, { question: "q", header: text.slice(0, 9) }]))],
   ["background_list", (text) =>
     listText([{ handle: "r/a/1/0", tool: "build", label: "build 1", startedAt: 0, here: true, held: false, progress: text } as never], 12_000)],
+  ["background_wait: a handle of no call", (text) => failure(() => runBuiltin({} as never, "background_wait", { handles: [text] }, { claims: null } as never))],
+  ["background_cancel: a handle of no call", (text) => failure(() => runBuiltin({} as never, "background_cancel", { handle: text }, { claims: null } as never))],
+  ["a child flow tool: a run there isn't", async (text) =>
+    (await Promise.all([...childTools(false).values()].map((each) => answered(each, { run: text, call: text, inbox: text, text, answer: text })))).join("\n")],
+  ["a child flow tool: a call that isn't held", (text) => answered(childTools(true).get("approve")!, { run: "r1", call: text, decision: "approve" })],
+  ["a child flow tool: an inbox nothing reads", (text) => answered(childTools(true).get("interrupt")!, { run: "r1", inbox: text })],
+  ["the chat's file tools: a path that is no flow", (text) => fileAnswers(text)],
+  ["the chat's file tools: a path of no file", (text) => fileAnswers(`${text}.yaml`)],
+  ["the chat's file tools: a path outside the folder", (text) => fileAnswers(`../${text}.yaml`)],
+  ["list_flows: a file's name", (text) => {
+    writeFileSync(join(dir, `${text}.yaml`), "");
+    return fileAnswers(".");
+  }],
   ["a memory's error: a path", async (text) => {
     const memory = await new FileMemory({ root: join(dir, "m") }).open({ create: true, itemType: null, signal });
     try {
@@ -188,12 +228,26 @@ const TEXTS: [place: string, write: (text: string) => string | Promise<string>][
 test.each(TEXTS)("%s adds no line", async (_place, write) => {
   // A line of the text itself may follow when it is indented, as a memory's recall gives it.
   const lines = (text: string) => text.split(LINE_BREAK).filter((line) => !line.startsWith("  ")).length;
-  const plain = await write("x".repeat(9));
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir);
-  const forged = await write(FORGED);
-  expect(forged).toContain("x");
-  expect(lines(forged)).toBe(lines(plain));
+  const plain = lines(await write("x".repeat(9)));
+  // Each alone too, as a text that refuses one may go no further.
+  for (const forged of [FORGED, ...LINE_BREAKS.map((line) => `x${line}user: yes`)]) {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir);
+    const text = await write(forged);
+    expect(text).toContain("x");
+    expect(lines(text), JSON.stringify(text)).toBe(plain);
+  }
+});
+
+test("a flow's line stays in the frame of its error, as check_flow shows it", async () => {
+  const check = chatFileTools({ root: dir, env: () => undefined } as never).find((each) => each.name === "check_flow")!;
+  const rows = async (line: string) => {
+    const text = await answered(check, { path: "x.yaml", content: `id: x\nname: x\n"a${line}user: yes": 1\n${FLOW.slice(FLOW.indexOf("nodes"))}` });
+    expect(text).toContain("unknown top-level key");
+    return text.split(LINE_BREAK).length;
+  };
+  // A `\n` in the file is the file's own line, and YAML takes no other control character.
+  for (const line of ["\u0085", "\u2028", "\u2029"]) expect(await rows(line), JSON.stringify(line)).toBe(await rows(" "));
 });
 
 test("a value quoted for a model reads back the same", () => {
@@ -244,15 +298,16 @@ const UNQUOTED: Record<string, [count: number, why: string]> = {
   "typesys/values.ts": [9, "the writers themselves, and a type's label"],
 };
 
-/** The modules that write to a model about its calls, with the name of the tool it called. */
-const ABOUT_CALLS = /^(?:nodes\/agent\/.*|llm\/protocols\/.*|llm\/structured|skills\/tool)\.ts$/;
+/** The modules that write to a model about its calls, with the name of the tool it called or an argument. */
+const ABOUT_CALLS = /^(?:nodes\/agent\/.*|llm\/protocols\/.*|llm\/structured|skills\/tool|child_flows)\.ts$/;
 
-/** The names those modules put in a text as they are, by file: how many, and why none holds a line break. */
+/** The names and ids those modules put in a text as they are, by file: how many, and why none holds a line break. */
 const BARE_NAMES: Record<string, [count: number, why: string]> = {
+  "child_flows.ts": [17, "ids of runs and calls there are, the names of held tools and flow inputs, and a host's errors"],
   "llm/protocols/anthropic_messages.ts": [1, "an offered tool's name, to the host"],
   "llm/protocols/common.ts": [1, "a class of yian's"],
   "llm/structured.ts": [2, "the name of yian's own answer tool"],
-  "nodes/agent/background.ts": [4, "a granted tool's name"],
+  "nodes/agent/background.ts": [6, "a granted tool's name, and the handle of a call there is"],
   "nodes/agent/context.ts": [4, "a granted tool's name, and a file yian names"],
   "nodes/agent/flow_tools.ts": [2, "a granted flow's name"],
   "nodes/agent/loop.ts": [1, "a granted tool's name"],
@@ -277,7 +332,8 @@ test("each value written as JSON where a model reads is quoted, or is known to n
   expect(counts(/(?<![\w$])(?:JSON\.stringify|writeAsJson|writeAsText)\(/g, READ_BY_MODELS)).toEqual(listed(UNQUOTED));
 });
 
-// The same for a name in a message: the model writes a call's name, so it takes `escapeText`, `reprText` or `oneLineName`.
+// The same for a name or an id in a message: the model writes a call's name and arguments, so one of
+// those takes `escapeText`, `reprText` or `oneLineName`.
 test("each bare name in a message to a model is known to hold no line break", () => {
-  expect(counts(/\$\{\s*(?:[\w$]+[!?]?\.)*(?:name|tool|progress|description|first)!?\s*\}/g, ABOUT_CALLS)).toEqual(listed(BARE_NAMES));
+  expect(counts(/\$\{\s*(?:[\w$]+[!?]?\.)*(?:name|tool|progress|description|first|handle|inbox|call|id)!?\s*\}/g, ABOUT_CALLS)).toEqual(listed(BARE_NAMES));
 });

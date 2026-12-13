@@ -17,7 +17,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { current } from "../../defaults.ts";
-import { onOneLine } from "../../diagnostics.ts";
+import { escapeText, onOneLine } from "../../diagnostics.ts";
 import { realScheduler, type Scheduler, warn } from "../../platform.ts";
 import type { ToolSpec } from "../../llm/messages.ts";
 import { isStorageError } from "../../llm_clients/auth/store.ts";
@@ -103,7 +103,7 @@ interface OwnCalls {
 /** The call of `calls` whose handle is `handle`, given by the model. @throws ReportedToolError when none is. */
 function yours(calls: readonly BackgroundCallFacts[], handle: string): BackgroundCallFacts {
   const call = calls.find((each) => each.handle === handle);
-  if (call === undefined) throw new ReportedToolError(`${handle} is not one of your background calls.`);
+  if (call === undefined) throw new ReportedToolError(`${escapeText(handle)} is not one of your background calls.`);
   return call;
 }
 

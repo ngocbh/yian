@@ -1665,7 +1665,7 @@ export class ChildFlows {
       if (signed !== null) return { reason: signed.code, note: signed.message };
       const open = this.#openCall(child, call);
       if (open?.held === true) {
-        return { reason: "held_call" as const, note: `call '${call}' is a held tool call, not a question` };
+        return { reason: "held_call" as const, note: `call ${reprText(call)} is a held tool call, not a question` };
       }
       if (from === null) return null;
       const forged = forgedRefusal(value, levels());
@@ -1805,7 +1805,7 @@ export class ChildFlows {
     const from = options.from ?? null;
     const refused = from === null ? "Refused" : `Refused by ${from.label}`;
     const error = reason === null ? `${refused}.` : `${refused}: ${reason}`;
-    const note = `call '${call}' isn't a held tool call`;
+    const note = `call ${reprText(call)} isn't a held tool call`;
     const refusal = () => (this.#held(child, call) === null ? { reason: "not_held" as const, note } : null);
     const decide = (log: string, delivery: DeliveryOptions) =>
       decision === "approve" ? release(log, call, { ...delivery, note: reason }) : complete(log, call, { error }, delivery);
@@ -1874,7 +1874,7 @@ export class ChildFlows {
   /** @throws {RangeError} When no child has the id. */
   #child(id: string): Child {
     const child = this.#children.get(id);
-    if (child === undefined) throw new YianRangeError(`no run '${id}'`);
+    if (child === undefined) throw new YianRangeError(`no run ${reprText(id)}`);
     return child;
   }
 
@@ -2904,7 +2904,7 @@ export class ChildFlowOwner {
 
   /** @throws {RangeError} When this owner doesn't reach run `id`. */
   #mine(id: string): string {
-    if (!this.#core.reaches(id)) throw new YianRangeError(`no run '${id}'`);
+    if (!this.#core.reaches(id)) throw new YianRangeError(`no run ${reprText(id)}`);
     return id;
   }
 }
@@ -3135,7 +3135,7 @@ function interruptText(group: string, inbox: string, done: ChildInterrupt): stri
   if (!done.landed) return `not interrupted (${took})`;
   if (done.seq === null) {
     const next = `its next step runs; ${group}_stop ends it`;
-    return `nothing to interrupt: the run has no step reading inbox '${inbox}' now, or is already stopping; ${next} (${took})`;
+    return `nothing to interrupt: the run has no step reading inbox ${reprText(inbox)} now, or is already stopping; ${next} (${took})`;
   }
   const held = done.calls.filter((call) => call.held).length;
   const closed = [
@@ -3208,7 +3208,7 @@ export function childFlows<T extends ChildFlowTarget>(
   };
   const known = (args: Record<string, unknown>) => {
     const id = stringArg(args, "run");
-    if (!owner.reaches(id)) throw new ReportedToolError(`no run '${id}'`);
+    if (!owner.reaches(id)) throw new ReportedToolError(`no run ${reprText(id)}`);
     return id;
   };
   const runArguments = (...more: [name: string, description: string][]) =>
@@ -3353,7 +3353,7 @@ export function childFlows<T extends ChildFlowTarget>(
       );
     }
     const held = owner.heldCall(id, call);
-    if (held === null) throw new ReportedToolError(`call '${call}' isn't a call run ${id} holds for approval`);
+    if (held === null) throw new ReportedToolError(`call ${reprText(call)} isn't a call run ${id} holds for approval`);
     return { id, call, decision, reason: reason === "" ? null : reason, held } as const;
   }
 

@@ -5,7 +5,7 @@
  * model sees for it, as a CALL bakes its child. In the tool loop each is a local tool whose call
  * records a `pending` step holding its arguments (`flowCall`), so the run grows the flow's scope
  * and answers the call with the flow's output (`flowResultText`). Arguments that hold a message
- * only a host signs (`signedMessageAt`) or only a run makes (`forgedMessageAt`) are refused.
+ * (`messageAt`) are refused.
  *
  * Knows about: defaults, diagnostics, tools (the function tool, its errors, the node scope, tool
  * sources), typesys, and the peer AGENT modules `messages` and `results`.
@@ -20,7 +20,7 @@ import { nodeScopeKey, type SourcedNodeScope, visibleToolName } from "../../tool
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import { cutText, fromHost, isRecord, renderValuePath, type ValueRecord } from "../../typesys/values.ts";
-import { FORGED_MESSAGE, forgedMessageAt, SIGNED_MESSAGE, signedMessageAt } from "./messages.ts";
+import { MESSAGE_ARGUMENT, messageAt } from "./messages.ts";
 import { toolText } from "./results.ts";
 
 /** The brand a flow call's marker carries. */
@@ -41,10 +41,9 @@ export function isFlowCall(value: unknown): value is FlowCall {
 /**
  * Return flow tool `tool` as a local tool named `name`: it takes the flow's description and schema,
  * and a call returns its arguments as a `FlowCall`. A call does nothing but record them, so a
- * resume that finds it cut off sends it again (`resumable`). Arguments that hold a message only a
- * host signs, one with an author or an action part, or one only a run makes, an assistant, tool or
- * system turn or a tool call or tool result part, are the call's error, which the model reads: the
- * flow's agents would read it as another user's turn or as their own.
+ * resume that finds it cut off sends it again (`resumable`). Arguments that hold a message
+ * (`messageAt`) are the call's error, which the model reads: a prompt would splice it in as a turn
+ * of the flow's agent, so a user's message would read as the agent's own user's.
  */
 export function flowToolFunction({ description, parameters }: FlowTool, name: string): FunctionTool {
   return new FunctionTool({
@@ -56,12 +55,9 @@ export function flowToolFunction({ description, parameters }: FlowTool, name: st
     execute: (args): FlowCall => {
       const values = fromHost(args, `flow ${reprText(name)} arguments`) as ValueRecord;
       // Each argument on its own, read as deep as the run takes it: the record of them is no message.
-      // A signed message first, as `signInputs` refuses it.
-      for (const [walk, why] of [[signedMessageAt, SIGNED_MESSAGE], [forgedMessageAt, FORGED_MESSAGE]] as const) {
-        for (const [key, value] of Object.entries(values)) {
-          const at = walk(value, current().maxValueNesting, [key]);
-          if (at !== null) throw new ReportedToolError(`${why} (at ${renderValuePath(at)})`);
-        }
+      for (const [key, value] of Object.entries(values)) {
+        const at = messageAt(value, current().maxValueNesting, [key]);
+        if (at !== null) throw new ReportedToolError(`${MESSAGE_ARGUMENT} (at ${renderValuePath(at)})`);
       }
       return Object.freeze({ [FLOW_CALL]: true as const, arguments: values });
     },

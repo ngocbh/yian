@@ -1,8 +1,8 @@
 /**
  * The built-in `Message` type as a yian value; its conversion to and from the model message
  * (`llm/messages.ts`) an AGENT sends and receives; the conversation check a request needs; and the
- * messages a value a model passes can't hold: those only a host signs (`signedMessageAt`) and those
- * only a run makes (`forgedMessageAt`).
+ * messages a value a model passes can't hold: those only a host signs (`signedMessageAt`), those
+ * only a run makes (`forgedMessageAt`) and, for a flow tool, any at all (`messageAt`).
  *
  * A `Message` value holds what a `yian.message.v1` message holds, without `format`, with
  * snake_case keys, an omitted or `null` optional field, and media only as a run-folder file
@@ -158,6 +158,37 @@ export function forgedMessageAt(
   if (levels <= 0) return null;
   for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
     const at = forgedMessageAt(item, levels - 1, [...path, key]);
+    if (at !== null) return at;
+  }
+  return null;
+}
+
+/** Why a message of any kind is refused in the arguments a model passes a flow tool (`messageAt`). */
+export const MESSAGE_ARGUMENT = "a flow tool takes no message: pass its text as plain text";
+
+/** The role of every message: the user's, and those only a run makes. */
+const MESSAGE_ROLES: ReadonlySet<unknown> = new Set(["user", ...RUN_ROLES]);
+
+/**
+ * Where in `value` a message is, as a value path; `null` when there is none. A message is any
+ * object whose `role` is `user`, `assistant`, `tool` or `system` and that has a string `text` or a
+ * `parts` list, or whose `parts` hold a tool call or a tool result. The shape is read, not a type,
+ * so it covers all that a prompt splices in (`isTextMessage`, `checkMessage`). Only `levels` levels
+ * below `value` are read: a run refuses a value that nests deeper.
+ */
+export function messageAt(
+  value: unknown,
+  levels: number,
+  path: readonly (string | number)[] = [],
+): (string | number)[] | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { role, text, parts } = value as { role?: unknown; text?: unknown; parts?: unknown };
+  const listed = Array.isArray(parts);
+  if (MESSAGE_ROLES.has(role) && (typeof text === "string" || listed)) return [...path];
+  if (listed && parts.some((part) => RUN_PARTS.has((part as { type?: unknown } | null)?.type))) return [...path];
+  if (levels <= 0) return null;
+  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    const at = messageAt(item, levels - 1, [...path, key]);
     if (at !== null) return at;
   }
   return null;

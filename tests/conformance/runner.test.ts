@@ -214,6 +214,9 @@ describe("checkCase", () => {
     [`${LOAD}env: 1`, "`env` must be a mapping"],
     [`${LOAD}env: {A: 1}`, "`env` values must be text"],
     [`${LOAD}files: {a: 1}`, "`files` values must be text"],
+    [`${LOAD}files: {../a.yaml: x}`, "`files`: `../a.yaml` must be a relative path without `..`"],
+    [`${RUN}files: {lib/../../a.yaml: x}`, "`files`: `lib/../../a.yaml` must be a relative path without `..`"],
+    [`${RUN}files: {/a.yaml: x}`, "`files`: `/a.yaml` must be a relative path without `..`"],
     ["kind: load\nflow: 1\nexpect: {load: ok}", "`flow` must be text"],
     ["kind: fingerprint\nflow: x\nother: 1\nexpect: {fingerprint: same}", "`other` must be text"],
     [`${CLI}stdin: 1`, "`stdin` must be text"],
@@ -2672,6 +2675,9 @@ describe("`host.connections` and `resume.connections`", () => {
     ["{work: {id: 1, provider: openai, model: m, api_key: k}}", "unknown key `host.connections.work.api_key`"],
     ["{work: {id: 1, provider: openai, model: m, headers: {A: b}}}", "`host.connections.work.headers` needs a `key`"],
     ["{work: {id: 1, provider: openai, model: 3}}", "`host.connections.work.model` must be text"],
+    ["{work: {id: 1, provider: openai, model: m, key: sk-1}}", "`host.connections.work.key` must be `<key:N>`"],
+    ["{work: {id: 1, provider: openai, model: m, key: \"<key:1> \"}}", "`host.connections.work.key` must be `<key:N>`"],
+    ["{work: {id: 1, provider: openai, model: m, key: <key:1>, headers: {A: <key:2>, B: b}}}", "`host.connections.work.headers` values must be `<key:N>`"],
     ["{work: {id: 1, provider: openai, model: m, default: yes}}", "`host.connections.work.default` must be true or false"],
     ["[work]", "`host.connections` must be a mapping"],
   ])("`host.connections: %s` is refused", (connections, message) => {
@@ -2681,14 +2687,20 @@ describe("`host.connections` and `resume.connections`", () => {
   test("`resume.connections` replaces `host.connections`, so it needs them", () => {
     const text = resumed("{work: {id: 1}}");
     expect(() => checkCase(readCase(text))).toThrow("`resume.connections.work.provider` is required");
+    const shown = resumed("{work: {id: 1, provider: openai, model: m, key: sk-1}}");
+    expect(() => checkCase(readCase(shown))).toThrow("`resume.connections.work.key` must be `<key:N>`");
     const alone = resumed("{}").replace(/ {2}connections: .*\n/, "");
     expect(() => checkCase(readCase(alone))).toThrow("`resume.connections` needs `host.connections`");
   });
 
   test("a run or resume case doesn't say where its store is", () => {
     for (const path of ["", "auth.json", "/home/ada/.config/yian/auth.json"]) {
-      const text = `${caseText(`{work: ${WORK}}`, DONE)}env: {YIAN_AUTH_FILE: "${path}"}\n`;
-      expect(() => checkCase(readCase(text))).toThrow("`env.YIAN_AUTH_FILE`: a `run` or `resume` case's store is in its own folder");
+      for (const text of [caseText(`{work: ${WORK}}`, DONE), resumed("{}")]) {
+        expect(() => checkCase(readCase(text))).not.toThrow();
+        expect(() => checkCase(readCase(`${text}env: {YIAN_AUTH_FILE: "${path}"}\n`))).toThrow(
+          "`env.YIAN_AUTH_FILE`: a `run` or `resume` case's store is in its own folder",
+        );
+      }
     }
   });
 });

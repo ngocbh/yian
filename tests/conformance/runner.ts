@@ -952,10 +952,13 @@ function checkConnections(where: string, value: Value | undefined): void {
       if (typeof get(connection, key, "") !== "string") throw new Error(`\`${at}.${key}\` must be text`);
     }
     const headers = mapping(`${at}.headers`, get(connection, "headers", {}));
-    if (Object.values(headers).some((text) => typeof text !== "string")) throw new Error(`\`${at}.headers\` values must be text`);
     if (Object.hasOwn(connection, "headers") && !Object.hasOwn(connection, "key")) {
       throw new Error(`\`${at}.headers\` needs a \`key\``);
     }
+    // Any other text is a secret that no check looks for in what the run writes.
+    const isSecret = (text: Value) => typeof text === "string" && /^<key:[0-9]+>$/.test(text);
+    if (Object.hasOwn(connection, "key") && !isSecret(connection["key"]!)) throw new Error(`\`${at}.key\` must be \`<key:N>\``);
+    if (!Object.values(headers).every(isSecret)) throw new Error(`\`${at}.headers\` values must be \`<key:N>\``);
     if (typeof get(connection, "default", false) !== "boolean") throw new Error(`\`${at}.default\` must be true or false`);
   }
 }
@@ -1098,11 +1101,10 @@ export function checkCase(case_: Case): Case {
   if (!Array.isArray(args) || args.some((item) => typeof item !== "string")) {
     throw new Error("`args` must be a list of text");
   }
-  for (const key of ["env", "files"]) {
-    if (Object.values(mapping(key, get(case_, key, {}))).some((text) => typeof text !== "string")) {
-      throw new Error(`\`${key}\` values must be text`);
-    }
+  if (Object.values(mapping("env", get(case_, "env", {}))).some((text) => typeof text !== "string")) {
+    throw new Error("`env` values must be text");
   }
+  checkFiles("files", get(case_, "files", {}));
   for (const key of TEXT_KEYS) {
     if (["files", "http"].includes(key)) continue;
     if (typeof get(case_, key, "") !== "string") {
@@ -2452,7 +2454,7 @@ interface Host {
   release: () => void;
 }
 
-/** The store of the `run` or `resume` case in folder `dir`: named by the folder, so never the account's. */
+/** The store of the `run` or `resume` case in folder `dir`: named by the folder, not by the environment. */
 function caseStore(dir: string): ConnectionStore {
   return new ConnectionStore(join(dir, "auth.json"));
 }

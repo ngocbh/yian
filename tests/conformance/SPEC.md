@@ -63,7 +63,7 @@ pass.
 Every case runs in a new temporary directory, the *case directory*:
 
 - `flow` is written to `flow.yaml`, and each `files` entry to
-  its relative path with mode 0600; `fixtures/` is a copy of `tests/conformance/fixtures/`. The case
+  its relative path, without `..`, with mode 0600; `fixtures/` is a copy of `tests/conformance/fixtures/`. The case
   directory, and every directory the runner makes for `files`, is 0700 (yian's auth store refuses
   anything others can read; its own checks are pinned by unit tests, not by cases). A CODE
   reference resolves relative to the file that holds it, so `flow.yaml`, or a
@@ -457,7 +457,8 @@ A case can't hold code, so its host is declared under `host`.
   the case if one does.
 - **`connections`**: the host's saved connections, `{<name>: {id: <int>, provider, model, key,
   headers: {<name>: <text>}, endpoint, organization, project, default: true}}` (`id`, from 1,
-  `provider` and `model` required; `headers` needs `key`). They are saved in the case directory,
+  `provider` and `model` required; `headers` needs `key`, and `key` and each header are `<key:N>`).
+  They are saved in the case directory,
   in order, as `yian connection add` saves them, so the first one is the default unless another says
   `default: true`, and the run's model access, and the resume's, has that store. A connection's
   recorded id is `c_` and `id` in 32 digits. A model is then built as yian builds it, which reads

@@ -20,6 +20,7 @@ import {
   type ChildStatus,
   childEvent,
   childFlows,
+  cutStatusText,
   type PressUnrecorded,
   shownStatus,
 } from "../src/child_flows.ts";
@@ -1339,6 +1340,17 @@ describe("childEvent", () => {
     const text = childEvent(status("r1", 1, { asks }))!.text;
     expect(text).toContain('(call c19): "q", (3 more; its status shows all)');
     expect(text).not.toContain("c20");
+  });
+
+  test("a cut never leaves half an emoji, which the owner's log can't hold", () => {
+    for (const before of ["", "x"]) {
+      const long = before + "😀".repeat(3000);
+      const cut = status("r1", 1, { status: "failed", note: long, replies: [long] });
+      const { text, card } = childEvent(cut)!;
+      const shown = JSON.stringify(shownStatus(cut));
+      for (const each of [text, card.body, cutStatusText(long)]) expect([each.isWellFormed(), each.includes("cut")]).toEqual([true, true]);
+      expect([shown.includes("\\ud83d"), shown.includes("(cut at 4000 characters)")]).toEqual([false, true]);
+    }
   });
 
   test("a long line is cut, with a note", () => {

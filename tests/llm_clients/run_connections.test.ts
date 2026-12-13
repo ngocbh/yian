@@ -851,6 +851,14 @@ describe("an advance that would start or wake an agent without its connection ap
     expect((await advance(options)).output).toBe("done");
   });
 
+  test("one interrupted after it called a model, whose call is replayed", async () => {
+    const { rig, ...shared } = await twoConnections(inOrder(toolReply("act", "{}")));
+    const options = { ...shared, tools: acting(), beforeToolCall: () => pending() };
+    expect((await runFlow(await loadFlow(CHAT.replace("work", "gone")), {}, options)).status).toBe("waiting");
+    await interrupt(rig.log, "notes");
+    await refused(rig, options);
+  });
+
   test("one in flight in a flow that another agent called, whose argument names the connection", async () => {
     const { rig, ...shared } = await twoConnections(inOrder(toolReply("helper", '{"which": "gone"}'), responsesText("helped"), responsesText("done")));
     const flow = await loadFlow(`id: f
@@ -949,6 +957,22 @@ output: \${a.output}
 });
 
 describe("an advance goes on without a connection no start would read", () => {
+  test("another agent still waits for its answer", async () => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    await rig.save("gone", "sk-b");
+    const ran: string[] = [];
+    const models = recording(rig.env, (sent, count) => (count <= 2 ? inOrder(toolReply("act", "{}")) : answers("done"))(sent, count));
+    const options = { log: rig.log, env: rig.env, models, tools: acting(ran), beforeToolCall: () => pending(), numWorkers: 2 };
+    const asks = (id: string, connection: string) => `  ${id}: {kind: agent, prompt: hi, tools: [act], llm_config: {connection: ${connection}}}\n`;
+    const flow = await loadFlow(`id: f\nname: f\nnodes:\n${asks("a", "work")}${asks("b", "gone")}output: \${a.output}\${b.output}\n`);
+    const held = (await runFlow(flow, {}, options)).waits.find(({ node }) => node === "a")!;
+    await release(rig.log, held.callId!, { env: rig.env });
+    await rig.store.remove("gone");
+    expect((await advance(options)).status).toBe("waiting");
+    expect(ran).toEqual(["act"]);
+  });
+
   test("a Stop waits on the inbox the agent opens first", async () => {
     const rig = new Rig();
     await rig.save("work", "sk-a");

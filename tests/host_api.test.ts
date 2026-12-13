@@ -1429,6 +1429,28 @@ output: \${b.output}
     });
   });
 
+  test("without `connections` a run and its resume take a memory that embeds on the environment's", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    const runEnv = (name: string) => (name === "YIAN_AUTH_FILE" ? own : undefined);
+    await withFetch(answer, async (sent) => {
+      const cases = new yian.VectorDBMemory({
+        path: join(mkdtempSync(join(ROOT, "vector-")), "cases.db"),
+        embedding: { provider: "openai", model: "small" },
+        embed: defaultEmbed(runEnv),
+      });
+      const log = freshLog();
+      const stop = (event: RunEvent) => {
+        if (event instanceof NodeStarted && event.nodeId === "found") throw new Error("host stopped");
+      };
+      const run = runFlow(await loadFlow(RECALL, { env: runEnv }), { cases }, { log, env: runEnv, onEvent: stop });
+      expect(((await rejected(run)) as Error).message).toBe("host stopped");
+      const result = await advance({ log, env: runEnv, memory: { cases } });
+      expect(result.status, result.failure?.message).toBe("succeeded");
+      expect(sent.map(({ url }) => new URL(url).pathname)).toEqual(["/v1/responses", "/v1/embeddings", "/v1/responses"]);
+    });
+  });
+
   test("`false` reads only the environment's connections", async () => {
     const requests = await besideDecoys({ OPENAI_API_KEY: "sk-environment" }, (runEnv) =>
       withFetch(answer, async (sent) => {

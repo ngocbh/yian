@@ -543,8 +543,9 @@ test(
   "the banner on a terminal shows the login of the store its environment named first",
   async () => {
     const [own, other] = [join(tmp, "own", "auth.json"), join(tmp, "other", "auth.json")];
-    await seedLogin(own, { provider: "xai", key: "own-key", model: "grok-4.3" });
-    await seedLogin(other, { provider: "anthropic", key: "other-key", model: "claude" });
+    const tokens = { accessToken: "at-other", refreshToken: "rt-other", expiresAt: 4_000_000_000, accountId: "account" };
+    await seedLogin(own, { provider: "openai", key: "own-key", model: "gpt-5.5" });
+    await seedLogin(other, { provider: "openai", tokens, model: "gpt-5.5" });
     let asked = 0;
     const environment = (name: string) =>
       name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : other) : homeOnly(name);
@@ -554,7 +555,7 @@ test(
     await until(() => screen().includes("yian chat"));
     stdin.write(`/exit${ENTER}`);
     expect((await chatting).code).toBe(0);
-    expect(screen()).toMatch(/xai\/grok-4\.3.* \(API key\)/);
+    expect(screen()).toMatch(/openai\/gpt-5\.5.* \(API key\)/);
   },
   TIMEOUT,
 );

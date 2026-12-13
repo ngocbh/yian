@@ -49,6 +49,7 @@ import {
   chatModelTakesImages,
   chatModelTarget,
   DEDICATED_PROVIDERS,
+  defaultModelAccess,
   resolveProviderAccess,
 } from "../../src/llm_clients/factory.ts";
 import { getKnownModels, getModelOptions, isKnownModel, MODEL_OPTIONS } from "../../src/llm_clients/model_catalog.ts";
@@ -379,6 +380,14 @@ test("a subscription's model reads its tokens from the file a relative path name
   );
   await collect(model.stream(HI));
   expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer at-own"]);
+});
+
+test("a model access reads a structured target from the connections it was given", async () => {
+  const own = join(home, "own", "auth.json");
+  await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y" });
+  await seedLogin(env, { provider: "openai", key: "sk-other", model: "gpt-5.5" });
+  const target = defaultModelAccess(env, { connections: own }).structuredTarget!({});
+  expect([target.provider, target.model]).toEqual(["anthropic", "claude-y"]);
 });
 
 test("structured_output takes only native or prompt, and dumps when set", () => {

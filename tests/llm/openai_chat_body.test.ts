@@ -120,6 +120,7 @@ const DEFAULTS: ChatOptions = {
   reasoningSplit: false,
   namedToolChoice: true,
   sendParallelToolCalls: true,
+  joinUserMessages: false,
 };
 
 describe("chatOptions", () => {
@@ -132,7 +133,8 @@ describe("chatOptions", () => {
     ["minimax-cn", "MiniMax-M2", { reasoningSplit: true, namedToolChoice: false }],
     ["qwen", "MiniMax-M2.5", { namedToolChoice: false }],
     ["openrouter", "deepseek/deepseek-r1", {}],
-    ["vllm", "deepseek-reasoner", { namedToolChoice: false }],
+    ["vllm", "deepseek-reasoner", { namedToolChoice: false, joinUserMessages: true }],
+    ["vllm", "mistral-small", { joinUserMessages: true }],
     ["azure", "gpt-4o", {}],
     ["azure", "my-deploy", { sendParallelToolCalls: false }],
   ];
@@ -383,6 +385,69 @@ describe("user images", () => {
         ],
       },
     ]);
+  });
+});
+
+describe("user messages in a row", () => {
+  const textPart = (text: string) => ({ type: "text", text });
+  const onVllm = (messages: Message[]) => sent(messages, { provider: "vllm", model: "mistral-small" });
+
+  test("vLLM gets them as one message, with a blank line between", () => {
+    expect(onVllm([system("S"), user("One."), user("Two."), user("Three.")])).toEqual([
+      { role: "system", content: "S" },
+      { role: "user", content: "One.\n\nTwo.\n\nThree." },
+    ]);
+  });
+
+  test("other providers get them as they are", () => {
+    for (const provider of ["azure", "xai", "deepseek", "qwen", "glm", "minimax", "openrouter"]) {
+      expect(sent([user("One."), user("Two.")], { provider, model: "m" })).toEqual([
+        { role: "user", content: "One." },
+        { role: "user", content: "Two." },
+      ]);
+    }
+  });
+
+  test("each keeps its author", () => {
+    expect(onVllm([authored("alice", "A"), user("B"), authored("bob", "C", "D")])).toEqual([
+      {
+        role: "user",
+        content: [
+          textPart('<authored_message author="alice">\nA\n</authored_message>\n\nB\n\n<authored_message author="bob">\nC'),
+          textPart("D\n</authored_message>"),
+        ],
+      },
+    ]);
+  });
+
+  test("images stay in order among the texts", () => {
+    const messages = [user("One."), message("user", image(), new TextPart("Two.")), user("Three."), message("user", image())];
+    expect(onVllm(messages)).toEqual([
+      { role: "user", content: [textPart("One."), imageUrl(), textPart("Two.\n\nThree."), imageUrl()] },
+    ]);
+  });
+
+  test("a message that sends nothing doesn't keep them apart", () => {
+    for (const empty of [message("user"), message("system"), message("tool")]) {
+      expect(onVllm([user("One."), empty, user("Two.")])).toEqual([{ role: "user", content: "One.\n\nTwo." }]);
+    }
+  });
+
+  test("a message that is sent does, and no other role is joined", () => {
+    const calls = assistant(call("call_1", { value: 3n }));
+    const messages = [
+      ...[system("S"), system("T"), user("One."), assistant(), user("Two."), calls],
+      ...[message("tool", result("call_1", "6")), user("Three."), system("U"), user("Four.")],
+      ...[assistant(new TextPart("Five.")), assistant(new TextPart("Six."))],
+    ];
+    const roles = ["system", "system", "user", "assistant", "user", "assistant", "tool", "user", "system", "user", "assistant", "assistant"];
+    expect((onVllm(messages) as JsonObject[]).map((each) => each["role"]!)).toEqual(roles);
+  });
+
+  test("the request's own messages stay as they were", () => {
+    const messages = [user("One."), user("Two.")];
+    onVllm(messages);
+    expect(messages).toEqual([user("One."), user("Two.")]);
   });
 });
 

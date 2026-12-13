@@ -59,10 +59,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         ask__compose:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -95,13 +91,21 @@ expect:
     - ask__compose
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - ask__compose
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
         output:
           format: yian.message.v1
           parts:
-          - {text: "{\"items\": [{\"question\": \"Which database?\", \"header\": \"DB\", \"options\": [{\"label\": \"Postgres\", \"description\": \"Relational.\"}], \"multi_select\": false}]}", type: text}
+          - {text: '{"items": [{"question": "Which database?", "header": "DB", "options": [{"label": "Postgres", "description": "Relational."}], "multi_select": false}]}', type: text}
           role: assistant
         purpose: structured_native
         request_sha256: 9c651b277a4fff05846391b1c43a6aac0a54382876c0af724af55cb400ea107c
@@ -118,10 +122,10 @@ expect:
         question: Which database?
   - - pool_commit
     - ask__compose
-    - {key: ask__compose.new_messages, steps: [11]}
+    - {key: ask__compose.new_messages, steps: [12]}
   - - node_succeeded
     - ask__compose
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, ask]
   - - pool_commit
     - ask
@@ -129,7 +133,7 @@ expect:
         DB: Postgres
   - - node_succeeded
     - ask
-    - {commit: 16}
+    - {commit: 17}
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -138,7 +142,7 @@ expect:
           DB: Postgres
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 20}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -162,13 +166,13 @@ expect:
       node_id: ask__compose
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-5.5
       node_id: ask__compose
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: ask__compose
       output:

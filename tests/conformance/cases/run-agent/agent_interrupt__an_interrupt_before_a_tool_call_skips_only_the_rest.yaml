@@ -61,10 +61,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -92,6 +88,14 @@ expect:
     - chat
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -118,30 +122,30 @@ expect:
       nodes: [chat]
   - - node_step
     - chat
-    - n: 2
+    - n: 3
       step: {call_id: call-1, is_error: false, kind: tool_result, output: found a}
   - - node_step
     - chat
-    - n: 3
+    - n: 4
       step: {call_id: call-2, closed: skipped, is_error: true, kind: tool_result, output: 'Not run: interrupted by the user.'}
   - - node_step
     - chat
-    - n: 4
-      step: {by: 10, kind: interrupted}
+    - n: 5
+      step: {by: 11, kind: interrupted}
   - - pool_commit
     - chat
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [9, 11, 12, 13]}
+    - {key: chat.new_messages, steps: [10, 12, 13, 14]}
   - - node_succeeded
     - chat
-    - {commit: 14, messages: 15}
+    - {commit: 15, messages: 16}
   - [node_started, __end__]
   - - pool_commit
     - __end__
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 19}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -157,13 +161,13 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-5.5
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         topic: a
@@ -171,7 +175,7 @@ expect:
       name: lookup
       node_id: chat
       tool_call_id: call-1
-      n: 1
+      n: 2
   - - Interrupted
     - inbox: notes
       nodes: [chat]
@@ -182,7 +186,7 @@ expect:
       node_id: chat
       result: found a
       tool_call_id: call-1
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         topic: b
@@ -190,14 +194,14 @@ expect:
       name: lookup
       node_id: chat
       tool_call_id: call-2
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 1
       error: interrupted
       name: lookup
       node_id: chat
       tool_call_id: call-2
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: chat
       interrupted: true
@@ -212,18 +216,18 @@ expect:
     final: false
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 1
   tool_calls:
     lookup:
     - args:
         topic: a
       attempt: 1
-      call_id: r1/chat/1/0
+      call_id: r1/chat/2/0
       node: chat

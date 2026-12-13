@@ -79,6 +79,18 @@ expect:
     - writer
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config:
+          model: test
+          ollama:
+            options: {temperature: 0.8}
+          provider: ollama
+        layered_llm_config: null
+  - - node_step
+    - writer
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: test
@@ -96,17 +108,17 @@ expect:
     - value: answer
   - - pool_commit
     - writer
-    - {key: writer.new_messages, steps: [9]}
+    - {key: writer.new_messages, steps: [10]}
   - - node_succeeded
     - writer
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: answer
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 15}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -123,13 +135,13 @@ expect:
       node_id: writer
       provider: ollama
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: test
       node_id: writer
       provider: ollama
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: writer
       output: answer
@@ -148,10 +160,10 @@ expect:
     key: text
     node_id: writer
     index: 0
-    n: 1
+    n: 2
   - chunk: ''
     final: true
     key: text
     node_id: writer
     index: 1
-    n: 1
+    n: 2

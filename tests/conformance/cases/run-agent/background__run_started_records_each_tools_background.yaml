@@ -50,7 +50,7 @@ expect:
   tool_calls:
     build:
     - args: {}
-      call_id: r1/chat/1/0
+      call_id: r1/chat/2/0
       attempt: 1
       node: chat
   trace:
@@ -60,7 +60,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -87,29 +86,26 @@ expect:
     - chat
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: gpt-5.5
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {}
-            id: c1
-            name: build
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: 9db059a2361586095696b2d3a9a4e0ba4957a8bbbfa6e9d96877d5462a68dbea
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
   - - node_step
     - chat
     - n: 2
-      step: {call_id: c1, is_error: false, kind: tool_result, output: built}
+      step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {}, id: c1, name: build, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 9db059a2361586095696b2d3a9a4e0ba4957a8bbbfa6e9d96877d5462a68dbea, response_id: null, usage: null}
   - - node_step
     - chat
     - n: 3
       step:
+        kind: tool_result
+        output: built
+        call_id: c1
+        is_error: false
+  - - node_step
+    - chat
+    - n: 4
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -128,14 +124,14 @@ expect:
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [9, 10, 11]
+      steps: [10, 11, 12]
   - - node_succeeded
     - chat
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 17}

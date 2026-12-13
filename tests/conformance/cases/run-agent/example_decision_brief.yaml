@@ -187,35 +187,27 @@ expect:
           the_case_for:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           the_case_against:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           the_risks:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           synth:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           go_brief:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           no_go_brief:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           more_info_brief:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           finalize:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -226,37 +218,43 @@ expect:
       - value: {question: "Should a small team adopt a monorepo?", audience: the CTO}
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, the_case_for]
-    - [node_step, the_case_for, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Shared tooling saves time., type: text}], role: assistant}, purpose: chat, request_sha256: 7716d7fbcc3a6b505bff6bd518d4ff394b6737ce5de89c05b70371fbe8fa68df, response_id: null, usage: null}}]
+    - [node_step, the_case_for, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, the_case_for, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Shared tooling saves time., type: text}], role: assistant}, purpose: chat, request_sha256: 7716d7fbcc3a6b505bff6bd518d4ff394b6737ce5de89c05b70371fbe8fa68df, response_id: null, usage: null}}]
     - [pool_commit, the_case_for, {value: Shared tooling saves time.}]
-    - [pool_commit, the_case_for, {key: the_case_for.new_messages, steps: [9]}]
-    - [node_succeeded, the_case_for, {commit: 10, messages: 11}]
+    - [pool_commit, the_case_for, {key: the_case_for.new_messages, steps: [10]}]
+    - [node_succeeded, the_case_for, {commit: 11, messages: 12}]
     - [node_started, the_case_against]
-    - [node_step, the_case_against, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Builds slow down as the repo grows., type: text}], role: assistant}, purpose: chat, request_sha256: 63b3ab015142320075243f92fd9212bfc187eebcc78cb738ca0fa001cfb95bb1, response_id: null, usage: null}}]
+    - [node_step, the_case_against, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, the_case_against, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Builds slow down as the repo grows., type: text}], role: assistant}, purpose: chat, request_sha256: 63b3ab015142320075243f92fd9212bfc187eebcc78cb738ca0fa001cfb95bb1, response_id: null, usage: null}}]
     - [pool_commit, the_case_against, {value: Builds slow down as the repo grows.}]
-    - [pool_commit, the_case_against, {key: the_case_against.new_messages, steps: [14]}]
-    - [node_succeeded, the_case_against, {commit: 15, messages: 16}]
+    - [pool_commit, the_case_against, {key: the_case_against.new_messages, steps: [16]}]
+    - [node_succeeded, the_case_against, {commit: 17, messages: 18}]
     - [node_started, the_risks]
-    - [node_step, the_risks, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: CI cost may rise., type: text}], role: assistant}, purpose: chat, request_sha256: 7683be30020f56ca08094c17954af4430a81dd7a77662ea4a8300f1a264f3c0f, response_id: null, usage: null}}]
+    - [node_step, the_risks, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, the_risks, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: CI cost may rise., type: text}], role: assistant}, purpose: chat, request_sha256: 7683be30020f56ca08094c17954af4430a81dd7a77662ea4a8300f1a264f3c0f, response_id: null, usage: null}}]
     - [pool_commit, the_risks, {value: CI cost may rise.}]
-    - [pool_commit, the_risks, {key: the_risks.new_messages, steps: [19]}]
-    - [node_succeeded, the_risks, {commit: 20, messages: 21}]
+    - [pool_commit, the_risks, {key: the_risks.new_messages, steps: [22]}]
+    - [node_succeeded, the_risks, {commit: 23, messages: 24}]
     - [node_started, synth]
-    - [node_step, synth, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"value": "go"}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 0c496d7fb6930aaa907fe3cfd0bff7a45a67c445b6180bdf7a55c2b041075370, response_id: null, usage: null}}]
+    - [node_step, synth, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, synth, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"value": "go"}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 0c496d7fb6930aaa907fe3cfd0bff7a45a67c445b6180bdf7a55c2b041075370, response_id: null, usage: null}}]
     - [pool_commit, synth, {value: go}]
-    - [pool_commit, synth, {key: synth.new_messages, steps: [24]}]
-    - [node_succeeded, synth, {commit: 25, messages: 26}]
+    - [pool_commit, synth, {key: synth.new_messages, steps: [28]}]
+    - [node_succeeded, synth, {commit: 29, messages: 30}]
     - [node_started, route]
     - [node_routed, route, {handle: go_brief}]
     - [node_started, go_brief]
-    - [node_step, go_brief, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Move the three services into one repo this sprint., type: text}], role: assistant}, purpose: chat, request_sha256: ea48584595415534a3cde2d1f609ae3df6d8383830053ef875e812b44621b5af, response_id: null, usage: null}}]
+    - [node_step, go_brief, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, go_brief, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Move the three services into one repo this sprint., type: text}], role: assistant}, purpose: chat, request_sha256: ea48584595415534a3cde2d1f609ae3df6d8383830053ef875e812b44621b5af, response_id: null, usage: null}}]
     - [pool_commit, go_brief, {value: Move the three services into one repo this sprint.}]
-    - [pool_commit, go_brief, {key: go_brief.new_messages, steps: [31]}]
-    - [node_succeeded, go_brief, {commit: 32, messages: 33}]
+    - [pool_commit, go_brief, {key: go_brief.new_messages, steps: [36]}]
+    - [node_succeeded, go_brief, {commit: 37, messages: 38}]
     - [node_started, finalize]
-    - [node_step, finalize, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Go: merge the repos this sprint.', type: text}], role: assistant}, purpose: chat, request_sha256: 91ab09d0541f487229b78090e0661d56dabc7bb0831e86ab21c9d27b36e8a405, response_id: null, usage: null}}]
+    - [node_step, finalize, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, finalize, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Go: merge the repos this sprint.', type: text}], role: assistant}, purpose: chat, request_sha256: 91ab09d0541f487229b78090e0661d56dabc7bb0831e86ab21c9d27b36e8a405, response_id: null, usage: null}}]
     - [pool_commit, finalize, {value: "Go: merge the repos this sprint."}]
-    - [pool_commit, finalize, {key: finalize.new_messages, steps: [36]}]
-    - [node_succeeded, finalize, {commit: 37, messages: 38}]
+    - [pool_commit, finalize, {key: finalize.new_messages, steps: [42]}]
+    - [node_succeeded, finalize, {commit: 43, messages: 44}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: {decision: go, summary: "Go: merge the repos this sprint."}}]
-    - [node_succeeded, __end__, {commit: 41}]
+    - [node_succeeded, __end__, {commit: 47}]

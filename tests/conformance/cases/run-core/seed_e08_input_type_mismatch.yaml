@@ -56,7 +56,6 @@ expect:
           note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - - pool_commit
       - __start__
       - {key: system.now}

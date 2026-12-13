@@ -54,7 +54,6 @@ expect:
         reply:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__

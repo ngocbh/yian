@@ -62,10 +62,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         writer:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-4o
           provider: openai
       num_workers: 0
@@ -93,6 +89,14 @@ expect:
     - writer
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-4o, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - writer
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-4o
@@ -112,10 +116,10 @@ expect:
         qty: 3
   - - pool_commit
     - writer
-    - {key: writer.new_messages, steps: [9]}
+    - {key: writer.new_messages, steps: [10]}
   - - node_succeeded
     - writer
-    - {commit: 10, messages: 11}
+    - {commit: 11, messages: 12}
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -124,7 +128,7 @@ expect:
         qty: 3
   - - node_succeeded
     - __end__
-    - {commit: 14}
+    - {commit: 15}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -140,13 +144,13 @@ expect:
       node_id: writer
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-4o
       node_id: writer
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: writer
       output:

@@ -89,7 +89,7 @@ host:
             parts:
             - type: text
               text: and cite your sources
-  crash_after_record: 11
+  crash_after_record: 12
 expect:
   output:
     status: succeeded
@@ -101,7 +101,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -124,12 +123,19 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - pool_commit
     - __start__
     - {key: __start__.notes, value: and cite your sources}
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: null
         kind: model_call
@@ -143,11 +149,12 @@ expect:
         request_sha256: 7de94d825befe72ccf8ab4b0b2607e0d8e52aeda6c2004860876ee65a05e3882
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - chat
-    - n: 2
+    - n: 3
       step:
-        from: [9]
+        from: [10]
         inbox: notes
         kind: steer
   - - run_resumed
@@ -157,8 +164,16 @@ expect:
   - [node_started, chat]
   - - node_step
     - chat
-    - n: 3
+    - n: 4
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 5
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -177,14 +192,14 @@ expect:
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [10, 11, 14]
+      steps: [11, 12, 16]
   - - node_succeeded
     - chat
-    - {commit: 15, messages: 16}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: 'final, with sources'}
   - - node_succeeded
     - __end__
-    - {commit: 19}
+    - {commit: 21}

@@ -72,7 +72,6 @@ expect:
           summarize:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -84,13 +83,15 @@ expect:
     - [pool_commit, news, {value: ["ACME opens a plant", "ACME beats estimates"]}]
     - [node_succeeded, news, {commit: 9}]
     - [node_started, summarize]
+    - [node_step, summarize, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
     - [
         node_step,
         summarize,
         {
-            n: 1,
+            n: 2,
             step:
               {
+                connection: null,
                 finish: null,
                 kind: model_call,
                 model: gpt-5.5,
@@ -118,11 +119,11 @@ expect:
           }
       ]
     - [pool_commit, summarize, {value: "- Growth [0]\n- Earnings [1]\n- Outlook [0][1]"}]
-    - [pool_commit, summarize, {key: summarize.new_messages, steps: [12]}]
-    - [node_succeeded, summarize, {commit: 13, messages: 14}]
+    - [pool_commit, summarize, {key: summarize.new_messages, steps: [13]}]
+    - [node_succeeded, summarize, {commit: 14, messages: 15}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: "- Growth [0]\n- Earnings [1]\n- Outlook [0][1]"}]
-    - [node_succeeded, __end__, {commit: 17}]
+    - [node_succeeded, __end__, {commit: 18}]
   # A TOOL node's call id is <run>/<node>.
   tool_calls:
     get_facts:

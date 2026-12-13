@@ -54,10 +54,6 @@ expect:
         MAX_VALUE_NESTING: 3
       effective_llm_by_static_path:
         agent:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-4o
           provider: openai
       num_workers: 0
@@ -85,6 +81,13 @@ expect:
     - agent
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-4o, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - agent
+    - n: 2
+      step:
         finish: null
         kind: model_call
         model: gpt-4o
@@ -97,10 +100,12 @@ expect:
         request_sha256: 0628d71ac3ec31509b3fcba5b9f5fd26479eda18e8dad86f2a6cb49b96c59308
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - agent
-    - n: 2
+    - n: 3
       step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-4o
@@ -137,25 +142,17 @@ expect:
       node_id: agent
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-4o
       node_id: agent
       provider: openai
       purpose: structured_native
-      n: 1
+      n: 2
   - - ModelCallStarted
-    - model: gpt-4o
-      node_id: agent
-      provider: openai
-      purpose: structured_native
-      n: 2
+    - {node_id: agent, n: 3, purpose: structured_native, provider: openai, model: gpt-4o}
   - - ModelCallFinished
-    - model: gpt-4o
-      node_id: agent
-      provider: openai
-      purpose: structured_native
-      n: 2
+    - {node_id: agent, n: 3, purpose: structured_native, provider: openai, model: gpt-4o}
   - - NodeFailed
     - failure:
         code: agent.output_invalid

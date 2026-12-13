@@ -66,17 +66,9 @@ expect:
     - null
     - effective_llm_by_static_path:
         after:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -100,13 +92,20 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - interrupted
     - null
     - inbox: notes
       nodes: [chat]
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: interrupted
         kind: model_call
@@ -120,23 +119,32 @@ expect:
         request_sha256: 7de94d825befe72ccf8ab4b0b2607e0d8e52aeda6c2004860876ee65a05e3882
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - chat
-    - n: 2
-      step: {by: 9, kind: interrupted}
+    - n: 3
+      step: {by: 10, kind: interrupted}
   - - pool_commit
     - chat
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [10, 11]}
+    - {key: chat.new_messages, steps: [11, 12]}
   - - node_succeeded
     - chat
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, after]
   - - node_step
     - after
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - after
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -154,17 +162,17 @@ expect:
     - value: summary
   - - pool_commit
     - after
-    - {key: after.new_messages, steps: [16]}
+    - {key: after.new_messages, steps: [18]}
   - - node_succeeded
     - after
-    - {commit: 17, messages: 18}
+    - {commit: 19, messages: 20}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: summary
   - - node_succeeded
     - __end__
-    - {commit: 21}
+    - {commit: 23}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -180,7 +188,7 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - Interrupted
     - inbox: notes
       nodes: [chat]
@@ -190,7 +198,7 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: chat
       interrupted: true
@@ -201,13 +209,13 @@ expect:
       node_id: after
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: gpt-5.5
       node_id: after
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: after
       output: summary
@@ -225,23 +233,23 @@ expect:
     final: false
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 1
   - chunk: summary
     final: false
     key: text
     node_id: after
-    n: 1
+    n: 2
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: after
-    n: 1
+    n: 2
     index: 1

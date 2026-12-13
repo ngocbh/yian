@@ -50,10 +50,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         writer:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-test
           provider: anthropic
       num_workers: 0
@@ -86,14 +82,21 @@ expect:
     - writer
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - writer
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
         output:
           format: yian.message.v1
           parts:
-          - text: done
-            type: text
+          - {text: done, type: text}
           role: assistant
         purpose: chat
         request_sha256: 63417a2e80894cb8887c1b839a48b5fb25b76da866c69499c7c3ea88d3d89d20
@@ -106,11 +109,11 @@ expect:
     - writer
     - key: writer.new_messages
       steps:
-      - 9
+      - 10
   - - node_succeeded
     - writer
-    - commit: 10
-      messages: 11
+    - commit: 11
+      messages: 12
   - - node_started
     - __end__
   - - pool_commit
@@ -118,4 +121,4 @@ expect:
     - value: done
   - - node_succeeded
     - __end__
-    - commit: 14
+    - commit: 15

@@ -86,7 +86,6 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -113,6 +112,14 @@ expect:
     - chat
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -138,18 +145,18 @@ expect:
         role: assistant
   - - node_step
     - chat
-    - n: 2
+    - n: 3
       step: {call_id: call-1, is_error: false, kind: tool_result, output: found a}
   - - node_step
     - chat
-    - n: 3
+    - n: 4
       step:
-        from: [10]
+        from: [11]
         inbox: notes
         kind: steer
   - - node_step
     - chat
-    - n: 4
+    - n: 5
       step:
         finish: null
         kind: model_call
@@ -163,19 +170,20 @@ expect:
         request_sha256: 9bc372cd72b8ac374eb922ed027f2f0adcbd88e4ad0c3a8b2a24ef2d593b55ab
         response_id: null
         usage: null
+        connection: null
   - - pool_commit
     - chat
     - {value: done}
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [9, 11, 12, 13]}
+    - {key: chat.new_messages, steps: [10, 12, 13, 14]}
   - - node_succeeded
     - chat
-    - {commit: 14, messages: 15}
+    - {commit: 15, messages: 16}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 19}

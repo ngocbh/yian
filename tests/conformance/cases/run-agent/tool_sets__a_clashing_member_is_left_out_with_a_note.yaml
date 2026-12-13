@@ -78,12 +78,12 @@ expect:
   tool_calls:
     notes_read:
       - args: {name: a}
-        call_id: r1/writer/3/0
+        call_id: r1/writer/4/0
         attempt: 1
         node: writer
     files_read:
       - args: {name: b}
-        call_id: r1/writer/3/1
+        call_id: r1/writer/4/1
         attempt: 1
         node: writer
   trace:
@@ -93,7 +93,6 @@ expect:
           writer:
             model: claude-test
             provider: anthropic
-            _connection: {method: api_key, source: environment, endpoint: null}
         num_workers: 0
     - - pool_commit
       - __start__
@@ -119,11 +118,18 @@ expect:
       - writer
       - n: 1
         step:
+          kind: llm_config
+          effective_llm_config: {model: claude-test, provider: anthropic}
+          layered_llm_config: null
+    - - node_step
+      - writer
+      - n: 2
+        step:
+          kind: tools_listed
           allow: null
           deny: null
           digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
           group: files
-          kind: tools_listed
           source: host
           tools:
             - background: null
@@ -138,53 +144,36 @@ expect:
           version: null
     - - node_step
       - writer
-      - n: 2
+      - n: 3
         step:
-          groups:
-            - digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
-              group: files
-              place: mcp
-              source: host
           kind: tools_offered
+          groups:
+            - {digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681, group: files, place: mcp, source: host}
           left_out:
             - {error: null, group: notes, place: mcp, reason: name_clash, source: host}
           sets:
             mcp: [files]
     - - node_step
       - writer
-      - n: 3
-        step:
-          finish: null
-          kind: model_call
-          model: claude-test
-          output:
-            format: yian.message.v1
-            parts:
-              - arguments: {name: a}
-                id: c1
-                name: notes_read
-                type: tool_call
-              - arguments: {name: b}
-                id: c2
-                name: files_read
-                type: tool_call
-            role: assistant
-          purpose: chat
-          request_sha256: 29c427459b6d96dcb7075a2bb88569365309d19e2dfb645e9bd99cf80e33c4d2
-          response_id: null
-          usage: null
-    - - node_step
-      - writer
       - n: 4
-        step: {call_id: c1, is_error: false, kind: tool_result, output: own:a}
+        step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {name: a}, id: c1, name: notes_read, type: tool_call}, {arguments: {name: b}, id: c2, name: files_read, type: tool_call}], role: assistant}, connection: null, finish: null, model: claude-test, purpose: chat, request_sha256: 29c427459b6d96dcb7075a2bb88569365309d19e2dfb645e9bd99cf80e33c4d2, response_id: null, usage: null}
     - - node_step
       - writer
       - n: 5
-        step: {call_id: c2, is_error: false, kind: tool_result, output: file:b}
+        step: {call_id: c1, is_error: false, kind: tool_result, output: own:a}
     - - node_step
       - writer
       - n: 6
         step:
+          kind: tool_result
+          output: file:b
+          call_id: c2
+          is_error: false
+    - - node_step
+      - writer
+      - n: 7
+        step:
+          connection: null
           finish: null
           kind: model_call
           model: claude-test
@@ -203,14 +192,14 @@ expect:
     - - pool_commit
       - writer
       - key: writer.new_messages
-        steps: [11, 12, 13, 14]
+        steps: [12, 13, 14, 15]
     - - node_succeeded
       - writer
-      - {commit: 15, messages: 16}
+      - {commit: 16, messages: 17}
     - [node_started, __end__]
     - - pool_commit
       - __end__
       - {value: done}
     - - node_succeeded
       - __end__
-      - {commit: 19}
+      - {commit: 20}

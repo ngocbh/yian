@@ -62,7 +62,6 @@ expect:
         reply:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -110,6 +109,13 @@ expect:
     - heard
     - {commit: 13}
   - [node_started, reply]
+  - - node_step
+    - reply
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - pool_commit
     - __start__
     - {key: __start__.messages, value: also}
@@ -118,7 +124,7 @@ expect:
     - {key: __start__.queued, value: later}
   - - node_step
     - reply
-    - n: 1
+    - n: 2
       step:
         finish: stop
         kind: model_call
@@ -132,16 +138,17 @@ expect:
         request_sha256: e467322eab54f9514a0c10bf9a1ad433491e06d7ebde833e24309b9cbc58fced
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - reply
-    - n: 2
+    - n: 3
       step:
-        from: [16]
+        from: [17]
         inbox: messages
         kind: steer
   - - node_step
     - reply
-    - n: 3
+    - n: 4
       step:
         finish: stop
         kind: model_call
@@ -155,25 +162,26 @@ expect:
         request_sha256: 359af9bfde51fdcb370cd14ea2b8bf4cf159198b69652547276546534dc49829
         response_id: null
         usage: null
+        connection: null
   - - pool_commit
     - reply
     - {value: noted}
   - - pool_commit
     - reply
     - key: reply.new_messages
-      steps: [18, 19, 20]
+      steps: [19, 20, 21]
   - - node_succeeded
     - reply
-    - {commit: 21, messages: 22}
+    - {commit: 22, messages: 23}
   - [node_started, next]
   - - pool_commit
     - next
     - closed: []
-      events: [17]
+      events: [18]
       inbox: [messages, queued]
   - - node_succeeded
     - next
-    - {commit: 25}
+    - {commit: 26}
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -183,7 +191,7 @@ expect:
         reply: noted
   - - node_succeeded
     - __end__
-    - {commit: 28}
+    - {commit: 29}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -215,17 +223,17 @@ expect:
   - - NodeStarted
     - {node_id: reply}
   - - ModelCallStarted
-    - {node_id: reply, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: reply, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - InboxSent
-    - {inbox: messages, seq: 16}
+    - {inbox: messages, seq: 17}
   - - InboxSent
-    - {inbox: queued, seq: 17}
+    - {inbox: queued, seq: 18}
   - - ModelCallFinished
-    - {node_id: reply, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: reply, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallStarted
-    - {node_id: reply, n: 3, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: reply, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: reply, n: 3, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: reply, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - {node_id: reply, output: noted, interrupted: false}
   - - NodeStarted

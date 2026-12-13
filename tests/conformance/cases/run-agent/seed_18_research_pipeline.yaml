@@ -154,31 +154,24 @@ expect:
           fundamentals:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           news:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           social:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           synth:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           pro_note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           con_note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
           neutral_note:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -187,34 +180,39 @@ expect:
     - [pool_commit, __start__, {value: {topic: rates, as_of: "2026-01-01"}}]
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, fundamentals]
-    - [node_step, fundamentals, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Rate fundamentals are stable., type: text}], role: assistant}, purpose: chat, request_sha256: 4f5e74aec7562acfb3d7ffa3e967d621153ba6d089442c61acd4ef9187db4322, response_id: null, usage: null}}]
+    - [node_step, fundamentals, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, fundamentals, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Rate fundamentals are stable., type: text}], role: assistant}, purpose: chat, request_sha256: 4f5e74aec7562acfb3d7ffa3e967d621153ba6d089442c61acd4ef9187db4322, response_id: null, usage: null}}]
     - [pool_commit, fundamentals, {value: Rate fundamentals are stable.}]
-    - [pool_commit, fundamentals, {key: fundamentals.new_messages, steps: [9]}]
-    - [node_succeeded, fundamentals, {commit: 10, messages: 11}]
+    - [pool_commit, fundamentals, {key: fundamentals.new_messages, steps: [10]}]
+    - [node_succeeded, fundamentals, {commit: 11, messages: 12}]
     - [node_started, news]
-    - [node_step, news, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'The central bank held rates [1].', type: text}], role: assistant}, purpose: chat, request_sha256: ac266ce43512085a2794bb915054a4c5fe20f45c221329122729f9c96cc8b884, response_id: null, usage: null}}]
+    - [node_step, news, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, news, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'The central bank held rates [1].', type: text}], role: assistant}, purpose: chat, request_sha256: ac266ce43512085a2794bb915054a4c5fe20f45c221329122729f9c96cc8b884, response_id: null, usage: null}}]
     - [pool_commit, news, {value: "The central bank held rates [1]."}]
-    - [pool_commit, news, {key: news.new_messages, steps: [14]}]
-    - [node_succeeded, news, {commit: 15, messages: 16}]
+    - [pool_commit, news, {key: news.new_messages, steps: [16]}]
+    - [node_succeeded, news, {commit: 17, messages: 18}]
     - [node_started, social]
-    - [node_step, social, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Sentiment on rates is mixed., type: text}], role: assistant}, purpose: chat, request_sha256: 08d9643130af46ac6e429c3182486a6020992a903d0d63b22770e2df2484c676, response_id: null, usage: null}}]
+    - [node_step, social, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, social, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Sentiment on rates is mixed., type: text}], role: assistant}, purpose: chat, request_sha256: 08d9643130af46ac6e429c3182486a6020992a903d0d63b22770e2df2484c676, response_id: null, usage: null}}]
     - [pool_commit, social, {value: Sentiment on rates is mixed.}]
-    - [pool_commit, social, {key: social.new_messages, steps: [19]}]
-    - [node_succeeded, social, {commit: 20, messages: 21}]
+    - [pool_commit, social, {key: social.new_messages, steps: [22]}]
+    - [node_succeeded, social, {commit: 23, messages: 24}]
     - [node_started, synth]
-    - [node_step, synth, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"stance": "positive", "claim": "Rates look stable.", "confidence": 0.7}', type: text}], role: assistant}, purpose: structured_native, request_sha256: f0bf84ec1e819085e2b727bd9d830ca1824467952a131e5416d4c06137f96357, response_id: null, usage: null}}]
+    - [node_step, synth, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, synth, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: '{"stance": "positive", "claim": "Rates look stable.", "confidence": 0.7}', type: text}], role: assistant}, purpose: structured_native, request_sha256: f0bf84ec1e819085e2b727bd9d830ca1824467952a131e5416d4c06137f96357, response_id: null, usage: null}}]
     - [pool_commit, synth, {value: {stance: positive, claim: Rates look stable., confidence: 0.7}}]
-    - [pool_commit, synth, {key: synth.new_messages, steps: [24]}]
-    - [node_succeeded, synth, {commit: 25, messages: 26}]
+    - [pool_commit, synth, {key: synth.new_messages, steps: [28]}]
+    - [node_succeeded, synth, {commit: 29, messages: 30}]
     - [node_started, route]
     - [node_routed, route, {handle: pro_note}]
     - [node_started, pro_note]
-    - [node_step, pro_note, {n: 1, step: {finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Rates look stable for now., type: text}], role: assistant}, purpose: chat, request_sha256: 4ddf8e346a50e13cffa9b38deaf5a4e8798af852b847ffb3f87fda67e81ff93d, response_id: null, usage: null}}]
+    - [node_step, pro_note, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
+    - [node_step, pro_note, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Rates look stable for now., type: text}], role: assistant}, purpose: chat, request_sha256: 4ddf8e346a50e13cffa9b38deaf5a4e8798af852b847ffb3f87fda67e81ff93d, response_id: null, usage: null}}]
     - [pool_commit, pro_note, {value: Rates look stable for now.}]
-    - [pool_commit, pro_note, {key: pro_note.new_messages, steps: [31]}]
-    - [node_succeeded, pro_note, {commit: 32, messages: 33}]
+    - [pool_commit, pro_note, {key: pro_note.new_messages, steps: [36]}]
+    - [node_succeeded, pro_note, {commit: 37, messages: 38}]
     - [node_started, __end__]
     - - pool_commit
       - __end__
       - value: {stance: positive, confidence: 0.7, note: Rates look stable for now.}
-    - [node_succeeded, __end__, {commit: 36}]
+    - [node_succeeded, __end__, {commit: 41}]

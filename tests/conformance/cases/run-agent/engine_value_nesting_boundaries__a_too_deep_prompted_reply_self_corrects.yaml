@@ -46,10 +46,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         agent:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: m
           provider: vllm
           structured_output: prompt
@@ -79,6 +75,13 @@ expect:
     - agent
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: m, provider: vllm, structured_output: prompt}
+        layered_llm_config: null
+  - - node_step
+    - agent
+    - n: 2
+      step:
         finish: null
         kind: model_call
         model: m
@@ -91,10 +94,12 @@ expect:
         request_sha256: 7bf43a834834c603167650ddde21875a760198f43b005f55a07f1d36549be062
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - agent
-    - n: 2
+    - n: 3
       step:
+        connection: null
         finish: null
         kind: model_call
         model: m
@@ -113,10 +118,10 @@ expect:
         k: 1
   - - pool_commit
     - agent
-    - {key: agent.new_messages, steps: [10]}
+    - {key: agent.new_messages, steps: [11]}
   - - node_succeeded
     - agent
-    - {commit: 11, messages: 12}
+    - {commit: 12, messages: 13}
   - [node_started, __end__]
   - - pool_commit
     - __end__
@@ -124,7 +129,7 @@ expect:
         k: 1
   - - node_succeeded
     - __end__
-    - {commit: 15}
+    - {commit: 16}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -137,21 +142,13 @@ expect:
   - - NodeStarted
     - node_id: agent
   - - ModelCallStarted
-    - model: m
-      node_id: agent
-      provider: vllm
-      purpose: structured_fallback
-      n: 1
+    - {model: m, node_id: agent, provider: vllm, purpose: structured_fallback, n: 2}
   - - ModelCallFinished
-    - model: m
-      node_id: agent
-      provider: vllm
-      purpose: structured_fallback
-      n: 1
+    - {model: m, node_id: agent, provider: vllm, purpose: structured_fallback, n: 2}
   - - ModelCallStarted
-    - {model: m, node_id: agent, provider: vllm, purpose: structured_fallback, n: 2}
+    - {model: m, n: 3, node_id: agent, provider: vllm, purpose: structured_fallback}
   - - ModelCallFinished
-    - {model: m, node_id: agent, provider: vllm, purpose: structured_fallback, n: 2}
+    - {model: m, n: 3, node_id: agent, provider: vllm, purpose: structured_fallback}
   - - NodeSucceeded
     - node_id: agent
       output:

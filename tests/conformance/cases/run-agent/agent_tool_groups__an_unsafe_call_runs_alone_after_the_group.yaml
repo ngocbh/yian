@@ -146,10 +146,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         writer:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-test
           provider: anthropic
       num_workers: 0
@@ -177,45 +173,34 @@ expect:
     - writer
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: claude-test
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {topic: a}
-            id: call-a
-            name: lookup
-            type: tool_call
-          - arguments: {topic: b}
-            id: call-b
-            name: lookup
-            type: tool_call
-          - arguments: {topic: c}
-            id: call-c
-            name: save
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: 1eefb4c12a64b7f25665183054e9e3d32bd28626a3c8106306e7afb9d60768bf
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
   - - node_step
     - writer
     - n: 2
-      step: {call_id: call-a, is_error: false, kind: tool_result, output: found:a}
+      step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {topic: a}, id: call-a, name: lookup, type: tool_call}, {arguments: {topic: b}, id: call-b, name: lookup, type: tool_call}, {arguments: {topic: c}, id: call-c, name: save, type: tool_call}], role: assistant}, connection: null, finish: null, model: claude-test, purpose: chat, request_sha256: 1eefb4c12a64b7f25665183054e9e3d32bd28626a3c8106306e7afb9d60768bf, response_id: null, usage: null}
   - - node_step
     - writer
     - n: 3
-      step: {call_id: call-b, is_error: false, kind: tool_result, output: found:b}
+      step: {call_id: call-a, is_error: false, kind: tool_result, output: found:a}
   - - node_step
     - writer
     - n: 4
-      step: {call_id: call-c, is_error: false, kind: tool_result, output: saved:c}
+      step: {call_id: call-b, is_error: false, kind: tool_result, output: found:b}
   - - node_step
     - writer
     - n: 5
       step:
+        kind: tool_result
+        output: saved:c
+        call_id: call-c
+        is_error: false
+  - - node_step
+    - writer
+    - n: 6
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -233,17 +218,17 @@ expect:
     - value: all done
   - - pool_commit
     - writer
-    - {key: writer.new_messages, steps: [9, 10, 11, 12, 13]}
+    - {key: writer.new_messages, steps: [10, 11, 12, 13, 14]}
   - - node_succeeded
     - writer
-    - {commit: 14, messages: 15}
+    - {commit: 15, messages: 16}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: all done
   - - node_succeeded
     - __end__
-    - {commit: 18}
+    - {commit: 19}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -259,13 +244,13 @@ expect:
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - ModelCallFinished
     - model: claude-test
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         topic: a
@@ -273,7 +258,7 @@ expect:
       name: lookup
       node_id: writer
       tool_call_id: call-a
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         topic: b
@@ -281,21 +266,21 @@ expect:
       name: lookup
       node_id: writer
       tool_call_id: call-b
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 0
       name: lookup
       node_id: writer
       result: found:a
       tool_call_id: call-a
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 1
       name: lookup
       node_id: writer
       result: found:b
       tool_call_id: call-b
-      n: 1
+      n: 2
   - - ToolCallStarted
     - arguments:
         topic: c
@@ -303,26 +288,26 @@ expect:
       name: save
       node_id: writer
       tool_call_id: call-c
-      n: 1
+      n: 2
   - - ToolCallFinished
     - call_index: 2
       name: save
       node_id: writer
       result: saved:c
       tool_call_id: call-c
-      n: 1
+      n: 2
   - - ModelCallStarted
     - model: claude-test
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 5
+      n: 6
   - - ModelCallFinished
     - model: claude-test
       node_id: writer
       provider: anthropic
       purpose: chat
-      n: 5
+      n: 6
   - - NodeSucceeded
     - node_id: writer
       output: all done
@@ -340,35 +325,35 @@ expect:
     final: true
     key: text
     node_id: writer
-    n: 1
+    n: 2
     index: 0
   - chunk: all done
     final: false
     key: text
     node_id: writer
-    n: 5
+    n: 6
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: writer
-    n: 5
+    n: 6
     index: 1
   tool_calls:
     lookup:
     - args:
         topic: a
       attempt: 1
-      call_id: r1/writer/1/0
+      call_id: r1/writer/2/0
       node: writer
     - args:
         topic: b
       attempt: 1
-      call_id: r1/writer/1/1
+      call_id: r1/writer/2/1
       node: writer
     save:
     - args:
         topic: c
       attempt: 1
-      call_id: r1/writer/1/2
+      call_id: r1/writer/2/2
       node: writer

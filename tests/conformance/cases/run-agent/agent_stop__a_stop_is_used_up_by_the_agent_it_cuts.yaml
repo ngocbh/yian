@@ -62,11 +62,9 @@ expect:
         chat:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
         then:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -93,28 +91,20 @@ expect:
     - chat
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: gpt-5.5
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {}
-            id: call-1
-            name: hold
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: 82af3e1ffff8398e2ec93f071ee96275a4d39e2b823bc47c880a7473a66c1e2f
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
   - - node_step
     - chat
     - n: 2
-      step: {call_id: r1/chat/1/0, index: 0, kind: pending, reply: 1, tool: hold, tool_call_id: call-1}
+      step: {kind: model_call, connection: null, finish: null, model: gpt-5.5, output: {format: yian.message.v1, parts: [{arguments: {}, id: call-1, name: hold, type: tool_call}], role: assistant}, purpose: chat, request_sha256: 82af3e1ffff8398e2ec93f071ee96275a4d39e2b823bc47c880a7473a66c1e2f, response_id: null, usage: null}
+  - - node_step
+    - chat
+    - n: 3
+      step: {call_id: r1/chat/2/0, index: 0, kind: pending, reply: 2, tool: hold, tool_call_id: call-1}
   - - node_waiting
     - chat
-    - call_ids: [r1/chat/1/0]
+    - call_ids: [r1/chat/2/0]
       steer_inbox: notes
   - - run_waiting
     - null
@@ -126,25 +116,37 @@ expect:
   - [node_woken, chat]
   - - node_step
     - chat
-    - n: 3
-      step: {call_id: call-1, closed: interrupted, is_error: true, kind: tool_result, output: The user interrupted this tool call; its outcome is unknown. Check its effect before retrying.}
+    - n: 4
+      step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}
   - - node_step
     - chat
-    - n: 4
-      step: {by: 13, kind: interrupted}
+    - n: 5
+      step: {kind: tool_result, call_id: call-1, closed: interrupted, is_error: true, output: The user interrupted this tool call; its outcome is unknown. Check its effect before retrying.}
+  - - node_step
+    - chat
+    - n: 6
+      step: {by: 14, kind: interrupted}
   - [pool_commit, chat]
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [9, 15, 16]
+      steps: [10, 17, 18]
   - - node_succeeded
     - chat
-    - {commit: 17, messages: 18}
+    - {commit: 19, messages: 20}
   - [node_started, then]
   - - node_step
     - then
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - then
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -163,17 +165,17 @@ expect:
   - - pool_commit
     - then
     - key: then.new_messages
-      steps: [21]
+      steps: [24]
   - - node_succeeded
     - then
-    - {commit: 22, messages: 23}
+    - {commit: 25, messages: 26}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: went on}
   - - node_succeeded
     - __end__
-    - {commit: 26}
+    - {commit: 29}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -186,19 +188,19 @@ expect:
   - - NodeStarted
     - {node_id: chat}
   - - ModelCallStarted
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: chat, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ToolCallStarted
     - node_id: chat
-      n: 1
+      n: 2
       call_index: 0
       tool_call_id: call-1
       name: hold
       arguments: {}
   - - NodeWaiting
     - node_id: chat
-      call_ids: [r1/chat/1/0]
+      call_ids: [r1/chat/2/0]
   - - RunWaiting
     - node_ids: [chat]
   - - NodeWoken
@@ -209,9 +211,9 @@ expect:
   - - NodeStarted
     - {node_id: then}
   - - ModelCallStarted
-    - {node_id: then, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: then, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: then, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: then, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - {node_id: then, output: went on, interrupted: false}
   - - NodeStarted
@@ -221,6 +223,6 @@ expect:
   - - RunSucceeded
     - {output: went on}
   stream:
-  - {node_id: chat, key: text, chunk: '', final: true, n: 1, index: 0}
-  - {node_id: then, key: text, chunk: went on, final: false, n: 1, index: 0}
-  - {node_id: then, key: text, chunk: '', final: true, n: 1, index: 1}
+  - {node_id: chat, key: text, chunk: '', final: true, n: 2, index: 0}
+  - {node_id: then, key: text, chunk: went on, final: false, n: 2, index: 0}
+  - {node_id: then, key: text, chunk: '', final: true, n: 2, index: 1}

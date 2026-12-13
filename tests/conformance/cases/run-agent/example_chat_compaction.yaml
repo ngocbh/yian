@@ -246,7 +246,7 @@ expect:
         - role: assistant
           parts: [{type: text, text: "Reply 5: rrrrrrrrrrrrrrrrrrrrr"}]
   trace:
-    - [run_started, null, {effective_llm_by_static_path: {chat/answered/reply: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: environment, endpoint: https://api.openai.com/v1}}, chat/compacted/folded/summarize: {model: gpt-5.5, provider: openai, _connection: {method: api_key, source: environment, endpoint: https://api.openai.com/v1}}}, num_workers: 0}]
+    - [run_started, null, {effective_llm_by_static_path: {chat/answered/reply: {model: gpt-5.5, provider: openai}, chat/compacted/folded/summarize: {model: gpt-5.5, provider: openai}}, num_workers: 0}]
     - - pool_commit
       - __start__
       - {key: system.now}
@@ -345,47 +345,39 @@ expect:
       - chat#0/answered/reply
       - n: 1
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: 'Reply 1: rrrrrrrrrrrrrrrrrrrrr', type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: 94cb880a8dd456ceff883ff41b92f8f3b18e7d2bba8803f5c4c9d7bca9abf552
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, chat#0/answered/reply, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Reply 1: rrrrrrrrrrrrrrrrrrrrr', type: text}], role: assistant}, purpose: chat, request_sha256: 94cb880a8dd456ceff883ff41b92f8f3b18e7d2bba8803f5c4c9d7bca9abf552, response_id: null, usage: null}}]
     - - pool_commit
       - chat#0/answered/reply
       - {value: 'Reply 1: rrrrrrrrrrrrrrrrrrrrr'}
     - - pool_commit
       - chat#0/answered/reply
       - key: chat#0/answered/reply.new_messages
-        steps: [38]
+        steps: [39]
     - - node_succeeded
       - chat#0/answered/reply
-      - {commit: 39, messages: 40}
+      - {commit: 40, messages: 41}
     - [node_started, chat#0/answered/__end__]
     - - pool_commit
       - chat#0/answered/__end__
-      - from: {chat#0/answered/__start__: 33, chat#0/answered/reply.new_messages: 40}
+      - from: {chat#0/answered/__start__: 33, chat#0/answered/reply.new_messages: 41}
         key: chat#0/answered
     - - node_succeeded
       - chat#0/answered/__end__
-      - {commit: 43}
+      - {commit: 44}
     - [node_started, chat#0/__end__]
     - - pool_commit
       - chat#0/__end__
-      - from: {chat#0/answered: 43, chat#0/compacted: 23, chat#0/heard: 28}
+      - from: {chat#0/answered: 44, chat#0/compacted: 23, chat#0/heard: 28}
     - - node_succeeded
       - chat#0/__end__
-      - {commit: 46}
+      - {commit: 47}
     - [node_started, chat~1]
     - - pool_commit
       - chat~1
-      - from: {chat#0/__end__: 46}
+      - from: {chat#0/__end__: 47}
         key: chat#1/__start__
     - - node_expanded
       - chat~1
@@ -393,11 +385,11 @@ expect:
     - [node_started, chat#1/__start__]
     - - node_succeeded
       - chat#1/__start__
-      - {commit: 49}
+      - {commit: 50}
     - [node_started, chat#1/compacted]
     - - pool_commit
       - chat#1/compacted
-      - from: {chat#1/__start__: 49}
+      - from: {chat#1/__start__: 50}
         key: chat#1/compacted/__start__
     - - node_expanded
       - chat#1/compacted
@@ -411,7 +403,7 @@ expect:
     - [node_started, chat#1/compacted/__start__]
     - - node_succeeded
       - chat#1/compacted/__start__
-      - {commit: 54}
+      - {commit: 55}
     - [node_started, chat#1/compacted/over]
     - - node_routed
       - chat#1/compacted/over
@@ -419,11 +411,11 @@ expect:
     - [node_started, chat#1/compacted/__end__]
     - - pool_commit
       - chat#1/compacted/__end__
-      - from: {chat#1/compacted/__start__: 54}
+      - from: {chat#1/compacted/__start__: 55}
         key: chat#1/compacted
     - - node_succeeded
       - chat#1/compacted/__end__
-      - {commit: 63}
+      - {commit: 64}
     - - run_waiting
       - null
       - node_ids: [chat#1/heard]
@@ -434,11 +426,11 @@ expect:
     - - pool_commit
       - chat#1/heard
       - closed: false
-        events: [66]
+        events: [67]
         inbox: owner_messages
     - - node_succeeded
       - chat#1/heard
-      - {commit: 68}
+      - {commit: 69}
     - [node_started, chat#1/route]
     - - node_routed
       - chat#1/route
@@ -446,7 +438,7 @@ expect:
     - [node_started, chat#1/answered]
     - - pool_commit
       - chat#1/answered
-      - from: {chat#1/compacted: 63, chat#1/heard: 68, chat#1/__start__: 49}
+      - from: {chat#1/compacted: 64, chat#1/heard: 69, chat#1/__start__: 50}
         key: chat#1/answered/__start__
     - - node_expanded
       - chat#1/answered
@@ -454,53 +446,45 @@ expect:
     - [node_started, chat#1/answered/__start__]
     - - node_succeeded
       - chat#1/answered/__start__
-      - {commit: 73}
+      - {commit: 74}
     - [node_started, chat#1/answered/reply]
     - - node_step
       - chat#1/answered/reply
       - n: 1
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: 'Reply 2: rrrrrrrrrrrrrrrrrrrrr', type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: b8f8956d95db1fdff84905e4380f7a87d9949614f31b08cfd5599da505845e4d
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, chat#1/answered/reply, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Reply 2: rrrrrrrrrrrrrrrrrrrrr', type: text}], role: assistant}, purpose: chat, request_sha256: b8f8956d95db1fdff84905e4380f7a87d9949614f31b08cfd5599da505845e4d, response_id: null, usage: null}}]
     - - pool_commit
       - chat#1/answered/reply
       - {value: 'Reply 2: rrrrrrrrrrrrrrrrrrrrr'}
     - - pool_commit
       - chat#1/answered/reply
       - key: chat#1/answered/reply.new_messages
-        steps: [78]
+        steps: [80]
     - - node_succeeded
       - chat#1/answered/reply
-      - {commit: 79, messages: 80}
+      - {commit: 81, messages: 82}
     - [node_started, chat#1/answered/__end__]
     - - pool_commit
       - chat#1/answered/__end__
-      - from: {chat#1/answered/__start__: 73, chat#1/answered/reply.new_messages: 80}
+      - from: {chat#1/answered/__start__: 74, chat#1/answered/reply.new_messages: 82}
         key: chat#1/answered
     - - node_succeeded
       - chat#1/answered/__end__
-      - {commit: 83}
+      - {commit: 85}
     - [node_started, chat#1/__end__]
     - - pool_commit
       - chat#1/__end__
-      - from: {chat#1/answered: 83, chat#1/compacted: 63, chat#1/heard: 68}
+      - from: {chat#1/answered: 85, chat#1/compacted: 64, chat#1/heard: 69}
     - - node_succeeded
       - chat#1/__end__
-      - {commit: 86}
+      - {commit: 88}
     - [node_started, chat~2]
     - - pool_commit
       - chat~2
-      - from: {chat#1/__end__: 86}
+      - from: {chat#1/__end__: 88}
         key: chat#2/__start__
     - - node_expanded
       - chat~2
@@ -508,11 +492,11 @@ expect:
     - [node_started, chat#2/__start__]
     - - node_succeeded
       - chat#2/__start__
-      - {commit: 89}
+      - {commit: 91}
     - [node_started, chat#2/compacted]
     - - pool_commit
       - chat#2/compacted
-      - from: {chat#2/__start__: 89}
+      - from: {chat#2/__start__: 91}
         key: chat#2/compacted/__start__
     - - node_expanded
       - chat#2/compacted
@@ -526,7 +510,7 @@ expect:
     - [node_started, chat#2/compacted/__start__]
     - - node_succeeded
       - chat#2/compacted/__start__
-      - {commit: 94}
+      - {commit: 96}
     - [node_started, chat#2/compacted/over]
     - - node_routed
       - chat#2/compacted/over
@@ -534,11 +518,11 @@ expect:
     - [node_started, chat#2/compacted/__end__]
     - - pool_commit
       - chat#2/compacted/__end__
-      - from: {chat#2/compacted/__start__: 94}
+      - from: {chat#2/compacted/__start__: 96}
         key: chat#2/compacted
     - - node_succeeded
       - chat#2/compacted/__end__
-      - {commit: 103}
+      - {commit: 105}
     - - run_waiting
       - null
       - node_ids: [chat#2/heard]
@@ -549,11 +533,11 @@ expect:
     - - pool_commit
       - chat#2/heard
       - closed: false
-        events: [106]
+        events: [108]
         inbox: owner_messages
     - - node_succeeded
       - chat#2/heard
-      - {commit: 108}
+      - {commit: 110}
     - [node_started, chat#2/route]
     - - node_routed
       - chat#2/route
@@ -561,7 +545,7 @@ expect:
     - [node_started, chat#2/answered]
     - - pool_commit
       - chat#2/answered
-      - from: {chat#2/compacted: 103, chat#2/heard: 108, chat#2/__start__: 89}
+      - from: {chat#2/compacted: 105, chat#2/heard: 110, chat#2/__start__: 91}
         key: chat#2/answered/__start__
     - - node_expanded
       - chat#2/answered
@@ -569,53 +553,45 @@ expect:
     - [node_started, chat#2/answered/__start__]
     - - node_succeeded
       - chat#2/answered/__start__
-      - {commit: 113}
+      - {commit: 115}
     - [node_started, chat#2/answered/reply]
     - - node_step
       - chat#2/answered/reply
       - n: 1
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: 'Reply 3: rrrrrrrrrrrrrrrrrrrrr', type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: d13c1aef1efd2891b24b79f7b3199c3813cdbf53cd0bd8c1d156c4e1d2055724
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, chat#2/answered/reply, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Reply 3: rrrrrrrrrrrrrrrrrrrrr', type: text}], role: assistant}, purpose: chat, request_sha256: d13c1aef1efd2891b24b79f7b3199c3813cdbf53cd0bd8c1d156c4e1d2055724, response_id: null, usage: null}}]
     - - pool_commit
       - chat#2/answered/reply
       - {value: 'Reply 3: rrrrrrrrrrrrrrrrrrrrr'}
     - - pool_commit
       - chat#2/answered/reply
       - key: chat#2/answered/reply.new_messages
-        steps: [118]
+        steps: [121]
     - - node_succeeded
       - chat#2/answered/reply
-      - {commit: 119, messages: 120}
+      - {commit: 122, messages: 123}
     - [node_started, chat#2/answered/__end__]
     - - pool_commit
       - chat#2/answered/__end__
-      - from: {chat#2/answered/__start__: 113, chat#2/answered/reply.new_messages: 120}
+      - from: {chat#2/answered/__start__: 115, chat#2/answered/reply.new_messages: 123}
         key: chat#2/answered
     - - node_succeeded
       - chat#2/answered/__end__
-      - {commit: 123}
+      - {commit: 126}
     - [node_started, chat#2/__end__]
     - - pool_commit
       - chat#2/__end__
-      - from: {chat#2/answered: 123, chat#2/compacted: 103, chat#2/heard: 108}
+      - from: {chat#2/answered: 126, chat#2/compacted: 105, chat#2/heard: 110}
     - - node_succeeded
       - chat#2/__end__
-      - {commit: 126}
+      - {commit: 129}
     - [node_started, chat~3]
     - - pool_commit
       - chat~3
-      - from: {chat#2/__end__: 126}
+      - from: {chat#2/__end__: 129}
         key: chat#3/__start__
     - - node_expanded
       - chat~3
@@ -623,11 +599,11 @@ expect:
     - [node_started, chat#3/__start__]
     - - node_succeeded
       - chat#3/__start__
-      - {commit: 129}
+      - {commit: 132}
     - [node_started, chat#3/compacted]
     - - pool_commit
       - chat#3/compacted
-      - from: {chat#3/__start__: 129}
+      - from: {chat#3/__start__: 132}
         key: chat#3/compacted/__start__
     - - node_expanded
       - chat#3/compacted
@@ -641,7 +617,7 @@ expect:
     - [node_started, chat#3/compacted/__start__]
     - - node_succeeded
       - chat#3/compacted/__start__
-      - {commit: 134}
+      - {commit: 137}
     - [node_started, chat#3/compacted/over]
     - - node_routed
       - chat#3/compacted/over
@@ -649,11 +625,11 @@ expect:
     - [node_started, chat#3/compacted/__end__]
     - - pool_commit
       - chat#3/compacted/__end__
-      - from: {chat#3/compacted/__start__: 134}
+      - from: {chat#3/compacted/__start__: 137}
         key: chat#3/compacted
     - - node_succeeded
       - chat#3/compacted/__end__
-      - {commit: 143}
+      - {commit: 146}
     - - run_waiting
       - null
       - node_ids: [chat#3/heard]
@@ -664,11 +640,11 @@ expect:
     - - pool_commit
       - chat#3/heard
       - closed: false
-        events: [146]
+        events: [149]
         inbox: owner_messages
     - - node_succeeded
       - chat#3/heard
-      - {commit: 148}
+      - {commit: 151}
     - [node_started, chat#3/route]
     - - node_routed
       - chat#3/route
@@ -676,7 +652,7 @@ expect:
     - [node_started, chat#3/answered]
     - - pool_commit
       - chat#3/answered
-      - from: {chat#3/compacted: 143, chat#3/heard: 148, chat#3/__start__: 129}
+      - from: {chat#3/compacted: 146, chat#3/heard: 151, chat#3/__start__: 132}
         key: chat#3/answered/__start__
     - - node_expanded
       - chat#3/answered
@@ -684,53 +660,45 @@ expect:
     - [node_started, chat#3/answered/__start__]
     - - node_succeeded
       - chat#3/answered/__start__
-      - {commit: 153}
+      - {commit: 156}
     - [node_started, chat#3/answered/reply]
     - - node_step
       - chat#3/answered/reply
       - n: 1
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: 'Reply 4: rrrrrrrrrrrrrrrrrrrrr', type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: 880b28676913336390b88dc9fbad179c5892f012dcc86a3581948055e4379712
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, chat#3/answered/reply, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Reply 4: rrrrrrrrrrrrrrrrrrrrr', type: text}], role: assistant}, purpose: chat, request_sha256: 880b28676913336390b88dc9fbad179c5892f012dcc86a3581948055e4379712, response_id: null, usage: null}}]
     - - pool_commit
       - chat#3/answered/reply
       - {value: 'Reply 4: rrrrrrrrrrrrrrrrrrrrr'}
     - - pool_commit
       - chat#3/answered/reply
       - key: chat#3/answered/reply.new_messages
-        steps: [158]
+        steps: [162]
     - - node_succeeded
       - chat#3/answered/reply
-      - {commit: 159, messages: 160}
+      - {commit: 163, messages: 164}
     - [node_started, chat#3/answered/__end__]
     - - pool_commit
       - chat#3/answered/__end__
-      - from: {chat#3/answered/__start__: 153, chat#3/answered/reply.new_messages: 160}
+      - from: {chat#3/answered/__start__: 156, chat#3/answered/reply.new_messages: 164}
         key: chat#3/answered
     - - node_succeeded
       - chat#3/answered/__end__
-      - {commit: 163}
+      - {commit: 167}
     - [node_started, chat#3/__end__]
     - - pool_commit
       - chat#3/__end__
-      - from: {chat#3/answered: 163, chat#3/compacted: 143, chat#3/heard: 148}
+      - from: {chat#3/answered: 167, chat#3/compacted: 146, chat#3/heard: 151}
     - - node_succeeded
       - chat#3/__end__
-      - {commit: 166}
+      - {commit: 170}
     - [node_started, chat~4]
     - - pool_commit
       - chat~4
-      - from: {chat#3/__end__: 166}
+      - from: {chat#3/__end__: 170}
         key: chat#4/__start__
     - - node_expanded
       - chat~4
@@ -738,11 +706,11 @@ expect:
     - [node_started, chat#4/__start__]
     - - node_succeeded
       - chat#4/__start__
-      - {commit: 169}
+      - {commit: 173}
     - [node_started, chat#4/compacted]
     - - pool_commit
       - chat#4/compacted
-      - from: {chat#4/__start__: 169}
+      - from: {chat#4/__start__: 173}
         key: chat#4/compacted/__start__
     - - node_expanded
       - chat#4/compacted
@@ -756,7 +724,7 @@ expect:
     - [node_started, chat#4/compacted/__start__]
     - - node_succeeded
       - chat#4/compacted/__start__
-      - {commit: 174}
+      - {commit: 178}
     - [node_started, chat#4/compacted/over]
     - - node_routed
       - chat#4/compacted/over
@@ -764,11 +732,11 @@ expect:
     - [node_started, chat#4/compacted/__end__]
     - - pool_commit
       - chat#4/compacted/__end__
-      - from: {chat#4/compacted/__start__: 174}
+      - from: {chat#4/compacted/__start__: 178}
         key: chat#4/compacted
     - - node_succeeded
       - chat#4/compacted/__end__
-      - {commit: 183}
+      - {commit: 187}
     - - run_waiting
       - null
       - node_ids: [chat#4/heard]
@@ -779,11 +747,11 @@ expect:
     - - pool_commit
       - chat#4/heard
       - closed: false
-        events: [186]
+        events: [190]
         inbox: owner_messages
     - - node_succeeded
       - chat#4/heard
-      - {commit: 188}
+      - {commit: 192}
     - [node_started, chat#4/route]
     - - node_routed
       - chat#4/route
@@ -791,7 +759,7 @@ expect:
     - [node_started, chat#4/answered]
     - - pool_commit
       - chat#4/answered
-      - from: {chat#4/compacted: 183, chat#4/heard: 188, chat#4/__start__: 169}
+      - from: {chat#4/compacted: 187, chat#4/heard: 192, chat#4/__start__: 173}
         key: chat#4/answered/__start__
     - - node_expanded
       - chat#4/answered
@@ -799,53 +767,45 @@ expect:
     - [node_started, chat#4/answered/__start__]
     - - node_succeeded
       - chat#4/answered/__start__
-      - {commit: 193}
+      - {commit: 197}
     - [node_started, chat#4/answered/reply]
     - - node_step
       - chat#4/answered/reply
       - n: 1
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: 'Reply 5: rrrrrrrrrrrrrrrrrrrrr', type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: b5fb7024889dc015cb03a2f28b278dce8a701f3e5408ee9aa3e11b31411106ba
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, chat#4/answered/reply, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'Reply 5: rrrrrrrrrrrrrrrrrrrrr', type: text}], role: assistant}, purpose: chat, request_sha256: b5fb7024889dc015cb03a2f28b278dce8a701f3e5408ee9aa3e11b31411106ba, response_id: null, usage: null}}]
     - - pool_commit
       - chat#4/answered/reply
       - {value: 'Reply 5: rrrrrrrrrrrrrrrrrrrrr'}
     - - pool_commit
       - chat#4/answered/reply
       - key: chat#4/answered/reply.new_messages
-        steps: [198]
+        steps: [203]
     - - node_succeeded
       - chat#4/answered/reply
-      - {commit: 199, messages: 200}
+      - {commit: 204, messages: 205}
     - [node_started, chat#4/answered/__end__]
     - - pool_commit
       - chat#4/answered/__end__
-      - from: {chat#4/answered/__start__: 193, chat#4/answered/reply.new_messages: 200}
+      - from: {chat#4/answered/__start__: 197, chat#4/answered/reply.new_messages: 205}
         key: chat#4/answered
     - - node_succeeded
       - chat#4/answered/__end__
-      - {commit: 203}
+      - {commit: 208}
     - [node_started, chat#4/__end__]
     - - pool_commit
       - chat#4/__end__
-      - from: {chat#4/answered: 203, chat#4/compacted: 183, chat#4/heard: 188}
+      - from: {chat#4/answered: 208, chat#4/compacted: 187, chat#4/heard: 192}
     - - node_succeeded
       - chat#4/__end__
-      - {commit: 206}
+      - {commit: 211}
     - [node_started, chat~5]
     - - pool_commit
       - chat~5
-      - from: {chat#4/__end__: 206}
+      - from: {chat#4/__end__: 211}
         key: chat#5/__start__
     - - node_expanded
       - chat~5
@@ -853,11 +813,11 @@ expect:
     - [node_started, chat#5/__start__]
     - - node_succeeded
       - chat#5/__start__
-      - {commit: 209}
+      - {commit: 214}
     - [node_started, chat#5/compacted]
     - - pool_commit
       - chat#5/compacted
-      - from: {chat#5/__start__: 209}
+      - from: {chat#5/__start__: 214}
         key: chat#5/compacted/__start__
     - - node_expanded
       - chat#5/compacted
@@ -871,7 +831,7 @@ expect:
     - [node_started, chat#5/compacted/__start__]
     - - node_succeeded
       - chat#5/compacted/__start__
-      - {commit: 214}
+      - {commit: 219}
     - [node_started, chat#5/compacted/over]
     - - node_routed
       - chat#5/compacted/over
@@ -879,7 +839,7 @@ expect:
     - [node_started, chat#5/compacted/folded]
     - - pool_commit
       - chat#5/compacted/folded
-      - from: {chat#5/compacted/__start__: 214}
+      - from: {chat#5/compacted/__start__: 219}
         key: chat#5/compacted/folded/__start__
     - - node_expanded
       - chat#5/compacted/folded
@@ -887,50 +847,42 @@ expect:
     - [node_started, chat#5/compacted/folded/__start__]
     - - node_succeeded
       - chat#5/compacted/folded/__start__
-      - {commit: 223}
+      - {commit: 228}
     - [node_started, chat#5/compacted/folded/summarize]
     - - node_step
       - chat#5/compacted/folded/summarize
       - n: 1
         step:
-          finish: null
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts:
-              - {text: S, type: text}
-            role: assistant
-          purpose: chat
-          request_sha256: 06604d92efa827d352e957a9fb605362d69b19022aa15fd7de2c3623760684ef
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, chat#5/compacted/folded/summarize, {n: 2, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: S, type: text}], role: assistant}, purpose: chat, request_sha256: 06604d92efa827d352e957a9fb605362d69b19022aa15fd7de2c3623760684ef, response_id: null, usage: null}}]
     - - pool_commit
       - chat#5/compacted/folded/summarize
       - {value: S}
     - - pool_commit
       - chat#5/compacted/folded/summarize
       - key: chat#5/compacted/folded/summarize.new_messages
-        steps: [228]
+        steps: [234]
     - - node_succeeded
       - chat#5/compacted/folded/summarize
-      - {commit: 229, messages: 230}
+      - {commit: 235, messages: 236}
     - [node_started, chat#5/compacted/folded/__end__]
     - - pool_commit
       - chat#5/compacted/folded/__end__
-      - from: {chat#5/compacted/folded/__start__: 223, chat#5/compacted/folded/summarize: 229}
+      - from: {chat#5/compacted/folded/__start__: 228, chat#5/compacted/folded/summarize: 235}
         key: chat#5/compacted/folded
     - - node_succeeded
       - chat#5/compacted/folded/__end__
-      - {commit: 233}
+      - {commit: 239}
     - [node_started, chat#5/compacted/__end__]
     - - pool_commit
       - chat#5/compacted/__end__
-      - from: {chat#5/compacted/folded: 233}
+      - from: {chat#5/compacted/folded: 239}
         key: chat#5/compacted
     - - node_succeeded
       - chat#5/compacted/__end__
-      - {commit: 236}
+      - {commit: 242}
     - - run_waiting
       - null
       - node_ids: [chat#5/heard]
@@ -945,7 +897,7 @@ expect:
         inbox: owner_messages
     - - node_succeeded
       - chat#5/heard
-      - {commit: 241}
+      - {commit: 247}
     - [node_started, chat#5/route]
     - - node_routed
       - chat#5/route
@@ -953,18 +905,18 @@ expect:
     - [node_started, chat#5/__end__]
     - - pool_commit
       - chat#5/__end__
-      - from: {chat#5/compacted: 236, chat#5/heard: 241}
+      - from: {chat#5/compacted: 242, chat#5/heard: 247}
     - - node_succeeded
       - chat#5/__end__
-      - {commit: 246}
+      - {commit: 252}
     - [node_started, chat~6]
     - - pool_commit
       - chat~6
-      - from: {chat#5/__end__: 246}
+      - from: {chat#5/__end__: 252}
         key: chat
     - - node_succeeded
       - chat~6
-      - {commit: 249}
+      - {commit: 255}
     - [node_started, __end__]
     - - pool_commit
       - __end__
@@ -981,4 +933,4 @@ expect:
           summary: S
     - - node_succeeded
       - __end__
-      - {commit: 252}
+      - {commit: 258}

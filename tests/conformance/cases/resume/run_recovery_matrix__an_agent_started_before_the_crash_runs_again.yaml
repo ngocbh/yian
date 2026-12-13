@@ -1,5 +1,5 @@
 # An AGENT that started before the crash is retried on resume, and its model is called again.
-# Record 8 is effect's node_started: its first model call runs (the first reply), its result is refused.
+# Record 9 is effect's llm_config step: its first model call runs (the first reply), its result is refused.
 # Events left out: a resume also publishes NodeAttemptResumed for each
 # restarted node (decision 20); the trace still pins the resume.
 kind: resume
@@ -33,7 +33,7 @@ host:
           parts:
           - type: text
             text: again
-  crash_after_record: 8
+  crash_after_record: 9
 expect:
   output:
     status: succeeded
@@ -43,10 +43,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         effect:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: offline-test
           provider: openai
       num_workers: 0
@@ -70,6 +66,13 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, effect]
+  - - node_step
+    - effect
+    - n: 1
+      step:
+        effective_llm_config: {model: offline-test, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - run_resumed
     - null
     - num_workers: 0
@@ -77,8 +80,16 @@ expect:
   - [node_started, effect]
   - - node_step
     - effect
-    - n: 1
+    - n: 2
       step:
+        kind: llm_config
+        effective_llm_config: {model: offline-test, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - effect
+    - n: 3
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: offline-test
@@ -96,28 +107,28 @@ expect:
     - value: again
   - - pool_commit
     - effect
-    - {key: effect.new_messages, steps: [11]}
+    - {key: effect.new_messages, steps: [13]}
   - - node_succeeded
     - effect
-    - {commit: 12, messages: 13}
+    - {commit: 14, messages: 15}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: again
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 18}
   stream:
   - chunk: again
     final: false
     key: text
     node_id: effect
-    n: 1
+    n: 3
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: effect
-    n: 1
+    n: 3
     index: 1
 resume: {}

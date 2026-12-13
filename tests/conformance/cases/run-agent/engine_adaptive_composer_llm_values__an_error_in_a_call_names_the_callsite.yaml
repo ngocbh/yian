@@ -44,8 +44,7 @@ expect:
   - - run_started
     - null
     - call_time_llm:
-        agents:
-          sub/ask__compose: {}
+        sub/ask__compose: {}
       num_workers: 0
   - - pool_commit
     - __start__

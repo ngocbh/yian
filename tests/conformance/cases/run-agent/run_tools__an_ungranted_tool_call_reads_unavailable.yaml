@@ -92,7 +92,6 @@ expect:
         agent:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -118,29 +117,26 @@ expect:
     - agent
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: gpt-5.5
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {text: x}
-            id: call-1
-            name: shout
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: d3a6341473d5e7c672e605fbc57f782737f3dbd896ba6f07a1c850505c0d9ea2
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
   - - node_step
     - agent
     - n: 2
-      step: {call_id: call-1, is_error: true, kind: tool_result, output: 'Unavailable tool: shout'}
+      step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {text: x}, id: call-1, name: shout, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: d3a6341473d5e7c672e605fbc57f782737f3dbd896ba6f07a1c850505c0d9ea2, response_id: null, usage: null}
   - - node_step
     - agent
     - n: 3
       step:
+        kind: tool_result
+        output: 'Unavailable tool: shout'
+        call_id: call-1
+        is_error: true
+  - - node_step
+    - agent
+    - n: 4
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -159,17 +155,17 @@ expect:
   - - pool_commit
     - agent
     - key: agent.new_messages
-      steps: [9, 10, 11]
+      steps: [10, 11, 12]
   - - node_succeeded
     - agent
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 17}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -181,22 +177,22 @@ expect:
   - - NodeStarted
     - {node_id: agent}
   - - ModelCallStarted
-    - {node_id: agent, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: agent, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: agent, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: agent, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ToolCallStarted
     - node_id: agent
-      n: 1
+      n: 2
       call_index: 0
       tool_call_id: call-1
       name: shout
       arguments: {text: x}
   - - ToolCallFinished
-    - {node_id: agent, n: 1, call_index: 0, tool_call_id: call-1, name: shout, error: ReportedToolError}
+    - {node_id: agent, n: 2, call_index: 0, tool_call_id: call-1, name: shout, error: ReportedToolError}
   - - ModelCallStarted
-    - {node_id: agent, n: 3, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: agent, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: agent, n: 3, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: agent, n: 4, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - {node_id: agent, output: done, interrupted: false}
   - - NodeStarted
@@ -206,6 +202,6 @@ expect:
   - - RunSucceeded
     - {output: done}
   stream:
-  - {node_id: agent, key: text, chunk: '', final: true, n: 1, index: 0}
-  - {node_id: agent, key: text, chunk: done, final: false, n: 3, index: 0}
-  - {node_id: agent, key: text, chunk: '', final: true, n: 3, index: 1}
+  - {node_id: agent, key: text, chunk: '', final: true, n: 2, index: 0}
+  - {node_id: agent, key: text, chunk: done, final: false, n: 4, index: 0}
+  - {node_id: agent, key: text, chunk: '', final: true, n: 4, index: 1}

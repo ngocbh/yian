@@ -51,7 +51,6 @@ expect:
         work:
           model: gpt-5.5
           provider: openai
-          _connection: {method: api_key, source: missing, endpoint: https://api.openai.com/v1}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -104,6 +103,14 @@ expect:
     - work
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        layered_llm_config: null
+  - - node_step
+    - work
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: gpt-5.5
@@ -122,17 +129,17 @@ expect:
   - - pool_commit
     - work
     - key: work.new_messages
-      steps: [17]
+      steps: [18]
   - - node_succeeded
     - work
-    - {commit: 18, messages: 19}
+    - {commit: 19, messages: 20}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 22}
+    - {commit: 23}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -162,9 +169,9 @@ expect:
   - - NodeStarted
     - {node_id: work}
   - - ModelCallStarted
-    - {node_id: work, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: work, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - ModelCallFinished
-    - {node_id: work, n: 1, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: work, n: 2, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - {node_id: work, output: done, interrupted: false}
   - - NodeStarted
@@ -174,5 +181,5 @@ expect:
   - - RunSucceeded
     - {output: done}
   stream:
-  - {node_id: work, key: text, chunk: done, final: false, n: 1, index: 0}
-  - {node_id: work, key: text, chunk: '', final: true, n: 1, index: 1}
+  - {node_id: work, key: text, chunk: done, final: false, n: 2, index: 0}
+  - {node_id: work, key: text, chunk: '', final: true, n: 2, index: 1}

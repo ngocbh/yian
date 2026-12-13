@@ -55,10 +55,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         chat:
-          _connection:
-            endpoint: https://api.openai.com/v1
-            method: api_key
-            source: missing
           model: gpt-5.5
           provider: openai
       num_workers: 0
@@ -82,13 +78,20 @@ expect:
     - __start__
     - {commit: 6}
   - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config: {model: gpt-5.5, provider: openai}
+        kind: llm_config
+        layered_llm_config: null
   - - interrupted
     - null
     - inbox: notes
       nodes: [chat]
   - - node_step
     - chat
-    - n: 1
+    - n: 2
       step:
         finish: interrupted
         kind: model_call
@@ -102,24 +105,25 @@ expect:
         request_sha256: b7d9caa4b04860d9400ab6dbcf24314a6f33bc70850cb5d4333791714d0c2ca6
         response_id: null
         usage: null
+        connection: null
   - - node_step
     - chat
-    - n: 2
-      step: {by: 9, kind: interrupted}
+    - n: 3
+      step: {by: 10, kind: interrupted}
   - - pool_commit
     - chat
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [10, 11]}
+    - {key: chat.new_messages, steps: [11, 12]}
   - - node_succeeded
     - chat
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, __end__]
   - - pool_commit
     - __end__
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 17}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -135,7 +139,7 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - Interrupted
     - inbox: notes
       nodes: [chat]
@@ -145,7 +149,7 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 1
+      n: 2
   - - NodeSucceeded
     - node_id: chat
       interrupted: true
@@ -160,17 +164,17 @@ expect:
     final: false
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 0
   - chunk: ' big'
     final: false
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 1
   - chunk: ''
     final: true
     key: text
     node_id: chat
-    n: 1
+    n: 2
     index: 2

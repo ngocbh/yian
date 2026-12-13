@@ -47,7 +47,7 @@ expect:
   tool_calls:
     save:
     - args: {topic: a}
-      call_id: r1/writer/1/0
+      call_id: r1/writer/2/0
       attempt: 1
       node: writer
   trace:
@@ -57,7 +57,6 @@ expect:
         writer:
           model: claude-test
           provider: anthropic
-          _connection: {method: api_key, source: environment, endpoint: null}
       num_workers: 0
   - - pool_commit
     - __start__
@@ -83,29 +82,26 @@ expect:
     - writer
     - n: 1
       step:
-        finish: null
-        kind: model_call
-        model: claude-test
-        output:
-          format: yian.message.v1
-          parts:
-          - arguments: {topic: a}
-            id: c1
-            name: save
-            type: tool_call
-          role: assistant
-        purpose: chat
-        request_sha256: bf0473b589bfcd5e9978f2abf632a0d658ba810e929b6b93bb30e2cb4e3f1a9f
-        response_id: null
-        usage: null
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
   - - node_step
     - writer
     - n: 2
-      step: {call_id: c1, is_error: false, kind: tool_result, output: saved:a}
+      step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {topic: a}, id: c1, name: save, type: tool_call}], role: assistant}, connection: null, finish: null, model: claude-test, purpose: chat, request_sha256: bf0473b589bfcd5e9978f2abf632a0d658ba810e929b6b93bb30e2cb4e3f1a9f, response_id: null, usage: null}
   - - node_step
     - writer
     - n: 3
       step:
+        kind: tool_result
+        output: saved:a
+        call_id: c1
+        is_error: false
+  - - node_step
+    - writer
+    - n: 4
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
@@ -124,14 +120,14 @@ expect:
   - - pool_commit
     - writer
     - key: writer.new_messages
-      steps: [9, 10, 11]
+      steps: [10, 11, 12]
   - - node_succeeded
     - writer
-    - {commit: 12, messages: 13}
+    - {commit: 13, messages: 14}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: done}
   - - node_succeeded
     - __end__
-    - {commit: 16}
+    - {commit: 17}

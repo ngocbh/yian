@@ -48,10 +48,6 @@ expect:
     - null
     - effective_llm_by_static_path:
         tutor:
-          _connection:
-            endpoint: null
-            method: api_key
-            source: environment
           model: claude-test
           provider: anthropic
       num_workers: 0
@@ -84,14 +80,21 @@ expect:
     - tutor
     - n: 1
       step:
+        kind: llm_config
+        effective_llm_config: {model: claude-test, provider: anthropic}
+        layered_llm_config: null
+  - - node_step
+    - tutor
+    - n: 2
+      step:
+        connection: null
         finish: null
         kind: model_call
         model: claude-test
         output:
           format: yian.message.v1
           parts:
-          - text: "4"
-            type: text
+          - {text: '4', type: text}
           role: assistant
         purpose: chat
         request_sha256: 5637a3da26c473ae567ae6cb094de3573828ae106cf9b4f78d27e574ea8efb0a
@@ -104,11 +107,11 @@ expect:
     - tutor
     - key: tutor.new_messages
       steps:
-      - 9
+      - 10
   - - node_succeeded
     - tutor
-    - commit: 10
-      messages: 11
+    - commit: 11
+      messages: 12
   - - node_started
     - __end__
   - - pool_commit
@@ -116,4 +119,4 @@ expect:
     - value: "4"
   - - node_succeeded
     - __end__
-    - commit: 14
+    - commit: 15

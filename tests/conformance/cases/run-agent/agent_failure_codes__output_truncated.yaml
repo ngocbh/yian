@@ -38,7 +38,6 @@ expect:
           write:
             provider: openai
             model: gpt-5.5
-            _connection: {method: api_key, source: environment, endpoint: "https://api.openai.com/v1"}
     - [pool_commit, __start__, {key: system.now}]
     - [pool_commit, __start__, {key: system.run_id, value: r1}]
     - [pool_commit, __start__, {key: system.today}]
@@ -51,17 +50,10 @@ expect:
       - write
       - n: 1
         step:
-          finish: length
-          kind: model_call
-          model: gpt-5.5
-          output:
-            format: yian.message.v1
-            parts: [{text: "The three steps are: first, open the valve; second,", type: text}]
-            role: assistant
-          purpose: chat
-          request_sha256: 61d71014ca3090c0a6f8753602c207b5143734596ea410b26a367279a943b9f2
-          response_id: null
-          usage: null
+          kind: llm_config
+          effective_llm_config: {model: gpt-5.5, provider: openai}
+          layered_llm_config: null
+    - [node_step, write, {n: 2, step: {connection: null, finish: length, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: 'The three steps are: first, open the valve; second,', type: text}], role: assistant}, purpose: chat, request_sha256: 61d71014ca3090c0a6f8753602c207b5143734596ea410b26a367279a943b9f2, response_id: null, usage: null}}]
     - - node_failed
       - write
       - failure:

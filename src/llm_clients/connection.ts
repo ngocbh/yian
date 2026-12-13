@@ -74,6 +74,7 @@ import {
 import {
   checkRequestedName,
   holdsKey,
+  isRequestedName,
   keyNameError,
   renameText,
   validateHeaderName,
@@ -296,17 +297,6 @@ export function connectionForm(value: unknown): Connection {
   return value as unknown as Connection;
 }
 
-/** Whether `name` is one a run can request (`checkRequestedName`). */
-export function isRequestedName(name: unknown): name is string {
-  try {
-    checkRequestedName(name);
-    return true;
-  } catch (error) {
-    if (error instanceof RangeError) return false;
-    throw error;
-  }
-}
-
 /**
  * Check a recorded connection's form (`connectionForm`), and that its calls may go where it says: its
  * provider is supported, its endpoint can carry its secret, and each id or header name can be sent.
@@ -500,6 +490,7 @@ export function bindConnection(
     new ConnectionFault({
       code,
       connection: name,
+      standsFor: bound?.name,
       provider: bound?.provider ?? provider,
       recordedId: bound?.id ?? null,
       currentId,
@@ -511,7 +502,7 @@ export function bindConnection(
     // Its variables are set, but refused.
     let refused: string | null = null;
     try {
-      now = view.byName(name);
+      now = view.byName(bound?.name ?? name);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       refused = error.message;
@@ -681,7 +672,7 @@ export async function connectionCredentials(
   const { name = connection.name, env = processEnv, refresh, signal, scheduler } = options;
   const { id, provider } = connection;
   const fault = (code: ConnectionFaultCode, currentId: string | null = null, message?: string) =>
-    new ConnectionFault({ code, connection: name, provider, recordedId: id, currentId, message });
+    new ConnectionFault({ code, connection: name, standsFor: connection.name, provider, recordedId: id, currentId, message });
   if (connection.name.startsWith("env:")) {
     const { connections, refused } = envConnections(env);
     const current = connections.get(connection.name);
@@ -699,8 +690,7 @@ export async function connectionCredentials(
   let stored: StoredConnection;
   try {
     stored = await store.credentials(id, {
-      // An environment name that a rebind put on this saved connection is no name the store has.
-      name: name.startsWith("env:") ? connection.name : name,
+      name: connection.name,
       // Without `signal`: a request cut short may have replaced the saved token with one never seen.
       refresh:
         provider === "openai" ? (refresh ?? ((current) => new OpenAIAuth({ scheduler }).refresh(current))) : undefined,

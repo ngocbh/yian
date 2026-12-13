@@ -587,3 +587,45 @@ test("a run that was cancelled refuses a rebind, and its stop says nothing of it
   await refused(rig, options, { work: "work" }, "rebind.finished");
   expect(inspectRun(rig.log)).toMatchObject({ status: "cancelled", stop: null });
 });
+
+test.each([
+  ["a saved one", "work-2", "put back the login file that held it (a login added again is another connection)"],
+  ["a key variable", "env:OPENAI_API_KEY", "set OPENAI_API_KEY and its endpoint as they were"],
+])("a connection lost after a rebind, %s: the message names it too, and what puts it back", async (_, target, fix) => {
+  const { rig, options } = await answered([asking("a", "{connection: work}")], (at) => {
+    at.vars["OPENAI_API_KEY"] = "sk-env";
+    return at.save("work-2", "sk-b");
+  });
+  await crashAfter(rig.records().length + 1, () => advance({ ...options, rebind: { work: target } }));
+  expect(rig.rebound()).toHaveLength(1);
+  delete rig.vars["OPENAI_API_KEY"];
+  await rig.store.remove("work-2");
+  // `work` is still there, and isn't what is missing.
+  expect(await rejected(advance(options))).toMatchObject({
+    code: "provider.connection_missing",
+    connection: "work",
+    standsFor: target,
+    message:
+      `connection 'work', which stands for '${target}', is gone; ${fix}, or rebind it: advance({ rebind: { work: "<connection>" } })`,
+  });
+  if (target !== "work-2") return;
+  await rig.save("work-2", "sk-c");
+  expect(await rejected(advance(options))).toMatchObject({
+    code: "provider.connection_changed",
+    message: expect.stringContaining("connection 'work', which stands for 'work-2', changed since the run bound it; put back"),
+  });
+});
+
+test("a connection lost between a rebound start and its call is named as it is at a start", async () => {
+  const { rig, options, models } = await answered([asking("a", "{connection: work}")], (at) => at.save("work-2", "sk-b"));
+  const createModel: typeof models.createModel = async (config, given) => {
+    await rig.store.remove("work-2");
+    return models.createModel(config, given);
+  };
+  expect(await rejected(advance({ ...options, models: { ...models, createModel }, rebind: { work: "work-2" } }))).toMatchObject({
+    code: "provider.connection_missing",
+    connection: "work",
+    message: expect.stringContaining("connection 'work', which stands for 'work-2', is gone"),
+  });
+  expect((await advance({ ...options, rebind: { work: "work" } })).output).toBe("done");
+});

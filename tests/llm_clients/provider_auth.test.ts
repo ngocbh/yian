@@ -517,6 +517,20 @@ describe("ConnectionFault", () => {
     );
   });
 
+  test("names the connection a rebound name stands for, and what puts that one back", () => {
+    const of = (connection: string, standsFor: string) =>
+      new ConnectionFault({ code: "provider.connection_missing", connection, standsFor });
+    expect(of("work", "env:OPENAI_API_KEY").message).toBe(
+      "connection 'work', which stands for 'env:OPENAI_API_KEY', is gone; set OPENAI_API_KEY and its endpoint as they were, " +
+        'or rebind it: advance({ rebind: { work: "<connection>" } })',
+    );
+    expect(of("env:OPENAI_API_KEY", "work").message).toContain("which stands for 'work', is gone; put back the login file");
+    expect([of("work", "work").standsFor, of("work", "work").message]).toEqual([null, expect.stringContaining("'work' this run uses is gone")]);
+    // Saved by an older yian under a name like a key.
+    const kept = of("work", "sk-proj-DO-NOT-ECHO");
+    expect([kept.standsFor, kept.message]).toEqual([null, expect.not.stringContaining("DO-NOT-ECHO")]);
+  });
+
   test("refuses a name that isn't a connection's and an unknown code, echoing neither", () => {
     for (const connection of ["sk-proj-DO-NOT-ECHO", "env:HOME", "a\nb"]) {
       const error = thrown(() => new ConnectionFault({ code: "provider.connection_missing", connection }));

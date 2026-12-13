@@ -227,3 +227,14 @@ export function checkRequestedName(name: unknown): string {
   }
   return checkConnectionName(name);
 }
+
+/** Whether `name` is one a run can request (`checkRequestedName`). */
+export function isRequestedName(name: unknown): name is string {
+  try {
+    checkRequestedName(name);
+    return true;
+  } catch (error) {
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+}

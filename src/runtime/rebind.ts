@@ -16,11 +16,11 @@ import {
   connectionRecord,
   type ConnectionView,
   isBound,
-  isRequestedName,
   type NamedConnection,
   refusedBlock,
   startName,
 } from "../llm_clients/connection.ts";
+import { isRequestedName } from "../llm_clients/connection_settings.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isRecord } from "../typesys/values.ts";
 import { NodeState } from "./common.ts";

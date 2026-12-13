@@ -1,7 +1,8 @@
 /**
  * The tool registry and `ToolSet`: each construction and group error, namespaced groups and their
- * scope, `forRun`, `toolIds`, `groups`, `validate` and the `CheckedCall` it returns, `invoke` of a
- * call (a thrown non-`Error` is wrapped), `isConcurrencySafe` and the `ask_user` options cleaning.
+ * scope, tool sets (`toolGroups`), `forRun`, `toolIds`, `groups`, `validate` and the `CheckedCall`
+ * it returns, `invoke` of a call (a thrown non-`Error` is wrapped), `isConcurrencySafe` and the
+ * `ask_user` options cleaning.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -17,15 +18,19 @@ import {
   invokeToolTrusted,
   registeredTools,
   registerTool,
+  isToolGroups,
   RESERVED_TOOL_NAMES,
   reservedShownError,
   resolveTools,
   TOOL_REGISTRY,
+  toolGroups,
+  ToolGroups,
   ToolSet,
   type ToolEntry,
 } from "../../src/tools/registry.ts";
 import { asToolGrant, expandGrants, nodeScopeKey } from "../../src/tools/grants.ts";
 import type { ToolSource } from "../../src/tools/gate.ts";
+import { type McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import { toolTypes } from "../../src/tools/types.ts";
 import { canonicalTypeLabel, TypeCheckError } from "../../src/typesys/values.ts";
 import { thrownClass } from "../helpers/own_errors.ts";
@@ -227,13 +232,13 @@ describe("ToolSet construction", () => {
       "a function",
       { echo: () => 1 },
       TypeError,
-      'tools["echo"] must be a FunctionTool, an MCP server, or an array of FunctionTools, got function',
+      'tools["echo"] must be a FunctionTool, an MCP server, a tool set (toolGroups), or an array of FunctionTools, got function',
     ],
     [
       "a plain object",
       { echo: {} },
       TypeError,
-      'tools["echo"] must be a FunctionTool, an MCP server, or an array of FunctionTools, got Object',
+      'tools["echo"] must be a FunctionTool, an MCP server, a tool set (toolGroups), or an array of FunctionTools, got Object',
     ],
     [
       "an ask_user group tool",
@@ -1096,4 +1101,79 @@ test("the background built-ins' names are reserved, by the name the model sees",
   expect(() => new ToolSet({ background: [tool("wait")] })).toThrow(
     "background's 'wait' could show as 'background_wait', a reserved name; rename one",
   );
+});
+
+describe("toolGroups", () => {
+  const server = (label: string) => mcpServer({ command: "/never/started", label });
+  /** `toolGroups` of members its type would refuse. */
+  const looseGroups = (members: unknown) => toolGroups(members as Record<string, McpServer>);
+
+  const REFUSED: [string, () => unknown, typeof TypeError | typeof RangeError, string][] = [
+    ["an array", () => [server("a")], TypeError, "toolGroups takes an object of MCP servers by key, got Array"],
+    ["a Map", () => new Map([["a", server("a")]]), TypeError, "toolGroups takes an object of MCP servers by key, got Map"],
+    ["null", () => null, TypeError, "toolGroups takes an object of MCP servers by key, got object"],
+    ["a server", () => server("a"), TypeError, "toolGroups takes an object of MCP servers by key, got McpServer"],
+    ["an empty key", () => ({ "": server("a") }), TypeError, "toolGroups: a member's key must be a non-empty string"],
+    ["a string", () => ({ a: "npx" }), TypeError, 'toolGroups["a"]: a tool set\'s member must be an MCP server, got string'],
+    ["a tool", () => ({ a: tool("a") }), TypeError, 'toolGroups["a"]: a tool set\'s member must be an MCP server, got FunctionTool'],
+    ["an array of tools", () => ({ a: [tool("b")] }), TypeError, 'toolGroups["a"]: a tool set\'s member must be an MCP server, got Array'],
+    ["another set", () => ({ a: toolGroups({}) }), TypeError, 'toolGroups["a"]: a tool set can\'t hold another set'],
+    ...["take", "sleep", "ask", "ask_user", "load_skill", "background_wait"].map(
+      (key): [string, () => unknown, typeof RangeError, string] => [
+        `a member keyed ${key}`,
+        () => ({ [key]: server("a") }),
+        RangeError,
+        `toolGroups["${key}"]: the name is reserved by yian: `,
+      ],
+    ),
+  ];
+  test.each(REFUSED)("refuses %s", (_what, members, kind, message) => {
+    expect(thrown(() => looseGroups(members()), kind)).toStartWith(message);
+  });
+
+  test("members keep their order, in a frozen copy", () => {
+    const [zed, abe] = [server("zed"), server("abe")];
+    const given: Record<string, McpServer> = { zed, abe };
+    const set = toolGroups(given);
+    given.late = server("late");
+    delete given.zed;
+    expect(Object.entries(set.members)).toEqual([["zed", zed], ["abe", abe]]);
+    expect([Object.isFrozen(set), Object.isFrozen(set.members)]).toEqual([true, true]);
+    expect([isToolGroups(set), set instanceof ToolGroups, isToolGroups({ members: {} }), isToolGroups(null)]).toEqual([true, true, false, false]);
+    expect(Object.keys(toolGroups({}).members)).toEqual([]);
+  });
+
+  test("a member keyed __proto__ is a member", () => {
+    // As a host's parsed `mcp.json` holds one: an own property, not the object's prototype.
+    const given = JSON.parse('{"__proto__": null, "b": null}') as Record<string, McpServer>;
+    const [odd, b] = [server("odd"), server("b")];
+    Object.defineProperty(given, "__proto__", { value: odd });
+    given.b = b;
+    const set = toolGroups(given);
+    expect(Object.entries(set.members)).toEqual([["__proto__", odd], ["b", b]]);
+    expect(Object.getPrototypeOf(set.members)).toBe(Object.prototype);
+    expect(({} as { label?: unknown }).label).toBeUndefined();
+  });
+
+  test("a run's tools hold a set apart from its groups: no grant, bare name or list reaches its members", () => {
+    const tools = new ToolSet({ lookup: topic("lookup"), toolbox: [topic("search")], mcp: toolGroups({ github: server("github") }) });
+    expect([tools.isSet("mcp"), tools.isSet("toolbox"), tools.isSet("github"), tools.isSet("lookup")]).toEqual([true, false, false, false]);
+    expect([tools.groups, tools.toolIds]).toEqual([["toolbox"], ["lookup", "{toolbox: search}"]]);
+    const scope = tools.scope();
+    expect([scope.group("mcp"), scope.hasTool("mcp"), scope.groupNames()]).toEqual([null, false, ["toolbox"]]);
+    expect(() => expandGrants([asToolGrant("mcp")], [scope])).toThrow("grants unknown tool or group 'mcp'; tool groups in this run: [toolbox]");
+  });
+
+  test("a set takes a top-level key as any entry does", () => {
+    const set = toolGroups({ github: server("github") });
+    expect(thrown(() => loose({ g: [tool("a"), set] }), TypeError)).toBe(
+      'tools["g"][1] is a tool set; pass it as its own tools entry',
+    );
+    for (const key of ["ask", "ask_user", "take", "load_skill", "background_list"]) {
+      expect(thrown(() => loose({ [key]: set }), RangeError)).toStartWith(`tools["${key}"]: the name is reserved by yian: `);
+    }
+    expect(thrown(() => loose({ toolbox: [tool("mcp")], mcp: set }), RangeError)).toBe(
+      "tool 'mcp' in group 'toolbox' clashes with tools[\"mcp\"]",
+    );
+  });
 });

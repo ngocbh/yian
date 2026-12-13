@@ -5,7 +5,8 @@
  * Model-requested calls use the strict public schema. Host-owned interactions use the trusted
  * path for injected metadata. `ToolSet` holds one run's tools: the global registry, or a host
  * mapping (with its `ask` handler, which serves both `ask_user` and the TOOL built-in `ask`) that
- * replaces it. `tools/types` reads a tool's declared argument types as yian types. `tools/context`
+ * replaces it; `toolGroups` builds the tool set (`ToolGroups`) one entry of that mapping may be,
+ * whose members each agent binds when it starts. `tools/types` reads a tool's declared argument types as yian types. `tools/context`
  * holds `ToolContext`, the call's identity, the host's app object and the call's abort, interrupt
  * and steer signals; the built-in ids `take`, `sleep` and `ask`; and `pending()`, the marker a
  * host handler returns when the answer comes later. `tools/function_tools` holds `FunctionTool` (a
@@ -90,11 +91,14 @@ export {
   type InvokeOptions,
   invokeTool,
   invokeToolTrusted,
+  isToolGroups,
   registeredTools,
   registerTool,
   resolveTools,
   TOOL_REGISTRY,
   type ToolEntry,
+  toolGroups,
+  ToolGroups,
   type ToolRef,
   ToolSet,
 } from "./registry.ts";

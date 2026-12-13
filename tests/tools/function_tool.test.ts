@@ -480,7 +480,7 @@ describe("FunctionTool in a ToolSet and the registry", () => {
     );
     expect(isFunctionTool(hostile)).toBe(false);
     expect(() => new ToolSet({ x: hostile as never })).toThrow(
-      new TypeError('tools["x"] must be a FunctionTool, an MCP server, or an array of FunctionTools, got Proxy'),
+      new TypeError('tools["x"] must be a FunctionTool, an MCP server, a tool set (toolGroups), or an array of FunctionTools, got Proxy'),
     );
     expect(() => registerTool("x", hostile as never)).toThrow(
       new TypeError(

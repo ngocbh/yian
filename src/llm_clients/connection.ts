@@ -74,6 +74,7 @@ import {
   checkRequestedName,
   keyNameError,
   renameText,
+  SHORTEST_KEY,
   showsKey,
   validateHeaderName,
   validateOrganization,
@@ -898,7 +899,7 @@ export function envConnectionId(variable: string, endpoint: string, secret: stri
  * Return the endpoint the environment connections of `provider` read with a secret go to: its
  * base-URL variable when set, else its built-in endpoint. Throws `RangeError` naming the variable,
  * never its value, if the URL can't carry a secret (`validateEndpoint`; Azure's also
- * `validateBaseUrl`), or Azure's is unset.
+ * `validateBaseUrl`) or holds a key (`withoutKey`), or Azure's is unset.
  */
 export function keyedEndpoint(provider: string, env: Env): string {
   const variable = PROVIDER_BASE_URL_ENV[provider];
@@ -910,7 +911,17 @@ export function keyedEndpoint(provider: string, env: Env): string {
       `set ${variable} to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)`,
     );
   }
-  return checkedUrl(variable!, () => (provider === "azure" ? validateBaseUrl(value) : validateEndpoint(value)));
+  const checked = checkedUrl(variable!, () => (provider === "azure" ? validateBaseUrl(value) : validateEndpoint(value)));
+  return withoutKey(variable!, checked, env);
+}
+
+/**
+ * Return `endpoint`, read from `variable`. Throws `RangeError` if it holds a key that a key variable of `env`
+ * sets, as a gateway's path may: run logs record endpoints. A short key is part of many URLs.
+ */
+function withoutKey(variable: string, endpoint: string, env: Env): string {
+  if (!envKeys(env).some((key) => key.length >= SHORTEST_KEY && endpoint.includes(key))) return endpoint;
+  throw new YianRangeError(`${variable} holds an API key, which run logs would show; leave the key out of it`);
 }
 
 /** Return what `check` returns; a `RangeError` it throws is rethrown as `variable`'s. */
@@ -937,7 +948,7 @@ function secureOrLoopback(url: string): boolean {
  * as `[endpoint, url]`: `url` as written, credentials included, else the built-in one. Ollama's
  * URL is read as `splitOllamaBaseUrl` reads it, and its credentials leave the endpoint; with a
  * user name or password, it must use https or go to loopback. Throws `RangeError` naming the
- * variable, never its value, if the URL is invalid.
+ * variable, never its value, if the URL is invalid or holds a key (`withoutKey`).
  */
 export function keylessEndpoint(provider: string, env: Env): [endpoint: string, url: string] {
   const variable = PROVIDER_BASE_URL_ENV[provider]!;
@@ -952,11 +963,11 @@ export function keylessEndpoint(provider: string, env: Env): [endpoint: string, 
           "127.0.0.1, and ::1",
       );
     }
-    return [checkedUrl(variable, () => validateEndpoint(endpoint, { plainHttp: true })), value];
+    return [withoutKey(variable, checkedUrl(variable, () => validateEndpoint(endpoint, { plainHttp: true })), env), value];
   }
   if (value === null) return [defaultEndpoint(provider, "none")!, defaultEndpoint(provider, "none")!];
   // No secret goes there, so plain http may name any host; credentials never show.
-  return [checkedUrl(variable, () => validateEndpoint(value, { plainHttp: true })), value];
+  return [withoutKey(variable, checkedUrl(variable, () => validateEndpoint(value, { plainHttp: true })), env), value];
 }
 
 /**
@@ -966,8 +977,8 @@ export function keylessEndpoint(provider: string, env: Env): [endpoint: string, 
  * Only the variables of `ENV_CONNECTION_VARIABLES` count, and an empty value is unset.
  *
  * A connection whose variables are set but can't be used is refused, not dropped: a key or token
- * beside a URL that isn't `https` (or `http` to loopback), or carries credentials, a query or a
- * fragment; Azure's without `AZURE_OPENAI_ENDPOINT`; an invalid keyless URL, or an Ollama URL with
+ * beside a URL that isn't `https` (or `http` to loopback), or carries credentials, a query, a
+ * fragment or a key; Azure's without `AZURE_OPENAI_ENDPOINT`; an invalid keyless URL, or an Ollama URL with
  * a user name or password over plain `http` to another host.
  *
  * @throws {Error} `ENV_CONNECTION_VARIABLES` holds a variable twice, which no environment can fix.

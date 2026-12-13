@@ -2701,7 +2701,7 @@ describe("connection add: other providers", () => {
     expect(header).toMatchObject({ code: 1, out: USING, err: expect.stringMatching(/^A --header contains the API key/) });
     c.env["ANTHROPIC_BASE_URL"] = "https://gw.example/sk-pasted-key";
     const endpoint = await runAdd(c, "anthropic", { model: "m1" });
-    expect(endpoint).toMatchObject({ code: 1, out: USING, err: expect.stringMatching(/^The endpoint contains the API key/) });
+    expect(endpoint).toMatchObject({ code: 1, out: USING, err: expect.stringMatching(/^ANTHROPIC_BASE_URL holds an API key/) });
     expect(header.output + endpoint.output).not.toContain("sk-pasted-key");
     expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
   });
@@ -2724,7 +2724,7 @@ describe("connection add: other providers", () => {
     expect(await runAdd(c, "vllm", { header: ["X-Local-local=GW_TOKEN"], model: "m1" })).toMatchObject({ code: 0 });
     Object.assign(c.env, { VLLM_API_KEY: "localhos" });
     const eight = await runAdd(c, "vllm", { header: [], model: "m1" });
-    expect(eight).toMatchObject({ code: 1, err: expect.stringMatching(/^The endpoint contains the API key/) });
+    expect(eight).toMatchObject({ code: 1, err: expect.stringMatching(/^VLLM_BASE_URL holds an API key/) });
   });
 
   // Listing failure text is scrubbed of header values.

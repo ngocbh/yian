@@ -225,7 +225,7 @@ A key from the environment is sent to its provider's endpoint variable, read whe
 to the provider's own endpoint. Key and endpoint are one connection: if either changes during a run,
 the run stops. Beside a key, or the user name and password of an Ollama URL, the URL
 must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never
-crosses the network in cleartext.
+crosses the network in cleartext. A URL that holds a key in its path is refused, as run logs show it.
 
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so

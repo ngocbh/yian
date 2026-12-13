@@ -1337,6 +1337,25 @@ describe("environment connections", () => {
     }
   });
 
+  test.each(Object.entries(PROVIDER_BASE_URL_ENV))("%s: a URL that holds a key, as a gateway's path may, is refused", (provider, url) => {
+    const KEY = "planted-key-1";
+    const own = ENV_CONNECTION_VARIABLES.filter((each) => each.provider === provider);
+    // Its own key, or for a keyless server another provider's.
+    for (const { variable, method } of own) {
+      const key = method === "none" ? "OPENAI_API_KEY" : variable;
+      const at = (path: string, value = KEY) => envConnections(envOf({ [key]: value, [url]: `https://gw.example/${path}` }));
+      const name = `env:${variable}`;
+      expect(at("v1").connections.has(name)).toBe(true);
+      const { connections, refused } = at(`v1/x-${KEY}/y`);
+      expect(connections.has(name)).toBe(false);
+      expect(refused.get(name)).toBe(
+        `The environment connection ${name} can't be used: ${url} holds an API key, which run logs would show; leave the key out of it`,
+      );
+      // A dummy key is part of many URLs.
+      expect(at("local/v1", "local").connections.has(name)).toBe(true);
+    }
+  });
+
   test("Azure's key and AD token each connect to AZURE_OPENAI_ENDPOINT, and are refused without it", () => {
     const resource = "https://r.openai.azure.com/";
     const keys = { AZURE_OPENAI_API_KEY: "az-key", AZURE_OPENAI_AD_TOKEN: "az-token" };

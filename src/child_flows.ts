@@ -61,7 +61,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
 import { current, type Env, withEnv } from "./defaults.ts";
 import { reprText } from "./diagnostics.ts";
-import { NodeSucceeded, type RunEvent, RunResumed, RunStarted } from "./events.ts";
+import { NodeSucceeded, type RunEvent, RunStarted } from "./events.ts";
 import {
   checkInputs,
   fits,
@@ -230,8 +230,8 @@ export interface ChildStatus {
   /**
    * `running` from the start and from each delivery the run took until the pass it causes
    * settles; `waiting`, `succeeded`, `failed` or `cancelled` as a pass leaves it; `stopped` when it can't go
-   * on until a person acts (`stop`), though its log can: a later pass takes it up. A pass at a `wakeAt`
-   * publishes only where it settles.
+   * on until a person acts (`stop`), though its log can: a later pass takes it up, and it is `running` once
+   * that goes on. Any other pass at a `wakeAt` publishes only where it settles.
    */
   readonly status: "running" | "waiting" | "stopped" | "succeeded" | "failed" | "cancelled";
   /** The flow's output, once it succeeded. */
@@ -2104,7 +2104,9 @@ export class ChildFlows {
         child.started = true;
         started.resolve();
       }
-      if (event instanceof RunResumed && child.status.status === "stopped") {
+      // The pass's first event, whichever it is: a child stopped as it woke goes on with no `RunResumed`. One that
+      // rebinds has recorded that by now.
+      if (child.status.status === "stopped") {
         this.#running(child);
         rebinding?.resolve(child.status);
       }

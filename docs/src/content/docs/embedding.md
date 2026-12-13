@@ -1410,7 +1410,8 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
   ends.
 - The stop is reported to the owner once, however often the child tries again, until it moves or stops for
   another reason. The report has no key, so one whose send fails after it landed is sent twice.
-- `dispose` leaves its log to resume, and lists it as `stopped`.
+- `dispose` leaves its log to resume, and lists it as `stopped`. One that works again is `running`, so `dispose`
+  cancels it.
 
 ## Tools and skills
 

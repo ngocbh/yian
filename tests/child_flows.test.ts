@@ -93,7 +93,7 @@ import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
 import { answers, ConnectionRig, keyOf } from "./helpers/connection_rig.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
-import { callReply, NO_ENV, recording, rejected, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
+import { callReply, NO_ENV, recording, rejected, responsesText, serving, textReply, toolReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { namedOptions, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
@@ -6248,6 +6248,85 @@ describe("a child whose connection is lost", () => {
         expect.stringContaining("run r1 stopped: connection 'work' this run uses is gone"),
         expect.stringContaining("run r1 stopped: connection 'work' this run uses changed since the run bound it"),
       ]);
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * A child of two agents on the saved connection `work`, lost as the first one woke with its answer: the child is
+   * `stopped`, while its log still waits. `goOn` puts the login back and nudges it; `asked` runs as its model is
+   * asked again, with what takes the login away.
+   */
+  async function stoppedAsItWoke(asked: (lose: () => void, children: ChildFlows) => void) {
+    const rig = new ConnectionRig(join(root, "host"));
+    await rig.save("work", "sk-a");
+    const saved = readFileSync(rig.auth);
+    const log = await boss();
+    const lose = () => writeFileSync(rig.auth, without, { mode: 0o600 });
+    const models = recording(rig.env, (_sent, count) => {
+      if (count === 1) return toolReply("ask_user", JSON.stringify({ question: "Go?" }));
+      if (count === 2) asked(lose, children);
+      return responsesText("ok");
+    });
+    const children = childRuns({ env: rig.env, models });
+    const owner = reporting(children, log);
+    const two = `id: two
+name: two
+nodes:
+  a: {kind: agent, prompt: hi, tools: [ask_user], llm_config: {connection: work}}
+  b: {kind: agent, depends_on: [a], prompt: hi, llm_config: {connection: work}}
+output: "\${b.output}"
+`;
+    const started = await owner.start(await flow(two), {});
+    const { asks, seq } = await settled(children, "r1");
+    await reported(log, 1);
+    await rig.store.remove("work");
+    const without = readFileSync(rig.auth);
+    await owner.answer("r1", asks![0]!.call, "yes");
+    expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", note: MISSING });
+    await reported(log, 2);
+    expect(inspectRun(started.log).status).toBe("waiting");
+    const goOn = () => {
+      writeFileSync(rig.auth, saved, { mode: 0o600 });
+      children.nudge("r1");
+    };
+    return { log, children, started, goOn };
+  }
+
+  test(
+    "that stopped as it woke is `running` while it goes on, and is told of again when it is lost again",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          // Lost again as the first agent goes on, before the second starts.
+          const { log, children, goOn } = await stoppedAsItWoke((lose) => lose());
+          const { seq } = children.status("r1");
+          const next = children.next("r1", seq);
+          goOn();
+          expect(await next).toMatchObject({ status: "running" });
+          expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", note: MISSING });
+          expect((await reported(log, 3)).text).toBe(`run r1 stopped: ${MISSING}`);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "that works again is cancelled by `dispose` as any working child is, not left as `stopped`",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          let left: ReturnType<ChildFlows["dispose"]> | null = null;
+          const { children, started, goOn } = await stoppedAsItWoke((_, driver) => void (left = driver.dispose()));
+          goOn();
+          await until(() => left !== null);
+          expect(await left!).toEqual([]);
+          expect([children.status("r1").status, inspectRun(started.log).status]).toEqual(["cancelled", "cancelled"]);
+        },
+      );
     },
     TIMEOUT,
   );

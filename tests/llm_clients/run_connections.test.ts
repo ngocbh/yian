@@ -886,7 +886,7 @@ describe("a key in place of a connection's name is refused without showing it", 
 });
 
 describe("a key yian holds, though it could be a name, is refused as one without showing it", () => {
-  const REFUSED = "A connection name can't look like an API key; pick a short name of your own";
+  const REFUSED = "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own";
   const FLOW = (config: string) =>
     `id: f\nname: f\ninput: {c: !str none}\nnodes:\n  pick: {kind: code, input: {c: "\${input.c}"}, output: !str , code: "return inputs.c"}\n` +
     `  a: {kind: agent, prompt: hi${config}}\noutput: \${a.output}\n`;
@@ -989,7 +989,7 @@ describe("a key yian holds, though it could be a name, is refused as one without
     if (!text("nope").includes("pick")) expect((await start("nope")).output).toBe("ok");
   });
 
-  test("a connection that has the name is used, and a short key is only looked for as the whole name", async () => {
+  test("a connection that has the name is used, and a short key, such as a local server's dummy one, is no secret", async () => {
     const rig = new Rig();
     await rig.save("work-box", "sk-a");
     Object.assign(rig.vars, { VLLM_API_KEY: "work-box", DEEPSEEK_API_KEY: "dummy", AZURE_OPENAI_API_KEY: "token-abc123" });
@@ -1000,8 +1000,29 @@ describe("a key yian holds, though it could be a name, is refused as one without
     expect((await run(rig, "", { log: `${rig.log}.default` })).output).toBe("ok");
     delete rig.vars["YIAN_DEFAULT_CONNECTION"];
     const missing = async (name: string) => ((await rejected(run(new Rig(rig.vars), `, llm_config: {connection: ${name}}`))) as Error).message;
-    expect(await missing("my-dummy")).toContain("there is no connection 'my-dummy'");
-    for (const name of ["dummy", "token-abc123", "my-token-abc123-x"]) expect(await missing(name)).toContain(REFUSED);
+    for (const name of ["dummy", "my-dummy"]) expect(await missing(name)).toContain(`there is no connection '${name}'`);
+    for (const name of ["token-abc123", "my-token-abc123-x"]) expect(await missing(name)).toContain(REFUSED);
+  });
+
+  test("an environment connection whose URL holds a saved login's key, plain or percent-encoded, is refused", async () => {
+    const KEY = "gsk+ab12/cd34ef";
+    for (const shown of [KEY, encodeURIComponent(KEY), "gsk%2Bab12/cd34e%66"]) {
+      const rig = new Rig({ OPENAI_API_KEY: "sk-d", OPENAI_BASE_URL: `https://gw.example/${shown}/v1` });
+      await rig.save("work", KEY);
+      const error = (await rejected(run(rig, ", llm_config: {connection: env:OPENAI_API_KEY, model: m}"))) as Error;
+      expect(error.message).toBe(
+        "Agent 'a': The environment connection env:OPENAI_API_KEY can't be used: OPENAI_BASE_URL holds an API key, which run logs would show; leave the key out of it",
+      );
+      expect(existsSync(rig.log)).toBe(false);
+      await rig.store.remove("work");
+      expect((await run(rig, ", llm_config: {connection: env:OPENAI_API_KEY, model: m}")).output).toBe("ok");
+    }
+    // The connection without a key has the same URL, so the message doesn't offer it.
+    const local = new Rig({ VLLM_API_KEY: "sk-local-1", VLLM_BASE_URL: `http://gpu-box:8000/${encodeURIComponent(KEY)}/v1` });
+    await local.save("work", KEY);
+    const { message } = (await rejected(run(local, ", llm_config: {connection: env:VLLM_API_KEY, model: m}"))) as Error;
+    expect(message).toContain("The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL");
+    expect(message).not.toContain("env:VLLM_BASE_URL");
   });
 
   test("a name the run bound still stops it when it is gone, whatever keys there are by then", async () => {

@@ -1346,11 +1346,13 @@ describe("environment connections", () => {
       const at = (path: string, value = KEY) => envConnections(envOf({ [key]: value, [url]: `https://gw.example/${path}` }));
       const name = `env:${variable}`;
       expect(at("v1").connections.has(name)).toBe(true);
-      const { connections, refused } = at(`v1/x-${KEY}/y`);
-      expect(connections.has(name)).toBe(false);
-      expect(refused.get(name)).toBe(
-        `The environment connection ${name} can't be used: ${url} holds an API key, which run logs would show; leave the key out of it`,
-      );
+      for (const shown of [KEY, KEY.replaceAll("-", "%2D"), `%70${KEY.slice(1)}`]) {
+        const { connections, refused } = at(`v1/x-${shown}/y`);
+        expect(connections.has(name)).toBe(false);
+        expect(refused.get(name)).toBe(
+          `The environment connection ${name} can't be used: ${url} holds an API key, which run logs would show; leave the key out of it`,
+        );
+      }
       // A dummy key is part of many URLs.
       expect(at("local/v1", "local").connections.has(name)).toBe(true);
     }

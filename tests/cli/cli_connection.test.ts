@@ -3261,7 +3261,7 @@ describe("connection add", () => {
   test.each<[string, string[], string]>([
     ["an env: name", ["env:OPENAI_API_KEY"], "Connection names starting with env: are reserved for environment keys"],
     ["a bad name", [PASTED], NAMES],
-    ["a name that is the key of a variable", ["private-key", "--provider", "ollama"], "A connection name can't look like an API key; pick a short name of your own"],
+    ["a name that is the key of a variable", ["private-key", "--provider", "ollama"], "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own"],
     ["an unknown provider", ["work", "--provider", PASTED], `--provider is one of: ${PROVIDERS}`],
     ["an unknown method", ["openai", "--method", PASTED], "--method is one of: api_key, subscription, none"],
     ["a hyphen in a method", ["openai", "--method", "api-key"], "--method is one of: api_key, subscription, none"],
@@ -3349,12 +3349,13 @@ describe("connection add", () => {
     }
   });
 
-  const IN_ENDPOINT = "The endpoint contains the API key, which run logs would show; leave the key out of it\n";
+  const IN_ENDPOINT = "The endpoint contains an API key, which run logs would show; leave the key out of it\n";
   const IN_HEADER =
     "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
     "prompt or in a variable\n";
   test.each<[string, string[], Record<string, string>, string]>([
     ["--endpoint", ["xai", "--endpoint", `https://gw.example/${PASTED}/v1`], {}, IN_ENDPOINT],
+    ["--endpoint, percent-encoded", ["xai", "--endpoint", `https://gw.example/${PASTED.replaceAll("-", "%2d")}/v1`], {}, IN_ENDPOINT],
     ["--endpoint's host", ["xai", "--endpoint", `https://${PASTED}.gw.example/v1`], {}, IN_ENDPOINT],
     ["openai's --endpoint", ["openai", "--method", "api_key", "--endpoint", `https://gw.example/${PASTED}`], {}, IN_ENDPOINT],
     ["azure's --endpoint", ["azure", "--endpoint", `https://r.example/x${PASTED}`], { OPENAI_API_VERSION: "v" }, IN_ENDPOINT],
@@ -3380,11 +3381,42 @@ describe("connection add", () => {
     }
   });
 
-  test("another key than the one in the endpoint is none of this check's", async () => {
-    const c = adding({ KEY: "private-key" });
+  test("a key of another variable or login in --endpoint is refused before a key is asked for; one yian doesn't have can't be", async () => {
+    const c = adding({ KEY: "private-key", ANTHROPIC_API_KEY: PASTED });
     c.fake.models = ["m1"];
-    const result = await c.add(["xai", "--endpoint", `https://gw.example/${PASTED}/v1`, "--api-key-env", "KEY", "--model", "m1"]);
-    expect(result).toMatchObject({ code: 0, err: "" });
+    expect(await c.add(["team", "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"])).toMatchObject({ code: 0 });
+    const at = (shown: string) => c.add(["xai", "--endpoint", `https://gw.example/${shown}/v1`, "--api-key-env", "OTHER", "--model", "m1"]);
+    c.env["OTHER"] = "another-key";
+    const listed = c.fake.listings.length;
+    for (const shown of [PASTED, encodeURIComponent(PASTED).replace("-", "%2D"), "private-key", "private%2Dkey"]) {
+      expect(await at(shown)).toEqual({ code: 1, out: "", err: IN_ENDPOINT });
+    }
+    expect(c.fake.listings).toHaveLength(listed);
+    expect(await at("unknown-key")).toMatchObject({ code: 0, err: "" });
+  });
+
+  test("a URL variable that holds a saved login's key is never shown, in the list or after a change", async () => {
+    const c = adding({ KEY: "private-key", VLLM_BASE_URL: "https://gw.example/private%2Dkey/v1" });
+    c.fake.models = ["m1"];
+    expect(await c.add(["team", "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"])).toMatchObject({ code: 0 });
+    const local = () => c.add(["vllm", "--method", "none", "--endpoint", "http://gpu-box:8000/v1", "--model", "m1"]);
+    expect(await local()).toMatchObject({ code: 0 });
+    for (const argv of [["list"], ["list", "--json"], ["remove", "vllm"]]) {
+      const { code, out, err } = await connection(argv, fakeIo({ env: c.env }), c.deps);
+      expect([argv, code, err]).toEqual([argv, 0, ""]);
+      expect(out).toContain("The environment connection env:VLLM_BASE_URL can't be used: VLLM_BASE_URL holds an API key, which run logs would show");
+      expect(out).not.toContain("gw.example");
+    }
+    // No run could use it, so none of the provider's has a connection now.
+    expect(await local()).toMatchObject({ code: 0 });
+    const { out } = await connection(["remove", "vllm", "--json"], fakeIo({ env: c.env }), c.deps);
+    expect(JSON.parse(out)).toMatchObject({ ok: true, provider_uses: null });
+  });
+
+  test("a common name is saved though a variable holds it as a local server's dummy key", async () => {
+    const c = adding({ OPENAI_API_KEY: "ollama" });
+    expect(await c.add(["ollama", "--model", "m1"])).toMatchObject({ code: 0, err: "" });
+    expect(c.store.get("ollama")?.method).toBe("none");
   });
 
   test.each<[string, string[], Record<string, string>, string]>([

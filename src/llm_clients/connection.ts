@@ -67,15 +67,15 @@ import {
   RETIRED_LLM_CONFIG_KEYS,
   splitOllamaBaseUrl,
   SUPPORTED_LLM_PROVIDERS,
+  urlHoldsKey,
   validateBaseUrl,
   validateEndpoint,
 } from "./config.ts";
 import {
   checkRequestedName,
+  holdsKey,
   keyNameError,
   renameText,
-  SHORTEST_KEY,
-  showsKey,
   validateHeaderName,
   validateOrganization,
 } from "./connection_settings.ts";
@@ -729,11 +729,16 @@ function environmentSecret({ name, provider, method }: EnvConnection, env: Env):
  * reason. When only its optional key is in the way, as beside plain http, it names the connection
  * without one.
  */
-function refusal({ variable, provider }: EnvConnectionVariable, env: Env, error: Error): string {
+function refusal(
+  { variable, provider }: EnvConnectionVariable,
+  env: Env,
+  store: ConnectionStore | false,
+  error: Error,
+): string {
   const refused = `The environment connection env:${variable} can't be used: ${error.message}`;
   if (!OPTIONAL_API_KEY_PROVIDERS.has(provider)) return refused;
   try {
-    keylessEndpoint(provider, env);
+    keylessEndpoint(provider, env, store);
   } catch {
     return refused;
   }
@@ -901,7 +906,7 @@ export function envConnectionId(variable: string, endpoint: string, secret: stri
  * never its value, if the URL can't carry a secret (`validateEndpoint`; Azure's also
  * `validateBaseUrl`) or holds a key (`withoutKey`), or Azure's is unset.
  */
-export function keyedEndpoint(provider: string, env: Env): string {
+export function keyedEndpoint(provider: string, env: Env, store: ConnectionStore | false = false): string {
   const variable = PROVIDER_BASE_URL_ENV[provider];
   const value = variable === undefined ? null : env(variable) || null;
   if (value === null) {
@@ -912,15 +917,15 @@ export function keyedEndpoint(provider: string, env: Env): string {
     );
   }
   const checked = checkedUrl(variable!, () => (provider === "azure" ? validateBaseUrl(value) : validateEndpoint(value)));
-  return withoutKey(variable!, checked, env);
+  return withoutKey(variable!, checked, env, store);
 }
 
 /**
  * Return `endpoint`, read from `variable`. Throws `RangeError` if it holds a key that a key variable of `env`
- * sets, as a gateway's path may: run logs record endpoints. A short key is part of many URLs.
+ * sets or `store` saves (`urlHoldsKey`), as a gateway's path may: run logs record endpoints.
  */
-function withoutKey(variable: string, endpoint: string, env: Env): string {
-  if (!envKeys(env).some((key) => key.length >= SHORTEST_KEY && endpoint.includes(key))) return endpoint;
+function withoutKey(variable: string, endpoint: string, env: Env, store: ConnectionStore | false): string {
+  if (!urlHoldsKey(endpoint, envKeys(env)) && (store === false || !store.endpointShowsKey(endpoint))) return endpoint;
   throw new YianRangeError(`${variable} holds an API key, which run logs would show; leave the key out of it`);
 }
 
@@ -950,9 +955,15 @@ function secureOrLoopback(url: string): boolean {
  * user name or password, it must use https or go to loopback. Throws `RangeError` naming the
  * variable, never its value, if the URL is invalid or holds a key (`withoutKey`).
  */
-export function keylessEndpoint(provider: string, env: Env): [endpoint: string, url: string] {
+export function keylessEndpoint(
+  provider: string,
+  env: Env,
+  store: ConnectionStore | false = false,
+): [endpoint: string, url: string] {
   const variable = PROVIDER_BASE_URL_ENV[provider]!;
   const value = env(variable) || null;
+  const checked = (endpoint: string) =>
+    withoutKey(variable, checkedUrl(variable, () => validateEndpoint(endpoint, { plainHttp: true })), env, store);
   if (provider === "ollama") {
     if (value === null) return [OLLAMA_ENDPOINT, OLLAMA_ENDPOINT];
     const [endpoint] = splitOllamaBaseUrl(value);
@@ -963,11 +974,11 @@ export function keylessEndpoint(provider: string, env: Env): [endpoint: string, 
           "127.0.0.1, and ::1",
       );
     }
-    return [withoutKey(variable, checkedUrl(variable, () => validateEndpoint(endpoint, { plainHttp: true })), env), value];
+    return [checked(endpoint), value];
   }
   if (value === null) return [defaultEndpoint(provider, "none")!, defaultEndpoint(provider, "none")!];
   // No secret goes there, so plain http may name any host; credentials never show.
-  return [withoutKey(variable, checkedUrl(variable, () => validateEndpoint(value, { plainHttp: true })), env), value];
+  return [checked(value), value];
 }
 
 /**
@@ -978,12 +989,12 @@ export function keylessEndpoint(provider: string, env: Env): [endpoint: string, 
  *
  * A connection whose variables are set but can't be used is refused, not dropped: a key or token
  * beside a URL that isn't `https` (or `http` to loopback), or carries credentials, a query, a
- * fragment or a key; Azure's without `AZURE_OPENAI_ENDPOINT`; an invalid keyless URL, or an Ollama URL with
- * a user name or password over plain `http` to another host.
+ * fragment or a key, one that `store` saves too; Azure's without `AZURE_OPENAI_ENDPOINT`; an invalid keyless
+ * URL, or an Ollama URL with a user name or password over plain `http` to another host.
  *
  * @throws {Error} `ENV_CONNECTION_VARIABLES` holds a variable twice, which no environment can fix.
  */
-export function envConnections(env: Env = processEnv): EnvConnections {
+export function envConnections(env: Env = processEnv, store: ConnectionStore | false = false): EnvConnections {
   const connections = new Map<string, EnvConnection>();
   const refused = new Map<string, string>();
   // Providers with a key set, whose keyless server connection then goes.
@@ -1000,13 +1011,13 @@ export function envConnections(env: Env = processEnv): EnvConnections {
     if (method === "api_key") keyed.add(provider);
     try {
       const [endpoint, hashed] =
-        secret === null ? keylessEndpoint(provider, env) : [keyedEndpoint(provider, env), secret];
+        secret === null ? keylessEndpoint(provider, env, store) : [keyedEndpoint(provider, env, store), secret];
       const id = envConnectionId(variable, endpoint, hashed);
       const fields = { organization: null, project: null, headerNames: Object.freeze([]), model: null };
       connections.set(name, Object.freeze({ name, id, provider, method, endpoint, ...fields }));
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      refused.set(name, refusal(each, env, error));
+      refused.set(name, refusal(each, env, store, error));
     }
   }
   return { connections, refused };
@@ -1041,8 +1052,8 @@ export interface ConnectionView {
   overallDefault(): string | null;
   /**
    * Throw `checkConnectionName`'s refusal, a `RangeError`, if no connection here has `name` and it is or
-   * holds a key: one the environment's key variables set or the store saves now. Call it before saying
-   * that `name` isn't there, or recording it.
+   * holds a secret (`holdsKey`): a key the environment's key variables set, or a key or a header value the
+   * store saves now. Call it before saying that `name` isn't there, or recording it.
    */
   refuseKey(name: string): void;
   /** `YIAN_DEFAULT_MODEL`: the model of a call whose layers and connection set none; `null` if unset. */
@@ -1068,7 +1079,7 @@ export function connectionView(
   if (allow !== null && !Array.isArray(allow)) throw new YianRangeError("allow must be a list of connection names");
   const allowed = allow === null ? null : new Set(allow.map((name) => allowedName(name)));
   const state = store === false ? null : store.read();
-  const environment = envConnections(env);
+  const environment = envConnections(env, store);
   const byName = new Map<string, NamedConnection>();
   for (const connection of state?.connections ?? []) {
     if (isUsableConnection(connection)) byName.set(connection.name, connection);
@@ -1082,7 +1093,7 @@ export function connectionView(
     connection === undefined || (allowed !== null && !allowed.has(connection.name)) ? null : connection;
   const refuseKey = (name: string) => {
     if (byName.has(name) || name.startsWith("env:")) return;
-    if (envKeys(env).some((key) => showsKey(name, key)) || (store !== false && store.showsKey(name))) throw keyNameError();
+    if (holdsKey(name, envKeys(env)) || (store !== false && store.showsKey(name))) throw keyNameError();
   };
   return Object.freeze({
     refuseKey,

@@ -460,7 +460,7 @@ describe("connection names", () => {
     for (const check of [checkConnectionName, checkRequestedName]) {
       const error = thrown(() => check(name));
       expect(error).toBeInstanceOf(RangeError);
-      expect(error.message).toBe("A connection name can't look like an API key; pick a short name of your own");
+      expect(error.message).toBe("A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own");
     }
   });
 });
@@ -1077,13 +1077,36 @@ describe("ConnectionStore", () => {
           true,
           name.includes("gsk-") && command === commands[1]
             ? "A connection's name can't hold its API key; pick another name"
-            : "A connection name can't look like an API key; pick a short name of your own",
+            : "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own",
         ]);
       }
     }
-    // A short header value is part of many names.
-    expect((await store.add("lab", keyed("sk-other"))).replaced).toBeNull();
+    // A short header value or key, such as a local server's dummy one, is part of many names.
+    const dummy = new ConnectionStore(file, { env: (name) => (name === "OPENAI_API_KEY" ? "ollama1" : undefined) });
+    await store.add("gpu-b", keyed("none"));
+    for (const name of ["lab", "ollama1", "none"]) expect((await dummy.add(name, keyed("sk-other"))).replaced).toBeNull();
     expect((await rejected((async () => store.require("gpu-9"))())).message).toContain("There is no connection 'gpu-9'");
+  });
+
+  test("an endpoint that holds a key yian has, plain or percent-encoded, is refused, as run logs record endpoints", async () => {
+    const vars: Record<string, string> = { VLLM_API_KEY: "token+abc/123", OPENAI_API_KEY: "local" };
+    const store = new ConnectionStore(file, { env: (name) => vars[name] });
+    const at = (endpoint: string, key = "sk-other") =>
+      store.add("gw", { provider: "vllm", credentials: new ApiKeyCredentials(key, { "x-team": "research-team" }), model: "m", endpoint });
+    await store.add("gpu", { provider: "vllm", credentials: new ApiKeyCredentials("gsk-ab12cd34ef"), model: "m", endpoint: "https://gpu.example/v1" });
+    const saved = store.list();
+    // The last key has an escape of its own.
+    for (const shown of ["x-gsk-ab12cd34ef-y", "gsk%2Dab12cd34ef", "token+abc/123", "token%2Babc%2f123", "my%20own%2Dkey-1", "k%41y-12345"]) {
+      const own = { "my%20own%2Dkey-1": "own-key-1", "k%41y-12345": "k%41y-12345" }[shown];
+      const error = await rejected(at(`https://gw.example/${shown}/v1`, own));
+      expect([error instanceof AuthError, error.message]).toEqual([
+        true,
+        "The endpoint contains an API key, which run logs would show; leave the key out of it",
+      ]);
+    }
+    expect(store.list()).toEqual(saved);
+    // Neither a short key nor a header's value is looked for, as either is part of many URLs.
+    expect((await at("https://localhost/research-team/%zz")).connection.endpoint).toBe("https://localhost/research-team/%zz");
   });
 
   test("a key that another connection's name shows is refused, so no list of names shows one", async () => {
@@ -1127,7 +1150,7 @@ describe("ConnectionStore", () => {
     // No name like it can be given now, a copy's neither.
     const copy = new ConnectionStore(join(tmp, "copy", "auth.json"));
     for (const giving of [store.add("sk-other", openaiKey()), store.rename("sk-team", "sk-other"), copy.addFrom(store, "sk-team")]) {
-      expect((await rejected(giving)).message).toBe("A connection name can't look like an API key; pick a short name of your own");
+      expect((await rejected(giving)).message).toBe("A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short name of your own");
     }
     expect((await copy.addFrom(store, "sk-team", { as: "team" })).connection.name).toBe("team");
     expect(await store.rename("sk-team", "team")).toMatchObject({ name: "team", id: ID_A });

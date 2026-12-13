@@ -159,21 +159,25 @@ const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 // What a pasted key that fits a name holds: an `sk-` prefix, or a run of hex digits, as Azure's 32.
 const KEY_SHAPED = /^sk-|[0-9a-f]{16}/;
 
-/** The fewest characters of a secret that isn't taken for a common word when it is part of a name. */
-export const SHORTEST_KEY = 8;
+// The fewest characters of a key that is a secret. A shorter one, such as a local server's dummy one, is part of
+// many names and URLs.
+const SHORTEST_KEY = 8;
 
-/** Return the refusal of a connection name that looks like an API key, or is or holds one yian has (`showsKey`). */
+/** Whether `text` is or holds one of `keys`, those under 8 characters aside. */
+export function holdsKey(text: string, keys: readonly string[]): boolean {
+  return keys.some((key) => key.length >= SHORTEST_KEY && text.includes(key));
+}
+
+/** Return the refusal of a connection name that looks like an API key, or is or holds a secret yian has. */
 export function keyNameError(): YianRangeError {
-  return new YianRangeError("A connection name can't look like an API key; pick a short name of your own");
+  return new YianRangeError(
+    "A connection name can't look like an API key, or be or hold a key or a header value yian has; pick a short " +
+      "name of your own",
+  );
 }
 
-/**
- * Whether the connection name `name` is the key `key` or holds it. A short key, such as a local server's
- * dummy one, is looked for only as the whole name, as it is part of many.
- */
-export function showsKey(name: string, key: string): boolean {
-  return name === key || (key.length >= SHORTEST_KEY && name.includes(key));
-}
+/** The refusal of an endpoint that holds an API key (`urlHoldsKey`). */
+export const KEY_IN_ENDPOINT = "The endpoint contains an API key, which run logs would show; leave the key out of it";
 
 /**
  * Return `name` if it can name a new connection or be requested: the name of a saved one

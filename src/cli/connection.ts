@@ -55,11 +55,14 @@ import {
   responsesBlockError,
   splitOllamaBaseUrl,
   SUPPORTED_LLM_PROVIDERS,
+  urlHoldsKey,
   validateBaseUrl,
   validateEndpoint,
 } from "../llm_clients/config.ts";
 import {
   checkConnectionName,
+  holdsKey,
+  KEY_IN_ENDPOINT,
   keyNameError,
   renameText,
   validateHeaderName,
@@ -391,22 +394,18 @@ async function headers(
 /**
  * Throw if `endpoint`, `--organization`, `--project` or a `--header` contains `key`, pasted there by mistake:
  * run logs hold a connection's endpoint, organization, project and headers' names. Messages never say where in
- * the text. A key under 8 characters is no secret, as in `secretFormsOf`, and may well be part of an address:
- * `local`, of `localhost`.
+ * the text. A short key may well be part of one (`holdsKey`): `local`, of `localhost`.
  */
 function checkKeyApart(
   key: string,
   endpoint: string,
   { organization, project, header }: Pick<LoginOptions, "organization" | "project" | "header">,
 ): void {
-  if (key.length < 8) return;
-  if (endpoint.includes(key)) {
-    throw new AuthError("The endpoint contains the API key, which run logs would show; leave the key out of it");
-  }
+  if (urlHoldsKey(endpoint, [key])) throw new AuthError(KEY_IN_ENDPOINT);
   for (const [option, value] of [["--organization", organization], ["--project", project]] as const) {
-    if (value?.includes(key)) throw new AuthError(`${option} contains the API key, which run logs would show; give the id`);
+    if (value !== undefined && holdsKey(value, [key])) throw new AuthError(`${option} contains the API key, which run logs would show; give the id`);
   }
-  if (header.some((spec) => spec.includes(key))) {
+  if (header.some((spec) => holdsKey(spec, [key]))) {
     throw new AuthError(
       "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
         "prompt or in a variable",
@@ -1048,7 +1047,7 @@ function canUseOn(provider: string, store: ConnectionStore, env: CliIo["env"]): 
   const view = runStart(store, env);
   if (typeof view === "string") return null;
   const used = view.providerDefault(provider);
-  return used !== null && envConnections(env).refused.has(used) ? null : used;
+  return used !== null && envConnections(env, store).refused.has(used) ? null : used;
 }
 
 /** The default of `view` that a run naming no provider requests, null for none, and whether it can use it. */
@@ -1063,10 +1062,10 @@ function unnamedDefault(view: ConnectionView): { name: string | null; usable: bo
 }
 
 /** What to say of runs that use the connection `name`, null for none, such as "use 'work'". */
-function usePhrase(name: string | null, env: CliIo["env"]): string {
+function usePhrase(name: string | null, env: CliIo["env"], store: ConnectionStore): string {
   if (name === null) return "have no connection";
   if (!name.startsWith("env:")) return `use '${name}'`;
-  const { connections, refused } = envConnections(env);
+  const { connections, refused } = envConnections(env, store);
   const found = connections.get(name);
   if (found?.method === "none") return `use '${name}', the server at ${found.endpoint}`;
   const what = name === `env:${AZURE_AD_TOKEN_ENV}` ? "token" : "key";
@@ -1124,7 +1123,7 @@ function runsNow(
     fixes = true;
   } else if (variable !== null && unnamed.name !== saved) {
     const why = saved === null ? "is set" : `overrides the saved default '${saved}'`;
-    if (shown) said = `${variable} ${why}, so runs that name no provider ${usePhrase(unnamed.name, env)}\n`;
+    if (shown) said = `${variable} ${why}, so runs that name no provider ${usePhrase(unnamed.name, env, now)}\n`;
   } else if (shown) {
     // No command outranks the variable.
     const change = unnamed.name === name || variable !== null ? "" : ` (switch with ${commands.setDefault(name)})`;
@@ -1141,7 +1140,7 @@ function runsNow(
   if (removed && (used === null || used.startsWith("env:"))) {
     const choose = !fixes && usable.some((each) => each.provider === provider);
     const fix = choose ? `; choose a saved one with ${commands.setProviderDefault("<name>")}` : "";
-    return `Runs on ${provider} now ${usePhrase(used, env)}${fix}\n${said}`;
+    return `Runs on ${provider} now ${usePhrase(used, env, now)}${fix}\n${said}`;
   }
   return said;
 }
@@ -1467,6 +1466,7 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     const store = commandStore(o, ctx);
     // Before a key is asked for or a sign-in starts, as `add` would refuse the name after it.
     if (store.showsKey(name)) throw new AuthError(keyNameError().message);
+    if (options.endpoint !== undefined && store.endpointShowsKey(options.endpoint)) throw new AuthError(KEY_IN_ENDPOINT);
     const makeDefault = o["default"] === true;
     const document = (added: AddedConnection) => ({
       connection: connectionDocument(added.connection),
@@ -1492,8 +1492,9 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
   const o = command.options;
   const json = o["json"] === true;
   return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
-    const state = commandStore(o, ctx).read();
-    const environment = envConnections(io.env);
+    const store = commandStore(o, ctx);
+    const state = store.read();
+    const environment = envConnections(io.env, store);
     const found = [...environment.connections.values()];
     if (json) {
       const unusable = Array.from(environment.refused, ([name, message]) => ({ name, message }));

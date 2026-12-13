@@ -205,9 +205,11 @@ llm_config:
   [host fault](/reference/#host-faults). It goes on once the connection is back.
 - The run log records each connection an agent used: its name, id, provider, endpoint, organization,
   project and header names, never a secret.
-- Messages and the log show names, so one that looks like an API key, or is or holds a key yian has, saved
-  or in a key variable, is refused without being shown. A key yian doesn't have can look like any other
-  name, so never put one where a name goes.
+- Messages and the log show names, so one that looks like an API key, or is or holds a key or a header value
+  yian has, saved or in a key variable, is refused without being shown. One under 8 characters, such as a
+  local server's dummy key, is no secret. The log holds the flow's text too, so each `connection` a flow
+  writes is checked before the run starts, also where another is used; one in a def that nothing calls isn't.
+  A key yian doesn't have can look like any other name, so never put one where a name goes.
 
 None of a connection's settings go in an `llm_config`, a flow's or a
 [host's](/embedding/#runflow-options): `api_key`, `base_url`, `organization`, `project` and `headers`
@@ -225,7 +227,8 @@ A key from the environment is sent to its provider's endpoint variable, read whe
 to the provider's own endpoint. Key and endpoint are one connection: if either changes during a run,
 the run stops. Beside a key, or the user name and password of an Ollama URL, the URL
 must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never
-crosses the network in cleartext. A URL that holds a key in its path is refused, as run logs show it.
+crosses the network in cleartext. A URL that holds a key yian has, as written or percent-encoded, is
+refused, as run logs show it.
 
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so

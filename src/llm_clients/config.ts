@@ -17,7 +17,7 @@ import { isRecord } from "../typesys/index.ts";
 import type { StructuredOutput } from "../llm/events.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { fromHost as hostValue } from "../typesys/values.ts";
-import { checkRequestedName } from "./connection_settings.ts";
+import { checkRequestedName, holdsKey } from "./connection_settings.ts";
 import { CHAT_APIS, type ChatApi, PROVIDER_BASE_URL, sendsToResponses, takesApi } from "./endpoints.ts";
 import { blockSchema, checkBlock, choices, type Issue, PROVIDER_BLOCKS, ValidationError } from "./provider_blocks.ts";
 
@@ -248,6 +248,11 @@ function unquote(text: string): string {
   return text.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) =>
     UTF8.decode(Uint8Array.from(run.slice(1).split("%"), (hex) => parseInt(hex, 16))),
   );
+}
+
+/** Whether `url` holds one of `keys` (`holdsKey`), as written or percent-encoded. */
+export function urlHoldsKey(url: string, keys: readonly string[]): boolean {
+  return holdsKey(url, keys) || holdsKey(unquote(url), keys);
 }
 
 /**

@@ -22,15 +22,9 @@ import { MODEL_TEXT } from "../../tools/errors.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
-import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
+import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS, urlHoldsKey } from "../config.ts";
 import { envKeys } from "../api_key_env.ts";
-import {
-  checkConnectionName,
-  checkSavedName,
-  keyNameError,
-  SHORTEST_KEY,
-  showsKey,
-} from "../connection_settings.ts";
+import { checkConnectionName, checkSavedName, holdsKey, KEY_IN_ENDPOINT, keyNameError } from "../connection_settings.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
@@ -957,9 +951,10 @@ function checkedName(name: unknown, check: (name: unknown) => string): string {
   }
 }
 
-/** Throw if `name` is or holds the API key saved under it (`showsKey`), since names show in logs. */
+/** Throw if `name` is the API key saved under it, however short, or holds it (`holdsKey`), since names show in logs. */
 function checkNameHidesNoKey(name: string, credentials: Credentials | null): void {
-  if (!(credentials instanceof ApiKeyCredentials) || !showsKey(name, credentials.apiKey)) return;
+  if (!(credentials instanceof ApiKeyCredentials)) return;
+  if (name !== credentials.apiKey && !holdsKey(name, [credentials.apiKey])) return;
   throw new AuthError("A connection's name can't hold its API key; pick another name");
 }
 
@@ -968,10 +963,10 @@ function keysIn(saved: SavedConnections): ApiKeyCredentials[] {
   return Array.from(saved.entries.values()).flatMap(([, secret]) => (secret instanceof ApiKeyCredentials ? [secret] : []));
 }
 
-/** Whether a name in `saved` is or holds one of its API keys, short ones aside, which are part of many names. */
+/** Whether a name in `saved` is or holds one of its API keys (`holdsKey`). */
 function namesShowKeys(saved: SavedConnections): boolean {
-  const keys = keysIn(saved).map(({ apiKey }) => apiKey).filter((key) => key.length >= SHORTEST_KEY);
-  return Array.from(saved.entries.keys()).some((name) => keys.some((key) => showsKey(name, key)));
+  const keys = keysIn(saved).map(({ apiKey }) => apiKey);
+  return Array.from(saved.entries.keys()).some((name) => holdsKey(name, keys));
 }
 
 /** Throw if `saved` is another provider's, so a connection of `provider` can't replace it. */
@@ -1114,9 +1109,9 @@ export class ConnectionStore {
   }
 
   /**
-   * Whether `name`, which no connection here has, is or holds a key or header value saved here, or a key
-   * the environment's key variables set; `false` for a connection's name. A message or a log never shows such a name, though
-   * `checkConnectionName` takes it.
+   * Whether `name`, which no connection here has, is or holds a secret (`holdsKey`): a key or a header value
+   * saved here, or a key the environment's key variables set; `false` for a connection's name. A message or a
+   * log never shows such a name, though `checkConnectionName` takes it.
    *
    * @throws AuthError Storage fails (`StorageError`).
    */
@@ -1126,11 +1121,23 @@ export class ConnectionStore {
 
   #showsKey(saved: SavedConnections, name: string): boolean {
     if (saved.entries.has(name)) return false;
-    const keys = keysIn(saved).map(({ apiKey }) => apiKey);
-    // Header values are secrets too, but a short one, such as a team's name, is no key.
     const values = keysIn(saved).flatMap(({ headers }) => headers.map(([, value]) => value));
-    const secrets = [...envKeys(this.#env), ...keys, ...values.filter((value) => value.length >= SHORTEST_KEY)];
-    return secrets.some((secret) => showsKey(name, secret));
+    return holdsKey(name, [...this.#keys(saved), ...values]);
+  }
+
+  /**
+   * Whether `endpoint` holds a key saved here, or one the environment's key variables set (`urlHoldsKey`). Run
+   * logs record endpoints. A header's value, such as a team's name, may be part of one.
+   *
+   * @throws AuthError Storage fails (`StorageError`).
+   */
+  endpointShowsKey(endpoint: string): boolean {
+    return urlHoldsKey(endpoint, this.#keys(this.#file.snapshot(this.#parse) ?? emptyStore()));
+  }
+
+  /** The API keys in `saved` and in the environment's key variables. */
+  #keys(saved: SavedConnections): string[] {
+    return [...envKeys(this.#env), ...keysIn(saved).map(({ apiKey }) => apiKey)];
   }
 
   /** Throw if `name` is or holds a key and is no connection's in `saved` (`showsKey`). */
@@ -1217,8 +1224,8 @@ export class ConnectionStore {
    * there is none; `makeDefault` makes it both.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
-   *   connection, the name is or holds a key (`showsKey`) or is another provider's, another connection's
-   *   name shows this key, or storage fails.
+   *   connection, the name is or holds a key (`showsKey`) or is another provider's, the endpoint holds a
+   *   key (`endpointShowsKey`), another connection's name shows this key, or storage fails.
    */
   async add(name: string, fields: ConnectionFields, options: { makeDefault?: boolean } = {}): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
@@ -1258,6 +1265,7 @@ export class ConnectionStore {
           "Another connection's name is or holds this API key, and run logs show names; rename that one first",
         );
       }
+      if (urlHoldsKey(connection.endpoint, this.#keys(saved))) throw new AuthError(KEY_IN_ENDPOINT);
       if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);
       if (options.makeDefault || saved.default === null) saved.default = name;
       return { connection, replaced: previous?.[0] ?? null, keptId, keyChanged };

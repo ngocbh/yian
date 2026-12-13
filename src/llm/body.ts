@@ -165,6 +165,14 @@ function quote(text: string, at: number, what: string): string {
   throw new YianTypeError(`${what} has an unpaired surrogate at position ${position}`);
 }
 
+/**
+ * Return JSON `text` as one line, for a message a model reads: the line breaks JSON leaves as they
+ * are in a string, U+0085, U+2028 and U+2029, as `\u` escapes. It reads back as the same value.
+ */
+export function oneLineJson(text: string): string {
+  return text.replace(/[\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /** The tag name of the wrapper that carries a user message's author. */
 export const AUTHOR_TAG = "authored_message";
 
@@ -251,7 +259,7 @@ export function authoredText(author: string, text: string): string {
 export function actionText(part: ActionPart): string {
   const { tool, summary, arguments: args, result } = part;
   const fields = { tool, summary: summary ?? undefined, arguments: args ?? undefined, result: result ?? undefined };
-  return `action: ${encodeBody(fields, "an action")}`;
+  return `action: ${oneLineJson(encodeBody(fields, "an action"))}`;
 }
 
 /** One value still to escape in `escapeAuthorTagsInJson`, and where its copy goes. */

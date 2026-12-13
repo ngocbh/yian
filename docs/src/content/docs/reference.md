@@ -112,7 +112,7 @@ An entry whose valid values say "can only be lowered" has its default as its max
 | `YIAN_MODEL_IDLE_TIMEOUT_SECONDS` | setting | 240 | 1 or more | Longest wait in seconds between bytes of a streamed model response |
 | `YIAN_MODEL_MAX_IMAGE_BYTES` | setting | 26,214,400 | 0 or more | Most inline image bytes (base64) one model request carries; past it the oldest images become a short note |
 | `YIAN_MODEL_IMAGE_TARGET_BYTES` | setting | 15,728,640 | 0 or more | Inline image bytes a model request is cut down to once it passes MODEL_MAX_IMAGE_BYTES; at most that value |
-| `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` | setting | 30 | 1 or more | Longest wait in seconds for the reply `yian auth` checks a model with before it saves a login |
+| `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` | setting | 30 | 1 or more | Longest wait in seconds for the reply `yian connection` checks a model with |
 | `YIAN_MODEL_LIST_TIMEOUT_SECONDS` | setting | 8 | 1 or more | Longest wait in seconds for a whole model listing given no timeout (`yian models`, `/model`) |
 | `YIAN_REQUEST_TIMEOUT_SECONDS` | setting | 30 | 1 or more | Longest wait in seconds for a short request (model listing, sign-in calls) |
 | `YIAN_EMBEDDING_TIMEOUT_SECONDS` | setting | 60 | 1 or more | Longest wait in seconds for one embeddings request |
@@ -166,7 +166,7 @@ yian reads these variables:
 | `HOME` | Your home folder, for `~/.yian`, `~/.config` and the skill folders. When unset or empty, yian asks the system |
 | `XDG_CONFIG_HOME` | The folder that holds `yian/auth.json`, in place of `~/.config` |
 | `NO_COLOR` | Set to anything but empty, the CLI prints no colour |
-| `SSH_CONNECTION` | When set, `yian auth openai` offers device sign-in first |
+| `SSH_CONNECTION` | When set, `yian connection add` offers device sign-in first for a ChatGPT subscription |
 
 Provider API keys and base URLs, such as `ANTHROPIC_API_KEY`, are listed on
 [Models and providers](/models/). `yian providers` prints each provider's key variable.
@@ -215,7 +215,7 @@ log prints the same failure, so "retry" below means a new run.
 | `tool.timeout` | An `ask` timed out with no answer and its output type doesn't allow null | Declare `output: !Optional(...)`, or give it longer |
 | `tool.module_exited` | A tool module's thread exited (`process.exit` or an uncaught error) during a call. A TOOL node never retries it, since its outcome is unknown; an AGENT's model reads the error, unless the thread exited while checking the result | Fix the module; the next call starts a fresh thread |
 | `tool.module_restart` | After a tool module's thread exited, a fresh thread couldn't take over: the import failed or outlasted `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or the module's tools changed since the run imported it | Fix the module, and leave its tools as they are while a run uses them |
-| `provider.auth` | The provider refused the agent's credentials, or yian couldn't supply them | Fix the login (`yian auth <provider>`) or the key |
+| `provider.auth` | The provider refused the agent's credentials, or yian couldn't supply them | Save the login again (`yian connection add`), or fix the key |
 | `provider.auth_storage` | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
 | `provider.rate_limit` | The provider's rate limit (HTTP 429) outlasted yian's model-call retries | Retry later, or run fewer calls at once |
 | `provider.quota` | The account's quota or credit is used up | Add credit or change plan |
@@ -240,7 +240,6 @@ A `--json` command that fails without its own result prints an error document wh
 | `defaults.invalid` | A `YIAN_*` variable holds a value it doesn't take (any command) |
 | `run.setup` | The run couldn't start or resume: a library file, skills or MCP setup, a missing or changed provider key, the run log (missing, damaged, locked), or an input that fails its check. Also a log or index `yian status` can't read |
 | `run.cancelled` | You cancelled the run at a prompt, input ended there, or the host cancelled the run |
-| `auth.failed` | `yian auth` failed: options that don't go together, an unusable file, a login that isn't saved, or a failed sign-in or model check |
 | `connection.failed` | `yian connection` failed: options that don't go together, a name another provider's connection has, an unusable file, a connection that isn't saved, or a failed sign-in or model check |
 | `models.failed` | `yian models` couldn't list the models. `error.status` is the HTTP status, or `null` |
 | `models.timeout` | The listing took longer than `--timeout`. `error.status` is `null` |

@@ -492,7 +492,7 @@ main() {
   version=$("$TARGET" --version) || die "$TARGET --version failed. Run it to see why, then run this again."
   ok "Installed yian $version at $TARGET"
   if [ -z "$SKIP_SETUP" ]; then
-    step "Next, save a login for a model provider: yian auth anthropic"
+    step "Next, save a login for a model provider: yian connection add anthropic"
     step "For other providers, see https://yian.readthedocs.io/models/"
   fi
   path_hint

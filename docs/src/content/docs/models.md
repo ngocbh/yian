@@ -9,25 +9,29 @@ model.
 
 ## Log in once
 
-Save a login for each provider you use. `yian auth` checks the model and stores the credential, its
-endpoint and the model together, under the provider's name:
+Save a login for each provider you use. `yian connection add` checks the model and stores the
+credential, its endpoint and the model together, as a connection with the name you give:
 
 ```sh
-yian auth anthropic --model claude-sonnet-4-5
-yian auth openai
-yian auth ollama --model llama3.2:3b
+yian connection add anthropic --model claude-sonnet-4-5
+yian connection add openai
+yian connection add work --provider openai --api-key-env WORK_OPENAI_KEY
+yian connection add ollama --model llama3.2:3b
 ```
 
-When no default is saved, the provider you save becomes the default. In a terminal, `yian auth` asks for anything
-you leave out; for an API key it reads the provider's key variable or asks with a hidden prompt.
+The first one you save becomes the default, and each provider's first is that provider's default. In a
+terminal, the command asks for anything you leave out; for an API key it reads the provider's key
+variable or asks with a hidden prompt.
 
 | Command | What it does |
 |---|---|
-| `yian auth` | List the saved logins and the default; never prints a secret |
-| `yian auth PROVIDER` | Save or replace that provider's login |
-| `yian auth NAME --default` | Make a saved login the default |
-| `yian auth NAME --remove` | Delete a saved login |
+| `yian connection list` | List the saved logins and the defaults; never prints a secret |
+| `yian connection add NAME` | Save or replace the login `NAME` |
+| `yian connection check NAME` | Check that a saved login works |
+| `yian connection default NAME` | Make a saved login the default, and its provider's |
+| `yian connection remove NAME` | Delete a saved login |
 | `yian providers` | List every provider, the login kinds it takes and its key variables |
+| `yian models --connection NAME` | List the models a saved login is offered (not for Azure) |
 | `yian models --provider P` | List the models P offers to the key read from stdin (not for Azure) |
 
 Logins live in `~/.config/yian/auth.json` (or `$XDG_CONFIG_HOME/yian/auth.json`), a file only
@@ -52,9 +56,9 @@ lists every flag.
 | `ollama` | none | none |
 
 The `-cn` providers are the China-region services; their keys don't work on the international
-ones. For Google, runs, `yian run` and `yian auth` read `GEMINI_API_KEY` when `GOOGLE_API_KEY` is
+ones. For Google, runs, `yian run` and `yian connection add` read `GEMINI_API_KEY` when `GOOGLE_API_KEY` is
 unset, and ask for `GOOGLE_API_KEY` when neither is set. An agent's key comes from its
-provider's saved login, else from the key variable. `yian run` asks for a missing key before the
+provider's default saved login, else from the key variable. `yian run` asks for a missing key before the
 run starts when it can prompt, and fails early when it can't.
 
 ## Choosing a provider and model
@@ -113,7 +117,7 @@ Approved.
 - An agent that ends up with no provider or model fails the run before any node runs:
 
 ```text
-Agent 'draft' has no provider or model; set llm_config.provider/model, pass --provider/--model, or run 'yian auth <provider>'
+Agent 'draft' has no provider or model; set llm_config.provider/model, pass --provider/--model, or run `yian connection add <provider>`
 ```
 
 A field may also come from a value, such as `model: ${input.model}`; a value that resolves to
@@ -181,19 +185,19 @@ A connection is where requests go and the credentials sent with them. None of it
 
 | Setting | How to set it |
 |---|---|
-| OpenAI organization and project | `yian auth openai --method api-key --organization ID --project ID` |
-| Extra headers, such as a gateway token | `yian auth PROVIDER --header NAME=VARIABLE` (the value is read from that variable) |
-| Another endpoint | `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `VLLM_BASE_URL` or `OLLAMA_BASE_URL` |
+| OpenAI organization and project | `yian connection add openai --method api_key --organization ID --project ID` |
+| Extra headers, such as a gateway token | `yian connection add anthropic --header NAME=VARIABLE` (the value is read from that variable) |
+| Another endpoint | `yian connection add work --provider openai --endpoint URL`, or for a key from the environment `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `VLLM_BASE_URL` or `OLLAMA_BASE_URL` |
 
-A saved login is sent only to the endpoint it was saved with: its variable counts when you run
-`yian auth`, not when a flow runs (see [yian auth](/cli/#yian-auth)). For a key from the
+A saved login is sent only to the endpoint it was saved with: its variable counts when you save it,
+not when a flow runs (see [yian connection](/cli/#yian-connection)). For a key from the
 environment, the variable counts when the flow runs. `OPENAI_BASE_URL` must use `https`; plain
 `http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never crosses the network in
 cleartext.
 
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so
-`yian auth PROVIDER` without them saves a login with none.
+`yian connection add NAME` without them saves a login with none.
 
 ### Keys from a host
 
@@ -230,7 +234,7 @@ endpoint it was saved with, and hide `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_AD
 **Azure.** `model` is the deployment name and `base_url` the resource endpoint. Both may go in
 a flow. A deployment's name is yours, so set `api: responses` for one served only through the
 Responses API, such as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API version, for runs and
-for `yian auth azure`:
+for `yian connection add azure`:
 
 ```yaml check=fragment
 llm_config:
@@ -239,8 +243,8 @@ llm_config:
   base_url: https://my-resource.openai.azure.com/
 ```
 
-`yian auth azure --endpoint URL --model DEPLOYMENT` saves both, and fills them for Azure agents
-that leave them unset. It checks the deployment where a run with no `api` sends it. If Chat
+`yian connection add azure --endpoint URL --model DEPLOYMENT` saves both, and fills them for Azure
+agents that leave them unset. It checks the deployment where a run with no `api` sends it. If Chat
 Completions refuses it with HTTP 400 and the Responses API answers, the login is saved, and it says
 to set `api: responses`. Without a saved login, a run uses
 `AZURE_OPENAI_AD_TOKEN` (a bearer token), then `AZURE_OPENAI_API_KEY`.
@@ -256,22 +260,23 @@ it was saved with.
 browser, or with a device code when you work over SSH:
 
 ```sh
-yian auth openai --method subscription --login device --model gpt-5.5
+yian connection add me --provider openai --login device --model gpt-5.5
 ```
 
-The login refreshes its token by itself and wins over an `OPENAI_API_KEY` in the environment.
+The login refreshes its token by itself and, as OpenAI's default, wins over an `OPENAI_API_KEY` in the
+environment.
 Its requests are always stateless, as with `store: false`, so the `openai` block can't set
 `store`; the subscription endpoint also refuses `temperature` and `max_output_tokens`. A run that
 sets any of them for such an agent fails before its first node. List the models the
-subscription offers with `yian models --auth-file F`; `F` is the auth file, even the default one.
+subscription offers with `yian models --connection me`.
 
 A run records which login each agent used, never the key. Saving that login again with a new key,
-new header values or another model keeps it, and so does signing in again to the same ChatGPT
-account: an unfinished run resumes with what is saved now. If you remove the login, or save it with
-another endpoint, organization, project, ChatGPT account or other header names, the resume fails and
-names `yian auth PROVIDER`. Until then, a run keeps using an API key it has read; on a subscription it
+new header values or another model keeps it, and so do renaming it and signing in again to the same
+ChatGPT account: an unfinished run resumes with what is saved now. If you remove the login, or save it with
+another endpoint, organization, project, ChatGPT account or other header names, the resume fails:
+start a new run. Until then, a run keeps using an API key it has read; on a subscription it
 fails at its next model call.
 
-yian can't tell a new API key from another account's, so `yian auth PROVIDER` says when the key or a
+yian can't tell a new API key from another account's, so `yian connection add` says when the key or a
 header value changed. For another account, remove the login before you save it, so no unfinished run
 switches to it.

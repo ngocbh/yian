@@ -51,16 +51,16 @@ yian has no built-in model. Each agent step needs a provider (such as `anthropic
 and a model. The simplest way is to save a login once:
 
 ```sh
-yian auth anthropic
+yian connection add anthropic
 ```
 
-`yian auth` asks for the API key with a hidden prompt, unless the provider's key variable
+It asks for the API key with a hidden prompt, unless the provider's key variable
 (here `ANTHROPIC_API_KEY`) is set. It then asks which model to use, checks it, and saves both.
 The first provider you set up becomes the default. Pass `--model` to skip the model prompt:
 
 ```sh
-yian auth anthropic --model claude-sonnet-4-5
-yian auth ollama --model llama3.2:3b
+yian connection add anthropic --model claude-sonnet-4-5
+yian connection add ollama --model llama3.2:3b
 ```
 
 Useful commands:
@@ -68,9 +68,9 @@ Useful commands:
 | Command | What it does |
 |---|---|
 | `yian providers` | Lists the providers, the login kinds each takes, and its API-key variable |
-| `yian auth` | Lists your saved logins and the default |
-| `yian auth openai --default` | Makes a saved provider the default |
-| `yian auth openai --remove` | Deletes a saved login |
+| `yian connection list` | Lists your saved logins and the default |
+| `yian connection default ollama` | Makes a saved login the default |
+| `yian connection remove ollama` | Deletes a saved login |
 
 You can also skip the saved login and set the provider and model for one run with
 `--provider` and `--model`, or in your shell with `YIAN_DEFAULT_PROVIDER` and

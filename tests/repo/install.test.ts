@@ -368,7 +368,7 @@ describe.if(process.versions.bun !== undefined)("install.sh, piped", () => {
     expect(yian({ YIAN_BUN: "/bin/echo" }).stdout.trim()).toBe(
       `--no-install --no-env-file --config=/dev/null ${cli} --version`,
     );
-    expect(result.stdout).toContain("yian auth anthropic");
+    expect(result.stdout).toContain("yian connection add anthropic");
   });
 
   test("run again, fast-forwards the clone it made", () => {

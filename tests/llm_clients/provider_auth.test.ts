@@ -1048,6 +1048,55 @@ describe("ConnectionStore", () => {
     expect((await store.add("local-vllm", keyed("local"))).connection.name).toBe("local-vllm");
   });
 
+  test("a name that is or holds a key yian holds is refused, in every command, without showing it", async () => {
+    const env = (name: string) => (name === "VLLM_API_KEY" ? "token-abc123" : undefined);
+    const store = new ConnectionStore(file, { env });
+    const keyed = (key: string, headers?: Record<string, string>) => ({
+      provider: "vllm",
+      credentials: new ApiKeyCredentials(key, headers),
+      model: "m",
+    });
+    await store.add("gpu", keyed("gsk-ab12cd34ef", { "x-team": "lab", "x-pass": "open-sesame" }));
+    const names = ["token-abc123", "my-token-abc123", "gsk-ab12cd34ef", "the-gsk-ab12cd34ef", "open-sesame"];
+    const commands: ((name: string) => unknown)[] = [
+      (name) => store.add(name, keyed("sk-other")),
+      (name) => store.rename("gpu", name),
+      (name) => store.rename(name, "gpu-2"),
+      (name) => store.remove(name),
+      (name) => store.setDefault(name),
+      (name) => store.require(name),
+      (name) => new ConnectionStore(`${file}-2`).addFrom(store, name),
+    ];
+    for (const name of names) {
+      for (const command of commands) {
+        const error = await rejected((async () => command(name))());
+        expect([error instanceof AuthError, error.message]).toEqual([
+          true,
+          name.includes("gsk-") && command === commands[1]
+            ? "A connection's name can't hold its API key; pick another name"
+            : "A connection name can't look like an API key; pick a short name of your own",
+        ]);
+      }
+    }
+    // A short header value is part of many names.
+    expect((await store.add("lab", keyed("sk-other"))).replaced).toBeNull();
+    expect((await rejected((async () => store.require("gpu-9"))())).message).toContain("There is no connection 'gpu-9'");
+  });
+
+  test("a key that another connection's name shows is refused, so no list of names shows one", async () => {
+    const store = new ConnectionStore(file);
+    const keyed = (key: string) => ({ provider: "vllm", credentials: new ApiKeyCredentials(key), model: "m" });
+    await store.add("work-gateway", keyed("sk-1"));
+    const error = await rejected(store.add("b", keyed("work-gateway")));
+    expect([error instanceof AuthError, error.message]).toEqual([
+      true,
+      "Another connection's name is or holds this API key, and run logs show names; rename that one first",
+    ]);
+    // A connection saved before its name was also a key keeps it, and can be saved again.
+    const own = new ConnectionStore(file, { env: (name) => (name === "VLLM_API_KEY" ? "work-gateway" : undefined) });
+    expect((await own.add("work-gateway", keyed("sk-2"))).keyChanged).toBe(true);
+  });
+
   test("setDefault sets the provider's default, and the store's unless providerOnly", async () => {
     const store = new ConnectionStore(file);
     await store.add("work", openaiKey());

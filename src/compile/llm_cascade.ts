@@ -493,7 +493,9 @@ function resolveFlow(
       const label = agentLabel(node.llmConfigLabel, pathKey(path));
       const carried = flow.wiring.get(nodeId)?.get(LLM_CONFIG_KEY) ?? null;
       if (carried !== null && (path.length > 0 || !readsOnlyInputs(carried))) {
-        // Its own layers resolve when it runs; only the layers below them are known now.
+        // Its own layers resolve when it runs; only the layers below them are known now, and recorded.
+        const { connection } = parentConfig;
+        if (node.llmInherit && typeof connection === "string") scope.view?.refuseKey(connection);
         setField(scope.callTime as ValueRecord, key, (node.llmInherit ? copied(parentConfig) : {}) as Value);
         node.llmConfig = null;
       } else {

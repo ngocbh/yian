@@ -23,7 +23,14 @@ import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
 import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
-import { checkConnectionName, checkRequestedName } from "../connection_settings.ts";
+import { envKeys } from "../api_key_env.ts";
+import {
+  checkConnectionName,
+  checkRequestedName,
+  keyNameError,
+  SHORTEST_KEY,
+  showsKey,
+} from "../connection_settings.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
@@ -935,15 +942,21 @@ function savedName(name: unknown): string {
   }
 }
 
-/**
- * Throw if `name` is or holds the API key saved under it, since names show in logs. A short key, such
- * as a local server's dummy one, is refused only as the whole name, as it is part of many.
- */
+/** Throw if `name` is or holds the API key saved under it (`showsKey`), since names show in logs. */
 function checkNameHidesNoKey(name: string, credentials: Credentials | null): void {
-  if (!(credentials instanceof ApiKeyCredentials)) return;
-  const { apiKey } = credentials;
-  if (name !== apiKey && (apiKey.length < 8 || !name.includes(apiKey))) return;
+  if (!(credentials instanceof ApiKeyCredentials) || !showsKey(name, credentials.apiKey)) return;
   throw new AuthError("A connection's name can't hold its API key; pick another name");
+}
+
+/** Return the API key credentials in `saved`. */
+function keysIn(saved: SavedConnections): ApiKeyCredentials[] {
+  return Array.from(saved.entries.values()).flatMap(([, secret]) => (secret instanceof ApiKeyCredentials ? [secret] : []));
+}
+
+/** Whether a name in `saved` is or holds one of its API keys, short ones aside, which are part of many names. */
+function namesShowKeys(saved: SavedConnections): boolean {
+  const keys = keysIn(saved).map(({ apiKey }) => apiKey).filter((key) => key.length >= SHORTEST_KEY);
+  return Array.from(saved.entries.keys()).some((name) => keys.some((key) => showsKey(name, key)));
 }
 
 /** Throw if `saved` is another provider's, so a connection of `provider` can't replace it. */
@@ -1075,18 +1088,46 @@ export class ConnectionStore {
   readonly #file: PrivateFile;
   // Whether it is at the path the environment gives, so a command finds it without `--auth-file`.
   readonly #isDefault: boolean;
+  readonly #env: Env;
   readonly #parse = (text: string) => parseStore(text, this.path);
 
   constructor(path?: string | null, options: ConnectionStoreOptions = {}) {
     this.#file = new PrivateFile(path, options);
     this.path = this.#file.path;
     this.#isDefault = path === undefined || path === null;
+    this.#env = options.env ?? processEnv;
+  }
+
+  /**
+   * Whether `name`, which no connection here has, is or holds a key or header value saved here, or a key
+   * the environment's key variables set; `false` for a connection's name. A message or a log never shows such a name, though
+   * `checkConnectionName` takes it.
+   *
+   * @throws AuthError Storage fails (`StorageError`).
+   */
+  showsKey(name: string): boolean {
+    return this.#showsKey(this.#file.snapshot(this.#parse) ?? emptyStore(), name);
+  }
+
+  #showsKey(saved: SavedConnections, name: string): boolean {
+    if (saved.entries.has(name)) return false;
+    const keys = keysIn(saved).map(({ apiKey }) => apiKey);
+    // Header values are secrets too, but a short one, such as a team's name, is no key.
+    const values = keysIn(saved).flatMap(({ headers }) => headers.map(([, value]) => value));
+    const secrets = [...envKeys(this.#env), ...keys, ...values.filter((value) => value.length >= SHORTEST_KEY)];
+    return secrets.some((secret) => showsKey(name, secret));
+  }
+
+  /** Throw if `name` is or holds a key and is no connection's in `saved` (`showsKey`). */
+  #checkNotKey(saved: SavedConnections, name: string): void {
+    if (this.#showsKey(saved, name)) throw new AuthError(keyNameError().message);
   }
 
   /** Return the entry `name` of `saved`, read from this store; throw if there is none. */
   #found(saved: SavedConnections, name: string): Entry {
     const entry = saved.entries.get(name);
     if (entry !== undefined) return entry;
+    this.#checkNotKey(saved, name);
     const at = this.#isDefault ? "" : ` --auth-file ${shellQuote(this.path)}`;
     throw new AuthError(`There is no connection '${name}'; run \`yian connection list${at}\` to list them`);
   }
@@ -1161,7 +1202,8 @@ export class ConnectionStore {
    * there is none; `makeDefault` makes it both.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
-   *   connection, the name holds its key or is another provider's, or storage fails.
+   *   connection, the name is or holds a key (`showsKey`) or is another provider's, another connection's
+   *   name shows this key, or storage fails.
    */
   async add(name: string, fields: ConnectionFields, options: { makeDefault?: boolean } = {}): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
@@ -1187,6 +1229,7 @@ export class ConnectionStore {
       let keptId = false;
       let keyChanged = false;
       if (previous !== undefined) checkReplaces(previous[0], provider);
+      this.#checkNotKey(saved, name);
       if (previous !== undefined && sameConnection(previous, connection, credentials)) {
         connection = new SavedConnection({ ...settings, endpoint: previous[0].endpoint, id: previous[0].id });
         keptId = true;
@@ -1195,6 +1238,11 @@ export class ConnectionStore {
           !timingSafeEqual(keyDigest(credentials), keyDigest(previous[1] as ApiKeyCredentials));
       }
       saved.entries.set(name, [connection, credentials]);
+      if (namesShowKeys(saved)) {
+        throw new AuthError(
+          "Another connection's name is or holds this API key, and run logs show names; rename that one first",
+        );
+      }
       if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);
       if (options.makeDefault || saved.default === null) saved.default = name;
       return { connection, replaced: previous?.[0] ?? null, keptId, keyChanged };
@@ -1277,8 +1325,8 @@ export class ConnectionStore {
   /**
    * Rename the saved connection `from` to `to`, keeping its id, and move the defaults naming it.
    *
-   * @throws AuthError A name is invalid, `from` saves no connection, `to` saves one or holds the
-   *   connection's key, or storage fails.
+   * @throws AuthError A name is invalid, `from` saves no connection, `to` saves one or is or holds a
+   *   key (`showsKey`), or storage fails.
    */
   async rename(from: string, to: string): Promise<SavedConnection> {
     savedName(from);
@@ -1290,6 +1338,7 @@ export class ConnectionStore {
         throw new AuthError(`There is already a connection '${to}'; remove it or pick another name`);
       }
       checkNameHidesNoKey(to, credentials);
+      this.#checkNotKey(saved, to);
       const renamed = new SavedConnection({ ...connection, name: to });
       saved.entries.delete(from);
       saved.entries.set(to, [renamed, credentials]);

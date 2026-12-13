@@ -35,6 +35,7 @@ import {
   AZURE_AD_TOKEN_ENV,
   ENV_CONNECTION_VARIABLES,
   type EnvConnectionVariable,
+  envKeys,
   OPTIONAL_API_KEY_PROVIDERS,
   PROVIDER_BASE_URL_ENV,
 } from "./api_key_env.ts";
@@ -69,7 +70,7 @@ import {
   validateBaseUrl,
   validateEndpoint,
 } from "./config.ts";
-import { checkRequestedName, validateHeaderName, validateOrganization } from "./connection_settings.ts";
+import { checkRequestedName, keyNameError, showsKey, validateHeaderName, validateOrganization } from "./connection_settings.ts";
 import {
   defaultEndpoint,
   OLLAMA_ENDPOINT,
@@ -459,7 +460,8 @@ function blockErrorText(provider: string, issue: Issue): string {
  * provider's block (`checkModelConfig`).
  *
  * Throws `ConnectionFault` if the connection is gone, can't be used, or is another one now;
- * `RangeError` if `config` requests none and there is no default, or nothing gives a model.
+ * `RangeError` if `config` requests none and there is no default, nothing gives a model, or the name is a
+ * key (`ConnectionView.refuseKey`).
  */
 export function bindConnection(
   view: ConnectionView,
@@ -496,6 +498,7 @@ export function bindConnection(
       refused = error.message;
     }
     if (now === null) {
+      if (bound === null) view.refuseKey(name);
       const absent = bound === null ? absentConnection(name, { provider, isDefault: named === null }) : undefined;
       throw fault("provider.connection_missing", null, refused ?? absent);
     }
@@ -1014,9 +1017,16 @@ export interface ConnectionView {
   /**
    * The name a call requests when it names neither a connection nor a provider:
    * `YIAN_DEFAULT_CONNECTION`, else the store's default; `null` if neither. Throws `RangeError`,
-   * never echoing the value, if `YIAN_DEFAULT_CONNECTION` isn't a name a run can request.
+   * never echoing the value, if `YIAN_DEFAULT_CONNECTION` isn't a name a run can request, or is a key
+   * (`refuseKey`).
    */
   overallDefault(): string | null;
+  /**
+   * Throw `checkConnectionName`'s refusal, a `RangeError`, if no connection here has `name` and it is or
+   * holds a key: one the environment's key variables set or the store saves now. Call it before saying
+   * that `name` isn't there, or recording it.
+   */
+  refuseKey(name: string): void;
   /** `YIAN_DEFAULT_MODEL`: the model of a call whose layers and connection set none; `null` if unset. */
   readonly defaultModel: string | null;
 }
@@ -1052,7 +1062,12 @@ export function connectionView(
   const envDefault = env("YIAN_DEFAULT_CONNECTION") || null;
   const visible = (connection: NamedConnection | undefined) =>
     connection === undefined || (allowed !== null && !allowed.has(connection.name)) ? null : connection;
+  const refuseKey = (name: string) => {
+    if (byName.has(name) || name.startsWith("env:")) return;
+    if (envKeys(env).some((key) => showsKey(name, key)) || (store !== false && store.showsKey(name))) throw keyNameError();
+  };
   return Object.freeze({
+    refuseKey,
     byName(name: string): NamedConnection | null {
       const refusal = environment.refused.get(name);
       if (refusal !== undefined && (allowed === null || allowed.has(name))) throw new YianRangeError(refusal);
@@ -1075,7 +1090,8 @@ export function connectionView(
     overallDefault(): string | null {
       if (envDefault === null) return state?.default ?? null;
       try {
-        return checkRequestedName(envDefault);
+        refuseKey(checkRequestedName(envDefault));
+        return envDefault;
       } catch (error) {
         if (error instanceof RangeError) throw new YianRangeError(`Invalid YIAN_DEFAULT_CONNECTION: ${error.message}`);
         throw error;
@@ -1140,7 +1156,8 @@ function requestedName(view: ConnectionView, layers: { connection?: string | nul
  * Resolve the connection a start whose layers set `layers` requests (`requestedName`), in `view`.
  * Return `null` when it requests none. Synchronous, as the view is.
  *
- * @throws {RangeError} As `requestedName` does, or the name gives a refused `env:` connection.
+ * @throws {RangeError} As `requestedName` does, or the name gives a refused `env:` connection or is a key
+ *   (`ConnectionView.refuseKey`).
  */
 export function resolveRequested(
   view: ConnectionView,
@@ -1149,6 +1166,7 @@ export function resolveRequested(
   const name = requestedName(view, layers);
   if (name === null) return null;
   const connection = view.byName(name);
+  if (connection === null) view.refuseKey(name);
   return Object.freeze({
     name,
     connection,

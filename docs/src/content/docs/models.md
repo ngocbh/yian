@@ -201,6 +201,9 @@ llm_config:
   [host fault](/reference/#host-faults). It goes on once the connection is back.
 - The run log records each connection an agent used: its name, id, provider, endpoint, organization,
   project and header names, never a secret.
+- Messages and the log show names, so one that looks like an API key, or is or holds a key yian has, saved
+  or in a key variable, is refused without being shown. A key yian doesn't have can look like any other
+  name, so never put one where a name goes.
 
 None of a connection's settings go in an `llm_config`, a flow's or a
 [host's](/embedding/#runflow-options): `api_key`, `base_url`, `organization`, `project` and `headers`

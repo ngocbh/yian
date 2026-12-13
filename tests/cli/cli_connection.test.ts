@@ -3261,6 +3261,7 @@ describe("connection add", () => {
   test.each<[string, string[], string]>([
     ["an env: name", ["env:OPENAI_API_KEY"], "Connection names starting with env: are reserved for environment keys"],
     ["a bad name", [PASTED], NAMES],
+    ["a name that is the key of a variable", ["private-key", "--provider", "ollama"], "A connection name can't look like an API key; pick a short name of your own"],
     ["an unknown provider", ["work", "--provider", PASTED], `--provider is one of: ${PROVIDERS}`],
     ["an unknown method", ["openai", "--method", PASTED], "--method is one of: api_key, subscription, none"],
     ["a hyphen in a method", ["openai", "--method", "api-key"], "--method is one of: api_key, subscription, none"],

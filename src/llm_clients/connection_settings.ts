@@ -159,6 +159,22 @@ const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 // What a pasted key that fits a name holds: an `sk-` prefix, or a run of hex digits, as Azure's 32.
 const KEY_SHAPED = /^sk-|[0-9a-f]{16}/;
 
+/** The fewest characters of a secret that isn't taken for a common word when it is part of a name. */
+export const SHORTEST_KEY = 8;
+
+/** Return the refusal of a connection name that looks like an API key, or is or holds one yian has (`showsKey`). */
+export function keyNameError(): YianRangeError {
+  return new YianRangeError("A connection name can't look like an API key; pick a short name of your own");
+}
+
+/**
+ * Whether the connection name `name` is the key `key` or holds it. A short key, such as a local server's
+ * dummy one, is looked for only as the whole name, as it is part of many.
+ */
+export function showsKey(name: string, key: string): boolean {
+  return name === key || (key.length >= SHORTEST_KEY && name.includes(key));
+}
+
 /**
  * Return `name` if it can name a saved connection: 1 to 32 lowercase letters, digits and hyphens,
  * starting and ending with a letter or digit, and not shaped like an API key, since names show in
@@ -168,7 +184,7 @@ const KEY_SHAPED = /^sk-|[0-9a-f]{16}/;
 export function checkConnectionName(name: unknown): string {
   if (typeof name === "string" && CONNECTION_NAME.test(name)) {
     if (!KEY_SHAPED.test(name)) return name;
-    throw new YianRangeError("A connection name can't look like an API key; pick a short name of your own");
+    throw keyNameError();
   }
   if (typeof name === "string" && name.startsWith("env:")) {
     throw new YianRangeError("Connection names starting with env: are reserved for environment keys");

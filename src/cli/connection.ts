@@ -60,6 +60,7 @@ import {
 } from "../llm_clients/config.ts";
 import {
   checkConnectionName,
+  keyNameError,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -1462,6 +1463,8 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     const options = withAzureVariable(provider, addOptions(provider, loginOptions(o), io.env), io.env);
     const sources = checkLogin(provider, options, ctx);
     const store = commandStore(o, ctx);
+    // Before a key is asked for or a sign-in starts, as `add` would refuse the name after it.
+    if (store.showsKey(name)) throw new AuthError(keyNameError().message);
     const makeDefault = o["default"] === true;
     const document = (added: AddedConnection) => ({
       connection: connectionDocument(added.connection),

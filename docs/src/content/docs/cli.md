@@ -713,8 +713,8 @@ Saved connection work: openai, api_key, model gpt-5.5, endpoint https://api.open
 Default connection: work
 ```
 
-A name is 1 to 32 lowercase letters, digits and hyphens, and one that looks like an API key, or holds
-the key it is saved with, is refused, as run logs show names. A provider's name needs no `--provider`:
+A name is 1 to 32 lowercase letters, digits and hyphens. One that looks like an API key, or is or holds
+a [key yian has](/models/#connections), is refused, as run logs show names. A provider's name needs no `--provider`:
 `yian connection add anthropic`. Off a terminal, give every value the command would ask for.
 
 | Flag | Value | What it does |

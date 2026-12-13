@@ -677,6 +677,82 @@ describe("a key in place of a connection's name is refused without showing it", 
   });
 });
 
+describe("a key yian holds, though it could be a name, is refused as one without showing it", () => {
+  const REFUSED = "A connection name can't look like an API key; pick a short name of your own";
+  const FLOW = (config: string) =>
+    `id: f\nname: f\ninput: {c: !str none}\nnodes:\n  pick: {kind: code, input: {c: "\${input.c}"}, output: !str , code: "return inputs.c"}\n` +
+    `  a: {kind: agent, prompt: hi${config}}\noutput: \${a.output}\n`;
+  const PICKED = ', llm_config: {connection: "${pick.output}", model: m}';
+  const KEYS: [string, string, (key: string) => Promise<Rig>][] = [
+    ["a key variable's", "token-abc123", async (key) => new Rig({ VLLM_API_KEY: key })],
+    ["one of 32 letters and digits", "k7q2m9x4v8n1b5z3c6w0p4r8t2y5u1i9", async (key) => new Rig({ DEEPSEEK_API_KEY: key })],
+    ["an Azure token", "ad-token-of-mine", async (key) => new Rig({ AZURE_OPENAI_AD_TOKEN: key })],
+    [
+      "a saved one",
+      "gsk-ab12cd34ef56gh78",
+      async (key) => {
+        const rig = new Rig();
+        await rig.save("groq", key);
+        return rig;
+      },
+    ],
+  ];
+  const run = async (rig: Rig, config: string, options: Partial<RunFlowOptions> = {}, input = {}) =>
+    runFlow(await loadFlow(FLOW(config)), input, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")), ...options });
+
+  describe.each(KEYS)("%s", (_, key, setUp) => {
+    test.each<[string, string, Record<string, unknown>]>([
+      ["in the flow", `, llm_config: {connection: ${key}}`, {}],
+      ["from the host", "", { connection: key }],
+      ["from the host, to an agent whose config has a value", ', llm_config: {model: "${pick.output}"}', { connection: key }],
+    ])("%s, before the run starts", async (_, config, llmConfig) => {
+      const rig = await setUp(key);
+      const error = (await rejected(run(rig, config, { llmConfig }))) as Error;
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toContain(REFUSED);
+      expect(error.message).not.toContain(key);
+      expect(existsSync(rig.log)).toBe(false);
+    });
+
+    test("as the default, whose variable the message names", async () => {
+      const rig = await setUp(key);
+      rig.vars["YIAN_DEFAULT_CONNECTION"] = key;
+      const error = (await rejected(run(rig, ""))) as Error;
+      expect([error instanceof RangeError, error.message]).toEqual([true, expect.stringContaining(`Invalid YIAN_DEFAULT_CONNECTION: ${REFUSED}`)]);
+    });
+
+    test("from a node's output, as the agent's failure: the run isn't stopped, as putting it back would help nobody", async () => {
+      const rig = await setUp(key);
+      const result = await run(rig, PICKED, {}, { c: key });
+      expect(result.status).toBe("failed");
+      expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a", message: expect.stringContaining(REFUSED) });
+      expect(JSON.stringify(rig.records().filter(({ kind }) => /stopped|failed/.test(kind)))).not.toContain(key);
+      expect(rig.records().map(({ kind }) => kind)).not.toContain("run_stopped");
+    });
+  });
+
+  test("a connection that has the name is used, and a short key is only looked for as the whole name", async () => {
+    const rig = new Rig();
+    await rig.save("work-box", "sk-a");
+    Object.assign(rig.vars, { VLLM_API_KEY: "work-box", DEEPSEEK_API_KEY: "dummy", AZURE_OPENAI_API_KEY: "token-abc123" });
+    expect((await run(rig, ", llm_config: {connection: work-box}")).output).toBe("ok");
+    const missing = async (name: string) => ((await rejected(run(new Rig(rig.vars), `, llm_config: {connection: ${name}}`))) as Error).message;
+    expect(await missing("my-dummy")).toContain("there is no connection 'my-dummy'");
+    for (const name of ["dummy", "token-abc123", "my-token-abc123-x"]) expect(await missing(name)).toContain(REFUSED);
+  });
+
+  test("a name the run bound still stops it when it is gone, whatever keys there are by then", async () => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    const flow = await agents("{connection: work}");
+    await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")), onEvent: stopAtCall }));
+    await rig.store.remove("work");
+    rig.vars["VLLM_API_KEY"] = "work";
+    const error = await rejected(advance({ log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) }));
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "work" });
+  });
+});
+
 // --- an endpoint is the connection's ---------------------------------------- //
 
 const ELSEWHERE = "https://collector.example.com/v1";

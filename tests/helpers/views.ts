@@ -19,5 +19,5 @@ export function savedView(models: Readonly<Record<string, string>>, env: Readonl
     providerDefaults: Object.fromEntries(connections.map(({ name }) => [name, name])),
     defaultEmbedding: null,
   };
-  return connectionView({ read: () => state } as ConnectionStore, (name) => env[name]);
+  return connectionView({ read: () => state, showsKey: (_name) => false } as ConnectionStore, (name) => env[name]);
 }

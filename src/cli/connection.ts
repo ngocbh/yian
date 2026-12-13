@@ -718,7 +718,7 @@ async function signInLines(
 /** How a message ends that tells a subscription's sign-in is over. */
 const SIGN_IN_ENDED = /; sign in again$/;
 
-/** Whether `error`, met using a saved subscription, means that its sign-in is over. */
+/** Whether `error` means that a subscription's sign-in is over; no other login meets such an error. */
 function signInEnded(error: unknown): boolean {
   return error instanceof AuthError && (error.status === 401 || SIGN_IN_ENDED.test(error.message));
 }
@@ -746,7 +746,7 @@ const WARNED = new Set<string>();
  * @param store The store that holds the login. A subscription's refreshed token is saved there.
  * @param connection Its connection there, with the model to ask.
  * @param stop The command's stop.
- * @param signIn The command that signs in to `connection` again, for one whose sign-in may be over.
+ * @param signIn The command that signs in to a subscription again, for a connection saved before.
  * @returns `null` when the model replied; otherwise the error's name and a short message without
  *   any credential the call sent, then `signIn` when the sign-in is over.
  * @throws The stop's reason when `stop` aborts during the check.
@@ -806,7 +806,8 @@ export async function modelAnswers(
     // A stopped call throws the signal's reason: the stop's is a cancel, rethrown; the deadline's
     // is `timedOut`, reported below like any failure.
     if (stop.aborted) throw failure;
-    // `connectionCredentials` words a refused refresh for a run; its cause is the refusal itself.
+    // `connectionCredentials` words a refused refresh for a run; its cause is the refusal itself. A fault
+    // is a run's too, and names the connection by its provider.
     const cause = failure instanceof AuthError ? failure.cause : null;
     const error = cause instanceof AuthError && !(cause instanceof ConnectionFault) ? cause : failure;
     const message = error instanceof Error ? error.message : String(error);
@@ -1644,11 +1645,10 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
   return guarded(io, deps, guard, async ({ signal, ...ctx }) => {
     const store = commandStore(o, { signal, ...ctx });
     const connection = store.require(name);
-    const { id, provider, method } = connection;
+    const { id, provider } = connection;
     const model = (o["model"] as string | undefined) ?? connection.model;
     if (model === "") throw new AuthError("--model needs a model name");
-    const words = `${name} --provider ${provider} --method subscription`;
-    const signIn = method === "subscription" ? connectionCommands(o).add(words) : undefined;
+    const signIn = connectionCommands(o).add(`${name} --provider ${provider} --method subscription`);
     let models: readonly string[] | null = null;
     let listingError: string | null = null;
     try {
@@ -1656,7 +1656,7 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
     } catch (error) {
       if (!(error instanceof AuthError) && !(error instanceof ModelListError)) throw error;
       if (error instanceof AuthError) {
-        throw signIn !== undefined && signInEnded(error) ? new AuthError(offerSignIn(error.message, signIn)) : error;
+        throw signInEnded(error) ? new AuthError(offerSignIn(error.message, signIn)) : error;
       }
       listingError = error.message;
     }

@@ -1817,6 +1817,19 @@ describe("modelAnswers", () => {
     );
   });
 
+  test("a refused refresh is told as the refusal, and a connection that changed as it is told", async () => {
+    const store = new ConnectionStore(join(tmp, "auth", "auth.json"));
+    const { connection } = await store.add("me", { provider: "openai", credentials: new ApiKeyCredentials("private-key"), model: "m1" });
+    const answer = (message: string, cause: Error) => {
+      const chatModel = (() => Promise.reject(new AuthError(message, { cause }))) as NonNullable<AuthDeps["chatModel"]>;
+      return modelAnswers(store, connection, io(), { chatModel }, never, "`sign-in`");
+    };
+    expect(await answer("Refused. Start a new run", new AuthError("Refused; sign in again"))).toBe("AuthError: Refused; sign in again with `sign-in`");
+    expect(await answer("Refused. Start a new run", new AuthError("Refused"))).toBe("AuthError: Refused");
+    const fault = new ConnectionFault({ code: "provider.connection_changed", connection: "openai" });
+    expect(await answer("It changed", fault)).toBe("AuthError: It changed");
+  });
+
   // The real factory resolves the login, reading no store and no ambient key.
   test.each<[string, string | null, string, Record<string, string>, string, Record<string, string | null>]>([
     [
@@ -3349,6 +3362,7 @@ describe("connection add", () => {
     ["a local server over plain http", ["xai", "--endpoint", "http://localhost:4000/v1"], {}, "http://localhost:4000/v1"],
     ["a keyless server over plain http", ["vllm", "--method", "none", "--endpoint", "http://gpu-box:8000/v1"], {}, "http://gpu-box:8000/v1"],
     ["ollama's, as runs read it", ["ollama", "--endpoint", "http://gpu-box:11434/v1/"], {}, "http://gpu-box:11434"],
+    ["--endpoint over azure's variable", ["azure", "--endpoint", "https://q.openai.azure.com/"], { OPENAI_API_VERSION: "v", AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com/" }, "https://q.openai.azure.com/"],
     ["azure's variable", ["azure"], { OPENAI_API_VERSION: "v", AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com/" }, "https://r.openai.azure.com/"],
   ])("checks and saves the login at %s", async (_, argv, env, endpoint) => {
     const keys = { XAI_API_KEY: "k", ANTHROPIC_API_KEY: "k", OPENAI_API_KEY: "k", AZURE_OPENAI_API_KEY: "k" };

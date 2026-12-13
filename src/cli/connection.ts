@@ -39,6 +39,7 @@ import {
   ApiKeyCredentials,
   AuthError,
   type ConnectionFields,
+  ConnectionFault,
   ConnectionStore,
   type DeletedStore,
   type OAuthCredentials,
@@ -714,6 +715,19 @@ async function signInLines(
   await printJson({ event: "done", ...done }, stdout);
 }
 
+/** How a message ends that tells a subscription's sign-in is over. */
+const SIGN_IN_ENDED = /; sign in again$/;
+
+/** Whether `error`, met using a saved subscription, means that its sign-in is over. */
+function signInEnded(error: unknown): boolean {
+  return error instanceof AuthError && (error.status === 401 || SIGN_IN_ENDED.test(error.message));
+}
+
+/** Return `message`, of an error that is `signInEnded`, naming `command` as the way to sign in again. */
+function offerSignIn(message: string, command: string): string {
+  return `${message.replace(SIGN_IN_ENDED, "")}; sign in again with ${command}`;
+}
+
 // The texts the reply check's other warnings have emitted, so each shows once per process.
 const WARNED = new Set<string>();
 
@@ -732,8 +746,9 @@ const WARNED = new Set<string>();
  * @param store The store that holds the login. A subscription's refreshed token is saved there.
  * @param connection Its connection there, with the model to ask.
  * @param stop The command's stop.
+ * @param signIn The command that signs in to `connection` again, for one whose sign-in may be over.
  * @returns `null` when the model replied; otherwise the error's name and a short message without
- *   any credential the call sent.
+ *   any credential the call sent, then `signIn` when the sign-in is over.
  * @throws The stop's reason when `stop` aborts during the check.
  */
 export async function modelAnswers(
@@ -742,6 +757,7 @@ export async function modelAnswers(
   io: CliIo,
   deps: AuthDeps,
   stop: AbortSignal,
+  signIn?: string,
 ): Promise<string | null> {
   const { id, provider, model } = connection;
   const secrets = store.secrets(id);
@@ -786,16 +802,21 @@ export async function modelAnswers(
         throw deadline.aborted && !stop.aborted ? timedOut : error;
       }
     });
-  } catch (error) {
+  } catch (failure) {
     // A stopped call throws the signal's reason: the stop's is a cancel, rethrown; the deadline's
     // is `timedOut`, reported below like any failure.
-    if (stop.aborted) throw error;
+    if (stop.aborted) throw failure;
+    // `connectionCredentials` words a refused refresh for a run; its cause is the refusal itself.
+    const cause = failure instanceof AuthError ? failure.cause : null;
+    const error = cause instanceof AuthError && !(cause instanceof ConnectionFault) ? cause : failure;
     const message = error instanceof Error ? error.message : String(error);
     // Read again: the call may have refreshed a token.
     const folded = redactKeys(message, [...secrets, ...store.secrets(id)]).split(/\s+/).filter(Boolean).join(" ");
     // Cut by code points, so no surrogate pair splits.
     const text = Array.from(folded).slice(0, 200).join("");
-    return error instanceof Error ? `${error.name}: ${text}` : text;
+    const said = error instanceof Error ? `${error.name}: ${text}` : text;
+    // Never cut, or it wouldn't work as printed.
+    return signIn !== undefined && signInEnded(error) ? offerSignIn(said, signIn) : said;
   }
   if (responsesOnly) {
     await io.stdout.write(
@@ -1608,6 +1629,8 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
     const { id, provider, method } = connection;
     const model = (o["model"] as string | undefined) ?? connection.model;
     if (model === "") throw new AuthError("--model needs a model name");
+    const words = `${name} --provider ${provider} --method subscription`;
+    const signIn = method === "subscription" ? connectionCommands(o).add(words) : undefined;
     let models: readonly string[] | null = null;
     let listingError: string | null = null;
     try {
@@ -1615,17 +1638,14 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
     } catch (error) {
       if (!(error instanceof AuthError) && !(error instanceof ModelListError)) throw error;
       if (error instanceof AuthError) {
-        const ended = /; sign in again$/;
-        if (method !== "subscription" || !(error.status === 401 || ended.test(error.message))) throw error;
-        const command = connectionCommands(o).add(`${name} --provider ${provider} --method subscription`);
-        throw new AuthError(`${error.message.replace(ended, "")}; sign in again with ${command}`);
+        throw signIn !== undefined && signInEnded(error) ? new AuthError(offerSignIn(error.message, signIn)) : error;
       }
       listingError = error.message;
     }
     const listed = models?.includes(model) === true;
     // What it says on stdout goes to stderr beside a document.
     const checkIo = json ? { ...io, stdout: io.stderr } : io;
-    const problem = listed ? null : await modelAnswers(store, { ...connection, model }, checkIo, deps, signal);
+    const problem = listed ? null : await modelAnswers(store, { ...connection, model }, checkIo, deps, signal, signIn);
     if (store.get(name)?.id !== id) {
       throw new AuthError(`The connection '${name}' was renamed, replaced or removed while it was checked; try again`);
     }

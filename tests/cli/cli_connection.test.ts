@@ -4289,6 +4289,49 @@ describe("connection check", () => {
     expect((await c.call(["me"])).code).toBe(0);
   });
 
+  test("a sign-in that ended by the prompt says so as one that ended before the listing, its command whole", async () => {
+    const c = await checking();
+    // A path longer than a failure's message may be, with a space.
+    const folder = join(tmp, `my ${"auth".repeat(50)}`);
+    mkdirSync(folder, { mode: 0o700 });
+    const path = join(folder, "auth.json");
+    const store = new ConnectionStore(path);
+    const credentials = tokens(1, 4102444800);
+    // The token is due for a refresh once the models are listed.
+    c.service.service.subscriptionModels = async () => {
+      await store.add("me", { provider: "openai", credentials: tokens(1), model: "gpt-test" });
+      return ["gpt-a"];
+    };
+    let status = 400;
+    const asked: string[] = [];
+    const spy = spyOn(globalThis, "fetch").mockImplementation((async (url: unknown) => {
+      asked.push(String(url));
+      const body = JSON.stringify(status === 400 ? { error: "invalid_grant" } : {});
+      return new globalThis.Response(body, { status, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch);
+    const check = async () => {
+      await store.add("me", { provider: "openai", credentials, model: "gpt-test" });
+      return c.call(["me", "--auth-file", path], { chatModel: chatModelFromConfig });
+    };
+    const failed = "Connection me: its endpoint lists 1 model, but not gpt-test; gpt-test didn't answer: AuthError: OpenAI authentication request failed";
+    const command = `yian connection add me --provider openai --method subscription --auth-file '${path}'`;
+    try {
+      expect(await check()).toEqual({ code: 1, out: "", err: `${failed} (HTTP 400, invalid_grant); sign in again with \`${command}\`\n` });
+      status = 401;
+      expect((await check()).err).toBe(`${failed} (HTTP 401); sign in again with \`${command}\`\n`);
+      status = 503;
+      expect((await check()).err).toBe(`${failed} (HTTP 503)\n`);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(new Set(asked)).toEqual(new Set(["https://auth.openai.com/oauth/token"]));
+    c.service.service.subscriptionModels = async () => ["gpt-test"];
+    const [signIn] = offeredIn(`\`${command}\``);
+    const again = await connection([...signIn!.slice(1), "--login", "device", "--model", "gpt-test"], fakeIo({ env: c.env }), c.deps);
+    expect(again.code).toBe(0);
+    expect((await c.call(["me", "--auth-file", path])).code).toBe(0);
+  });
+
   test.each(["SIGINT", "SIGTERM", "SIGHUP"])("%s during a token's refresh ends the check once the new token is saved", async (name) => {
     const c = await checking();
     for (const argv of [["me"], ["me", "--json"]]) {

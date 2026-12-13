@@ -6396,6 +6396,39 @@ output: "\${sure.output} \${a.output}"
   );
 
   test(
+    "is stopped by a lock on the saved logins, and reads that it may go on when it is tried again",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          let busy = true;
+          const move: typeof advance = async (options) => {
+            if (busy) throw new StorageError("Timed out waiting for credential storage", { retryable: true });
+            return advance(options);
+          };
+          const children = childRuns({ advance: move });
+          const log = await boss();
+          const owner = reporting(children, log);
+          await owner.start(await flow(ASK), {});
+          const { asks, seq } = await settled(children, "r1");
+          await reported(log, 1);
+          await owner.answer("r1", asks![0]!.call, "yes");
+          const note = "the host's saved connections are in use, so it stopped. That may pass: anything you send it tries again, or tell the user";
+          const status = await settled(children, "r1", seq);
+          expect([status.status, status.stop, status.note]).toEqual(["stopped", { code: "storage", retryable: true }, note]);
+          // It rests until it is tried again, and stopped the same way it is no news.
+          children.nudge("r1");
+          expect((await reported(log, 2)).text).toBe(`run r1 stopped: ${note}`);
+          busy = false;
+          children.nudge("r1");
+          expect(await settled(children, "r1", children.status("r1").seq)).toMatchObject({ status: "succeeded" });
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "goes on with the connection the host names in its place, one its list allows, and keeps no other rebind",
     async () => {
       await withWarnings(

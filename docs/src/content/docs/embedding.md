@@ -1399,9 +1399,9 @@ When a connection a child uses is gone or is another one now, or your saved logi
 is `stopped`, not `failed`: its run can go on once a person fixes that.
 
 - Its status has a `stop`: `{code, connection}`, the code and the name of the `ConnectionFault`, with
-  `standsFor` after a rebind; or `{code: "storage"}`. The `note` tells the owner's model what happened and
-  that only a person can fix it. How to fix it is in the fault's own message, which your process gets as a
-  warning.
+  `standsFor` after a rebind; or `{code: "storage"}`, with `retryable: true` when the logins were only locked
+  for too long. The `note` tells the owner's model what happened and that only a person can fix it, or, for a
+  lock, that it may pass. How to fix it is in the fault's own message, which your process gets as a warning.
 - Once it is fixed, call `driver.nudge(id)`. Each delivery to the child tries again too.
 - `await driver.rebind(id, { work: "work-2" })` moves it on with another connection, as `advance`'s
   [`rebind`](#rebind-a-connection) does, and returns its status. That is still `stopped` when another name is

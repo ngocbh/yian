@@ -218,10 +218,11 @@ const MESSAGE = builtinType("Message")!;
 /**
  * Why a child can't go on until a person acts: an agent's connection is gone or another one now, by the name
  * the run asks for (`standsFor` is its own, after a rebind), or the saved logins can't be read (`storage`).
+ * `retryable` ones were only locked for too long, so trying again may do.
  */
 export type ChildStop =
   | { readonly code: ConnectionFaultCode; readonly connection: string; readonly standsFor?: string }
-  | { readonly code: "storage" };
+  | { readonly code: "storage"; readonly retryable?: true };
 
 /** Where a child run stands, as the model of the run that owns it is told. */
 export interface ChildStatus {
@@ -277,8 +278,8 @@ export interface ChildStatus {
   /**
    * Something the driver couldn't do with the run, in words: a delivery the run or the driver
    * refused, or one made after `dispose` (only on the status that call returns); the error that stopped the
-   * driver of a failed child; or why a child is `stopped`, and that only a person can fix it. What the host
-   * may do about it is in the fault's own message, which the host is warned of.
+   * driver of a failed child; or why a child is `stopped`, and that only a person can fix it or that it may
+   * pass. What the host may do about it is in the fault's own message, which the host is warned of.
    */
   readonly note?: string;
   /** The child's run log. */
@@ -2077,7 +2078,11 @@ export class ChildFlows {
   #stopped(child: Child, stop: ChildStop, fault: unknown): void {
     const known = isDeepStrictEqual(child.stopped?.stop, stop);
     if (!known) warn(`run ${child.id} stopped: ${(fault as Error).message}`);
-    const note = `${stopReason(stop)}, so it can't go on. Only a person can fix that: tell the user`;
+    const next =
+      stop.code === "storage" && stop.retryable
+        ? "so it stopped. That may pass: anything you send it tries again, or tell the user"
+        : "so it can't go on. Only a person can fix that: tell the user";
+    const note = `${stopReason(stop)}, ${next}`;
     this.#publish(child, { run: child.id, status: "stopped", stop, note, log: child.log });
     if (!known) child.stopped = { stop, seq: child.status.seq };
     this.#settled(child);
@@ -2609,9 +2614,9 @@ function untilSent(sending: Promise<void>, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Why a pass that threw `error` can go on later, once a person acts; `null` for any other error. */
+/** Why a pass that threw `error` can go on later, mostly once a person acts; `null` for any other error. */
 function stopOf(error: unknown): ChildStop | null {
-  if (isStorageError(error)) return { code: "storage" };
+  if (isStorageError(error)) return { code: "storage", ...(error.retryable ? { retryable: true } : {}) };
   if (!(error instanceof ConnectionFault)) return null;
   const { code, connection, standsFor } = error;
   return { code, connection, ...(standsFor === null ? {} : { standsFor }) };
@@ -2619,7 +2624,7 @@ function stopOf(error: unknown): ChildStop | null {
 
 /** @internal What `stop` is, in words that hold nothing only the host may read. */
 export function stopReason(stop: ChildStop): string {
-  if (stop.code === "storage") return "the host's saved connections can't be read";
+  if (stop.code === "storage") return `the host's saved connections ${stop.retryable ? "are in use" : "can't be read"}`;
   const named = `its connection '${stop.connection}'${stop.standsFor === undefined ? "" : `, now '${stop.standsFor}',`}`;
   return `${named} ${stop.code === "provider.connection_missing" ? "is missing" : "was replaced or changed"}`;
 }

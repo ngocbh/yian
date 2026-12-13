@@ -4532,6 +4532,57 @@ test("a sign-in for a host says what connection add does, its environment counte
   expect(said[0]).toContain("YIAN_DEFAULT_PROVIDER overrides the saved default 'xai'");
 });
 
+describe("a sign-in to Azure for a host", () => {
+  const RESOURCE = "https://r.openai.azure.com/";
+  const PROMPTED = "https://typed.openai.azure.com/";
+  const ENDPOINT = "Azure OpenAI endpoint (https://<resource>.openai.azure.com/):";
+
+  /** Sign in with `env`, and return what was said and asked, in order, and the saved connection. */
+  async function signsIn(env: Record<string, string>) {
+    const c = adding({ OPENAI_API_VERSION: "v", ...env });
+    const shown: string[] = [];
+    const answers: Record<string, string> = { [ENDPOINT]: PROMPTED, "azure API key:": "private-typed", "Deployment name:": "dep" };
+    const terminal: NonNullable<AuthDeps["terminal"]> = {
+      askText: async (label) => {
+        shown.push(label);
+        return answers[label]!;
+      },
+      askChoice: async () => null,
+      close: () => {},
+    };
+    const io = { ...fakeIo({ env: c.env }).io, stdout: { write: async (text: string) => void shown.push(text) } };
+    const { signal } = new AbortController();
+    expect(await signIn("azure", io, { terminal, deps: c.deps, signal })).toBe("dep");
+    const saved = c.store.get("azure")!;
+    expect(c.answers().map((each) => each.slice(2))).toEqual([[env["AZURE_OPENAI_API_KEY"] ?? "private-typed", saved.endpoint]]);
+    return { shown: shown.slice(0, shown.indexOf("Deployment name:")), endpoint: saved.endpoint };
+  }
+
+  test("says which endpoint its variable names before it asks for the key", async () => {
+    expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE })).toEqual({
+      shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:"],
+      endpoint: RESOURCE,
+    });
+  });
+
+  test("asks for an endpoint when the variable is unset, or says why it can't be used", async () => {
+    const asked = { shown: [ENDPOINT, "azure API key:"], endpoint: PROMPTED };
+    expect(await signsIn({})).toEqual(asked);
+    rmSync(join(tmp, "auth"), { recursive: true });
+    expect(await signsIn({ AZURE_OPENAI_ENDPOINT: `https://${PASTED}@r.example/` })).toEqual({
+      ...asked,
+      shown: [expect.stringMatching(/^AZURE_OPENAI_ENDPOINT must be a lowercase https:.*\n$/), ...asked.shown],
+    });
+  });
+
+  test("says no endpoint before a key it doesn't ask for, which the endpoint could hold by mistake", async () => {
+    expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE, AZURE_OPENAI_API_KEY: "private-key" })).toEqual({
+      shown: [],
+      endpoint: RESOURCE,
+    });
+  });
+});
+
 describe("a store yian connection can't change or read", () => {
   test.each(
     ["remove me", "remove me --json", "remove --all", "remove --all --json", "default work", "rename me home"],

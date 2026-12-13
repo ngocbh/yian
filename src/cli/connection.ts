@@ -1178,8 +1178,8 @@ export interface SignInOptions {
 
 /**
  * Sign in to `provider` and save the login in `io.env`'s store, as `yian connection add PROVIDER` does,
- * what it says going to `io.stdout`; returns the login's model. A cancelled or failed sign-in saves
- * nothing.
+ * what it says going to `io.stdout`; returns the login's model. When AZURE_OPENAI_ENDPOINT can't be used, it
+ * asks for an endpoint instead of refusing. A cancelled or failed sign-in saves nothing.
  *
  * @throws {AuthError} The sign-in failed or was cancelled.
  * @throws The signal's reason once it aborts.
@@ -1187,8 +1187,19 @@ export interface SignInOptions {
 export async function signIn(provider: string, io: CliIo, options: SignInOptions): Promise<string> {
   const { signal } = options;
   const ctx: SetupContext = { io, ...options };
-  const login = addOptions(provider, { header: [] }, io.env);
+  let login = addOptions(provider, { header: [] }, io.env);
   const sources = checkLogin(provider, login, ctx);
+  try {
+    login = withAzureVariable(provider, login, io.env);
+    // Where a key typed next goes.
+    if (login.endpoint !== undefined && keyVariable(provider, io) === null) {
+      await io.stdout.write(`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${login.endpoint}\n`);
+    }
+  } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
+    // The sign-in asks for another.
+    await io.stdout.write(`${error.message}\n`);
+  }
   const store = new ConnectionStore(null, { env: io.env, signal });
   const added = await saveLogin(store, provider, provider, login, sources, false, ctx);
   await io.stdout.write(savedNote(added));
@@ -1384,15 +1395,14 @@ async function addedProvider(given: string | undefined, name: string, ctx: Setup
 
 /**
  * Return `given`, the options of `yian connection add`, as a sign-in to `provider` takes them. The method
- * is the one the options given beside it need, or the provider's only one, when `--method` is absent;
- * Azure's endpoint is its variable's when `--endpoint` is.
+ * is the one the options given beside it need, or the provider's only one, when `--method` is absent.
  *
- * @throws {AuthError} The provider has no such method, an option needs another, the variable of
- *   `--api-key-env` is unset, or Azure's holds an invalid URL; no message shows a value.
+ * @throws {AuthError} The provider has no such method, an option needs another, or the variable of
+ *   `--api-key-env` is unset; no message shows a value.
  */
 function addOptions(provider: string, given: LoginOptions, env: CliIo["env"]): LoginOptions {
-  const { login, apiKeyEnv, organization, project, header } = given;
-  let { method, endpoint } = given;
+  const { login, apiKeyEnv, endpoint, organization, project, header } = given;
+  let { method } = given;
   const methods = loginMethods(provider);
   if (method === undefined) {
     const settings = [apiKeyEnv, organization, project, provider === "openai" ? endpoint : undefined];
@@ -1413,12 +1423,20 @@ function addOptions(provider: string, given: LoginOptions, env: CliIo["env"]): L
   if (method === "subscription" && endpoint !== undefined) {
     throw new AuthError("A subscription has one endpoint, so it takes no --endpoint");
   }
-  if (provider === "azure" && endpoint === undefined && env("AZURE_OPENAI_ENDPOINT")) {
-    endpoint = signInEndpoint(provider, true, env);
-  }
   // Refused before anything is asked; held to a key's rules once there is one.
   if (endpoint !== undefined) signInEndpoint(provider, method === "api_key", env, endpoint);
-  return { ...given, method, endpoint };
+  return { ...given, method };
+}
+
+/**
+ * Return `login`, to `provider`, at the endpoint AZURE_OPENAI_ENDPOINT names, when it is to Azure, gives no
+ * endpoint and the variable is set; else `login` as it is.
+ *
+ * @throws {AuthError} The variable holds a URL that can't be used, which the message doesn't show.
+ */
+function withAzureVariable(provider: string, login: LoginOptions, env: CliIo["env"]): LoginOptions {
+  if (provider !== "azure" || login.endpoint !== undefined || !env("AZURE_OPENAI_ENDPOINT")) return login;
+  return { ...login, endpoint: signInEndpoint(provider, true, env) };
 }
 
 /** What `--json` says of a connection: every field but its secret. */
@@ -1460,7 +1478,7 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     const ctx: SetupContext = { ...guard, io: json ? { ...io, stdout: io.stderr } : io, saysVariable: true };
     const name = asAuthError("", () => checkConnectionName(command.args["name"]));
     const provider = await addedProvider(o["provider"] as string | undefined, name, ctx);
-    const options = addOptions(provider, loginOptions(o), io.env);
+    const options = withAzureVariable(provider, addOptions(provider, loginOptions(o), io.env), io.env);
     const sources = checkLogin(provider, options, ctx);
     const store = commandStore(o, ctx);
     const makeDefault = o["default"] === true;

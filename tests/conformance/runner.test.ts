@@ -1181,7 +1181,7 @@ describe("run", () => {
   const CALL = "call_id: r1/n, attempt: 1, node: n";
 
   test("a resumable stub answers a call id it answered with the same answer, taking no entry", async () => {
-    // The crash cuts the agent after its reply's model_call (record 10), once `save` took its one
+    // The crash cuts the agent once its call started (record 11), as `save` took its one
     // entry; the resume sends the call again, and the stub answers it from what it gave first.
     const text =
       "kind: resume\nflow: |\n  id: f\n  name: f\n  nodes:\n    research:\n      kind: agent\n" +
@@ -1192,7 +1192,7 @@ describe("run", () => {
       "  models:\n    research:\n      agent:\n" +
       "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: tool_call, id: c1, name: save, arguments: {q: x}}]}\n" +
       "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: saved}]}\n" +
-      "  crash_after_record: 10\n" +
+      "  crash_after_record: 11\n" +
       "expect:\n  output: {status: succeeded, output: saved}\n  tool_calls:\n    save:\n" +
       "      - {args: {q: x}, attempt: 1, call_id: r1/research/2/0, node: research}\n" +
       "      - {args: {q: x}, attempt: 2, call_id: r1/research/2/0, node: research}\n";

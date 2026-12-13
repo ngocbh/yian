@@ -2463,13 +2463,14 @@ interface Host {
   resumeGate: BeforeToolCall | null;
   /** Each call the hook was asked about, in order, as `{tool, call_id, node, source, arguments, attempt, scopes}`. */
   gateCalls: Case[];
-  /** Each script entry taken, in order, with the log's `nextSequence` when it was taken. */
-  taken: { label: string; entry: Value; sequence: number }[];
+  /** Each script entry taken, in order, with the log's `nextSequence` when it was taken and the tool call that took it. */
+  taken: { label: string; entry: Value; sequence: number; callId?: string | undefined }[];
   /**
    * Put each entry taken while the log's `nextSequence` was above `last` back at its script's
-   * front, and forget the answers resumable stubs and the hook gave then.
+   * front, but one a call of `closed` took, and forget the answers resumable stubs and the hook
+   * gave then.
    */
-  putBack: (last: number) => void;
+  putBack: (last: number, closed: ReadonlySet<string>) => void;
   /** By node, the AGENT calls a resume closes `crashed`, whose results its model requests read as the closer. */
   crashed: Map<string, ReadonlySet<string>>;
   /** How a resume names the calls of the case; `calls` and `gateCalls` hold the case's names (`renumbered`). */
@@ -2606,12 +2607,12 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     throw new PermanentToolError(message);
   };
 
-  const take = (label: string, what: string): Value => {
+  const take = (label: string, what: string, callId?: string): Value => {
     const script = scripts.get(label);
     if (script === undefined) return refuse(label, `${what} found no \`${label}\` list`, `\`${label}\` is used up`);
     if (script.length === 0) return refuse(label, `${what} found \`${label}\` used up`, `\`${label}\` is used up`);
     const entry = script.shift()!;
-    taken.push({ label, entry, sequence: nextSequence(log) });
+    taken.push({ label, entry, sequence: nextSequence(log), callId });
     return entry;
   };
 
@@ -2623,7 +2624,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     if (list === undefined) calls.set(name, (list = []));
     list.push(record);
     const number = inbox.count(ctx.node, "tool_call");
-    const entry = label === null ? null : take(label, `a call to \`${name}\` from node ${reprText(ctx.node)}`);
+    const entry = label === null ? null : take(label, `a call to \`${name}\` from node ${reprText(ctx.node)}`, ctx.callId);
     if (number !== null) inbox.reached(ctx.node, { tool_call: number });
     return entry;
   };
@@ -2769,7 +2770,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
   const decided = new Map<string, { entry: Value; sequence: number }>();
   /**
    * Return the hook `gates`, the scripts at `where`, give: by visible tool name and, for a mapping,
-   * by the calling node. A call sent again after a cut gets the entry it got before; an entry
+   * by the calling node. A call asked about again after a cut gets the entry it got before; an entry
    * taken, the check reaches its point before it answers, or after it hands back its Promise for
    * a `later` entry.
    */
@@ -2789,7 +2790,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
       }
       const number = inbox.count(node, "gate_call");
       const label = `${where}.${name}${isMapping(gates[name]) ? `.${node}` : ""}`;
-      let entry = attempt > 1 ? decided.get(`${label} ${callId}`)?.entry : undefined;
+      let entry = decided.get(`${label} ${callId}`)?.entry;
       if (entry === undefined) {
         entry = take(label, `the hook's check of a call to \`${name}\` from node ${reprText(node)}`);
         decided.set(`${label} ${callId}`, { entry, sequence: taken.at(-1)!.sequence });
@@ -2828,7 +2829,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
       })
       .concat(inbox.left());
   };
-  const putBack = (last: number): void => {
+  const putBack = (last: number, closed: ReadonlySet<string>): void => {
     // An answer given after the cut goes with its entry, so a call sent again takes it again.
     for (const answers of [answered, decided]) {
       for (const [key, { sequence }] of answers) if (sequence > last) answers.delete(key);
@@ -2836,7 +2837,10 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     // Taken in `nextSequence` order, so the entries to put back are a tail.
     const first = taken.findIndex(({ sequence }) => sequence > last);
     if (first === -1) return;
-    for (const item of taken.splice(first).reverse()) scripts.get(item.label)!.unshift(item.entry);
+    const later = taken.splice(first);
+    const stays = ({ callId }: { callId?: string | undefined }) => callId !== undefined && closed.has(callId);
+    taken.push(...later.filter(stays));
+    for (const item of later.filter((each) => !stays(each)).reverse()) scripts.get(item.label)!.unshift(item.entry);
   };
   const sent = async (): Promise<void> => void (await Promise.all(delivered));
   const releaseLocks = () => {
@@ -2966,7 +2970,7 @@ const TRACE: ReadonlyMap<string, TraceRow> = new Map<string, TraceRow>([
   ["run_waiting", [null, ["node_ids"]]],
   ["inbox_closed", [null, ["inbox", "by"]]],
   ["inbox_withdrawn", [null, ["inbox", "events", "by", "chosen"]]],
-  ["interrupted", [null, ["inbox", "nodes", "by", "cancel_background", "unopened"]]],
+  ["interrupted", [null, ["inbox", "nodes", "by", "cancel_background"]]],
   ["background_settled", [null, ["handle", "outcome", "delivered", "result"]]],
   ["background_cancelled", [null, ["inbox", "handles", "by", "why"]]],
   ["background_attached", [null, ["handle", "owner", "attempt"]]],
@@ -3951,10 +3955,11 @@ function againRead(entries: readonly Value[][], entry: Value[] | undefined): Val
 
 /**
  * Return how the resume of a cut after record `k` of `records`, run `runId`'s, names the calls the uncut run
- * made after it. An agent cut off after its start's `llm_config` step records another as it starts again, so
- * each of its later steps is one higher, and a call id holds its reply's step.
+ * made after it. An agent cut off after its start's `llm_config` step records another as it starts again, and
+ * a `calls_started` step for each call it sends again (`resent` counts them by node), so each of its
+ * later steps is as many higher, and a call id holds its reply's step.
  */
-function renumbered(records: readonly RecordEnvelope[], k: number, runId: string): CallIds {
+function renumbered(records: readonly RecordEnvelope[], k: number, runId: string, resent: ReadonlyMap<string, number>): CallIds {
   // Each running agent's last step, once this start of it recorded its config.
   const running = new Map<string, number | null>();
   for (const { record, kind, payload } of records.slice(0, k + 1)) {
@@ -3964,13 +3969,15 @@ function renumbered(records: readonly RecordEnvelope[], k: number, runId: string
     if (!(record instanceof NodeStepRecord) || !running.has(node)) continue;
     if (record.step["kind"] === "llm_config" || running.get(node) !== null) running.set(node, record.n);
   }
-  const moved = (by: 1 | -1) => (text: string) => {
+  const moved = (sign: 1 | -1) => (text: string) => {
     let renamed = text;
     for (const [node, last] of running) {
       if (last === null) continue;
+      const by = 1 + (resent.get(node) ?? 0);
+      const after = last + (sign === 1 ? 0 : by);
       const before = `${runId}/${node}/`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       renamed = renamed.replace(new RegExp(`(?<![\\w/])(${before})(\\d+)(?=/\\d)`, "g"), (id, prefix: string, n: string) =>
-        Number(n) > last ? `${prefix}${Number(n) + by}` : id,
+        Number(n) > after ? `${prefix}${Number(n) + sign * by}` : id,
       );
     }
     return renamed;
@@ -3978,117 +3985,51 @@ function renumbered(records: readonly RecordEnvelope[], k: number, runId: string
   return { uncut: moved(-1), resumed: moved(1) };
 }
 
-/** An AGENT tool call a cut cut off: its tool's name, its yian call id, and whether the cut log holds its hold. */
+/** An AGENT tool call a cut cut off: its tool's name and its yian call id. */
 interface CutCall {
   readonly name: string;
   readonly callId: string;
-  readonly held: boolean;
 }
 
 /**
  * Return, by node, the AGENT tool calls a cut after record `k` of the uncut run's `records` cuts
- * off: each call a reply up to `k` made, with no result up to `k`, that the uncut run made (`made` holds the yian ids,
- * `<run>/<node>/<n>/<index>`, of its calls to stubs, of those it sent to tool modules' threads but
- * a resumable tool's, and of those the hook was asked about), by call id. These are the calls a
- * resume closes `crashed`; a call the agent never made (an ungranted tool, a reply past its
- * tool-call limit) has nothing to cut off. A memory tool's call isn't a host call, so it is
- * never here: memory tools are resumable, and the resume sends it again. A call a `pending` step
- * registered (its tool pended) is cut off only when its node is in flight at the cut and the step
- * came after the node's last wake, as a resume closes it; else it waits for its host's answer.
- * Holds narrow it, as the log shows: a held call starts only in an evaluation after its release
- * that no interrupt preceded, and a call behind a hold of its reply (a later group's) only once
- * every such hold has its record, in an evaluation after the last of their answers and releases.
- * An evaluation cut before its `llm_config` step started nothing, so it counts for neither.
+ * off, by call id: each a `calls_started` step up to `k` names, with no result up to `k`. These are
+ * the calls a resume closes `crashed`, or sends again when their tool is resumable; a call none
+ * names never started. A call a `pending` step registered (its tool pended) is cut off only when
+ * its node is in flight at the cut and the step came after the node's last wake, as a resume closes
+ * it; else it waits for its host's answer.
  */
-function cutCalls(
-  records: readonly RecordEnvelope[],
-  k: number,
-  runId: string,
-  made: ReadonlySet<string>,
-): Map<string, Map<string, CutCall>> {
-  const cut = new Map<string, Map<string, CutCall & { n: number; index: number }>>();
-  // What the records up to `k` hold: each node's latest reply (provider id to yian id), the hold
-  // steps, releases and records by yian id, and each node's starts, wakes and interrupts.
-  const replies = new Map<string, Map<string, string>>();
-  const holds = new Map<string, { node: string; n: number; groupEnd: number; seq: number }>();
-  const released = new Map<string, number>();
-  const recorded = new Map<string, number>();
-  const began = new Map<string, number>();
-  const evaluations = new Map<string, number[]>();
-  const interrupts = new Map<string, number[]>();
-  const registered = new Map<string, number>();
+function cutCalls(records: readonly RecordEnvelope[], k: number, runId: string): Map<string, Map<string, CutCall>> {
+  const cut = new Map<string, Map<string, CutCall>>();
+  // Each node's latest reply's calls, in order, and the calls its tools pended since its last wake or before.
+  const replies = new Map<string, readonly JsonObject[]>();
   const running = new Set<string>();
-  const note = (seqs: Map<string, number[]>, node: string, seq: number) => seqs.set(node, [...(seqs.get(node) ?? []), seq]);
-  for (const { record, kind, payload, seq } of records.slice(0, k + 1)) {
+  const registered = new Map<string, { node: string; id: string; awaited: boolean }>();
+  for (const { record, kind, payload } of records.slice(0, k + 1)) {
     const node = (kind === "node_failed" ? (payload["failure"] as Case)["node_id"] : payload["node_id"]) as string;
-    if (kind === "node_started" || kind === "node_woken") {
-      began.set(node, seq);
-      running.add(node);
-    }
+    if (kind === "node_started" || kind === "node_woken") running.add(node);
+    if (kind === "node_woken") for (const call of registered.values()) if (call.node === node) call.awaited = true;
     if (["node_waiting", "node_succeeded", "node_routed", "node_failed"].includes(kind)) running.delete(node);
-    if (kind === "interrupted") for (const each of payload["nodes"] as string[]) note(interrupts, each, seq);
     if (!(record instanceof NodeStepRecord)) continue;
     const { step, nodeId, n } = record;
-    if (step["kind"] === "llm_config") note(evaluations, nodeId, began.get(nodeId)!);
-    if (step["kind"] === "tool_result") {
-      const callId = replies.get(nodeId)?.get(step["call_id"] as string);
-      if (callId !== undefined) recorded.set(callId, seq);
-      cut.get(nodeId)?.delete(step["call_id"] as string);
+    if (step["kind"] === "model_call") {
+      const parts = ((step["output"] as JsonObject | null)?.["parts"] ?? []) as JsonObject[];
+      replies.set(nodeId, parts.filter((part) => part["type"] === "tool_call"));
+      cut.set(nodeId, new Map());
     }
-    if (step["kind"] === "pending" && step["held"] === true) {
-      holds.set(step["call_id"] as string, { node: nodeId, n: Number(step["reply"]), groupEnd: Number(step["group_end"]), seq });
-    } else if (step["kind"] === "pending") {
-      recorded.set(step["call_id"] as string, seq);
-      registered.set(step["call_id"] as string, seq);
+    if (step["kind"] === "calls_started") {
+      for (const index of step["calls"] as bigint[]) {
+        const { id, name } = replies.get(nodeId)![Number(index)]!;
+        cut.get(nodeId)!.set(id as string, { name: name as string, callId: `${runId}/${nodeId}/${String(step["reply"])}/${index}` });
+      }
     }
-    if (step["kind"] === "released") released.set(step["call_id"] as string, seq);
-    if (step["kind"] !== "model_call") continue;
-    const parts = ((step["output"] as JsonObject | null)?.["parts"] ?? []) as JsonObject[];
-    const calls = parts.filter((part) => part["type"] === "tool_call");
-    replies.set(nodeId, new Map(calls.map((part, index) => [part["id"] as string, `${runId}/${nodeId}/${n}/${index}`])));
-    for (const [index, part] of calls.entries()) {
-      const callId = `${runId}/${nodeId}/${n}/${index}`;
-      if (!made.has(callId)) continue;
-      let open = cut.get(nodeId);
-      if (open === undefined) cut.set(nodeId, (open = new Map()));
-      open.set(part["id"] as string, { name: part["name"] as string, callId, held: false, n, index });
+    if (step["kind"] === "tool_result") cut.get(nodeId)?.delete(step["call_id"] as string);
+    if (step["kind"] === "pending" && step["held"] !== true) {
+      registered.set(step["call_id"] as string, { node: nodeId, id: step["tool_call_id"] as string, awaited: false });
     }
   }
-  const evaluatedAfter = (node: string, seq: number) => (evaluations.get(node) ?? []).some((each) => each > seq);
-  const lastWake = (node: string) => records.slice(0, k + 1).findLast((each) => each.kind === "node_woken" && each.payload["node_id"] === node)?.seq ?? -1;
-  // A sweep delivers items only while the run waits, so an interrupt here landed while its node
-  // waited, when every call it had started had its record: a call with none at the cut never
-  // started before the interrupt, and none starts after it (the agent honors it).
-  const interruptedAfter = (node: string, seq: number) => (interrupts.get(node) ?? []).some((each) => each > seq);
-  /** Whether a call of `node`'s reply `n` at `index` got past every hold before its group. */
-  const pastHolds = (node: string, n: number, index: number): boolean => {
-    let decided = -1;
-    for (const [callId, hold] of holds) {
-      if (hold.node !== node || hold.n !== n || hold.groupEnd >= index) continue;
-      const answer = recorded.get(callId);
-      if (answer === undefined || interruptedAfter(node, hold.seq)) return false;
-      decided = Math.max(decided, released.get(callId) ?? answer);
-    }
-    return decided === -1 || evaluatedAfter(node, decided);
-  };
-  const result = new Map<string, Map<string, CutCall>>();
-  for (const [node, open] of cut) {
-    const kept = new Map<string, CutCall>();
-    for (const [id, { name, callId, n, index }] of open) {
-      const hold = holds.get(callId);
-      const release = released.get(callId);
-      const registration = registered.get(callId);
-      const started =
-        registration !== undefined
-          ? running.has(node) && registration > lastWake(node)
-          : hold === undefined
-            ? pastHolds(node, n, index)
-            : release !== undefined && !interruptedAfter(node, hold.seq) && evaluatedAfter(node, release);
-      if (started) kept.set(id, { name, callId, held: hold !== undefined });
-    }
-    if (kept.size > 0) result.set(node, kept);
-  }
-  return result;
+  for (const { node, id, awaited } of registered.values()) if (awaited || !running.has(node)) cut.get(node)?.delete(id);
+  return new Map([...cut].filter(([, calls]) => calls.size > 0));
 }
 
 /** Return `calls`, `[node, call id]` pairs, as one sorted text for a message. */
@@ -4118,13 +4059,6 @@ export function scriptLabel(spec: Case, node: string, name: string): string {
 function stubCalled(spec: Case, name: string): StubTool | undefined {
   const stubs = stubTools(spec);
   return stubs.find((each) => each.shown === name) ?? stubs.find((each) => each.own === name);
-}
-
-/** Return the label of each `host.gate` script: `host.gate.<tool>`, or `host.gate.<tool>.<node>`. */
-function gateLabels(spec: Case): string[] {
-  return Object.entries(get(spec, "gate", {}) as Case).flatMap(([tool, script]) =>
-    isMapping(script) ? Object.keys(script).map((node) => `host.gate.${tool}.${node}`) : [`host.gate.${tool}`],
-  );
 }
 
 /** One stub tool `host.tools` declares: where, its stub, its visible name and its own name. */
@@ -4258,18 +4192,18 @@ export const SWEEP_COUNTS = { open: 0, owed: 0, attached: 0, lost: 0 };
  * inside the run start (before the START inputs' commit) must instead be refused by the resume,
  * leaving the log as it is. The resume must end with a result whose invariants hold, run no
  * non-resumable stub's AGENT call twice across the cut and the resume, run once a released call
- * whose first evaluation after its release the cut log lacks, run a held call's stub only after a
- * `released` step for it (as the uncut run must), close `crashed` exactly the AGENT tool calls the
- * cut cut off before their record (`cutCalls`) but the resumable ones, which it sends again unless
- * the cut log lacks the hold the uncut run gave it, skip an item naming a call it closed and deliver
- * every other, pass its host's `check()` with no entry left, and leave no filled secret in its log,
- * as the uncut run's log must not. For each call closed `crashed`, the script its call took from and
- * its tool's gate script may each keep one entry, the agent's `host.models` script may run out, and
- * the agent's later scripted requests read the call's result as the closer. The resume ends as the
- * uncut run did, and the cut's memory folders must then hold what `expect.memory` says, and no log a
- * memory's folder. With no `host.human` or `host.jitter` and only `return` entries in its tool
- * scripts, the strong oracle also holds: the same output, and the same node outcome entries in the
- * trace, in order, with each record a success names given by its kind and node rather than its seq.
+ * that the cut log doesn't say started, run a held call's stub only after a `released` step for it
+ * (as the uncut run must), close `crashed` exactly the AGENT tool calls the cut cut off before
+ * their record (`cutCalls`) but the resumable ones, which it sends again, skip an item naming a
+ * call it closed and deliver every other, pass its host's `check()` with no entry left, and leave
+ * no filled secret in its log, as the uncut run's log must not. What a call closed `crashed` took
+ * from its scripts stays taken (one that the cut kept from its start took nothing), its agent's
+ * `host.models` script may run out, and the agent's later scripted requests read the call's result
+ * as the closer. The resume ends as the uncut run did, and the cut's memory folders must then hold
+ * what `expect.memory` says, and no log a memory's folder. With no `host.human` or `host.jitter`
+ * and only `return` entries in its tool scripts, the strong oracle also holds: the same output, and
+ * the same node outcome entries in the trace, in order, with each record a success names given by
+ * its kind and node rather than its seq.
  * A closed call the uncut run waited on after the cut changes the course: then the resume is held to
  * neither the oracle, the memory contents nor the items, may end failed past an allowed model
  * script, and keeps only stub script entries of calls it skipped. So does a lost move: a closed call
@@ -4343,13 +4277,13 @@ export async function crashSweep(
   const uncutHost = host(case_, uncutLog, env, flow, uncutMemories);
   const uncutHooks = runHooks(uncutLog, env, uncutHost, start);
   // A module's tool runs on its own thread, where no stub sees it: its calls count as sent there.
-  const sent: string[] = [];
+  const sent = new Set<string>();
   // The uncut run's record count after each item it delivered, which says which items a cut holds.
   const sizes: number[] = [];
   const startUncut = () => runFlow(flow, { ...inputs, ...uncutMemories.bind() }, { ...args, ...uncutHooks });
   const unsent = [...items];
   const uncut = await withModuleCalls(
-    ({ callId }) => void (callId !== undefined && sent.push(callId)),
+    ({ callId }) => void (callId !== undefined && sent.add(callId)),
     () => drive(uncutLog, uncutHost, uncutHooks, uncutMemories, startUncut, unsent, sizes),
   );
   if (unsent.length > 0) throw new CaseFailure(`the uncut run (crash sweep) ended with ${itemsText(unsent.length)} undelivered`);
@@ -4366,63 +4300,35 @@ export async function crashSweep(
   const uncutRecords = readRunLog(uncutLog);
   const count = uncutRecords.length;
   const ran = new Set([...uncutHost.calls.values()].flatMap((list) => list.map(({ call_id }) => call_id as string)));
-  const made = new Set([...ran, ...sent]);
-  // A call the hook was asked about may have run for all a log cut before its decision's record
-  // shows. A memory or flow tool's call reaches no host, and is sent again.
-  const hostless = new Set<string>();
-  for (const { call_id: callId, source } of uncutHost.gateCalls) {
-    made.add(callId as string);
-    if (["memory", "flow"].includes((source as Case)["kind"] as string)) hostless.add(callId as string);
-  }
+  /** Whether call `callId` to `name`, which the uncut run started, is to a memory's tool: it is resumable, and reaches no host. */
+  const ofMemory = (name: string, callId: string) => name !== "load_skill" && !ran.has(callId) && !sent.has(callId);
   const resumableTools = new Set(get(spec, "resumable_tools", []) as string[]);
   /** Whether a resume sends a cut call to tool `name` again, rather than closing it `crashed`. */
   // The background built-ins are resumable: a cut call of one is sent again.
   const resumable = (name: string, callId: string) =>
-    hostless.has(callId) || resumableTools.has(name) || BACKGROUND_TOOL_NAMES.has(name) || stubCalled(spec, name)?.stub["resumable"] === true;
-  // Every AGENT call of the uncut run with its tool's name, the seq of each reply, each call's
-  // `pending` steps (registrations and holds) and release, the seq of each hold, and each released
-  // call it ran with the seq of its node's first `llm_config` step after the release.
-  const agentCalls = new Map<string, string>();
-  const replySeqs = new Map<string, number>();
+    ofMemory(name, callId) || resumableTools.has(name) || BACKGROUND_TOOL_NAMES.has(name) || stubCalled(spec, name)?.stub["resumable"] === true;
+  // Every AGENT call of the uncut run, each call's `pending` steps (registrations and holds) and
+  // release, the seq of each hold, and where each call started.
+  const agentCalls = new Set<string>();
   const pendings = new Map<string, number[]>();
   const releases = new Map<string, number>();
   const heldCalls = new Map<string, number>();
-  const holdReplies: { reply: string; groupEnd: number; seq: number }[] = [];
-  const releasedWakes = new Map<string, number>();
+  const startSeqs = new Map<string, number>();
   for (const { record, seq } of uncutRecords) {
     if (!(record instanceof NodeStepRecord)) continue;
     const { step, nodeId, n } = record;
     const callId = step["call_id"] as string;
     if (step["kind"] === "pending") pendings.set(callId, [...(pendings.get(callId) ?? []), seq]);
-    if (step["kind"] === "pending" && step["held"] === true) {
-      heldCalls.set(callId, seq);
-      holdReplies.push({ reply: `${uncut.runId}/${nodeId}/${String(step["reply"])}`, groupEnd: Number(step["group_end"]), seq });
+    if (step["kind"] === "pending" && step["held"] === true) heldCalls.set(callId, seq);
+    if (step["kind"] === "released") releases.set(callId, seq);
+    if (step["kind"] === "calls_started") {
+      for (const index of step["calls"] as bigint[]) startSeqs.set(`${uncut.runId}/${nodeId}/${String(step["reply"])}/${index}`, seq);
     }
-    if (step["kind"] === "model_call") {
-      replySeqs.set(`${uncut.runId}/${nodeId}/${n}`, seq);
-      const parts = ((step["output"] as JsonObject | null)?.["parts"] ?? []) as JsonObject[];
-      parts
-        .filter((part) => part["type"] === "tool_call")
-        .forEach((part, index) => agentCalls.set(`${uncut.runId}/${nodeId}/${n}/${index}`, part["name"] as string));
-    }
-    if (step["kind"] !== "released") continue;
-    releases.set(callId, seq);
-    if (!ran.has(callId)) continue;
-    const config = uncutRecords.find(({ seq: at, record: each }) => at > seq && each instanceof NodeStepRecord && each.nodeId === nodeId && each.step["kind"] === "llm_config");
-    if (config !== undefined) releasedWakes.set(callId, config.seq);
+    if (step["kind"] !== "model_call") continue;
+    const parts = ((step["output"] as JsonObject | null)?.["parts"] ?? []) as JsonObject[];
+    for (const [index] of parts.filter((part) => part["type"] === "tool_call").entries()) agentCalls.add(`${uncut.runId}/${nodeId}/${n}/${index}`);
   }
-  // A call that waited behind a hold was planned, though never checked: a log cut before the
-  // hold's step shows it as a call that may have run. An exempt call, or one refused before its
-  // tool (its result records no start and no closer), reaches no host.
   const uncutResults = agentResults(uncutRecords, uncut.runId);
-  for (const { reply, groupEnd } of holdReplies) {
-    for (const [callId, name] of agentCalls) {
-      const result = uncutResults.get(callId);
-      const refused = result !== undefined && result["started_at"] === null && result["closed"] === undefined;
-      const behind = callId.startsWith(`${reply}/`) && Number(callId.slice(reply.length + 1)) > groupEnd;
-      if (behind && !refused && !["ask_user", "load_skill"].includes(name)) made.add(callId);
-    }
-  }
   /**
    * Whether the uncut run waited on call `callId` after a cut after record `k`: the cut log lacks
    * a registration or hold of it, or holds one no release followed by the cut.
@@ -4478,11 +4384,22 @@ export async function crashSweep(
     await withModuleCalls(onModule, () => cutAt(log, scripted, k, () => drive(log, scripted, hooks, memories, cut, [...items]), at));
     // The cut run's calls of `ends: waiting` entries died with it: the resume's are its own.
     scripted.abandon();
+    const open = cutCalls(uncutRecords, k, uncut.runId);
+    // Each resumable call the cut cut off: the resume sends it again and reads its answer, so it
+    // closes only the others, and only their agents get a model overrun.
+    const sentAgain: { node: string; id: string; name: string; callId: string }[] = [];
+    for (const [node, calls] of open) {
+      for (const [id, call] of calls) {
+        if (resumable(call.name, call.callId) && calls.delete(id)) sentAgain.push({ node, id, ...call });
+      }
+      if (calls.size === 0) open.delete(node);
+    }
+    const closing = new Set([...open.values()].flatMap((calls) => [...calls.values()].map(({ callId }) => callId)));
     // A node's commit and its success are written with nothing awaited between them, so a cut
     // right after a commit is a crash before the success: the node runs again and takes its
     // script entries again. Entries taken up to the node's last record before the commit stay,
-    // since the resume replays that record's steps.
-    scripted.putBack(k > inputsCommit && uncutRecords[k]!.kind === "pool_commit" ? k - 1 : k);
+    // since the resume replays that record's steps. So does what a call the resume closes took.
+    scripted.putBack(k > inputsCommit && uncutRecords[k]!.kind === "pool_commit" ? k - 1 : k, closing);
     if (k < inputsCommit) {
       // A log cut inside its run start doesn't hold the run's inputs yet, so it can't be resumed,
       // and reads `unstarted` from its records and replayed with the flow.
@@ -4505,26 +4422,10 @@ export async function crashSweep(
     const reopen = { env, tools: scripted.tools, models: scripted.models };
     await checkInvariants(flow, log, reopen, null, at);
     beforeResume(log, memories.roots);
-    Object.assign(scripted.ids, renumbered(uncutRecords, k, uncut.runId));
+    const resends = new Map(sentAgain.map(({ node }) => [node, sentAgain.filter((each) => each.node === node).length]));
+    Object.assign(scripted.ids, renumbered(uncutRecords, k, uncut.runId, resends));
     const { uncut: uncutIds, resumed: resumedIds } = scripted.ids;
-    const open = cutCalls(uncutRecords, k, uncut.runId, made);
-    // Each call the cut cut off, resumable or not: the resume closes it or sends it again.
-    const cutOff = [...open].flatMap(([node, calls]) => [...calls].map(([id, call]) => ({ node, id, ...call })));
-    // The resume sends a resumable call again and reads its answer, so it closes only the others,
-    // and only theirs get a script allowance and a model overrun. A call the uncut run held, cut
-    // before its hold, is held again when sent again, which closes it.
-    for (const [node, calls] of open) {
-      for (const [id, { name, callId, held }] of calls) {
-        if (resumable(name, callId) && (held || !heldCalls.has(callId))) calls.delete(id);
-      }
-      if (calls.size === 0) open.delete(node);
-    }
-    // A cut between a reply and the hold its uncut run wrote loses the hook's decisions on it, so
-    // the resume checks the reply's calls anew, and the hook may be asked what the uncut run never
-    // asked it.
-    const lost = holdReplies.some(({ reply, seq }) => seq > k && replySeqs.get(reply)! <= k);
     for (const [node, calls] of open) scripted.crashed.set(node, new Set(calls.keys()));
-    const closing = new Set([...open.values()].flatMap((calls) => [...calls.values()].map(({ callId }) => callId)));
     // A call the uncut run waited on after the cut, closed `crashed`, lets the resumed agent go on
     // at once with the closer, so the course may change. A released call isn't waited on.
     const lostMove = [...closing].some((callId) => moved.has(callId));
@@ -4539,6 +4440,7 @@ export async function crashSweep(
     const changed = lostMove || lostAt.length > 0 || [...closing].some((callId) => awaited(callId, k));
     // The stub, hook and module calls before the resume: the resume's are the ones after.
     const stubsBefore = new Map([...scripted.calls].map(([name, list]) => [name, list.length]));
+    const reached = new Set([...scripted.calls.values()].flatMap((list) => list.map(({ call_id }) => call_id as string)));
     const [checksBefore, modulesBefore] = [scripted.gateCalls.length, moduleCalls.length];
     let resumed: RunResult;
     let undelivered: Case[];
@@ -4567,8 +4469,7 @@ export async function crashSweep(
     }
     checkReleasedFirst(log, scripted.runs, at);
     // At most once: no non-resumable stub ran an AGENT call twice across the cut and the resume,
-    // and a released call whose hold the cut log holds, but not its first evaluation after the
-    // release, ran once.
+    // and one the cut log doesn't say started ran once, resumable or not.
     const runs = new Map<string, number>();
     for (const [name, list] of scripted.calls) {
       for (const { call_id: callId } of list) runs.set(callId as string, (runs.get(callId as string) ?? 0) + 1);
@@ -4580,10 +4481,12 @@ export async function crashSweep(
         }
       }
     }
-    for (const [callId, wake] of releasedWakes) {
+    for (const [callId, start] of startSeqs) {
       const times = runs.get(callId) ?? 0;
-      if (heldCalls.get(callId)! <= k && k < wake && times !== 1) {
-        throw new CaseFailure(`released call ${callId} ran ${times} times, though the cut came before its first evaluation${at}`);
+      // A changed course may skip a call but one the cut log holds a hold of.
+      const runsOnce = !changed || (heldCalls.get(callId) ?? Infinity) <= k;
+      if (ran.has(callId) && start > k && times !== 1 && (runsOnce || times > 1)) {
+        throw new CaseFailure(`call ${callId} ran ${times} times, though the cut came before its start${at}`);
       }
     }
     // The calls the cut left open are closed `crashed`, not made again, and only they.
@@ -4623,35 +4526,30 @@ export async function crashSweep(
       const shown = ({ step: { output, is_error, background } }: { step: JsonObject }) => [output, is_error, (background as JsonObject | undefined)?.["label"] ?? null];
       compare(`the result of ${nodeId}'s call ${String(step["call_id"])}${at}`, shown(again) as Value, shown({ step }) as Value);
     }
-    // Each resumable call the cut cut off, and the resume didn't close, was sent again: its stub or
-    // module ran it, or the hook checked it, with an attempt above 1. A released memory or flow
-    // call reaches neither, so its answer is checked instead: anything but a skip.
+    // Each resumable call the cut cut off was sent again: its stub or module ran it, or the hook
+    // checked it, with an attempt above 1. A released memory call, or one without a hook, reaches
+    // neither, so its answer is checked instead: anything but a closer.
     const resent = new Set<string>();
     for (const [name, list] of scripted.calls) {
       for (const { call_id: callId, attempt } of list.slice(stubsBefore.get(name) ?? 0)) if ((attempt as bigint) > 1n) resent.add(callId as string);
     }
     for (const { call_id: callId, attempt } of scripted.gateCalls.slice(checksBefore)) if ((attempt as bigint) > 1n) resent.add(callId as string);
     for (const [callId, attempt] of moduleCalls.slice(modulesBefore)) if (attempt > 1) resent.add(callId);
-    const crashedIds = new Set(crashed.map(([node, id]) => `${node} ${id}`));
-    for (const { node, id, name, callId } of cutOff) {
-      if (!resumable(name, callId) || crashedIds.has(`${node} ${id}`) || resent.has(callId)) continue;
+    for (const { node, id, name, callId } of sentAgain) {
+      if (resent.has(callId)) continue;
       const answer = after.find(({ nodeId, step }) => nodeId === node && step["kind"] === "tool_result" && step["call_id"] === id);
-      if (hostless.has(callId) && answer !== undefined && answer.step["closed"] !== "skipped") continue;
+      if (ofMemory(name, callId) && answer !== undefined && answer.step["closed"] === undefined) continue;
       throw new CaseFailure(`the resume didn't send \`${name}\` call ${callId} again, which the cut cut off${at}`);
     }
     // Given back what it took after the cut, the resume takes every entry with the requests
-    // scripted, as the uncut run did, but for the calls closed `crashed`: an entry such a call
-    // took stays taken, and its agent may make a model call more, having read the closer.
-    const overruns = new Set<string>(lost ? gateLabels(spec) : []);
+    // scripted, as the uncut run did, but for the calls closed `crashed`: one the cut run failed
+    // before its start leaves its entry, and its agent may make a model call more, having read the closer.
+    const overruns = new Set<string>();
     const allowance = new Map<string, number>();
     const allow = (label: string) => allowance.set(label, (allowance.get(label) ?? 0) + 1);
     for (const [node, calls] of open) {
       overruns.add(`host.models.${node}.agent`);
-      for (const { name } of calls.values()) {
-        allow(scriptLabel(spec, node, name));
-        const gate = get(get(spec, "gate", {}) as Case, name);
-        if (gate !== undefined) allow(`host.gate.${name}${isMapping(gate) ? `.${node}` : ""}`);
-      }
+      for (const { name, callId } of calls.values()) if (!reached.has(callId)) allow(scriptLabel(spec, node, name));
     }
     // A changed course may make other model calls and checks, and skip calls the uncut run made:
     // only stub scripts count, and each may keep the entry of a call the resume skipped or never

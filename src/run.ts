@@ -1629,7 +1629,7 @@ function resumeBindings(
 }
 
 /**
- * Refuse a memory that would embed on the environment's saved connections in a run given its own.
+ * Refuse a memory that would embed on the environment's saved connections in a run given its `connections`.
  *
  * @throws RangeError naming the input of a `VectorDBMemory` whose `defaultEmbed` was made without
  *   `connections`.
@@ -1639,8 +1639,8 @@ function checkMemoryEmbeds(bindings: readonly MemoryBinding[], connections: Conn
   for (const { input, instance } of bindings) {
     if (!(instance instanceof VectorDBMemory) || !embedsOnEnvironment(instance.embed)) continue;
     throw new YianRangeError(
-      `memory \`${input}\` embeds on the environment's saved connections, and this run was given its own: ` +
-        "make its embed with defaultEmbed(env, { connections })",
+      `memory \`${input}\` has a defaultEmbed made without \`connections\`, and this run was given some: ` +
+        "make it with the same ones, defaultEmbed(env, { connections })",
     );
   }
 }

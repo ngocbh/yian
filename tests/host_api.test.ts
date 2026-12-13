@@ -1358,8 +1358,8 @@ output: \${second.output}
     await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
     const folder = mkdtempSync(join(ROOT, "vector-"));
     const refused =
-      "memory `cases` embeds on the environment's saved connections, and this run was given its own: " +
-      "make its embed with defaultEmbed(env, { connections })";
+      "memory `cases` has a defaultEmbed made without `connections`, and this run was given some: " +
+      "make it with the same ones, defaultEmbed(env, { connections })";
     const requests = await besideDecoys({}, (runEnv) =>
       withFetch(answer, async (sent) => {
         const memory = (embed: Embed) =>
@@ -1389,6 +1389,21 @@ output: \${second.output}
       }),
     );
     expect(requests.map(({ url }) => new URL(url).pathname)).toEqual(["/v1/responses", "/v1/messages"]);
+  });
+
+  test("a run given connections checks each of its memories, and takes a `defaultEmbed` on no store", async () => {
+    const folder = mkdtempSync(join(ROOT, "vector-"));
+    const memory = (name: string, embed: Embed) =>
+      new yian.VectorDBMemory({ path: join(folder, name), embedding: { provider: "openai", model: "small" }, embed });
+    const flow = await loadFlow(
+      "id: two\nname: two\ninput:\n  cases: !VectorDBMemory\n  notes: !VectorDBMemory\n" +
+        "nodes:\n  a: {kind: code, output: !str, code: return 'ok'}\noutput: ${a.output}\n",
+    );
+    const cases = memory("cases.db", defaultEmbed(env, { connections: false }));
+    const forgotten = runFlow(flow, { cases, notes: memory("notes.db", defaultEmbed(env)) }, { env, connections: false });
+    expect(((await rejected(forgotten)) as Error).message).toStartWith("memory `notes` has a defaultEmbed made without");
+    const notes = memory("notes.db", defaultEmbed(env, { connections: ownPath() }));
+    expect((await runFlow(flow, { cases, notes }, { env, connections: false })).output).toBe("ok");
   });
 
   test("without `connections` the same run reaches the environment's store, and can't start here", async () => {

@@ -350,7 +350,7 @@ test("a child given connections isn't started with a memory that embeds on the e
   const children = childRuns({ memories: { bind: () => ({ cases }), drift: () => "", scrub: (error) => error } });
   const loaded = await flow("id: f\nname: f\ninput:\n  cases: !VectorDBMemory\nnodes:\n  a: {kind: call, call: {cases: search}, input: {query: q, k: 1}}\n");
   await expect(chat(children).start(loaded, {})).rejects.toThrow(
-    "memory `cases` embeds on the environment's saved connections, and this run was given its own",
+    "memory `cases` has a defaultEmbed made without `connections`, and this run was given some",
   );
 });
 

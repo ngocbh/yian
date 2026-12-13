@@ -231,7 +231,8 @@ await runFlow(flow, { cases }, { log, env, connections });
 - Pass it to `defaultEmbed(env, { connections })` too. A run given `connections` refuses a memory
   whose `defaultEmbed` was made without them. An embed function of your own isn't checked.
 - [`ChildFlows`](#child-flows) requires `connections`, for every child. For the user's store, pass
-  `new ConnectionStore(null, { env })`, the one `env` names.
+  `new ConnectionStore(null, { env })`, the one `env` names, and give the children's `defaultEmbed`
+  that same store.
 - `chatModelTakesImages(config, { env, connections })` takes it as a run does.
 
 To check a login before you save it, add it to a store in a private temporary folder and pass that

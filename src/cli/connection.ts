@@ -1106,9 +1106,15 @@ function runsNow(
   if (snapshot.defaultError !== null && variable !== undefined) {
     said = `${variable} names a connection runs can't use now, so runs that name no provider fail; change or unset it\n`;
   } else if (snapshot.defaultError !== null) {
-    const owner = connections.find((each) => each.name === saved)!.provider;
-    const fix = commands.setDefault(unused ? name : (state.providerDefaults[owner] ?? saved!));
-    said = `Runs that name no provider fail, as the default connection '${saved}' isn't ${owner}'s default; fix it with ${fix}\n`;
+    const failing = connections.find((each) => each.name === saved)!;
+    const owner = failing.provider;
+    let why = `the default connection '${saved}' isn't ${owner}'s default`;
+    let better = unused ? name : (state.providerDefaults[owner] ?? failing.name);
+    if (!isUsableConnection(failing)) {
+      why = `this yian can't use the default connection '${saved}'`;
+      better = removed || name === saved ? "<name>" : name;
+    }
+    said = `Runs that name no provider fail, as ${why}; fix it with ${commands.setDefault(better)}\n`;
     fixes = true;
   } else if (unnamed === undefined) {
     said = connections.length > 0 ? noDefault(commands) : noneSaved(commands);

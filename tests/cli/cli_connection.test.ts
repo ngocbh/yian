@@ -3967,7 +3967,7 @@ async function threeConnections(env: Record<string, string> = {}) {
   return { path, store, env: all, call };
 }
 
-test("yian connection cleans an --auth-file path it repeats on a terminal, and leaves it exact elsewhere", async () => {
+test("a command cleans an --auth-file path it repeats on a terminal, and leaves it exact elsewhere", async () => {
   const c = adding({ ANTHROPIC_API_KEY: "private-key" });
   c.fake.models = ["claude-test"];
   const path = join(tmp, "auth\x1b[2J\u202e.json");
@@ -3980,6 +3980,8 @@ test("yian connection cleans an --auth-file path it repeats on a terminal, and l
       expect([argv[0], code, out.includes(path), /[\x1b\u202e]/.test(out)]).toEqual([argv[0], 0, !outTty, !outTty]);
       expect(out).toContain(join(tmp, "auth"));
     }
+    const { out } = await run(auth, authArgs(undefined, { remove: true, "auth-file": path }), fakeIo({ outTty }));
+    expect([out.includes(path), /[\x1b\u202e]/.test(out)]).toEqual([!outTty, !outTty]);
   }
 });
 
@@ -4383,6 +4385,21 @@ describe("what yian connection says runs use", () => {
     // No command changes a default that a variable names.
     c.env["YIAN_DEFAULT_CONNECTION"] = "d";
     expect((await add("b", "xai")).out).toEndWith("Default connection: d\n");
+  });
+
+  test("a default this yian can't use is said to be one, and another is offered", async () => {
+    const c = adding({ KEY: "private-key" });
+    const odd = { provider: "nosuch", method: "api_key", endpoint: "https://h", model: "m", credentials: { api_key: "k" } };
+    const saved = { version: 2, connections: { odd: { id: `c_${"b".repeat(32)}`, ...odd } }, default: "odd", provider_defaults: {} };
+    writeFileSync(c.path, JSON.stringify(saved), { mode: 0o600 });
+    const add = (name: string) => c.add([name, "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"]);
+    const call = async (...argv: string[]) => (await connection(argv, fakeIo({ env: c.env }), c.deps)).out;
+    const fails = "Runs that name no provider fail, as this yian can't use the default connection 'odd'; fix it with ";
+    expect((await add("a")).out).toEndWith(`${fails}\`yian connection default a\`\n`);
+    expect(await call("default", "odd")).toBe(`${fails}\`yian connection default <name>\`\n`);
+    await add("b");
+    expect(await call("remove", "b")).toBe(`Removed connection b\n${fails}\`yian connection default <name>\`\n`);
+    expect(await call("default", "a")).toBe("Default connection: a\n");
   });
 
   test("a default variable that overrides the saved default is named, never its invalid value", async () => {

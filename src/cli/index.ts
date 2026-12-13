@@ -16,7 +16,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { createWriteStream, writeSync } from "node:fs";
+import { createWriteStream, existsSync, writeSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 
@@ -28,6 +28,7 @@ import {
   type CliIo,
   type CommandSpec,
   abortOnSignal,
+  checkPath,
   flush,
   forTerminal,
   helpText,
@@ -98,6 +99,20 @@ function memoryThen(last: { name: string; help: string }): PositionalSpec[] {
   return [flow, MEMORY_NAME, { ...last, optional: true }];
 }
 
+/**
+ * Check the FLOW of `yian run` and `yian chat`, which the parser leaves to them: the parser would show a word
+ * that isn't there, and beside a flag that names a connection (`named`) it may be a key that a space split off.
+ *
+ * @throws {UsageError} `flow` isn't a file that can be read.
+ */
+function checkFlowFile(flow: string | undefined, named: boolean): void {
+  if (flow === undefined) return;
+  if (named && !existsSync(flow)) {
+    throw new UsageError("Invalid value for 'FLOW': there is no such file; a key is never read from the command line");
+  }
+  checkPath("'FLOW'", flow, { exists: true, dir: false, readable: true });
+}
+
 /** The fill flags `yian run` and `yian check` take. */
 const FILL_OPTIONS: readonly OptionSpec[] = [
   {
@@ -132,9 +147,9 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           name: "flow",
           help: "Path to a flow .yaml; left out with --resume, which runs the flow the log recorded",
           optional: true,
-          path: { exists: true, dir: false, readable: true },
         },
       ],
+      hidesExtra: true,
       options: [
         { name: "input", short: "i", type: "string", multiple: true, help: "An input as k=v (repeatable)." },
         {
@@ -238,9 +253,12 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
     },
     load: async () => {
       const { runOrChat } = await import("./inbox_chat.ts");
-      return ({ args, options: o }, io) =>
-        runOrChat(
-          args["flow"] as string | undefined,
+      return async ({ args, options: o }, io) => {
+        const flow = args["flow"] as string | undefined;
+        // Beside --resume it is refused, whatever it is.
+        if (o["resume"] === undefined) checkFlowFile(flow, o["connection"] !== undefined || (o["rebind"] as string[]).length > 0);
+        return runOrChat(
+          flow,
           {
             inbox: o["inbox"] as string | undefined,
             inputValues: o["input"] as string[],
@@ -265,6 +283,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           },
           io,
         );
+      };
     },
   },
   chat: {
@@ -278,9 +297,9 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           name: "flow",
           help: "A flow .yaml you want help with; the assistant reads and checks it first",
           optional: true,
-          path: { exists: true, dir: false, readable: true },
         },
       ],
+      hidesExtra: true,
       options: [
         {
           name: "log",
@@ -305,9 +324,11 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
     },
     load: async () => {
       const { chat } = await import("./chat.ts");
-      return ({ args, options: o }, io) =>
-        chat(
-          args["flow"] as string | undefined,
+      return async ({ args, options: o }, io) => {
+        const flow = args["flow"] as string | undefined;
+        checkFlowFile(flow, o["connection"] !== undefined);
+        return chat(
+          flow,
           {
             log: o["log"] as string | undefined,
             connection: o["connection"] as string | undefined,
@@ -319,6 +340,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           },
           io,
         );
+      };
     },
   },
   "connection add": {

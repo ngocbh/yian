@@ -1828,26 +1828,73 @@ test("jsonl create releases its descriptor when adoption fails: fchmod", () => {
   expectUnlocked(file);
 });
 
-test("jsonl create releases its descriptor when adoption fails: a busy lock", () => {
+test("jsonl create makes no log while the lock is busy, so it can be called again", () => {
   const file = path.join(dir, "run.jsonl");
-  const realClose = fs.closeSync;
-  const closed: number[] = [];
   const holder = lockFile(`${file}.lock`);
-  const closeSpy = spyOn(fs, "closeSync").mockImplementation(((fd: unknown) => {
-    if (isDescriptorOf(fd, file)) closed.push(fd as number);
-    return Reflect.apply(realClose, fs, [fd]);
-  }) as typeof fs.closeSync);
   let error: Error;
   try {
     error = expectError(() => JsonlRunLog.create(file, "run"), Error, busyMessage(file));
+    expect(fs.existsSync(file)).toBe(false);
   } finally {
-    closeSpy.mockRestore();
     holder.release();
   }
   expect(error.cause).toBeInstanceOf(FileLockError);
   expect((error.cause as FileLockError).reason).toBe("busy");
-  expect(closed).toHaveLength(1);
+  JsonlRunLog.create(file, "run")[Symbol.dispose]();
   expect(fs.readFileSync(file, "utf8")).toBe("");
+  expectUnlocked(file);
+});
+
+test("jsonl create holds the lock before its file exists, and refuses a folder moved meanwhile", () => {
+  const folder = path.join(dir, "runs");
+  fs.mkdirSync(folder);
+  const linked = path.join(dir, "linked");
+  fs.symlinkSync(folder, linked);
+  const file = path.join(linked, "run.jsonl");
+  const real = fs.openSync;
+  const lockedAtCreate: boolean[] = [];
+  let move = false;
+  const spy = spyOn(fs, "openSync").mockImplementation(((target: unknown, ...rest: unknown[]) => {
+    if (target === file) {
+      lockedAtCreate.push(isLocked(path.join(folder, "run.jsonl.lock")));
+      if (move) {
+        fs.rmSync(linked);
+        fs.mkdirSync(linked);
+      }
+    }
+    return Reflect.apply(real, fs, [target, ...rest]);
+  }) as typeof fs.openSync);
+  try {
+    JsonlRunLog.create(file, "run")[Symbol.dispose]();
+    fs.rmSync(file);
+    move = true;
+    expectError(() => JsonlRunLog.create(file, "run"), Error, `run log ${file} was replaced while being opened`);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(lockedAtCreate).toEqual([true, true]);
+  expectUnlocked(path.join(folder, "run.jsonl"));
+});
+
+test("jsonl resume refuses a log replaced after it was opened, and releases its lock", () => {
+  const file = path.join(dir, "run.jsonl");
+  const other = path.join(dir, "other.jsonl");
+  baselineLog(file).close();
+  baselineLog(other).close();
+  const bytes = fs.readFileSync(other);
+  const real = fs.realpathSync;
+  // The path is resolved after the file is opened, and before its lock is taken.
+  const spy = spyOn(fs, "realpathSync").mockImplementation(((target: unknown, ...rest: unknown[]) => {
+    const resolved = Reflect.apply(real, fs, [target, ...rest]);
+    if (target === file && fs.existsSync(other)) fs.renameSync(other, file);
+    return resolved;
+  }) as typeof fs.realpathSync);
+  try {
+    expectError(() => JsonlRunLog.resume(file), Error, `run log ${file} was replaced while being opened`);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(fs.readFileSync(file)).toEqual(bytes);
   expectUnlocked(file);
 });
 

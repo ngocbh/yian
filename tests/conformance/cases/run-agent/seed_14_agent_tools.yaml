@@ -1,5 +1,6 @@
 # A structured AGENT with tools runs its tool loop (a text reply, no tool call), then the
-# structured call; the flow's own `llm_config:` (anthropic, with a provider block) is recorded.
+# structured call, whose request ends with a user message asking for the final answer; the flow's
+# own `llm_config:` (anthropic, with a provider block) is recorded.
 kind: run
 flow: |
   # 14 — AGENT knobs: tools, llm_config.
@@ -99,7 +100,7 @@ expect:
     - [node_succeeded, __start__, {commit: 6}]
     - [node_started, reviewer]
     - [node_step, reviewer, {n: 1, step: {finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: Rates held steady this quarter., type: text}], role: assistant}, purpose: chat, request_sha256: 209abd3e6780e0065de282f1c3ca24307e9afe4120e9f9bf98606981a0edb58c, response_id: null, usage: null}}]
-    - [node_step, reviewer, {n: 2, step: {finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: '{"claim": "Rates held steady.", "confidence": 0.7}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 2bfc05d15326df01ca6d2750c89f679403353ca89645094ef7201e5468f13845, response_id: null, usage: null}}]
+    - [node_step, reviewer, {n: 2, step: {finish: null, kind: model_call, model: claude-opus-4-8, output: {format: yian.message.v1, parts: [{text: '{"claim": "Rates held steady.", "confidence": 0.7}', type: text}], role: assistant}, purpose: structured_native, request_sha256: 94671ec52d36a14a194a2ce599ae579ebe0e493c29366384adf7aca2dbcabc1f, response_id: null, usage: null}}]
     - [pool_commit, reviewer, {value: {claim: Rates held steady., confidence: 0.7}}]
     - [pool_commit, reviewer, {key: reviewer.new_messages, steps: [9, 10]}]
     - [node_succeeded, reviewer, {commit: 11, messages: 12}]

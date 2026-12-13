@@ -20,7 +20,7 @@ import { SKIPPED_TOOL_RESULT, TOOL_OUTCOME_UNKNOWN } from "../../src/nodes/agent
 import { withWarnings } from "../../src/platform.ts";
 import { advance, complete, DeliveryRefused, inspectRun, interrupt, pendingCalls, release, runFlow, type RunFlowOptions, type RunResult } from "../../src/run.ts";
 import { LiveChannel } from "../../src/runtime/live.ts";
-import { NodeStepRecord, readRunLog, type RunLog, type RunRecord } from "../../src/runtime/log.ts";
+import { NodeStepRecord, readRunLog, type RunLog, type RunRecord, SCHEMA_VERSION } from "../../src/runtime/log.ts";
 import { pending, type ToolContext } from "../../src/tools/context.ts";
 import { FunctionTool, tool } from "../../src/tools/function_tools.ts";
 import type { BeforeToolCall, GateDecision } from "../../src/tools/gate.ts";
@@ -292,6 +292,34 @@ test("a released call runs before a later one that was cut off and is sent again
   await release(log, "r/reply/2/0", { env });
   expect((await advance(options(log, calls, tools, gated))).status).toBe("succeeded");
   expect([ran, resultsOf(log).map(([how]) => how)]).toEqual([["cut@1", "held@1", "cut@2"], ["c0 ok", "c1 ok"]]);
+});
+
+test("a schema-47 log that ends as a call runs is refused, not read as one whose call never started", async () => {
+  const ran: string[] = [];
+  const tools = toolset((_, { q }) => (ran.push(String(q)), "ok"));
+  const calls: Calls = [["alone", "pay"]];
+  const cut = freshLog();
+  const { run } = cutAfter((record) => isStep(record, "calls_started"));
+  await run(() => runFlow(FLOW, {}, options(cut, calls, tools)));
+  expect(ran).toEqual(["pay"]);
+  /** The log without its last record, the `calls_started` step, under schema `number`: 47 wrote the rest alike. */
+  const unsaid = (number: number) => {
+    const lines = readFileSync(cut, "utf8").trimEnd().split("\n");
+    expect(lines.pop()).toContain('"kind":"calls_started"');
+    const log = freshLog();
+    writeFileSync(log, lines.map((line) => `${line.replace(/"schema":\d+(?=,"seq":\d+\}$)/, `"schema":${number}`)}\n`).join(""));
+    return log;
+  };
+  const old = unsaid(47);
+  const before = readFileSync(old, "utf8");
+  const refused = `run log ${old} line 1 (seq 0): run log schema 47 predates schema ${SCHEMA_VERSION} and is not supported`;
+  expect((await rejected(advance({ ...options(cut, calls, tools), log: old }))) as Error).toMatchObject({ message: refused });
+  expect(() => inspectRun(old)).toThrow(refused);
+  expect([ran, readFileSync(old, "utf8")]).toEqual([["pay"], before]);
+  // Read as a log of this schema, it would say that the call never started, and pay a second time.
+  const now = unsaid(SCHEMA_VERSION);
+  expect((await advance(options(now, calls, tools))).status).toBe("succeeded");
+  expect(ran).toEqual(["pay", "pay"]);
 });
 
 // --- a call that isn't sent again -------------------------------------------- //

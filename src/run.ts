@@ -1685,7 +1685,7 @@ function resumeBindings(
 
 /**
  * Refuse a memory that would embed on other connections than the run may use: on the environment's saved ones
- * in a run given its `connections`, or on any in one given an allow-list, `allow`.
+ * in a run given its `connections`, or on any in one given an allow-list, `allow`, its `models`' included.
  *
  * @throws RangeError naming the input of a `VectorDBMemory` whose `defaultEmbed` was made without the one the
  *   run was given.
@@ -1707,7 +1707,7 @@ function checkMemoryEmbeds(
     }
     if (allow !== null && embedMadeWithout(embed, "allow")) {
       throw new YianRangeError(
-        `${made} \`allow\`, and this run was given \`allowConnections\`: ` +
+        `${made} \`allow\`, and this run was given a list of connections: ` +
           "make it with the same list, defaultEmbed(env, { connections, allow })",
       );
     }
@@ -1874,7 +1874,7 @@ async function startRun(
     // the authority for required/default handling and contract validation.
     const coerced = boundaryInputs(flow.input, inputs);
     const memoryBound = memoryBindings(flow.input, inputs);
-    checkMemoryEmbeds(memoryBound, options.connections, allow);
+    checkMemoryEmbeds(memoryBound, options.connections, models.allow ?? null);
 
     // With an integral number as an int.
     const runLlmConfig = fromHost(options.llmConfig ?? {}, "llm_config");
@@ -2501,7 +2501,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Checked before any early return, so a bad binding is never silently ignored.
       const recordedMemories = startMemories(flow.input, state);
       const memoryBound = resumeBindings(flow.input, options.memory ?? null, recordedMemories);
-      checkMemoryEmbeds(memoryBound, connections, allow);
+      checkMemoryEmbeds(memoryBound, connections, allow ?? options.models?.allow ?? null);
       // A finished run opens no tools. Another process may have ended it: the calls it ran here stop.
       if (state.result !== null) {
         BACKGROUND.ownerOf(key)?.sawState(state.background, state.waits);

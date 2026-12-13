@@ -1950,7 +1950,7 @@ output: \${b.output}
     test("a memory embeds only on a listed connection, and one whose embed has no list is refused", async () => {
       const connections = await ownStore();
       const refused =
-        "memory `cases` has a defaultEmbed made without `allow`, and this run was given `allowConnections`: " +
+        "memory `cases` has a defaultEmbed made without `allow`, and this run was given a list of connections: " +
         "make it with the same list, defaultEmbed(env, { connections, allow })";
       const requests = await besideDecoys({}, (runEnv) =>
         withFetch(answer, async (sent) => {
@@ -1959,6 +1959,9 @@ output: \${b.output}
           const options = { log: freshLog(), env: runEnv, connections, allowConnections: ["anthropic"] };
           const forgotten = memory(defaultEmbed(runEnv, { connections }));
           expect(((await rejected(runFlow(flow, { cases: forgotten }, options))) as Error).message).toBe(refused);
+          // As it is when the list came with the host's `models`, at the start and at each advance.
+          const access = { log: options.log, env: runEnv, models: defaultModelAccess(runEnv, { connections, allow: ["anthropic"] }) };
+          expect(((await rejected(runFlow(flow, { cases: forgotten }, access))) as Error).message).toBe(refused);
           expect(existsSync(options.log)).toBe(false);
           // One that allows all says so.
           const all = memory(defaultEmbed(runEnv, { connections, allow: null }));
@@ -1971,7 +1974,9 @@ output: \${b.output}
           const result = await runFlow(flow, { cases: held }, options);
           expect(result.status).toBe("failed");
           expect(result.failure!.message).toContain("connection 'openai' isn't one the host allows here");
-          expect(((await rejected(advance({ ...options, memory: { cases: forgotten } }))) as Error).message).toBe(refused);
+          for (const given of [options, access]) {
+            expect(((await rejected(advance({ ...given, memory: { cases: forgotten } }))) as Error).message).toBe(refused);
+          }
           return sent;
         }),
       );

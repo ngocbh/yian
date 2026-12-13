@@ -285,8 +285,10 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
   hasn't ended, an `advance` that leaves it out is refused, and so is `yian run --resume`; `null` allows all.
 - A connection counts by the name it has now, so one you rename, or [rebind](#rebind-a-connection) an agent
   to, must be on the list you pass next.
-- Give it to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was made
-  without one.
+- Give the same list to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was
+  made without one, but doesn't compare the two.
+- A memory embeds on its provider's default connection, so list that too. One that isn't listed fails the run
+  at its first embedding, and a failed run can't be resumed.
 - [`ChildFlows`](#child-flows) requires the list beside `connections`, for every child: it can't see the one
   its owner's run got. Pass `null` for all.
 - `[]` allows none. `undefined` is a `TypeError`, so a host whose lookup of its list finds nothing doesn't

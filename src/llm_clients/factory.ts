@@ -417,6 +417,9 @@ async function resolveAccess(selection: Selection, reading: Reading): Promise<Re
  * `responses`, or, unset, when the model `prefersResponses`. Ollama sends only the credentials
  * written in `OLLAMA_BASE_URL`, never a key.
  *
+ * `allow` isn't asked about a config that a run has bound (`_connection`): the run checks its list at each
+ * agent's start.
+ *
  * `send` and `scheduler` go to the model's transport (`scheduler` also to the credential store),
  * `signal` to every credential read, and `onReplayDegraded` to the protocol.
  *

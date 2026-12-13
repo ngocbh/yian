@@ -717,13 +717,13 @@ describe("a saved connection's models", () => {
 
   /**
    * ChatGPT's sign-in host and catalog. A refresh replaces the token as it arrives, then answers `delay`
-   * milliseconds later unless its request is aborted, and a replaced token is refused. `sent` lists what
-   * was asked, with the token used.
+   * milliseconds later unless its request is aborted or times out, and a replaced token is refused. `sent`
+   * lists what was asked, with the token used, and `built` the options of each service.
    */
   function chatgpt({ delay = 0, during }: { delay?: number; during?: () => Promise<unknown> } = {}) {
     const sent: string[] = [];
     let turn = 1;
-    const ask: AuthRequest = async (_, url, { headers, form, signal }) => {
+    const ask: AuthRequest = async (_, url, { headers, form, signal, timeoutMs }) => {
       if (url !== "https://auth.openai.com/oauth/token") {
         const token = headers["Authorization"]!;
         sent.push(`models ${token}`);
@@ -736,7 +736,8 @@ describe("a saved connection's models", () => {
       turn += 1;
       await during?.();
       await new Promise<void>((resolve, reject) => {
-        const answered = setTimeout(resolve, delay);
+        const late = () => reject(new Error("timed out"));
+        const answered = timeoutMs < delay ? setTimeout(late, timeoutMs) : setTimeout(resolve, delay);
         signal?.addEventListener("abort", () => {
           clearTimeout(answered);
           reject(signal.reason);
@@ -744,8 +745,12 @@ describe("a saved connection's models", () => {
       });
       return new HttpResponse(200, { access_token: `access-${turn}`, refresh_token: `refresh-${turn}`, expires_in: 3600n });
     };
-    const openAIAuth: ListConnectionModelsOptions["openAIAuth"] = (options) => new OpenAIAuth({ ...options, request: ask });
-    return { openAIAuth, sent };
+    const built: Parameters<NonNullable<ListConnectionModelsOptions["openAIAuth"]>>[0][] = [];
+    const openAIAuth: ListConnectionModelsOptions["openAIAuth"] = (options) => {
+      built.push(options);
+      return new OpenAIAuth({ ...options, request: ask });
+    };
+    return { openAIAuth, sent, built };
   }
 
   /** The options that answer a key's listing with `fake`. */
@@ -810,13 +815,30 @@ describe("a saved connection's models", () => {
     expect(await listConnectionModels(store, "me", { openAIAuth })).toEqual(["gpt-a", "gpt-b"]);
   });
 
-  test("the deadline ends a wait for another command's refresh at once", async () => {
+  test("a token's refresh gets neither the listing's timeout nor its stop", async () => {
+    await subscribe();
+    const { openAIAuth, built } = chatgpt();
+    const { signal } = new AbortController();
+    await listConnectionModels(store, "me", { openAIAuth, signal, timeout: 5 });
+    expect(built.map((options) => [options.requestTimeoutMs, options.signal])).toEqual([
+      [undefined, undefined],
+      [5_000, expect.any(AbortSignal)],
+    ]);
+  });
+
+  test.each(["deadline", "stop"])("the %s ends a wait for another command's refresh at once", async (which) => {
     const { id } = await subscribe();
     const lock = lockFile(`${store.path}.${id}.lock`, { private: true });
     try {
       const { openAIAuth, sent } = chatgpt();
+      const stop = new AbortController();
+      const reason = new Error("stopped");
+      if (which === "stop") setTimeout(() => stop.abort(reason), 50);
+      const options = { openAIAuth, signal: stop.signal, timeout: which === "stop" ? 10 : 0.1 };
       const started = performance.now();
-      assertClean(await rejected(listConnectionModels(store, "me", { openAIAuth, timeout: 0.1 })), "timed out");
+      const error = await rejected(listConnectionModels(store, "me", options));
+      if (which === "stop") expect(error).toBe(reason);
+      else assertClean(error, "timed out");
       expect(performance.now() - started).toBeLessThan(5_000);
       expect(sent).toEqual([]);
     } finally {
@@ -824,16 +846,37 @@ describe("a saved connection's models", () => {
     }
   });
 
+  test.each(["a key's", "a subscription's"])("a stop ends %s listing at once", async (which) => {
+    await store.add("work", { provider: "openai", credentials: new ApiKeyCredentials(KEY), model: "m" });
+    await subscribe(FAR);
+    const stop = new AbortController();
+    const reason = new Error("stopped");
+    let ended: unknown = null;
+    /** A request that stops the listing as it goes out, and ends once its signal is aborted. */
+    const held = (signal: AbortSignal | undefined) =>
+      new Promise<never>((_, reject) => {
+        const end = (error: unknown) => {
+          ended ??= error;
+          reject(error);
+        };
+        signal?.addEventListener("abort", () => end(signal.reason));
+        stop.abort(reason);
+        setTimeout(() => end(new Error("the request went on after the stop")), 100);
+      });
+    const options: ListConnectionModelsOptions = {
+      signal: stop.signal,
+      listModels: (_, { signal } = {}) => held(signal),
+      openAIAuth: (each) => new OpenAIAuth({ ...each, request: (_, __, { signal }) => held(signal) }),
+    };
+    expect(await rejected(listConnectionModels(store, which === "a key's" ? "work" : "me", options))).toBe(reason);
+    expect(ended).toBe(reason);
+  });
+
   test("the whole listing gets the timeout, the catalog's request too", async () => {
     await subscribe(FAR);
-    const built: Parameters<NonNullable<ListConnectionModelsOptions["openAIAuth"]>>[0][] = [];
-    const { openAIAuth } = chatgpt();
-    const recording: ListConnectionModelsOptions["openAIAuth"] = (options) => {
-      built.push(options);
-      return openAIAuth!(options);
-    };
+    const { openAIAuth, built } = chatgpt();
     const scheduler = virtualScheduler();
-    await listConnectionModels(store, "me", { openAIAuth: recording, timeout: 60, scheduler });
+    await listConnectionModels(store, "me", { openAIAuth, timeout: 60, scheduler });
     expect(built).toEqual([{ signal: expect.any(AbortSignal), requestTimeoutMs: 60_000, scheduler }]);
     // No deadline's sleeper stays behind: it would move the virtual clock.
     await scheduler.sleep(1);

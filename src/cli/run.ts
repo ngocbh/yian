@@ -1406,9 +1406,9 @@ async function startRun(
         const checkKeys = resumeKeyCheck(keyContext);
         // `advance` calls it before it appends, and only for a run that has work left: one that has
         // finished, or still waits, needs no server and prints where it stands.
-        const checkLlmConfigs: LlmConfigsCheck = (configs, selected) => {
+        const checkLlmConfigs: LlmConfigsCheck = (configs) => {
           if (missing.length > 0) throw missingServers(missing);
-          return checkKeys(configs, selected);
+          return checkKeys(configs);
         };
         return startLogged(log, (tools) =>
           advance({

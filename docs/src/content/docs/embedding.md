@@ -1152,7 +1152,7 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   one owner run hold its children's reports alike. A run that a child starts through an owner with
   no inbox reports where that child does.
   - The news: what its `reply` nodes said; a question or held call the owner's model wasn't told
-    of; its end; or a send it read that neither the owner's model nor the model of the run it
+    of; its end, or what [stopped](#a-stopped-child) it; or a send it read that neither the owner's model nor the model of the run it
     reports to made, nor a person through the owner (`people`), nor one of its own children
     reporting.
   - A failed child's report and status give what a model may read of the failure: its `model_text`,
@@ -1170,8 +1170,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     `event` (the line, and a card of `status`, `verb` and `body`). A report is `sent`, `held` (below), or
     `refused` once the owner's run has ended or closed its inbox.
   - It is keyed `report:<child's run id>:<at>`, where a status's `at` is the seq of the child's
-    log when its pass settled; the tools' statuses show `at` too. A report that the driver itself
-    failed has no `at` and no key.
+    log when its pass settled; the tools' statuses show `at` too. A report that the child is stopped, or
+    that the driver itself failed, has no `at` and no key.
   - `await owner.hold()` holds the reports while a person has the floor, as after they interrupt
     the owner's agent: none is sent, each that comes due is told as `held`, and its news stays
     unread for `status` and `wait`. It resolves once a report being sent has landed and the
@@ -1390,6 +1390,20 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   readers still get every reply. An owner's reports mark what they tell.
 - **Errors.** `memories.scrub` rewrites every error the driver reports, so that no location
   leaks.
+
+### A stopped child
+
+When a connection a child uses is gone or is another one now, or your saved logins can't be read, the child
+is `stopped`, not `failed`: its run can go on once a person fixes that.
+
+- Its status has a `stop`: `{code, connection}`, the code and the name of the `ConnectionFault`, with
+  `standsFor` after a rebind; or `{code: "storage"}`. The `note` tells the owner's model what happened and
+  that only a person can fix it. How to fix it is in the fault's message, which the driver warns your
+  process of.
+- Once it is fixed, call `driver.nudge(id)`. Each delivery to the child tries again too.
+- The stop is reported to the owner once, however often the child tries again, until it moves or stops for
+  another reason. The report has no key, so one whose send fails after it landed is sent twice.
+- `dispose` leaves its log to resume, and lists it as `stopped`.
 
 ## Tools and skills
 

@@ -10,7 +10,8 @@
  * live engine directly or is appended to the log offline; either way the deliverer then nudges
  * the driver, which runs one more pass once the current one ends. A note of a child's background
  * call nudges it too. Nothing else wakes a waiting run at its `wakeAt`, so between passes the
- * driver sleeps until then.
+ * driver sleeps until then. A child whose connection is lost, or whose saved logins can't be read, is
+ * `stopped`, not `failed`: its log can go on, so the driver rests until the next nudge tries again.
  *
  * Every status a child publishes carries the replies and memory notes no reader has marked read
  * (`markRead`), so a reader that falls behind loses none; asks are always the run's open ones.
@@ -59,7 +60,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
 import { current, type Env, withEnv } from "./defaults.ts";
 import { reprText } from "./diagnostics.ts";
-import { NodeSucceeded, type RunEvent, RunStarted } from "./events.ts";
+import { NodeSucceeded, type RunEvent, RunResumed, RunStarted } from "./events.ts";
 import {
   checkInputs,
   fits,
@@ -73,7 +74,8 @@ import {
   type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
-import type { ConnectionStore } from "./llm_clients/auth/store.ts";
+import { ConnectionFault, type ConnectionFaultCode } from "./llm_clients/auth/common.ts";
+import { type ConnectionStore, isStorageError } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
 import { givenAllow, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
@@ -211,16 +213,25 @@ const PRESSES: Readonly<Record<keyof PressArguments, string>> = {
 /** The built-in `Message` type, which a model-made value may not sign. */
 const MESSAGE = builtinType("Message")!;
 
+/**
+ * Why a child can't go on until a person acts: an agent's connection is gone or another one now, by the name
+ * the run asks for (`standsFor` is its own, after a rebind), or the saved logins can't be read (`storage`).
+ */
+export type ChildStop =
+  | { readonly code: ConnectionFaultCode; readonly connection: string; readonly standsFor?: string }
+  | { readonly code: "storage" };
+
 /** Where a child run stands, as the model of the run that owns it is told. */
 export interface ChildStatus {
   /** The child's id among its driver's children (`r1`, `r2`, ...). */
   readonly run: string;
   /**
    * `running` from the start and from each delivery the run took until the pass it causes
-   * settles; `waiting`, `succeeded`, `failed` or `cancelled` as a pass leaves it. A pass at a
-   * `wakeAt` publishes only where it settles.
+   * settles; `waiting`, `succeeded`, `failed` or `cancelled` as a pass leaves it; `stopped` when it can't go
+   * on until a person acts (`stop`), though its log can: a later pass takes it up. A pass at a `wakeAt`
+   * publishes only where it settles.
    */
-  readonly status: "running" | "waiting" | "succeeded" | "failed" | "cancelled";
+  readonly status: "running" | "waiting" | "stopped" | "succeeded" | "failed" | "cancelled";
   /** The flow's output, once it succeeded. */
   readonly output?: unknown;
   /**
@@ -230,6 +241,8 @@ export interface ChildStatus {
    * fault has no failure code, the codes being the run's closed list.
    */
   readonly failure?: { readonly code: string; readonly message: string; readonly node: string | null };
+  /** Why a `stopped` child can't go on, which its `note` says in words. */
+  readonly stop?: ChildStop;
   /** What a waiting child waits on (`WaitInfo`s). */
   readonly waits?: readonly unknown[];
   /** When a waiting child next wakes by itself, as a record time, or `null` when only a delivery wakes it. */
@@ -261,16 +274,17 @@ export interface ChildStatus {
   readonly memory_notes?: readonly string[];
   /**
    * Something the driver couldn't do with the run, in words: a delivery the run or the driver
-   * refused, or one made after `dispose` (only on the status that call returns); or the error that
-   * stopped the driver of a failed child.
+   * refused, or one made after `dispose` (only on the status that call returns); the error that stopped the
+   * driver of a failed child; or why a child is `stopped`, and that only a person can fix it. What the host
+   * may do about it is in the fault's own message, which the host is warned of.
    */
   readonly note?: string;
   /** The child's run log. */
   readonly log: string;
   /**
    * The seq of the last record of the child's log once the pass that left it so settled: its
-   * report's key (`report:<run id>:<at>`). Absent while `running`, and on a failure of the driver
-   * itself. A later pass that changes nothing else moves it on.
+   * report's key (`report:<run id>:<at>`). Absent while `running` or `stopped`, and on a failure of the
+   * driver itself. A later pass that changes nothing else moves it on.
    */
   readonly at?: number;
   /**
@@ -643,19 +657,19 @@ export interface TakenReport {
   readonly text: string;
 }
 
-/** A child left waiting when `dispose` ends its parent's hold on it, and what it waits on. */
+/** A child left waiting or stopped when `dispose` ends its parent's hold on it, and what it waits on. */
 export interface WaitingChild {
   readonly run: string;
   /**
    * `question` when it asks something, else `held` when it waits for a held call's approval, else
-   * `inbox` when it waits for a message, else `timer`; `halted` for a running one `haltAll` stopped
-   * before its cancel was done.
+   * `inbox` when it waits for a message, else `timer`; `stopped` when it can't go on (`ChildStatus.stop`);
+   * `halted` for a running one `haltAll` stopped before its cancel was done.
    */
-  readonly kind: "question" | "held" | "inbox" | "timer" | "halted";
+  readonly kind: "question" | "held" | "inbox" | "timer" | "stopped" | "halted";
   readonly log: string;
 }
 
-/** A child still running or waiting, as `live` lists it. */
+/** A child that hasn't ended, as `live` lists it. */
 export interface LiveChild {
   readonly id: string;
   /** What it runs, as its start named it: the flow's file, or else the flow's name. */
@@ -709,6 +723,8 @@ interface Child {
   readonly memory: BoundMemories;
   /** The last published status. */
   status: ChildStatus;
+  /** What stops it, with the seq of the first status that said so; `null` once it moves. */
+  stopped: { readonly stop: ChildStop; readonly seq: number } | null;
   readonly waiters: Set<Waiter>;
   /** Set by a nudge: the driver runs one more pass before it rests. */
   dirty: boolean;
@@ -931,8 +947,8 @@ interface Wait {
  * The event `status` is for the owner's model, or `null` when it says nothing to act on (a run
  * `running`, or waiting only for a timer with nothing said). The line names the run, then what
  * it now does (asks, with each question's call id, or holds calls for approval; waits for a
- * message on an inbox; runs background calls; succeeded, failed or was cancelled, and which
- * background calls its end cancelled), then what it heard from others
+ * message on an inbox; runs background calls; stopped, and why; succeeded, failed or was cancelled, and
+ * which background calls its end cancelled), then what it heard from others
  * (`heard`), what it said and what the host noted about its memories; child text is JSON-quoted,
  * so the line stays one line, and the line is cut at `EVENT_BODY_CHARS` with a note.
  */
@@ -947,6 +963,7 @@ export function childEvent(status: ChildStatus, heard: readonly HeardSend[] = []
   };
   if (status.status === "succeeded") clauses.push(["succeeded", ` with output ${quote(status.output ?? null)}`]);
   else if (status.status === "cancelled") clauses.push(["was cancelled", ""]);
+  else if (status.status === "stopped") clauses.push(["stopped", `: ${status.note ?? ""}`]);
   else if (status.status === "failed") {
     const failure = status.failure;
     clauses.push([
@@ -1522,6 +1539,7 @@ export class ChildFlows {
         skills: skills ?? skillsFor(flow),
         memory,
         status: { run: id, status: "running", log, seq },
+        stopped: null,
         waiters: new Set(),
         dirty: false,
         rest: null,
@@ -1587,7 +1605,7 @@ export class ChildFlows {
     return promise;
   }
 
-  /** The children still running or waiting (and driven), by id. */
+  /** The children that haven't ended and are driven, by id. */
   live(): LiveChild[] {
     return [...this.#children.values()]
       .filter((child) => this.#driving(child))
@@ -1638,7 +1656,8 @@ export class ChildFlows {
 
   /**
    * Have child `id`'s driver move it again: at once when it rests, else once its current pass
-   * ends. Each delivery here nudges; call it after a delivery made elsewhere.
+   * ends. Each delivery here nudges; call it after a delivery made elsewhere, or once what stopped the child
+   * is fixed.
    *
    * @throws {RangeError} When no child has the id.
    */
@@ -1831,11 +1850,11 @@ export class ChildFlows {
 
   /**
    * End the parent's hold on its children, by each one's published status: cancel each `running`
-   * one; stop the driver of each `waiting` one, a pass at its `wakeAt` or after a note included,
+   * one; stop the driver of each `waiting` or `stopped` one, a pass at its `wakeAt` or after a note included,
    * leaving its log to resume; and resolve every waiting `next`. Once a child's driver has stopped,
    * this process detaches from its background calls (`disposeBackground`): those of a child left
    * waiting stay open in its log, for its next `advance` to take up; a cancel, or a pass stopped,
-   * ends them instead. Returns the waiting children, by id, once the reports being sent are, or
+   * ends them instead. Returns the waiting and stopped children, by id, once the reports being sent are, or
    * `haltAll` is called. Later starts throw, later deliveries change nothing, and no report is sent.
    */
   async dispose(): Promise<WaitingChild[]> {
@@ -1946,8 +1965,9 @@ export class ChildFlows {
     return held === null ? null : { runId: child.runId, label: child.label, call: held };
   }
 
-  /** What waiting `child` waits on, by its last status. */
+  /** What waiting or stopped `child` waits on, by its last status. */
   #waitKind(child: Child): WaitingChild["kind"] {
+    if (child.status.status === "stopped") return "stopped";
     if ((child.status.asks ?? []).length > 0) return "question";
     if ((child.status.held ?? []).length > 0) return "held";
     const waits = (child.status.waits ?? []) as readonly { tool: string; settled: boolean }[];
@@ -2002,14 +2022,32 @@ export class ChildFlows {
   /** Publish `child` `running` and nudge its driver, as something it was given moves it. */
   #moving(child: Child): void {
     // Until its pass settles, the child moves on what it was given.
-    if (this.#driving(child)) this.#publish(child, { run: child.id, status: "running", log: child.log });
+    if (this.#driving(child)) this.#running(child);
     this.nudge(child.id);
+  }
+
+  /** Publish `child` `running`. */
+  #running(child: Child): void {
+    this.#publish(child, { run: child.id, status: "running", log: child.log });
+  }
+
+  /**
+   * Publish `child` `stopped` for `stop`, the error `fault`. The first time since the child moved, or for
+   * another stop, the host is warned of the fault's message, and the status is news to the child's owner.
+   */
+  #stopped(child: Child, stop: ChildStop, fault: unknown): void {
+    const known = isDeepStrictEqual(child.stopped?.stop, stop);
+    if (!known) warn(`run ${child.id} stopped: ${(fault as Error).message}`);
+    const note = `${stopReason(stop)}, so it can't go on. Only a person can fix that: tell the user`;
+    this.#publish(child, { run: child.id, status: "stopped", stop, note, log: child.log });
+    if (!known) child.stopped = { stop, seq: child.status.seq };
+    this.#settled(child);
   }
 
   /**
    * Drive `child` from its start to an end: a pass, then, while it waits, one more pass after
-   * each nudge and at each `wakeAt`. `started` settles once the log holds the run's start, or
-   * rejects with what stopped it before.
+   * each nudge and at each `wakeAt`. One that stops for what only a person can fix (`stopOf`) rests until a
+   * nudge. `started` settles once the log holds the run's start, or rejects with what stopped it before.
    */
   async #drive(
     child: Child,
@@ -2019,10 +2057,13 @@ export class ChildFlows {
     const { env, models = null, scheduler, memories, tools: hostTools, beforeToolCall = null, advance: move = advance } = this.#options;
     const llmConfig = this.#llmConfig;
     const onEvent = (event: RunEvent) => {
+      // A pass refused before the run moved has no event.
+      child.stopped = null;
       if (event instanceof RunStarted) {
         child.started = true;
         started.resolve();
       }
+      if (event instanceof RunResumed && child.status.status === "stopped") this.#running(child);
       // An interrupted reply succeeds with null when its output is `Optional(...)`.
       if (isReply(event) && !event.interrupted && event.output !== null) {
         child.fresh.push({ kind: "reply", text: writeAsText(event.output as Value) });
@@ -2060,32 +2101,42 @@ export class ChildFlows {
     };
     try {
       const live = this.#options.live?.(child.runId) ?? null;
-      let result = await runFlow(child.flow, { ...inputs, ...child.memory }, {
-        log: child.log,
-        runId: child.runId,
-        llmConfig: Object.keys(llmConfig).length > 0 ? llmConfig : null,
-        tools: passTools(),
-        live,
-        ...common,
-      });
-      // Already settled by `RunStarted`; kept so that `start` can never hang.
-      started.resolve();
+      let pass = () =>
+        runFlow(child.flow, { ...inputs, ...child.memory }, {
+          log: child.log,
+          runId: child.runId,
+          llmConfig: Object.keys(llmConfig).length > 0 ? llmConfig : null,
+          tools: passTools(),
+          live,
+          ...common,
+        });
       // The deadline the run was last moved at. A node is due once any of its calls passes its
       // deadline, so that pass times it out and `wakeAt` comes later; were it to stay, resting
       // until it would only spin.
       let spent: string | null = null;
       for (;;) {
-        for (const drift of result.memoryDrift) child.fresh.push({ kind: "memory", text: memories.drift(drift) });
-        // An ended run's calls are all settled: let go of their owner before the end is told.
-        if (result.status !== "waiting") await this.#letGo(child);
-        this.#publish(child, this.#settledStatus(child, result));
-        this.#settled(child);
-        if (result.status !== "waiting") return;
-        const next = wakeAt(result.waits);
-        const wake: string | null = next === spent ? null : next;
+        let wake: string | null = null;
+        try {
+          const result = await pass();
+          // Already settled by `RunStarted`; kept so that `start` can never hang.
+          started.resolve();
+          for (const drift of result.memoryDrift) child.fresh.push({ kind: "memory", text: memories.drift(drift) });
+          // An ended run's calls are all settled: let go of their owner before the end is told.
+          if (result.status !== "waiting") await this.#letGo(child);
+          this.#publish(child, this.#settledStatus(child, result));
+          this.#settled(child);
+          if (result.status !== "waiting") return;
+          const next = wakeAt(result.waits);
+          wake = next === spent ? null : next;
+        } catch (error) {
+          const stop = child.started && !child.halt.signal.aborted ? stopOf(error) : null;
+          if (stop === null) throw error;
+          this.#stopped(child, stop, memories.scrub(error, child.memory));
+        }
         if (await this.#rest(child, wake)) spent = wake;
         if (child.halt.signal.aborted) return;
-        result = await move({ log: child.log, ...this.#deliveryOptions(child), tools: passTools(), live, ...common, memory: child.memory });
+        pass = () =>
+          move({ log: child.log, ...this.#deliveryOptions(child), tools: passTools(), live, ...common, memory: child.memory });
       }
     } catch (thrown) {
       // A memory's open may name its folder or store.
@@ -2306,7 +2357,7 @@ export class ChildFlows {
 
   /**
    * What `child`'s report would say now, or `null` when it has no news: a reply, a question or held
-   * call its owner's model wasn't told of, the run's end, or a send of another's it read.
+   * call its owner's model wasn't told of, the run's end or what stopped it, or a send of another's it read.
    *
    * @throws What building its line throws.
    */
@@ -2319,7 +2370,8 @@ export class ChildFlows {
     const said = (kind: Said["kind"]) => child.unread.filter((each) => each.kind === kind).map((each) => each.text);
     const [replies, notes] = [said("reply"), said("memory")];
     const asked = [...openCalls(status)].some((call) => !child.told.calls.has(call));
-    if (heard.length === 0 && replies.length === 0 && !asked && (!ended || child.told.ended)) return null;
+    const stopped = child.stopped !== null && child.told.seq < child.stopped.seq;
+    if (heard.length === 0 && replies.length === 0 && !asked && !stopped && (!ended || child.told.ended)) return null;
     const { replies: _, memory_notes: __, ...rest } = status;
     const unread = { ...(replies.length > 0 ? { replies } : {}), ...(notes.length > 0 ? { memory_notes: notes } : {}) };
     return { status, heard, event: childEvent({ ...rest, ...unread }, heard)! };
@@ -2345,8 +2397,8 @@ export class ChildFlows {
   }
 
   /**
-   * Send `child`'s owner what its model wasn't told of the child, when that holds news: a reply, a
-   * question or held call it wasn't told of, the run's end, or a send of another's the child read.
+   * Send `child`'s owner what its model wasn't told of the child, when that holds news: a reply, a question or
+   * held call it wasn't told of, the run's end or what stopped it, or a send of another's the child read.
    * The report is the child's event line (`childEvent`), signed by the child's label, recorded as
    * sent by the child's run and keyed on its status's `at`. When the owner's run has ended or closed
    * its inbox, the news stays unread. When the send fails otherwise, even after a busy log is tried
@@ -2375,7 +2427,8 @@ export class ChildFlows {
     const { status, heard, event } = pending;
     const label = child.label;
     const by: Author = { kind: "run", name: label, run: child.runId };
-    // A failure of the driver itself isn't in the log, so nothing could derive its report again.
+    // Neither a failure of the driver itself nor what stopped a pass is in the log, so nothing could derive its
+    // report again; and a pass refused before it moved leaves the log where the last report read it.
     const key = status.at === undefined ? null : `report:${child.runId}:${status.at}`;
     const message = { role: "user", author: label, parts: [{ type: "text", text: event.text }] };
     const sent = await sendToOwner(to.owner, message, { by, key }, this.#options.scheduler);
@@ -2490,6 +2543,21 @@ function untilSent(sending: Promise<void>, signal: AbortSignal): Promise<void> {
       resolve();
     });
   });
+}
+
+/** Why a pass that threw `error` can go on later, once a person acts; `null` for any other error. */
+function stopOf(error: unknown): ChildStop | null {
+  if (isStorageError(error)) return { code: "storage" };
+  if (!(error instanceof ConnectionFault)) return null;
+  const { code, connection, standsFor } = error;
+  return { code, connection, ...(standsFor === null ? {} : { standsFor }) };
+}
+
+/** @internal What `stop` is, in words that hold nothing only the host may read. */
+export function stopReason(stop: ChildStop): string {
+  if (stop.code === "storage") return "the host's saved connections can't be read";
+  const named = `its connection '${stop.connection}'${stop.standsFor === undefined ? "" : `, now '${stop.standsFor}',`}`;
+  return `${named} ${stop.code === "provider.connection_missing" ? "is missing" : "was replaced or changed"}`;
 }
 
 /** The call ids of `status`'s questions and held calls. */
@@ -3213,11 +3281,12 @@ export function childFlows<T extends ChildFlowTarget>(
   const { start = null } = options;
   const run = "The run's id (r1, r2, ...).";
   const status =
-    "Returns the run's status, a record: status (running, waiting, succeeded, failed or cancelled), " +
-    "output, failure, waits, asks (questions, each with its call id), held (tool calls it holds for " +
-    "approval, which no answer settles), replies (what it said since you last looked), " +
-    "memory_notes (a memory it created or that changed, since you last looked), note (something " +
-    "that couldn't be done), log, and at (its log's position when it last paused).";
+    "Returns the run's status, a record: status (running, waiting, stopped, succeeded, failed or cancelled), " +
+    "output, failure, stop (what a person has to fix before it goes on), waits, asks (questions, each " +
+    "with its call id), held (tool calls it holds for approval, which no answer settles), replies " +
+    "(what it said since you last looked), memory_notes (a memory it created or that changed, since " +
+    "you last looked), note (something that couldn't be done), log, and at (its log's position when " +
+    "it last paused).";
   // By call, the statuses its tool showed, which its model is told of once it returns.
   const shownBy = new WeakMap<ToolContext, ChildStatus[]>();
   const show = (given: ChildStatus, ctx: ToolContext) => {

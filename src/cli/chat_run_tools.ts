@@ -92,10 +92,10 @@ const START =
 
 /** The status the tools that start a bundled flow return. */
 const STATUS =
-  "Returns the run's status, a record: status (running, waiting, succeeded, failed or cancelled), " +
-  "output, failure, waits, asks (questions with their call ids), replies (what it said since " +
-  "you last looked), memory_notes (a memory it created or that changed, since you last looked), " +
-  "note (something that couldn't be done) and log.";
+  "Returns the run's status, a record: status (running, waiting, stopped, succeeded, failed or cancelled), " +
+  "output, failure, stop (what a person has to fix before it goes on), waits, asks (questions with " +
+  "their call ids), replies (what it said since you last looked), memory_notes (a memory it created " +
+  "or that changed, since you last looked), note (something that couldn't be done) and log.";
 
 /** What `author_flow` and `review_flow` start their runs with. */
 export interface AuthoringOptions {
@@ -506,7 +506,7 @@ export function chatRunTools(
    * chat's end.
    */
   async function cancelWhenEnded(id: string, own: ChildFlowOwner): Promise<void> {
-    const ended = (status: ChildStatus) => !["running", "waiting"].includes(status.status);
+    const ended = (status: ChildStatus) => !["running", "waiting", "stopped"].includes(status.status);
     let status = runs.status(id);
     while (!ended(status)) {
       const next = await runs.next(id, status.seq);

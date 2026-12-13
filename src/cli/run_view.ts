@@ -14,7 +14,14 @@
  * question card, and the sanitizing of text printed on the terminal.
  */
 
-import type { ChildInterrupt, ChildStatus, PressArguments, Pressed, PressUnrecorded } from "../child_flows.ts";
+import {
+  type ChildInterrupt,
+  type ChildStatus,
+  type PressArguments,
+  type Pressed,
+  type PressUnrecorded,
+  stopReason,
+} from "../child_flows.ts";
 import { END_ID, START_ID } from "../compile/model.ts";
 import type { Env } from "../defaults.ts";
 import type { Author } from "../memory/base.ts";
@@ -302,8 +309,9 @@ interface RunViewInfo {
 
 /**
  * The run view's screen, at most `rows` high (each row is cut to the width when drawn): the header
- * (the run, its flow and its status, then its log), the `progress` lines, as many of the last as
- * fit under a dim count of those left out (and of the `earlier` ones no longer kept), and `foot`.
+ * (the run, its flow and its status, why it is stopped if it is, then its log), the `progress` lines,
+ * as many of the last as fit under a dim count of those left out (and of the `earlier` ones no longer
+ * kept), and `foot`.
  * The foot always fits: on a short screen the progress is cut from the top, then the header from
  * its bottom.
  */
@@ -320,6 +328,7 @@ function runScreen(
   const name = fit(sanitize(info.name), Math.max(1, columns - info.id.length - label.length - 8));
   const head = [
     `${style(info.id, "bold")}  ${style(name, "bold")}  ${style(`● ${label}`, labelStyle)}`,
+    ...(status.stop === undefined ? [] : [`${style("why", "dim")}  ${stopReason(status.stop)}`]),
     `${style("log", "dim")}  ${sanitize(status.log)}`,
     "",
   ];
@@ -663,8 +672,8 @@ export class RunView {
   }
 
   /**
-   * `status`'s targets: the run's inboxes, its questions and its held calls. A run that works lists
-   * no question or held call, so the one picked stays: its log still holds it open.
+   * `status`'s targets: the run's inboxes, its questions and its held calls. A run that works or is stopped
+   * lists no question or held call, so the one picked stays: its log still holds it open.
    */
   #targets(status = this.#status()): Target[] {
     const targets: Target[] = [
@@ -673,7 +682,7 @@ export class RunView {
       ...(status.held ?? []).map(({ call, tool }) => ({ kind: "held", key: `call ${call}`, call, tool }) as const),
     ];
     const picked = this.#picked;
-    const kept = status.status === "running" && picked !== null && picked.kind !== "inbox";
+    const kept = (status.status === "running" || status.status === "stopped") && picked !== null && picked.kind !== "inbox";
     if (kept && !targets.some((target) => target.key === picked.key)) targets.push(picked);
     return targets;
   }
@@ -844,9 +853,10 @@ export class RunView {
       const ask = `close ${inbox}? nothing more can be sent to it (y/N)`;
       return this.#confirm(ask, () => this.#press("close_inbox", { run, inbox }, `closed ${inbox}`));
     }
-    if (target.kind !== "inbox" && this.#shown?.status === "running") {
+    const now = this.#shown?.status;
+    if (target.kind !== "inbox" && (now === "running" || now === "stopped")) {
       const what = target.kind === "question" ? "question" : "held call";
-      return this.#say({ text: `the run is working; its ${what} comes back when it waits`, style: "yellow" });
+      return this.#say({ text: `the run is ${now === "running" ? "working" : now}; its ${what} comes back when it waits`, style: "yellow" });
     }
     if (target.kind === "held") return this.#decide(target, text);
     if (target.kind === "question" && this.#asked(target) !== null) return this.#open(target);

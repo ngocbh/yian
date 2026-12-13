@@ -88,8 +88,9 @@ import {
 } from "./helpers/forged_messages.ts";
 import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
+import { answers, ConnectionRig, keyOf } from "./helpers/connection_rig.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
-import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
+import { callReply, NO_ENV, recording, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { namedOptions, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
@@ -380,7 +381,7 @@ test(
         const owner = chat(children);
         expect(await settled(children, (await owner.start(await asks("openai"), {})).id)).toMatchObject({ output: "ok" });
         const held = await owner.start(await asks("anthropic"), {});
-        expect((await settled(children, held.id)).status).not.toBe("succeeded");
+        expect(await settled(children, held.id)).toMatchObject({ status: "stopped", stop: { connection: "anthropic" } });
         expect(inspectRun(held.log).stop).toMatchObject({ connection: "anthropic", code: "provider.connection_missing" });
         return sent;
       }),
@@ -4868,6 +4869,12 @@ function reporting(children: ChildFlows, log: string, more: Partial<ChildFlowOwn
   return children.owner({ runId: CHAT, group: "flows", label: "yian-chat", people: ["the user"], log, inbox: "news", ...more });
 }
 
+/** ECHO whose turns an agent answers, on the connection `work`. */
+const TALK = ECHO.replace(
+  /      reply:\n {8}kind: code\n[^]*?"echo: "[^\n]*\n/,
+  "      reply: {kind: agent, input: {said: \"$${texts.output}\"}, prompt: \"$${said}\", llm_config: {connection: work}}\n",
+);
+
 /** The reports sent to the owner's run at `log`, oldest first: each one's author and text, and its send's `by` and key. */
 function reports(log: string) {
   return readRunLog(log).flatMap(({ record }) => {
@@ -5231,7 +5238,7 @@ describe("reports", () => {
           await settled(children, "r1");
           const { seq } = children.status("r1");
           await call(tools, "message", { run: "r1", inbox: "messages", text: "hi" });
-          expect((await settled(children, "r1", seq)).note).toBe(`couldn't move the run: ${unread}`);
+          expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", stop: { code: "storage" } });
           await until(() => reports(log).length > 0);
 
           const { start } = starting({ echo: await flow(ECHO) });
@@ -6125,6 +6132,174 @@ describe("background calls", () => {
       await expect(starting(grandOwner, "yian-chat")).rejects.toThrow("reads as `yian-chat`, one of the people");
       // Before anything is written: no child took an id.
       expect(children.live().map((child) => child.id)).toEqual(["r1"]);
+    },
+    TIMEOUT,
+  );
+});
+
+describe("a child whose connection is lost", () => {
+  const MISSING = "its connection 'work' is missing, so it can't go on. Only a person can fix that: tell the user";
+
+  /** Resolve once `log` holds `count` reports, and then no more as the event loop turns. */
+  const reported = async (log: string, count: number) => {
+    await until(() => reports(log).length >= count);
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(reports(log)).toHaveLength(count);
+    return reports(log).at(-1)!;
+  };
+
+  /**
+   * TALK started by a model's owner on the saved connection `work`, its first message answered. `lose` removes the
+   * login and returns what puts it back; `say` sends the child a message and returns the status it settles in.
+   */
+  async function talking(options: Given = {}) {
+    const rig = new ConnectionRig(join(root, "host"));
+    await rig.save("work", "sk-a");
+    const log = await boss();
+    const models = recording(rig.env, answers("ok"));
+    const children = childRuns({ env: rig.env, models, ...options });
+    const owner = reporting(children, log);
+    const tools = childFlows(owner);
+    const started = await owner.start(await flow(TALK), {});
+    await settled(children, "r1");
+    let sent = 0;
+    const say = async (text: string) => {
+      const { seq } = children.status("r1");
+      await call(tools, "message", { run: "r1", inbox: "messages", text }, `${CHAT}/reply/${++sent}/0`);
+      return settled(children, "r1", seq);
+    };
+    const lose = async () => {
+      const saved = readFileSync(rig.auth);
+      await rig.store.remove("work");
+      return () => writeFileSync(rig.auth, saved, { mode: 0o600 });
+    };
+    expect(await say("hi")).toMatchObject({ status: "waiting", replies: ["ok"] });
+    expect((await reported(log, 1)).text).toBe('run r1 waits for a message on inbox "messages"; said "ok"');
+    return { rig, log, models, children, owner, tools, started, say, lose };
+  }
+
+  test(
+    "is stopped, not failed: the owner's model reads once why, in words it can act on, and the child goes on once it is back",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const { rig, log, children, tools, started, say, lose, models } = await talking();
+          const putBack = await lose();
+          const stop = { code: "provider.connection_missing", connection: "work" };
+          const stopped = await say("one");
+          expect(stopped).toEqual({ run: "r1", status: "stopped", stop, note: MISSING, log: started.log, seq: stopped.seq } as ChildStatus);
+          expect(await reported(log, 2)).toEqual({
+            author: "echo r1",
+            text: `run r1 stopped: ${MISSING}`,
+            by: { kind: "run", name: "echo r1", run: `${CHAT}-r1` },
+            key: null,
+          });
+          // It is refused the same way each time it is tried, which is no news, and leaves its log to go on with.
+          const { length } = readRunLog(started.log);
+          for (const text of ["two", "three"]) expect((await say(text)).stop).toEqual(stop as never);
+          children.nudge("r1");
+          await reported(log, 2);
+          expect(readRunLog(started.log)).toHaveLength(length + 2);
+          expect(inspectRun(started.log).status).toBe("stopped");
+          expect(children.live().map(({ id, status }) => [id, status.status])).toEqual([["r1", "stopped"]]);
+
+          // What its owner's model reads of it, whichever tool shows it.
+          const shown = await call(tools, "status", { run: "r1" });
+          expect(shown).toEqual({ run: "r1", status: "stopped", stop, note: MISSING, log: started.log });
+          for (const read of [shown, ...reports(log)]) {
+            const text = JSON.stringify(read).replace(started.log, "");
+            for (const hidden of ["advance(", "rebind", "sk-a", rig.auth, root]) expect(text).not.toContain(hidden);
+          }
+
+          putBack();
+          const seqs: string[] = [];
+          const { seq } = children.status("r1");
+          children.nudge("r1");
+          for (let at = seq; seqs.at(-1) !== "waiting"; ) {
+            const next = await children.next("r1", at);
+            seqs.push(next.status);
+            at = next.seq;
+          }
+          expect(seqs).toEqual(["running", "waiting"]);
+          expect(children.status("r1").replies).toEqual(["ok", "ok"]);
+          expect((await reported(log, 3)).text).toBe('run r1 waits for a message on inbox "messages"; said "ok", "ok"');
+          expect(new Set(models.requests.map(keyOf))).toEqual(new Set(["sk-a"]));
+
+          // Lost again once it moved, it is news again.
+          await lose();
+          await say("four");
+          expect((await reported(log, 4)).text).toBe(`run r1 stopped: ${MISSING}`);
+          // So is another reason, while it hasn't moved.
+          await rig.save("work", "sk-b");
+          const changed = "its connection 'work' was replaced or changed, so it can't go on. Only a person can fix that: tell the user";
+          expect(await say("five")).toMatchObject({ stop: { ...stop, code: "provider.connection_changed" }, note: changed });
+          expect((await reported(log, 5)).text).toBe(`run r1 stopped: ${changed}`);
+        },
+      );
+      // The host reads the fault itself, as often as the owner's model reads of it.
+      expect(warnings).toEqual([
+        expect.stringContaining("run r1 stopped: connection 'work' this run uses is gone; put back the login file"),
+        expect.stringContaining("run r1 stopped: connection 'work' this run uses is gone"),
+        expect.stringContaining("run r1 stopped: connection 'work' this run uses changed since the run bound it"),
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "is stopped by saved logins that can't be read, and goes on once they can",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const { rig, log, children, say } = await talking();
+          const mend = rig.spoil();
+          const note = "the host's saved connections can't be read, so it can't go on. Only a person can fix that: tell the user";
+          const status = await say("one");
+          expect([status.status, status.stop, status.note]).toEqual(["stopped", { code: "storage" }, note]);
+          await say("two");
+          const report = await reported(log, 2);
+          expect([report.text, report.key]).toEqual([`run r1 stopped: ${note}`, null]);
+          mend();
+          const { seq } = children.status("r1");
+          children.nudge("r1");
+          expect(await children.next("r1", seq)).toMatchObject({ status: "running" });
+          expect((await settled(children, "r1")).replies).toEqual(["ok", "ok"]);
+        },
+      );
+      expect(warnings).toEqual([expect.stringContaining(join(root, "host"))]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "can be cancelled, or left for a later process with its log as it was",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const { rig, children, owner, tools, started, say, lose } = await talking();
+          const second = await owner.start(await flow(TALK, "second.yaml"), {});
+          await settled(children, "r2");
+          const putBack = await lose();
+          await say("one");
+          await owner.message("r2", "messages", "two");
+          expect(await settled(children, "r2", children.status("r2").seq)).toMatchObject({ status: "stopped" });
+
+          await call(tools, "stop", { run: "r2" });
+          expect(await settled(children, "r2")).toMatchObject({ status: "cancelled" });
+          expect(inspectRun(second.log).status).toBe("cancelled");
+
+          const text = readFileSync(started.log, "utf8");
+          expect(await children.dispose()).toEqual([{ run: "r1", kind: "stopped", log: started.log }]);
+          expect(readFileSync(started.log, "utf8")).toBe(text);
+          putBack();
+          expect((await advance({ log: started.log, env: rig.env, models: recording(rig.env, answers("later")) })).status).toBe("waiting");
+        },
+      );
     },
     TIMEOUT,
   );

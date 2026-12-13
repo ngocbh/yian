@@ -435,8 +435,8 @@ function runList(
 }
 
 /**
- * The lines telling the user how each child left waiting can go on, the first of each in yellow
- * and the next dim when `out` takes colour (`paint`).
+ * The lines telling the user how each child left waiting or stopped can go on, the first of each in
+ * yellow and the next dim when `out` takes colour (`paint`).
  */
 function waitingLines(children: readonly WaitingChild[], out: Colored, env: Env): string {
   const shown = (text: string, style: Style) => `${paint(text, style, out, env)}\n`;
@@ -444,6 +444,10 @@ function waitingLines(children: readonly WaitingChild[], out: Colored, env: Env)
     .map((child) => {
       if (child.kind === "halted") {
         return shown(`run ${child.run} was stopped while it ran; its log: ${child.log}`, "yellow");
+      }
+      if (child.kind === "stopped") {
+        const until = `run ${child.run} is stopped until its connection works again; its log: ${child.log}`;
+        return shown(until, "yellow") + shown(`  then continue with: yian run --resume ${child.log}`, "dim");
       }
       const what = {
         question: "an answer to its question",

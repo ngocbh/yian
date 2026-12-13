@@ -25,7 +25,12 @@ import type { EmbeddingModel } from "../llm/embeddings.ts";
 import { ProviderError } from "../llm/errors.ts";
 import { collect } from "../llm/events.ts";
 import { Message, Request, TextPart } from "../llm/messages.ts";
-import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../llm_clients/api_key_env.ts";
+import {
+  apiKeyEnvNames,
+  AZURE_AD_TOKEN_ENV,
+  OPTIONAL_API_KEY_PROVIDERS,
+  PROVIDER_API_KEY_ENV,
+} from "../llm_clients/api_key_env.ts";
 import { checkConnectionName, isUsableConnection } from "../llm_clients/auth/common.ts";
 import {
   type AddedConnection,
@@ -58,7 +63,9 @@ import {
 } from "../llm_clients/connection_settings.ts";
 import {
   checkedUrl,
+  type ConnectionSnapshot,
   connectionSnapshot,
+  connectionView,
   embeddingModel,
   envConnections,
   keyedEndpoint,
@@ -151,6 +158,9 @@ function authCommands(o: ParsedArgs["options"]): Commands {
     remove: (name) => `'yian auth ${name} --remove'`,
   };
 }
+
+/** The line that says the store is empty. */
+const NONE_SAVED = "No connection is saved; add one with `yian connection add NAME`\n";
 
 /** The line that says the store has no default connection. */
 function noDefault(commands: Commands): string {
@@ -1014,37 +1024,123 @@ async function saveLogin(
   });
 }
 
-/**
- * Return the lines that say what a save leaves to know: that the key may be another account's, which
- * connection runs on its provider use when it isn't this one, and the default.
- */
-function saveNotes(
-  { connection: { name, provider }, keyChanged }: AddedConnection,
-  { connections, default: current, providerDefaults }: StoreState,
-  commands: Commands,
-): string {
-  let notes = "";
-  if (keyChanged) {
-    // The connection keeps its id, as yian can't tell a rotated key from another account's.
-    notes +=
-      "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
-      `another account's, run ${commands.remove(name)}, then sign in again\n`;
-  }
-  const own = providerDefaults[provider];
-  if (own !== undefined && own !== name) {
-    // A default of another provider stays.
-    const other = connections.some((each) => each.name === current && each.provider !== provider);
-    const change = other ? commands.setProviderDefault(name) : commands.setDefault(name);
-    return `${notes}Runs on ${provider} use its default connection '${own}', not '${name}'; switch with ${change}\n`;
-  }
-  if (current === null) return notes + noDefault(commands);
-  const change = current === name ? "" : ` (switch with ${commands.setDefault(name)})`;
-  return `${notes}Default connection: ${current}${change}\n`;
+/** `store` without the command's signal, to read what a change left: a stop now undoes nothing. */
+function afterChange(store: ConnectionStore, io: CliIo): ConnectionStore {
+  return new ConnectionStore(store.path, { env: io.env });
 }
 
-/** What `store` holds after a save, read without the command's signal: a stop now undoes nothing. */
-function savedState(store: ConnectionStore, io: CliIo): StoreState {
-  return new ConnectionStore(store.path, { env: io.env }).read();
+/**
+ * Return the name of the connection a run on `provider` uses: its saved default, else the
+ * environment's, `env:` and a variable; null for none.
+ */
+function usedOn(provider: string, { providerDefaults }: StoreState, env: CliIo["env"]): string | null {
+  const saved = providerDefaults[provider];
+  if (saved !== undefined) return saved;
+  // An Azure run takes the token before the key, though only a call that names the token's connection gets it.
+  if (provider === "azure" && env(AZURE_AD_TOKEN_ENV)) return `env:${AZURE_AD_TOKEN_ENV}`;
+  return connectionView(false, env).providerDefault(provider);
+}
+
+/** What to say of runs that use the connection `name` (`usedOn`), such as "use 'work'". */
+function usePhrase(name: string | null, env: CliIo["env"]): string {
+  if (name === null) return "have no connection";
+  if (!name.startsWith("env:")) return `use '${name}'`;
+  const { connections, refused } = envConnections(env);
+  const found = connections.get(name);
+  if (found?.method === "none") return `use '${name}', the server at ${found.endpoint}`;
+  const what = name === `env:${AZURE_AD_TOKEN_ENV}` ? "token" : "key";
+  if (found !== undefined) return `use '${name}', the ${what} in your environment`;
+  return `have only '${name}', from your environment. ${refused.get(name)}`;
+}
+
+/**
+ * Return the lines, two at most, that say which connection runs use after a change of the connection
+ * `name` of `provider`, as a run started now reads the store and the environment:
+ *
+ * - those on `provider`, when it isn't `name`;
+ * - those that name no provider, when they fail or have no connection, or else with `showDefault`.
+ *
+ * They offer one command at most, which puts right all they say.
+ */
+function runsNow(
+  store: ConnectionStore,
+  io: CliIo,
+  commands: Commands,
+  { name, provider }: { name: string; provider: string },
+  { removed = false, showDefault = true }: { removed?: boolean; showDefault?: boolean } = {},
+): string {
+  const { env } = io;
+  const now = afterChange(store, io);
+  const state = now.read();
+  const { connections, default: saved } = state;
+  let snapshot: ConnectionSnapshot;
+  try {
+    snapshot = connectionSnapshot({ store: now, env });
+  } catch (error) {
+    if (error instanceof RangeError) return `No run can start: ${error.message}\n`;
+    throw error;
+  }
+  const used = usedOn(provider, state, env);
+  const unused = !removed && used !== name;
+  // Told that `name` isn't used, the user needs no default that works.
+  const shown = showDefault && !unused;
+  const variable = ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION"].find((each) => env(each));
+  const unnamed = snapshot.defaults.provider;
+
+  let said = "";
+  // Whether `said` offers the command, which then puts right the line before it too.
+  let fixes = false;
+  if (snapshot.defaultError !== null && variable !== undefined) {
+    said = `${variable} names a connection runs can't use now, so runs that name no provider fail; change or unset it\n`;
+  } else if (snapshot.defaultError !== null) {
+    const owner = connections.find((each) => each.name === saved)!.provider;
+    const fix = commands.setDefault(unused ? name : (state.providerDefaults[owner] ?? saved!));
+    said = `Runs that name no provider fail, as the default connection '${saved}' isn't ${owner}'s default; fix it with ${fix}\n`;
+    fixes = true;
+  } else if (unnamed === undefined) {
+    said = connections.length > 0 ? noDefault(commands) : NONE_SAVED;
+    fixes = true;
+  } else {
+    const named = usedOn(unnamed, state, env);
+    if (variable !== undefined && (named === null || named !== saved)) {
+      const why = saved === null ? "is set" : `overrides the saved default '${saved}'`;
+      const what = named === null ? `go to ${unnamed}, which has no connection` : usePhrase(named, env);
+      if (named === null || shown) said = `${variable} ${why}, so runs that name no provider ${what}\n`;
+    } else if (shown) {
+      // No command outranks the variable.
+      const change = named === name || variable !== undefined ? "" : ` (switch with ${commands.setDefault(name)})`;
+      said = `Default connection: ${named}${change}\n`;
+    }
+  }
+
+  if (unused) {
+    // A default of another provider stays.
+    const other = connections.some((each) => each.name === saved && each.provider !== provider);
+    const change = other ? commands.setProviderDefault(name) : commands.setDefault(name);
+    const fix = fixes ? "" : `; switch with ${change}`;
+    return `Runs on ${provider} use its default connection '${used}', not '${name}'${fix}\n${said}`;
+  }
+  if (removed && (used === null || used.startsWith("env:"))) {
+    const choose = !fixes && connections.some((each) => each.provider === provider);
+    const fix = choose ? `; choose a saved one with ${commands.setProviderDefault("<name>")}` : "";
+    return `Runs on ${provider} now ${usePhrase(used, env)}${fix}\n${said}`;
+  }
+  return said;
+}
+
+/**
+ * Return the lines that say what a save leaves to know: that the key may be another account's, and which
+ * connection runs use (`runsNow`).
+ */
+function saveNotes(store: ConnectionStore, io: CliIo, commands: Commands, added: AddedConnection): string {
+  const { connection, keyChanged } = added;
+  const runs = runsNow(store, io, commands, connection);
+  if (!keyChanged) return runs;
+  // The connection keeps its id, as yian can't tell a rotated key from another account's.
+  return (
+    "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
+    `another account's, run ${commands.remove(connection.name)}, then sign in again\n${runs}`
+  );
 }
 
 /**
@@ -1066,7 +1162,8 @@ async function authLogin(
   const what =
     provider === "openai" ? `OpenAI ${KINDS[method]} authentication` : `${provider} login (${KINDS[method]})`;
   await ctx.io.stdout.write(`Saved ${what} with model ${model}\n`);
-  await ctx.io.stdout.write(saveNotes(added, savedState(store, ctx.io), commands));
+  // What the store holds alone: `yian auth` doesn't say what the environment changes.
+  await ctx.io.stdout.write(saveNotes(store, { ...ctx.io, env: () => undefined }, commands, added));
   return model;
 }
 
@@ -1428,7 +1525,7 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
       replaced: added.replaced !== null,
       kept_id: added.keptId,
       key_changed: added.keyChanged,
-      ...defaultsDocument(savedState(store, io)),
+      ...defaultsDocument(afterChange(store, io).read()),
     });
     if (events) return signInLines(store, name, options.model, { ...ctx, io }, { makeDefault, saved: document });
     const added = await saveLogin(store, name, provider, options, sources, makeDefault, ctx);
@@ -1440,8 +1537,7 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     else if (added.replaced !== null) {
       said += "It replaces the one saved before under a new id, so an unfinished run on that one can't use it\n";
     }
-    const commands = connectionCommands(o);
-    said += saveNotes(added, savedState(store, io), commands);
+    said += saveNotes(store, io, connectionCommands(o), added);
     await io.stdout.write(forTerminal(said, io.stdout));
   });
 }
@@ -1476,7 +1572,7 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
       const details = [provider, method, ...shownSettings(connection)].join(", ");
       return `  ${name}: ${details}${marks.length > 0 ? ` (${marks.join(", ")})` : ""}\n`;
     };
-    let said = "No connection is saved; add one with `yian connection add NAME`\n";
+    let said = NONE_SAVED;
     if (state.connections.length > 0) {
       said = "Saved connections:\n";
       for (const connection of state.connections) {
@@ -1498,8 +1594,8 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
 }
 
 /**
- * Remove the saved connection NAME and say which defaults named it, or with `--all` the whole store
- * file, a version 1 or damaged one too.
+ * Remove the saved connection NAME and say which one runs use instead, the environment's key maybe, or
+ * with `--all` remove the whole store file, a version 1 or damaged one too.
  *
  * @throws {UsageError} Neither or both of NAME and `--all` are given.
  */
@@ -1511,19 +1607,15 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
   return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
     const store = commandStore(o, ctx);
     if (name === undefined) return removeAll(store, `connections in ${store.path}`, json, io);
-    const cleared = await store.remove(name);
-    const { provider } = cleared.connection;
+    const { connection, ...was } = await store.remove(name);
+    const { provider } = connection;
     if (json) {
-      const provider_default = cleared.providerDefault ? provider : null;
-      return printJson({ ok: true, cleared: { default: cleared.default, provider_default } }, io.stdout);
+      const cleared = { default: was.default, provider_default: was.providerDefault ? provider : null };
+      const provider_uses = usedOn(provider, afterChange(store, io).read(), io.env);
+      return printJson({ ok: true, cleared, provider_uses }, io.stdout);
     }
-    const commands = connectionCommands(o);
-    let said = `Removed connection ${name}\n`;
-    if (cleared.default) said += `It was the default. ${noDefault(commands)}`;
-    if (cleared.providerDefault) {
-      said += `It was ${provider}'s default; choose another with ${commands.setProviderDefault("<name>")}\n`;
-    }
-    await io.stdout.write(forTerminal(said, io.stdout));
+    const runs = runsNow(store, io, connectionCommands(o), connection, { removed: true, showDefault: was.default });
+    await io.stdout.write(forTerminal(`Removed connection ${name}\n${runs}`, io.stdout));
   });
 }
 
@@ -1537,20 +1629,10 @@ export async function connectionDefault(command: ParsedArgs, io: CliIo, deps: Au
   const providerOnly = o["provider-only"] === true;
   return guarded(io, deps, { json: false, code: "connection.failed" }, async (ctx) => {
     const store = commandStore(o, ctx);
-    const { provider } = await store.setDefault(name, { providerOnly });
-    if (!providerOnly) {
-      await io.stdout.write(`Default connection: ${name}\n`);
-      return;
-    }
-    let said = `Default ${provider} connection: ${name}\n`;
-    const { connections, default: current } = savedState(store, io);
-    if (current !== name && connections.some((each) => each.name === current && each.provider === provider)) {
-      const commands = connectionCommands(o);
-      said +=
-        `The default connection is still '${current}', so a run that names no provider fails; make '${name}' both ` +
-        `with ${commands.setDefault(name)}\n`;
-    }
-    await io.stdout.write(forTerminal(said, io.stdout));
+    const connection = await store.setDefault(name, { providerOnly });
+    const said = providerOnly ? `Default ${connection.provider} connection: ${name}\n` : "";
+    const runs = runsNow(store, io, connectionCommands(o), connection, { showDefault: !providerOnly });
+    await io.stdout.write(forTerminal(said + runs, io.stdout));
   });
 }
 

@@ -69,7 +69,7 @@ import {
   OpenAIResponsesBlock,
   PROVIDER_BLOCKS,
 } from "../../src/llm_clients/provider_blocks.ts";
-import { ConnectionSnapshot } from "../../src/llm_clients/connection.ts";
+import { ConnectionSnapshot, connectionSnapshot } from "../../src/llm_clients/connection.ts";
 import { defaultEndpoint } from "../../src/llm_clients/endpoints.ts";
 import {
   OPENAI_REFUSED_HEADER_NAMES,
@@ -3903,9 +3903,9 @@ async function threeConnections(env: Record<string, string> = {}) {
   await store.add("me", { provider: "openai", credentials: new OAuthCredentials(tokens), model: "gpt-b" });
   await store.add("claude", { provider: "anthropic", credentials: key("private-c"), model: "claude-a" });
   await store.setDefault("me");
-  const all = { YIAN_AUTH_FILE: path, ...env };
+  const all: Record<string, string> = Object.assign(env, { YIAN_AUTH_FILE: path });
   const call = (...argv: string[]) => connection(argv, fakeIo({ env: all }));
-  return { path, store, call };
+  return { path, store, env: all, call };
 }
 
 test("yian connection cleans an --auth-file path it repeats on a terminal, and leaves it exact elsewhere", async () => {
@@ -4017,21 +4017,68 @@ describe("connection remove", () => {
       code: 0,
       out:
         "Removed connection me\n" +
-        "It was the default. No default connection is saved; choose one with `yian connection default <name>`\n" +
-        "It was openai's default; choose another with `yian connection default <name> --provider-only`\n",
+        "Runs on openai now have no connection\n" +
+        "No default connection is saved; choose one with `yian connection default <name>`\n",
       err: "",
     });
     expect(store.list().map(({ name }) => name)).toEqual(["claude"]);
     expect(await call("remove", "me")).toMatchObject({ code: 1, out: "", err: expect.stringContaining("There is no connection 'me'") });
   });
 
+  test("says what runs on the provider use in its place, the environment's key above all", async () => {
+    const env: Record<string, string> = { OPENAI_API_KEY: "private-env" };
+    const { store, call } = await threeConnections(env);
+    const key = "'env:OPENAI_API_KEY', the key in your environment";
+    await store.setDefault("claude");
+    expect((await call("remove", "me")).out).toBe(
+      `Removed connection me\nRuns on openai now use ${key}; choose a saved one with ` +
+        "`yian connection default <name> --provider-only`\n",
+    );
+    // With no other saved one there is nothing to choose.
+    expect((await call("remove", "work")).out).toBe(`Removed connection work\nRuns on openai now use ${key}\n`);
+    expect((await call("remove", "claude")).out).toBe(
+      "Removed connection claude\nRuns on anthropic now have no connection\n" +
+        "No connection is saved; add one with `yian connection add NAME`\n",
+    );
+    env["OLLAMA_BASE_URL"] = "https://user:private-pw@ollama.example";
+    for (const [provider, server] of [
+      ["vllm", "'env:VLLM_BASE_URL', the server at http://localhost:8000/v1"],
+      ["ollama", "'env:OLLAMA_BASE_URL', the server at https://ollama.example"],
+    ]) {
+      await store.add("local", { provider: provider!, credentials: null, model: "m", endpoint: "http://gpu-box:8000" });
+      expect((await call("remove", "local")).out).toContain(`Runs on ${provider} now use ${server}\n`);
+    }
+    // An azure key needs its endpoint, and a run sends the token when both are set.
+    const azure = { provider: "azure", credentials: new ApiKeyCredentials("k"), model: "d", endpoint: "https://r.openai.azure.com" };
+    for (const name of ["env:AZURE_OPENAI_API_KEY", "env:AZURE_OPENAI_AD_TOKEN"]) {
+      await store.add("box", azure);
+      env[name.slice(4)] = "private-azure";
+      const { out } = await call("remove", "box");
+      expect(out).toContain(
+        `Runs on azure now have only '${name}', from your environment. The environment connection ${name} ` +
+          "can't be used: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint",
+      );
+      expect(out).not.toContain("private-");
+    }
+    env["AZURE_OPENAI_ENDPOINT"] = "https://r.openai.azure.com";
+    await store.add("box", azure);
+    expect((await call("remove", "box")).out).toContain(
+      "Runs on azure now use 'env:AZURE_OPENAI_AD_TOKEN', the token in your environment\n",
+    );
+  });
+
   test("--json says the same", async () => {
-    const { call } = await threeConnections();
+    const { call } = await threeConnections({ ANTHROPIC_API_KEY: "private-env" });
     const format = "yian.cli.v1";
     const cleared = async (name: string) => JSON.parse((await call("remove", name, "--json")).out);
-    expect(await cleared("work")).toEqual({ format, ok: true, cleared: { default: false, provider_default: null } });
-    expect(await cleared("claude")).toEqual({ format, ok: true, cleared: { default: false, provider_default: "anthropic" } });
-    expect(await cleared("me")).toEqual({ format, ok: true, cleared: { default: true, provider_default: "openai" } });
+    expect(await cleared("work")).toEqual({ format, ok: true, cleared: { default: false, provider_default: null }, provider_uses: "me" });
+    expect(await cleared("claude")).toEqual({
+      format,
+      ok: true,
+      cleared: { default: false, provider_default: "anthropic" },
+      provider_uses: "env:ANTHROPIC_API_KEY",
+    });
+    expect(await cleared("me")).toEqual({ format, ok: true, cleared: { default: true, provider_default: "openai" }, provider_uses: null });
     expect((await cleared("me")).error.code).toBe("connection.failed");
   });
 
@@ -4078,12 +4125,167 @@ describe("connection default", () => {
       code: 0,
       out:
         "Default openai connection: work\n" +
-        "The default connection is still 'me', so a run that names no provider fails; make 'work' both with " +
+        "Runs that name no provider fail, as the default connection 'me' isn't openai's default; fix it with " +
         "`yian connection default work`\n",
       err: "",
     });
     expect([store.read().default, store.read().providerDefaults["openai"]]).toEqual(["me", "work"]);
-    expect((await call("default", "claude", "--provider-only")).out).toBe("Default anthropic connection: claude\n");
+    expect((await call("default", "claude", "--provider-only")).out).toBe(
+      "Default anthropic connection: claude\n" +
+        "Runs that name no provider fail, as the default connection 'me' isn't openai's default; fix it with " +
+        "`yian connection default work`\n",
+    );
+  });
+});
+
+describe("what yian connection says runs use", () => {
+  const PROVIDERS = { a: "vllm", b: "vllm", c: "openrouter", d: "openrouter" } as const;
+  const VARIABLES = { vllm: "VLLM_API_KEY", openrouter: "OPENROUTER_API_KEY" } as const;
+  type Name = keyof typeof PROVIDERS;
+
+  /**
+   * What runs use, read from the snapshot each takes: the connection of a run on each provider, and
+   * `unnamed`, of one that names none; `"none"` without one. `null` when every run fails.
+   */
+  function truth(path: string, env: Record<string, string>) {
+    const read = (name: string) => env[name];
+    const store = new ConnectionStore(path, { env: read });
+    let snapshot: ConnectionSnapshot;
+    try {
+      snapshot = connectionSnapshot({ store, env: read });
+    } catch (error) {
+      if (error instanceof RangeError) return null;
+      throw error;
+    }
+    const on = (provider: string) => {
+      const connection = snapshot.connections[provider];
+      if (connection?.source === "store") return store.getById(connection.credential_id!)!.name;
+      const variable = VARIABLES[provider as keyof typeof VARIABLES];
+      if (env[variable]) return `env:${variable}`;
+      return provider === "vllm" ? "env:VLLM_BASE_URL" : "none";
+    };
+    const { provider } = snapshot.defaults;
+    const unnamed = snapshot.defaultError !== null ? "fails" : provider === undefined ? "none" : on(provider);
+    return { on, unnamed };
+  }
+
+  /** Check that every line of `out` that says what runs use is true, and that none is missing. */
+  function check(out: string, [verb, name]: string[], path: string, env: Record<string, string>) {
+    const found = truth(path, env);
+    if (found === null) {
+      expect(out).toContain("No run can start: ");
+      return;
+    }
+    const { on, unnamed } = found;
+    const provider = PROVIDERS[name as Name];
+    const claims: [RegExp, (match: RegExpExecArray) => unknown][] = [
+      [/^Default connection: (\S+)/m, ([, used]) => unnamed === used],
+      [/^Runs on (\S+) use its default connection '(\S+)', not '(\S+)'/m, ([, p, used, not]) => on(p!) === used && used !== not],
+      [/^Runs on (\S+) now use '(\S+)'/m, ([, p, used]) => on(p!) === used],
+      [/^Runs on (\S+) now have no (default )?connection/m, ([, p]) => on(p!) === "none"],
+      [/^YIAN_DEFAULT_\w+ .*, so runs that name no provider use '([^']+)'/m, ([, used]) => unnamed === used],
+      [/ so runs that name no provider go to (\S+), which has no connection/, () => unnamed === "none"],
+      [/uns that name no provider fail/, () => unnamed === "fails"],
+      [/^No (default )?connection is saved/m, () => unnamed === "none" && new ConnectionStore(path).read().default === null],
+    ];
+    for (const [pattern, isTrue] of claims) {
+      const match = pattern.exec(out);
+      if (match === null) continue;
+      expect([match[0], isTrue(match)]).toEqual([match[0], true]);
+    }
+    if (unnamed === "fails") expect(out).toContain("uns that name no provider fail");
+    if (unnamed === "none") expect(out).toMatch(/^No (default )?connection is saved|which has no connection/m);
+    if (verb === "add" && on(provider) !== name) expect(out).toContain(`Runs on ${provider} use its default connection`);
+    const gone = on(provider) === "none" || on(provider).startsWith("env:");
+    if (verb === "remove" && gone) expect(out).toContain(`Runs on ${provider} now `);
+    // One or two short lines after what was done, one command among them.
+    const lines = out.trimEnd().split("\n").filter((line) => !/^(Using|Saved|Removed|It replaces|The key or|Default \S+ connection)/.test(line));
+    expect(lines.length).toBeLessThanOrEqual(2);
+    if (verb === "add") expect(lines.length).toBeGreaterThan(0);
+    expect(lines.join("\n").match(/`/g)?.length ?? 0).toBeLessThanOrEqual(2);
+    return /`yian connection (default \w( --provider-only)?)`/.exec(lines.join("\n"))?.[1];
+  }
+
+  const KEYS = { VLLM_API_KEY: "private-v", OPENROUTER_API_KEY: "private-o" };
+  test.each<[string, Record<string, string>]>([
+    ["nothing", {}],
+    ["both keys", KEYS],
+    ["YIAN_DEFAULT_CONNECTION a saved name", { YIAN_DEFAULT_CONNECTION: "a" }],
+    ["YIAN_DEFAULT_CONNECTION the environment's", { ...KEYS, YIAN_DEFAULT_CONNECTION: "env:OPENROUTER_API_KEY" }],
+    ["YIAN_DEFAULT_CONNECTION no name", { YIAN_DEFAULT_CONNECTION: PASTED }],
+    ["YIAN_DEFAULT_PROVIDER", { YIAN_DEFAULT_PROVIDER: "openrouter", YIAN_DEFAULT_CONNECTION: "a" }],
+    ["YIAN_DEFAULT_PROVIDER with a key", { ...KEYS, YIAN_DEFAULT_PROVIDER: "VLLM" }],
+    ["YIAN_DEFAULT_PROVIDER no provider", { YIAN_DEFAULT_PROVIDER: "nope" }],
+  ])(
+    "is what a run uses, after any order of commands, with %s set",
+    async (_, set) => {
+      const sync = spyOn(fs, "fsyncSync").mockImplementation(() => {});
+      try {
+        // A fixed sequence, so a failure repeats.
+        let seed = 1;
+        const pick = (n: number) => {
+          seed = (seed * 1103515245 + 12345) % 2147483648;
+          return Math.floor((seed / 2147483648) * n);
+        };
+        for (let round = 0; round < 12; round++) {
+          const c = adding({ ...set, KEY: "private-key" });
+          c.fake.models = ["m1"];
+          const history: string[][] = [];
+          for (let step = 0; step < 9; step++) {
+            const name = "abcd"[pick(4)]!;
+            const login = ["--provider", PROVIDERS[name as Name], "--api-key-env", "KEY", "--model", "m1"];
+            const argv = [
+              ["add", name, ...login],
+              ["add", name, ...login, "--default"],
+              ["remove", name],
+              ["default", name],
+              ["default", name, "--provider-only"],
+            ][pick(5)]!;
+            const { code, out } = await connection(argv, fakeIo({ env: c.env }), c.deps);
+            // A name that isn't saved.
+            if (code !== 0) continue;
+            history.push(argv);
+            try {
+              const fix = check(out, argv, c.path, c.env);
+              if (fix === undefined) continue;
+              // The command offered is all it takes.
+              const trial = { ...c.env, YIAN_AUTH_FILE: join(tmp, "trial", "auth.json") };
+              mkdirSync(dirname(trial.YIAN_AUTH_FILE), { recursive: true, mode: 0o700 });
+              writeFileSync(trial.YIAN_AUTH_FILE, readFileSync(c.path), { mode: 0o600 });
+              expect(await connection(fix.split(" "), fakeIo({ env: trial }), c.deps)).toMatchObject({ code: 0 });
+              const after = truth(trial.YIAN_AUTH_FILE, trial)!;
+              const chosen = fix.split(" ")[1]!;
+              expect(after.on(PROVIDERS[chosen as Name])).toBe(chosen);
+              if (!set["YIAN_DEFAULT_CONNECTION"]) expect(after.unnamed).not.toBe("fails");
+            } catch (error) {
+              throw new Error(`${history.map((each) => each.join(" ")).join("\n")}\nsaid:\n${out}`, { cause: error });
+            }
+          }
+          rmSync(join(tmp, "auth"), { recursive: true });
+        }
+      } finally {
+        sync.mockRestore();
+      }
+    },
+    30_000,
+  );
+
+  test("a default variable that overrides the saved default is named, never its invalid value", async () => {
+    const { env, call } = await threeConnections({ YIAN_DEFAULT_CONNECTION: "claude" });
+    expect((await call("default", "work")).out).toBe(
+      "YIAN_DEFAULT_CONNECTION overrides the saved default 'work', so runs that name no provider use 'claude'\n",
+    );
+    env["YIAN_DEFAULT_CONNECTION"] = "me";
+    const fails = "YIAN_DEFAULT_CONNECTION names a connection runs can't use now, so runs that name no provider fail; change or unset it\n";
+    expect((await call("default", "work")).out).toBe(fails);
+    env["YIAN_DEFAULT_CONNECTION"] = PASTED;
+    expect((await call("default", "work")).out).toBe(fails);
+    env["YIAN_DEFAULT_CONNECTION"] = "work";
+    expect((await call("default", "work")).out).toBe("Default connection: work\n");
+    env["YIAN_DEFAULT_PROVIDER"] = "xai";
+    expect((await call("default", "work")).out).toBe(
+      "YIAN_DEFAULT_PROVIDER overrides the saved default 'work', so runs that name no provider go to xai, which has no connection\n",
+    );
   });
 });
 

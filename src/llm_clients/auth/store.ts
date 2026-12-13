@@ -1162,7 +1162,8 @@ export class ConnectionStore {
 
   /**
    * Remove the saved connection `name`, and clear the store's default and its provider's when
-   * they name it; return the connection and which it cleared. No other one takes their place.
+   * they name it; return the connection and which it cleared. No other saved one takes their
+   * place, so a call that names only the provider gets the environment's connection, if any.
    *
    * @throws AuthError The name is invalid or saves no connection, or storage fails.
    */

@@ -713,6 +713,9 @@ A run that names a provider uses its default, and a run that names none uses the
 default alone. If that leaves the default connection another of the same provider, a run that names
 no provider fails until one connection is both.
 
+`add`, `default` and `remove` each say which connection runs use now. They count your environment:
+`YIAN_DEFAULT_PROVIDER` and `YIAN_DEFAULT_CONNECTION` override the saved default.
+
 ### List and remove
 
 `yian connection list` shows the saved connections, then the environment's: one for each provider key
@@ -720,7 +723,8 @@ that is set, and the local `ollama` and `vllm` servers. Each is named `env:` and
 secret is printed. `--json` adds each connection's id. An `env:` connection's id is derived from its
 key, so use a long random key, not a password you chose.
 
-`yian connection remove NAME` says which defaults it cleared; no other connection takes their place.
+After `yian connection remove NAME`, no other saved connection becomes a default in its place. Runs
+on its provider then use the provider's key in your environment, if one is set, and `remove` says so.
 `yian connection remove --all` deletes the whole file, its default embedding model included, and
 works on a file yian can't read. Both take `--auth-file` and `--json`.
 

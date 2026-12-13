@@ -13,11 +13,11 @@ import { afterAll, expect, test } from "bun:test";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import type { RunEvent } from "../../src/events.ts";
-import { ApiKeyCredentials, AuthStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { chatText, expectHidden, inOrder, keyEcho401, type Replier, recording } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-run-resolved-keys-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -71,18 +71,18 @@ test("a 401 with the key variable records no part of it", async () => {
 
 test("a 401 with a saved login records no part of it", async () => {
   const { env, path } = fresh();
-  await new AuthStore(null, { env }).save("vllm", new ApiKeyCredentials(KEY), "served-model");
+  await seedLogin(env, { provider: "vllm", key: KEY, model: "served-model" });
   await runRejected(env, path);
 });
 
 test("a subscription token echoed by the provider is not recorded", async () => {
   const [access, refresh] = ["atok47-echo-7h3k", "rtok91-echo-p9d2"];
   const { env, path } = fresh();
-  await new AuthStore(null, { env }).save(
-    "openai",
-    new OAuthCredentials({ accessToken: access, refreshToken: refresh, expiresAt: 4102444800, accountId: "account" }),
-    "gpt-5.5",
-  );
+  await seedLogin(env, {
+    provider: "openai",
+    tokens: { accessToken: access, refreshToken: refresh, expiresAt: 4102444800, accountId: "account" },
+    model: "gpt-5.5",
+  });
   const models: ModelAccess = {
     env,
     createModel: () => {

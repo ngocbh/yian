@@ -13,8 +13,6 @@ import { resolveRunLlm } from "../src/compile/llm_cascade.ts";
 import { loadFlow } from "../src/compose/loader.ts";
 import type { RunEvent } from "../src/events.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
-import { ApiKeyCredentials, OAuthCredentials } from "../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../src/llm_clients/auth/store.ts";
 import type { AgentNode } from "../src/nodes/agent/node.ts";
 import { Parameter } from "../src/nodes/contracts.ts";
 import { VERSION } from "../src/platform.ts";
@@ -22,6 +20,7 @@ import { runFlow, type RunFlowOptions, runStartInputs } from "../src/run.ts";
 import { SCHEMA_VERSION } from "../src/runtime/log.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
 import { rejected, serving, textReply } from "./helpers/run_state_fixtures.ts";
+import { seedLogin } from "./helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-values-run-start-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -239,17 +238,16 @@ test("an omitted input with a default gives its default", async () => {
   expect(modelsOf(log)).toEqual({ chat: ["openai", "gpt-from-default"] });
 });
 
-/** An environment whose credential store is a fresh `auth.json`, and that store. */
+/** An environment whose credential store is a fresh `auth.json`. */
 function ownStore() {
   const auth = fresh("auth");
   mkdirSync(auth, { mode: 0o700 });
-  const runEnv = hostEnv(auth, CONFTEST);
-  return { runEnv, store: new AuthStore(join(auth, "auth.json"), { env: runEnv }) };
+  return hostEnv(auth, CONFTEST);
 }
 
 test("an omitted optional model falls through to the saved model", async () => {
-  const { runEnv, store } = ownStore();
-  await store.save("anthropic", new ApiKeyCredentials("saved-key"), "claude-saved");
+  const runEnv = ownStore();
+  await seedLogin(runEnv, { provider: "anthropic", key: "saved-key", model: "claude-saved" });
   const text = values("  m: !Optional(str)", "{provider: anthropic, model: '${input.m}'}");
   const log = fresh("run.jsonl");
   expect((await run(text, {}, { log, env: runEnv })).status).toBe("succeeded");
@@ -400,14 +398,14 @@ async function failsBeforeAnyNode(
 
 /** An environment whose credential store holds an OpenAI subscription login. */
 async function subscriptionEnv() {
-  const { runEnv, store } = ownStore();
-  const credentials = new OAuthCredentials({
+  const runEnv = ownStore();
+  const tokens = {
     accessToken: "access-secret",
     refreshToken: "refresh-secret",
     expiresAt: Date.now() / 1000 + 3600,
     accountId: "account",
-  });
-  await store.save("openai", credentials, "gpt-5.5");
+  };
+  await seedLogin(runEnv, { provider: "openai", tokens, model: "gpt-5.5" });
   return runEnv;
 }
 

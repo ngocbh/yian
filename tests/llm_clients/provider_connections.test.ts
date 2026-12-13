@@ -23,7 +23,6 @@ import {
   ConnectionFault,
   type Credentials,
   OAuthCredentials,
-  type ProviderSelection,
 } from "../../src/llm_clients/auth/common.ts";
 import { AuthStore, ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import {
@@ -58,6 +57,7 @@ import {
 import { chatModelFromConfig, defaultModelAccess, type SavedKeys } from "../../src/llm_clients/factory.ts";
 import { requireConcreteSelection, validateLayer } from "../../src/llm_clients/layers.ts";
 import type { Send } from "../../src/platform.ts";
+import { type LoginFields, seedLogin } from "../helpers/seed_login.ts";
 
 const STORE: Connection = {
   method: "api_key",
@@ -132,12 +132,12 @@ function authStore(): AuthStore {
   return new AuthStore(null, { env });
 }
 
-/** Return the connection a snapshot records for the saved API-key login `selection`. */
-function storeConnection(selection: ProviderSelection, endpoint: string | null = null): Connection {
+/** Return the connection a snapshot records for the saved API-key login `credentialId`. */
+function storeConnection(credentialId: string, endpoint: string | null = null): Connection {
   return {
     method: "api_key",
     source: "store",
-    credential_id: selection.credentialId,
+    credential_id: credentialId,
     endpoint,
     store_path: authStore().path,
   };
@@ -477,7 +477,7 @@ test("resolve model config names stray default model", () => {
 });
 
 test("snapshot connections per provider", async () => {
-  const saved = await authStore().save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
+  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
 
   const { connections } = connectionSnapshot({ env });
 
@@ -501,7 +501,7 @@ describe("the default embedding model", () => {
     expect(defaultEmbedding({ env })).toBeNull();
 
     await store.setDefaultEmbedding("openai/text-embedding-3-small");
-    await store.save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
+    await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
     await store.setDefault("anthropic");
     await store.remove("anthropic");
 
@@ -572,9 +572,9 @@ describe("snapshot rejects impossible saved logins", () => {
 
 test("snapshot accepts keyless logins and skips unsupported ones", async () => {
   const store = authStore();
-  await store.save("ollama", null, "l", { makeDefault: false });
-  await store.save("vllm", null, "v", { makeDefault: false });
-  await store.save("claude", new ApiKeyCredentials("k"), "c", { makeDefault: false });
+  await seedLogin(env, { provider: "ollama", model: "l", makeDefault: false });
+  await seedLogin(env, { provider: "vllm", model: "v", makeDefault: false });
+  await seedLogin(env, { provider: "claude", key: "k", model: "c", makeDefault: false });
 
   const snapshot = connectionSnapshot({ env });
 
@@ -596,7 +596,7 @@ test("snapshot accepts keyless logins and skips unsupported ones", async () => {
 });
 
 test("bind records store and environment connections", async () => {
-  const saved = await authStore().save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
+  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
   const snapshot = connectionSnapshot({ env });
   const effective = {
     a: { provider: "anthropic", model: "m" },
@@ -619,7 +619,10 @@ test("bind azure endpoint rules", async () => {
   expect(Object.hasOwn(bound, "base_url")).toBe(false);
   expect(bound["_connection"]).toEqual(ENVIRONMENT);
 
-  const saved = await authStore().save("azure", new ApiKeyCredentials("saved-secret"), "dep", {
+  const saved = await seedLogin(env, {
+    provider: "azure",
+    key: "saved-secret",
+    model: "dep",
     endpoint: "https://r.openai.azure.com/",
   });
   const snapshot = connectionSnapshot({ env });
@@ -653,11 +656,14 @@ test("resolve model config attaches without rereading on replay", async () => {
   expect(resolveModelConfig(pinned, { env: unread })).toEqual(pinned);
 
   expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })["_connection"]).toEqual(ENVIRONMENT);
-  const saved = await authStore().save("anthropic", new ApiKeyCredentials("saved-secret"), "m");
+  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-secret", model: "m" });
   expect(resolveModelConfig({ provider: "anthropic", model: "m" }, { env })["_connection"]).toEqual(
     storeConnection(saved),
   );
-  const azure = await authStore().save("azure", new ApiKeyCredentials("saved-secret"), "dep", {
+  const azure = await seedLogin(env, {
+    provider: "azure",
+    key: "saved-secret",
+    model: "dep",
     endpoint: "https://r.openai.azure.com/",
   });
   const resolved = resolveModelConfig({ provider: "azure", model: "dep" }, { env });
@@ -666,15 +672,13 @@ test("resolve model config attaches without rereading on replay", async () => {
 });
 
 test("connection credentials per provider", async () => {
-  const saved = await authStore().save("anthropic", new ApiKeyCredentials("saved-anth-key"), "m", {
-    makeDefault: false,
-  });
+  const saved = await seedLogin(env, { provider: "anthropic", key: "saved-anth-key", model: "m", makeDefault: false });
   const pinned = storeConnection(saved);
 
   const credentials = await connectionCredentials(pinned, "anthropic", { env });
   expect((credentials as ApiKeyCredentials).apiKey).toBe("saved-anth-key");
 
-  await authStore().save("anthropic", new ApiKeyCredentials("other-key"), "m", { makeDefault: false });
+  await seedLogin(env, { provider: "anthropic", key: "other-key", model: "m", makeDefault: false });
   let error = await rejected(connectionCredentials(pinned, "anthropic", { env }));
   expect(error).toBeInstanceOf(AuthError);
   expect(error.message).toContain("yian auth anthropic");
@@ -689,19 +693,22 @@ test("connection credentials per provider", async () => {
 
 test("snapshot records saved settings without values", async () => {
   const savedHeader = "saved-gw-7c2e91";
-  const openai = await authStore().save(
-    "openai",
-    new ApiKeyCredentials("sk-saved-4b1f", { "X-Gateway": savedHeader }),
-    "gpt-x",
-    { organization: "org-saved", project: "proj-saved" },
-  );
-  const anthropic = await authStore().save(
-    "anthropic",
-    new ApiKeyCredentials("sk-ant-saved", { "X-Trace": "t", "X-Gateway": "g" }),
-    "m",
-    { makeDefault: false },
-  );
-  const plain = await authStore().save("google", new ApiKeyCredentials("g-saved"), "g", { makeDefault: false });
+  const openai = await seedLogin(env, {
+    provider: "openai",
+    key: "sk-saved-4b1f",
+    headers: { "X-Gateway": savedHeader },
+    model: "gpt-x",
+    organization: "org-saved",
+    project: "proj-saved",
+  });
+  const anthropic = await seedLogin(env, {
+    provider: "anthropic",
+    key: "sk-ant-saved",
+    headers: { "X-Trace": "t", "X-Gateway": "g" },
+    model: "m",
+    makeDefault: false,
+  });
+  const plain = await seedLogin(env, { provider: "google", key: "g-saved", model: "g", makeDefault: false });
 
   const { connections } = connectionSnapshot({ env });
 
@@ -758,13 +765,16 @@ function noProviderKeys(): void {
 }
 
 /** Save an OpenAI key login with organization, project and an `X-Gateway` header. */
-function saveOpenAIWithSettings(options: { makeDefault?: boolean } = {}): Promise<ProviderSelection> {
-  return authStore().save(
-    "openai",
-    new ApiKeyCredentials("sk-saved-4b1f", { "X-Gateway": SAVED_HEADER }),
-    "gpt-x",
-    { organization: "org-saved", project: "proj-saved", ...options },
-  );
+function saveOpenAIWithSettings(options: { makeDefault?: boolean } = {}): Promise<string> {
+  return seedLogin(env, {
+    provider: "openai",
+    key: "sk-saved-4b1f",
+    headers: { "X-Gateway": SAVED_HEADER },
+    model: "gpt-x",
+    organization: "org-saved",
+    project: "proj-saved",
+    ...options,
+  });
 }
 
 test("non-OpenAI connection adds no OpenAI route", async () => {
@@ -775,7 +785,7 @@ test("non-OpenAI connection adds no OpenAI route", async () => {
 });
 
 test("saved key reaches the client", async () => {
-  await authStore().save("anthropic", new ApiKeyCredentials("saved-anth-key"), "claude-x", { makeDefault: false });
+  await seedLogin(env, { provider: "anthropic", key: "saved-anth-key", model: "claude-x", makeDefault: false });
   const { requests, send } = recorder();
   await ask({ provider: "anthropic", model: "claude-x" }, send);
   vars.set("ANTHROPIC_API_KEY", "env-key");
@@ -795,7 +805,10 @@ test("env key used without saved login", async () => {
 });
 
 test("azure saved login reaches client", async () => {
-  await authStore().save("azure", new ApiKeyCredentials("az-key"), "dep", {
+  await seedLogin(env, {
+    provider: "azure",
+    key: "az-key",
+    model: "dep",
     endpoint: "https://r.openai.azure.com/",
     makeDefault: false,
   });
@@ -837,7 +850,7 @@ describe("a run's saved keys", () => {
 
   test("one model access reads a saved API key once for all its builds", async () => {
     noProviderKeys();
-    await authStore().save("anthropic", new ApiKeyCredentials("sk-ant"), "claude-x", { makeDefault: false });
+    await seedLogin(env, { provider: "anthropic", key: "sk-ant", model: "claude-x", makeDefault: false });
     await saveOpenAIWithSettings({ makeDefault: false });
     const reads = spyOn(AuthStore.prototype, "credentials");
     try {
@@ -878,25 +891,25 @@ describe("a run's saved keys", () => {
 
   test("a login replaced in the run keeps the key the run read; without them the old pin is refused", async () => {
     noProviderKeys();
-    const selection = await authStore().save("anthropic", new ApiKeyCredentials("sk-old"), "m");
+    const credentialId = await seedLogin(env, { provider: "anthropic", key: "sk-old", model: "m" });
     const config = resolveModelConfig({ provider: "anthropic", model: "m" }, { env });
     const savedKeys: SavedKeys = new Map();
     const { requests, send } = recorder();
     const build = () => chatModelFromConfig(config, { env, send, savedKeys, onWarning: () => {} });
     await collect((await build()).stream(HI)).catch(() => null);
-    await authStore().save("anthropic", new ApiKeyCredentials("sk-new"), "m");
+    await seedLogin(env, { provider: "anthropic", key: "sk-new", model: "m" });
     await collect((await build()).stream(HI)).catch(() => null);
     expect(requests.map(({ headers }) => headers.get("x-api-key"))).toEqual(["sk-old", "sk-old"]);
     const error = await chatModelFromConfig(config, { env, send, onWarning: () => {} }).catch((caught) => caught);
     expect((error as Error).message).toStartWith("The saved connection changed");
-    expect(selection.credentialId).not.toBe(authStore().selection("anthropic")!.credentialId);
+    expect(credentialId).not.toBe(authStore().selection("anthropic")!.credentialId);
   });
 });
 
 test("saved OpenAI ids without headers read the credentials once, at build", async () => {
   // The key is read once at build, for the replay account.
   noProviderKeys();
-  await authStore().save("openai", new ApiKeyCredentials("sk-saved"), "gpt-x", { organization: "org-saved" });
+  await seedLogin(env, { provider: "openai", key: "sk-saved", model: "gpt-x", organization: "org-saved" });
   const reads = spyOn(AuthStore.prototype, "credentials");
   try {
     const { requests, send } = recorder();
@@ -915,7 +928,7 @@ test("saved OpenAI ids without headers read the credentials once, at build", asy
 
 test("saved Anthropic headers reach the client", async () => {
   noProviderKeys();
-  await authStore().save("anthropic", new ApiKeyCredentials("sk-ant", { "X-Gateway": SAVED_HEADER }), "m");
+  await seedLogin(env, { provider: "anthropic", key: "sk-ant", headers: { "X-Gateway": SAVED_HEADER }, model: "m" });
   const { requests, send } = recorder();
   await ask({ provider: "anthropic", model: "m" }, send);
   expect(picked(requests[0]!.headers, ["x-api-key", "x-gateway"])).toEqual({
@@ -927,7 +940,11 @@ test("saved Anthropic headers reach the client", async () => {
 test("environment keys never get saved settings", async () => {
   noProviderKeys();
   await saveOpenAIWithSettings({ makeDefault: false });
-  await authStore().save("azure", new ApiKeyCredentials("az-saved", { "X-Gateway": SAVED_HEADER }), "dep", {
+  await seedLogin(env, {
+    provider: "azure",
+    key: "az-saved",
+    headers: { "X-Gateway": SAVED_HEADER },
+    model: "dep",
     endpoint: "https://r.openai.azure.com/",
     makeDefault: false,
   });
@@ -954,7 +971,7 @@ test("resaving the login with another key fails the build; resaving it unchanged
   const recorded = resolveModelConfig({ provider: "openai", model: "gpt-x" }, { env });
   await saveOpenAIWithSettings();
   await chatModelFromConfig(recorded, { env, onWarning: () => {} });
-  await authStore().save("openai", new ApiKeyCredentials("sk-other"), "gpt-x", { organization: "org-saved" });
+  await seedLogin(env, { provider: "openai", key: "sk-other", model: "gpt-x", organization: "org-saved" });
   const { requests, send } = recorder();
   const error = await rejected(chatModelFromConfig(recorded, { env, send, onWarning: () => {} }));
   expect(error).toBeInstanceOf(AuthError);
@@ -965,7 +982,7 @@ test("resaving the login with another key fails the build; resaving it unchanged
 describe("saved headers must match the recorded names", () => {
   test.each([[["X-Other"]], [["X-Gateway", "X-Trace"]], [null]])("%p", async (names) => {
     noProviderKeys();
-    await authStore().save("anthropic", new ApiKeyCredentials("sk-ant", { "X-Gateway": SAVED_HEADER }), "m");
+    await seedLogin(env, { provider: "anthropic", key: "sk-ant", headers: { "X-Gateway": SAVED_HEADER }, model: "m" });
     const recorded = resolveModelConfig({ provider: "anthropic", model: "m" }, { env });
     const { header_names: _, ...connection } = recorded["_connection"] as Connection;
     const changed = { ...recorded, _connection: names === null ? connection : { ...connection, header_names: names } };
@@ -1395,14 +1412,14 @@ describe("environment table", () => {
     throw new Error("not sent");
   };
 
-  /** Return the logins of each kind `provider` can save. */
-  function logins(provider: string): (Credentials | null)[] {
-    const key = new ApiKeyCredentials("saved-key", { "X-Gateway": "saved-gw" });
-    if (provider === "ollama") return [null];
-    if (provider === "vllm") return [key, null];
+  /** Return the credential of each kind of login `provider` can save. */
+  function logins(provider: string): Pick<LoginFields, "key" | "headers" | "tokens">[] {
+    const key = { key: "saved-key", headers: { "X-Gateway": "saved-gw" } };
+    if (provider === "ollama") return [{}];
+    if (provider === "vllm") return [key, {}];
     if (provider === "openai") {
       const expiresAt = Date.now() / 1000 + 3600;
-      return [key, new OAuthCredentials({ accessToken: "a", refreshToken: "r", expiresAt, accountId: "acct" })];
+      return [key, { tokens: { accessToken: "a", refreshToken: "r", expiresAt, accountId: "acct" } }];
     }
     return [key];
   }
@@ -1457,10 +1474,12 @@ describe("environment table", () => {
     vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
     for (const provider of SUPPORTED_LLM_PROVIDERS) await drive(provider);
     // Each login kind, over the key variables.
-    const store = new AuthStore(null, { env: recording });
     for (const provider of SUPPORTED_LLM_PROVIDERS) {
       for (const credentials of logins(provider)) {
-        await store.save(provider, credentials, "m", {
+        await seedLogin(recording, {
+          provider,
+          ...credentials,
+          model: "m",
           endpoint: provider === "azure" ? AZURE : null,
           makeDefault: false,
         });

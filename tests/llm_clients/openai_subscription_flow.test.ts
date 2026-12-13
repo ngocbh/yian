@@ -9,12 +9,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { ModelCallFinished, ModelCallStarted, type RunEvent } from "../../src/events.ts";
-import { AuthStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import { virtualScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { PLAIN_FLOW, recording, type Replier, sse } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-openai-subscription-flow-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -36,11 +36,11 @@ function fresh(vars: Record<string, string> = {}): Env {
 
 /** Save a subscription login for `openai` in `env`'s store. */
 const connect = (env: Env) =>
-  new AuthStore(null, { env }).save(
-    "openai",
-    new OAuthCredentials({ accessToken: "synthetic", refreshToken: "refresh", expiresAt: 4102444800, accountId: "account" }),
-    "gpt-5.5",
-  );
+  seedLogin(env, {
+    provider: "openai",
+    tokens: { accessToken: "synthetic", refreshToken: "refresh", expiresAt: 4102444800, accountId: "account" },
+    model: "gpt-5.5",
+  });
 
 /** The `double` tool, recording each value it doubles. */
 function doubler(): { tool: FunctionTool; calls: unknown[] } {

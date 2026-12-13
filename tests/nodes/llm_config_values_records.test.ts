@@ -11,7 +11,6 @@ import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
-import { ApiKeyCredentials, AuthStore } from "../../src/llm_clients/auth/index.ts";
 import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { Node } from "../../src/nodes/base.ts";
 import { BindingError } from "../../src/nodes/binding.ts";
@@ -26,6 +25,7 @@ import {
 import { FakeInput, FakeOutput } from "../cli/terminal_both_runtimes.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { crashAfter, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-values-records-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -107,8 +107,12 @@ async function spyingBindReserved<T>(body: () => Promise<T>): Promise<[Record<st
 test("each call time start binds and logs its config without secrets", async () => {
   const home = mkdtempSync(join(dir, "home-"));
   const runEnv = hostEnv(home, CONFTEST);
-  const credentials = new ApiKeyCredentials("sk-saved-secret", { "X-Tenant": "tenant-secret" });
-  await new AuthStore(null, { env: runEnv }).save("openai", credentials, "gpt-saved");
+  await seedLogin(runEnv, {
+    provider: "openai",
+    key: "sk-saved-secret",
+    headers: { "X-Tenant": "tenant-secret" },
+    model: "gpt-saved",
+  });
   const log = fresh("run.jsonl");
   const { models } = fakeModel(["ok"], runEnv);
   const [bound, result] = await spyingBindReserved(() => run(PICKED, { log, env: runEnv, models }));

@@ -12,10 +12,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
-import { ApiKeyCredentials, AuthError, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { AuthError } from "../../src/llm_clients/auth/common.ts";
 import { defaultEmbed, embedderFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 /** One request the recording `send` received. */
 interface Sent {
@@ -70,15 +70,14 @@ afterEach(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-/** Return the test's store. */
-function authStore(): AuthStore {
-  return new AuthStore(null, { env });
-}
-
 test("openai uses the saved API-key login's key, endpoint and settings", async () => {
   vars.set("OPENAI_BASE_URL", "https://gateway.example/v1");
   vars.set("OPENAI_API_KEY", "sk-env-unused");
-  await authStore().save("openai", new ApiKeyCredentials("sk-saved-4b1f", { "X-Gateway": "gw-7c2e91" }), "gpt-x", {
+  await seedLogin(env, {
+    provider: "openai",
+    key: "sk-saved-4b1f",
+    headers: { "X-Gateway": "gw-7c2e91" },
+    model: "gpt-x",
     endpoint: "https://gateway.example/v1",
     organization: "org-saved",
   });
@@ -109,7 +108,7 @@ test("a vendor uses its environment key and PROVIDER_BASE_URL", async () => {
 
 test("a vendor's saved login wins over its environment key", async () => {
   vars.set("OPENROUTER_API_KEY", "or-env-key");
-  await authStore().save("openrouter", new ApiKeyCredentials("or-saved-key"), "m", { makeDefault: false });
+  await seedLogin(env, { provider: "openrouter", key: "or-saved-key", model: "m", makeDefault: false });
   const { requests, send } = recorder();
   await (await embedderFromConfig({ provider: "openrouter", model: "e" }, { env, send }))(["a"], { signal });
   expect(routes(requests)).toEqual([["https://openrouter.ai/api/v1/embeddings", "Bearer or-saved-key"]]);
@@ -117,7 +116,11 @@ test("a vendor's saved login wins over its environment key", async () => {
 
 test("an error reply echoing a saved login's secret header value comes back scrubbed", async () => {
   const value = "gw-secret-5e1d90";
-  await authStore().save("openrouter", new ApiKeyCredentials("or-saved-key", { "X-Gateway": value }), "m", {
+  await seedLogin(env, {
+    provider: "openrouter",
+    key: "or-saved-key",
+    headers: { "X-Gateway": value },
+    model: "m",
     makeDefault: false,
   });
   const sent: Headers[] = [];
@@ -134,11 +137,11 @@ test("an error reply echoing a saved login's secret header value comes back scru
 });
 
 test("an OpenAI key changed after the build fails the next request with AuthError, sending nothing", async () => {
-  await authStore().save("openai", new ApiKeyCredentials("sk-first-0a1b"), "gpt-x");
+  await seedLogin(env, { provider: "openai", key: "sk-first-0a1b", model: "gpt-x" });
   const { requests, send } = recorder();
   const embed = await embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env, send });
   await embed(["a"], { signal });
-  await authStore().save("openai", new ApiKeyCredentials("sk-second-2c3d"), "gpt-x");
+  await seedLogin(env, { provider: "openai", key: "sk-second-2c3d", model: "gpt-x" });
   const error = await rejected(embed(["b"], { signal }));
   expect(error).toBeInstanceOf(AuthError);
   expect(error.message).toContain("yian auth openai");
@@ -206,11 +209,11 @@ test("a key or a connection setting is refused by name however it is given, send
 });
 
 test("an OpenAI subscription login is refused", async () => {
-  await authStore().save(
-    "openai",
-    new OAuthCredentials({ accessToken: "access", refreshToken: "refresh", expiresAt: 4102444800, accountId: "acct" }),
-    "gpt-5.5",
-  );
+  await seedLogin(env, {
+    provider: "openai",
+    tokens: { accessToken: "access", refreshToken: "refresh", expiresAt: 4102444800, accountId: "acct" },
+    model: "gpt-5.5",
+  });
   const error = await rejected(embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env }));
   expect(error).toBeInstanceOf(AuthError);
   expect(error.message).toBe("a ChatGPT subscription can't embed; sign in with an API key");
@@ -218,11 +221,11 @@ test("an OpenAI subscription login is refused", async () => {
 
 test("defaultEmbed builds a client per call, from that call's provider, model and saved login", async () => {
   vars.set("VLLM_BASE_URL", "http://gpu-box:8000/v1");
-  await authStore().save("openrouter", new ApiKeyCredentials("or-first"), "m", { makeDefault: false });
+  await seedLogin(env, { provider: "openrouter", key: "or-first", model: "m", makeDefault: false });
   const { requests, send } = recorder();
   const embed = defaultEmbed(env, { send });
   await embed(["a"], { provider: "openrouter", model: "e1", signal });
-  await authStore().save("openrouter", new ApiKeyCredentials("or-second"), "m", { makeDefault: false });
+  await seedLogin(env, { provider: "openrouter", key: "or-second", model: "m", makeDefault: false });
   await embed(["b"], { provider: "openrouter", model: "e1", signal });
   const vectors = await embed(["c", "d"], { provider: "vllm", model: "e2", signal });
   expect(vectors.map((v) => [...v])).toEqual([[0, 1], [1, 1]]);

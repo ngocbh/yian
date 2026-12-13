@@ -10,11 +10,11 @@ import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { NodeStarted, type RunEvent } from "../../src/events.ts";
-import { ApiKeyCredentials, AuthStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { advance, runFlow, type RunFlowOptions } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { recording, rejected, responsesText, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-openai-connection-recovery-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -36,18 +36,18 @@ function fresh(vars: Record<string, string> = {}): { env: Env; auth: string; pat
   return { env: hostEnv(root, vars), auth: join(root, "auth.json"), path: join(root, "run.jsonl") };
 }
 
-/** Save a subscription login for `openai` and return its selection. */
+/** Save a subscription login for `openai` and return its credential id. */
 const connect = (env: Env) =>
-  new AuthStore(null, { env }).save(
-    "openai",
-    new OAuthCredentials({
+  seedLogin(env, {
+    provider: "openai",
+    tokens: {
       accessToken: "access-secret",
       refreshToken: "refresh-secret",
       expiresAt: 4102444800,
       accountId: "account",
-    }),
-    "gpt-5.5",
-  );
+    },
+    model: "gpt-5.5",
+  });
 
 /** Throw when the agent starts, as a host stopping before the model call. */
 function stopBeforeModel(event: RunEvent): void {
@@ -72,15 +72,15 @@ function dropConnection(path: string): void {
 
 test("saved identity is recorded and resume refuses reconnect", async () => {
   const { env, path } = fresh();
-  const selected = await connect(env);
+  const credentialId = await connect(env);
   const flow = await loadFlow(FLOW, { env });
   const models = recording(env, responsesText("ok"));
   await interrupt(flow, path, { models, env });
   const payload = JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload;
   const config = payload["effective_llm_by_static_path"]["agent"];
-  expect(config["_connection"]["credential_id"]).toBe(selected.credentialId);
+  expect(config["_connection"]["credential_id"]).toBe(credentialId);
   expect(readFileSync(path, "utf8")).not.toContain("secret");
-  await new AuthStore(null, { env }).save("openai", new ApiKeyCredentials("new-key"), "different-model");
+  await seedLogin(env, { provider: "openai", key: "new-key", model: "different-model" });
   const result = await advance({ log: path, models, env });
   expect(result.status).toBe("failed");
   expect(result.failure!.message).toContain("changed");

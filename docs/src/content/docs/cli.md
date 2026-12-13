@@ -291,6 +291,10 @@ exit 130. Once the log exists, `yian run --resume` continues it. A second signal
 With `--json`, killing `yian` in a way it can't catch (SIGKILL, an out-of-memory kill) stops the
 run too; if it hasn't stopped 5 seconds later, its process ends and the run reads `crashed`.
 
+While an OpenAI sign-in's token is being refreshed, the process ends only once the new token is
+saved, as losing it would lose the sign-in. That can take up to 30 s, and a line on stderr says so.
+This holds for every command, `yian chat` among them.
+
 ## yian chat
 
 `yian chat` opens a chat with yian's assistant. It finds, reads, checks, writes and runs the flows

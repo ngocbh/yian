@@ -19,7 +19,7 @@ import type { BackgroundCall } from "./background.ts";
 import { cancelNote, endNote, type NoteLimits, runningNote } from "./background_notes.ts";
 import { type NoteCall, type OwedNotes, refusedNote, type Sent, type Told, warnsOf } from "./background_owed.ts";
 import type { DeliveryOp } from "./engine.ts";
-import { type BackgroundSend, type BackgroundSettledOutcome, BackgroundSettledRecord, PoolCommitRecord, recordTimeMs, runRecordAt } from "./log.ts";
+import { type BackgroundSend, type BackgroundSettledOutcome, BackgroundSettledRecord, PoolCommitRecord, recordTimeMs, type RunRecord, runRecordAt } from "./log.ts";
 import { DeliveryRefused } from "./state.ts";
 
 /** A call of the run a reconcile takes up: an open one to pick up, or a settled one whose owed notes it sends. */
@@ -158,22 +158,39 @@ function settleWith(
   told("end", seq);
 }
 
-/**
- * Return the note `call` owes under `seq`, read from the log at `log`, and whether it says how the call
- * ended: a send a hold took back, an end it held, written again with no time, since when it ended is
- * unknown here, or the cancel note a cancel owes, timed by the cancel's record.
- */
-export function owedNote(log: string, call: BackgroundCall, seq: number, limits: NoteLimits): { readonly event: object; readonly end: boolean } {
+/** A note a call owes, as a resume sends it. */
+export interface ResentNote {
+  readonly event: object;
+  /** Whether it says how the call ended. */
+  readonly end: boolean;
+  /** Whether it is a send in the log that a hold took back, not a note written anew. */
+  readonly withdrawn: boolean;
+  /** The key its send carries. */
+  readonly key: string;
+  readonly quiet: boolean;
+}
+
+/** Return the note `call` owes under `seq`, read from the log at `log`. */
+export function owedNote(log: string, call: BackgroundCall, seq: number, limits: NoteLimits): ResentNote {
   const envelope = runRecordAt(log, seq)?.envelope;
   const record = envelope?.record;
+  const withdrawn = record instanceof PoolCommitRecord && record.value !== null;
+  const event = withdrawn ? (TypedValue.fromWire(record.value).toObject() as object) : unsentNote(call, record, envelope?.at ?? null, limits);
   const end = seq === (call.endSent ?? call.settledAt);
-  if (record instanceof PoolCommitRecord && record.value !== null) return { event: TypedValue.fromWire(record.value).toObject() as object, end };
-  // A call that owes ended as an end note, a lost note or a cancel note says.
+  return { event, end, withdrawn, key: `background:${call.handle}:end:again:${seq}`, quiet: isActionMessage(event) };
+}
+
+/**
+ * Return the note of how the settled `call` ended, which no send holds, from `record`, the one that settled
+ * it, made `at`: an end a hold held, written with no time, since when it ended is unknown here, a lost note,
+ * or the cancel note a cancel owes, timed by the cancel's record.
+ */
+function unsentNote(call: BackgroundCall, record: RunRecord | undefined, at: string | null, limits: NoteLimits): object {
   const outcome = call.outcome as BackgroundSettledOutcome;
-  if (outcome === "lost") return { event: lostNote(call, limits), end };
-  if (outcome === "cancelled") return { event: cancelNote(call, call.why!, envelope?.at == null ? null : recordTimeMs(envelope.at), limits), end };
+  if (outcome === "lost") return lostNote(call, limits);
+  if (outcome === "cancelled") return cancelNote(call, call.why!, at === null ? null : recordTimeMs(at), limits);
   const result = record instanceof BackgroundSettledRecord ? (record.result ?? "") : "";
-  return { event: endNote(call, { outcome: outcome as CallEnd["outcome"], text: result, result }, { ...limits, now: null }).message, end };
+  return endNote(call, { outcome: outcome as CallEnd["outcome"], text: result, result }, { ...limits, now: null }).message;
 }
 
 /**
@@ -187,8 +204,8 @@ function sendOwed(call: BackgroundCall, ports: ReconcilePorts, owner: ReconcileO
   const held = owner.held();
   if (held && !owner.borrow(call.owner)) return;
   for (const seq of call.owed) {
-    const { event, end } = owedNote(owner.key, call, seq, owner.limits());
-    const sent: Sent = { call, event, kind: end ? "end" : "note", quiet: isActionMessage(event), outcome: end ? outcome : null, first: seq };
+    const { event, end, key, quiet } = owedNote(owner.key, call, seq, owner.limits());
+    const sent: Sent = { call, event, kind: end ? "end" : "note", quiet, outcome: end ? outcome : null, first: seq };
     if (held) {
       owner.notes.owe(seq, sent);
       continue;
@@ -196,7 +213,7 @@ function sendOwed(call: BackgroundCall, ports: ReconcilePorts, owner: ReconcileO
     let again: number;
     try {
       const background = { handle: call.handle, again: seq };
-      again = ports.append({ kind: "send", inbox: call.inbox, event, key: `background:${call.handle}:end:again:${seq}`, by: owner.by(call), background })!;
+      again = ports.append({ kind: "send", inbox: call.inbox, event, key, by: owner.by(call), background })!;
     } catch (error) {
       if (!(error instanceof DeliveryRefused)) throw error;
       const how = refusedNote(error, end);

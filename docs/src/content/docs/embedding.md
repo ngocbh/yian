@@ -659,9 +659,16 @@ const calls = backgroundCalls(log); // [{ handle, state: "open", live: false, ..
   `inspectRun(log).background` gives every call of the run.
 - `owedNotes(log)` lists the notes those calls owe, as a [resume](#after-a-restart) would send them
   and in that order. It is for a host that replaces a run instead of resuming it: give them to the
-  new run's agent. Each is `{handle, label, kind, message}`: `kind` is `end` for how the call ended,
-  `cancel` for a cancel note, or `note` for one the call sent while it ran, and `message` is the
-  `Message` its send would carry, cut to the run's limits.
+  new run's agent. Each is `{handle, label, kind, inbox, seq, key, quiet, withdrawn, message}`:
+  `kind` is `end` for how the call ended, `cancel` for a cancel note, or `note` for one the call
+  sent while it ran. `message` is the `Message` its send would carry, cut to the run's limits,
+  `inbox` and `key` are that send's, and `quiet` says whether the agent reads it only with its next
+  turn.
+  - `seq` is the note's place in the log: sort by it to place the notes among
+    `inspectRun(log).unread`.
+  - `withdrawn` marks a note the log already holds as a send, at that `seq`, that a hold took back.
+    If your host also carries withdrawn sends, leave out those of background calls, whose
+    `pool_commit` has `background`: a note held twice was sent twice, and this list has it once.
   - It can't say how an `open` call ended, since yian doesn't know: a resume would run it again or
     call it lost. Tell the new agent of the open calls yourself, from `backgroundCalls`.
   - A call whose inbox is closed gives none, nor does a run that ended.

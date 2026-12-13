@@ -3925,16 +3925,29 @@ export interface OwedNote {
    * cancelled it, `note` for one the call sent while it ran.
    */
   readonly kind: "end" | "cancel" | "note";
+  /** The inbox it goes to. */
+  readonly inbox: string;
+  /**
+   * Its place among the run's records: its send's when `withdrawn`, else the one that settled the call. It
+   * sorts with `UnreadSend.seq`.
+   */
+  readonly seq: number;
+  /** The key its send would carry. */
+  readonly key: string;
+  /** Whether its send would be quiet: an action, which the agent reads only with its next turn. */
+  readonly quiet: boolean;
+  /** Whether the log holds it as a send, at `seq`, that a hold took back; a note held twice was sent twice, the last at `seq`. */
+  readonly withdrawn: boolean;
   /** The user message its send would carry, signed by the label and cut to the run's recorded limits. */
   readonly message: MessageValue;
 }
 
 /**
  * List the notes the background calls of the run at `log` owe, as a resume would send them and in that
- * order: call by call, in yield order, each call's oldest first. For a host that replaces a run instead of
- * resuming it. An open call may owe notes it sent while it ran, never an end: how it ended isn't known
- * here. A call whose inbox is closed, which takes no note, gives none, as does a run that ended. Reads the
- * log without its lock and writes nothing, as `backgroundCalls` does.
+ * order: call by call, in yield order, each call's oldest first; their `seq`s give the run's order. For a
+ * host that replaces a run instead of resuming it. An open call may owe notes it sent while it ran, never
+ * an end: how it ended isn't known here. A call whose inbox is closed, which takes no note, gives none, as
+ * does a run that ended. Reads the log without its lock and writes nothing, as `backgroundCalls` does.
  *
  * The end of a call that ended while held reads as a resume writes it, without how long the call ran; the
  * process that holds it still says so when the hold is released.
@@ -3951,9 +3964,9 @@ export function owedNotes(log: string, options: { maxLineBytes?: number | null }
   const limits = noteLimits(fromRecorded(readStart(log, maxLineBytes).defaults));
   return calls.flatMap((call) =>
     call.owed.map((seq): OwedNote => {
-      const { event, end } = owedNote(log, call, seq, limits);
+      const { event, end, key, quiet, withdrawn } = owedNote(log, call, seq, limits);
       const kind = !end ? "note" : call.outcome === "cancelled" ? "cancel" : "end";
-      return { handle: call.handle, label: call.label, kind, message: messageValue(event) };
+      return { handle: call.handle, label: call.label, kind, inbox: call.inbox, seq, key, quiet, withdrawn, message: messageValue(event) };
     }),
   );
 }

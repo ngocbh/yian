@@ -573,9 +573,10 @@ export function stepsOf(log: string, node: string): ValueRecord[] {
   return readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === node ? [record.step as ValueRecord] : []));
 }
 
-/** One send of a run log: its seq, key, value, `by` and `background`. */
+/** One send of a run log: its seq, inbox, key, value, `by` and `background`. */
 export interface SentRecord {
   readonly seq: number;
+  readonly inbox: string;
   readonly key: string | null;
   readonly value: JsonObject;
   readonly by: Author | null;
@@ -586,7 +587,7 @@ export interface SentRecord {
 export function sendsOf(log: string): SentRecord[] {
   return readRunLog(log).flatMap(({ record, seq }) =>
     record instanceof PoolCommitRecord && record.key.startsWith(`${record.nodeId}.`) && record.value !== null
-      ? [{ seq, key: record.sendKey, value: record.value.value as JsonObject, by: record.by, background: record.background }]
+      ? [{ seq, inbox: record.key.slice(record.nodeId.length + 1), key: record.sendKey, value: record.value.value as JsonObject, by: record.by, background: record.background }]
       : [],
   );
 }

@@ -5191,9 +5191,11 @@ function checkListedTools(tools: unknown, source: ListingSource): void {
  * Require an agent's `tools_offered` step to hold exactly its keys, and to be its invocation's
  * only one, before its first model call: `groups`, each `{group, place, source, digest}` naming a
  * listing the run holds; `left_out`, each `{group, place, source, reason, error}` with a known
- * reason, a server that didn't start with its error; and `sets`, each set's distinct members, each
- * one offered at that set's place. A group is offered once, and left out once at a place, never
- * where it is offered: a key two sets hold may be offered from one and left out of the other.
+ * reason, with its error for a server that didn't start and a group with too many tools; and `sets`,
+ * each set's distinct members, each one offered at that set's place. A group is offered once, and
+ * left out once at a place, never where it is offered: a key two sets hold may be offered from one
+ * and left out of the other. Only a group with too many tools may be both at one place, with the
+ * tools a grant names; no set then holds it.
  */
 function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   requireAgentStep(state, nodeId, TOOLS_OFFERED_STEP);
@@ -5237,7 +5239,7 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
   }
   const left = new Set<string>();
   for (const { group, place, reason, error } of leftOut as unknown as ToolOffer["left_out"]) {
-    if (places.get(group) === place) {
+    if (places.get(group) === place && reason !== "too_many_tools") {
       throw new YianRangeError(`${what} both offers and leaves out group ${reprText(group)} at one place`);
     }
     const key = JSON.stringify([group, place]);
@@ -5246,8 +5248,8 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
     if (!LEFT_OUT_REASONS.includes(reason)) {
       throw new YianRangeError(`${what} leaves out group ${reprText(group)} for an unknown reason ${reprText(reason)}`);
     }
-    if (reason === "didnt_start" && error === null) {
-      throw new YianRangeError(`${what} leaves out group ${reprText(group)} as didnt_start without its error`);
+    if ((reason === "didnt_start" || reason === "too_many_tools") && error === null) {
+      throw new YianRangeError(`${what} leaves out group ${reprText(group)} as ${reason} without its error`);
     }
   }
   const isMembers = (members: unknown) => isList(members) && members.every(isName) && new Set(members).size === members.length;
@@ -5256,10 +5258,11 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
   }
   for (const [set, members] of Object.entries(sets)) {
     for (const member of members as string[]) {
+      const named = `${what}'s set ${reprText(set)} names ${reprText(member)}`;
       if (places.get(member) !== set) {
-        const named = `${what}'s set ${reprText(set)} names ${reprText(member)}`;
         throw new YianRangeError(`${named}, which it doesn't offer at place ${reprText(set)}`);
       }
+      if (left.has(JSON.stringify([member, set]))) throw new YianRangeError(`${named}, which it leaves out there`);
     }
   }
 }

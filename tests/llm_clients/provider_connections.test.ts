@@ -33,6 +33,7 @@ import {
 } from "../../src/llm_clients/config.ts";
 import {
   type AgentConfig,
+  atProviderEndpoint,
   blockProblem,
   callCredentials,
   checkModelConfig,
@@ -272,6 +273,39 @@ test("azure resource endpoint", () => {
   ]) {
     expect(azureResourceEndpoint(url)).toBe("https://r.openai.azure.com");
   }
+});
+
+describe("whether a connection calls its provider itself", () => {
+  const itself = (provider: string, endpoint: string, method = "api_key") =>
+    atProviderEndpoint(saved(provider, endpoint, { method }) as Connection);
+
+  test("each provider's own endpoint is, by each way to sign in, and no other server is", () => {
+    for (const provider of SUPPORTED_LLM_PROVIDERS.filter((each) => each !== "azure")) {
+      expect(itself(provider, defaultEndpoint(provider, "api_key")!)).toBe(true);
+      expect(itself(provider, "https://gateway.example.com/v1")).toBe(false);
+    }
+    const codex = defaultEndpoint("openai", "subscription")!;
+    expect([itself("openai", codex, "subscription"), itself("openai", codex)]).toEqual([true, false]);
+  });
+
+  test.each([
+    ["https://API.OpenAI.com:443/v1//", true],
+    ["https://api.openai.com/v1/", true],
+    ["https://api.openai.com/v2", false],
+    ["https://api.openai.com.example.com/v1", false],
+    ["https://example.com/https://api.openai.com/v1", false],
+    ["http://localhost:8000/v1", false],
+  ])("OpenAI's %s: %p, however it is written", (endpoint, own) => {
+    expect(itself("openai", endpoint)).toBe(own);
+  });
+
+  test.each(["https://res.openai.azure.com/", "https://res.openai.azure.com/openai/v1", "https://gateway.example.com"])(
+    "Azure's %s is, as its endpoint is always the customer's resource",
+    (endpoint) => {
+      expect(itself("azure", endpoint)).toBe(true);
+      expect(itself("azure", endpoint, "ad_token")).toBe(true);
+    },
+  );
 });
 
 test("no config takes a credential field or the old record's keys", () => {

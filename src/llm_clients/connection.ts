@@ -107,6 +107,16 @@ export interface Connection {
   readonly header_names: readonly string[];
 }
 
+/**
+ * Whether calls on `connection` go to its provider's own endpoint for how it signs in, however that is
+ * written, and not to another server that takes the provider's requests, such as a gateway. Azure's
+ * always do: its endpoint is the customer's resource.
+ */
+export function atProviderEndpoint({ provider, method, endpoint }: Connection): boolean {
+  const own = defaultEndpoint(provider, method);
+  return own === null || calledEndpoint({ provider, endpoint }) === calledEndpoint({ provider, endpoint: own });
+}
+
 /** One agent's `llm_config` as a mutable record of yian values. */
 export type AgentConfig = Record<string, unknown>;
 

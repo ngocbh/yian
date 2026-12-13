@@ -30,6 +30,7 @@ import { checkSkillName, type Skill, SkillError } from "../../skills/catalog.ts"
 import { LOAD_SKILL, loadSkillTool, systemPromptWithSkills } from "../../skills/tool.ts";
 import { renderRecall } from "../../memory/render.ts";
 import { grantedMemorySpecs, memoryTools } from "../../memory/tools.ts";
+import { builtinSpecs } from "../../tools/background.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import { asToolGrant, grantName, type MemoryGrant, nodeScopeKey, type SourcedNodeScope, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
@@ -108,7 +109,7 @@ import {
 } from "./llm_values.ts";
 import { honorUnstarted, rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
-import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, withBoundGroups } from "./servers.ts";
+import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, toolLimit, withBoundGroups } from "./servers.ts";
 import {
   checkMessage,
   checkModelConversation,
@@ -1177,6 +1178,9 @@ export class AgentNode extends Node {
       own: new Set(this.tools.filter((grant) => !host.has(grant)).map(grantName)),
       interrupt: steerInbox?.interrupt,
       labels: this.backgroundTools ? caps.background?.labels : undefined,
+      limit: toolLimit(config),
+      // As the loop adds them: `load_skill`, and the background built-ins.
+      added: (rendered.skills.length > 0 ? 1 : 0) + (this.backgroundTools ? builtinSpecs(current().backgroundMaxWaitSeconds).length : 0),
     });
     checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {

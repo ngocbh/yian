@@ -1,5 +1,6 @@
 /**
- * Per-model API quirks, in one table of model profiles keyed by wire protocol and model.
+ * Per-model API quirks, in one table of model profiles keyed by wire protocol and model; and how
+ * many tools each provider takes (`maxRequestTools`).
  *
  * Each row names a protocol, a model (an exact id, or a pattern for a family or a prefix) and the
  * profile fields it sets. A model's profile is `DEFAULT_PROFILE` with every row of its protocol
@@ -213,4 +214,25 @@ export function modelProfile(protocol: string, model: string): ModelProfile {
     profile = { ...profile, ...fields };
   }
   return Object.freeze(profile);
+}
+
+/**
+ * The most tools one request may hold, by `llm_config` provider, as its docs gave it in December
+ * 2026: OpenAI's for `functions` (its docs give none for `tools`, and its error names the same),
+ * Azure OpenAI's quotas page, Google's for Vertex AI, Z.ai's API reference, and xAI's function
+ * calling guide. A provider that isn't here publishes none. They hold at the provider's own endpoint:
+ * a gateway or another server that takes its requests has limits of its own.
+ */
+const MAX_REQUEST_TOOLS: ReadonlyMap<string, number> = new Map([
+  ["openai", 128],
+  ["azure", 128],
+  ["google", 128],
+  ["glm", 128],
+  ["glm-cn", 128],
+  ["xai", 1000],
+]);
+
+/** Return the most tools `provider` says one request may hold, or `null` when it publishes no number. */
+export function maxRequestTools(provider: string): number | null {
+  return MAX_REQUEST_TOOLS.get(provider) ?? null;
 }

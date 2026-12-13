@@ -179,6 +179,11 @@ test.each<[string, JsonObject]>([
     "a key two sets hold, left out of the second",
     offer([offered("github", ECHO, "mcp", "one")], [clashing("github", "two")], { one: ["github"], two: [] }),
   ],
+  [
+    "a group with too many tools that still gives those a grant names, in no set",
+    offer([offered("github", ECHO, "mcp", "mcp")], [leftOut("github", "too_many_tools", "why", "mcp", "mcp")], { mcp: [] }),
+  ],
+  ["a group with too many tools", offer([], [leftOut("github", "too_many_tools", "why")])],
   ["a key another tool has, left out of two sets", offer([], [clashing("github", "one"), clashing("github", "two")], { one: [], two: [] })],
 ])("an offer with %s is kept", (_label, step) => {
   const run = running();
@@ -270,6 +275,12 @@ test.each<[string, JsonObject, string]>([
   ["a left-out entry with an empty group", offer([], [leftOut("", "not_passed")]), LEFT_OUT],
   ["an unknown reason", offer([], [leftOut("x", "flaky")]), "a tools_offered step leaves out group 'x' for an unknown reason 'flaky'"],
   ["a server that didn't start without its error", offer([], [leftOut("x", "didnt_start")]), "a tools_offered step leaves out group 'x' as didnt_start without its error"],
+  ["a group with too many tools without its counts", offer([], [leftOut("x", "too_many_tools")]), "a tools_offered step leaves out group 'x' as too_many_tools without its error"],
+  [
+    "a group with too many tools that its set still offers",
+    offer([offered("github", ECHO, "mcp", "mcp")], [leftOut("github", "too_many_tools", "why", "mcp", "mcp")], { mcp: ["github"] }),
+    "a tools_offered step's set 'mcp' names 'github', which it leaves out there",
+  ],
   ["sets that aren't a mapping", offer([], [], ["mcp"] as never), SETS],
   ["a set listing a member twice", offer([offered("github", ECHO, "mcp", "mcp")], [], { mcp: ["github", "github"] }), SETS],
   ["a set member it doesn't offer", offer([], [], { mcp: ["github"] }), "a tools_offered step's set 'mcp' names 'github', which it doesn't offer at place 'mcp'"],

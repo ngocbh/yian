@@ -1117,8 +1117,9 @@ export const TOOLS_OFFERED_STEP = "tools_offered";
 
 /**
  * Why a `tools_offered` step leaves a group out: its server didn't start; the call doesn't pass
- * it; one of its names clashes, is reserved or isn't one a model can call; or the host refuses a
- * background tool's label.
+ * it; one of its names clashes, is reserved or isn't one a model can call; the host refuses a
+ * background tool's label; or, with its tools, the agent would offer more than its provider takes
+ * or `YIAN_MAX_AGENT_TOOLS` allows.
  */
 export const LEFT_OUT_REASONS = Object.freeze([
   "didnt_start",
@@ -1127,6 +1128,7 @@ export const LEFT_OUT_REASONS = Object.freeze([
   "reserved_name",
   "bad_name",
   "refused_label",
+  "too_many_tools",
 ] as const);
 
 /** One of `LEFT_OUT_REASONS`. */
@@ -1142,7 +1144,11 @@ export interface OfferedGroup {
   readonly digest: string;
 }
 
-/** A group an invocation was not offered, as its `tools_offered` step records it. */
+/**
+ * A group an invocation was not offered, as its `tools_offered` step records it. One left out as
+ * `too_many_tools` may be offered too, at the same place: then the agent has only those of its tools
+ * that a grant names.
+ */
 export interface LeftOutGroup {
   readonly group: string;
   readonly place: string | null;

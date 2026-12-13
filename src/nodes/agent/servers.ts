@@ -14,15 +14,18 @@
  * one left out with why, for the host: the model reads only yian's note. A later start of the
  * invocation, and a rebuilt request, read the offer back.
  *
- * Knows about: defaults, diagnostics, nodes/base, nodes/contracts, tools (the run's groups, their
- * listings, grants, sources, reserved names and background labels) and typesys.
+ * Knows about: defaults, diagnostics, how many tools a provider takes and whether a connection calls
+ * it, nodes/base, nodes/contracts, tools (the run's groups, their listings, grants, sources, reserved
+ * names and background labels) and typesys.
  */
 
 import { current, type Defaults } from "../../defaults.ts";
 import { reprText } from "../../diagnostics.ts";
+import { maxRequestTools } from "../../llm/capabilities.ts";
+import { atProviderEndpoint, type Connection } from "../../llm_clients/connection.ts";
 import { type BackgroundLabels, toolLabelRefusal } from "../../tools/background.ts";
-import { FunctionTool, type RecordedTool, recordedTool } from "../../tools/function_tools.ts";
 import { withModelText } from "../../tools/errors.ts";
+import { FunctionTool, type RecordedTool, recordedTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import {
   asToolGrant,
@@ -135,6 +138,32 @@ function perStartGroups(
   return { groups: [...direct.values(), ...members], sets, others };
 }
 
+/** The tools that `grants` name, as `{git: [search]}` does. */
+function namedTools(grants: readonly ToolGrant[]): Set<string> {
+  return new Set(grants.flatMap((grant) => (grant.kind === "group" ? grant.tools : [])));
+}
+
+/** The most tools an agent may offer its model, and whose number that is, as a text gives it. */
+export interface ToolLimit {
+  readonly most: number;
+  readonly whose: string;
+}
+
+/**
+ * How many tools an agent on `config`, bound to its connection (`bindStart`), may offer its model:
+ * `YIAN_MAX_AGENT_TOOLS` when it is set, else as many as its provider takes (`maxRequestTools`).
+ * `null` for no limit: the provider publishes none, or the connection calls another server, whose
+ * limit isn't known. A host's own models, which bind no connection, get their provider's number.
+ */
+export function toolLimit(config: Readonly<Record<string, unknown>>): ToolLimit | null {
+  const own = current().maxAgentTools;
+  if (own > 0) return { most: own, whose: `YIAN_MAX_AGENT_TOOLS (${own})` };
+  const provider = config["provider"] as string;
+  const connection = config["_connection"] as Connection | null;
+  const most = connection === null || atProviderEndpoint(connection) ? maxRequestTools(provider) : null;
+  return most === null ? null : { most, whose: `the ${most} that ${provider} takes in a request` };
+}
+
 /** The offer an invocation's steps record, or `null` for a fresh invocation. */
 export function recordedOffer(steps: readonly Readonly<Record<string, unknown>>[]): ToolOffer | null {
   const step = steps.find((each) => each["kind"] === TOOLS_OFFERED_STEP);
@@ -146,36 +175,41 @@ export function recordedOffer(steps: readonly Readonly<Record<string, unknown>>[
  * group left out or left unlisted. A grant names its key's holder, which may be another group than
  * one left out under the key at another place: so it stays when the key is offered, and when the one
  * left out was so for its names, as only a tool set's member is that no grant names
- * (`checkShownNames` fails the start for one a grant names).
+ * (`checkShownNames` fails the start for one a grant names). Of a group with too many tools, the
+ * tools that a grant names stay.
  */
 export function offeredGrants(
   grants: readonly ToolGrant[],
   bound: Pick<BoundGroups, "sets" | "leftOut" | "unlisted"> & { readonly groups: { has(key: string): boolean } },
 ): ToolGrant[] {
   const dropped = new Set(bound.unlisted);
+  const named = new Set<string>();
   for (const { group, reason } of bound.leftOut) {
+    if (reason === "too_many_tools") named.add(group);
     if ((reason === "didnt_start" || reason === "not_passed") && !bound.groups.has(group)) dropped.add(group);
   }
   return grants.flatMap((grant) => {
     const members = grant.kind === "name" ? bound.sets.get(grant.name) : undefined;
     if (members !== undefined) return members.map(asToolGrant);
-    return dropped.has(grantName(grant)) ? [] : [grant];
+    return dropped.has(grantName(grant)) || (grant.kind === "name" && named.has(grant.name)) ? [] : [grant];
   });
 }
 
 /**
  * `prompt` followed by a paragraph for each group left out, in yian's words only: its tools aren't
  * offered, and why in short. The rest of why stays in the step, for the host, as does a member whose
- * key names a group that is offered: a note would say that group isn't. Then one for each server
- * that one of `grants` offers whole, less the tools no model is offered: how many they are.
+ * key names a group that is offered: a note would say that group isn't. A group with too many tools
+ * that still offers those a grant names gets a note that says so. Then one for each server that one
+ * of `grants` offers whole, less the tools no model is offered: how many they are.
  */
 export function offerNotes(
   prompt: string,
   grants: readonly ToolGrant[],
   bound: Pick<BoundGroups, "sets" | "leftOut" | "refused" | "unlisted"> & { readonly groups: { has(key: string): boolean } },
 ): string {
-  const left = bound.leftOut.filter(({ group }) => !bound.groups.has(group)).map(({ group, source, reason }) => {
-    return `The tools of ${groupText(source, group)} aren't offered: ${NOTES[reason]}.`;
+  const left = bound.leftOut.flatMap(({ group, source, reason }) => {
+    if (!bound.groups.has(group)) return [`The tools of ${groupText(source, group)} aren't offered: ${NOTES[reason]}.`];
+    return reason === "too_many_tools" ? [`Not all tools of ${groupText(source, group)} are offered: ${NOTES[reason]}.`] : [];
   });
   const whole = new Set(offeredGrants(grants, bound).flatMap((grant) => (grant.kind === "name" ? [grant.name] : [])));
   const some = [...bound.refused].filter(([key]) => whole.has(key)).map(([key, { length }]) => {
@@ -192,6 +226,7 @@ const NOTES: Readonly<Record<LeftOutReason, string>> = {
   reserved_name: "their names can't be used here",
   bad_name: "their names can't be used here",
   refused_label: "their names can't be used here",
+  too_many_tools: "there are too many",
 };
 
 /**
@@ -323,12 +358,15 @@ function goneTool({ name, description, parameters, resumable, background }: Reco
  * offer (`offeredGroups`). A fresh one takes each group's listing (`perStartGroups`): an array's
  * tools as this call passes them; or, for a server, the listing the run recorded under its version
  * and filter, or else the one it gives now, opened together with the others. A server that doesn't
- * start is left out (naming it by its key), as are a group the call doesn't pass and a set's member
- * whose key, tools' names or labels the agent can't be shown. The start records each listing the
- * run doesn't hold (`tools_listed`), then its offer (`tools_offered`), unless it names no such group
- * and no set. A server whose open failed earlier in the segment isn't started again: the start reads
- * that failure. A host interrupt ends the wait: the servers not listed yet are left unlisted, and
- * nothing more is recorded.
+ * start is left out (naming it by its key), as are a group the call doesn't pass, a set's member
+ * whose key, tools' names or labels the agent can't be shown, and, past `limit`, a group granted
+ * whole. Groups are counted in the order they are offered, so after one that doesn't fit a smaller
+ * one may. The agent's own tools, the run's static ones, yian's and those that a grant names count
+ * first and are never left out, though they alone may be past the limit. The start records each
+ * listing the run doesn't hold (`tools_listed`), then its offer (`tools_offered`), unless it names no
+ * such group and no set. A server whose open failed earlier in the segment isn't started again: the
+ * start reads that failure. A host interrupt ends the wait: the servers not listed yet are left
+ * unlisted, and nothing more is recorded.
  *
  * @param grants The agent's grants.
  * @param tools The run's tool set, bound to the run, with the agent's own tools as its node scope;
@@ -340,6 +378,8 @@ function goneTool({ name, description, parameters, resumable, background }: Reco
  * @param options.interrupt The agent's steer inbox's interrupt, when it reads one.
  * @param options.labels Whom the agent's background calls may not sign as; absent for an agent that
  *   runs every call to its end.
+ * @param options.limit The most tools the agent may offer (`toolLimit`); `null` or absent, no limit.
+ * @param options.added How many tools yian adds to its requests, as `load_skill`; default 0.
  * @throws RangeError naming the agent as `checkShownNames` and `checkNamedTools` throw for a group
  *   its grants name, and as `checkSplitGrants` throws.
  * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed.
@@ -354,10 +394,12 @@ export async function bindToolGroups(
     own?: ReadonlySet<string>;
     interrupt?: AbortSignal | undefined;
     labels?: BackgroundLabels | undefined;
+    limit?: ToolLimit | null;
+    added?: number;
   },
 ): Promise<BoundGroups> {
   const { servers, signal } = tools;
-  const { nodeId, labels } = options;
+  const { nodeId, labels, limit = null, added = 0 } = options;
   const offer = recordedOffer(steps?.prior ?? []);
   if (offer !== null) {
     const bound = offeredGroups(offer, tools, current());
@@ -383,14 +425,21 @@ export async function bindToolGroups(
   signal?.throwIfAborted();
   const offered: OfferedGroup[] = [];
   // The names the agent's other tools show under, which a set's member leaves to them.
-  const shown = new Set(reached.sets.length === 0 ? [] : expandGrants(reached.others, tools.scopes()).map(({ visible }) => visible));
+  const others = reached.sets.length === 0 && limit === null ? [] : expandGrants(reached.others, tools.scopes());
+  const shown = new Set(others.map(({ visible }) => visible));
+  // The tools it offers whatever is left out below: those, yian's, and the ones a grant names.
+  let count = added + others.length;
+  for (const [index, group] of reached.groups.entries()) {
+    const starts = !unread(group) || opened?.[index]?.status === "fulfilled";
+    if (group.left === null && starts) count += namedTools(group.grants).size;
+  }
   // The names the agent grants or reaches that show tools as `<name>_<tool>`, offered or not. Of its
   // own, only a memory left null has no grant here.
   const names = grants.map(grantName);
   const isGroup = (name: string) => tools.scopes().some((scope) => scope.group(name) !== null);
   const unbound = [...ownNames].filter((name) => !names.includes(name));
   const prefixes = [...names.filter(isGroup), ...unbound, ...reached.groups.map(({ key }) => key)];
-  for (const [index, { key, place, source, direct, grants: named, left }] of reached.groups.entries()) {
+  for (const [index, { key, place, source, direct, grants: ofGroup, left }] of reached.groups.entries()) {
     const leaveOut = (reason: LeftOutReason, error: string | null = null) => bound.leftOut.push({ group: key, place, source, reason, error });
     if (left !== null || source === null) {
       leaveOut(left ?? "not_passed");
@@ -413,16 +462,21 @@ export async function bindToolGroups(
       listing = canonicalListing(outcome.value!.tools, outcome.value!.refused);
     }
     const { digest, tools: specs, refused: dropped } = listing;
-    const granted = new Set(named.flatMap((grant) => (grant.kind === "group" ? grant.tools : specs.map(({ name }) => name))));
+    const named = namedTools(ofGroup);
+    const whole = ofGroup.some(({ kind }) => kind === "name");
+    const granted = whole ? new Set([...named, ...specs.map(({ name }) => name)]) : named;
     if (direct) {
       checkShownNames(key, specs, nodeId);
       checkNamedTools(key, specs, nodeId, granted, labels);
       checkNotRefused(key, listing, nodeId, granted);
     }
     const refused = direct ? null : refusedNames(key, specs, shown, prefixes, labels);
+    const more = granted.size - named.size;
+    const tooMany = refused === null && limit !== null && more > 0 && count + more > limit.most;
+    const out = refused !== null || (tooMany && named.size === 0);
     const held = servers.listed(key, source, digest) !== null;
     // A server's listing is kept though it is left out, so it isn't opened again; an array is read at each start.
-    if (source === "mcp" ? reused === null : refused === null && !held) {
+    if (source === "mcp" ? reused === null : !out && !held) {
       // A new version or filter that lists the same tools records them once.
       const step: ToolListing = {
         ...servers.reuseKey(key),
@@ -434,17 +488,18 @@ export async function bindToolGroups(
       steps?.record({ kind: TOOLS_LISTED_STEP, ...step } as unknown as ValueRecord);
       servers.noteListing(step);
     }
-    if (refused !== null) {
-      leaveOut(refused);
-      continue;
-    }
-    for (const name of granted) shown.add(visibleToolName(key, name));
+    if (refused !== null) leaveOut(refused);
+    else if (tooMany) leaveOut("too_many_tools", `its ${more} tools, added to the agent's ${count}, are more than ${limit.whose}`);
+    else count += more;
+    if (out) continue;
+    for (const name of tooMany ? named : granted) shown.add(visibleToolName(key, name));
     offered.push({ group: key, place, source, digest });
     if (dropped.length > 0) bound.refused.set(key, dropped);
     addGroup(bound, key, source, source === "mcp" ? servers.tools(key, specs, { place, signal, hostFault }) : servers.hostTools(key));
   }
+  const past = new Set(bound.leftOut.filter(({ reason }) => reason === "too_many_tools").map(({ group }) => group));
   for (const set of reached.sets) {
-    const members = servers.members(set).filter(({ key, holder }) => holder && bound.groups.has(key));
+    const members = servers.members(set).filter(({ key, holder }) => holder && bound.groups.has(key) && !past.has(key));
     bound.sets.set(set, members.map(({ key }) => key));
   }
   // An interrupt the agent honors before any model call leaves the invocation fresh.

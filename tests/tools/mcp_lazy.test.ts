@@ -994,6 +994,42 @@ test("a TOOL node that calls a tool yian can't use fails once, and the failure a
   await expectClosed(server);
 }, SLOW);
 
+test(
+  "a server with more tools than the provider takes is left out, is listed once, and a TOOL node still calls it; another provider's agent has it whole",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_lazy_many
+name: mcp_lazy_many
+llm_config: {provider: openai, model: test-model}
+nodes:
+  one: {kind: agent, prompt: go, tools: [many, few]}
+  two: {kind: agent, prompt: go, tools: [many, few], runs_after: [one], llm_config: {provider: anthropic, model: test-model}}
+  three: {kind: agent, prompt: go, tools: [{many: [t7]}], runs_after: [two]}
+  four: {kind: call, call: {many: t199}, input: {}, runs_after: [three]}
+output: \${four.output}
+`);
+    const tools = Array.from({ length: 200 }, (_, index) => listedAs(`t${index}`));
+    const servers = { many: listingServer("SECRET-LABEL", tools), few: listingServer("few", [listedAs("ok")]) };
+    const model = new ScriptedModel([answer(), answer(), answer()]);
+    const result = await run(flow, servers, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    expect(result.output).toBe("t199 ran");
+    expect([0, 1, 2].map((index) => sent(model, index).tools.length)).toEqual([1, 201, 1]);
+    expect(sent(model, 0)).toEqual({ tools: ["few_ok"], system: expect.stringMatching(/\n\nThe tools of MCP server 'many' aren't offered: there are too many\.$/) as never });
+    expect(sent(model, 1).system).not.toContain("offered");
+    expect(stepsOf(log, "tools_offered").map(([node, { left_out }]) => [node, (left_out as JsonObject[]).map(({ error }) => error)])).toEqual([
+      ["one", ["its 200 tools, added to the agent's 0, are more than the 128 that openai takes in a request"]],
+      ["two", []],
+      ["three", []],
+    ]);
+    expect(stepsOf(log, "tools_listed").map(([node, { group }]) => [node, group])).toEqual([["one", "many"], ["one", "few"]]);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const server of Object.values(servers)) await expectClosed(server);
+  },
+  SLOW,
+);
+
 test("why a tool is refused never holds a secret of the server's, whole or cut", async () => {
   const log = join(dir, "run.jsonl");
   const secret = "ENVSECRET-abcdef123456";

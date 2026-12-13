@@ -1509,7 +1509,7 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
     if (cleared.providerDefault) {
       said += `It was ${provider}'s default; choose another with ${commands.setProviderDefault("<name>")}\n`;
     }
-    await io.stdout.write(said);
+    await io.stdout.write(forTerminal(said, io.stdout));
   });
 }
 
@@ -1536,7 +1536,7 @@ export async function connectionDefault(command: ParsedArgs, io: CliIo, deps: Au
         `The default connection is still '${current}', so a run that names no provider fails; make '${name}' both ` +
         `with ${commands.setDefault(name)}\n`;
     }
-    await io.stdout.write(said);
+    await io.stdout.write(forTerminal(said, io.stdout));
   });
 }
 

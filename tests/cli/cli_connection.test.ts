@@ -3218,6 +3218,27 @@ describe("a login checked before it is saved", () => {
     expect(setup.signals.eventNames()).toEqual([]);
   });
 
+  test("a stop before the check writes the login nowhere", async () => {
+    const setup = staged();
+    const make = fs.mkdtempSync;
+    const written: string[] = [];
+    const spies = [
+      spyOn(fs, "mkdtempSync").mockImplementation(((prefix: string) => {
+        setup.signals.emit("SIGINT");
+        return make(prefix);
+      }) as typeof fs.mkdtempSync),
+      spyOn(fs, "rmSync").mockImplementation((path) => void written.push(...readdirSync(path as string))),
+    ];
+    try {
+      expect(await setup.signIn()).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+      expect(spies.map((spy) => spy.mock.calls.length)).toEqual([1, 1]);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(written).toEqual([]);
+    expect(existsSync(setup.path)).toBe(false);
+  });
+
   test("a stop once it is saved still says so, with exit 0", async () => {
     const setup = staged();
     const rename = fs.renameSync;
@@ -3776,6 +3797,22 @@ async function threeConnections(env: Record<string, string> = {}) {
   const call = (...argv: string[]) => connection(argv, fakeIo({ env: all }));
   return { path, store, call };
 }
+
+test("yian connection cleans an --auth-file path it repeats on a terminal, and leaves it exact elsewhere", async () => {
+  const c = adding({ ANTHROPIC_API_KEY: "private-key" });
+  c.fake.models = ["claude-test"];
+  const path = join(tmp, "auth\x1b[2J\u202e.json");
+  const claude = ["--provider", "anthropic", "--model", "claude-test"];
+  for (const outTty of [true, false]) {
+    await new ConnectionStore(path).add("work", { provider: "anthropic", credentials: new ApiKeyCredentials("k"), model: "m" });
+    // Each repeats the path: in a command to run, or the file removed.
+    for (const argv of [["add", "home", ...claude], ["default", "home", "--provider-only"], ["remove", "work"], ["list"], ["remove", "--all"]]) {
+      const { code, out } = await connection([...argv, "--auth-file", path], fakeIo({ env: c.env, outTty }), c.deps);
+      expect([argv[0], code, out.includes(path), /[\x1b\u202e]/.test(out)]).toEqual([argv[0], 0, !outTty, !outTty]);
+      expect(out).toContain(join(tmp, "auth"));
+    }
+  }
+});
 
 describe("connection list", () => {
   const KEYLESS =

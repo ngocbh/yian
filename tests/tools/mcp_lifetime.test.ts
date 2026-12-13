@@ -157,8 +157,8 @@ describe.skipIf(process.platform === "win32")("a stdio server and its host", () 
 
       started.kill("SIGKILL");
 
-      expect(await waitFor(() => !running.some(childAlive), 15_000)).toBe(true);
-      expect(groupAlive(group!)).toBe(false);
+      // The group outlives its processes until the system reaps them.
+      expect(await waitFor(() => !running.some(childAlive) && !groupAlive(group!), 15_000)).toBe(true);
     },
     SLOW,
   );

@@ -36,7 +36,7 @@ import {
 import { pending, type ToolContext } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { asToolGrant, grantText } from "../../src/tools/grants.ts";
-import { listingDigest, type McpServer, mcpServer, NO_LISTINGS, RunServers } from "../../src/tools/mcp.ts";
+import { listingDigest, type McpServer, mcpServer, type MemberGroup, NO_LISTINGS, RunServers } from "../../src/tools/mcp.ts";
 import { isToolGroups, type ToolEntry, toolGroups, type ToolGroups, ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { PreservedThinkingApi, signedThinking, textBlock, thinkingIn, toolUse } from "../helpers/anthropic_stub.ts";
@@ -704,47 +704,6 @@ for (const [what, kind] of [
   );
 }
 
-const HOST_GROUP = "agent node 'worker' was offered tool group 'one', an array of the host's tools, which this version of yian can't offer again";
-
-test(
-  "a log whose agent was offered a host's group, as a later yian writes, is read; its resume is refused, and fails nothing a later yian would resume",
-  async () => {
-    const log = join(dir, "run.jsonl");
-    await cutBetweenCalls(log);
-    const listed = stepsOf(log, "tools_listed")[0]!;
-    const text = readFileSync(log, "utf8").replaceAll('"source":"mcp"', '"source":"host"');
-    writeFileSync(log, text);
-    expect([...stepsOf(log, "tools_listed"), ...(stepsOf(log, "tools_offered")[0]!["groups"] as JsonObject[])]).toEqual([
-      { ...listed, source: "host" },
-      { group: "one", place: null, source: "host", digest: listed["digest"]! },
-    ]);
-
-    const call = await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) });
-    expect(call.digestMismatch).toBe(false);
-    expect(call.request!.tools.map((spec) => spec.name)).toContain("one_echo");
-
-    const flow = await agentFlow("one");
-    const [one, marker] = fake();
-    const model = new ScriptedModel([answer("never")]);
-    const error = await rejected(resume(flow, { log, tools: { one }, models: serving(model) }));
-    expect((error as Error).message).toContain(HOST_GROUP);
-    expect(model.requests).toEqual([]);
-    expect(pids(marker)).toEqual([]);
-    const after = readFileSync(log, "utf8");
-    expect(after).toStartWith(text);
-    const added = after.slice(text.length).trimEnd().split("\n");
-    expect(added.map((line) => (JSON.parse(line) as JsonObject)["kind"])).toEqual(["run_resumed", "node_started"]);
-
-    // As a server's again, the offer is one this yian binds, as the later yian binds the host's.
-    writeFileSync(log, after.replaceAll('"source":"host"', '"source":"mcp"'));
-    const [again] = fake();
-    const resumed = await resume(flow, { log, tools: { one: again }, models: serving(new ScriptedModel([answer()])) });
-    expect([resumed.failure, resumed.status]).toEqual([null, "succeeded"]);
-    for (const server of [one, again]) await expectClosed(server);
-  },
-  SLOW,
-);
-
 /** Bind the one group `one` of a recorded offer, of `place` and `source`, with `tools`; nothing is recorded. */
 async function bindOffer(tools: ToolSet, source: "mcp" | "host", place: string | null = null) {
   const digest = listingDigest(ONE_TOOLS);
@@ -760,51 +719,43 @@ async function bindOffer(tools: ToolSet, source: "mcp" | "host", place: string |
 
 const ONE_TOOLS = [{ name: "echo", description: "Echo.", parameters: { type: "object", properties: {} }, resumable: false, background: null }];
 
-/** The run's servers `servers`, with `one`'s listing of `ONE_TOOLS` recorded. */
-function listedServers(servers: Record<string, McpServer>): ToolSet {
-  const run = new RunServers(Object.entries(servers), "r");
-  const listing = { group: "one", source: "mcp", version: null, allow: null, deny: null, digest: listingDigest(ONE_TOOLS), tools: ONE_TOOLS } as const;
-  run.noteListing(listing);
+/** The run's servers `servers` and its sets' `members`, with `one`'s listing of `ONE_TOOLS` recorded, from a server and from an array. */
+function listedServers(servers: Record<string, McpServer>, members: readonly MemberGroup[] = []): ToolSet {
+  const run = new RunServers(Object.entries(servers), "r", NO_LISTINGS, members);
+  const listing = { group: "one", version: null, allow: null, deny: null, digest: listingDigest(ONE_TOOLS), tools: ONE_TOOLS };
+  for (const source of ["mcp", "host"] as const) run.noteListing({ ...listing, source });
   return new ToolSet({}).withServers(run, ["one"]);
 }
 
-test("a start whose recorded offer names a group of the host's rejects the run, and records nothing", async () => {
-  const error = await rejected(bindOffer(listedServers({}), "host"));
-  expect(error).toBeInstanceOf(CapabilityFault);
-  expect((error as Error).message).toContain(HOST_GROUP);
-});
-
-test("an offered group the call passes at another place keeps its tools, each unavailable", async () => {
+test("an offered group the call passes at another place, or as another kind, keeps its tools, each unavailable", async () => {
   const [one, marker] = fake();
-  const gone = new Map([['["one","echo"]', "MCP server 'one' isn't available now"]]);
-  for (const [servers, place, unavailable] of [
-    [{ one }, null, new Map()],
-    [{ one }, "set", gone],
-    [{}, null, gone],
-  ] as const) {
-    const bound = await bindOffer(listedServers(servers), "mcp", place);
-    expect([bound.groups.get("one")!.map((each) => each.name), bound.unavailable]).toEqual([["echo"], unavailable]);
-    expect(bound.sources.get('["one","echo"]')).toEqual({ kind: "mcp", server: "one", tool: "echo" });
-  }
-  expect(pids(marker)).toEqual([]);
-});
-
-test("an invocation in progress finds its group where it was offered, at its key's holder", async () => {
-  const [one, marker] = fake();
-  const place = { key: "one", server: one, hostOpened: false };
-  const run = (...members: { place: string; holder: boolean }[]) => {
-    const servers = new RunServers([], "r", NO_LISTINGS, members.map((each) => ({ ...place, ...each })));
-    servers.noteListing({ group: "one", source: "mcp", version: null, allow: null, deny: null, digest: listingDigest(ONE_TOOLS), tools: ONE_TOOLS });
-    return new ToolSet({}).withServers(servers, ["one"]);
-  };
-  for (const [tools, offeredAt, available] of [
-    [run({ place: "mcp", holder: true }), "mcp", true],
-    [run({ place: "mcp", holder: true }), null, false],
-    [run({ place: "other", holder: true }, { place: "mcp", holder: false }), "mcp", false],
+  const echo = tool({ name: "echo", description: "Echo.", parameters: { type: "object", properties: {} }, execute: () => "live" });
+  const at = (place: string, group: MemberGroup["group"], holder = true): MemberGroup => ({ key: "one", place, group, holder, hostOpened: false });
+  const server = "MCP server 'one' isn't available now";
+  const group = "tool group 'one' isn't available now";
+  for (const [tools, source, place, text] of [
+    [listedServers({ one }), "mcp", null, null],
+    [listedServers({ one }), "mcp", "set", server],
+    [listedServers({}), "mcp", null, server],
+    [listedServers({}, [at("set", one)]), "mcp", "set", null],
+    [listedServers({}, [at("set", one)]), "mcp", null, server],
+    [listedServers({}, [at("other", one), at("set", one, false)]), "mcp", "set", server],
     // A top-level entry, or an earlier set's member, holds the key.
-    [run({ place: "mcp", holder: false }), "mcp", false],
+    [listedServers({}, [at("set", one, false)]), "mcp", "set", server],
+    [listedServers({}, [at("set", [echo])]), "host", "set", null],
+    [listedServers({}, [at("other", [echo])]), "host", "set", group],
+    [listedServers({}, [at("set", [echo], false)]), "host", "set", group],
+    [listedServers({}), "host", "set", group],
+    // A key keeps no kind: the array passed where a server was, or the reverse, isn't the one offered.
+    [listedServers({}, [at("set", [echo])]), "mcp", "set", server],
+    [listedServers({}, [at("set", one)]), "host", "set", group],
   ] as const) {
-    expect((await bindOffer(tools, "mcp", offeredAt)).unavailable.size).toBe(available ? 0 : 1);
+    const bound = await bindOffer(tools, source, place);
+    expect([bound.groups.get("one")!.map((each) => each.name), [...bound.unavailable]]).toEqual([["echo"], text === null ? [] : [['["one","echo"]', text]]]);
+    expect(bound.groups.get("one")![0] === echo).toBe(source === "host" && text === null);
+    expect(bound.sources.get('["one","echo"]')).toEqual(
+      source === "mcp" ? { kind: "mcp", server: "one", tool: "echo" } : { kind: "host", group: "one", tool: "echo" },
+    );
   }
   expect(pids(marker)).toEqual([]);
 });
@@ -818,7 +769,7 @@ test("the start of an agent whose bare grant and group grant of one name reach t
   const grants = [asToolGrant("search"), { kind: "group", group: "search", tools: ["query"] }] as const;
   const bind = (servers: RunServers, recorded: string[] | null) =>
     bindToolGroups(grants, new ToolSet({ toolbox: [staticTool("search")] }).withServers(servers, recorded), steps, { nodeId: "reply" });
-  const member = new RunServers([], "r", NO_LISTINGS, [{ key: "search", place: "mcp", server, holder: true, hostOpened: false }]);
+  const member = new RunServers([], "r", NO_LISTINGS, [{ key: "search", place: "mcp", group: server, holder: true, hostOpened: false }]);
   const message = "agent node 'reply' grants `search` as `toolbox`'s tool and as a tool group of its own; grant `{toolbox: [search]}`";
   // At the run's start, and at an advance that first passes the name.
   for (const recorded of [null, []]) {
@@ -1690,7 +1641,7 @@ function gone(pass: (marker: string) => Record<string, McpServer | ToolGroups>):
 async function expectNeverStarted(log: string, { tools, marker }: ReturnType<typeof gone>): Promise<void> {
   expect(pids(marker)).toEqual([]);
   for (const entry of Object.values(tools)) {
-    for (const server of isToolGroups(entry) ? Object.values(entry.members) : [entry]) await expectClosed(server);
+    for (const server of isToolGroups(entry) ? (Object.values(entry.members) as McpServer[]) : [entry]) await expectClosed(server);
   }
   expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
 }

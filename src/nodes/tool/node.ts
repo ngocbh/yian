@@ -594,15 +594,18 @@ export class ToolNode extends Node {
   }
 
   /**
-   * Return the tools of the run's MCP server under `key`, opening it now unless the run's segment has.
+   * Return the tools of the run's group under `key`, which it resolves at the call: an array's, or
+   * an MCP server's, opening it now unless the run's segment has.
    *
    * @throws McpConnectError when the server doesn't start; the run's stop reason once it stops.
    * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed: the
    *   host's setup, which rejects the run.
    */
-  private async serverTools(tools: ToolSet, key: string): Promise<readonly FunctionTool[]> {
+  private async groupTools(tools: ToolSet, key: string): Promise<readonly FunctionTool[]> {
+    const servers = tools.servers!;
+    if (servers.source(key) === "host") return servers.hostTools(key);
     try {
-      return (await tools.servers!.open(key, tools.signal)).tools;
+      return (await servers.open(key, tools.signal)).tools;
     } catch (error) {
       if (error instanceof McpSdkMissingError) throw new CapabilityFault(error);
       throw error;
@@ -610,18 +613,18 @@ export class ToolNode extends Node {
   }
 
   /**
-   * Return `tools` with `listed`, the tools of the MCP server under `key`, in this node's scope: as
-   * the group `key`, or, for a call that names only the server, its tool of the server's name as a
+   * Return `tools` with `listed`, the tools of the run's group under `key`, in this node's scope: as
+   * the group `key`, or, for a call that names only the group, its tool of the group's name as a
    * top-level tool.
    *
-   * @throws ToolCheckError for a call that names only the server when the server doesn't offer a
-   *   tool of its name.
+   * @throws ToolCheckError for a call that names only the group when it offers no tool of its name.
+   * @throws RangeError when an array holds two tools of one name.
    */
-  private serverToolSet(tools: ToolSet, key: string, listed: readonly FunctionTool[]): ToolSet {
+  private groupToolSet(tools: ToolSet, key: string, listed: readonly FunctionTool[]): ToolSet {
     if (this.toolRef.group !== null) return tools.withNodeScope({ groups: new Map([[key, listed]]), tools: [] });
     const own = listed.filter((tool) => tool.name === key);
     // Otherwise the bare name would reach another group's tool of that name.
-    if (own.length === 0) throw new ToolCheckError(notOfferedText(key, key));
+    if (own.length === 0) throw new ToolCheckError(notOfferedText(tools.servers!.source(key), key, key));
     return tools.withNodeScope({ groups: new Map(), tools: own });
   }
 
@@ -855,19 +858,20 @@ export class ToolNode extends Node {
 
   /**
    * Call the host tool, retrying failed attempts, and return its result; a `pending()` result
-   * records the call and waits. The tool of `server`, an MCP server the run opens on first use,
-   * opens it in each attempt until it starts, so `retries:` covers its start, even when an agent's
-   * start in the segment found it failed; its arguments are checked once it has. Its errors name
-   * the server by its key, never its label. When that check refuses a call an earlier attempt may
-   * have run, the error says so (`cutOffError`); when the server doesn't start again, it lists that
-   * attempt. A tool that fails again gives the error it would have without the cut.
+   * records the call and waits. The tool of `group`, which the run resolves at the call, is taken
+   * from it in the first attempt that can, when its arguments are checked: an MCP server opens in
+   * each attempt until it starts, so `retries:` covers its start, even when an agent's start in the
+   * segment found it failed, and its errors name it by its key, never its label. When that check
+   * refuses a call an earlier attempt may have run, the error says so (`cutOffError`); when the
+   * server doesn't start again, it lists that attempt. A tool that fails again gives the error it
+   * would have without the cut.
    */
   private async callTool(
     inputs: Record<string, unknown>,
     caps: NodeCaps,
     tools: ToolSet,
     callId: string | null,
-    server: string | null = null,
+    group: string | null = null,
   ): Promise<Output | Pending> {
     const scheduler = caps.scheduler ?? realScheduler;
     const random = caps.random ?? Math.random;
@@ -889,19 +893,19 @@ export class ToolNode extends Node {
       }
       return { set, call: await set.validate(this.toolRef, inputs, { signal }) };
     };
-    let ready = server === null ? await checked(tools) : null;
+    let ready = group === null ? await checked(tools) : null;
     const last = history.at(-1);
     // The previous start recorded a failure and stopped before the retry finished: wait again.
     if (last?.event === "failed") await scheduler.sleep(Number(last.retry_in) * 1000, signal);
     let result: unknown;
     for (;;) {
-      // Set while the call is checked against the server's tools, whose failure is never retried.
+      // Set while the call is checked against the group's tools, whose failure is never retried.
       let checking = false;
       try {
         if (ready === null) {
-          const listed = await this.serverTools(tools, server!);
+          const listed = await this.groupTools(tools, group!);
           checking = true;
-          ready = await checked(this.serverToolSet(tools, server!, listed));
+          ready = await checked(this.groupToolSet(tools, group!, listed));
           checking = false;
         }
         result = await ready.set.invoke(ready.call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
@@ -910,9 +914,9 @@ export class ToolNode extends Node {
         // A stop or a host fault is neither retried nor recorded.
         const fault = storageFault(thrown);
         if (signal?.aborted || fault instanceof CapabilityFault) throw fault;
-        // The server's errors name it by its label; the steps, the failure and the text a flow
+        // A server's errors name it by its label; the steps, the failure and the text a flow
         // tool's caller reads name it by its key.
-        const named = server === null ? thrown : tools.servers!.keyed(server, thrown);
+        const named = group === null ? thrown : tools.servers!.keyed(group, thrown);
         const error = checking && cutOff ? cutOffError(named) : named;
         // A failed check of the call is never retried, as one yian runs on its arguments.
         const retryable = !checking && !isPermanentToolError(error) && !isToolCheckError(error);

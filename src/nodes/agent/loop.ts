@@ -687,7 +687,7 @@ interface PlannedCall {
   readonly index: number;
   /**
    * The call's yian id, which a `pending` step names; `undefined` outside a run, for `load_skill`,
-   * or for a call refused before its tool.
+   * or for a call refused before its tool, but one whose tool this call of the run can't reach.
    */
   readonly callId: string | undefined;
   /** When an `ask_user` call times out (a record time), from the model's `timeout`; else `null`. */
@@ -1366,7 +1366,9 @@ async function planCall(
     // alone. It counts as safe, so neither it nor a call after it that may have started reads as not
     // run; and for the cap as one that ran alone, so no call before it that ended counts as open.
     turn.unsafe.add(index);
-    return refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
+    const { planned, safe } = refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
+    // It keeps its id, by which a call the run holds open is waited for still (`answerUnrecorded`).
+    return { planned: { ...planned, callId: agentCallId(turn, index) }, safe };
   }
   const resolved = toolset.resolve([ref])[0]!;
   // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
@@ -1437,7 +1439,7 @@ async function planCall(
   const capped = window === null || mode === "released" ? null : capRefusal(openAtCheck(turn, index, mode === "fresh"));
   if (capped !== null) {
     turn.capped.add(index);
-    const { planned } = refused(call, index, new ReportedToolError(capped), true) as { readonly planned: PlannedCall };
+    const { planned } = refused(call, index, new ReportedToolError(capped), true);
     return { planned: { ...planned, capped }, safe: true };
   }
   if (window !== null) {
@@ -1515,7 +1517,7 @@ function asksUser(source: ToolSource): boolean {
  * from the recorded reply alone (unparsed arguments, an ungranted name, the schema check), else
  * as its tool is.
  */
-function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean, safe = false): CallCheck {
+function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean, safe = false): { planned: PlannedCall; safe: boolean } {
   const invoke = () => Promise.reject(error);
   const planned = { call, index, callId: undefined, deadline: null, resumable, refused: true, window: null };
   const gate = { source: null, target: null, attempt: 1, interrupted: new AbortController(), steered: new AbortController() };

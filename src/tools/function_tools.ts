@@ -7,7 +7,7 @@
  * `stringArguments` and `stringArg` declare and read a tool's string arguments. `RecordedTool` is a
  * tool as a run log records it.
  *
- * Knows about: `tools/background` (its options' check), `tools/context`, `tools/errors`, `tools/gate`
+ * Knows about: `defaults` (a type), `tools/background` (its options' check and recorded form), `tools/context`, `tools/errors`, `tools/gate`
  * (its text check), `llm/messages` (the JSON check), typesys and diagnostics.
  */
 
@@ -16,10 +16,12 @@ import { checkJsonValue, MessageFormatError } from "../llm/messages.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { isRecord, jsTypeName } from "../typesys/values.ts";
+import type { Defaults } from "../defaults.ts";
 import {
   type BackgroundOptions,
   checkBackgroundOptions,
   type RecordedBackground,
+  recordedBackground,
   type ToolBackground,
   WAIT_ARGUMENT,
 } from "./background.ts";
@@ -50,6 +52,14 @@ export type RecordedTool = {
   /** How the tool's calls may run in the background, resolved; `null` for a tool that declares none. */
   readonly background: RecordedBackground | null;
 };
+
+/** Return `tool` as a run records it, its background's unset numbers taken from `defaults`. */
+export function recordedTool(tool: FunctionTool, defaults: Defaults): RecordedTool {
+  const { name, description, parametersJsonSchema: parameters } = tool;
+  // A tool built by an older copy of yian has no `resumable` field, and isn't resumable.
+  const resumable = tool.resumable === true;
+  return { name, description, parameters, resumable, background: recordedBackground(tool, defaults) };
+}
 
 /** The members of a Standard Schema v1 validator yian reads (standardschema.dev). */
 export interface StandardSchemaV1<Input = unknown, Output = Input> {

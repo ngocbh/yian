@@ -103,7 +103,7 @@ import {
 } from "./llm_values.ts";
 import { rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
-import { bindToolGroups, offeredGrants, offerNotes, recordedOffer } from "./servers.ts";
+import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, withBoundGroups } from "./servers.ts";
 import {
   checkMessage,
   checkModelConversation,
@@ -1182,16 +1182,12 @@ export class AgentNode extends Node {
       nodeId: this.id,
       own: new Set(this.tools.filter((grant) => !host.has(grant)).map(grantName)),
       interrupt: steerInbox?.interrupt,
+      labels: this.backgroundTools ? caps.background?.labels : undefined,
     });
     checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {
       tools: offeredGrants(tools, bound),
-      toolset: run.withNodeScope({
-        ...own,
-        groups: new Map([...own.groups, ...bound.groups]),
-        sources: new Map([...own.sources, ...bound.sources]),
-        unavailable: bound.unavailable,
-      }),
+      toolset: run.withNodeScope(withBoundGroups(own, bound)),
       systemPrompt: offerNotes(rendered.systemPrompt, bound),
       skills: rendered.skills,
       models,

@@ -1368,6 +1368,22 @@ test("a member passed at advance under a name a static group's tool answered at 
   expect([stepsOf(log, "tools_offered"), pids(marker)]).toEqual([[], []]);
 });
 
+test("an advance whose tools make one name a static group's tool and a set's member is refused, as a run start is, and nothing is appended", async () => {
+  const log = join(dir, "run.jsonl");
+  // At the start both forms name one group of the host's.
+  const chat = await chatFlow("gh, {gh: [search]}");
+  expect((await run(chat, {}, { log, tools: { gh: [staticTool("search")] } })).status).toBe("waiting");
+  await send(log, "m", userText("go"), { env: hostEnv(dir) });
+  const before = readFileSync(log, "utf8");
+  const [server, marker] = fake();
+  const error = (await rejected(resume(chat, { log, tools: { toolbox: [staticTool("gh")], mcp: toolGroups({ gh: server }) } }))) as Error;
+  expect([error instanceof RangeError, error.message]).toEqual([
+    true,
+    "AGENT node 'chat/reply' grants `gh` as `toolbox`'s tool and `{gh: [search]}` as a tool group; grant `{toolbox: [gh]}`",
+  ]);
+  expect([readFileSync(log, "utf8") === before, pids(marker)]).toEqual([true, []]);
+});
+
 test(
   "a set passed under the key of a server the run started with is refused when an agent grants it, and counts as left out when only a TOOL node calls it",
   async () => {

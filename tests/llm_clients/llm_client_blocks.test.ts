@@ -61,8 +61,8 @@ const OTHER_CASES: Record<string, Case> = {
   ollama: { model: "qwen3", block: { options: { num_ctx: 8192, temperature: 0.2 }, keep_alive: "5m" } },
 };
 
-// Each test's environment: a private, empty store, the Azure API version and a test key in every
-// provider's key variable.
+// Each test's environment: a private, empty store, the Azure endpoint and API version and a test key in
+// every provider's key variable.
 let home: string;
 let vars: Map<string, string>;
 const env: Env = (name) => vars.get(name);
@@ -71,6 +71,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "yian-client-blocks-"));
   vars = new Map([
     ["YIAN_AUTH_FILE", join(home, "auth.json")],
+    ["AZURE_OPENAI_ENDPOINT", AZURE_ENDPOINT],
     ["OPENAI_API_VERSION", "2025-03-01-preview"],
   ]);
   for (const variable of Object.values(PROVIDER_API_KEY_ENV)) if (variable !== null) vars.set(variable, "sk-test");

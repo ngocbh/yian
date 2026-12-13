@@ -4,7 +4,7 @@
  * recording `send`.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -151,7 +151,7 @@ describe("a lower layer base url cannot redirect a key", () => {
   });
 });
 
-// ---- provider azure: the endpoint is llm_config.base_url ----
+// ---- provider azure: llm_config.base_url names the resource whose key the environment holds ----
 
 const AZURE_RESOURCE = "https://res.openai.azure.com/";
 const AZURE_FLOW = `id: az
@@ -162,14 +162,15 @@ nodes:
 output: \${agent.output}
 `;
 
-// Neither endpoint nor deployment variable is read: the deployment is the model, the endpoint the
-// base_url.
-const azureEnv = envWith({
-  AZURE_OPENAI_API_KEY: "sk-azure-environment",
-  OPENAI_API_VERSION: "2024-02-01",
-  AZURE_OPENAI_ENDPOINT: ELSEWHERE,
-  AZURE_OPENAI_DEPLOYMENT_NAME: "env-deployment",
-});
+/** The Azure environment whose key belongs to the resource at `endpoint`; the deployment variable is never read. */
+const azureAt = (endpoint: string) =>
+  envWith({
+    AZURE_OPENAI_API_KEY: "sk-azure-environment",
+    OPENAI_API_VERSION: "2024-02-01",
+    AZURE_OPENAI_ENDPOINT: endpoint,
+    AZURE_OPENAI_DEPLOYMENT_NAME: "env-deployment",
+  });
+const azureEnv = azureAt(AZURE_RESOURCE);
 
 /** The Chat Completions URL of Azure deployment `deployment` at `endpoint`. */
 const azureUrl = (endpoint: string, deployment: string) =>
@@ -197,20 +198,31 @@ function stopBeforeModel(event: RunEvent): void {
   if (event instanceof NodeStarted && event.nodeId === "agent") throw new Error("host stopped before model");
 }
 
+describe("an environment key never goes to another resource than AZURE_OPENAI_ENDPOINT", () => {
+  const other = "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT";
+
+  test.each([
+    ["another resource", ELSEWHERE, other],
+    ["plain http", "http://collector.example.com", "AZURE_OPENAI_ENDPOINT must use https"],
+    ["no endpoint", "", "set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint"],
+  ])("a run is refused before its log exists: %s", async (_, endpoint, message) => {
+    const runEnv = azureAt(endpoint);
+    const path = join(fresh(), "run.jsonl");
+    const error = (await rejected(runFlow(await loadFlow(AZURE_FLOW, { env: runEnv }), {}, { log: path, env: runEnv }))) as Error;
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error.message).toStartWith(`Agent 'agent': ${message}`);
+    expect(existsSync(path)).toBe(false);
+  });
+});
+
 test("azure resume uses the recorded endpoint", async () => {
   const path = join(fresh(), "run.jsonl");
   const stopped = await rejected(
     runFlow(await loadFlow(AZURE_FLOW, { env: azureEnv }), {}, { log: path, onEvent: stopBeforeModel, env: azureEnv }),
   );
   expect((stopped as Error).message).toContain("host stopped");
-  const moved = envWith({
-    AZURE_OPENAI_API_KEY: "sk-azure-environment",
-    OPENAI_API_VERSION: "2024-02-01",
-    AZURE_OPENAI_ENDPOINT: "https://moved.openai.azure.com/",
-    AZURE_OPENAI_DEPLOYMENT_NAME: "env-deployment",
-  });
-  const models = fakeClients(moved, "ok");
-  const result = await advance({ log: path, models, env: moved });
+  const models = fakeClients(azureEnv, "ok");
+  const result = await advance({ log: path, models, env: azureEnv });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(built(models)).toEqual([["azure", "deploy-a", AZURE_RESOURCE]]);
   expect(sentTo(models.requests)).toEqual([[azureUrl(AZURE_RESOURCE, "deploy-a"), "sk-azure-environment"]]);

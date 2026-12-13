@@ -6,8 +6,8 @@
  * records on every keyed agent which connection it uses (the saved login or the provider's key
  * environment variable; OpenAI also a subscription, or a missing key), and
  * `recordSelection` records the selection an agent whose config resolves only when it runs binds
- * from. `connectionCredentials` resolves the credentials a model call sends, `callCredentials`
- * lists them, and `scrubCallCredentials` scrubs them from the call's errors. Recorded metadata is
+ * from. `connectionCredentials` resolves the credentials a model call sends and the endpoint they
+ * belong to, `callCredentials` lists them, and `scrubCallCredentials` scrubs them from the call's errors. Recorded metadata is
  * internal, never a YAML option, and never contains a token, API key or header value; its keys
  * are snake_case because it goes into run logs, which spell keys that way.
  *
@@ -18,12 +18,12 @@
  * The `YIAN_*` limits, such as `YIAN_MAX_BASE_URL_CHARS`, come through `defaults.ts`'s `current()`;
  * everything else is read only through the `env` parameter (default `processEnv`), one variable
  * at a time: `YIAN_DEFAULT_PROVIDER`, `YIAN_DEFAULT_MODEL`, `OPENAI_BASE_URL` and `OPENAI_API_KEY`
- * for the snapshot and OpenAI's credentials; `YIAN_DEFAULT_EMBEDDING` for `defaultEmbedding`; for
- * `callCredentials`, each provider's key variables (`apiKeyEnvNames`, so `GEMINI_API_KEY` after
- * Google's), `AZURE_OPENAI_AD_TOKEN` for Azure and `OLLAMA_BASE_URL` for Ollama; and, through
- * `ConnectionStore`, `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path; for the named
- * connections, the variables of `ENV_CONNECTION_VARIABLES` and `PROVIDER_BASE_URL_ENV`,
- * `YIAN_DEFAULT_CONNECTION` and `YIAN_DEFAULT_MODEL`. An empty value counts as unset.
+ * for the snapshot; `YIAN_DEFAULT_EMBEDDING` for `defaultEmbedding`; for `callCredentials`, each
+ * provider's key variables (`apiKeyEnvNames`, so `GEMINI_API_KEY` after Google's),
+ * `AZURE_OPENAI_AD_TOKEN` for Azure and `OLLAMA_BASE_URL` for Ollama; through `ConnectionStore`,
+ * `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path; for the environment's
+ * connections, named or sent by a call, the variables of `ENV_CONNECTION_VARIABLES` and
+ * `PROVIDER_BASE_URL_ENV`; and `YIAN_DEFAULT_CONNECTION`. An empty value counts as unset.
  */
 
 import { createHash } from "node:crypto";
@@ -38,12 +38,18 @@ import { scrubError } from "../llm/errors.ts";
 import { LOOPBACK_HOSTS, type Scheduler } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isList, isRecord, valueRepr } from "../typesys/values.ts";
-import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES, PROVIDER_BASE_URL_ENV } from "./api_key_env.ts";
+import {
+  apiKeyEnvNames,
+  ENV_CONNECTION_VARIABLES,
+  type EnvConnectionVariable,
+  PROVIDER_BASE_URL_ENV,
+} from "./api_key_env.ts";
 import {
   ApiKeyCredentials,
   AuthError,
   checkRequestedName,
   ConnectionFault,
+  type ConnectionFaultCode,
   type Credentials,
   isUsableConnection,
   KEYLESS_LOGINS,
@@ -51,7 +57,13 @@ import {
   SavedConnection,
 } from "./auth/common.ts";
 import { OpenAIAuth } from "./auth/openai.ts";
-import { ConnectionStore, sameStoreFile, StorageError, type StoredConnection } from "./auth/store.ts";
+import {
+  calledEndpoint,
+  ConnectionStore,
+  sameStoreFile,
+  StorageError,
+  type StoredConnection,
+} from "./auth/store.ts";
 import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
@@ -1003,32 +1015,44 @@ export function withoutHostKey(config: Readonly<AgentConfig>): Readonly<AgentCon
   return Object.fromEntries(Object.entries(config).filter(([key]) => !HOST_KEY_FIELDS.has(key)));
 }
 
-/** What a call on a recorded connection sends, and where. */
+/** What a call on a connection sends, and where: read together, so one's key never goes to another's endpoint. */
 export interface ConnectionAccess {
-  /** `null` for a saved connection without a credential. */
+  /** Its key or tokens, an Azure AD token as a key; `null` when it sends none. */
   readonly credentials: Credentials | null;
   readonly endpoint: string;
+  /** Whether the key is an Azure AD token, which goes as a bearer token. */
+  readonly adToken?: boolean;
+  /** The user name and password written in `OLLAMA_BASE_URL`, sent as Basic auth. */
+  readonly basic?: readonly [user: string, password: string];
 }
+
+/** What a saved connection's fault says when the run's own auth file is the one read. */
+const SAVED_FAULT: Readonly<Record<ConnectionFaultCode, (provider: string) => string>> = {
+  "provider.connection_missing": (provider) =>
+    `The saved ${provider} connection this run uses is gone; restore it to resume this run, or run ` +
+    `\`yian connection add ${provider}\` and start a new run`,
+  "provider.connection_changed": (provider) =>
+    `The saved ${provider} connection this run uses changed; restore it to resume this run, or start a new run`,
+};
 
 /**
  * Resolve what a call on the recorded `connection` sends, and where, while enforcing the recorded
- * identity.
+ * identity; a config without one (`null`), a keyless local server's, is on the environment's.
  *
  * A `store` connection resolves the saved connection with its id in `store` (default the store `env`
  * names; `false` has none), never in the file the record names. Its secret, header values and
  * endpoint come from one read. What it records must still be what the store says, so one removed or
  * replaced since fails instead of switching accounts, while a rotated key is used. `refresh` renews
- * an expiring OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. OpenAI
- * also resolves its environment key, checking that it is the recorded one. Another provider's
- * `environment` connection resolves nothing here: its client reads the key variable itself.
- * `provider` is the provider of the config that carries `connection`; `signal` and `scheduler` go
- * to the store, and `scheduler` to the default refresh. A stop ends a wait for another caller's
- * refresh at once, but one this call has sent is finished and saved.
+ * an expiring OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. Any other
+ * connection is the environment's, as `environmentAccess` reads it; OpenAI's key and endpoint must be
+ * the recorded ones. `provider` is the provider of the config that carries `connection`; `signal` and
+ * `scheduler` go to the store, and `scheduler` to the default refresh. A stop ends a wait for another
+ * caller's refresh at once, but one this call has sent is finished and saved.
  *
- * Rejects with `AuthError` if the saved connection changed, was removed, isn't in `store` because
- * the run started on another, which it then says without its path, or cannot be read, or an
- * OpenAI key is missing or changed; with `RangeError` if the metadata is invalid for `provider`, or
- * it is a non-OpenAI `environment` connection.
+ * Rejects with `ConnectionFault` if the connection is gone or changed, or isn't in `store` because the
+ * run started on another, which it then says without its path; with `StorageError` if the store can't be
+ * read; with another `AuthError` if a subscription can't be refreshed, or no OpenAI connection was
+ * selected; with `RangeError` if the metadata is invalid for `provider`.
  */
 export async function connectionCredentials(
   connection: unknown,
@@ -1042,78 +1066,169 @@ export async function connectionCredentials(
   } = {},
 ): Promise<ConnectionAccess> {
   const { env = processEnv, refresh, signal, scheduler } = options;
-  const checked = validateConnection(connection, provider);
-  if (checked.source === "store") {
-    const store = options.store ?? new ConnectionStore(null, { env });
-    const changed = (missing: boolean, cause?: unknown) =>
-      new AuthError(
-        // `validateConnection` requires a saved connection's path.
+  const checked = connection === null ? null : validateConnection(connection, provider);
+  if (checked === null || checked.source !== "store") {
+    if (checked?.source === "missing") {
+      throw new AuthError(
+        "No OpenAI connection was selected; run `yian connection add openai` or set OPENAI_API_KEY before starting a " +
+          "new run",
+      );
+    }
+    const access = environmentAccess(provider, env);
+    if (checked !== null && provider === "openai") checkOpenaiEnvironment(checked, access);
+    return access;
+  }
+  const store = options.store ?? new ConnectionStore(null, { env });
+  // `validateConnection` requires a saved connection's id and path.
+  const id = checked.credential_id!;
+  const fault = (code: ConnectionFaultCode, currentId: string | null = null, name = provider) =>
+    new ConnectionFault({
+      code,
+      connection: name,
+      provider,
+      recordedId: id,
+      currentId,
+      message:
         store !== false && sameStoreFile(store.path, checked.store_path!)
-          ? `The saved ${provider} connection this run uses ` +
-            (missing ? `is gone; run \`yian connection add ${provider}\` and start a new run` : "changed; start a new run")
+          ? SAVED_FAULT[code](provider)
           : "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or " +
             "`connections`; if its login is gone, start a new run",
-        { cause },
+    });
+  if (store === false) throw fault("provider.connection_missing");
+  let stored: StoredConnection;
+  try {
+    stored = await store.credentials(id, {
+      // The record holds no name: only one named after its provider can be told replaced from gone.
+      name: provider,
+      // Without `signal`: a request cut short may have replaced the saved token with one never seen.
+      refresh:
+        provider === "openai" ? (refresh ?? ((current) => new OpenAIAuth({ scheduler }).refresh(current))) : undefined,
+      signal,
+      scheduler,
+    });
+  } catch (error) {
+    if (error instanceof ConnectionFault) throw fault(error.code, error.currentId);
+    // A storage error names the file and its fix; logging in again would read the same file.
+    if (error instanceof AuthError && !(error instanceof StorageError)) {
+      // Only a subscription's refresh fails so. Its connection may have been renamed since the run started.
+      const name = store.getById(id)?.name;
+      if (name === undefined) throw fault("provider.connection_missing");
+      throw new AuthError(
+        `${error.message}. Run \`yian connection add ${name} --provider ${provider} --method subscription\` ` +
+          "and start a new run",
+        { cause: error, status: error.status ?? undefined },
       );
-    if (store === false) throw changed(true);
-    let stored: StoredConnection;
-    try {
-      // `validateConnection` requires a saved connection's id.
-      stored = await store.credentials(checked.credential_id!, {
-        // The record holds no name: only one named after its provider can be told replaced from gone.
-        name: provider,
-        // Without `signal`: a request cut short may have replaced the saved token with one never seen.
-        refresh:
-          provider === "openai"
-            ? (refresh ?? ((current) => new OpenAIAuth({ scheduler }).refresh(current)))
-            : undefined,
-        signal,
-        scheduler,
-      });
-    } catch (error) {
-      if (error instanceof ConnectionFault) throw changed(error.code === "provider.connection_missing", error);
-      // A storage error names the file and its fix; logging in again would read the same file.
-      if (error instanceof AuthError && !(error instanceof StorageError)) {
-        // Only a subscription's refresh fails so. Its connection may have been renamed since the run started.
-        const name = store.getById(checked.credential_id!)?.name;
-        if (name === undefined) throw changed(true, error);
-        throw new AuthError(
-          `${error.message}. Run \`yian connection add ${name} --provider ${provider} --method subscription\` ` +
-            "and start a new run",
-          { cause: error, status: error.status ?? undefined },
-        );
-      }
-      throw error;
     }
-    const { connection: current, credentials } = stored;
-    // An id keeps one identity, so only a record or a file changed by hand differs. The recorded
-    // path isn't part of it: the store may have moved.
-    if (
-      current.provider !== provider ||
-      !isDeepStrictEqual(connectionRecord(current, checked.store_path!), checked)
-    ) {
-      throw changed(false);
-    }
-    return { credentials, endpoint: current.endpoint };
+    throw error;
   }
-  if (provider !== "openai") throw new YianRangeError(`An environment connection for ${provider} is read by its client`);
-  if (checked.source === "missing") {
-    throw new AuthError(
-      "No OpenAI connection was selected; run `yian connection add openai` or set OPENAI_API_KEY before starting a " +
-        "new run",
-    );
+  const { connection: current, credentials } = stored;
+  // An id keeps one identity, so only a record or a file changed by hand differs. The recorded
+  // path isn't part of it: the store may have moved.
+  if (current.provider !== provider || !isDeepStrictEqual(connectionRecord(current, checked.store_path!), checked)) {
+    throw fault("provider.connection_changed", current.id, current.name);
   }
-  const key = env("OPENAI_API_KEY");
-  if (!key) {
-    throw new AuthError(
-      "This run needs its OpenAI API key in OPENAI_API_KEY; for a new run, `yian connection add openai` saves one",
-    );
-  }
-  if (checked.source === "environment" && keyIdentity(key) !== checked.credential_id) {
-    throw new AuthError("The OpenAI environment API key changed since this run started; start a new run");
-  }
+  return { credentials, endpoint: current.endpoint };
+}
+
+/**
+ * Throw the `ConnectionFault` of a recorded OpenAI environment `connection` whose key or endpoint isn't what
+ * the environment gives now (`access`): the key belongs to the endpoint it was set beside, so it goes to
+ * neither. An old record (`legacy_environment`) holds no key's identity.
+ */
+function checkOpenaiEnvironment(connection: Connection, access: ConnectionAccess): void {
+  const { credential_id: recordedId, endpoint } = connection;
+  const { apiKey } = access.credentials as ApiKeyCredentials;
+  const called = (url: string) => calledEndpoint({ provider: "openai", endpoint: url });
+  let variable: string;
+  if (recordedId !== null && keyIdentity(apiKey) !== recordedId) variable = "OPENAI_API_KEY";
   // `validateConnection` requires an OpenAI connection's endpoint.
-  return { credentials: new ApiKeyCredentials(key), endpoint: checked.endpoint! };
+  else if (called(endpoint!) !== called(access.endpoint)) variable = "OPENAI_BASE_URL";
+  else return;
+  throw new ConnectionFault({
+    code: "provider.connection_changed",
+    connection: "env:OPENAI_API_KEY",
+    provider: "openai",
+    recordedId,
+    message: `${variable} changed since this run started; set it back to resume this run, or start a new run`,
+  });
+}
+
+/**
+ * Return the variable a call of `provider` on the environment's connection authenticates with: Azure's AD
+ * token, else the first of its key variables set (`apiKeyEnvNames` order), else its keyless local server's
+ * URL variable, set or not; `null` if none.
+ */
+export function usedVariable(provider: string, env: Env): EnvConnectionVariable | null {
+  const own = ENV_CONNECTION_VARIABLES.filter((each) => each.provider === provider);
+  const set = ({ method, variable }: EnvConnectionVariable) => method === "none" || Boolean(env(variable));
+  return own.find((each) => each.method === "ad_token" && set(each)) ?? own.find(set) ?? null;
+}
+
+/**
+ * Return what a call of `provider` on the environment's connection sends, and where: the key or token of
+ * `usedVariable`, or the user name and password in Ollama's URL, at the endpoint of that connection
+ * (`envConnections`).
+ *
+ * Throws `ConnectionFault` if none is set, or its variables are refused; its message names variables, never
+ * their values.
+ */
+export function environmentAccess(provider: string, env: Env = processEnv): ConnectionAccess {
+  const used = usedVariable(provider, env);
+  const fault = (variable: string, message: string) =>
+    new ConnectionFault({ code: "provider.connection_missing", connection: `env:${variable}`, provider, message });
+  if (used === null) {
+    const variables = apiKeyEnvNames(provider);
+    throw fault(
+      variables[0]!,
+      provider === "azure"
+        ? "provider azure has no credential; run `yian connection add azure`, or set AZURE_OPENAI_API_KEY or " +
+            "AZURE_OPENAI_AD_TOKEN"
+        : `API key for provider '${provider}' is not set. Please set the ${variables.join(" or ")} environment ` +
+            `variable (e.g. add ${variables[0]}=your_key to your .env file).`,
+    );
+  }
+  const { variable, method } = used;
+  try {
+    if (method === "none") {
+      const [endpoint, url] = keylessEndpoint(provider, env);
+      const basic = provider === "ollama" ? splitOllamaBaseUrl(url)[1] : null;
+      return { credentials: null, endpoint, ...(basic !== null && { basic }) };
+    }
+    const credentials = new ApiKeyCredentials(env(variable));
+    return { credentials, endpoint: keyedEndpoint(provider, env), ...(method === "ad_token" && { adToken: true }) };
+  } catch (error) {
+    if (!(error instanceof RangeError || error instanceof AuthError)) throw error;
+    throw fault(variable, refusal(`env:${variable}`, error));
+  }
+}
+
+/** Why the environment connection `name` is refused, its variables set but unusable for `error`'s reason. */
+function refusal(name: string, error: Error): string {
+  return `The environment connection ${name} can't be used: ${error.message}`;
+}
+
+/**
+ * Refuse, before a run starts, an Azure config whose call would be refused for where it goes: on the
+ * environment's `connection`, it needs `AZURE_OPENAI_ENDPOINT`, and a `base_url` naming the same resource
+ * (`otherAzureResource`). Throws `RangeError` naming the variable.
+ */
+export function checkAzureResource(config: LLMConfig, connection: Connection | null, env: Env): void {
+  if (config.provider !== "azure" || connection?.source === "store") return;
+  const other = otherAzureResource(config.baseUrl, keyedEndpoint("azure", env));
+  if (other !== null) throw new YianRangeError(other);
+}
+
+/**
+ * Return why an Azure call whose config sets `baseUrl` can't send the environment's key or token, which
+ * belongs to the resource at `endpoint`; `null` when it can.
+ */
+export function otherAzureResource(baseUrl: string | null, endpoint: string): string | null {
+  const called = (url: string) => calledEndpoint({ provider: "azure", endpoint: url });
+  if (baseUrl === null || called(baseUrl) === called(endpoint)) return null;
+  return (
+    "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT, which the environment's key " +
+    "belongs to; set both to one resource, or save a connection for it with `yian connection add`"
+  );
 }
 
 /**
@@ -1392,7 +1507,7 @@ export function envConnections(env: Env = processEnv): EnvConnections {
       connections.set(name, Object.freeze({ name, id, provider, method, endpoint, ...fields }));
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      refused.set(name, `The environment connection ${name} can't be used: ${error.message}`);
+      refused.set(name, refusal(name, error));
     }
   }
   return { connections, refused };

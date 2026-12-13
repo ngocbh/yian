@@ -429,7 +429,7 @@ test("resume refuses a login saved since for another account", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("The saved openai connection this run uses changed; start a new run");
+  expect(result.output).toContain("The saved openai connection this run uses changed; restore it to resume this run, or start a new run");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -540,7 +540,7 @@ test("resume of a login saved again with other settings fails", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("The saved openai connection this run uses changed; start a new run");
+  expect(result.output).toContain("The saved openai connection this run uses changed; restore it to resume this run, or start a new run");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -584,7 +584,7 @@ test("resume checks saved login of non openai provider", async () => {
   result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("The saved xai connection this run uses changed; start a new run");
+  expect(result.output).toContain("The saved xai connection this run uses changed; restore it to resume this run, or start a new run");
   expect(readFileSync(log)).toEqual(before);
 
   await new ConnectionStore(null, { env }).remove("xai");

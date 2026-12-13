@@ -30,7 +30,14 @@ import type { RouteModel } from "../../src/llm/executor.ts";
 import { structuredTarget } from "../../src/llm/structured.ts";
 import { type Cassette, CASSETTE_REDACTED, CassetteReplay, IGNORED_HEADERS, loadCassette } from "../../src/llm/testing.ts";
 import { getApiKeyEnv } from "../../src/llm_clients/api_key_env.ts";
-import { ApiKeyCredentials, AuthError, isAuthFailure, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
+import {
+  ApiKeyCredentials,
+  AuthError,
+  ConnectionFault,
+  type ConnectionFaultCode,
+  isAuthFailure,
+  OAuthCredentials,
+} from "../../src/llm_clients/auth/common.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
   type AgentConfig,
@@ -146,11 +153,12 @@ interface Built {
   warnings?: string[];
 }
 
-/** A model that fails at build or on its first request, before anything is sent. */
+/** A model that fails at build, before anything is sent. */
 interface Failed {
   error: new (...args: never[]) => Error;
   message: string;
-  at: "build" | "request";
+  /** A `ConnectionFault`'s code. */
+  code?: ConnectionFaultCode;
 }
 
 interface Case {
@@ -162,7 +170,7 @@ interface Case {
   /** `<protocol>/<cassette>`, also the key of the case's request in `REQUESTS`. */
   golden: string;
   edit?: Edit;
-  /** Environment changes made after the build, before the request (failing cases only). */
+  /** Environment changes made after the build, before the request. */
   afterBuild?: Record<string, string>;
   expect: Built | Failed;
 }
@@ -228,21 +236,40 @@ function sends(
 const XAI = { provider: "xai", model: "grok-4" };
 const VLLM = { provider: "vllm", model: "served-model" };
 const AZURE = { provider: "azure", model: "my-deploy", base_url: `${AZURE_ENDPOINT}/` };
-const AZURE_ENV = { OPENAI_API_VERSION: API_VERSION };
+const AZURE_ENV = { AZURE_OPENAI_ENDPOINT: AZURE_ENDPOINT, OPENAI_API_VERSION: API_VERSION };
 const VENDOR_HEADERS = { "x-gateway": "gateway-1", "x-team": "blue" };
 const bearer = (key: string) => ({ authorization: `Bearer ${key}` });
 const apiKey = (key: string) => ({ "api-key": key });
 
-/** The missing-key error for `provider`'s key `variables`. */
+/** An OpenAI config whose recorded environment connection has `fields`. */
+function environmentRecord(fields: Record<string, unknown>): AgentConfig {
+  const connection = { method: "api_key", source: "environment", credential_id: null, endpoint: OPENAI_API_ENDPOINT };
+  return { ...OPENAI, _connection: { ...connection, store_path: null, ...fields } };
+}
+
+/** The missing-key fault for `provider`'s key `variables`. */
 function missingKey(provider: string, ...variables: string[]): Failed {
   return {
-    error: RangeError,
+    error: ConnectionFault,
+    code: "provider.connection_missing",
     message:
       `API key for provider '${provider}' is not set. Please set the ${variables.join(" or ")} environment variable ` +
       `(e.g. add ${variables[0]}=your_key to your .env file).`,
-    at: "build",
   };
 }
+
+/** The fault of the environment connection read from `variable`, set but refused for `reason`. */
+function refusedVariable(variable: string, reason: string): Failed {
+  return {
+    error: ConnectionFault,
+    code: "provider.connection_missing",
+    message: `The environment connection env:${variable} can't be used: ${reason}`,
+  };
+}
+
+/** Why a base URL that takes a secret over plain http to another host is refused, by its `variable`. */
+const plainHttp = (variable: string) =>
+  `${variable} must use https; http is allowed only for localhost, 127.0.0.1, and ::1`;
 
 /** The error for a block beside `model`, which `provider` routes to the Responses API. */
 function blockOnResponses(provider: string, model: string): Failed {
@@ -252,20 +279,20 @@ function blockOnResponses(provider: string, model: string): Failed {
       `The '${provider}' block mirrors the Chat Completions request, but model '${model}' is routed to ` +
       "the Responses API by its name; remove the block, or set api: chat if the model is served through " +
       "Chat Completions.",
-    at: "build",
   };
 }
 
 const AZURE_NO_CREDENTIAL: Failed = {
-  error: RangeError,
+  error: ConnectionFault,
+  code: "provider.connection_missing",
   message:
     "provider azure has no credential; run `yian connection add azure`, or set AZURE_OPENAI_API_KEY or AZURE_OPENAI_AD_TOKEN",
-  at: "build",
 };
+const NO_AZURE_ENDPOINT =
+  "set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint (https://<resource>.openai.azure.com/)";
 const AZURE_NO_VERSION: Failed = {
   error: RangeError,
   message: "provider azure needs OPENAI_API_VERSION, the Azure OpenAI API version (for example 2025-03-01-preview)",
-  at: "build",
 };
 
 const ANTHROPIC = { provider: "anthropic", model: "claude-sonnet-4-5" };
@@ -398,56 +425,66 @@ const CASES: Case[] = [
     expect: {
       error: AuthError,
       message: "No OpenAI connection was selected; run `yian connection add openai` or set OPENAI_API_KEY before starting a new run",
-      at: "build",
     },
   },
   {
     name: "openai environment key changed before the build",
-    config: {
-      ...OPENAI,
-      _connection: {
-        method: "api_key",
-        source: "environment",
-        credential_id: keyIdentity("test-old-key"),
-        endpoint: OPENAI_API_ENDPOINT,
-        store_path: null,
-      },
-    },
+    config: environmentRecord({ credential_id: keyIdentity("test-old-key") }),
     env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
     expect: {
-      error: AuthError,
-      message: "The OpenAI environment API key changed since this run started; start a new run",
-      at: "build",
+      error: ConnectionFault,
+      code: "provider.connection_changed",
+      message: "OPENAI_API_KEY changed since this run started; set it back to resume this run, or start a new run",
     },
+  },
+  {
+    name: "openai environment key removed before the build",
+    config: environmentRecord({ credential_id: keyIdentity(ENV_KEY) }),
+    env: {},
+    golden: "openai_responses/plain",
+    expect: missingKey("openai", "OPENAI_API_KEY"),
+  },
+  ...["environment", "legacy_environment"].map((source): Case => ({
+    // The key belongs to the endpoint it was set beside, so it goes neither there nor to the new one.
+    name: `openai OPENAI_BASE_URL changed before the build (${source})`,
+    config: environmentRecord({ source, credential_id: source === "environment" ? keyIdentity(ENV_KEY) : null }),
+    env: { OPENAI_API_KEY: ENV_KEY, OPENAI_BASE_URL: "https://other.example/v1" },
+    golden: "openai_responses/plain",
+    expect: {
+      error: ConnectionFault,
+      code: "provider.connection_changed",
+      message: "OPENAI_BASE_URL changed since this run started; set it back to resume this run, or start a new run",
+    },
+  })),
+  {
+    name: "openai OPENAI_BASE_URL now plain http to another host",
+    config: environmentRecord({ credential_id: keyIdentity(ENV_KEY) }),
+    env: { OPENAI_API_KEY: ENV_KEY, OPENAI_BASE_URL: "http://gateway.example/v1" },
+    golden: "openai_responses/plain",
+    expect: refusedVariable("OPENAI_API_KEY", plainHttp("OPENAI_BASE_URL")),
+  },
+  {
+    name: "openai OPENAI_BASE_URL written with a slash at the end",
+    config: environmentRecord({ credential_id: keyIdentity(ENV_KEY) }),
+    env: { OPENAI_API_KEY: ENV_KEY, OPENAI_BASE_URL: `${OPENAI_API_ENDPOINT}/` },
+    golden: "openai_responses/plain",
+    expect: openaiKey(ENV_KEY),
   },
   {
     name: "openai connection of a key its host passed",
-    config: {
-      ...OPENAI,
-      _connection: {
-        method: "api_key",
-        source: "host",
-        credential_id: null,
-        endpoint: OPENAI_API_ENDPOINT,
-        store_path: null,
-      },
-    },
+    config: environmentRecord({ source: "host" }),
     env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
-    expect: { error: RangeError, message: "Invalid internal connection method or source", at: "build" },
+    expect: { error: RangeError, message: "Invalid internal connection method or source" },
   },
   {
-    name: "openai environment key changed after the build",
+    name: "openai environment key and base URL changed after the build, which keeps what it read",
     config: OPENAI,
     env: { OPENAI_API_KEY: ENV_KEY },
-    afterBuild: { OPENAI_API_KEY: "test-other-key" },
+    afterBuild: { OPENAI_API_KEY: "test-other-key", OPENAI_BASE_URL: "https://other.example/v1" },
     golden: "openai_responses/plain",
-    expect: {
-      error: AuthError,
-      message: "The OpenAI environment API key changed since this run started; start a new run",
-      at: "request",
-    },
+    expect: openaiKey(ENV_KEY),
   },
   {
     name: "openai saved header names differ from the recorded ones",
@@ -460,10 +497,9 @@ const CASES: Case[] = [
     env: {},
     golden: "openai_responses/connection_settings",
     expect: {
-      error: AuthError,
-      message:
-        "The saved openai connection this run uses changed; start a new run",
-      at: "build",
+      error: ConnectionFault,
+      code: "provider.connection_changed",
+      message: "The saved openai connection this run uses changed; restore it to resume this run, or start a new run",
     },
   },
   {
@@ -501,9 +537,9 @@ const CASES: Case[] = [
     env: {},
     golden: "openai_responses/plain",
     expect: {
-      error: AuthError,
-      message: "The saved openai connection this run uses changed; start a new run",
-      at: "build",
+      error: ConnectionFault,
+      code: "provider.connection_changed",
+      message: "The saved openai connection this run uses changed; restore it to resume this run, or start a new run",
     },
   },
   {
@@ -515,7 +551,6 @@ const CASES: Case[] = [
     expect: {
       error: RangeError,
       message: "`openai.store` is built by yian (conversation state); remove it",
-      at: "build",
     },
   },
   {
@@ -531,7 +566,6 @@ const CASES: Case[] = [
         "API); allowed: access_programs, max_tool_calls, metadata, moderation, prompt_cache_key, " +
         "prompt_cache_options, prompt_cache_retention, reasoning, safety_identifier, service_tier, text, " +
         "top_logprobs, top_p, truncation, user",
-      at: "build",
     },
   },
   {
@@ -674,10 +708,25 @@ const CASES: Case[] = [
   {
     name: "vllm VLLM_BASE_URL",
     config: VLLM,
+    env: { VLLM_API_KEY: ENV_KEY, VLLM_BASE_URL: "https://gpu-box:8000/v1" },
+    golden: "openai_chat/vllm_plain",
+    edit: { url: "https://gpu-box:8000/v1/chat/completions" },
+    expect: sends("vllm", "served-model", bearer(ENV_KEY)),
+  },
+  {
+    name: "vllm VLLM_BASE_URL plain http to another host takes no key",
+    config: VLLM,
     env: { VLLM_API_KEY: ENV_KEY, VLLM_BASE_URL: "http://gpu-box:8000/v1" },
     golden: "openai_chat/vllm_plain",
+    expect: refusedVariable("VLLM_API_KEY", plainHttp("VLLM_BASE_URL")),
+  },
+  {
+    name: "vllm VLLM_BASE_URL plain http to another host, keyless",
+    config: VLLM,
+    env: { VLLM_BASE_URL: "http://gpu-box:8000/v1" },
+    golden: "openai_chat/vllm_keyless",
     edit: { url: "http://gpu-box:8000/v1/chat/completions" },
-    expect: sends("vllm", "served-model", bearer(ENV_KEY)),
+    expect: sends("vllm", "served-model", bearer("EMPTY")),
   },
   {
     name: "vllm VLLM_BASE_URL empty",
@@ -712,6 +761,40 @@ const CASES: Case[] = [
     env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_chat/azure_plain",
     expect: sends("azure", "my-deploy", apiKey(ENV_KEY)),
+  },
+  {
+    name: "azure base_url naming the key's resource in another spelling",
+    config: { ...AZURE, base_url: "https://RES.openai.azure.com:443/openai/v1" },
+    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
+    golden: "openai_chat/azure_plain",
+    expect: sends("azure", "my-deploy", apiKey(ENV_KEY)),
+  },
+  {
+    name: "azure base_url naming another resource than AZURE_OPENAI_ENDPOINT",
+    config: { ...AZURE, base_url: "https://other.openai.azure.com/" },
+    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY },
+    golden: "openai_chat/azure_plain",
+    expect: {
+      error: ConnectionFault,
+      code: "provider.connection_changed",
+      message:
+        "llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT, which the environment's key " +
+        "belongs to; set both to one resource, or save a connection for it with `yian connection add`",
+    },
+  },
+  {
+    name: "azure AZURE_OPENAI_ENDPOINT unset beside a key",
+    config: AZURE,
+    env: { OPENAI_API_VERSION: API_VERSION, AZURE_OPENAI_API_KEY: ENV_KEY },
+    golden: "openai_chat/azure_plain",
+    expect: refusedVariable("AZURE_OPENAI_API_KEY", NO_AZURE_ENDPOINT),
+  },
+  {
+    name: "azure AZURE_OPENAI_ENDPOINT unset beside an AD token",
+    config: AZURE,
+    env: { OPENAI_API_VERSION: API_VERSION, AZURE_OPENAI_AD_TOKEN: AD_TOKEN },
+    golden: "openai_chat/azure_plain",
+    expect: refusedVariable("AZURE_OPENAI_AD_TOKEN", NO_AZURE_ENDPOINT),
   },
   {
     name: "azure deployment name percent-encoded in the path",
@@ -847,14 +930,14 @@ const CASES: Case[] = [
   {
     name: "azure OPENAI_API_VERSION unset",
     config: AZURE,
-    env: { AZURE_OPENAI_API_KEY: ENV_KEY },
+    env: { AZURE_OPENAI_ENDPOINT: AZURE_ENDPOINT, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_chat/azure_plain",
     expect: AZURE_NO_VERSION,
   },
   {
     name: "azure OPENAI_API_VERSION empty",
     config: AZURE,
-    env: { AZURE_OPENAI_API_KEY: ENV_KEY, OPENAI_API_VERSION: "" },
+    env: { ...AZURE_ENV, AZURE_OPENAI_API_KEY: ENV_KEY, OPENAI_API_VERSION: "" },
     golden: "openai_chat/azure_plain",
     expect: AZURE_NO_VERSION,
   },
@@ -884,7 +967,7 @@ const CASES: Case[] = [
     // The block is checked with the config, before the API version is read.
     name: "azure name-routed deployment with a block and no OPENAI_API_VERSION",
     config: { ...AZURE, model: "gpt-5-codex", azure: { max_tokens: 100n } },
-    env: { AZURE_OPENAI_API_KEY: ENV_KEY },
+    env: { AZURE_OPENAI_ENDPOINT: AZURE_ENDPOINT, AZURE_OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/azure_codex",
     expect: blockOnResponses("azure", "gpt-5-codex"),
   },
@@ -916,6 +999,13 @@ const CASES: Case[] = [
     env: { ANTHROPIC_API_KEY: ENV_KEY, ANTHROPIC_BASE_URL: "https://gateway.example.com/anthropic" },
     golden: "anthropic_messages/custom_base_url",
     expect: anthropicKey(ENV_KEY),
+  },
+  {
+    name: "anthropic ANTHROPIC_BASE_URL plain http to another host takes no key",
+    config: ANTHROPIC,
+    env: { ANTHROPIC_API_KEY: ENV_KEY, ANTHROPIC_BASE_URL: "http://gateway.example.com/anthropic" },
+    golden: "anthropic_messages/plain",
+    expect: refusedVariable("ANTHROPIC_API_KEY", plainHttp("ANTHROPIC_BASE_URL")),
   },
   {
     name: "anthropic ANTHROPIC_BASE_URL empty",
@@ -970,6 +1060,16 @@ const CASES: Case[] = [
     config: GOOGLE,
     env: { GEMINI_API_KEY: ENV_KEY },
     golden: "gemini/plain",
+    expect: sends("google", "gemini-2.5-flash", googKey(ENV_KEY)),
+  },
+  {
+    name: "google GOOGLE_GEMINI_BASE_URL",
+    config: GOOGLE,
+    env: { GOOGLE_API_KEY: ENV_KEY, GOOGLE_GEMINI_BASE_URL: "https://gateway.example.com/gemini" },
+    golden: "gemini/plain",
+    edit: {
+      url: "https://gateway.example.com/gemini/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    },
     expect: sends("google", "gemini-2.5-flash", googKey(ENV_KEY)),
   },
   {
@@ -1099,10 +1199,21 @@ const CASES: Case[] = [
   {
     name: "ollama OLLAMA_BASE_URL userinfo sent as Basic auth",
     config: OLLAMA,
+    env: { OLLAMA_BASE_URL: "https://u:test-pass-1@gpu-box:11434" },
+    golden: "ollama_chat/custom_base_url",
+    edit: { url: "https://gpu-box:11434/api/chat", headers: { authorization: "<redacted>" } },
+    expect: sends("ollama", "qwen3", { authorization: "Basic dTp0ZXN0LXBhc3MtMQ==" }),
+  },
+  {
+    name: "ollama OLLAMA_BASE_URL plain http to another host takes no userinfo",
+    config: OLLAMA,
     env: { OLLAMA_BASE_URL: "http://u:test-pass-1@gpu-box:11434" },
     golden: "ollama_chat/custom_base_url",
-    edit: { headers: { authorization: "<redacted>" } },
-    expect: sends("ollama", "qwen3", { authorization: "Basic dTp0ZXN0LXBhc3MtMQ==" }),
+    expect: refusedVariable(
+      "OLLAMA_BASE_URL",
+      "OLLAMA_BASE_URL with a user name or password must use https; http is allowed only for localhost, 127.0.0.1, " +
+        "and ::1",
+    ),
   },
   {
     name: "ollama with a block",
@@ -1125,13 +1236,11 @@ const CASES: Case[] = [
     config: OLLAMA,
     env: { OLLAMA_BASE_URL: "gpu-box" },
     golden: "ollama_chat/plain",
-    expect: {
-      error: RangeError,
-      message:
-        "OLLAMA_BASE_URL must be an http:// or https:// URL of a host, an optional port, and a path, " +
+    expect: refusedVariable(
+      "OLLAMA_BASE_URL",
+      "OLLAMA_BASE_URL must be an http:// or https:// URL of a host, an optional port, and a path, " +
         "without a query or fragment",
-      at: "build",
-    },
+    ),
   },
 ];
 
@@ -1217,26 +1326,19 @@ describe("chatModelFromConfig", () => {
       const expected = each.expect;
 
       if ("error" in expected) {
-        let outcome: Promise<unknown>;
-        if (expected.at === "build") {
-          outcome = build();
-        } else {
-          // Built outside the catch, so a build failure fails the case.
-          const model = await build();
-          for (const [name, value] of Object.entries(each.afterBuild ?? {})) vars.set(name, value);
-          outcome = collect(model.stream(request));
-        }
-        const error = await outcome.then(
+        const error = await build().then(
           () => null,
           (thrown: unknown) => thrown,
         );
         expect(error).toBeInstanceOf(expected.error);
         expect((error as Error).message).toBe(expected.message);
+        expect((error as Partial<ConnectionFault>).code).toEqual(expected.code);
         expect(replay.requests.length).toBe(0);
         return;
       }
 
       const model = await build();
+      for (const [name, value] of Object.entries(each.afterBuild ?? {})) vars.set(name, value);
       await collect(model.stream(request));
       replay.assertDone();
       expect(model.provider).toBe(expected.provider);
@@ -1249,7 +1351,8 @@ describe("chatModelFromConfig", () => {
       const recorded = Object.keys(cassette.interactions[0]!.request.headers ?? {}).map((name) => name.toLowerCase());
       const names = [...sent.keys()].filter((name) => !IGNORED_HEADERS.has(name));
       expect(names.sort()).toEqual(recorded.filter((name) => !IGNORED_HEADERS.has(name)).sort());
-      expectTracked(model, config, env);
+      // A key replaced since is scrubbed as one the auth sent (`scrubCallCredentials`' `sent`).
+      if (each.afterBuild === undefined) expectTracked(model, config, env);
       // What structured output reads off the config, with no credential, is what the built model gives.
       expect(chatModelTarget(config, { env })).toEqual(structuredTarget(model));
     });
@@ -1355,6 +1458,7 @@ describe("environment values never reach the wire", () => {
     OPENAI_ORGANIZATION: "env-org-2",
     OPENAI_PROJECT_ID: "env-project",
     AZURE_OPENAI_AD_TOKEN: "env-ad-token",
+    AZURE_OPENAI_ENDPOINT: AZURE_ENDPOINT,
     OPENAI_API_VERSION: API_VERSION,
     ANTHROPIC_CUSTOM_HEADERS:
       "X-Env-Injected: from-env\nX-Api-Key: env-custom-x-api-key\nAuthorization: Bearer env-custom-anthropic-auth",
@@ -1402,8 +1506,8 @@ describe("environment values never reach the wire", () => {
     expectClean(headers);
   });
 
-  test("openai_callable_key_sends_only_its_value", async () => {
-    // A saved key is read per request.
+  test("openai_saved_key_sends_only_its_value", async () => {
+    // A saved key is read once, at build.
     const saved = { credentials: new ApiKeyCredentials("sk-explicit"), model: "gpt-5.5" };
     const headers = await sent({}, "openai_responses/plain", { saved });
     expect(headers.get("authorization")).toBe("Bearer sk-explicit");
@@ -1481,7 +1585,7 @@ describe("environment values never reach the wire", () => {
       () => null,
       (thrown: unknown) => thrown,
     );
-    expect(error).toBeInstanceOf(RangeError);
+    expect(error).toBeInstanceOf(ConnectionFault);
     expect((error as Error).message).toBe(missingKey("google", "GOOGLE_API_KEY", "GEMINI_API_KEY").message);
   });
 

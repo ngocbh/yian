@@ -333,10 +333,10 @@ function faultMessage(code: ConnectionFaultCode, connection: string, provider: s
  * It is a host fault, not a failure: the run stays resumable, and goes on once the host restores
  * the connection, or rebinds the run's name for it to another one. `connection` is the name the
  * run requested it by; `provider` the faulted start's provider, when known; `recordedId` the id
- * the run bound, if any; `currentId` the id the name has now, if any. The message names the
- * connection and both fixes, never a path or a secret. Throws `RangeError` if `code` is neither
- * code, or `connection` isn't a name a run can request (`checkRequestedName`), so a value pasted
- * by mistake never shows.
+ * the run bound, if any; `currentId` the id the name has now, if any. `message` defaults to one that
+ * names the connection and both fixes; like any given, it never holds a path or a secret. Throws
+ * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
+ * (`checkRequestedName`), so a value pasted by mistake never shows.
  */
 export class ConnectionFault extends AuthError {
   override name = "ConnectionFault";
@@ -352,6 +352,7 @@ export class ConnectionFault extends AuthError {
     provider?: string | null;
     recordedId?: string | null;
     currentId?: string | null;
+    message?: string;
   }) {
     const { code, connection, provider = null, recordedId = null, currentId = null } = fields;
     if (code !== "provider.connection_missing" && code !== "provider.connection_changed") {
@@ -359,7 +360,8 @@ export class ConnectionFault extends AuthError {
         "A connection fault's code is provider.connection_missing or provider.connection_changed",
       );
     }
-    super(faultMessage(code, checkRequestedName(connection), provider));
+    checkRequestedName(connection);
+    super(fields.message ?? faultMessage(code, connection, provider));
     this.code = code;
     this.connection = connection;
     this.provider = provider;

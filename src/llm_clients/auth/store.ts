@@ -846,10 +846,10 @@ function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
 }
 
 /**
- * Return where calls to a connection go, the same however its endpoint is written: the case of the scheme
+ * Return where calls of `provider` to `endpoint` go, the same however the endpoint is written: the case of the scheme
  * and host, the scheme's own port, slashes at the end and Azure's OpenAI suffix don't count.
  */
-function calledEndpoint({ provider, endpoint }: SavedConnection): string {
+export function calledEndpoint({ provider, endpoint }: Pick<SavedConnection, "provider" | "endpoint">): string {
   // As a call does: the route drops those from the endpoint as written, and only then is it parsed.
   const base = `${provider === "azure" ? azureResourceEndpoint(endpoint) : stripTrailingSlashes(endpoint)}/`;
   return URL.canParse(base) ? new URL(base).href : base;

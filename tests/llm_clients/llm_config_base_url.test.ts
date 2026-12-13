@@ -284,7 +284,7 @@ test.each(CLIENTS)("clients send the key to the endpoint variable's URL (%s)", a
 });
 
 test("endpoint variables yian doesn't read move no client", async () => {
-  for (const name of ["ANTHROPIC_API_URL", "GOOGLE_GEMINI_BASE_URL", "DEEPSEEK_BASE_URL"]) {
+  for (const name of ["ANTHROPIC_API_URL", "GOOGLE_VERTEX_BASE_URL", "DEEPSEEK_BASE_URL"]) {
     vars.set(name, "https://decoy.example.com");
   }
   for (const [provider, model, url] of [

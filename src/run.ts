@@ -110,6 +110,7 @@ import { credentialFieldError } from "./llm_clients/config.ts";
 import {
   type AgentConfig,
   blockProblem,
+  checkAzureResource,
   checkModelConfig,
   type Connections,
   type ConnectionSnapshot,
@@ -1666,20 +1667,24 @@ type CallTimeLlm = {
  * @param located The `llm_config` subject of each agent whose layers carry values
  *   (`valueConfigSubjects`), keyed by static agent path; its message names the subject, and the
  *   provider's block when the block is what is refused.
+ * @param env The environment whose credentials the run's own models send, else `null`: a host's models
+ *   send what they like.
  * @throws RangeError when a config would be rejected by its model call; the message names its agent
  *   path, or the authored site of a synthesized agent.
  */
 function checkEffectiveLlm(
   effectiveLlm: Readonly<Record<string, Readonly<AgentConfig>>>,
   labels: ReadonlyMap<string, string>,
-  located: ReadonlyMap<string, string> | null = null,
+  located: ReadonlyMap<string, string>,
+  env: Env | null,
 ): void {
   for (const [path, config] of Object.entries(effectiveLlm)) {
     try {
-      checkModelConfig(config);
+      const [validated, connection] = checkModelConfig(config);
+      if (env !== null) checkAzureResource(validated, connection, env);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      const subject = located?.get(path);
+      const subject = located.get(path);
       if (subject !== undefined) {
         throw new YianRangeError(blockProblem(subject, refusedBlock(config).slice(1), error.message), { cause: error });
       }
@@ -1831,7 +1836,8 @@ async function startRun(
       callTimeLlm = { selection: callTimeSelection(snapshot, known), agents: runLlm.callTime };
     }
     applyEffectiveLlmMap(privateFlow, effectiveLlm, callTimeLlm);
-    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow));
+    const ownEnv = (options.models ?? null) === null ? env : null;
+    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow), ownEnv);
 
     // Last before the log: a memory read now is each memory's recall for the whole run.
     memories = await RunMemories.open(memoryBound, {

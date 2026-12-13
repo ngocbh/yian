@@ -137,7 +137,7 @@ test.each([
 
 test("a run never resumes on another connection: one saved since for another endpoint, or an older yian's login", async () => {
   const login = { provider: "anthropic", key: "new-key", model: "claude-x" };
-  const changed = "The saved anthropic connection this run uses changed; start a new run";
+  const changed = "The saved anthropic connection this run uses changed; restore it to resume this run, or start a new run";
   /** Start a run, change what it finds on resume, and return how the resume failed. */
   const resumed = async (change: (at: { env: Env; auth: string; path: string }) => unknown) => {
     const at = fresh();

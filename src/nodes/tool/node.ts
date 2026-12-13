@@ -37,7 +37,7 @@ import {
 } from "../../tools/errors.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import { type MemoryGrant, visibleToolName } from "../../tools/grants.ts";
-import { McpSdkMissingError } from "../../tools/mcp.ts";
+import { McpSdkMissingError, notOfferedText } from "../../tools/mcp.ts";
 import { checkedToolModule, moduleScope, splitModuleRef, type ToolModuleRef } from "../../tools/modules.ts";
 import { type ToolRef, ToolSet } from "../../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
@@ -130,15 +130,26 @@ export function backoff(failure: number, error: unknown, random: () => number): 
 /** The `kind` of each step a TOOL records. */
 const STEP_KIND = "tool_attempt";
 
-/** The number, 1-based, of the attempt a start makes first, and how many attempts before it failed. */
-function attemptsOf({ steps }: NodeCaps): { attempt: number; failures: number } {
+/**
+ * The number, 1-based, of the attempt a start makes first, how many attempts before it failed, and
+ * whether a crash or a stop cut one of them off, so that it may have run.
+ */
+function attemptsOf({ steps }: NodeCaps): { attempt: number; failures: number; cutOff: boolean } {
   const events = (steps?.prior ?? []).map((step) => step["event"]);
   // The first attempt of each start is the node's start itself; only in-evaluation retries record a
   // `started` step.
-  return {
-    attempt: (steps?.starts ?? 1) + events.filter((event) => event === "started").length,
-    failures: events.filter((event) => event === "failed").length,
-  };
+  const attempt = (steps?.starts ?? 1) + events.filter((event) => event === "started").length;
+  const failures = events.filter((event) => event === "failed").length;
+  return { attempt, failures, cutOff: attempt - 1 > failures };
+}
+
+/**
+ * Return the error of a call `why` keeps from running again, when an earlier attempt was cut off:
+ * its text says the outcome is unknown, as the caller of a flow tool may read it.
+ */
+function cutOffError(why: string, options?: ErrorOptions): PermanentToolError {
+  const text = "the call was interrupted and its outcome is unknown; it can't run again";
+  return new PermanentToolError(`${text}: ${why}. Check its effect before retrying`, options);
 }
 
 /**
@@ -544,8 +555,9 @@ export class ToolNode extends Node {
    * @throws QuestionSpecError when an `ask`'s question list is invalid, before the handler runs.
    * @throws ToolCheckError when a pending call's arguments are over the run's event size limit.
    * @throws CompletedError when the host completed the held call with an error.
-   * @throws PermanentToolError when the call names a tool group the run stopped passing, or
-   *   ToolAttemptsFailed ending with it when an earlier attempt failed.
+   * @throws PermanentToolError when the call names a tool group the run stopped passing, or when its
+   *   server's tools no longer take a call an earlier attempt may have run; ToolAttemptsFailed
+   *   ending with it when an earlier attempt failed.
    * @throws ToolTimeoutError when an `ask` timed out and the declared output doesn't allow null.
    */
   override async forward(inputs: Record<string, unknown>, caps: NodeCaps): Promise<Output | Pending> {
@@ -569,47 +581,44 @@ export class ToolNode extends Node {
     return await this.callTool(inputs, caps, tools, callId, perStart === null ? null : group);
   }
 
-  /**
-   * Return the error a call of a tool group the run stopped passing fails with, never retried. Its
-   * text says the outcome is unknown when an earlier attempt was cut off, as that one may have run:
-   * the caller of a flow tool may read it.
-   */
+  /** Return the error a call of a tool group the run stopped passing fails with, never retried. */
   private absentError(group: string, caps: NodeCaps): Error {
     const history = (caps.steps?.prior ?? []) as readonly ValueRecord[];
-    const { attempt, failures } = attemptsOf(caps);
-    const cutOff = attempt - 1 > failures;
-    const error = new PermanentToolError(
-      cutOff
-        ? `the call was interrupted and its outcome is unknown; tool group ${reprText(group)} isn't passed to run it ` +
-            "again. Check its effect before retrying"
-        : `tool group ${reprText(group)} isn't available now`,
-    );
+    const { attempt, failures, cutOff } = attemptsOf(caps);
+    const what = `tool group ${reprText(group)}`;
+    const error = cutOff ? cutOffError(`${what} isn't passed`) : new PermanentToolError(`${what} isn't available now`);
     return failures === 0 ? error : attemptsFailed(this.toolId, history, attempt, error);
   }
 
   /**
-   * Return `tools` with the tools of the run's MCP server under `key` in this node's scope, opening
-   * it now unless the run's segment has: as the group `key`, or, for a call that names only the
-   * server, its tool of the server's name as a top-level tool.
+   * Return the tools of the run's MCP server under `key`, opening it now unless the run's segment has.
    *
    * @throws McpConnectError when the server doesn't start; the run's stop reason once it stops.
    * @throws CapabilityFault carrying the `McpSdkMissingError` when the MCP SDK isn't installed: the
    *   host's setup, which rejects the run.
-   * @throws ToolCheckError, never retried, for a call that names only the server when the server
-   *   doesn't offer a tool of its name.
    */
-  private async serverToolSet(tools: ToolSet, key: string): Promise<ToolSet> {
-    let listed: readonly FunctionTool[];
+  private async serverTools(tools: ToolSet, key: string): Promise<readonly FunctionTool[]> {
     try {
-      listed = (await tools.servers!.open(key, tools.signal)).tools;
+      return (await tools.servers!.open(key, tools.signal)).tools;
     } catch (error) {
       if (error instanceof McpSdkMissingError) throw new CapabilityFault(error);
       throw error;
     }
+  }
+
+  /**
+   * Return `tools` with `listed`, the tools of the MCP server under `key`, in this node's scope: as
+   * the group `key`, or, for a call that names only the server, its tool of the server's name as a
+   * top-level tool.
+   *
+   * @throws ToolCheckError for a call that names only the server when the server doesn't offer a
+   *   tool of its name.
+   */
+  private serverToolSet(tools: ToolSet, key: string, listed: readonly FunctionTool[]): ToolSet {
     if (this.toolRef.group !== null) return tools.withNodeScope({ groups: new Map([[key, listed]]), tools: [] });
     const own = listed.filter((tool) => tool.name === key);
     // Otherwise the bare name would reach another group's tool of that name.
-    if (own.length === 0) throw new ToolCheckError(`MCP server ${reprText(key)} doesn't offer the tool ${reprText(key)} now`);
+    if (own.length === 0) throw new ToolCheckError(notOfferedText(key, key));
     return tools.withNodeScope({ groups: new Map(), tools: own });
   }
 
@@ -846,7 +855,8 @@ export class ToolNode extends Node {
    * records the call and waits. The tool of `server`, an MCP server the run opens on first use,
    * opens it in each attempt until it starts, so `retries:` covers its start, even when an agent's
    * start in the segment found it failed; its arguments are checked once it has. Its errors name
-   * the server by its key, never its label.
+   * the server by its key, never its label. When that check refuses a call an earlier attempt may
+   * have run, the error says so (`cutOffError`).
    */
   private async callTool(
     inputs: Record<string, unknown>,
@@ -859,7 +869,7 @@ export class ToolNode extends Node {
     const random = caps.random ?? Math.random;
     const { signal, steps } = caps;
     const history: ValueRecord[] = steps === undefined ? [] : [...steps.prior];
-    let { attempt, failures } = attemptsOf(caps);
+    let { attempt, failures, cutOff } = attemptsOf(caps);
     const record = (step: ValueRecord): void => {
       history.push(step);
       steps?.record(step);
@@ -881,13 +891,13 @@ export class ToolNode extends Node {
     if (last?.event === "failed") await scheduler.sleep(Number(last.retry_in) * 1000, signal);
     let result: unknown;
     for (;;) {
-      // Set while the call is checked, whose failure is never retried.
+      // Set while the call is checked against the server's tools, whose failure is never retried.
       let checking = false;
       try {
         if (ready === null) {
-          const set = await this.serverToolSet(tools, server!);
+          const listed = await this.serverTools(tools, server!);
           checking = true;
-          ready = await checked(set);
+          ready = await checked(this.serverToolSet(tools, server!, listed));
           checking = false;
         }
         result = await ready.set.invoke(ready.call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
@@ -897,7 +907,8 @@ export class ToolNode extends Node {
         if (signal?.aborted || thrown instanceof CapabilityFault) throw thrown;
         // The server's errors name it by its label; the steps, the failure and the text a flow
         // tool's caller reads name it by its key.
-        const error = server === null ? thrown : tools.servers!.keyed(server, thrown);
+        const named = server === null ? thrown : tools.servers!.keyed(server, thrown);
+        const error = checking && cutOff ? cutOffError(errorStep(named).message, { cause: named }) : named;
         // A failed check of the call is never retried, as one yian runs on its arguments.
         const retryable = !checking && !isPermanentToolError(error) && !isToolCheckError(error);
         if (retryable) failures += 1;

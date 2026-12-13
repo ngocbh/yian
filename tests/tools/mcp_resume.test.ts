@@ -1010,30 +1010,101 @@ function startsOf(log: string, node: string): number {
   return readRunLog(log).filter(({ record }) => record instanceof NodeStartedRecord && record.nodeId === node).length;
 }
 
+/**
+ * Where a run of `toolChat` is cut before its call ends: as it starts, once its first attempt has
+ * failed, or as its second one starts. At `nowhere`, before the call starts, none has run.
+ */
+const CUTS: Readonly<Record<string, (record: RunRecord) => boolean>> = {
+  nowhere: () => false,
+  "its start": (record) => record instanceof NodeStartedRecord && record.nodeId === "call",
+  "a failed attempt": (record) => stepOf("tool_attempt")(record) && (record as NodeStepRecord).step["event"] === "failed",
+  "a retry": (record) => stepOf("tool_attempt")(record) && (record as NodeStepRecord).step["event"] === "started",
+};
+
+/**
+ * Run `toolChat(call, input)` with the servers `first` gives, cut it at `cut` and resume it with
+ * those `then` gives; return the failure's message.
+ */
+async function cutCall(
+  call: string,
+  input: string,
+  cut: string,
+  first: () => Record<string, McpServer>,
+  then: () => Record<string, McpServer>,
+): Promise<string> {
+  const log = join(dir, `${cut}.jsonl`);
+  const flow = await toolChat(call, input);
+  const passed: McpServer[] = [];
+  const pass = (servers: Record<string, McpServer>) => (passed.push(...Object.values(servers)), servers);
+  expect((await run(flow, {}, { log, tools: pass(first()) })).status).toBe("waiting");
+  await send(log, "m", userText("go"), { env: hostEnv(dir) });
+  if (cut !== "nowhere") {
+    const crash = new Crash("cut in the call");
+    const tools = pass(first());
+    expect(await rejected(withAppendHook(cutAfter(CUTS[cut]!, crash), () => resume(flow, { log, tools })))).toBe(crash);
+  }
+  const result = await resume(flow, { log, tools: pass(then()) });
+  expect([result.status, startsOf(log, "call")]).toEqual(["failed", cut === "nowhere" ? 1 : 2]);
+  for (const server of passed) await expectClosed(server);
+  return result.failure!.message;
+}
+
+/** The failure of a call a cut may have left running, which `why` keeps from running again. */
+const cutShort = (why: string) =>
+  `the call was interrupted and its outcome is unknown; it can't run again: ${why}. Check its effect before retrying`;
+
+// Each row: what changed, the call, what the resume passes, and why the call can't run again (or, where
+// none may have run, the whole text).
+for (const [what, then, why, text = why] of [
+  ["its server removed", () => ({}), "tool group 'fake' isn't passed", "tool group 'fake' isn't available now"],
+  [
+    "its tool dropped by the server's filter",
+    () => ({ fake: mcpServer({ ...stdioOptions("--only", "fail,add"), tools: { deny: ["fail"] }, label: "SECRET-LABEL" }) }),
+    "`fake` has no tool `fail`; it has add",
+  ],
+  [
+    "its server replaced by one without the tool",
+    () => ({ fake: mcpServer({ ...namedOptions("other"), label: "SECRET-LABEL" }) }),
+    "`fake` has no tool `fail`; it has other",
+  ],
+  [
+    "its tool's arguments changed",
+    () => ({ fake: mcpServer({ ...namedOptions("fail"), label: "SECRET-LABEL" }) }),
+    "tool 'fail' received unsupported argument(s) [\"message\"]; allowed: []",
+  ],
+] as [string, () => Record<string, McpServer>, string, string?][]) {
+  test(
+    `a TOOL node's call a crash cut, ${what} since, fails with its outcome unknown, also after a failed attempt; one known to have ended isn't`,
+    async () => {
+      const texts: Record<string, string> = {};
+      for (const cut of Object.keys(CUTS)) {
+        texts[cut] = await cutCall("{fake: fail}", "message: it failed", cut, () => ({ fake: fake()[0] }), then);
+      }
+      const known = what === "its server removed" ? "PermanentToolError" : "RangeError";
+      const failed = "attempt 1: McpToolError: it failed";
+      expect(texts).toEqual({
+        nowhere: text,
+        "its start": cutShort(why),
+        "a failed attempt": `tool 'fake_fail' failed after 2 attempts: ${failed}; attempt 2: ${known}: ${text}`,
+        "a retry": `tool 'fake_fail' failed after 3 attempts: ${failed}; attempt 2: unfinished; attempt 3: PermanentToolError: ${cutShort(why)}`,
+      });
+      expect(JSON.stringify(texts)).not.toContain("SECRET-LABEL");
+    },
+    SLOW,
+  );
+}
+
 test(
-  "a TOOL node's call a crash cut, its server then removed, fails with its outcome unknown, never that it isn't available; one whose last attempt failed is known",
+  "a bare call a crash cut, its server then without the tool of its name, fails with its outcome unknown",
   async () => {
-    const flow = await toolChat("{fake: fail}", "message: it failed");
     const texts: string[] = [];
-    for (const cut of ["node_started", "tool_attempt"]) {
-      const log = join(dir, `${cut}.jsonl`);
-      const [server] = fake();
-      expect((await run(flow, {}, { log, tools: { fake: server } })).status).toBe("waiting");
-      await send(log, "m", userText("go"), { env: hostEnv(dir) });
-      const crash = new Crash("cut in the call");
-      const at = (record: RunRecord) =>
-        cut === "tool_attempt" ? stepOf(cut)(record) : record instanceof NodeStartedRecord && record.nodeId === "call";
-      const [again] = fake();
-      expect(await rejected(withAppendHook(cutAfter(at, crash), () => resume(flow, { log, tools: { fake: again } })))).toBe(crash);
-      const result = await resume(flow, { log, tools: {} });
-      expect(result.status).toBe("failed");
-      texts.push(result.failure!.message);
+    for (const cut of ["nowhere", "its start"]) {
+      const first = () => ({ fake: mcpServer({ ...namedOptions("fake"), label: "SECRET-LABEL" }) });
+      const then = () => ({ fake: mcpServer({ ...namedOptions("fake"), label: "SECRET-LABEL", tools: { deny: ["fake"] } }) });
+      texts.push(await cutCall("fake", "", cut, first, then));
     }
-    expect(texts).toEqual([
-      "the call was interrupted and its outcome is unknown; tool group 'fake' isn't passed to run it again. Check its effect before retrying",
-      "tool 'fake_fail' failed after 2 attempts: attempt 1: McpToolError: it failed; " +
-        "attempt 2: PermanentToolError: tool group 'fake' isn't available now",
-    ]);
+    const why = "MCP server 'fake' doesn't offer the tool 'fake' now";
+    expect(texts).toEqual([why, cutShort(why)]);
   },
   SLOW,
 );

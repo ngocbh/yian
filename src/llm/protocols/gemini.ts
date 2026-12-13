@@ -42,6 +42,7 @@ import {
   MediaPart,
   type Message,
   NamedTool,
+  type OnReplayDegraded,
   type Part,
   ReasoningPart,
   readReplayRecord,
@@ -60,6 +61,7 @@ import {
   callId,
   checkMedia,
   eventData,
+  holdReasoning,
   httpCodeKind,
   notIntMessage,
   tokenCount,
@@ -122,8 +124,8 @@ export interface GeminiOptions {
   account?: string | null;
   /** The provider block, merged into every body after yian's fields; copied. */
   block?: JsonObject | null;
-  /** Called once per assistant message holding a signature record that can't be used. */
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  /** Called once per assistant message holding a signature record that can't be used, and for a request with reasoning. */
+  onReplayDegraded?: OnReplayDegraded;
 }
 
 /** The Gemini `generateContent` wire protocol for one model. */
@@ -139,7 +141,7 @@ export class Gemini implements SseProtocol {
   // Copied so later changes to the caller's block cannot change future bodies.
   readonly #block: JsonObject | null;
   readonly #key: ReplayKey;
-  readonly #onReplayDegraded: ((reason: ReplayDegradedReason) => void) | null;
+  readonly #onReplayDegraded: OnReplayDegraded | null;
   // The warning is shown once, not on every call.
   #emptyUserWarned = false;
 
@@ -179,7 +181,8 @@ export class Gemini implements SseProtocol {
    * A text or call part's replay record puts its `thoughtSignature` on its part (an empty text
    * part is sent only with one). When any of a message's records can't be used, none of its
    * signatures is sent and `onReplayDegraded` is called once with the first reason in part order;
-   * an exception it throws propagates. A message's first call that goes out unsigned gets
+   * it is also called once, with `unsupported`, for a request that holds reasoning. An exception it
+   * throws propagates. A message's first call that goes out unsigned gets
    * `thoughtSignature: "skip_thought_signature_validator"` when the message is not this model's
    * own reply (its message record doesn't read back for this protocol, provider, model and
    * account) or its records couldn't be used; this model's own reply otherwise goes as received.
@@ -379,7 +382,7 @@ export class Gemini implements SseProtocol {
     // model turn's calls in the content right after it, so a message that adds no content
     // (a system message, a skipped user or assistant message) must not split them.
     let results: JsonValue[] | null = null;
-    for (const message of messages) {
+    for (const [place, message] of messages.entries()) {
       if (message.role === "tool") {
         const parts = message.parts.map(functionResponse);
         if (results !== null) {
@@ -392,7 +395,7 @@ export class Gemini implements SseProtocol {
         system.push(...inputParts(message));
       } else {
         const user = message.role === "user";
-        const parts = user ? inputParts(message) : this.#modelParts(message);
+        const parts = user ? inputParts(message) : this.#modelParts(message, place);
         if (parts.length > 0) {
           contents.push({ role: user ? "user" : "model", parts });
           results = null;
@@ -401,6 +404,7 @@ export class Gemini implements SseProtocol {
         }
       }
     }
+    if (holdReasoning(messages)) this.#onReplayDegraded?.("unsupported", null);
     return [system, contents];
   }
 
@@ -414,8 +418,8 @@ export class Gemini implements SseProtocol {
    *
    * @throws {TypeError} If the message holds a tool result.
    */
-  #modelParts(message: Message): JsonObject[] {
-    const [signatures, degraded] = this.#signatures(message);
+  #modelParts(message: Message, place: number): JsonObject[] {
+    const [signatures, degraded] = this.#signatures(message, place);
     const parts: JsonObject[] = [];
     let firstCall: JsonObject | null = null;
     for (const [index, part] of message.parts.entries()) {
@@ -458,7 +462,7 @@ export class Gemini implements SseProtocol {
    *   whether they were left out.
    * @throws {TypeError} If the message holds a tool result.
    */
-  #signatures(message: Message): [(string | null)[], boolean] {
+  #signatures(message: Message, place: number): [(string | null)[], boolean] {
     const signatures: (string | null)[] = [];
     let reason: ReplayDegradedReason | null = null;
     for (const part of message.parts) {
@@ -473,7 +477,7 @@ export class Gemini implements SseProtocol {
       signatures.push(read.ok ? read.signature : null);
     }
     if (reason === null) return [signatures, false];
-    this.#onReplayDegraded?.(reason);
+    this.#onReplayDegraded?.(reason, place);
     return [message.parts.map(() => null), true];
   }
 

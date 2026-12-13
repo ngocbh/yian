@@ -45,6 +45,7 @@ import {
   MediaPart,
   Message,
   NamedTool,
+  type OnReplayDegraded,
   type OutputFormat,
   type Part,
   ReasoningPart,
@@ -64,6 +65,7 @@ import {
   callId,
   checkMedia,
   eventData,
+  holdReasoning,
   httpCodeKind,
   notIntMessage,
   OPENAI_STREAM_ERROR_KINDS,
@@ -184,11 +186,11 @@ export interface OpenAIChatOptions {
   /** The provider block, merged into every body after yian's fields; copied. */
   block?: JsonObject | null;
   /**
-   * Called once per assistant message, on a route that echoes reasoning, holding a reasoning
-   * record that can't be used. The message is still sent, with `reasoning_content: ""` when the
-   * request sends tools and nothing else is echoed.
+   * Called once per assistant message, on a route that echoes reasoning, holding reasoning that
+   * can't be echoed. The message is still sent, with `reasoning_content: ""` when the request sends
+   * tools and nothing else is echoed. On any other route, called once for all with `unsupported`.
    */
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  onReplayDegraded?: OnReplayDegraded;
 }
 
 /** The Chat Completions wire protocol for one model. */
@@ -206,7 +208,7 @@ export class OpenAIChat implements SseProtocol {
   // Copied so later changes to the caller's block cannot change future bodies.
   readonly #block: JsonObject | null;
   readonly #key: ReplayKey;
-  readonly #onReplayDegraded: ((reason: ReplayDegradedReason) => void) | null;
+  readonly #onReplayDegraded: OnReplayDegraded | null;
 
   constructor(options: OpenAIChatOptions) {
     this.model = options.model;
@@ -227,11 +229,12 @@ export class OpenAIChat implements SseProtocol {
    * A user message's author goes as the author wrapper folded into its first and last texts; the
    * author tag is escaped in user and tool text.
    *
-   * On a route that echoes reasoning, an assistant message holding a reasoning record that
-   * can't be used is sent without that reasoning, and `onReplayDegraded` is called once for it;
-   * a throw from the callback propagates. When such a request sends tools, an assistant message
-   * with no reasoning to echo is sent with `reasoning_content: ""` (tools added only by the
-   * provider block don't count).
+   * On a route that echoes reasoning, an assistant message holding reasoning whose record can't be
+   * used is sent without that reasoning, and `onReplayDegraded` is called once for it; on any other,
+   * no reasoning is sent, and it is called once with `unsupported` when the request holds some. A throw
+   * from the callback propagates. When a request on a route that echoes sends tools, an assistant message
+   * with no reasoning to echo is sent with `reasoning_content: ""` (tools added only by the provider
+   * block don't count).
    *
    * @throws {TypeError} If a message holds a media part this route can't send (outside a user
    *   message, not inline, or not a JPEG, PNG, GIF or WebP image) or a part its role cannot carry.
@@ -464,12 +467,14 @@ export class OpenAIChat implements SseProtocol {
     const rendered: JsonObject[] = [];
     // Folded inline, so a one-text message still goes as a string.
     const shown = request.messages.map((message) => withAuthorWrapper(message, { inline: true }));
+    // Joining keeps each assistant message, so each one's place in the request is the next of these.
+    const places = shown.flatMap((message, place) => (message.role === "assistant" ? [place] : []));
     for (const message of this.options.joinUserMessages ? joinUserMessages(shown) : shown) {
       if (message.role === "system" || message.role === "user") {
         const item = inputMessage(message);
         if (item !== null) rendered.push(item);
       } else if (message.role === "assistant") {
-        rendered.push(this.#assistant(message, requireReasoning));
+        rendered.push(this.#assistant(message, places.shift()!, requireReasoning));
       } else {
         for (const part of message.parts) {
           if (!(part instanceof ToolResultPart)) throw new YianTypeError(wrongPart(PROTOCOL, part, message.role));
@@ -478,6 +483,7 @@ export class OpenAIChat implements SseProtocol {
         }
       }
     }
+    if (!this.options.echoReasoningContent && holdReasoning(request.messages)) this.#onReplayDegraded?.("unsupported", null);
     return rendered;
   }
 
@@ -489,12 +495,14 @@ export class OpenAIChat implements SseProtocol {
    * `requireReasoning`, a message with no reasoning to echo sends `reasoning_content: ""`, never
    * reasoning another route wrote.
    */
-  #assistant(message: Message, requireReasoning: boolean): JsonObject {
+  #assistant(message: Message, place: number, requireReasoning: boolean): JsonObject {
     const texts: string[] = [];
     const validCalls: JsonObject[] = [];
     const invalidCalls: JsonObject[] = [];
     const reasoning: string[] = [];
     let reason: ReplayDegradedReason | null = null;
+    // Set by reasoning with no record at fault: no payload, or a record of another field's text.
+    let unusable = false;
     for (const part of message.parts) {
       if (part instanceof ToolResultPart) throw new YianTypeError(wrongPart(PROTOCOL, part, message.role));
       if (part instanceof TextPart) {
@@ -506,15 +514,16 @@ export class OpenAIChat implements SseProtocol {
           // The constructor guarantees raw text when the arguments did not parse.
           invalidCalls.push(toolCall(part, part.rawArguments!));
         }
-      } else if (part instanceof ReasoningPart && this.options.echoReasoningContent && part.providerPayload !== null) {
+      } else if (part instanceof ReasoningPart && this.options.echoReasoningContent) {
         // Records are read part by part, not for the whole message: the Chat API pairs nothing
         // by id, so only the reasoning text depends on its record.
-        const read = readField(part.providerPayload, this.#key);
-        if (!read.ok) reason ??= read.reason;
-        else if (read.field === ECHOED_FIELD) reasoning.push(part.text);
+        const read = part.providerPayload === null ? null : readField(part.providerPayload, this.#key);
+        if (read !== null && !read.ok) reason ??= read.reason;
+        else if (read?.field === ECHOED_FIELD) reasoning.push(part.text);
+        else unusable = true;
       }
     }
-    if (reason !== null) this.#onReplayDegraded?.(reason);
+    if (reason !== null || unusable) this.#onReplayDegraded?.(reason ?? "unusable", place);
     const calls = [...validCalls, ...invalidCalls];
     const content = texts.join("\n");
     const rendered: JsonObject = { role: "assistant", content: content === "" && calls.length > 0 ? null : content };

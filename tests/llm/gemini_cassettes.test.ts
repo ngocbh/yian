@@ -16,11 +16,11 @@ import { collect } from "../../src/llm/events.ts";
 import { callWithRetries, type RetryInfo, RouteModel } from "../../src/llm/executor.ts";
 import { iterSse } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   NamedTool,
   type Part,
   ReasoningPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -164,7 +164,7 @@ interface Scenario {
   /** The `onRetry` calls: the error kind, the partial message's text (`null` for no partial), the wait. */
   retried?: { kind: ErrorKind; partial: string | null; retryIn: number }[];
   /** The `onReplayDegraded` calls. */
-  degraded?: ReplayDegradedReason[];
+  degraded?: LeftOutReason[];
 }
 
 const call = (id: string, name: string, args: JsonObject | null, rawArguments: string | null = null): Call => ({
@@ -513,7 +513,7 @@ async function runScenario(name: string, scenario: Scenario): Promise<void> {
   const cassette = loadCassette(join(DIR, `${name}.json`));
   const replay = new CassetteReplay(cassette);
   const modelName = scenario.model ?? FLASH;
-  const degraded: ReplayDegradedReason[] = [];
+  const degraded: LeftOutReason[] = [];
   const protocol = new Gemini({
     model: modelName,
     provider: PROVIDER,

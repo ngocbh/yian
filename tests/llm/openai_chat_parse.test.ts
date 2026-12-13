@@ -22,12 +22,12 @@ import {
 } from "../../src/llm/events.ts";
 import { SSEEvent } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   type Part,
   ReasoningPart,
   readReplayRecord,
   RefusalPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -1409,7 +1409,7 @@ describe("round trips", () => {
       [chunk({ reasoning_content: "Think" }), chunk({ reasoning_content: "ing.", content: "6" }), STOP],
       deepseek(),
     );
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     const protocol = new OpenAIChat({
       model: "deepseek-v4-pro",
       provider: "deepseek",

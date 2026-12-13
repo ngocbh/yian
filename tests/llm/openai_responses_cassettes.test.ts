@@ -16,9 +16,9 @@ import { collect } from "../../src/llm/events.ts";
 import { callWithRetries, type RetryInfo, RouteModel } from "../../src/llm/executor.ts";
 import { iterSse } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   NamedTool,
-  type ReplayDegradedReason,
   Request,
   type Response,
   TextPart,
@@ -139,7 +139,7 @@ interface Scenario {
   /** The `onRetry` calls: the error kind and the partial message's text (`null` for no partial). */
   retried?: { kind: ErrorKind; partial: string | null }[];
   /** The `onReplayDegraded` calls. */
-  degraded?: ReplayDegradedReason[];
+  degraded?: LeftOutReason[];
 }
 
 const hello = (responseId: string, parts = ["text"]): Reply => ({ text: "Hello there.", parts, responseId });
@@ -381,7 +381,7 @@ describe("OpenAI Responses cassettes", () => {
       const cassette = loadCassette(join(DIR, `${name}.json`));
       const replay = new CassetteReplay(cassette);
       const route = scenario.route ?? bearer("openai", "https://api.openai.com/v1");
-      const degraded: ReplayDegradedReason[] = [];
+      const degraded: LeftOutReason[] = [];
       const protocol = new OpenAIResponses({
         model: scenario.model ?? "gpt-5.5",
         provider: route.provider,

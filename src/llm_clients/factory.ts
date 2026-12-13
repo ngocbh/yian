@@ -25,7 +25,7 @@ import { modelProfile } from "../llm/capabilities.ts";
 import { type Embed, type Embedder, type EmbeddingModel, openaiEmbeddings } from "../llm/embeddings.ts";
 import type { ChatModel, StructuredOutput } from "../llm/events.ts";
 import { RouteModel, type WireProtocol } from "../llm/executor.ts";
-import type { ReplayDegradedReason } from "../llm/messages.ts";
+import type { OnReplayDegraded } from "../llm/messages.ts";
 import { AnthropicMessages, PROTOCOL as ANTHROPIC_MESSAGES } from "../llm/protocols/anthropic_messages.ts";
 import { Gemini, PROTOCOL as GEMINI } from "../llm/protocols/gemini.ts";
 import { OllamaChat, PROTOCOL as OLLAMA_CHAT } from "../llm/protocols/ollama_chat.ts";
@@ -119,7 +119,7 @@ interface Wiring {
   env: Env;
   send: Send | undefined;
   scheduler: Scheduler | undefined;
-  onReplayDegraded: ((reason: ReplayDegradedReason) => void) | undefined;
+  onReplayDegraded: OnReplayDegraded | undefined;
   structuredOutput: StructuredOutput;
 }
 
@@ -425,7 +425,7 @@ export async function chatModelFromConfig(
     send?: Send;
     scheduler?: Scheduler;
     signal?: AbortSignal;
-    onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+    onReplayDegraded?: OnReplayDegraded;
     onWarning?: (message: string) => void;
   } = {},
 ): Promise<RouteModel> {
@@ -608,15 +608,15 @@ export interface ModelAccess {
   readonly connections?: ConnectionStore | false;
   /**
    * Build the chat model `config` (a record of host values) selects for node `nodeId`; `signal`
-   * aborts any credential read the build makes, and the model calls `onReplayDegraded` with the
-   * reason each time it leaves out replay state it can't send back.
+   * aborts any credential read the build makes, and the model calls `onReplayDegraded` for each
+   * message of a request it sends without its reasoning or other replay state.
    */
   createModel(
     config: Readonly<Record<string, unknown>>,
     options: {
       nodeId: string;
       signal: AbortSignal;
-      onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+      onReplayDegraded?: OnReplayDegraded;
     },
   ): ChatModel | Promise<ChatModel>;
   /**

@@ -267,6 +267,8 @@ thinking that comes after a gap, so leave it out in one of these two ways, and d
 - From the oldest replies, as many as you like, at any time.
 - From a single reply, before the model writes the next one.
 
+[`agentCall`](/embedding/#inspect-runs) shows which thinking a call went without, and why.
+
 ## Structured output
 
 An `output:` of `!str` or `!Optional(str)` keeps the reply as free text. Any other type, such as

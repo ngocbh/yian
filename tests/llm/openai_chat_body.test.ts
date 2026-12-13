@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 
 import { authoredText, encodeBody } from "../../src/llm/body.ts";
 import {
+  type LeftOutReason,
   MediaPart,
   Message,
   NamedTool,
@@ -14,7 +15,6 @@ import {
   type Part,
   ReasoningPart,
   RefusalPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -66,7 +66,7 @@ interface BodyOptions {
   model?: string;
   provider?: string;
   options?: ChatOptions;
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  onReplayDegraded?: (reason: LeftOutReason) => void;
   block?: JsonObject | null;
   tools?: ToolSpec[];
   toolChoice?: ToolChoice;
@@ -837,8 +837,8 @@ function thought(text: string, payload: JsonObject | null = record({ field: "rea
 }
 
 /** Render `messages` on the DeepSeek route and return them and the reasons passed to `onReplayDegraded`. */
-function echoed(messages: Message[], options: BodyOptions = {}): [JsonValue, ReplayDegradedReason[]] {
-  const reasons: ReplayDegradedReason[] = [];
+function echoed(messages: Message[], options: BodyOptions = {}): [JsonValue, LeftOutReason[]] {
+  const reasons: LeftOutReason[] = [];
   const rendered = sent(messages, { ...DEEPSEEK, ...options, onReplayDegraded: (reason) => reasons.push(reason) });
   return [rendered, reasons];
 }
@@ -876,21 +876,21 @@ describe("reasoning echo", () => {
     expect((rendered as JsonObject[])[0]).toEqual({ role: "assistant", content: "Hi.", reasoning_content: "" });
   });
 
-  test("a record from another wire field is left out silently", () => {
+  test("a record from another wire field is left out, as unusable", () => {
     const parts = [thought("Other.", record({ field: "reasoning" })), new TextPart("Hi.")];
-    expect(echoed([assistant(...parts)])).toEqual([[{ role: "assistant", content: "Hi." }], []]);
+    expect(echoed([assistant(...parts)])).toEqual([[{ role: "assistant", content: "Hi." }], ["unusable"]]);
   });
 
   test("a usable record beside one from another field still echoes", () => {
     const parts = [thought("Other.", record({ field: "reasoning" })), thought("Kept."), new TextPart("Hi.")];
     expect(echoed([assistant(...parts)])).toEqual([
       [{ role: "assistant", content: "Hi.", reasoning_content: "Kept." }],
-      [],
+      ["unusable"],
     ]);
   });
 
   const field = { field: "reasoning_content" };
-  const unusable: [string, JsonObject, ReplayDegradedReason][] = [
+  const unusable: [string, JsonObject, LeftOutReason][] = [
     ["another provider", record(field, { ...KEY, provider: "openrouter" }), "other_provider"],
     ["another model", record(field, { ...KEY, model: "deepseek-chat" }), "other_model"],
     ["another protocol", record(field, { ...KEY, protocol: "openai_responses" }), "other_protocol"],
@@ -929,10 +929,10 @@ describe("reasoning echo", () => {
     expect(reasons).toEqual(["malformed"]);
   });
 
-  test("a reasoning part without a payload is left out with no signal", () => {
+  test("a reasoning part without a payload is left out, as unusable", () => {
     expect(echoed([assistant(thought("Bare.", null), new TextPart("Hi."))])).toEqual([
       [{ role: "assistant", content: "Hi." }],
-      [],
+      ["unusable"],
     ]);
   });
 
@@ -949,11 +949,11 @@ describe("reasoning echo", () => {
     expect(() => bodyOf([user("Hi."), turn], { ...DEEPSEEK, onReplayDegraded })).toThrow("stop");
   });
 
-  test("an echo-off route with a DeepSeek record sends nothing and signals nothing", () => {
-    const reasons: ReplayDegradedReason[] = [];
+  test("an echo-off route with a DeepSeek record sends none, as unsupported", () => {
+    const reasons: LeftOutReason[] = [];
     const turn = assistant(thought("A."), new TextPart("Hi."));
     const rendered = sent([turn], { onReplayDegraded: (reason) => reasons.push(reason) });
-    expect([rendered, reasons]).toEqual([[{ role: "assistant", content: "Hi." }], []]);
+    expect([rendered, reasons]).toEqual([[{ role: "assistant", content: "Hi." }], ["unsupported"]]);
   });
 });
 
@@ -969,10 +969,10 @@ describe("reasoning echo on a request with tools", () => {
   });
 
   // Each turn has no reasoning DeepSeek can take back: it gets `""` with tools, nothing without.
-  const empty: [string, Message, ReplayDegradedReason[]][] = [
+  const empty: [string, Message, LeftOutReason[]][] = [
     ["a turn with no reasoning part (another provider's, or deepseek-chat's)", callTurn(), []],
-    ["a turn whose reasoning part has no payload", callTurn(thought("Bare.", null)), []],
-    ["a turn whose record is from another wire field", callTurn(thought("Other.", record({ field: "reasoning" }))), []],
+    ["a turn whose reasoning part has no payload", callTurn(thought("Bare.", null)), ["unusable"]],
+    ["a turn whose record is from another wire field", callTurn(thought("Other.", record({ field: "reasoning" }))), ["unusable"]],
     [
       "a turn whose record is from another model",
       callTurn(thought("Other model.", record(field, { ...KEY, model: "deepseek-v4-pro" }))),

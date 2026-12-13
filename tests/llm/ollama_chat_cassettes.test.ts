@@ -16,10 +16,10 @@ import { collect } from "../../src/llm/events.ts";
 import { callWithRetries, type RetryInfo, RouteModel } from "../../src/llm/executor.ts";
 import { iterNdjson } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   type Part,
   ReasoningPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -145,7 +145,7 @@ interface Scenario {
    */
   retried?: { kind: ErrorKind; message: string; partial: string | null; retryIn: number }[];
   /** The `onReplayDegraded` calls. */
-  degraded?: ReplayDegradedReason[];
+  degraded?: LeftOutReason[];
 }
 
 const call = (id: string, value: bigint): Call => ({
@@ -456,7 +456,7 @@ function expectReply(response: Response, reply: Reply, key: ReplayKey): void {
 async function runScenario(name: string, scenario: Scenario): Promise<void> {
   const cassette = loadCassette(join(DIR, `${name}.json`));
   const replay = new CassetteReplay(cassette);
-  const degraded: ReplayDegradedReason[] = [];
+  const degraded: LeftOutReason[] = [];
   const protocol = new OllamaChat({
     model: QWEN,
     provider: PROVIDER,

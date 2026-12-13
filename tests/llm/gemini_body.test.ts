@@ -9,6 +9,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 
 import { encodeBody } from "../../src/llm/body.ts";
 import {
+  type LeftOutReason,
   MediaPart,
   Message,
   NamedTool,
@@ -16,7 +17,6 @@ import {
   type Part,
   ReasoningPart,
   RefusalPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   Request,
   replayRecord,
@@ -81,7 +81,7 @@ interface BodyOptions {
   model?: string;
   account?: string | null;
   block?: JsonObject | null;
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  onReplayDegraded?: (reason: LeftOutReason) => void;
   tools?: ToolSpec[];
   toolChoice?: ToolChoice;
   parallelToolCalls?: boolean | null;
@@ -891,14 +891,14 @@ function recorded(key: ReplayKey, ...parts: Part[]): Message {
 }
 
 /** Build a body from `messages`; return its contents and the reasons passed to `onReplayDegraded`. */
-function sendWithReasons(messages: Message[], options: BodyOptions = {}): [JsonObject[], ReplayDegradedReason[]] {
-  const reasons: ReplayDegradedReason[] = [];
+function sendWithReasons(messages: Message[], options: BodyOptions = {}): [JsonObject[], LeftOutReason[]] {
+  const reasons: LeftOutReason[] = [];
   const body = bodyOf(messages, { ...options, onReplayDegraded: (reason) => reasons.push(reason) });
   return [body["contents"] as JsonObject[], reasons];
 }
 
 /** Send `assistant` after a user turn; return its model parts (`null` when skipped) and the reasons. */
-function modelParts(assistant: Message, options: BodyOptions = {}): [JsonValue, ReplayDegradedReason[]] {
+function modelParts(assistant: Message, options: BodyOptions = {}): [JsonValue, LeftOutReason[]] {
   const [sent, reasons] = sendWithReasons([user("Hi."), assistant], options);
   return [sent.length > 1 ? sent[1]!["parts"]! : null, reasons];
 }
@@ -924,18 +924,18 @@ describe("thought signatures sent back", () => {
     expect(modelParts(own(...parts))).toEqual([[{ text: "Hello." }], ["other_model"]]);
   });
 
-  test("a thought with an envelope-only record isn't sent and signals nothing", () => {
+  test("a thought with an envelope-only record isn't sent", () => {
     const parts = [new ReasoningPart("Thinking.", record({})), text("Hello.")];
-    expect(modelParts(own(...parts))).toEqual([[{ text: "Hello." }], []]);
+    expect(modelParts(own(...parts))).toEqual([[{ text: "Hello." }], ["unsupported"]]);
   });
 
     test("a signed reasoning part is not sent", () => {
     const parts = [new ReasoningPart("Thinking.", record({ thought_signature: SIG })), text("Hello.")];
-    expect(modelParts(own(...parts))).toEqual([[{ text: "Hello." }], []]);
+    expect(modelParts(own(...parts))).toEqual([[{ text: "Hello." }], ["unsupported"]]);
   });
 
   test("a tool result is refused before an unusable record is signalled", () => {
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     refuses(
       () =>
         bodyOf([own(signedText("A.", SIG, { ...KEY, model: PRO }), result("call_1", "6"))], {
@@ -949,7 +949,7 @@ describe("thought signatures sent back", () => {
   const signed = record({ thought_signature: SIG });
   const signedFor = (change: Partial<ReplayKey>) => record({ thought_signature: SIG }, { ...KEY, ...change });
   const anthropic = { protocol: "anthropic_messages", provider: "anthropic", model: "claude-sonnet-4-5" };
-  const unusable: [string, JsonObject, ReplayDegradedReason, string | null][] = [
+  const unusable: [string, JsonObject, LeftOutReason, string | null][] = [
     ["an anthropic_messages record", record({ signature: SIG }, anthropic), "other_protocol", null],
     ["another provider", signedFor({ provider: "vertex" }), "other_provider", null],
     ["another model", signedFor({ model: PRO }), "other_model", null],
@@ -1032,9 +1032,9 @@ describe("thought signatures sent back", () => {
     ]);
   });
 
-  test("a reasoning part with a foreign record signals nothing", () => {
+  test("a reasoning part's own record is never read", () => {
     const thinking = new ReasoningPart("Thinking.", record({ thought_signature: SIG }, { ...KEY, model: PRO }));
-    expect(modelParts(own(thinking, signedText("A.", SIG2)))).toEqual([[{ text: "A.", thoughtSignature: SIG2 }], []]);
+    expect(modelParts(own(thinking, signedText("A.", SIG2)))).toEqual([[{ text: "A.", thoughtSignature: SIG2 }], ["unsupported"]]);
   });
 });
 

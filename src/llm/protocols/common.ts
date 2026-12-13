@@ -4,7 +4,7 @@ import { YianTypeError } from "../../typesys/errors.ts";
 import { JSONDecodeError, type JsonValue } from "../../typesys/json.ts";
 import { encodeBody } from "../body.ts";
 import { type ErrorKind, kindForStatus, parseReceivedJson, ProviderError, receivedBound } from "../errors.ts";
-import { MediaPart, type Message, MessageFormatError, type Part, Usage } from "../messages.ts";
+import { MediaPart, type Message, MessageFormatError, type Part, ReasoningPart, Usage } from "../messages.ts";
 
 const BAD_REQUEST_CODES = [
   "invalid_prompt",
@@ -54,6 +54,11 @@ export function eventData(data: string, provider: string): JsonValue {
 /** Return the error message for a usage count that is not an int. */
 export function notIntMessage(provider: string): string {
   return `${provider} response usage has a count that is not an int`;
+}
+
+/** Return whether any of `messages` holds reasoning. */
+export function holdReasoning(messages: readonly Message[]): boolean {
+  return messages.some((message) => message.parts.some((part) => part instanceof ReasoningPart));
 }
 
 /**

@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { NoAuth } from "../../src/llm/auth.ts";
 import { RouteModel } from "../../src/llm/executor.ts";
-import type { ReplayDegradedReason } from "../../src/llm/messages.ts";
+import type { OnReplayDegraded } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { Route } from "../../src/llm/route.ts";
 import type { Send } from "../../src/platform.ts";
@@ -158,7 +158,7 @@ export class PreservedThinkingApi {
   }
 
   /** A model on this API: `name`, with `block` as its `anthropic` block. */
-  model(name = "claude-opus-5-5", options: { block?: JsonObject; onReplayDegraded?: (reason: ReplayDegradedReason) => void } = {}) {
+  model(name = "claude-opus-5-5", options: { block?: JsonObject; onReplayDegraded?: OnReplayDegraded } = {}) {
     return new RouteModel({
       route: new Route({ provider: "anthropic", baseUrl: "https://api.example", path: "v1/messages", auth: new NoAuth() }),
       protocol: new AnthropicMessages({ model: name, provider: "anthropic", ...options }),

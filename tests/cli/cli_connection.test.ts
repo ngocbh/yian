@@ -4613,6 +4613,19 @@ describe("a command a message offers works as printed, and puts right what the m
     ]);
   });
 
+  test("another key under the same name, and an empty store", async () => {
+    const { vars, store, call, follow } = offering();
+    const add = ["add", "work", "--provider", "anthropic", "--model", "m1"];
+    await call(...add);
+    vars["ANTHROPIC_API_KEY"] = "private-other";
+    const { out } = await call(...add);
+    expect(out).toContain("if it is another account's, run `yian connection remove work`, then sign in again");
+    await follow(out);
+    expect(store.read().connections).toEqual([]);
+    await follow((await call("list")).out, { NAME: "anthropic" });
+    expect(store.get("anthropic")).not.toBeNull();
+  });
+
   test("a credential in a config, or given by a host", async () => {
     const { store, follow } = offering();
     const fill = { NAME: "openai", ID: "acme", "HEADER=VARIABLE": "X-Team=TEAM" };

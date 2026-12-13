@@ -48,6 +48,7 @@ import type { ChatModel } from "../src/llm/events.ts";
 import { withAuthorWrapper } from "../src/llm/body.ts";
 import { type Response, ToolResultPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { ConnectionFault } from "../src/llm_clients/auth/common.ts";
 import { StorageError } from "../src/llm_clients/auth/store.ts";
 import { type Connections, ConnectionStore, defaultEmbed, type ModelAccess } from "../src/llm_clients/index.ts";
 import { FileMemory } from "../src/memory/file.ts";
@@ -6252,6 +6253,43 @@ describe("a child whose connection is lost", () => {
   );
 
   test(
+    "isn't asked for twice: a question its owner's model was told of before the stop is no news after it",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          await rig.save("work", "sk-a");
+          const log = await boss();
+          const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")) });
+          const owner = reporting(children, log);
+          const asking = `id: asking
+name: asking
+input: {messages: !Inbox(Any)}
+nodes:
+  sure: {kind: call, call: ask, input: {prompt: "Which region?"}, output: !str}
+  go: {kind: call, call: take, input: {from: "\${input.messages}", take: all}}
+  a: {kind: agent, depends_on: [go], prompt: hi, llm_config: {connection: work}}
+output: "\${sure.output} \${a.output}"
+`;
+          await owner.start(await flow(asking), {});
+          expect((await reported(log, 1)).text).toContain("Which region?");
+          const saved = readFileSync(rig.auth);
+          await rig.store.remove("work");
+          await owner.message("r1", "messages", "go");
+          expect((await reported(log, 2)).text).toBe(`run r1 stopped: ${MISSING}`);
+          writeFileSync(rig.auth, saved, { mode: 0o600 });
+          children.nudge("r1");
+          await until(() => children.status("r1").status === "waiting");
+          expect(children.status("r1").asks).toMatchObject([{ question: "Which region?" }]);
+          await reported(log, 2);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "is stopped by saved logins that can't be read, and goes on once they can",
     async () => {
       const warnings: string[] = [];
@@ -6382,8 +6420,9 @@ describe("a child whose connection is lost", () => {
       await until(() => children.status("r1").replies?.length === 2);
 
       // Asked together, each is made in turn.
-      const rebinds = [rejected(children.rebind("r1", { work: "nope" })), children.rebind("r1", { work: "work-2" })];
-      expect(await Promise.all(rebinds)).toMatchObject([expect.any(RebindRefused), { status: "waiting" }]);
+      const [nope, second] = [{ work: "nope" }, { work: "work-2" }];
+      const rebinds = [rejected(children.rebind("r1", nope)), children.rebind("r1", second), children.rebind("r1", second)];
+      expect(await Promise.all(rebinds)).toMatchObject([expect.any(RebindRefused), { status: "waiting" }, { status: "waiting" }]);
       await owner.message("r1", "messages", "three");
       await until(() => children.status("r1").replies?.length === 3);
       expect(models.requests.map(keyOf)).toEqual(["sk-work", "sk-work", "sk-work-2"]);
@@ -6422,6 +6461,71 @@ describe("a child whose connection is lost", () => {
           expect(readFileSync(started.log, "utf8")).toBe(text);
         },
       );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "is neither when saved logins can't be read at its start, which the start throws",
+    async () => {
+      const rig = new ConnectionRig(join(root, "host"));
+      await rig.save("work", "sk-a");
+      rig.spoil();
+      const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")) });
+      expect(await rejected(chat(children).start(await flow(TALK), {}))).toBeInstanceOf(StorageError);
+      expect(children.live()).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "tells the host what stopped it, and why a rebind is refused, as `memories.scrub` leaves it",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          await rig.save("work", "sk-a");
+          const scrub = (error: unknown) => new Error(`scrubbed: ${(error as Error).name}`);
+          const memories = { bind: () => ({}), drift: () => "", scrub };
+          const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")), memories });
+          await chat(children).start(await flow(TALK), {});
+          const { seq } = await settled(children, "r1");
+          await rig.store.remove("work");
+          await children.message("r1", "messages", "one");
+          expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", note: MISSING });
+          expect((await rejected(children.rebind("r1", { work: "nope" }))) as Error).toMatchObject({ message: "scrubbed: RebindRefused" });
+        },
+      );
+      expect(warnings).toEqual(["run r1 stopped: scrubbed: ConnectionFault"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "isn't stopped by a pass that ends as `dispose` halts it",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          let passing = false;
+          const move: typeof advance = async ({ signal }) => {
+            passing = true;
+            await until(() => signal!.aborted);
+            throw new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+          };
+          const children = childRuns({ advance: move });
+          await chat(children).start(await flow(ASK), {});
+          const waiting = await settled(children, "r1");
+          children.nudge("r1");
+          await until(() => passing);
+          expect(await children.dispose()).toMatchObject([{ run: "r1", kind: "question" }]);
+          expect(children.status("r1")).toEqual(waiting);
+        },
+      );
+      expect(warnings).toEqual([]);
     },
     TIMEOUT,
   );

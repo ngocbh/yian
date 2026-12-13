@@ -277,6 +277,14 @@ describe("a run held to an allow-list", () => {
     const error = (await rejected(advance(options))) as ConnectionFault;
     expect(error).toMatchObject({ code: "provider.connection_missing", connection: "work", recordedId: ids.work });
     expect(error.message).toBe("connection 'work', named 'team' now, isn't one the host allows here (its `allowConnections`)");
+    // Nor does it take up a new one under the old name, which the list does hold.
+    await rig.save("work", "sk-new");
+    expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_missing", message: error.message });
+    // A name like a key, which an older yian may have saved, isn't shown.
+    const saved = readFileSync(rig.auth, "utf8");
+    writeFileSync(rig.auth, saved.replaceAll("team", "sk-live-4f8a1c9b7d2e"));
+    expect(await rejected(advance(options))).toMatchObject({ message: unlisted("work") });
+    writeFileSync(rig.auth, saved);
     expect(rig.text()).toBe(before);
     expect((await advance({ ...options, models: { ...models, allow: ["team"] } })).output).toBe("one");
     expect(rig.bound().at(-1)).toEqual(["work", "team", ids.work]);

@@ -1398,13 +1398,14 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
 
 - Its status has a `stop`: `{code, connection}`, the code and the name of the `ConnectionFault`, with
   `standsFor` after a rebind; or `{code: "storage"}`. The `note` tells the owner's model what happened and
-  that only a person can fix it. How to fix it is in the fault's message, which the driver warns your
-  process of.
+  that only a person can fix it. How to fix it is in the fault's own message, which your process gets as a
+  warning.
 - Once it is fixed, call `driver.nudge(id)`. Each delivery to the child tries again too.
 - `await driver.rebind(id, { work: "work-2" })` moves it on with another connection, as `advance`'s
   [`rebind`](#rebind-a-connection) does, and returns its status. That is still `stopped` when another name is
-  lost, which its `stop` gives: rebind them all in one call. It throws `advance`'s `RebindRefused` and leaves
-  the child as it was. A child that is working is rebound once its current pass ends.
+  lost, which its `stop` gives: rebind them all in one call. A rebind that can't be done throws a
+  `RebindRefused` and leaves the child as it was. A child that is working is rebound once its current pass
+  ends.
 - The stop is reported to the owner once, however often the child tries again, until it moves or stops for
   another reason. The report has no key, so one whose send fails after it landed is sent twice.
 - `dispose` leaves its log to resume, and lists it as `stopped`.

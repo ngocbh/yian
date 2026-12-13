@@ -2518,7 +2518,9 @@ export class ChildFlows {
   #told(child: Child, status: ChildStatus): void {
     this.markRead(child.id, status.seq);
     if (status.status === "running" || status.seq < child.told.seq) return;
-    child.told = { seq: status.seq, calls: openCalls(status), ended: ENDED.has(status.status) };
+    // A stopped child's status lists no calls, though those it was told of are still open.
+    const calls = status.status === "stopped" ? child.told.calls : openCalls(status);
+    child.told = { seq: status.seq, calls, ended: ENDED.has(status.status) };
   }
 }
 

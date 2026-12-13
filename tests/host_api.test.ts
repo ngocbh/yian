@@ -1924,7 +1924,10 @@ output: \${b.output}
           const all = memory(defaultEmbed(runEnv, { connections, allow: null }));
           expect((await runFlow(flow, { cases: all }, { ...options, log: freshLog() })).status).toBe("succeeded");
 
-          const held = memory(defaultEmbed(runEnv, { connections, allow: ["anthropic"] }));
+          const allow = ["anthropic"];
+          const held = memory(defaultEmbed(runEnv, { connections, allow }));
+          // The host's list is its own to change.
+          allow.push("openai");
           const result = await runFlow(flow, { cases: held }, options);
           expect(result.status).toBe("failed");
           expect(result.failure!.message).toContain("connection 'openai' isn't one the host allows here");
@@ -2001,6 +2004,10 @@ output: \${b.output}
         expect(String(await rejected(chatModelFromConfig({}, held)))).toContain(unlisted);
         expect(String(await rejected(embedderFromConfig({ provider: "openai", model: "small" }, held)))).toContain(unlisted);
         expect(chatModelTarget({ provider: "anthropic" }, held).model).toBe("claude-y");
+        const access = defaultModelAccess(runEnv, { connections, allow: held.allow });
+        const built = access.createModel({}, { nodeId: "n", signal: new AbortController().signal, onReplayDegraded: () => {} });
+        expect(String(await rejected(built))).toContain(unlisted);
+        expect(() => access.structuredTarget!({})).toThrow(unlisted);
       });
     });
   });

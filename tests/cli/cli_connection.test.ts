@@ -3436,6 +3436,22 @@ describe("a login checked before it is saved", () => {
     expect(setup.store.get("anthropic")?.model).toBe("unlisted");
   });
 
+  test.each([false, true])("a sign-in whose login another command deletes during its check says so (check fails: %p)", async (fails) => {
+    const setup = staged();
+    await setup.store.add("work", { provider: "xai", credentials: new ApiKeyCredentials("k"), model: "m" });
+    if (fails) setup.chat.failure = named("AuthError", "There is no connection 'anthropic'");
+    setup.chat.build = async () => {
+      const { out } = await connection(["remove", "--all"], fakeIo({ env: setup.env }));
+      expect(out).toContain("Removed what an unfinished sign-in left beside it\n");
+    };
+    expect(await setup.signIn()).toEqual({
+      code: 1,
+      out: "",
+      err: "Another command deleted this login while it was checked, so it isn't saved; sign in again\n",
+    });
+    expect([existsSync(setup.path), loginFolders(setup.path)]).toEqual([false, []]);
+  });
+
   test("a folder removed while the sign-in waits is made again, private, and removed", async () => {
     const setup = staged();
     const modes: number[] = [];
@@ -4013,6 +4029,38 @@ describe("connection add", () => {
     const result = await c.add(["work", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "unlisted"]);
     expect(result).toMatchObject({ code: 0, err: "" });
     expect(((await savedSecret(c.store, "work")) as ApiKeyCredentials).apiKey).toBe("private-new");
+  });
+
+  test("a store that can't be read again after the save doesn't hide the save", async () => {
+    const c = adding({ KEY: "private-key" });
+    const rename = fs.renameSync;
+    const spy = spyOn(fs, "renameSync").mockImplementation((...args) => {
+      rename(...args);
+      if (args[1] === c.path) writeFileSync(c.path, "{");
+    });
+    const work = ["work", "--provider", "xai", "--api-key-env", "KEY", "--model", "m1"];
+    const device = ["me", "--provider", "openai", "--login", "device"];
+    const problem = `Credential storage at ${c.path} is malformed; `;
+    const run = async (argv: string[]) => {
+      rmSync(c.path, { force: true });
+      return c.add(argv);
+    };
+    try {
+      const text = await run(work);
+      expect([text.code, text.out]).toEqual([
+        1,
+        "Using the xai key in KEY\nSaved connection work: xai, api_key, model m1, endpoint https://api.x.ai/v1\n",
+      ]);
+      expect(text.err).toStartWith(problem);
+      for (const [name, argv] of [["work", work], ["me", device]] as const) {
+        const { code, out } = await run([...argv, "--json"]);
+        const { error } = JSON.parse(out.trimEnd().split("\n").at(-1)!);
+        expect([code, error.code]).toEqual([1, "connection.failed"]);
+        expect(error.message).toStartWith(`Connection '${name}' is saved, but then: ${problem}`);
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test("an empty --auth-file is refused by each command, and nothing is made where it would point", async () => {

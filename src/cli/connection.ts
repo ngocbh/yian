@@ -1012,7 +1012,8 @@ async function withUnsaved<T>(
  * A model its endpoint lists is accepted as is. Any other, and every Azure deployment, must answer
  * one short prompt.
  *
- * @throws {AuthError} The model didn't answer, `name` is another provider's, or storage fails.
+ * @throws {AuthError} The model didn't answer, `name` is another provider's, another command deleted the
+ *   login meanwhile, or storage fails.
  */
 async function checkAndSave(
   store: ConnectionStore,
@@ -1023,11 +1024,17 @@ async function checkAndSave(
   { io, deps, signal }: SetupContext,
 ): Promise<AddedConnection> {
   await unsaved.add(name, fields);
-  if (models === null || !models.includes(fields.model)) {
-    const problem = await modelAnswers(unsaved, name, io, deps, signal);
-    if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
+  try {
+    if (models === null || !models.includes(fields.model)) {
+      const problem = await modelAnswers(unsaved, name, io, deps, signal);
+      if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
+    }
+    return await store.addFrom(unsaved, name, { makeDefault });
+  } catch (error) {
+    // `ConnectionStore.delete` of `store` takes the login too, and then neither step finds it.
+    if (unsaved.get(name) !== null) throw error;
+    throw new AuthError("Another command deleted this login while it was checked, so it isn't saved; sign in again");
   }
-  return store.addFrom(unsaved, name, { makeDefault });
 }
 
 /**
@@ -1594,13 +1601,22 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     const sources = checkLogin(provider, options, ctx);
     const store = commandStore(o, ctx);
     const makeDefault = o["default"] === true;
-    const document = (added: AddedConnection) => ({
-      connection: connectionDocument(added.connection),
-      replaced: added.replaced !== null,
-      kept_id: added.keptId,
-      key_changed: added.keyChanged,
-      ...defaultsDocument(afterChange(store, io).read()),
-    });
+    const document = (added: AddedConnection) => {
+      let state: StoreState;
+      try {
+        state = afterChange(store, io).read();
+      } catch (error) {
+        if (!(error instanceof AuthError)) throw error;
+        throw new AuthError(`Connection '${name}' is saved, but then: ${error.message}`);
+      }
+      return {
+        connection: connectionDocument(added.connection),
+        replaced: added.replaced !== null,
+        kept_id: added.keptId,
+        key_changed: added.keyChanged,
+        ...defaultsDocument(state),
+      };
+    };
     if (events) return signInLines(store, name, options.model, { ...ctx, io }, { makeDefault, saved: document });
     const added = await saveLogin(store, name, provider, options, sources, makeDefault, ctx);
     if (json) return printJson(document(added), io.stdout);
@@ -1611,8 +1627,9 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
     else if (added.replaced !== null) {
       said += "It replaces the one saved before under a new id, so an unfinished run on that one can't use it\n";
     }
-    said += saveNotes(store, io, connectionCommands(o), added);
+    // Before the store is read again, so a failure there can't hide the save.
     await io.stdout.write(forTerminal(said, io.stdout));
+    await io.stdout.write(forTerminal(saveNotes(store, io, connectionCommands(o), added), io.stdout));
   });
 }
 

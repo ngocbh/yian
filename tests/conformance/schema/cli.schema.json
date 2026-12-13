@@ -128,9 +128,9 @@
                 "code": {
                   "enum": [
                     "compose.load", "expr.nullable_field_read", "defaults.invalid", "run.setup",
-                    "run.cancelled", "rebind.name", "rebind.unknown_name", "rebind.target", "rebind.provider",
-                    "rebind.method", "rebind.model", "rebind.block", "rebind.thinking", "connection.failed",
-                    "models.failed", "models.timeout"
+                    "run.cancelled", "run.connection", "run.storage", "rebind.name", "rebind.unknown_name",
+                    "rebind.target", "rebind.provider", "rebind.method", "rebind.model", "rebind.block",
+                    "rebind.thinking", "connection.failed", "models.failed", "models.timeout"
                   ]
                 },
                 "status": {"type": ["integer", "null"]}

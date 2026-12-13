@@ -83,6 +83,7 @@ import {
   CHAT_PERSON,
   checkSuppliedInputs,
   gatherMissingInputs,
+  goOnText,
   indexRun,
   isSetupError,
   mergeInputs,
@@ -461,13 +462,18 @@ async function recordedFlow(
 }
 
 /**
- * Return what a stopped chat prints: where its run is, and the command that continues it
- * (`resumeCommand`), naming the inbox when the flow has several (the log doesn't record which one
- * the chat used).
+ * Return what a chat that `error` stopped prints: where its run is, and how it goes on (`goOnText`), naming
+ * the inbox when the flow has several (the log doesn't record which one the chat used).
  */
-function stoppedText(log: string, inbox: LineInbox, mcpConfig: readonly string[]): string {
+function stoppedText(
+  error: unknown,
+  log: string,
+  inbox: LineInbox,
+  { mcpConfig = [] }: InboxChatOptions,
+  rebind: Readonly<Record<string, string>>,
+): string {
   const named = inbox.several ? ` --inbox ${shellQuote(inbox.name)}` : "";
-  return `chat stopped; the run is in ${log}\ncontinue with: ${resumeCommand(log, mcpConfig)}${named}\n`;
+  return `chat stopped; the run is in ${log}\n${goOnText(error, `${resumeCommand(log, mcpConfig)}${named}`, rebind)}`;
 }
 
 /** Whether the run log at `log` records that the top-level inbox `inbox` was closed. */
@@ -1516,7 +1522,7 @@ export async function inboxChat(
     return 1;
   } catch (error) {
     releaseRaw();
-    const stopped = host.stopped ?? ((path: string) => stoppedText(path, inbox, options.mcpConfig ?? []));
+    const stopped = host.stopped ?? ((path: string) => stoppedText(error, path, inbox, options, rebind));
     if (error instanceof HostStop || (error instanceof TerminalStopped && error.reason === "eof")) {
       await note(log === null ? "chat cancelled\n" : stopped(log));
       return error instanceof HostStop ? 130 : 1;

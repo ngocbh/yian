@@ -156,10 +156,10 @@ that matches the run's flow id.
 - A finished run prints its recorded result again and runs nothing.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
-- Before it appends anything, the resume checks the [connection](/models/#connections) of each agent that
-  had started, or that it would start or wake at once. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
-  to, or a login that was removed or now has another account or endpoint stops the resume with exit 1 and
-  leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
+- Before it appends anything, the resume checks the [connection](/models/#connections) of each agent it would
+  start or wake now. A missing key prompts in a terminal. A changed key, an endpoint variable the key can't go
+  to, or a login that was removed or now has another account or endpoint [stops it](#when-a-connection-is-lost)
+  and leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
   with.
 - A run keeps the connections it started with. When one is gone for good, `--rebind NAME=CONNECTION` puts
   another of the same provider in its place from then on, such as `--rebind work=work-2`. `NAME` is the one
@@ -194,6 +194,20 @@ The command repeats the `--mcp-config` flags you gave. `--resume` moves a waitin
 call it waits on is answered or past its deadline; otherwise it appends nothing and prints the same
 lines again. It doesn't wait for a deadline itself. An `ask` never waits in `yian run`: it prompts
 at the terminal. See [Inboxes and waiting](/inboxes/).
+
+### When a connection is lost
+
+An agent may need a [connection](/models/#connections) that is gone or is another one now, or your saved logins
+may not be readable. Then `yian run` stops the run, prints why and how to go on, and exits 1:
+
+```text
+run stopped: connection 'work' this run uses is gone; ...
+continue with: yian run --resume /home/ada/.yian/runs/4f1c/log.jsonl
+or on another connection: yian run --resume /home/ada/.yian/runs/4f1c/log.jsonl --rebind work=CONNECTION
+```
+
+The first command works once the connection is back. With `--json`, the error's code is `run.connection` or
+`run.storage`. A run that stops before its log exists has nothing to resume: its code is `run.setup`.
 
 ### Chatting on a terminal
 
@@ -534,7 +548,8 @@ When the chat ends, running flows are cancelled. A flow left waiting or stopped 
 
 - waiting on a timer (a `sleep` or a timeout): `yian run --resume LOG` continues it;
 - waiting on an answer or a message: it can't be continued outside the chat;
-- stopped: `yian run --resume LOG` continues it once its connection works again.
+- stopped: `yian run --resume LOG` continues it once its connection works again, or on another one with
+  [`--rebind`](#when-a-connection-is-lost).
 
 The chat itself can't be resumed.
 
@@ -634,7 +649,7 @@ unread: notes 14 from user Ada, notes 15
 | `running` | A process is writing the log now |
 | `succeeded`, `failed`, `cancelled` | The run ended |
 | `waiting` | Every unfinished node waits on a take, a sleep or a host call |
-| `stopped` | A signal or the host stopped the run, or an agent's [connection](/models/#connections) was gone; `--resume` continues it, once the connection is back |
+| `stopped` | A signal or the host stopped the run, or an agent's [connection](/models/#connections) was gone; `--resume` continues it, once the connection is back or with `--rebind` |
 | `crashed` | The process ended mid-run; `--resume` continues it |
 | `unstarted` | The process ended before the run's inputs were recorded; `--resume` refuses it, so delete the log and start the run again |
 
@@ -642,7 +657,8 @@ unread: notes 14 from user Ada, notes 15
 one's inbox, seq and who sent it, when its send said. An ended run has none.
 
 For a `stopped` run, `stopped by` says what stopped it: `signal`, `callback` (a host's own code), or
-the connection and how it failed, such as `connection work (provider.connection_missing)`.
+the connection and how it failed, such as `connection work (provider.connection_missing)`; `work` is the name
+`--rebind` takes.
 
 With `--json`, the document has `unread` as `[{inbox, seq, by}]`, `stop` as
 `{reason, connection, code}` (`null` for a run that isn't stopped), and also `ready` and `wake_at`.
@@ -983,5 +999,5 @@ Any other exit prints no document; treat it as an internal error.
 | A model setting is refused | Check the layer with `yian config check` before you pass it to a run |
 | A skill isn't found | `yian skills check DIR` shows why it doesn't load |
 | A resume names a `YIAN_*` variable | Set or unset it as the message says, then resume again |
-| `Credential storage at F is malformed` | Restore F from a backup, or delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F resumes only once F is restored; after signing in again, start a new one |
-| `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F can't be resumed: start a new one |
+| `Credential storage at F is malformed` | Restore F from a backup, or delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F resumes once F is restored, or with `--rebind` after signing in again |
+| `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F resumes with `--rebind` |

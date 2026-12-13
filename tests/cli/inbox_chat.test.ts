@@ -625,17 +625,25 @@ output: \${add.output.path}
     TIMEOUT,
   );
 
-  test.each<[string, (auth: string) => void, string, "stopped" | "crashed"]>([
-    ["a connection gone", (auth) => rmSync(auth), "API key for provider 'anthropic' is not set", "stopped"],
-    ["a store that can't be read", (auth) => writeFileSync(auth, "not json"), "is malformed", "crashed"],
+  test.each<[string, string, (auth: string) => void, string, string, "stopped" | "crashed"]>([
+    // A login saved for it since is asked for by its own name, which needs no rebind.
+    ["a provider's only connection gone", "provider: anthropic", (auth) => rmSync(auth), "API key for provider 'anthropic' is not set", "", "stopped"],
+    [
+      ...(["a named connection gone", "connection: anthropic", (auth: string) => rmSync(auth)] as const),
+      ...(["there is no connection 'anthropic' to use", "or on another connection: RESUME --rebind anthropic=CONNECTION\n", "stopped"] as const),
+    ],
+    [
+      ...(["a store that can't be read", "provider: anthropic", (auth: string) => writeFileSync(auth, "not json")] as const),
+      ...(["is malformed", "or, after signing in again: RESUME --rebind NAME=CONNECTION\n", "crashed"] as const),
+    ],
   ])(
     "%s mid-chat ends the chat, not its run, and says how to go on",
-    async (_, spoil, says, status) => {
+    async (_, asked, spoil, says, other, status) => {
       const reply = `      reply:
         kind: agent
         depends_on: [heard]
         prompt: hi
-        llm_config: {provider: anthropic, model: claude-x}
+        llm_config: {${asked}, model: claude-x}
         output: !str
 `;
       const auth = join(tmp, "auth", "auth.json");
@@ -649,7 +657,10 @@ output: \${add.output.path}
       expect(code).toBe(1);
       expect(stderr()).toMatch(/^chat failed: /m);
       expect(stderr()).toContain(says);
-      expect(stderr()).toContain(`chat stopped; the run is in ${log}\ncontinue with: yian run --resume ${log}\n`);
+      const resumes = `yian run --resume ${log}`;
+      expect(stderr()).toEndWith(
+        `chat stopped; the run is in ${log}\ncontinue with: ${resumes}\n${other.replace("RESUME", resumes)}`,
+      );
       expect(inspectRun(log).status).toBe(status);
     },
     TIMEOUT,
@@ -1693,7 +1704,11 @@ describe("runOrChat", () => {
         const before = readFileSync(log);
         const { code, stdout, stderr } = await runOn(undefined, { ...options, typed: `again${ENTER}` });
         expect([code, stdout]).toEqual([1, ""]);
-        expect(stderr).toContain("$XAI_API_KEY is not the key this run started with; set it to that key and resume again\n");
+        expect(stderr).toContain("connection 'env:XAI_API_KEY' this run uses changed since the run bound it; set XAI_API_KEY ");
+        expect(stderr).toEndWith(
+          `continue with: yian run --resume ${log}\n` +
+            `or on another connection: yian run --resume ${log} --rebind env:XAI_API_KEY=CONNECTION\n`,
+        );
         expect(readFileSync(log)).toEqual(before);
       },
       TIMEOUT,

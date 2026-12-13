@@ -15,6 +15,7 @@ import { ModelCallStarted, NodeStarted, type RunEvent } from "../../src/events.t
 import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { lockFile, realScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
+import { pending } from "../../src/tools/context.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
@@ -137,12 +138,12 @@ function flowFile(dir = tmp, provider = "openai", text = FLOW): string {
 }
 
 /**
- * Record a run interrupted as `at` starts, or once its agent bound its connection for its first call
- * (`"call"`), with `envVar` set to `key` only in its own env.
+ * Record a run interrupted as the node `at` starts, or once its agent bound its connection for its first
+ * call (`"call"`), with `envVar` set to `key` only in its own env.
  */
 async function unfinishedLog(
   flow: string,
-  { envVar = "OPENAI_API_KEY", key = "sk-fake", at = "call" }: { envVar?: string | null; key?: string; at?: "call" | "prep" } = {},
+  { envVar = "OPENAI_API_KEY", key = "sk-fake", at = "call" }: { envVar?: string | null; key?: string; at?: string } = {},
 ): Promise<string> {
   const dir = join(flow, "..");
   const loaded = await loadFlow(readFileSync(flow, "utf8"), { searchPaths: [dir] });
@@ -183,8 +184,13 @@ function resume(log: string, keys?: (input: FakeInput) => void) {
   return command(["run", "--resume", log, "--quiet"], keys);
 }
 
-/** Run the CLI with `args`, stdin a fake TTY given `keys` when set, until `stop`. */
-async function command(args: string[], keys?: (input: FakeInput) => void, stop?: AbortSignal) {
+/** Run the CLI with `args`, stdin a fake TTY given `keys` when set, until `stop`; `said` hears each text of its stderr. */
+async function command(
+  args: string[],
+  keys?: (input: FakeInput) => void,
+  stop?: AbortSignal,
+  said?: (text: string) => Promise<void>,
+) {
   const chunks: string[] = [];
   const stdout: string[] = [];
   const output = new FakeOutput();
@@ -193,7 +199,7 @@ async function command(args: string[], keys?: (input: FakeInput) => void, stop?:
   keys?.(input);
   const io: CliIo = {
     stdout: { write: async (text) => void (chunks.push(text), stdout.push(text)) },
-    stderr: { write: async (text) => void chunks.push(text) },
+    stderr: { write: async (text) => (chunks.push(text), said?.(text)) },
     stdin: input,
     stderrStream: output,
     env,
@@ -226,12 +232,27 @@ test("resume without the key exits before writing", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain(
-    "provider 'openai' needs an API key but $OPENAI_API_KEY is not set; set it and resume again",
+  const resumes = `yian run --resume ${log}`;
+  expect(result.output).toEndWith(
+    "run stopped: connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY and its endpoint as they " +
+      `were, or rebind it to another connection continue with: ${resumes} or on another connection: ${resumes} ` +
+      "--rebind env:OPENAI_API_KEY=CONNECTION",
   );
   expect(readFileSync(log)).toEqual(before);
   expect(reached).toEqual([]);
   await resumesWithTheKey(flow, log);
+});
+
+test("resume off a terminal names the key an agent that hasn't started lacks", async () => {
+  const log = await unfinishedLog(flowFile(), { envVar: null, at: "prep" });
+  const before = readFileSync(log);
+
+  const result = await withFetch(noModel, () => command(["run", "--resume", log, "--quiet", "--json"]));
+
+  const message = "provider 'openai' needs an API key but $OPENAI_API_KEY is not set; set it and resume again";
+  expect(result.code, result.output).toBe(1);
+  expect(JSON.parse(result.stdout)).toEqual({ format: "yian.cli.v1", error: { code: "run.setup", message } });
+  expect(readFileSync(log)).toEqual(before);
 });
 
 test("resume with a changed key exits before writing", async () => {
@@ -243,9 +264,7 @@ test("resume with a changed key exits before writing", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain(
-    "$OPENAI_API_KEY is not the key this run started with; set it to that key and resume again",
-  );
+  expect(result.output).toContain("run stopped: connection 'env:OPENAI_API_KEY' this run uses changed since the run bound it; ");
   expect(readFileSync(log)).toEqual(before);
   expect(reached).toEqual([]);
 });
@@ -383,9 +402,7 @@ test("resume checks other providers by env var", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain(
-    "provider 'anthropic' needs an API key but $ANTHROPIC_API_KEY is not set; set it and resume again",
-  );
+  expect(result.output).toContain("connection 'env:ANTHROPIC_API_KEY' this run uses is gone; set ANTHROPIC_API_KEY ");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -487,7 +504,7 @@ test.each([
     '{"version": 1, "default_provider": null, "providers": {}}',
     "holds version 1 logins, which this yian can't read; remove it with",
   ],
-])("resume on %s store says how to sign in again, and that it then takes a new run", async (_, text, problem) => {
+])("resume on %s store says how to sign in again, and to rebind then, or goes on once it is restored", async (_, text, problem) => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
@@ -499,13 +516,22 @@ test.each([
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain(`Credential storage at ${auth} ${problem}`);
-  // A login saved in a new file gets another id, which the resume refuses.
-  expect(result.output).toContain(
-    "This run resumes only on the login it started with, from a restored file; after signing in again, start a new run",
+  expect(result.output).toContain(`run stopped: Credential storage at ${auth} ${problem}`);
+  const resumes = `yian run --resume ${log}`;
+  expect(result.output).toEndWith(
+    `continue with: ${resumes} or, after signing in again: ${resumes} --rebind NAME=CONNECTION`,
   );
-  expect(result.output).not.toContain("Resume again");
   expect(readFileSync(log)).toEqual(before);
+
+  // As told: the login saved in a new file is another connection, under the same name.
+  const copy = join(tmp, "copy");
+  mkdirSync(copy);
+  for (const name of ["flow.yaml", "unfinished.jsonl"]) writeFileSync(join(copy, name), readFileSync(join(tmp, name)), { mode: 0o600 });
+  expect((await command(["connection", "remove", "--all", "--auth-file", auth])).code).toBe(0);
+  await seedLogin(env, { provider: "openai", key: "new-key", model: "gpt-5.5" });
+  const args = ["run", "--resume", join(copy, "unfinished.jsonl"), "--quiet", "--rebind", "openai=openai"];
+  const signedIn = await withFetch(fakeModel, () => command(args));
+  expect([signedIn.code, authorizations], signedIn.output).toEqual([0, ["Bearer new-key"]]);
 
   writeFileSync(auth, saved);
   const restored = await withFetch(fakeModel, () => resume(log));
@@ -532,7 +558,7 @@ test("a run on a version 1 store prints how to sign in again, and uses no key of
   expect([reached, existsSync(log), readFileSync(auth, "utf8")]).toEqual([[], false, text]);
 });
 
-test("resume on a store folder others can read says to resume once it is fixed", async () => {
+test("resume on a store folder others can read says how to fix it and go on", async () => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
@@ -542,8 +568,7 @@ test("resume on a store folder others can read says to resume once it is fixed",
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain(`fix it with: chmod 700 ${folder}. Resume again once it is fixed`);
-  expect(result.output).not.toContain("start a new run");
+  expect(result.output).toEndWith(`fix it with: chmod 700 ${folder} continue with: yian run --resume ${log}`);
 
   chmodSync(folder, 0o700);
   const fixed = await withFetch(fakeModel, () => resume(log));
@@ -644,7 +669,7 @@ test("resume checks saved login of non openai provider", async () => {
   result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("$XAI_API_KEY is not set");
+  expect(result.output).toContain("connection 'env:XAI_API_KEY' this run uses is gone; set XAI_API_KEY ");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -795,6 +820,150 @@ test("a run and its resume each check, run and embed on the store the environmen
   expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
 });
 
+/** The flow, with a second agent after the first on the connection `connection`. */
+const twoAgents = (connection: string, after: string) =>
+  ON_WORK.replace(
+    "output: ${write.output}",
+    `  again:\n    kind: agent\n    depends_on: [${after}]\n    prompt: hi\n    output: !str\n` +
+      `    llm_config: {connection: ${connection}, model: offline-model}\noutput: \${again.output}`,
+  );
+
+/** The document `code` and `message` make. */
+const errorDocument = (code: string, message: unknown) => ({ format: "yian.cli.v1", error: { code, message } });
+
+describe("a run that a lost connection stops", () => {
+  test.each([["", []], [", under --json", ["--json"]]])("says how it goes on, and goes on as told%s", async (_, json) => {
+    await saveNamed("work");
+    await saveNamed("work-2");
+    const log = join(tmp, "run.jsonl");
+    // Gone once the first agent has its answer, so the second one can't start.
+    const losing: FakeFetch = async (input, init) => {
+      await new ConnectionStore(null, { env }).remove("work");
+      return fakeModel(input, init);
+    };
+    const args = ["run", flowFile(tmp, "", twoAgents("work", "write")), "-i", "topic=x", "--log", log, "--quiet", ...json];
+    const stopped = await withFetch(losing, () => command(args));
+
+    const message = expect.stringContaining("connection 'work' this run uses is gone; ");
+    expect([stopped.code, authorizations], stopped.output).toEqual([1, ["Bearer key-of-work"]]);
+    if (json.length === 0) expect(stopped.stdout).toBe("");
+    else expect(JSON.parse(stopped.stdout)).toEqual(errorDocument("run.connection", message));
+    const said = /run stopped: connection 'work' this run uses is gone; .* continue with: (.*) or on another connection: (.*CONNECTION)/.exec(
+      stopped.output,
+    )!;
+    expect(said[1]).toBe(`yian run --resume ${log}`);
+
+    const state = await command(["status", log, "--json"]);
+    expect(JSON.parse(state.stdout)).toMatchObject({
+      status: "stopped",
+      stop: { reason: "connection", connection: "work", code: "provider.connection_missing" },
+    });
+
+    const again = said[2]!.replace("CONNECTION", "work-2").split(" ").slice(1);
+    const result = await withFetch(fakeModel, () => command([...again, "--quiet"]));
+    expect([result.code, result.stdout, authorizations], result.output).toEqual([0, "written offline\n", ["Bearer key-of-work-2"]]);
+  });
+
+  test("is told each rebind it needs, when several names are lost", async () => {
+    for (const name of ["work", "home", "work-2", "home-2"]) await saveNamed(name);
+    const log = await unfinishedLog(flowFile(tmp, "", twoAgents("home", "prep")), { envVar: null, at: "write" });
+    for (const name of ["work", "home"]) await new ConnectionStore(null, { env }).remove(name);
+    const before = readFileSync(log);
+
+    const first = await withFetch(noModel, () => command(["run", "--resume", log, "--quiet", "--rebind", "work=work-2"]));
+
+    expect(first.code, first.output).toBe(1);
+    const resumes = `yian run --resume ${log} --rebind work=work-2`;
+    expect(first.output).toEndWith(`continue with: ${resumes} or on another connection: ${resumes} --rebind home=CONNECTION`);
+    expect(readFileSync(log)).toEqual(before);
+
+    const both = ["run", "--resume", log, "--quiet", "--rebind", "work=work-2", "--rebind", "home=home-2"];
+    const result = await withFetch(fakeModel, () => command(both));
+    expect([result.code, authorizations.sort()], result.output).toEqual([0, ["Bearer key-of-home-2", "Bearer key-of-work-2"]]);
+  });
+
+  test("is told to put another in its place, not the one it was rebound to, when that is lost as well", async () => {
+    for (const name of ["work", "work-2"]) await saveNamed(name);
+    const log = await unfinishedLog(flowFile(tmp, "", twoAgents("work", "write")), { envVar: null, at: "write" });
+    const losing: FakeFetch = async (input, init) => {
+      await new ConnectionStore(null, { env }).remove("work-2");
+      return fakeModel(input, init);
+    };
+
+    const stopped = await withFetch(losing, () => command(["run", "--resume", log, "--quiet", "--rebind", "work=work-2"]));
+
+    expect([stopped.code, authorizations], stopped.output).toEqual([1, ["Bearer key-of-work-2"]]);
+    const resumes = `yian run --resume ${log}`;
+    expect(stopped.output).toEndWith(`continue with: ${resumes} or on another connection: ${resumes} --rebind work=CONNECTION`);
+  });
+
+  test.each([
+    ["a connection gone", "'work'", () => new ConnectionStore(null, { env }).remove("work")],
+    ["logins that can't be read", "is malformed", async () => writeFileSync(vars["YIAN_AUTH_FILE"]!, "not json")],
+  ] as const)("has nothing to go on with when its log isn't there yet: %s", async (_, says, lose) => {
+    await saveNamed("work");
+    const log = join(tmp, "run.jsonl");
+    // After the check of its connections, as the run starts.
+    const losing = async (text: string) => {
+      if (text.includes("Run log:")) await lose();
+    };
+    const args = ["run", flowFile(tmp, "", ON_WORK), "-i", "topic=x", "--log", log, "--quiet", "--json"];
+
+    const result = await withFetch(noModel, () => command(args, undefined, undefined, losing));
+
+    expect([result.code, existsSync(log)], result.output).toEqual([1, false]);
+    expect(JSON.parse(result.stdout)).toEqual(errorDocument("run.setup", expect.stringContaining(says)));
+    expect(result.output).not.toContain("continue with");
+  });
+
+  test("goes on without it while the agent on it only waits for an answer", async () => {
+    vars["OPENAI_API_KEY"] = "sk-fake";
+    const text = ON_WORK.replace("connection: work", '"connection": "env:OPENAI_API_KEY"').replace(
+      "    prompt: ",
+      "    tools: [ask_user]\n    prompt: ",
+    );
+    const log = join(tmp, "run.jsonl");
+    const item = { type: "function_call", id: "fc_1", call_id: "c1", name: "ask_user", arguments: '{"question": "Which?"}' };
+    const asks = sse([
+      ["response.output_item.added", { output_index: 0, item: { ...item, arguments: "" } }],
+      ["response.function_call_arguments.delta", { output_index: 0, item_id: "fc_1", delta: item.arguments }],
+      ["response.output_item.done", { output_index: 0, item }],
+      ["response.completed", { response: { id: "resp_1", status: "completed", output: [item] } }],
+    ]);
+    const asking = async () => new Response(asks, { headers: { "content-type": "text/event-stream" } });
+    // Run by a program, which answers later; the command would ask at its terminal.
+    const flow = await loadFlow(text, { searchPaths: [tmp] });
+    expect((await withFetch(asking, () => runFlow(flow, { topic: "x" }, { log, env, tools: { ask: () => pending() } }))).status).toBe(
+      "waiting",
+    );
+
+    // Another worker count is recorded, so the resume moves.
+    for (const key of ["", "sk-other"]) {
+      vars["OPENAI_API_KEY"] = key;
+      const before = readFileSync(log, "utf8");
+      const result = await withFetch(noModel, () => command(["run", "--resume", log, "--quiet", "-w", key === "" ? "3" : "4"]));
+      expect([result.code, reached], result.output).toEqual([0, []]);
+      expect(result.output).toContain("run waiting: write (ask_user)");
+      expect(readFileSync(log, "utf8").slice(before.length)).toContain('"kind":"run_resumed"');
+    }
+  });
+});
+
+test("resume on a sign-in that was revoked says to sign in again, before it writes", async () => {
+  await seedLogin(env, { provider: "openai", tokens: { ...EXPIRED, expiresAt: LATER }, model: "gpt-5.5" });
+  const log = await unfinishedLog(flowFile(), { envVar: null });
+  expire();
+  const before = readFileSync(log);
+  const revoked = async () => Response.json({ error: "invalid_grant" }, { status: 400 });
+
+  const result = await withFetch(revoked, () => command(["run", "--resume", log, "--quiet", "--json"]));
+
+  expect(result.code, result.output).toBe(1);
+  const again = expect.stringContaining("Run `yian connection add openai --provider openai --method subscription` to sign in again");
+  expect(JSON.parse(result.stdout)).toEqual(errorDocument("run.setup", again));
+  expect(readFileSync(log)).toEqual(before);
+});
+
 describe("--rebind", () => {
   const rebound = (log: string, pairs: string[], ...more: string[]) =>
     command(["run", "--resume", log, "--quiet", ...pairs.flatMap((pair) => ["--rebind", pair]), ...more]);
@@ -873,6 +1042,16 @@ describe("--rebind", () => {
       }
     }
     expect(readFileSync(log)).toEqual(before);
+  });
+
+  test("a key given as the connection isn't shown either when the saved logins can't be read", async () => {
+    await saveNamed("work");
+    const log = await unfinishedLog(flowFile(tmp, "", ON_WORK), { envVar: null });
+    writeFileSync(vars["YIAN_AUTH_FILE"]!, "{");
+    const result = await withFetch(noModel, () => rebound(log, ["work=a-plain-looking-key"], "--json"));
+    expect(JSON.parse(result.stdout)).toEqual(errorDocument("run.storage", expect.stringContaining("is malformed")));
+    expect([result.code, reached], result.output).toEqual([1, []]);
+    expect(result.output).not.toContain("a-plain-looking-key");
   });
 
   test("it goes with --resume only", async () => {

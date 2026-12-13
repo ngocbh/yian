@@ -46,6 +46,7 @@ import {
   McpSdkMissingError,
   notOfferedText,
   type RefusedTool,
+  type RunServers,
   sourceOfGroup,
   type ToolListing,
 } from "../../tools/mcp.ts";
@@ -468,7 +469,7 @@ export async function bindToolGroups(
     if (direct) {
       checkShownNames(key, specs, nodeId);
       checkNamedTools(key, specs, nodeId, granted, labels);
-      checkNotRefused(key, listing, nodeId, granted);
+      checkNotRefused(key, listing, nodeId, granted, servers);
     }
     const refused = direct ? null : refusedNames(key, specs, shown, prefixes, labels);
     const more = granted.size - named.size;
@@ -535,7 +536,8 @@ function labelRefusal(visible: string, background: RecordedTool["background"], l
 
 /**
  * Why a tool set's member `key` can't be offered for what its tools `specs` would show under: a
- * name yian reserves, one a model can't call, one in `shown`, which another of the agent's tools
+ * name yian reserves, one a model can't call (of an array, or for `key` itself: a server's listing
+ * has dropped the others, `RunServers.list`), one in `shown`, which another of the agent's tools
  * has, one that two of them share, or one under a longer name of `prefixes`, as `git`'s `hub_search`
  * is under `git_hub`: were that group left out, `git` would answer for it; or for a label its
  * background calls can't sign. `null` when it can.
@@ -601,8 +603,11 @@ function checkNamedTools(
  *
  * @throws RangeError naming the agent and the tool; its message alone says why.
  */
-function checkNotRefused(key: string, { tools, refused }: ListedTools, nodeId: string, granted: ReadonlySet<string>): void {
-  const named = refused.find(({ tool }) => granted.has(tool) && !tools.some(({ name }) => name === tool));
+function checkNotRefused(key: string, { tools, refused }: ListedTools, nodeId: string, granted: ReadonlySet<string>, servers: RunServers): void {
+  if (refused.length === 0) return;
+  const offered = new Set(tools.map(({ name }) => name));
+  const lost = new Set([...granted].filter((name) => !offered.has(name)).map((name) => servers.refusedName(key, name)));
+  const named = refused.find(({ tool }) => lost.has(tool));
   if (named === undefined) return;
   const text = `agent node ${reprText(nodeId)} grants the tool ${reprText(named.tool)} of ${groupText("mcp", key)}, which can't be offered to a model`;
   throw withModelText(new YianRangeError(`${text}: ${named.error}`), text);

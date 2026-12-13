@@ -70,8 +70,8 @@ const FIXES: Readonly<Record<Exclude<LeftOutReason, "didnt_start">, string>> = {
   name_clash: "another of the agent's tools has its name or one of their names; rename the server in its MCP config",
   reserved_name: "yian keeps one of their names for itself; rename the server in its MCP config",
   bad_name:
-    "a model can't call one of their names, as <server>_<tool>; give the server a short name of letters, digits, " +
-    "'_' and '-' in its MCP config, or leave the tool out with the entry's \"tools\"",
+    "a model can't call them by the server's name, as <server>_<tool>; give it a short one of letters, digits, " +
+    "'_' and '-' in its MCP config",
   refused_label: "one of their background calls would sign as someone else; rename the server in its MCP config",
   too_many_tools: "keep those you need with the entry's \"tools\" in its MCP config, or set YIAN_MAX_AGENT_TOOLS",
 };

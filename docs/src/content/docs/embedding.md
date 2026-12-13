@@ -1579,13 +1579,18 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
     emoji in its name, or with a schema a `FunctionTool` refuses. `server.refused` gives each, with
     why. Half an emoji in a description or an error reads `�`. (The MCP SDK itself refuses a
     listing with a schema whose `type` isn't `object`, and that server doesn't start.)
-  - An agent isn't offered a tool whose input schema a provider refuses, as that would fail each of
-    its model calls: one with `oneOf`, `anyOf`, `allOf`, `enum` or `not` at the root; with a
-    top-level property whose name isn't 1 to 64 of `A-Z a-z 0-9 _ . -`; that isn't valid JSON
-    Schema (draft 2020-12); or with a `$ref` to nothing in it. The rules are the same for every
-    provider. A TOOL node can still call the tool. The `tools_listed` step's `refused` says which
-    and why, and a line of the system prompt says how many. An agent that names one
-    (`{github: [x]}`) fails at its start.
+  - An agent isn't offered a tool that would fail each of its model calls. The rules are the same
+    for every provider:
+    - As `<server>_<tool>`, its name takes only letters, digits, `_` and `-`, at most 64.
+    - Its description and schema together are at most 256 KB.
+    - Its schema is valid JSON Schema draft 2020-12, whatever its `$schema` says, and each `$ref`
+      within it points to something.
+    - The schema's root has no `oneOf`, `anyOf`, `allOf`, `enum` or `not`, and its properties' names
+      are 1 to 64 of `A-Z a-z 0-9 _ . -`.
+
+    A TOOL node can still call the tool. The `tools_listed` step's `refused` says which and why, and
+    a line of the system prompt says how many. An agent that names one (`{github: [x]}`) fails at
+    its start.
   - An agent offers no more tools than its provider takes in one request: 128 for `openai`,
     `azure`, `google`, `glm` and `glm-cn`, and 1,000 for `xai`. The others publish no number, and
     have no limit, nor does a [connection](/models/#connections) to another endpoint, such as a
@@ -1639,17 +1644,18 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: groups } });
 - A granted set's member is left out, and a server never opens, when its key names another entry of
   the call, or when the agent's `tools:` use that name for something else, such as `search` for
   `toolbox`'s tool. It is also left out when one of its tools would show under a name that another of
-  the agent's tools has, that yian reserves or that a model can't call; when an array holds two tools
-  of one name; or when an agent with [`background_tools`](/agents/#background-calls) couldn't sign a
-  tool's background calls with its label. A line of the system prompt says so, unless the agent is
-  offered another group under that key, and the member's `left_out` entry in the `tools_offered` step
-  has the `reason` `name_clash`, `reserved_name`, `bad_name` or `refused_label`. When the agent names
-  the member itself, such a tool fails the agent's start instead.
+  the agent's tools has or that yian reserves; when a model can't call tools by its key, or can't
+  call one of an array's; when an array holds two tools of one name; or when an agent with
+  [`background_tools`](/agents/#background-calls) couldn't sign a tool's background calls with its
+  label. A line of the system prompt says so, unless the agent is offered another group under that
+  key, and the member's `left_out` entry in the `tools_offered` step has the `reason` `name_clash`,
+  `reserved_name`, `bad_name` or `refused_label`. When the agent names the member itself, such a tool
+  fails the agent's start instead.
 - The names under a longer key belong to that key's group, even when it is a server that doesn't start.
   So beside `google_drive`, a `google` server with a `drive_search` tool is left out too: give it
   another key, or name it in the agent's `tools:`.
-- An array counts toward [the most tools an agent may offer](#tools-and-skills) as a server does, but its
-  tools' schemas aren't checked against what providers accept: they are yours.
+- An array counts toward [the most tools an agent may offer](#tools-and-skills) as a server does, but
+  its tools' schemas aren't checked against what providers accept: they are yours.
 - The agents of a flow granted as a tool, of a `call:` child, and of a child run you pass the set to
   may grant it too.
 - Pass a set an agent grants to each `advance` too, or the resume is refused. It may be empty:

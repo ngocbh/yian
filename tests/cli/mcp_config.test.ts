@@ -644,7 +644,8 @@ describe("what is said of the servers an agent didn't get", () => {
     for (let turn = 0; turn < 2; turn++) await start(live, { mcp: toolGroups({ kit: listing(ok, bad("update\x1b[2J"), ok, bad("b")) }) });
     const why = "(its input schema has `anyOf` at the root)";
     expect(said.splice(0)).toEqual([
-      `agents aren't offered 3 of the tools MCP server 'kit' lists: 'ok' (the server lists it twice), 'update\\x1b[2J' ${why}, 'b' ${why}`,
+      `agents aren't offered 3 of the tools MCP server 'kit' lists: 'ok' (the server lists it twice), ` +
+        `'update\\x1b[2J' (a model can't call it as 'kit_update\\x1b[2J'), 'b' ${why}`,
     ]);
     await start(live, { mcp: toolGroups({ kit: listing(...Array.from({ length: 7 }, (_, index) => bad(`t${index}`))) }) });
     expect(said).toHaveLength(1);
@@ -667,7 +668,7 @@ describe("what is said of the servers an agent didn't get", () => {
     // One of them, for another reason.
     said.length = 0;
     offer(live, [{ ...left[2]!, group: "s1", reason: "bad_name" }, { ...left[2]!, group: "s2" }]);
-    expect(said).toEqual([expect.stringContaining("MCP server 's1': a model can't call one of their names")]);
+    expect(said).toEqual([expect.stringContaining("MCP server 's1': a model can't call them by the server's name")]);
   });
 });
 

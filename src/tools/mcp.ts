@@ -47,6 +47,7 @@ import {
 import type { ToolContext } from "./context.ts";
 import { MODEL_TEXT, ownModelText, TOOL_ERROR, ToolCheckError, type ToolErrorKind } from "./errors.ts";
 import { FunctionTool, type RecordedTool } from "./function_tools.ts";
+import { isCallableName, visibleToolName } from "./grants.ts";
 import { inputTypeFromJsonSchema } from "./types.ts";
 
 /**
@@ -936,10 +937,12 @@ export class McpServer {
    */
   private scrubbed<T>(error: T): T {
     const hostOnly = ownModelText(error) !== null;
-    return scrubError(error, (text) => {
-      const scrubbed = this.scrubbedText(text);
-      return (hostOnly ? cutMiddle(scrubbed) : scrubbed).toWellFormed();
-    });
+    return scrubError(error, (text) => (hostOnly ? this.hostText(text) : this.scrubbedText(text)));
+  }
+
+  /** @internal `text` as only a host reads it, in the log or a warning: scrubbed, then cut (`cutMiddle`). */
+  hostText(text: string): string {
+    return cutMiddle(this.scrubbedText(text));
   }
 
   /**
@@ -1039,7 +1042,7 @@ export class McpServer {
         );
         check();
         generation.tools = listed.tools;
-        generation.refused = listed.refused.map(({ tool, error }) => ({ tool, error: cutMiddle(this.scrubbedText(error)) }));
+        generation.refused = listed.refused.map(({ tool, error }) => ({ tool, error: this.hostText(error) }));
         generation.outputTypes = listed.outputTypes;
       } else {
         // The run already holds these tools, and a later change to the server's list is ignored.
@@ -1629,7 +1632,10 @@ export function isMcpServer(value: unknown): value is McpServer {
 
 /** A tool a server lists that yian leaves out, and why. */
 export interface RefusedTool {
-  /** Its name, each lone surrogate in it as U+FFFD. */
+  /**
+   * Its name, each lone surrogate in it as U+FFFD. In a listing the run records, also without the
+   * server's secrets and cut (`McpServer.hostText`).
+   */
   readonly tool: string;
   /**
    * Why, for the host: it may hold what the server wrote in the tool's schema, the server's secrets
@@ -1637,6 +1643,12 @@ export interface RefusedTool {
    */
   readonly error: string;
 }
+
+/**
+ * The most bytes of a tool's description and input schema together, as JSON in UTF-8, that an agent
+ * is offered: past what any model can use, and checked before the schema is read.
+ */
+const MAX_TOOL_BYTES = 256 * 1024;
 
 /** Where a listing's tools come from: an MCP server, or an array of the host's tools. */
 export type ListingSource = "mcp" | "host";
@@ -1969,11 +1981,21 @@ export class RunServers {
   }
 
   /**
+   * `name`, a tool of the server under `key`, as a listing's `refused` shows it, to look it up
+   * there: with the secrets the server has now.
+   */
+  refusedName(key: string, name: string): string {
+    return this.#server(key)?.hostText(name) ?? name;
+  }
+
+  /**
    * Open the server under `key`, unless it is open, and return its tools as it listed them, as a
    * run records them: for an agent's start, which remembers a failed open (`open`'s `remember`).
-   * Those yian can't use (`McpServer.refused`) and those with a schema a provider refuses
-   * (`toolSchemaFault`), which would fail each call of an agent that has one, are refused alone. A
-   * TOOL node can still call the latter.
+   *
+   * Refused alone are those yian can't use (`McpServer.refused`) and those that would fail each call
+   * of an agent that has one, which a TOOL node can still call: one whose name under `key` no model
+   * can call (unless no name can be, which leaves the server out whole), one past `MAX_TOOL_BYTES`,
+   * and one whose schema a provider refuses (`toolSchemaFault`).
    *
    * @throws As `open`; `McpServerClosed` naming `key` when its host closed it.
    */
@@ -1982,18 +2004,30 @@ export class RunServers {
     const tools: RecordedTool[] = [];
     const refused: RefusedTool[] = [];
     try {
+      const refuse = (tool: string, error: string) => void refused.push({ tool: server.hostText(tool), error });
       // `??`: a server from an older copy of yian fails to open for any of these.
-      refused.push(...(server.refused ?? []));
-      for (const { name, description, parametersJsonSchema } of server.tools) {
-        const fault = toolSchemaFault(parametersJsonSchema);
-        if (fault === null) {
-          tools.push({ name, description, parameters: parametersJsonSchema, resumable: false, background: null });
+      for (const { tool, error } of server.refused ?? []) refuse(tool, error);
+      const callable = isCallableName(visibleToolName(key, "a"));
+      for (const { name, description, parametersJsonSchema: parameters } of server.tools) {
+        if (callable && !isCallableName(visibleToolName(key, name))) {
+          refuse(name, `a model can't call it as ${reprText(visibleToolName(key, server.hostText(name)))}`);
           continue;
         }
-        // A fault shows parts of the schema, cut, so it may hold a part of a secret that no scrub knows.
-        const text = logJson(parametersJsonSchema);
-        const secret = server.scrubbedText(text) !== text;
-        refused.push({ tool: name, error: secret ? "providers refuse its input schema, which holds a secret of the server's" : fault });
+        const text = logJson(parameters);
+        const bytes = Buffer.byteLength(description) + Buffer.byteLength(text);
+        if (bytes > MAX_TOOL_BYTES) {
+          const [size, most] = [bytes, MAX_TOOL_BYTES].map((count) => Math.ceil(count / 1024));
+          refuse(name, `its description and input schema are ${size} KB, over the ${most} KB an agent offers of one tool`);
+          continue;
+        }
+        const fault = toolSchemaFault(parameters);
+        if (fault !== null) {
+          // A fault shows parts of the schema, cut, so it may hold a part of a secret that no scrub knows.
+          const secret = server.scrubbedText(text) !== text;
+          refuse(name, secret ? "providers refuse its input schema, which holds a secret of the server's" : fault);
+          continue;
+        }
+        tools.push({ name, description, parameters, resumable: false, background: null });
       }
     } catch (error) {
       throw this.keyed(key, error);
@@ -2484,12 +2518,13 @@ const ERROR_KEEP_CHARS = STDERR_KEEP_CHARS;
 /**
  * Return `text`, or when it is longer than `ERROR_KEEP_CHARS` its two halves of that, with how much
  * is cut between them: an error begins with the server and why, and ends with its last stderr lines.
+ * Half an emoji at a cut reads U+FFFD, since the run log can't hold one.
  */
 function cutMiddle(text: string): string {
   const cut = text.length - ERROR_KEEP_CHARS;
   if (cut <= 0) return text;
   const half = ERROR_KEEP_CHARS / 2;
-  return `${text.slice(0, half)}… (${cut} more characters) …${text.slice(-half)}`;
+  return `${text.slice(0, half)}… (${cut} more characters) …${text.slice(-half)}`.toWellFormed();
 }
 
 /**

@@ -473,8 +473,8 @@ The file uses the `mcpServers` format other MCP clients use:
   short names of letters, digits, `_` and `-`. A server whose own name breaks that is left out of
   what `mcp` grants, and fails the start of an agent that names it.
 - A tool whose name breaks it, as `repo.list` does, is left out alone, and so is one the server
-  lists twice, one over 256 KB and one whose schema providers refuse (see
-  [Embedding](/embedding/#tools-and-skills)).
+  lists twice or without a name, one over 256 KB and one whose schema is malformed or providers
+  refuse (see [Embedding](/embedding/#tools-and-skills)).
 - In `command`, `args`, `cwd`, `url` and the values of `env` and `headers`, `${VAR}` reads an
   environment variable, `${VAR:-default}` gives a fallback, and `$$` is a literal `$`. An unset
   variable with no fallback is an error, so keep tokens in the environment, not the file.

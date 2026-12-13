@@ -175,6 +175,7 @@ const ALLOWED: Record<string, string> = {
   "llm_clients/auth/store.ts: PrivateFile.constructor.refreshMarginMs": "time before token expiry to refresh",
   "tools/mcp.ts: MAX_TOOL_BYTES": "an MCP tool's description and schema, past what any model can use",
   "tools/mcp.ts: MAX_PAGES": "tool-list pages read from an MCP server, as the SDK's cap",
+  "tools/mcp.ts: NAMELESS_REFUSED": "nameless tools of an MCP server told one by one, so its listing can't fill a log",
   "tools/mcp.ts: TERMINATE_SESSION_MS": "wait for an HTTP MCP server to end its session on close",
   "tools/types.ts: MAX_NODES": "schema nodes one tool-type translation visits; past it the schema is unchecked, which only widens",
   "cli/memory_bind.ts: ENTRY_TIMEOUT_MS": "wait for the system to look up the account's entry",

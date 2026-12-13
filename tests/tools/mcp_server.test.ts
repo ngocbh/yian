@@ -1186,7 +1186,7 @@ describe("McpServer open and close", () => {
     const schema = { type: "object", properties: {} };
     let deep: Record<string, unknown> = { type: "string" };
     for (let i = 0; i < 120; i++) deep = { type: "object", properties: { a: deep } };
-    // The SDK refuses a listing with a schema like `loose`'s on both ends, so a stand-in lister serves it.
+    // The fake server's SDK refuses to list a schema like `loose`'s, so a stand-in lister serves it.
     const lister = standIn([
       { name: "twin", inputSchema: schema },
       { name: "a", inputSchema: schema },

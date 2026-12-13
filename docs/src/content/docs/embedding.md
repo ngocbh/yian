@@ -1587,10 +1587,11 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
     `error`, a call's `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a
     failed node's message and traceback; a flow tool's caller reads the failure's `model_text`.
     Past 16,384 characters, its middle is cut and it says how much.
-  - A tool yian can't use is dropped alone, and its server stays: one listed twice, with half an
-    emoji in its name, or with a schema a `FunctionTool` refuses. `server.refused` gives each, with
-    why. Half an emoji in a description or an error reads `�`. (The MCP SDK itself refuses a
-    listing with a schema whose `type` isn't `object`, and that server doesn't start.)
+  - A tool yian can't use is dropped alone, and its server stays: one listed twice, without a name,
+    with half an emoji in it, or with an input schema whose `type` isn't `object` or that a
+    `FunctionTool` refuses. `server.refused` gives each, with why, and one without a name as `tool 3
+    of its list`. A malformed `description`, `title`, `annotations` or `outputSchema` is ignored, and
+    the tool stays. Half an emoji in a description or an error reads `�`.
   - An agent isn't offered a tool that would fail each of its model calls. The rules are the same
     for every provider:
     - As `<server>_<tool>`, its name takes only letters, digits, `_` and `-`, at most 64.

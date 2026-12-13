@@ -1,7 +1,7 @@
 /**
- * Random `tools/list` replies of one server of a tool set, each valid for the MCP SDK: whatever its
- * names, descriptions and schemas hold, the run succeeds, the agent keeps the server's good tool and
- * the set's other server, and the log reads back.
+ * Random `tools/list` replies of one server of a tool set, malformed ones too: whatever its names,
+ * descriptions, schemas and other fields hold, the run succeeds, the agent keeps the server's good
+ * tool and the set's other server, and the log reads back.
  */
 
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
@@ -78,14 +78,21 @@ function tooDeep(): unknown {
   return schema;
 }
 
-/** A listed tool the SDK takes: an object's schema whose `properties` is an object and `required` a list of names. */
-function randomTool(): Record<string, unknown> {
+const FIELDS = ["name", "title", "description", "inputSchema", "outputSchema", "annotations", "_meta"];
+
+/**
+ * A listed tool: an object's schema whose `properties` is an object and `required` a list of names, but
+ * for a field in ten, which holds anything, as one entry in ten does.
+ */
+function randomTool(): unknown {
+  if (random() < 0.1) return randomValue(1);
   const { properties, required, ...rest } = random() < 0.5 ? randomSchema(2) : {};
   const inputSchema: Record<string, unknown> = { ...rest, type: "object" };
   if (random() < 0.5) inputSchema["properties"] = { [pick(TEXTS)]: random() < 0.3 ? tooDeep() : randomSchema(2) };
   else if (typeof properties === "object" && properties !== null && !Array.isArray(properties)) inputSchema["properties"] = properties;
   if (Array.isArray(required) && required.every((name) => typeof name === "string")) inputSchema["required"] = required;
-  return { name: pick(TEXTS), ...(random() < 0.5 ? { description: pick(TEXTS) } : {}), inputSchema };
+  const tool = { name: pick(TEXTS), ...(random() < 0.5 ? { description: pick(TEXTS) } : {}), inputSchema };
+  return { ...tool, ...Object.fromEntries(FIELDS.flatMap((field) => (random() < 0.1 ? [[field, randomValue(2)]] : []))) };
 }
 
 /** An unopened server that lists `tools`. */

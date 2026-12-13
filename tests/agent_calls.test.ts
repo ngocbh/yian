@@ -1056,7 +1056,7 @@ nodes:
 output: \${writer.output}
 `;
 
-test("a call-time Azure agent's request isn't rebuilt when the run used its host's key", async () => {
+test("a call-time Azure agent's request is rebuilt though the run used its host's key", async () => {
   const model = new ScriptedModel([textReply("Hi.")], { provider: "azure", model: "dep" });
   const { log } = await run(
     `
@@ -1073,7 +1073,8 @@ output: \${chat.output}
   );
   const [entry] = agentCalls(log);
   const options = { env: NO_ENV, models: serving(model) };
-  expect((await agentCall(log, entry!, options)).request).not.toBeNull();
+  const view = await agentCall(log, entry!, options);
+  expect(view.request).not.toBeNull();
 
   // As recorded when the host passed its key: the endpoint went with the key, in the selection alone.
   let text = readFileSync(log, "utf8");
@@ -1086,12 +1087,7 @@ output: \${chat.output}
     text = text.replace(now, then);
   }
   writeFileSync(log, text);
-  const error = await agentCall(log, entry!, options).catch((e) => e);
-  expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toBe(
-    `run log ${log}: this run used a provider key its host passed, so node 'chat''s request can't be rebuilt`,
-  );
-  expect(error.cause).toBeInstanceOf(BindingError);
+  expect(await agentCall(log, entry!, options)).toEqual(view);
 });
 
 test("agentCall refuses a node that failed at binding, and one whose binding no longer finishes", async () => {

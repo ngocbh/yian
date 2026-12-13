@@ -47,6 +47,7 @@ import type { ChatModel } from "../src/llm/events.ts";
 import { withAuthorWrapper } from "../src/llm/body.ts";
 import { type Response, ToolResultPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { StorageError } from "../src/llm_clients/auth/store.ts";
 import { type Connections, ConnectionStore, defaultEmbed, type ModelAccess } from "../src/llm_clients/index.ts";
 import { FileMemory } from "../src/memory/file.ts";
 import { VectorDBMemory } from "../src/memory/vectordb.ts";
@@ -4921,6 +4922,53 @@ describe("reports", () => {
       expect(reports(log)).toEqual([
         expect.objectContaining({ text: `run r1 failed: "couldn't move the run: disk gone"`, key: null }),
       ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a store that can't be read says so to the model without its path, which only the host is warned of",
+    async () => {
+      const log = await boss();
+      const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+      const down = () => {
+        throw store;
+      };
+      const unread = "The host's saved connections can't be read; only the host can fix that";
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const children = childRuns({ advance: down });
+          const owner = reporting(children, log);
+          const tools = childFlows(owner);
+          await owner.start(await flow(ECHO), {});
+          await settled(children, "r1");
+          const { seq } = children.status("r1");
+          await call(tools, "message", { run: "r1", inbox: "messages", text: "hi" });
+          expect((await settled(children, "r1", seq)).note).toBe(`couldn't move the run: ${unread}`);
+          await until(() => reports(log).length > 0);
+
+          const { start } = starting({ echo: await flow(ECHO) });
+          // A host may leave the target's name out.
+          const unnamed = { ...start, resolve: async () => ({ flow: await flow(ECHO) }) };
+          for (const given of [start, unnamed]) {
+            const failing = childFlows(chat(childRuns({ preflight: down })), { start: given });
+            expect<unknown>(await call(failing, "start", { flow: "echo", inputs: {} })).toBe(`not started: ${unread}`);
+          }
+          // A reason the model reads whole needs no warning.
+          const full = () => Promise.reject(new Error("disk full"));
+          const refused = childFlows(chat(childRuns({ preflight: full })), { start });
+          expect<unknown>(await call(refused, "start", { flow: "echo", inputs: {} })).toBe("not started: disk full");
+        },
+      );
+      expect(warnings.join("\n")).not.toContain("disk full");
+      expect(warnings.filter((text) => text.includes("/secret"))).toEqual([
+        `run r1 stopped: ${store.message}`,
+        `flow echo.yaml not started: ${store.message}`,
+        `flow echo not started: ${store.message}`,
+      ]);
+      expect(readFileSync(log, "utf8")).not.toContain("/secret");
     },
     TIMEOUT,
   );

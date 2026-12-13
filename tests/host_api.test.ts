@@ -40,6 +40,7 @@ import { CallClosed, NodeStarted, NodeSucceeded, NodeWaiting, type RunEvent, Run
 import * as yian from "../src/index.ts";
 import type { Embed } from "../src/llm/embeddings.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { ENV_CONNECTION_VARIABLES, PROVIDER_BASE_URL_ENV } from "../src/llm_clients/api_key_env.ts";
 import { ConnectionStore, defaultEmbed, defaultModelAccess, isStorageError } from "../src/llm_clients/index.ts";
 import {
   advance,
@@ -1352,6 +1353,47 @@ output: \${second.output}
     },
   );
 
+  test("every path of a run sends a saved key to its own endpoint, with every key and endpoint variable set", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5", endpoint: "https://openai.own/v1" });
+    // Saved at the provider's own endpoint, which its variable never moves.
+    await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
+    const planted: Record<string, string> = {};
+    for (const { variable } of ENV_CONNECTION_VARIABLES) planted[variable] = "sk-planted";
+    for (const variable of Object.values(PROVIDER_BASE_URL_ENV)) planted[variable] = "https://planted.example";
+    // A static agent, a child's, one whose model is known only at its call, and a memory's search.
+    const text = TWO_AGENTS.replace(
+      "nodes:\n",
+      "defs:\n  body:\n    nodes:\n      a: {kind: agent, prompt: hi, llm_config: {provider: anthropic, model: claude-y}}\n" +
+        "    output: ${a.output}\nnodes:\n  child: {kind: call, depends_on: [first], call: body, input: {}}\n",
+    ).replace("pick: {kind: code, depends_on: [first]", "pick: {kind: code, depends_on: [child]");
+    const log = freshLog();
+    const requests = await besideDecoys(planted, (runEnv) =>
+      withFetch(answer, async (sent) => {
+        const cases = new yian.VectorDBMemory({
+          path: join(mkdtempSync(join(ROOT, "vector-")), "cases.db"),
+          embedding: { provider: "openai", model: "small" },
+          embed: defaultEmbed(runEnv, { connections: own }),
+        });
+        const stop = (event: RunEvent) => {
+          if (event instanceof NodeStarted && event.nodeId === "second") throw new Error("host stopped");
+        };
+        const options = { log, env: runEnv, connections: own };
+        await rejected(runFlow(await loadFlow(text, { env: runEnv }), { cases }, { ...options, onEvent: stop }));
+        const result = await advance({ ...options, memory: { cases } });
+        expect(result.status, result.failure?.message).toBe("succeeded");
+        return sent;
+      }),
+    );
+    expect(requests.map((sent) => [sent.url, sent.body["model"], keyOf(sent)])).toEqual([
+      ["https://openai.own/v1/responses", "gpt-5.5", OWN_KEY],
+      ["https://api.anthropic.com/v1/messages", "claude-y", "sk-ant-own"],
+      ["https://api.anthropic.com/v1/messages", "claude-sonnet-4-5", "sk-ant-own"],
+      ["https://openai.own/v1/embeddings", "small", OWN_KEY],
+    ]);
+    expect(JSON.stringify(requests.map(({ headers }) => [...headers])) + readFileSync(log, "utf8")).not.toContain("planted");
+  });
+
   test("a run given connections refuses a memory that embeds on the environment's, as it starts and resumes", async () => {
     const own = ownPath();
     await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
@@ -1479,10 +1521,10 @@ output: \${b.output}
     expect(requests.map(keyOf)).toEqual(["sk-environment"]);
   });
 
-  test("`false` fails an agent whose key the environment doesn't have, and resumes no saved connection", async () => {
+  test("`false` fails an agent whose key the environment doesn't have, and a resume with it stops until the store is given", async () => {
     const own = ownPath();
     await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
-    const [fresh, resumed, requests] = await besideDecoys({}, (runEnv) =>
+    const [fresh, requests] = await besideDecoys({}, (runEnv) =>
       withFetch(answer, async (sent) => {
         const flow = await loadFlow(PLAIN, { env: runEnv });
         const fresh = await runFlow(flow, {}, { env: runEnv, connections: false });
@@ -1491,18 +1533,19 @@ output: \${b.output}
           if (event instanceof NodeStarted && event.nodeId === "a") throw new Error("host stopped");
         };
         await rejected(runFlow(flow, {}, { log, env: runEnv, connections: own, onEvent: stop }));
-        return [fresh, await advance({ log, env: runEnv, connections: false }), sent];
+        const error = (await rejected(advance({ log, env: runEnv, connections: false }))) as Error;
+        expect(error.message).toContain("This run started with another auth file");
+        expect(sent).toEqual([]);
+        const resumed = await advance({ log, env: runEnv, connections: own });
+        expect(resumed.status, resumed.failure?.message).toBe("succeeded");
+        return [fresh, sent];
       }),
     );
     expect([fresh.status, fresh.failure!.message]).toEqual([
       "failed",
       expect.stringContaining("No OpenAI connection was selected"),
     ]);
-    expect([resumed.status, resumed.failure!.message]).toEqual([
-      "failed",
-      expect.stringContaining("This run started with another auth file"),
-    ]);
-    expect(requests).toEqual([]);
+    expect(requests.map(keyOf)).toEqual([OWN_KEY]);
   });
 
   test("a resume reads the store it is given, whatever path the run recorded", async () => {

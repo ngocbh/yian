@@ -536,7 +536,11 @@ const ROUTE_CASES: RouteCase[] = [
   {
     name: "azure",
     config: { provider: "azure", model: "my-deploy", base_url: "https://res.openai.azure.com/" },
-    env: { AZURE_OPENAI_API_KEY: "test-azure-key", OPENAI_API_VERSION: "2025-03-01-preview" },
+    env: {
+      AZURE_OPENAI_API_KEY: "test-azure-key",
+      AZURE_OPENAI_ENDPOINT: "https://res.openai.azure.com",
+      OPENAI_API_VERSION: "2025-03-01-preview",
+    },
     url: "https://res.openai.azure.com/openai/deployments/my-deploy/chat/completions?api-version=2025-03-01-preview",
     credential: { "api-key": "test-azure-key" },
     reply: CHAT_OK,
@@ -560,8 +564,8 @@ const ROUTE_CASES: RouteCase[] = [
   {
     name: "ollama with userinfo",
     config: { provider: "ollama", model: "qwen3" },
-    env: { OLLAMA_BASE_URL: "http://user:pw@gpu-box:11434" },
-    url: "http://gpu-box:11434/api/chat",
+    env: { OLLAMA_BASE_URL: "https://user:pw@gpu-box:11434" },
+    url: "https://gpu-box:11434/api/chat",
     credential: { authorization: "Basic dXNlcjpwdw==" },
     reply: OLLAMA_OK,
     contentType: "application/x-ndjson",

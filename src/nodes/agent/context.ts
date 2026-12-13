@@ -19,7 +19,6 @@ import { ProviderError } from "../../llm/errors.ts";
 import type { ChatModel } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
 import { MediaPart, Message, NamedTool, type Part, Request, Response, TextPart, Usage } from "../../llm/messages.ts";
-import { isStorageError } from "../../llm_clients/auth/store.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { isSystemError, type Scheduler, syncFolder, warn } from "../../platform.ts";
 import type { Skill } from "../../skills/catalog.ts";
@@ -767,18 +766,12 @@ function usageStep(usage: UsageCounts | null): ValueRecord | null {
   };
 }
 
-/** The recorded kind of an auth-store fault, whose name is `AuthError` (`StorageError`). */
-export const STORAGE_ERROR_KIND = "StorageError";
-
 /**
- * Return a failed call's recorded error: its kind (a `ProviderError`'s kind, `StorageError` for an
- * auth-store fault, else the error's name) and message, lone surrogates as `?`.
+ * Return a failed call's recorded error: its kind (a `ProviderError`'s kind, else the error's name) and
+ * message, lone surrogates as `?`.
  */
 function errorStep(error: unknown): { kind: string; message: string } {
-  let kind: string;
-  if (error instanceof ProviderError) kind = error.kind;
-  else if (isStorageError(error)) kind = STORAGE_ERROR_KIND;
-  else kind = error instanceof Error ? error.name : typeof error;
+  const kind = error instanceof ProviderError ? error.kind : error instanceof Error ? error.name : typeof error;
   const message = error instanceof Error ? error.message : String(error);
   return { kind: jsonSafeText(kind), message: jsonSafeText(message) };
 }

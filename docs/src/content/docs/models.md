@@ -189,11 +189,12 @@ A connection is where requests go and the credentials sent with them. None of it
 | Extra headers, such as a gateway token | `yian connection add anthropic --header NAME=VARIABLE` (the value is read from that variable) |
 | Another endpoint | `yian connection add work --provider openai --endpoint URL`, or for a key from the environment `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `VLLM_BASE_URL` or `OLLAMA_BASE_URL` |
 
-A saved login is sent only to the endpoint it was saved with: its variable counts when you save it,
-not when a flow runs (see [yian connection](/cli/#yian-connection)). For a key from the
-environment, the variable counts when the flow runs. `OPENAI_BASE_URL` must use `https`; plain
-`http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never crosses the network in
-cleartext.
+A key goes only to its own connection's endpoint. A saved login is sent to the endpoint it was saved
+with, whatever the environment says when a flow runs (see [yian connection](/cli/#yian-connection)).
+A key from the environment is sent to its provider's endpoint variable, read when the flow runs, else
+to the provider's own endpoint. Beside a key, or the user name and password of an Ollama URL, the URL
+must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never
+crosses the network in cleartext.
 
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so
@@ -220,21 +221,16 @@ A variable that still comes from `process.env` can change which key is sent, or 
 To hide one, set it to `""` in `own`.
 
 Pass the same `env` and `connections` to `advance`, since the key is never recorded. Without the
-key, an agent that needs it fails, and so does one whose OpenAI key changed. The run is then recorded
-as `failed`, and the right key can't resume it. For other providers a changed key isn't noticed: it
-is sent.
-
-**Flows you don't trust.** A flow that sets an Azure `base_url` gets the Azure key in `env` sent
-there. To run such flows, save the Azure login in a store of your own, which sends it only to the
-endpoint it was saved with, and hide `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_AD_TOKEN` in
-`env`.
+key, or with another OpenAI key or endpoint, the run stops as a
+[host fault](/reference/#host-faults) and goes on once `env` is right. For other providers another
+key or endpoint isn't noticed: the key is sent to the endpoint beside it.
 
 ### Azure and local models
 
-**Azure.** `model` is the deployment name and `base_url` the resource endpoint. Both may go in
-a flow. A deployment's name is yours, so set `api: responses` for one served only through the
-Responses API, such as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API version, for runs and
-for `yian connection add azure`:
+**Azure.** `model` is the deployment name. `base_url`, which you may leave out, says which resource
+it is on. Both may go in a flow. A deployment's name is yours, so set `api: responses` for one
+served only through the Responses API, such as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API
+version, for runs and for `yian connection add azure`:
 
 ```yaml check=fragment
 llm_config:
@@ -246,13 +242,17 @@ llm_config:
 `yian connection add azure --endpoint URL --model DEPLOYMENT` saves both, and fills them for Azure
 agents that leave them unset. It checks the deployment where a run with no `api` sends it. If Chat
 Completions refuses it with HTTP 400 and the Responses API answers, the login is saved, and it says
-to set `api: responses`. Without a saved login, a run uses
-`AZURE_OPENAI_AD_TOKEN` (a bearer token), then `AZURE_OPENAI_API_KEY`.
+to set `api: responses`.
+
+Without a saved login, a run sends `AZURE_OPENAI_AD_TOKEN` (a bearer token), else
+`AZURE_OPENAI_API_KEY`, to the resource in `AZURE_OPENAI_ENDPOINT`, which must be set. A `base_url`
+that names another resource is refused, so a flow can't send your key elsewhere.
 
 **Local models.** Ollama takes no key and is called at `OLLAMA_BASE_URL` (default
 `http://localhost:11434`). vLLM is called at `VLLM_BASE_URL` (default `http://localhost:8000/v1`)
-and needs `VLLM_API_KEY` only when its server was started with a key. A saved login keeps the address
-it was saved with.
+and needs `VLLM_API_KEY` only when its server was started with a key. Beside that key, `VLLM_BASE_URL`
+must use `https`, or `http` to `localhost`, `127.0.0.1` or `[::1]`. For a server that takes no key,
+leave the key unset. A saved login keeps the address it was saved with.
 
 ## ChatGPT subscription
 
@@ -273,9 +273,10 @@ subscription offers with `yian models --connection me`.
 A run records which login each agent used, never the key. Saving that login again with a new key,
 new header values or another model keeps it, and so do renaming it and signing in again to the same
 ChatGPT account: an unfinished run resumes with what is saved now. If you remove the login, or save it with
-another endpoint, organization, project, ChatGPT account or other header names, the resume fails:
-start a new run. Until then, a run keeps using an API key it has read; on a subscription it
-fails at its next model call.
+another endpoint, organization, project, ChatGPT account or other header names, the run stops as a
+[host fault](/reference/#host-faults): put the login's file back to resume it, or start a new run.
+An agent reads an API key once, as it starts, and finishes with it; a subscription's tokens are read
+for each model call.
 
 yian can't tell a new API key from another account's, so `yian connection add` says when the key or a
 header value changed. For another account, remove the login before you save it, so no unfinished run

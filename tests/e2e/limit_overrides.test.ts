@@ -401,6 +401,7 @@ for (const numWorkers of [0, 2]) {
     const env = hostEnv(dir, {
       YIAN_MAX_AGENT_OUTPUT_NESTING: String(levels),
       AZURE_OPENAI_API_KEY: "k",
+      AZURE_OPENAI_ENDPOINT: "https://x.openai.azure.com",
       OPENAI_API_VERSION: "2025-03-01-preview",
     });
     // A `gpt-4` deployment sends structured output as a forced tool call, after the open-schema

@@ -290,7 +290,7 @@ A resume does this:
 | `succeeded`, `failed`, `cancelled` | The run ended | Returns the recorded result and writes nothing |
 | `waiting` | Every unfinished node is waiting | Wakes the nodes whose answer or deadline has arrived; if none has, no background call is left to reconcile and `--num-workers` is unchanged, writes nothing and returns `waiting` |
 | `stopped` | The host stopped the run (`run_stopped`) | Runs the stopped nodes again |
-| `crashed` | The process ended without a stop | Runs the unfinished nodes again, each counted as a crashed attempt |
+| `crashed` | The process ended without a stop, or a [host fault](/reference/#host-faults) such as a missing login cut the run | Runs the unfinished nodes again, each counted as a crashed attempt |
 | `unstarted` | The process ended before the run's inputs were recorded | Refuses; delete the log and start the run again |
 | `running` | Another process holds the lock | Refuses |
 
@@ -308,7 +308,7 @@ You give these again, since the log doesn't hold them:
 
 | Give again | Why |
 |---|---|
-| API keys, in the environment | Keys are never recorded |
+| API keys, in the environment, and saved logins | The log records which login an agent uses, never a key, its header values or your login file's contents |
 | The same MCP servers and skills | Agents' tools and skills must match the recorded descriptions, and tools their recorded `resumable` flags. A server yian opens on first use isn't checked: an agent keeps the tools it was offered, and a new agent start reuses the run's listing of the server, unless its `version` or `tools` filter changed. You may also leave such a server out, pass it again at a later resume, or move it into a tool set ([what each case does](/embedding/#leave-a-server-out)). A tool set an agent grants must be passed again, though it may be empty |
 | The same tool modules, at the same paths | A resume imports each module again; agents' module tools must match the recorded ones, and a module granted whole must export the same tools |
 | The same `YIAN_*` settings | A resume refuses settings that differ from the recorded ones |

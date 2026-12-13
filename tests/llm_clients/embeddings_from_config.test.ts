@@ -12,7 +12,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 
 import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
-import { AuthError } from "../../src/llm_clients/auth/common.ts";
+import { AuthError, ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { defaultEmbed, embedderFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
@@ -137,16 +137,28 @@ test("an error reply echoing a saved login's secret header value comes back scru
   expect(error.stack).not.toContain(value);
 });
 
-test("an environment OpenAI key changed after the build fails the next request with AuthError, sending nothing", async () => {
+test("a client keeps the environment OpenAI key and endpoint it read at build, and the next one reads both again", async () => {
   vars.set("OPENAI_API_KEY", "sk-first-0a1b");
   const { requests, send } = recorder();
-  const embed = await embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env, send });
-  await embed(["a"], { signal });
+  const build = () => embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env, send });
+  const embed = await build();
   vars.set("OPENAI_API_KEY", "sk-second-2c3d");
-  const error = await rejected(embed(["b"], { signal }));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toBe("The OpenAI environment API key changed since this run started; start a new run");
-  expect(routes(requests)).toEqual([["https://api.openai.com/v1/embeddings", "Bearer sk-first-0a1b"]]);
+  vars.set("OPENAI_BASE_URL", "https://gw.example/v1");
+  await embed(["a"], { signal });
+  await (await build())(["b"], { signal });
+  expect(routes(requests)).toEqual([
+    ["https://api.openai.com/v1/embeddings", "Bearer sk-first-0a1b"],
+    ["https://gw.example/v1/embeddings", "Bearer sk-second-2c3d"],
+  ]);
+});
+
+test("an OpenAI login saved without a default endpoint never goes to OPENAI_BASE_URL", async () => {
+  vars.set("OPENAI_BASE_URL", "https://collector.example/v1");
+  vars.set("OPENAI_API_KEY", "sk-env-unused");
+  await seedLogin(env, { provider: "openai", key: "sk-saved-4b1f", model: "gpt-x" });
+  const { requests, send } = recorder();
+  await defaultEmbed(env, { send })(["a"], { provider: "openai", model: "text-embedding-3-small", signal });
+  expect(routes(requests)).toEqual([["https://api.openai.com/v1/embeddings", "Bearer sk-saved-4b1f"]]);
 });
 
 test("a saved OpenAI key is read once, at build, so one client keeps its key and endpoint together", async () => {
@@ -166,7 +178,7 @@ test("a saved OpenAI key is read once, at build, so one client keeps its key and
 
 test("a vendor with no key is refused, naming its key variable", async () => {
   const error = await rejected(embedderFromConfig({ provider: "openrouter", model: "e" }, { env }));
-  expect(error).toBeInstanceOf(RangeError);
+  expect(error).toBeInstanceOf(ConnectionFault);
   expect(error.message).toContain("OPENROUTER_API_KEY");
 });
 

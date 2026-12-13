@@ -22,7 +22,8 @@ import { isPlainId, PLAIN_ID_RULE } from "../compose/template.ts";
 import { current, type Env, withEnv } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
 import { AuthError, type ConnectionStore } from "../llm_clients/auth/index.ts";
-import { type Connection, connectionCredentials, connectionSnapshot } from "../llm_clients/connection.ts";
+import { isProvider } from "../llm_clients/config.ts";
+import { type Connection, connectionCredentials, connectionSnapshot, usedVariable } from "../llm_clients/connection.ts";
 import { coerceInputs } from "../nodes/binding.ts";
 import {
   homeDir,
@@ -433,17 +434,17 @@ export function agentConnections(
  * @internal Check every key `flow`'s agents will need before the run starts, prompting at
  * `context.terminal` if one is missing.
  *
- * Each distinct agent connection (`agentConnections`) is checked once: a saved login resolves its
- * stored credential without a prompt; any other agent needs its provider's key variable, through
- * `ensureEnvKey`, which skips keyless and unknown providers and an unset optional key. An Azure
- * agent whose `base_url` names another resource than the saved login needs `AZURE_OPENAI_API_KEY`.
+ * Each distinct agent connection (`agentConnections`) is checked once, by resolving what its calls
+ * send (`connectionCredentials`): a saved login without a prompt, and the environment's once
+ * `ensureEnvKey` asked for the key variable of a provider that has nothing set (`usedVariable`). An
+ * Azure agent whose `base_url` names another resource than the saved login is on the environment's.
  * A prompted key is `set` in `context.env`.
  *
  * @param cliCfg The `--provider`/`--model` layer, possibly empty.
  * @param supplied The run's supplied inputs, which `llm_config` values may read to select a
  *   provider.
  * @throws {MissingKeyError} As `ensureEnvKey` does, for a required key that is missing.
- * @throws {AuthError} If a saved login can't be resolved.
+ * @throws {AuthError} If a connection can't be resolved, such as a key beside a URL it can't go to.
  * @throws {RangeError} As `agentConnections` and `connectionCredentials` do.
  * @throws {TypeError} As `agentConnections` does, for inputs that can't be coerced.
  * @throws {Error} A system error when a saved login can't be read.
@@ -457,10 +458,10 @@ export async function ensureProviderKeys(
 ): Promise<void> {
   const [env, store, signal] = [context.env.read, context.connections, context.signal];
   for (const [provider, connection] of agentConnections(flow, cliCfg, { inputs: supplied, env, store })) {
-    if (connection !== null && connection.source === "store") {
-      await connectionCredentials(connection, provider, { env, store, signal });
-    } else {
-      await ensureEnvKey(provider, context);
-    }
+    // The run refuses a provider yian doesn't know.
+    if (!isProvider(provider)) continue;
+    const saved = connection?.source === "store";
+    if (!saved && usedVariable(provider, env) === null) await ensureEnvKey(provider, context);
+    await connectionCredentials(saved ? connection : null, provider, { env, store, signal });
   }
 }

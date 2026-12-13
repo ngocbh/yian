@@ -6,7 +6,7 @@
  * `runFlow` with the test's environment.
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,13 @@ import type { Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { planStructured, structuredTarget } from "../../src/llm/structured.ts";
-import { ApiKeyCredentials, AuthError, HttpResponse, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
+import {
+  ApiKeyCredentials,
+  AuthError,
+  ConnectionFault,
+  HttpResponse,
+  OAuthCredentials,
+} from "../../src/llm_clients/auth/common.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
@@ -172,36 +178,27 @@ test("snapshot does not follow reconnect", async () => {
   expect(requests).toEqual([]);
 });
 
-test("api environment identity checked on every request", async () => {
+test("the environment's identity is checked at every build, whose model keeps the key it read", async () => {
   vars.set("OPENAI_API_KEY", "first-secret");
   const config = resolveModelConfig({ provider: "openai", model: "gpt-5.5" }, { env });
   const { requests, send } = recorder(TEXT_REPLY);
   const model = await build(config, send);
   vars.set("OPENAI_API_KEY", "second-secret");
-  const error = await rejected(collect(model.stream(HI)));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("changed");
-  expect(requests).toEqual([]);
+  await collect(model.stream(HI));
+  const error = await rejected(build(config, send));
+  expect(error).toBeInstanceOf(ConnectionFault);
+  expect(error.message).toBe(
+    "OPENAI_API_KEY changed since this run started; set it back to resume this run, or start a new run",
+  );
+  expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer first-secret"]);
 });
 
-test("changed environment key says start a new run", async () => {
-  // A changed key is reported after the failure is recorded, so restoring it can't help.
-  vars.set("OPENAI_API_KEY", "first-secret");
-  const connection = connectionSnapshot({ env }).connections["openai"];
-  vars.set("OPENAI_API_KEY", "second-secret");
-  const error = await rejected(connectionCredentials(connection, "openai", { env }));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("changed since this run started; start a new run");
-  expect(error.message).not.toContain("restore");
-});
-
-test("a replaced store connection names one fix", async () => {
-  // A pinned saved connection that was replaced names one fix, without 'reconnect'.
+test("a replaced store connection is a fault", async () => {
   await seedLogin(env, { provider: "openai", key: "old-secret", model: "gpt-5.5" });
   const connection = connectionSnapshot({ env }).connections["openai"];
   await seedLogin(env, { provider: "openai", key: "new-secret", model: "gpt-5.5", organization: "org-b" });
   const error = await rejected(connectionCredentials(connection, "openai", { env }));
-  expect(error).toBeInstanceOf(AuthError);
+  expect(error).toBeInstanceOf(ConnectionFault);
   expect(error.message).toBe(CHANGED);
 });
 
@@ -263,7 +260,8 @@ test("saved api key ignores incidental environment", async () => {
 });
 
 const GATEWAY = "https://gateway.example.com/v1";
-const CHANGED = "The saved openai connection this run uses changed; start a new run";
+const CHANGED =
+  "The saved openai connection this run uses changed; restore it to resume this run, or start a new run";
 
 test.each([
   ["a gateway's", GATEWAY, GATEWAY],
@@ -299,9 +297,7 @@ test("a pinned record whose endpoint isn't its connection's is refused, as on a 
   expect((await rejected(build(config, send))).message).toBe(CHANGED);
   const flow = await loadFlow(SLOW_THEN_AGENT.replace("{extra}", ""));
   const models = { env, createModel: () => build(config, send) };
-  const result = await runFlow(flow, { topic: "x" }, { env, models });
-  expect(result.status).toBe("failed");
-  expect(result.failure?.message).toContain(CHANGED);
+  expect((await rejected(runFlow(flow, { topic: "x" }, { env, models }))).message).toBe(CHANGED);
   expect(requests).toEqual([]);
   const { credentials, endpoint } = await connectionCredentials({ ...pinned, endpoint: GATEWAY }, "openai", { env });
   expect([(credentials as ApiKeyCredentials).apiKey, endpoint]).toEqual(["gateway-key", GATEWAY]);
@@ -461,6 +457,21 @@ test("a refused refresh keeps its HTTP status on the rewrapped AuthError", async
   );
   expect((error as AuthError).status).toBe(401);
   expect(error.cause).toBe(refused);
+});
+
+test("a login removed while its refresh is refused is a connection that is gone", async () => {
+  const credentialId = await expiringSubscription();
+  const connection = resolveModelConfig({}, { env })["_connection"];
+  const refresh = async () => {
+    // Removed by hand: `yian connection remove` waits for the refresh.
+    const path = authStore().path;
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...saved, connections: {}, default: null, provider_defaults: {} }));
+    throw new AuthError("OpenAI authentication request failed (HTTP 401)", { status: 401 });
+  };
+  const error = await rejected(connectionCredentials(connection, "openai", { env, refresh }));
+  expect(error).toBeInstanceOf(ConnectionFault);
+  expect(error).toMatchObject({ code: "provider.connection_missing", recordedId: credentialId });
 });
 
 test("endpoint metadata cannot record embedded secrets", () => {

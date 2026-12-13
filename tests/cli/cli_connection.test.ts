@@ -94,7 +94,7 @@ import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Scheduler, type Send, virtualScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { shellWords } from "../docs/doc_blocks.ts";
-import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
+import { chatText, recorder, rejected, type Replier, responsesText, withFetch } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
 let tmp: string;
@@ -656,12 +656,14 @@ describe("models usage", () => {
 });
 
 describe("models --provider", () => {
+  const OPENROUTER = "https://openrouter.ai/api/v1";
+
   test("sends the stripped stdin key, the lowercased provider and the default timeout", async () => {
     const fake = fakeListModels();
     const result = await run(models, modelsArgs({ provider: "OpenRouter", json: true }), fakeIo({ stdin: " k\n" }), fake);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out)).toEqual({ format: "yian.cli.v1", models: ["m-b", "m-a"] });
-    expect(fake.calls).toEqual([{ provider: "openrouter", options: { apiKey: "k", baseUrl: null, timeout: 8 } }]);
+    expect(fake.calls).toEqual([{ provider: "openrouter", options: { apiKey: "k", baseUrl: OPENROUTER, timeout: 8 } }]);
   });
 
   test("YIAN_MODEL_LIST_TIMEOUT_SECONDS sets the default timeout", async () => {
@@ -670,7 +672,7 @@ describe("models --provider", () => {
     const args = modelsArgs({ provider: "openrouter", json: true });
     const result = await withEnv(env, () => run(models, args, fakeIo({ stdin: "k" }), fake));
     expect(result.code).toBe(0);
-    expect(fake.calls).toEqual([{ provider: "openrouter", options: { apiKey: "k", baseUrl: null, timeout: 20 } }]);
+    expect(fake.calls).toEqual([{ provider: "openrouter", options: { apiKey: "k", baseUrl: OPENROUTER, timeout: 20 } }]);
   });
 
   test.each<[string, { stdin?: string; isTTY?: boolean }]>([
@@ -690,18 +692,20 @@ describe("models --provider", () => {
     expect(fake.calls[0]!.options).toEqual({ apiKey: "k", baseUrl: "https://gateway.example/api/v1", timeout: 0.5 });
   });
 
-  /** A `listModels` over a fake transport that records each requested URL and lists `gateway-model`. */
+  /** A `listModels` over a fake transport that records each request's URL and `Authorization`, and lists `gateway-model`. */
   function recordedListing() {
     const urls: string[] = [];
+    const authorizations: (string | undefined)[] = [];
     const listing: AuthDeps["listModels"] = (provider, options) =>
       listModels(provider, {
         ...options,
-        request: async (_method, url) => {
+        request: async (_method, url, { headers }) => {
           urls.push(url);
+          authorizations.push(headers?.["Authorization"]);
           return new HttpResponse(200, { data: [{ id: "gateway-model" }] });
         },
       });
-    return { urls, listing };
+    return { urls, authorizations, listing };
   }
 
   test("text writes every listed id at once, one per line", async () => {
@@ -734,32 +738,57 @@ describe("models --provider", () => {
     expect(result).toEqual({ code: 0, out: "gpt-a\n", err: "" });
   });
 
-  test("openai lists OPENAI_BASE_URL when it is set and sends nothing to api.openai.com", async () => {
+  const GATEWAY = "https://gateway.example.com/v1";
+  const KEYED = { stdin: "private-key" };
+
+  test.each<[string, string, Record<string, string>, { stdin?: string }, string]>([
+    ["openai", "OPENAI_BASE_URL", { OPENAI_BASE_URL: GATEWAY }, KEYED, `${GATEWAY}/models`],
+    ["anthropic", "ANTHROPIC_BASE_URL", { ANTHROPIC_BASE_URL: GATEWAY }, KEYED, `${GATEWAY}/v1/models?limit=1000`],
+    ["google", "GOOGLE_GEMINI_BASE_URL", { GOOGLE_GEMINI_BASE_URL: GATEWAY }, KEYED, `${GATEWAY}/v1beta/models?pageSize=1000`],
+    ["vllm", "VLLM_BASE_URL", { VLLM_BASE_URL: GATEWAY }, KEYED, `${GATEWAY}/models`],
+    ["vllm", "VLLM_BASE_URL without a key", { VLLM_BASE_URL: "http://lan-box:8000/v1" }, {}, "http://lan-box:8000/v1/models"],
+    ["ollama", "OLLAMA_BASE_URL", { OLLAMA_BASE_URL: "https://me:pw@box.example" }, KEYED, "https://box.example/api/tags"],
+    ["anthropic", "no other's variable", { OPENAI_BASE_URL: GATEWAY }, KEYED, "https://api.anthropic.com/v1/models?limit=1000"],
+    ["openrouter", "its built-in host without a key", { OPENAI_BASE_URL: GATEWAY }, {}, `${OPENROUTER}/models`],
+  ])("%s lists where a run's calls go: %s", async (provider, _, env, stdin, url) => {
     const recorded = recordedListing();
-    const io = fakeIo({ stdin: "private-key", env: { OPENAI_BASE_URL: "https://gateway.example.com/v1" } });
-    const result = await run(models, modelsArgs({ provider: "openai" }), io, { listModels: recorded.listing });
-    expect(result).toMatchObject({ code: 0, out: "gateway-model\n" });
-    expect(recorded.urls).toEqual(["https://gateway.example.com/v1/models"]);
-    expect(recorded.urls.some((url) => url.includes("api.openai.com"))).toBe(false);
+    const result = await run(models, modelsArgs({ provider }), fakeIo({ ...stdin, env }), { listModels: recorded.listing });
+    expect(recorded.urls).toEqual([url]);
+    expect(result.out + result.err).not.toContain("private-");
   });
 
-  test("an invalid OPENAI_BASE_URL fails the openai listing without a request", async () => {
+  test("ollama lists with the user name and password in its variable, never the key", async () => {
     const recorded = recordedListing();
-    const io = fakeIo({ stdin: "private-key", env: { OPENAI_BASE_URL: "http://gateway.example.com/v1" } });
-    const result = await run(models, modelsArgs({ provider: "openai" }), io, { listModels: recorded.listing });
+    const io = fakeIo({ ...KEYED, env: { OLLAMA_BASE_URL: "https://me:pw@box.example" } });
+    await run(models, modelsArgs({ provider: "ollama" }), io, { listModels: recorded.listing });
+    expect(recorded.authorizations).toEqual([`Basic ${btoa("me:pw")}`]);
+  });
+
+  test.each([
+    ["openai", "OPENAI_BASE_URL", "http://gateway.example.com/v1"],
+    ["anthropic", "ANTHROPIC_BASE_URL", "http://gateway.example.com/v1"],
+    ["vllm", "VLLM_BASE_URL", "http://lan-box:8000/v1"],
+    ["ollama", "OLLAMA_BASE_URL", "http://me:private-pw@box.example"],
+  ])("%s's listing fails without a request when %s can't take the key, naming it", async (provider, variable, url) => {
+    const recorded = recordedListing();
+    const io = fakeIo({ stdin: "private-key", env: { [variable]: url } });
+    const result = await run(models, modelsArgs({ provider, json: true }), io, { listModels: recorded.listing });
     expect(result.code).toBe(1);
-    expect(result.err).toContain("Couldn't list the openai models: invalid request");
+    expect(JSON.parse(result.out).error).toEqual({
+      code: "models.failed",
+      message: expect.stringContaining(`Couldn't list the ${provider} models: ${variable} `),
+      status: null,
+    });
     expect(result.out + result.err).not.toContain("private-");
     expect(recorded.urls).toEqual([]);
   });
 
-  test("--base-url wins over OPENAI_BASE_URL, and other providers ignore OPENAI_BASE_URL", async () => {
+  test("--base-url wins over the provider's variable, even one that can't be used", async () => {
     const fake = fakeListModels();
-    const env = { OPENAI_BASE_URL: "https://gateway.example.com/v1" };
+    const env = { OPENAI_BASE_URL: "http://gateway.example.com/v1" };
     const explicit = modelsArgs({ provider: "openai", "base-url": "https://other.example/v1" });
-    await run(models, explicit, fakeIo({ stdin: "k", env }), fake);
-    await run(models, modelsArgs({ provider: "openrouter" }), fakeIo({ stdin: "k", env }), fake);
-    expect(fake.calls.map((call) => call.options["baseUrl"])).toEqual(["https://other.example/v1", null]);
+    expect((await run(models, explicit, fakeIo({ stdin: "k", env }), fake)).code).toBe(0);
+    expect(fake.calls.map((call) => call.options["baseUrl"])).toEqual(["https://other.example/v1"]);
   });
 
   test.each<[string, string, bigint | null]>([
@@ -3885,6 +3914,33 @@ describe("connection remove", () => {
     expect(JSON.parse((await call("remove", "box", "--json")).out).provider_uses).toBe("env:AZURE_OPENAI_AD_TOKEN");
   });
 
+  test.each<[string, Record<string, string>, string | null, [string, string] | null]>([
+    ["its key", AZURE, "env:AZURE_OPENAI_API_KEY", ["api-key", "k"]],
+    ["its token", { ...AZURE, AZURE_OPENAI_API_KEY: "", AZURE_OPENAI_AD_TOKEN: "t" }, "env:AZURE_OPENAI_AD_TOKEN", ["authorization", "Bearer t"]],
+    ["its key with no endpoint", { AZURE_OPENAI_API_KEY: "k" }, null, null],
+    ["its key, for a run that names no provider", { ...AZURE, YIAN_DEFAULT_PROVIDER: "azure" }, "env:AZURE_OPENAI_API_KEY", ["api-key", "k"]],
+  ])("an azure run sends what the commands say it uses: %s", async (_, vars, name, sent) => {
+    const { store, call, env } = await threeConnections({ ...vars, OPENAI_API_VERSION: "2024-10-21", HOME: tmp });
+    await store.add("box", { provider: "azure", credentials: new ApiKeyCredentials("private-box"), model: "d", endpoint: "https://box.openai.azure.com" });
+    expect(JSON.parse((await call("remove", "box", "--json")).out).provider_uses).toBe(name);
+    const said = (await call("default", "claude")).out;
+    const unnamed = "YIAN_DEFAULT_PROVIDER" in vars;
+    if (unnamed) expect(said).toContain(`so runs that name no provider use '${name}', the key in your environment\n`);
+
+    const agent = unnamed ? "{model: d}" : "{provider: azure, model: d}";
+    const flow = await loadFlow(`id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: ${agent}}\noutput: \${a.output}\n`);
+    await withFetch(chatText("ok"), async (requests) => {
+      const run = runFlow(flow, {}, { env: (variable) => env[variable] });
+      if (sent === null) {
+        expect(((await rejected(run)) as Error).message).toContain("set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint");
+        expect(requests).toEqual([]);
+        return;
+      }
+      expect((await run).status).toBe("succeeded");
+      expect(requests.map(({ url, headers }) => [new URL(url).origin, headers.get(sent[0])])).toEqual([["https://r.openai.azure.com", sent[1]]]);
+    });
+  });
+
   test.each([
     ["a version 1", '{"version": 1, "default_provider": null, "providers": {}}'],
     ["a damaged", "{"],
@@ -4815,7 +4871,8 @@ describe("a command a message offers works as printed, and puts right what the m
       },
     });
     expect(await refused(() => removed)).toBe(
-      "The saved openai connection this run uses is gone; run `yian connection add openai` and start a new run",
+      "The saved openai connection this run uses is gone; restore it to resume this run, or run " +
+        "`yian connection add openai` and start a new run",
     );
   });
 
@@ -4823,12 +4880,10 @@ describe("a command a message offers works as printed, and puts right what the m
     const { env, vars, follow } = offering();
     const openai = { method: "api_key", endpoint: "https://api.openai.com/v1", store_path: null };
     const missing = { ...openai, source: "missing", credential_id: null };
-    const unset = { ...openai, source: "environment", credential_id: "0".repeat(64) };
     const noAzureKey = (name: string) => (name === "AZURE_OPENAI_API_KEY" ? undefined : vars[name]);
     const azure = { provider: "azure", model: "m1", base_url: "https://r.openai.azure.com" };
     const messages = [
       await refused(() => connectionCredentials(missing, "openai", { env })),
-      await refused(() => connectionCredentials(unset, "openai", { env: () => undefined })),
       await refused(() => chatModelFromConfig(azure, { env: noAzureKey, onWarning: () => {} })),
       await refused(() => ensureEnvKey("xai", { env: new CommandEnv(() => undefined), terminal: null })),
       new ConnectionFault({ code: "provider.connection_missing", connection: "work", provider: "google" }).message,
@@ -5307,24 +5362,23 @@ describe("loginModels", () => {
 
 describe("keyModels", () => {
   const GATEWAY = "https://gateway.example.com";
-  // Where a run on the variable's key goes: Google's host alone isn't read from its variable.
-  test.each<[string, string, string, string | null]>([
-    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", GATEWAY],
-    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL", GATEWAY],
-    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL", GATEWAY],
-    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", defaultEndpoint("google", "api_key")],
-  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, url, endpoint) => {
+  test.each([
+    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL"],
+    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
+  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, url) => {
     const c = checks();
     Object.assign(c.env, { [variable]: "private-key", [url]: GATEWAY });
     c.fake.models = ["gpt-m"];
     const { io } = fakeIo({ env: c.env });
     expect(await keyModels(provider, variable, io, c.deps)).toEqual(["gpt-m"]);
-    expect(c.fake.listings).toEqual([[provider, "private-key", endpoint]]);
+    expect(c.fake.listings).toEqual([[provider, "private-key", GATEWAY]]);
 
     const { requests, send } = recorder(refusal(400, "stop"));
     const chat = await realChatModel(send)({ provider, model: "gpt-m" }, { env: io.env });
     const prompt = new Message({ role: "user", parts: [new TextPart("hi")] });
     await expect(collect(chat.stream(new Request({ messages: [prompt] })))).rejects.toThrow();
-    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${endpoint}/`)]);
+    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${GATEWAY}/`)]);
   });
 });

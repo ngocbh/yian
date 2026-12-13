@@ -31,13 +31,13 @@ import {
 import {
   ApiKeyCredentials,
   AuthError,
+  ConnectionFault,
   HttpResponse,
   OAuthCredentials,
 } from "../../src/llm_clients/auth/common.ts";
 import { OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import {
-  AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
   LLM_CONFIG_KEYS,
   LLMConfig,
@@ -50,7 +50,6 @@ import {
   chatModelTarget,
   DEDICATED_PROVIDERS,
   defaultModelAccess,
-  resolveProviderAccess,
 } from "../../src/llm_clients/factory.ts";
 import { getKnownModels, getModelOptions, isKnownModel, MODEL_OPTIONS } from "../../src/llm_clients/model_catalog.ts";
 import { listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
@@ -246,14 +245,15 @@ test("azure endpoint base stripping", async () => {
   vars.set("AZURE_OPENAI_API_KEY", "x");
   vars.set("OPENAI_API_VERSION", "2024-02-01");
   // A portal's v1 surface is stripped back to the base resource URL.
-  const model = await build({ provider: "azure", model: "gpt-4o", base_url: "https://res.openai.azure.com/openai/v1" });
+  vars.set("AZURE_OPENAI_ENDPOINT", "https://res.openai.azure.com/openai/v1");
+  const model = await build({ provider: "azure", model: "gpt-4o", base_url: "https://res.openai.azure.com/" });
   expect(model.route.baseUrl).toBe("https://res.openai.azure.com");
 });
 
-test("azure reads neither deployment nor endpoint from the environment", async () => {
+test("azure reads no deployment from the environment", async () => {
   vars.set("AZURE_OPENAI_API_KEY", "x");
   vars.set("OPENAI_API_VERSION", "2024-02-01");
-  vars.set("AZURE_OPENAI_ENDPOINT", "https://env-resource.openai.azure.com");
+  vars.set("AZURE_OPENAI_ENDPOINT", "https://res.openai.azure.com");
   vars.set("AZURE_OPENAI_DEPLOYMENT_NAME", "env-deployment");
   for (const deployment of ["gpt-5.5", "gpt-4.1"]) {
     const model = await build({ provider: "azure", model: deployment, base_url: "https://res.openai.azure.com/" });
@@ -263,14 +263,16 @@ test("azure reads neither deployment nor endpoint from the environment", async (
   }
 });
 
-test("azure without base_url fails and says to set it", async () => {
+test("azure without base_url goes to AZURE_OPENAI_ENDPOINT, and without either says to set it", async () => {
   vars.set("AZURE_OPENAI_API_KEY", "x");
   vars.set("OPENAI_API_VERSION", "2024-02-01");
   vars.set("AZURE_OPENAI_ENDPOINT", "https://env-resource.openai.azure.com");
-  const error = await build({ provider: "azure", model: "gpt-4o" }).catch((thrown: Error) => thrown);
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toBe(AZURE_NEEDS_BASE_URL);
-  expect(AZURE_NEEDS_BASE_URL).toContain("llm_config.base_url");
+  const config = { provider: "azure", model: "gpt-4o" };
+  expect((await build(config)).route.url()).toStartWith("https://env-resource.openai.azure.com/openai/deployments/gpt-4o/");
+  vars.delete("AZURE_OPENAI_ENDPOINT");
+  const error = await build(config).catch((thrown: Error) => thrown);
+  expect(error).toBeInstanceOf(ConnectionFault);
+  expect((error as Error).message).toContain("set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint");
 });
 
 // --- factory: dual-region providers --- //
@@ -358,7 +360,6 @@ test("what a config's model is comes from the `connections` given, with no crede
       expect(() => chatModelTakesImages(config, options)).toThrow(refused);
       expect(() => chatModelTarget(config, options)).toThrow(refused);
       await expect(chatModelFromConfig(config, options)).rejects.toThrow(refused);
-      await expect(resolveProviderAccess(config, options)).rejects.toThrow(refused);
     }
     expect([credentials.mock.calls, secrets.mock.calls]).toEqual([[], []]);
   } finally {
@@ -411,9 +412,9 @@ test("vllm keyless sends dummy key and default base url", async () => {
 
 test("vllm uses api key and base url when set", async () => {
   vars.set("VLLM_API_KEY", "secret-token");
-  vars.set("VLLM_BASE_URL", "http://gpu-box:8001/v1");
+  vars.set("VLLM_BASE_URL", "https://gpu-box:8001/v1");
   const model = await build({ provider: "vllm", model: "some-local-model" });
-  expect(model.route.baseUrl).toBe("http://gpu-box:8001/v1");
+  expect(model.route.baseUrl).toBe("https://gpu-box:8001/v1");
   expect(await model.route.auth.headers()).toEqual({ Authorization: "Bearer secret-token" });
 });
 
@@ -474,6 +475,7 @@ describe("llm_config.api", () => {
   async function routed(config: Record<string, unknown>): Promise<[string, string]> {
     vars.set("DEEPSEEK_API_KEY", "k");
     vars.set("AZURE_OPENAI_API_KEY", "k");
+    vars.set("AZURE_OPENAI_ENDPOINT", AZURE);
     vars.set("OPENAI_API_VERSION", "2025-03-01-preview");
     const model = await build(config);
     expect(chatModelTarget(config, { env }).protocol).toBe(model.protocol.name);

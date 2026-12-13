@@ -45,12 +45,6 @@ export const SUPPORTED_LLM_PROVIDERS = Object.freeze([
 /** A provider name `llm_config.provider` takes. */
 export type LLMProvider = (typeof SUPPORTED_LLM_PROVIDERS)[number];
 
-/** The error for an Azure call without its resource endpoint. */
-export const AZURE_NEEDS_BASE_URL =
-  "provider azure needs llm_config.base_url, the Azure OpenAI resource endpoint " +
-  "(https://<resource>.openai.azure.com/); set llm_config.base_url beside " +
-  "provider: azure. AZURE_OPENAI_ENDPOINT is not read";
-
 /**
  * Return why `provider`'s `block` can't be sent with `model` and `api`, or `null`.
  *
@@ -358,8 +352,9 @@ function readApi(value: unknown, provider: LLMProvider | null, issues: Issue[]):
  *   saved default provider.
  * - `model`: provider-specific model id. Unset takes that provider's default:
  *   `YIAN_DEFAULT_MODEL` for the default provider, else its saved model.
- * - `base_url`: the Azure OpenAI resource endpoint, such as `https://<resource>.openai.azure.com/`,
- *   required when the model is called. Only `provider: "azure"` in the same config takes it. It must
+ * - `base_url`: the Azure OpenAI resource endpoint, such as `https://<resource>.openai.azure.com/`:
+ *   which resource the config means, and so which of its connections a call uses; unset, its
+ *   connection's. Only `provider: "azure"` in the same config takes it. It must
  *   pass `validateBaseUrl`: a lowercase `https://` URL without credentials, query, or fragment
  *   (`http://` only for exactly `localhost`, `127.0.0.1` and `[::1]`), checked and stored as
  *   written, at most `YIAN_MAX_BASE_URL_CHARS` characters (default 2048). It appears in `dump()`

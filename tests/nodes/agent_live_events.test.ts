@@ -17,7 +17,7 @@ import {
   ToolCallFinished,
   ToolCallStarted,
 } from "../../src/events.ts";
-import { AuthError } from "../../src/llm_clients/auth/common.ts";
+import { AuthError, ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { ERROR_KINDS, type ErrorKind, ProviderError } from "../../src/llm/errors.ts";
@@ -151,20 +151,49 @@ test("refused credentials are reported by name and coded provider.auth", async (
   expect(modelFailureCode(error)).toBe("provider.auth");
 });
 
-test("an auth-store fault is coded provider.auth_storage, a sign-in fault provider.auth", async () => {
-  const storage = new StorageError("Credential storage at /tmp/x/auth.json must be private to its owner");
-  await callModel(null, model(storage), REQUEST, { purpose: "chat" }).catch(() => {});
-  expect(modelFailureCode(storage)).toBe("provider.auth_storage");
-  expect(storage.name).toBe("AuthError");
+test("a sign-in fault is coded provider.auth", async () => {
   const signIn = new AuthError("Subscription credentials expired; sign in again");
   await callModel(null, model(signIn), REQUEST, { purpose: "chat" }).catch(() => {});
   expect(modelFailureCode(signIn)).toBe("provider.auth");
 });
 
-test("a failed model_call step records an auth-store fault as StorageError", async () => {
-  const storage = new StorageError("Credential storage at /tmp/x/auth.json must be private to its owner");
-  const { log } = await withSteps(model(storage));
-  expect(stepsOf(log)[0]!["error"]).toEqual({ kind: "StorageError", message: storage.message });
+test.each([
+  ["a store that can't be read", new StorageError("Credential storage at /tmp/x/auth.json must be private to its owner")],
+  ["a connection that is gone", new ConnectionFault({ code: "provider.connection_missing", connection: "work" })],
+])("%s at a call is the host's fault: neither recorded, reported nor marked", async (_, error) => {
+  const { live, events } = sinks({ stream: false });
+  const fault = await rejected(callModel(live, model(error), REQUEST, { purpose: "chat" }));
+  expect(fault).toBeInstanceOf(CapabilityFault);
+  expect((fault as CapabilityFault).original).toBe(error);
+  expect(events).toEqual([new ModelCallStarted({ ...identity(1), startedAt: ANY_TIME })]);
+  expect([modelFailureCode(error), modelFailureCode(fault)]).toEqual([null, null]);
+
+  const log: unknown[] = [];
+  expect(await rejected(withSteps(model(error), { log }))).toBe(error);
+  expect(stepsOf(log)).toEqual([]);
+});
+
+test.each([
+  ["a store it can't read", new StorageError("Credential storage at /tmp/x/auth.json is malformed"), true],
+  ["its own missing connection", new ConnectionFault({ code: "provider.connection_missing", connection: "work" }), false],
+])("a tool that throws %s", async (_, error, host) => {
+  // A tool's own model may embed with a connection of its own, which fails as any fault of the tool does.
+  const lookup = new FunctionTool({
+    name: "lookup",
+    description: "Look up.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    execute: () => {
+      throw error;
+    },
+  });
+  const call = new ToolCallPart({ id: "c1", name: "lookup", arguments: {} });
+  const calling = new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" });
+  const log: unknown[] = [];
+  const run = withSteps(model(calling), { log, tools: new ToolSet({ lookup }) });
+  if (host) expect(await rejected(run)).toBe(error);
+  else expect((await run).outcome).toBeInstanceOf(EvaluationFailure);
+  expect(log.filter((item) => item instanceof ToolCallFinished)).toHaveLength(host ? 0 : 1);
+  expect(JSON.stringify(log)).not.toContain("auth.json");
 });
 
 test("a call without sinks still marks its error", async () => {

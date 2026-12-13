@@ -27,7 +27,7 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
 import { Diagnostic, shellQuote } from "../diagnostics.ts";
 import { NodeSucceeded, type RunEvent, type StreamChunk } from "../events.ts";
-import { ConnectionStore } from "../llm_clients/auth/index.ts";
+import { ConnectionFault, ConnectionStore, isStorageError } from "../llm_clients/auth/index.ts";
 import { defaultEmbedding } from "../llm_clients/connection.ts";
 import { defaultEmbed, type ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
@@ -1480,8 +1480,8 @@ export async function inboxChat(
     return 1;
   } catch (error) {
     releaseRaw();
+    const stopped = host.stopped ?? ((path: string) => stoppedText(path, inbox, options.mcpConfig ?? []));
     if (error instanceof HostStop || (error instanceof TerminalStopped && error.reason === "eof")) {
-      const stopped = host.stopped ?? ((path: string) => stoppedText(path, inbox, options.mcpConfig ?? []));
       await note(log === null ? "chat cancelled\n" : stopped(log));
       return error instanceof HostStop ? 130 : 1;
     }
@@ -1493,6 +1493,8 @@ export async function inboxChat(
     if (!(error instanceof RunBusyError || isSetupError(error))) throw error;
     await io.stderr.write(`chat failed: ${forTerminal(error.message, io.stderr)}\n`);
     await writeEngineTrace(error, options.engineTrace, io);
+    // The run holds no record of it, so it goes on once the connection is back.
+    if (log !== null && (error instanceof ConnectionFault || isStorageError(error))) await note(stopped(log));
     return 1;
   } finally {
     releaseRaw();

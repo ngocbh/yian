@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "yian.cli.v1",
-  "description": "The documents yian's --json commands write. A command writes exactly one JSON object and a newline on stdout, and nothing else there, except device sign-in (`auth_event`), which writes JSON lines: one document per line, ending with a `done` line or a line with an `error` key. Every document has \"format\": \"yian.cli.v1\". Keys are snake_case. Every key a document lists is always present (null where it allows null). Consumers ignore unknown keys; keys are only added within v1. Codes and enum values are only added within v1; a consumer treats an unknown error code as a generic error and ignores an unknown login method. Message and note text is not part of the contract, nor are the number and order of `config check` errors; codes and fields are. Conformance cases still pin the number and order, so the implementations agree. Numbers use yian's lossless JSON form: a float always has a fraction or an exponent (2.0), an int never does. Exit codes: 0 success; 1 a reported problem, with its document on stdout; 2 a usage error (text on stderr, no document); 130 stopped by SIGINT, or by SIGTERM for device sign-in (no document, or no further line). Any other exit, a crash included (exit 1 with a traceback), has no document; a consumer treats stdout that doesn't parse as an internal error. stderr is free-form.",
+  "description": "The documents yian's --json commands write. A command writes exactly one JSON object and a newline on stdout, and nothing else there, except device sign-in (`auth_event`), which writes JSON lines: one document per line, ending with a `done` line or a line with an `error` key. Every document has \"format\": \"yian.cli.v1\". Keys are snake_case. Every key a document lists is always present (null where it allows null). Consumers ignore unknown keys; keys are only added within v1. Codes and enum values are only added within v1; a consumer treats an unknown error code as a generic error and ignores an unknown login method. Message and note text is not part of the contract, nor are the number and order of `config check` errors; codes and fields are. Conformance cases still pin the number and order, so the implementations agree. Numbers use yian's lossless JSON form: a float always has a fraction or an exponent (2.0), an int never does. Exit codes: 0 success; 1 a reported problem, with its document on stdout; 2 a usage error (text on stderr, no document); 130 stopped by SIGINT, or by SIGTERM or SIGHUP for a sign-in and every `yian connection` command (no document, or no further line). Any other exit, a crash included (exit 1 with a traceback), has no document; a consumer treats stdout that doesn't parse as an internal error. stderr is free-form.",
   "anyOf": [
     {"$ref": "#/$defs/error_document"},
     {"$ref": "#/$defs/check_document"},
@@ -11,6 +11,8 @@
     {"$ref": "#/$defs/skills_document"},
     {"$ref": "#/$defs/remove_document"},
     {"$ref": "#/$defs/auth_event"},
+    {"$ref": "#/$defs/connection_document"},
+    {"$ref": "#/$defs/connections_document"},
     {"$ref": "#/$defs/models_document"},
     {"$ref": "#/$defs/status_document"},
     {"$ref": "#/$defs/runs_document"}
@@ -125,7 +127,8 @@
                 "code": {
                   "enum": [
                     "compose.load", "expr.nullable_field_read", "defaults.invalid", "run.setup",
-                    "run.cancelled", "auth.failed", "models.failed", "models.timeout"
+                    "run.cancelled", "auth.failed", "connection.failed", "models.failed",
+                    "models.timeout"
                   ]
                 },
                 "status": {"type": ["integer", "null"]}
@@ -339,16 +342,78 @@
       }
     },
     "remove_document": {
-      "description": "`yian auth --remove --auth-file F --json` and `yian auth NAME --remove --json`: the whole auth file, or the login saved under that name, is removed. Removing an auth file that doesn't exist succeeds; removing a login that isn't saved is an auth.failed error.",
+      "description": "`yian auth --remove --auth-file F --json` and `yian auth NAME --remove --json`: the whole auth file, or the login saved under that name, is removed. Removing an auth file that doesn't exist succeeds; removing a login that isn't saved is an auth.failed error. `yian connection remove --json` prints the same, its error connection.failed; for one connection, cleared says whether it was the default, and names its provider when it was the provider's default, and provider_uses names the connection that runs on its provider use now: another saved one, or the environment's, env: and its variable; null when they have none they can use. With --all, removed says what was at the file's path: the file, a symbolic link, whose file stays, or null for nothing; unfinished_sign_ins counts the sign-ins whose unsaved login it also removed.",
       "type": "object",
       "required": ["format", "ok"],
       "properties": {
         "format": {"$ref": "#/$defs/format"},
-        "ok": {"const": true}
+        "ok": {"const": true},
+        "cleared": {
+          "type": "object",
+          "required": ["default", "provider_default"],
+          "properties": {
+            "default": {"type": "boolean"},
+            "provider_default": {"type": ["string", "null"]}
+          }
+        },
+        "provider_uses": {"type": ["string", "null"]},
+        "removed": {"enum": ["file", "link", null]},
+        "unfinished_sign_ins": {"type": "integer", "minimum": 0}
+      }
+    },
+    "connection": {
+      "description": "A named connection, never with its key, tokens or header values. A saved one's id is c_ and 32 hex digits. One made by the environment's keys is named env: and its variable, its id is env_ and 32 hex digits, and its model is null.",
+      "type": "object",
+      "required": ["name", "id", "provider", "method", "endpoint", "model", "organization", "project", "header_names"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "id": {"type": "string", "minLength": 1},
+        "provider": {"type": "string"},
+        "method": {"enum": ["api_key", "subscription", "ad_token", "none"]},
+        "endpoint": {"type": "string"},
+        "model": {"type": ["string", "null"]},
+        "organization": {"type": ["string", "null"]},
+        "project": {"type": ["string", "null"]},
+        "header_names": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "connection_document": {
+      "description": "`yian connection add NAME --json`: the connection saved, whether it replaced one of that name, whether it kept that one's id, and whether its key or a header value then changed; then the store's default connection and each provider's.",
+      "type": "object",
+      "required": ["format", "connection", "replaced", "kept_id", "key_changed", "default", "provider_defaults"],
+      "properties": {
+        "format": {"$ref": "#/$defs/format"},
+        "connection": {"$ref": "#/$defs/connection"},
+        "replaced": {"type": "boolean"},
+        "kept_id": {"type": "boolean"},
+        "key_changed": {"type": "boolean"},
+        "default": {"type": ["string", "null"]},
+        "provider_defaults": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "connections_document": {
+      "description": "`yian connection list --json`: the saved connections, then the environment's; the store's default connection, each provider's, and its default embedding model; the environment connections whose variables are set but can't be used, and why; and the variables set that override the saved default.",
+      "type": "object",
+      "required": ["format", "connections", "default", "provider_defaults", "default_embedding", "unusable", "overrides"],
+      "properties": {
+        "format": {"$ref": "#/$defs/format"},
+        "connections": {"type": "array", "items": {"$ref": "#/$defs/connection"}},
+        "default": {"type": ["string", "null"]},
+        "provider_defaults": {"type": "object", "additionalProperties": {"type": "string"}},
+        "default_embedding": {"type": ["string", "null"]},
+        "unusable": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "message"],
+            "properties": {"name": {"type": "string"}, "message": {"type": "string"}}
+          }
+        },
+        "overrides": {"type": "array", "items": {"type": "string"}}
       }
     },
     "auth_event": {
-      "description": "One line of `yian auth openai --method subscription --login device --json`: `code` (enter user_code at verification_uri), then `waiting` at once, before the first poll, then `done` once the login is saved, or `error`. done.models lists the subscription's models in its order; done.model is the one saved: --model when given, else the first. An error before the code is the only line. Exit 0 after done, 1 after error, 130 when SIGTERM or SIGINT stops the sign-in, after which no line follows and nothing is saved.",
+      "description": "One line of `yian auth openai --method subscription --login device --json` or `yian connection add NAME --login device --json`: `code` (enter user_code at verification_uri), then `waiting` at once, before the first poll, then `done` once the login is saved, or `error`. done.models lists the subscription's models in its order; done.model is the one saved: --model when given, else the first. An error before the code is the only line. Exit 0 after done, 1 after error, 130 when SIGINT, SIGTERM or SIGHUP stops the sign-in, after which no line follows and nothing is saved. `yian connection add` writes connection_document's keys into done, and its error is connection.failed.",
       "oneOf": [
         {
           "type": "object",
@@ -379,7 +444,13 @@
               "minItems": 1,
               "items": {"type": "string", "minLength": 1}
             },
-            "model": {"type": "string", "minLength": 1}
+            "model": {"type": "string", "minLength": 1},
+            "connection": {"$ref": "#/$defs/connection"},
+            "replaced": {"type": "boolean"},
+            "kept_id": {"type": "boolean"},
+            "key_changed": {"type": "boolean"},
+            "default": {"type": ["string", "null"]},
+            "provider_defaults": {"type": "object", "additionalProperties": {"type": "string"}}
           }
         },
         {
@@ -391,7 +462,7 @@
             "error": {
               "allOf": [
                 {"$ref": "#/$defs/diagnostic"},
-                {"properties": {"code": {"const": "auth.failed"}}}
+                {"properties": {"code": {"enum": ["auth.failed", "connection.failed"]}}}
               ]
             }
           }

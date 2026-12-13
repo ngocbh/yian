@@ -10,7 +10,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 
@@ -40,6 +40,7 @@ import {
   type ConnectionStoreOptions,
   StorageError,
   type StoredConnection,
+  makeLoginFolder,
 } from "../../src/llm_clients/auth/store.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
@@ -855,15 +856,27 @@ describe("ConnectionStore", () => {
   const key = (apiKey: string, headers: Record<string, string> = { "X-Team": "t1" }) =>
     new ApiKeyCredentials(apiKey, headers);
   const first = { ...base, credentials: key("sk-1") };
+  const at = (endpoint: string) => ({ ...first, endpoint });
   const idRows: [string, ConnectionFields, ConnectionFields, "kept" | "rotated" | "new"][] = [
     ["another model", first, { ...first, model: "gpt-2" }, "kept"],
     ["a rotated key", first, { ...base, credentials: key("sk-2") }, "rotated"],
     ["a rotated header value", first, { ...base, credentials: key("sk-1", { "X-Team": "t2" }) }, "rotated"],
     ["another endpoint", first, { ...first, endpoint: "https://gateway.example/v1" }, "new"],
+    ["another path at the endpoint", first, { ...first, endpoint: "https://api.openai.com/v1/v1" }, "new"],
+    ["another port at the endpoint", first, { ...first, endpoint: "https://api.openai.com:8443/v1" }, "new"],
+    ["the endpoint's path in another case", first, { ...first, endpoint: "https://api.openai.com/V1" }, "new"],
+    ["an inner // in the endpoint's path", at("https://gw.example/a/b"), at("https://gw.example/a//b"), "new"],
+    ["an inner // that ends the path once .. is read", at("https://gw.example/a"), at("https://gw.example/a//b/.."), "new"],
+    ["https instead of http", at("http://127.0.0.1/v1"), at("https://127.0.0.1/v1"), "new"],
+    [
+      "an azure suffix that shows only once .. is read",
+      { provider: "azure", credentials: key("sk-1"), model: "d", endpoint: "https://gw.example/team-a" },
+      { provider: "azure", credentials: key("sk-1"), model: "d", endpoint: "https://gw.example/team-a/openai/v1/../v1" },
+      "new",
+    ],
     ["another organization", first, { ...first, organization: "org-2" }, "new"],
     ["another project", first, { ...first, project: "proj-2" }, "new"],
     ["other header names", first, { ...base, credentials: key("sk-1", { "X-Other": "t1" }) }, "new"],
-    ["another provider", first, { provider: "xai", credentials: key("sk-1"), model: "grok" }, "new"],
     [
       "another method",
       { provider: "vllm", credentials: key("sk-1"), model: "m" },
@@ -886,6 +899,72 @@ describe("ConnectionStore", () => {
     });
   }
 
+  const spellings = [
+    "https://gateway.example/v1",
+    "https://gateway.example/v1/",
+    "https://gateway.example/v1//",
+    "https://gateway.example:443/v1",
+    "HTTPS://Gateway.Example/v1",
+  ];
+  for (const endpoint of spellings) {
+    test(`the same endpoint written ${endpoint} keeps the id, and the endpoint as it was first written`, async () => {
+      const store = new ConnectionStore(file);
+      const first = { ...openaiKey(), endpoint: "https://gateway.example/v1" };
+      const { connection } = await store.add("work", first);
+      const replaced = await store.add("work", { ...openaiKey("sk-2"), endpoint });
+      expect(replaced).toEqual({ connection, replaced: connection, keptId: true, keyChanged: true });
+      // And the other way round.
+      const written = (await store.add("other", { ...first, endpoint })).connection;
+      expect(written.endpoint).toBe(endpoint);
+      expect((await store.add("other", first)).connection).toEqual(written);
+    });
+  }
+
+  // Calls to Azure drop these suffixes (`azureResourceEndpoint`); another provider's path is what it says.
+  test.each(["/openai/v1", "/openai/v1/", "/openai", ":443/openai/v1"])(
+    "an azure endpoint written with %s keeps the id; another provider's mints one",
+    async (suffix) => {
+      const store = new ConnectionStore(file);
+      const azure = { provider: "azure", credentials: key("sk-1"), model: "d", endpoint: "https://r.openai.azure.com" };
+      const { connection } = await store.add("box", azure);
+      const again = await store.add("box", { ...azure, endpoint: `https://r.openai.azure.com${suffix}` });
+      expect(again).toEqual({ connection, replaced: connection, keptId: true, keyChanged: false });
+      const gateway = { ...openaiKey(), endpoint: "https://gateway.example" };
+      await store.add("work", gateway);
+      const other = await store.add("work", { ...gateway, endpoint: `https://gateway.example${suffix}` });
+      expect(other.keptId).toBe(false);
+    },
+  );
+
+  test("add refuses to replace another provider's connection, writing nothing", async () => {
+    const store = new ConnectionStore(file);
+    const { connection, replaced } = await store.add("work", openaiKey());
+    expect(replaced).toBeNull();
+    expect((await store.add("work", subscription())).replaced).toEqual(connection);
+    const before = fs.readFileSync(file);
+    const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" };
+    for (const options of [{}, { makeDefault: true }]) {
+      const error = await rejected(store.add("work", claude, options));
+      expect(error).toBeInstanceOf(AuthError);
+      expect(error.message).toBe(
+        "'work' is a connection of openai; remove it first, or save this one under another name",
+      );
+    }
+    expect(fs.readFileSync(file)).toEqual(before);
+  });
+
+  test("a name removed and added again under another provider is a new connection, with a new id", async () => {
+    const store = new ConnectionStore(file);
+    const { connection: first } = await store.add("work", openaiKey());
+    await store.remove("work");
+    const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant"), model: "c" };
+    const { connection, replaced, keptId } = await store.add("work", claude);
+    expect([replaced, keptId, connection.provider]).toEqual([null, false, "anthropic"]);
+    expect(connection.id).toMatch(/^c_[0-9a-f]{32}$/);
+    expect(connection.id).not.toBe(first.id);
+    expect(pointers(store)).toEqual(["work", { anthropic: "work" }]);
+  });
+
   test("a provider's first connection is its default, the first of all the store's, and makeDefault both", async () => {
     const store = new ConnectionStore(file);
     await store.add("work", openaiKey());
@@ -894,20 +973,17 @@ describe("ConnectionStore", () => {
     expect(pointers(store)).toEqual(["work", { openai: "work", anthropic: "claude" }]);
     await store.add("me", subscription(), { makeDefault: true });
     expect(pointers(store)).toEqual(["me", { openai: "me", anthropic: "claude" }]);
-    // Replaced by another provider's connection, it stops being openai's default, and none is promoted.
-    await store.add("me", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-ant-2"), model: "c" });
-    expect(pointers(store)).toEqual(["me", { anthropic: "claude" }]);
   });
 
   test("remove clears the pointers that named the connection and says which, never promoting another", async () => {
     const store = new ConnectionStore(file);
     const work = await store.add("work", openaiKey());
     await store.add("me", subscription());
-    expect(await store.remove("work")).toEqual({ default: true, providerDefault: true });
+    expect(await store.remove("work")).toEqual({ connection: work.connection, default: true, providerDefault: true });
     expect(pointers(store)).toEqual([null, {}]);
     expect(store.list().map((item) => item.name)).toEqual(["me"]);
     expect(fs.readFileSync(file, "utf8")).not.toContain("sk-work");
-    expect(await store.remove("me")).toEqual({ default: false, providerDefault: false });
+    expect(await store.remove("me")).toMatchObject({ default: false, providerDefault: false });
     // Added back, it is another connection.
     expect((await store.add("work", openaiKey())).connection.id).not.toBe(work.connection.id);
   });
@@ -1055,6 +1131,141 @@ describe("ConnectionStore", () => {
     const left = [fresh, `${ours}${"1".repeat(32)}`, `auth.json.${connection.id}.lock`, "auth.json.lock"];
     expect(fs.readdirSync(folder).sort()).toEqual(left.sort());
     expect(store.read().connections).toEqual([]);
+  });
+
+  /** The names of folders a user might make, which no sweep takes. */
+  const USERS = [".login-backup", ".login-config", ".login-assets"];
+  const minutesAgo = (minutes: number) => (Date.now() - minutes * 60_000) / 1000;
+
+  /**
+   * Lay out beside the store what a sweep of sign-ins' folders meets: one of this store an hour old,
+   * `…aaaaaa`, and one a few minutes old, `…Zz09Zz`, as a sign-in in progress has. Returns the names
+   * that stay whatever their age, all an hour old.
+   */
+  function loginLeftovers() {
+    const folder = join(tmp, "auth");
+    const outside = join(tmp, "outside");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(join(outside, "keep"), "keep");
+    const ours = `${temporaryPrefix("auth.json")}login-`;
+    const others = [
+      ...["aaaaa", "aaaaaaa", "aaa.aa", "aaaaaa.json"].map((end) => `${ours}${end}`),
+      `x${ours}aaaaaa`,
+      `${temporaryPrefix("other.json")}login-aaaaaa`,
+      `${temporaryPrefix("auth.json")}${"0".repeat(32)}`,
+      `.auth-${"a".repeat(32)}`,
+      ...USERS,
+    ];
+    for (const name of [`${ours}aaaaaa`, `${ours}Zz09Zz`, ...others]) {
+      fs.mkdirSync(join(folder, name), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(join(folder, name, "auth.json"), "sk-old");
+    }
+    fs.symlinkSync(outside, join(folder, `${ours}bbbbbb`));
+    fs.writeFileSync(join(folder, `${ours}cccccc`), "a file");
+    for (const name of fs.readdirSync(folder)) fs.lutimesSync(join(folder, name), minutesAgo(61), minutesAgo(61));
+    fs.utimesSync(join(folder, `${ours}Zz09Zz`), minutesAgo(5), minutesAgo(5));
+    return { folder, outside, ours, others: [...others, `${ours}bbbbbb`, `${ours}cccccc`] };
+  }
+
+  test("makeLoginFolder makes a private folder, after removing killed sign-ins' ones an hour old", () => {
+    const { folder, outside, ours, others } = loginLeftovers();
+    const made = makeLoginFolder(new ConnectionStore(file));
+    expect(dirname(made)).toBe(folder);
+    expect(basename(made).slice(0, ours.length)).toBe(ours);
+    expect(basename(made).slice(ours.length)).toMatch(/^[A-Za-z0-9]{6}$/);
+    expect(fs.statSync(made).mode & 0o777).toBe(0o700);
+    expect(fs.readdirSync(folder).sort()).toEqual([...others, `${ours}Zz09Zz`, basename(made)].sort());
+    expect(fs.readdirSync(outside)).toEqual(["keep"]);
+  });
+
+  test("makeLoginFolder leaves another user's folder, and refuses a store folder that isn't private", () => {
+    const store = new ConnectionStore(file);
+    const { folder, ours } = loginLeftovers();
+    const uid = process.getuid!();
+    const lstat = fs.lstatSync;
+    const spy = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: fs.StatSyncOptions) => {
+      const info = lstat(path, options)!;
+      return basename(path) === `${ours}aaaaaa` ? Object.assign(info, { uid: uid + 1 }) : info;
+    }) as typeof fs.lstatSync);
+    try {
+      makeLoginFolder(store);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.existsSync(join(folder, `${ours}aaaaaa`, "auth.json"))).toBe(true);
+    const names = fs.readdirSync(folder);
+    fs.chmodSync(folder, 0o755);
+    expect(() => makeLoginFolder(store)).toThrow(AuthError);
+    expect(fs.readdirSync(folder)).toEqual(names);
+  });
+
+  test("a sign-in's folder that can't be removed stops neither a sign-in nor a delete", async () => {
+    const { folder, ours } = loginLeftovers();
+    const store = new ConnectionStore(file);
+    await store.add("work", openaiKey());
+    const remove = fs.rmSync;
+    const spy = spyOn(fs, "rmSync").mockImplementation((path, options) => {
+      if (basename(path as string) === `${ours}aaaaaa`) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      remove(path, options);
+    });
+    let made: string;
+    try {
+      made = makeLoginFolder(store);
+      // The one that stays isn't counted.
+      expect(await store.delete()).toEqual({ removed: "file", signIns: 2 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect([basename(made), `${ours}Zz09Zz`, `${ours}aaaaaa`, "auth.json"].map((name) => fs.existsSync(join(folder, name)))).toEqual(
+      [false, false, true, false],
+    );
+  });
+
+  test("delete removes every sign-in's folder of this store, with no store too, as nothing of it may stay", async () => {
+    const { folder, outside, ours, others } = loginLeftovers();
+    // The clock of a network file system can be ahead.
+    fs.utimesSync(join(folder, `${ours}Zz09Zz`), minutesAgo(-60), minutesAgo(-60));
+    expect(await new ConnectionStore(file).delete()).toEqual({ removed: null, signIns: 2 });
+    expect(fs.readdirSync(folder).sort()).toEqual([...others].sort());
+    expect(fs.readdirSync(outside)).toEqual(["keep"]);
+  });
+
+  test("the sweeps of temporaries and of sign-ins' folders never take each other's", async () => {
+    const folder = join(tmp, "auth");
+    fs.mkdirSync(folder, { mode: 0o700 });
+    const ours = temporaryPrefix("auth.json");
+    const temporaries = [`${ours}${"0".repeat(32)}`, `.auth-${"a".repeat(32)}`];
+    // Files under sign-ins' names, which a temporary's sweep would otherwise unlink.
+    const logins = [`${ours}login-aaaaaa`, `${ours}login-abcdef`];
+    for (const name of [...temporaries, ...logins]) {
+      fs.writeFileSync(join(folder, name), "sk-old");
+      fs.utimesSync(join(folder, name), minutesAgo(61), minutesAgo(61));
+    }
+    const made = makeLoginFolder(new ConnectionStore(file));
+    expect(fs.readdirSync(folder).sort()).toEqual([...temporaries, ...logins, basename(made)].sort());
+    // An edit under the lock sweeps the temporary that names this store, and delete the older one too.
+    const store = new ConnectionStore(file);
+    await store.add("work", openaiKey());
+    expect(fs.existsSync(made)).toBe(true);
+    expect(temporaries.map((name) => fs.existsSync(join(folder, name)))).toEqual([false, true]);
+    await store.delete();
+    expect(fs.readdirSync(folder).sort()).toEqual([...logins, "auth.json.lock"].sort());
+  });
+
+  test.each(USERS)("a user's own folder %s stays, old or new, whatever removes sign-ins' folders", async (name) => {
+    const store = new ConnectionStore(file);
+    for (const minutes of [0, 5, 61]) {
+      for (const saved of [false, true]) {
+        const folder = join(tmp, "auth", name);
+        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(join(folder, "auth.json"), "mine");
+        fs.utimesSync(folder, minutesAgo(minutes), minutesAgo(minutes));
+        if (saved) await store.add("work", openaiKey());
+        fs.rmdirSync(makeLoginFolder(store));
+        await store.delete();
+        expect(fs.readFileSync(join(folder, "auth.json"), "utf8")).toBe("mine");
+      }
+    }
   });
 
   test("an edit removes the temporaries a crashed write of this store left, and nothing else", async () => {
@@ -1812,7 +2023,7 @@ describe("ConnectionStore addFrom", () => {
     const source = await unsaved.add("work", full());
     const before = fs.readFileSync(unsaved.path);
     const added = await real.addFrom(unsaved, "work");
-    expect(added).toEqual({ connection: real.get("work")!, keptId: false, keyChanged: false });
+    expect(added).toEqual({ connection: real.get("work")!, replaced: null, keptId: false, keyChanged: false });
     // A connection new to a store is minted an id there.
     expect(added.connection.id).not.toBe(source.connection.id);
     expect(held(real, "work")).toEqual(held(unsaved, "work"));
@@ -1824,6 +2035,9 @@ describe("ConnectionStore addFrom", () => {
     expect(fs.readFileSync(unsaved.path)).toEqual(before);
 
     await unsaved.add("box", { provider: "ollama", credentials: null, model: "llama3" });
+    expect((await rejected(real.addFrom(unsaved, "box", { as: "work" }))).message).toContain(
+      "'work' is a connection of openai",
+    );
     await real.addFrom(unsaved, "box");
     expect(held(real, "box")).toEqual(held(unsaved, "box"));
   });
@@ -2164,6 +2378,32 @@ describe("a ConnectionStore's private-file rules", () => {
     });
   }
 
+  test("a folder swapped before a sweep of sign-ins' folders keeps its own", async () => {
+    const login = `${temporaryPrefix("auth.json")}login-aaaaaa`;
+    for (const [round, call] of [
+      (store: ConnectionStore) => makeLoginFolder(store),
+      (store: ConnectionStore) => store.delete(),
+    ].entries()) {
+      let swapped = false;
+      // Once the folder is checked.
+      const swap = (real: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+        const info = Reflect.apply(real, fs, args);
+        if (!swapped) {
+          swapped = true;
+          fs.renameSync(folder, join(tmp, `moved-${round}`));
+          fs.mkdirSync(join(folder, login), { recursive: true, mode: 0o700 });
+          fs.lutimesSync(join(folder, login), 0, 0);
+        }
+        return info;
+      };
+      await patched("fstatSync", swap, async () => {
+        const error = await rejected(Promise.resolve().then<unknown>(() => call(open(file))));
+        expect([swapped, error.message]).toEqual([true, `Credential storage folder ${folder} changed while in use; try again`]);
+      });
+      expect(fs.readdirSync(folder)).toEqual([login]);
+    }
+  });
+
   test("a folder swapped before a write never receives the file", async () => {
     let swapped = false;
     // After the load's check of the folder, before the write makes its temporary.
@@ -2277,12 +2517,17 @@ describe("a ConnectionStore's private-file rules", () => {
     fs.renameSync(file, other);
     fs.symlinkSync(other, file);
     fs.unlinkSync(`${file}.lock`);
-    await open(file).delete();
+    expect(await open(file).delete()).toEqual({ removed: "link", signIns: 0 });
     expect(fs.readdirSync(folder).sort()).toEqual(["auth.json.lock", "other.json"]);
+    // The lock file alone, then a file.
+    expect(await open(file).delete()).toEqual({ removed: null, signIns: 0 });
+    fs.renameSync(other, file);
+    expect(await open(file).delete()).toEqual({ removed: "file", signIns: 0 });
     const empty = join(tmp, "empty");
     fs.mkdirSync(empty, { mode: 0o700 });
-    await open(join(empty, "auth.json")).delete();
+    expect(await open(join(empty, "auth.json")).delete()).toEqual({ removed: null, signIns: 0 });
     expect(fs.readdirSync(empty)).toEqual([]);
+    expect(await open(join(tmp, "missing", "auth.json")).delete()).toEqual({ removed: null, signIns: 0 });
   });
 
   test("an aborted signal stops a read, an edit and a delete before they touch storage", async () => {

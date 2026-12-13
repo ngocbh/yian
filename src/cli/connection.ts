@@ -1,9 +1,12 @@
 /**
- * Provider setup over staged authentication and an atomic store, `llm_config` checks, the default
- * embedding model, the provider list, and model listings.
+ * Saved connections and signing in to them, `llm_config` checks, the default embedding model, the
+ * provider list, and model listings.
  *
- * `auth` works on the store at `--auth-file`, `$YIAN_AUTH_FILE` or the default path; with `--json`,
- * its removal prints one `yian.cli.v1` document and its OpenAI device sign-in prints JSON lines.
+ * `connectionAdd`, `connectionList`, `connectionRemove` and `connectionDefault` (`yian connection`) work
+ * on the store at `--auth-file`, `$YIAN_AUTH_FILE` or the default path, and so does `auth`, whose
+ * logins are the connections named after their providers. Both sign in through `saveLogin`, which
+ * checks a login in a temporary store before it is saved. With `--json` each prints one
+ * `yian.cli.v1` document, and an OpenAI device sign-in JSON lines.
  * `configCheck` checks a host `llm_config` layer read from stdin, `configEmbedding` saves the
  * default embedding model in the same store, `providers` lists the providers
  * and the login kinds `auth` can save for each, and `models` (`yian models`) lists the models an
@@ -12,26 +15,41 @@
 
 import { spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
+// The default import keeps calls patchable by test spies.
+import fs from "node:fs";
+import { join } from "node:path";
 
 import { current } from "../defaults.ts";
-import { compareCodeUnits, reprText } from "../diagnostics.ts";
+import { compareCodeUnits, reprText, shellQuote } from "../diagnostics.ts";
+import { headerValueProblem } from "../llm/auth.ts";
 import type { EmbeddingModel } from "../llm/embeddings.ts";
 import { ProviderError } from "../llm/errors.ts";
 import { collect } from "../llm/events.ts";
 import { Message, Request, TextPart } from "../llm/messages.ts";
-import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../llm_clients/api_key_env.ts";
-import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import {
+  apiKeyEnvNames,
+  AZURE_AD_TOKEN_ENV,
+  ENV_CONNECTION_VARIABLES,
+  OPTIONAL_API_KEY_PROVIDERS,
+  PROVIDER_API_KEY_ENV,
+} from "../llm_clients/api_key_env.ts";
+import { checkConnectionName, isUsableConnection } from "../llm_clients/auth/common.ts";
+import {
+  type AddedConnection,
   ApiKeyCredentials,
   AuthError,
+  type ConnectionFields,
   ConnectionFault,
   ConnectionStore,
+  type DeletedStore,
   type OAuthCredentials,
   OpenAIAuth,
   type SavedConnection,
   type StoreState,
 } from "../llm_clients/auth/index.ts";
+import { checkReplaces, makeLoginFolder } from "../llm_clients/auth/store.ts";
 import {
+  isProvider,
   LLM_CONFIG_KEYS,
   LLMConfig,
   responsesBlockError,
@@ -43,19 +61,21 @@ import {
 import {
   validateHeaderName,
   validateHeaders,
-  validateHeaderValue,
   validateOrganization,
 } from "../llm_clients/connection_settings.ts";
 import {
   checkedUrl,
-  type Connection,
-  ConnectionSnapshot,
+  type ConnectionSnapshot,
+  connectionSnapshot,
+  connectionView,
   embeddingModel,
+  envConnections,
   keyedEndpoint,
   keylessEndpoint,
+  type NamedConnection,
 } from "../llm_clients/connection.ts";
 import { defaultEndpoint, prefersResponses } from "../llm_clients/endpoints.ts";
-import { chatModelFromConfig, type SavedKeys, warnOnce } from "../llm_clients/factory.ts";
+import { chatModelFromConfig, warnOnce } from "../llm_clients/factory.ts";
 import { listModels, ModelListError, timeoutMilliseconds } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
 import { redactKeys } from "../llm_clients/redact.ts";
@@ -64,11 +84,19 @@ import { isRecord } from "../typesys/index.ts";
 import { parseJson } from "../typesys/json.ts";
 import { Terminal } from "./terminal.ts";
 import { showForTerminal } from "./sanitize.ts";
-import { type CliIo, forTerminal, type ParsedArgs, printJson, stopOnSignals, UsageError, type Writer } from "./utils.ts";
+import {
+  type CliIo,
+  forTerminal,
+  osReason,
+  type ParsedArgs,
+  printJson,
+  stopOnSignals,
+  UsageError,
+  type Writer,
+} from "./utils.ts";
 
 const KINDS: Readonly<Record<string, string>> = { api_key: "api-key", subscription: "subscription", none: "none" };
 const CANCELLED = "Authentication cancelled; the previous login is unchanged";
-const NO_DEFAULT = "No default connection is saved; choose one with 'yian auth <name> --default'";
 const SETTINGS_NEED_API_KEY = "--organization, --project and --header apply to API-key authentication";
 /** The message for an unknown top-level `llm_config` key, which never names the key. */
 export const EXTRA_FIELD = `llm_config has an extra field; the fields are ${[...LLM_CONFIG_KEYS].sort(compareCodeUnits).join(", ")}`;
@@ -96,12 +124,61 @@ export interface AuthDeps {
   openUrl?: (url: string) => Promise<void> | void;
   /** The clock deadlines run on; defaults to `realScheduler`. */
   scheduler?: Scheduler;
-  /** Where `auth` listens for SIGINT (and SIGTERM, for the JSON device sign-in); defaults to `process`. */
+  /** Where `auth` listens for SIGINT, and for SIGTERM and SIGHUP during a sign-in; defaults to `process`. */
   signals?: Pick<EventEmitter, "on" | "off">;
 }
 
 /** The real OpenAI authentication service, the default of `AuthDeps.openAIAuth`. */
 const newOpenAIAuth: NonNullable<AuthDeps["openAIAuth"]> = (options) => new OpenAIAuth(options);
+
+/** How a message names the commands that change the saved connection `name`, quoted. */
+interface Commands {
+  add(name: string): string;
+  /** Make it the default, and its provider's. */
+  setDefault(name: string): string;
+  /** Make it its provider's default only. */
+  setProviderDefault(name: string): string;
+  remove(name: string): string;
+}
+
+/** `yian connection`'s commands on the store the options `o` name (`commandStore`). */
+function connectionCommands(o: ParsedArgs["options"]): Commands {
+  const authFile = o["auth-file"] as string | undefined;
+  const at = authFile === undefined ? "" : ` --auth-file ${shellQuote(authFile)}`;
+  const command = (words: string) => `\`yian connection ${words}${at}\``;
+  return {
+    add: (name) => command(`add ${name}`),
+    setDefault: (name) => command(`default ${name}`),
+    setProviderDefault: (name) => command(`default ${name} --provider-only`),
+    remove: (name) => command(`remove ${name}`),
+  };
+}
+
+/** `yian auth`'s commands, which name no `--auth-file`; `yian connection` has the rest. */
+function authCommands(o: ParsedArgs["options"]): Commands {
+  return {
+    ...connectionCommands(o),
+    setDefault: (name) => `'yian auth ${name} --default'`,
+    remove: (name) => `'yian auth ${name} --remove'`,
+  };
+}
+
+/** The line that says the store is empty. */
+function noneSaved(commands: Commands): string {
+  return `No connection is saved; add one with ${commands.add("NAME")}\n`;
+}
+
+/** The line that says the store has no default connection. */
+function noDefault(commands: Commands): string {
+  return `No default connection is saved; choose one with ${commands.setDefault("<name>")}\n`;
+}
+
+/** The line that offers a default when the store has none: one of its `connections`, or a new one if none can be. */
+function offerDefault(commands: Commands, connections: readonly SavedConnection[]): string {
+  if (connections.length === 0) return noneSaved(commands);
+  if (connections.some(isUsableConnection)) return noDefault(commands);
+  return `This yian can't use any saved connection; add one with ${commands.add("NAME")}\n`;
+}
 
 /** What a setup step reaches the outside through. */
 interface SetupContext {
@@ -117,6 +194,8 @@ interface SetupContext {
   noTerminal?: string | undefined;
   /** Printed once a sign-in waits on the browser or a device code. */
   waitNote?: string | undefined;
+  /** Whether to say which variable a key was read from. */
+  saysVariable?: boolean;
 }
 
 /** A deadline passed before the work it bounds was done. */
@@ -226,7 +305,9 @@ async function apiKey(
 ): Promise<string | null> {
   for (const variable of variables) {
     const key = ctx.io.env(variable);
-    if (key) return key;
+    if (!key) continue;
+    if (ctx.saysVariable) await ctx.io.stdout.write(`Using the ${provider} key in ${variable}\n`);
+    return key;
   }
   if (ctx.terminal === null) {
     if (optional) return null;
@@ -254,12 +335,19 @@ function asAuthError<T>(prefix: string, fn: () => T): T {
   }
 }
 
+/** Return a `--header` value that may be sent; the error shows neither it nor the header's name. */
+function checkHeaderValue(value: string): string {
+  const problem = headerValueProblem(value);
+  if (problem !== null) throw new AuthError(`Invalid --header: the ${problem}`);
+  return value;
+}
+
 /**
  * Check each `--header` and read the values given through environment variables.
  *
  * `NAME=VARIABLE` reads the value from that variable; `NAME` alone leaves it to a hidden prompt,
- * which needs a terminal. Messages never contain a value or the variable's name, since a mistyped
- * option may put a value where the variable goes.
+ * which needs a terminal. Messages never contain a value, the header's name or the variable's, since a
+ * mistyped option may put a value in either place.
  *
  * @param specs The `--header` options as given.
  * @param provider The provider the headers go to.
@@ -276,22 +364,22 @@ function headerSources(specs: readonly string[], provider: string, ctx: SetupCon
     const name = split === -1 ? spec : spec.slice(0, split);
     const variable = split === -1 ? null : spec.slice(split + 1);
     asAuthError("Invalid --header: ", () => validateHeaderName(name, provider));
-    if (seen.has(name.toLowerCase())) throw new AuthError(`--header ${name} is given more than once (names ignore case)`);
+    if (seen.has(name.toLowerCase())) throw new AuthError("--header gives one name more than once (names ignore case)");
     seen.add(name.toLowerCase());
     if (variable === null) {
       if (ctx.terminal === null) {
         throw new AuthError(
-          `--header ${name} reads its value from a hidden prompt, which needs a terminal; ` +
+          "--header NAME reads its value from a hidden prompt, which needs a terminal; " +
             "use --header NAME=VARIABLE to read it from a variable",
         );
       }
       sources.set(name, null);
       continue;
     }
-    if (!variable) throw new AuthError(`--header ${name}=VARIABLE needs an environment variable name`);
+    if (!variable) throw new AuthError("--header NAME=VARIABLE needs an environment variable name");
     const value = ctx.io.env(variable);
-    if (!value) throw new AuthError(`The environment variable given for --header ${name} is not set`);
-    sources.set(name, asAuthError("Invalid --header: ", () => validateHeaderValue(name, value)));
+    if (!value) throw new AuthError("The environment variable given for --header is not set");
+    sources.set(name, checkHeaderValue(value));
   }
   return sources;
 }
@@ -316,11 +404,38 @@ async function headers(
       // headerSources refused a bare header without a terminal.
       value = await ctx.terminal!.askText(`${name} header value:`, { secret: true, signal: ctx.signal });
       if (value === null) throw new AuthError(CANCELLED);
-      if (!value) throw new AuthError(`Authentication cancelled; no value was given for ${name}`);
+      if (!value) throw new AuthError("Authentication cancelled; no header value was given");
+      checkHeaderValue(value);
     }
     values[name] = value;
   }
   return asAuthError("Invalid --header: ", () => validateHeaders(values, provider));
+}
+
+/**
+ * Throw if `endpoint`, `--organization`, `--project` or a `--header` contains `key`, pasted there by mistake:
+ * run logs hold a connection's endpoint, organization, project and headers' names. Messages never say where in
+ * the text. A key under 8 characters is no secret, as in `secretFormsOf`, and may well be part of an address:
+ * `local`, of `localhost`.
+ */
+function checkKeyApart(
+  key: string,
+  endpoint: string,
+  { organization, project, header }: Pick<LoginOptions, "organization" | "project" | "header">,
+): void {
+  if (key.length < 8) return;
+  if (endpoint.includes(key)) {
+    throw new AuthError("The endpoint contains the API key, which run logs would show; leave the key out of it");
+  }
+  for (const [option, value] of [["--organization", organization], ["--project", project]] as const) {
+    if (value?.includes(key)) throw new AuthError(`${option} contains the API key, which run logs would show; give the id`);
+  }
+  if (header.some((spec) => spec.includes(key))) {
+    throw new AuthError(
+      "A --header contains the API key, which run logs would show; give the header's name, and its value at the " +
+        "prompt or in a variable",
+    );
+  }
 }
 
 /** Start a program that opens a URL; `spawn` by default. */
@@ -373,13 +488,21 @@ function textModels(models: readonly string[]): string[] {
 
 /**
  * Return where the calls of a login to `provider` go, which its check asks and the store keeps
- * with it: its base-URL variable when set, else its built-in endpoint. Azure's is asked for.
+ * with it: `given` (`--endpoint`), else its base-URL variable when set, else its built-in endpoint.
+ * Azure's is asked for.
  *
- * @throws {AuthError} The variable's URL can't be called, saved, or sent a key; the message names
+ * @throws {AuthError} The URL can't be called, saved, or sent a key; the message names the option or
  *   the variable, never its value.
  */
-function signInEndpoint(provider: string, keyed: boolean, env: CliIo["env"]): string {
+function signInEndpoint(provider: string, keyed: boolean, env: CliIo["env"], given?: string): string {
   return asAuthError("", () => {
+    if (given !== undefined) {
+      return checkedUrl("--endpoint", () => {
+        if (provider === "azure") return validateBaseUrl(given);
+        validateEndpoint(given, { plainHttp: !keyed });
+        return provider === "ollama" ? splitOllamaBaseUrl(given)[0] : given;
+      });
+    }
     if (keyed) return keyedEndpoint(provider, env);
     const url = provider === "ollama" ? env("OLLAMA_BASE_URL") : null;
     if (url && splitOllamaBaseUrl(url)[1] !== null) {
@@ -395,32 +518,46 @@ function signInEndpoint(provider: string, keyed: boolean, env: CliIo["env"]): st
   });
 }
 
+/** The settings a line of a listing shows of a connection; never a secret, only a header's name. */
+function shownSettings({ model, endpoint, organization, project, headerNames }: NamedConnection): string[] {
+  const shown = model === null ? [] : [`model ${model}`];
+  shown.push(`endpoint ${endpoint}`);
+  if (organization !== null) shown.push(`organization ${organization}`);
+  if (project !== null) shown.push(`project ${project}`);
+  if (headerNames.length > 0) shown.push(`headers ${headerNames.join(", ")}`);
+  return shown;
+}
+
+/** The variables set in `env` that override the store's default connection or its model. */
+function overrides(env: CliIo["env"]): string[] {
+  return ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION", "YIAN_DEFAULT_MODEL"].filter((name) => env(name));
+}
+
+/** The line that says which `overrides` are set; empty for none. */
+function overrideNote(env: CliIo["env"]): string {
+  const names = overrides(env);
+  if (names.length === 0) return "";
+  const [is, override] = names.length === 1 ? ["is", "overrides"] : ["are", "override"];
+  return `${names.join(" and ")} ${is} set in the environment and ${override} the saved choice\n`;
+}
+
 /** Print each saved login in `store` and the default without reading any credential. */
 async function list(store: ConnectionStore, io: CliIo): Promise<void> {
   const state = store.read();
-  const overrides = ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION", "YIAN_DEFAULT_MODEL"].filter((name) =>
-    io.env(name),
-  );
   if (state.connections.length === 0) {
     await io.stdout.write("No login is saved; run 'yian auth <provider>' to add one\n");
-  } else {
-    await io.stdout.write("Saved logins:\n");
-    for (const { name, provider, method, model, endpoint, organization, project, headerNames } of state.connections) {
-      const details = [KINDS[method], `model ${model}`, `endpoint ${endpoint}`];
-      // `yian auth` names a login after its provider.
-      if (provider !== name) details.unshift(provider);
-      if (organization !== null) details.push(`organization ${organization}`);
-      if (project !== null) details.push(`project ${project}`);
-      // Header values are secrets; only their names are shown.
-      if (headerNames.length > 0) details.push(`headers ${headerNames.join(", ")}`);
-      await io.stdout.write(`  ${name}: ${details.join(", ")}${name === state.default ? " (default)" : ""}\n`);
-    }
-    if (state.default === null) await io.stdout.write(`${NO_DEFAULT}\n`);
+    return;
   }
-  if (overrides.length > 0 && state.connections.length > 0) {
-    const [is, override] = overrides.length === 1 ? ["is", "overrides"] : ["are", "override"];
-    await io.stdout.write(`${overrides.join(" and ")} ${is} set in the environment and ${override} the saved choice\n`);
+  await io.stdout.write("Saved logins:\n");
+  for (const connection of state.connections) {
+    const { name, provider, method } = connection;
+    const details = [KINDS[method], ...shownSettings(connection)];
+    // `yian auth` names a login after its provider.
+    if (provider !== name) details.unshift(provider);
+    await io.stdout.write(`  ${name}: ${details.join(", ")}${name === state.default ? " (default)" : ""}\n`);
   }
+  if (state.default === null) await io.stdout.write(noDefault(authCommands({})));
+  await io.stdout.write(overrideNote(io.env));
 }
 
 /**
@@ -432,9 +569,11 @@ function checkEndpoint(endpoint: string): void {
   asAuthError("Invalid Azure endpoint: ", () => validateBaseUrl(endpoint));
 }
 
-/** The options of `yian auth` that `checkOptions` checks; an option not given is `undefined`. */
-interface AuthOptions {
+/** What a sign-in is given besides its provider; an option not given is `undefined`. */
+interface LoginOptions {
+  /** `api_key`, `subscription` or `none`. */
   method?: string;
+  /** `browser` or `device`. */
   login?: string;
   model?: string;
   apiKeyEnv?: string;
@@ -442,24 +581,39 @@ interface AuthOptions {
   organization?: string;
   project?: string;
   header: readonly string[];
+}
+
+/** The options of `yian auth` that `checkOptions` checks; its `method` is spelled `api-key`. */
+interface AuthOptions extends LoginOptions {
   default: boolean;
   remove: boolean;
 }
 
+/** A login a sign-in got, before the check of its model. */
+interface Login {
+  fields: ConnectionFields;
+  /** The models its endpoint lists; `null` when it has no listing, or the listing failed. */
+  models: readonly string[] | null;
+}
+
+/** The methods a connection of `provider` can have. */
+function loginMethods(provider: string): readonly string[] {
+  if (provider === "openai") return ["api_key", "subscription"];
+  if (provider === "ollama") return ["none"];
+  return OPTIONAL_API_KEY_PROVIDERS.has(provider) ? ["api_key", "none"] : ["api_key"];
+}
+
 /**
- * Validate the option combination and return the provider name, or with `--default` and
- * `--remove` the saved login's, and headers to use.
+ * Check `yian auth`'s options for `provider` and return the provider's name, or with `--default` and
+ * `--remove` the saved login's, what its sign-in is given, and its headers (`checkLogin`).
  *
- * Azure setup also needs `OPENAI_API_VERSION` and a valid `endpoint`, when given. `organization`
- * and `project` apply to an OpenAI API key, and `header` to every provider sent a key (see
- * `headerSources`).
- *
- * @returns The provider name, and each header name with its value from the environment or `null`
- *   to prompt.
- * @throws {AuthError} The provider or an option does not apply, a connection setting is invalid,
- *   or Azure setup lacks its API version or has an invalid endpoint.
+ * @throws {AuthError} The provider or an option does not apply, or as `checkLogin` throws.
  */
-function checkOptions(provider: string, options: AuthOptions, ctx: SetupContext): [string, Map<string, string | null>] {
+function checkOptions(
+  provider: string,
+  options: AuthOptions,
+  ctx: SetupContext,
+): [name: string, login: LoginOptions, sources: Map<string, string | null>] {
   const { method, login, model, apiKeyEnv, endpoint, organization, project, header } = options;
   const setup: [string, unknown][] = [
     ["--method", method],
@@ -479,7 +633,7 @@ function checkOptions(provider: string, options: AuthOptions, ctx: SetupContext)
   }
   const name = provider.toLowerCase();
   // These name a saved login, whatever its provider.
-  if (options.default || options.remove) return [name, new Map()];
+  if (options.default || options.remove) return [name, options, new Map()];
   if (!(SUPPORTED_LLM_PROVIDERS as readonly string[]).includes(name)) {
     throw new AuthError(`Unsupported provider ${reprText(provider)}; choose one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`);
   }
@@ -487,17 +641,36 @@ function checkOptions(provider: string, options: AuthOptions, ctx: SetupContext)
     throw new AuthError("--method and --login apply only to openai");
   }
   if (name !== "azure" && endpoint !== undefined) throw new AuthError("--endpoint applies only to azure");
-  if (apiKeyEnv !== undefined && !apiKeyEnv.trim()) throw new AuthError("--api-key-env needs an environment variable name");
-  if (name === "ollama" && apiKeyEnv !== undefined) throw new AuthError("ollama takes no API key; omit --api-key-env");
   if (method !== undefined && method !== "subscription" && method !== "api-key") {
     throw new AuthError("Choose --method subscription or --method api-key");
   }
+  const checked = { ...options, method: method === "api-key" ? "api_key" : method };
+  return [name, checked, checkLogin(name, checked, ctx)];
+}
+
+/**
+ * Check what a sign-in to the supported `provider` is given, before anything is asked or sent, and
+ * return its headers (`headerSources`).
+ *
+ * Azure also needs `OPENAI_API_VERSION`. `organization` and `project` apply to an OpenAI API key,
+ * and `header` to every provider sent a key.
+ *
+ * @returns Each header name with its value from the environment, or `null` to prompt.
+ * @throws {AuthError} An option does not apply, a connection setting is invalid, or Azure lacks its
+ *   API version.
+ */
+function checkLogin(provider: string, options: LoginOptions, ctx: SetupContext): Map<string, string | null> {
+  const { method, login, apiKeyEnv, endpoint, organization, project, header } = options;
+  if (apiKeyEnv !== undefined && !apiKeyEnv.trim()) throw new AuthError("--api-key-env needs an environment variable name");
+  if (provider === "ollama" && apiKeyEnv !== undefined) throw new AuthError("ollama takes no API key; omit --api-key-env");
   if (login !== undefined && login !== "browser" && login !== "device") {
     throw new AuthError("Choose --login browser or --login device");
   }
-  if (method === "api-key" && login !== undefined) throw new AuthError("--login applies to subscription authentication");
+  if (method !== undefined && method !== "subscription" && login !== undefined) {
+    throw new AuthError("--login applies to subscription authentication");
+  }
   if (organization !== undefined || project !== undefined) {
-    if (name !== "openai") throw new AuthError("--organization and --project apply only to openai");
+    if (provider !== "openai") throw new AuthError("--organization and --project apply only to openai");
     if (method === "subscription") throw new AuthError("--organization and --project apply to API-key authentication");
     for (const [field, value] of [
       ["organization", organization],
@@ -508,44 +681,43 @@ function checkOptions(provider: string, options: AuthOptions, ctx: SetupContext)
     }
   }
   if (header.length > 0) {
-    if (name === "ollama") throw new AuthError("ollama takes no API key, so it takes no --header");
-    if (method === "subscription") throw new AuthError("--header applies to API-key authentication");
+    if (provider === "ollama") throw new AuthError("ollama takes no API key, so it takes no --header");
+    if (method === "subscription" || method === "none") throw new AuthError("--header applies to API-key authentication");
   }
-  if (name === "azure") {
+  if (provider === "azure") {
     // The Azure client reads the API version only from the environment.
     if (!ctx.io.env("OPENAI_API_VERSION")) {
       throw new AuthError("Azure needs OPENAI_API_VERSION set to its API version (runs read it too)");
     }
     if (endpoint !== undefined) checkEndpoint(endpoint);
   }
-  return [name, headerSources(header, name, ctx)];
+  return headerSources(header, provider, ctx);
 }
 
 /**
- * Sign in to OpenAI, choose an available model, and save the login.
+ * Sign in to OpenAI and choose a model its listing offers.
  *
- * An API key is saved with the given organization, project and headers, which its model listing
+ * An API key's login has the given organization, project and headers, which its model listing
  * sends too; a subscription takes none of them.
  *
  * @throws {AuthError} Sign-in, a setting, the listing, or the model choice fails.
  */
-async function setupOpenai(
-  store: ConnectionStore,
-  method: string | undefined,
-  login: string | undefined,
-  model: string | undefined,
-  apiKeyEnv: string,
-  organization: string | undefined,
-  project: string | undefined,
+async function openaiLogin(
+  options: LoginOptions,
   sources: ReadonlyMap<string, string | null>,
   ctx: SetupContext,
-): Promise<string> {
-  method ??= await choose(
-    "OpenAI authentication method:",
-    ["subscription", "api-key"],
-    { initial: "subscription", option: "--method" },
-    ctx,
-  );
+): Promise<Login> {
+  const { organization, project } = options;
+  let { method, login, model } = options;
+  if (method === undefined) {
+    const kind = await choose(
+      "OpenAI authentication method:",
+      ["subscription", "api-key"],
+      { initial: "subscription", option: "--method" },
+      ctx,
+    );
+    method = kind === "api-key" ? "api_key" : kind;
+  }
   if (method === "subscription" && (organization || project || sources.size > 0)) {
     throw new AuthError(SETTINGS_NEED_API_KEY);
   }
@@ -582,9 +754,10 @@ async function setupOpenai(
     choices = models;
   } else {
     if (login !== undefined) throw new AuthError("--login applies to subscription authentication");
-    endpoint = signInEndpoint("openai", true, ctx.io.env);
+    endpoint = signInEndpoint("openai", true, ctx.io.env, options.endpoint);
     // A required key is never null.
-    const key = (await apiKey("openai", [apiKeyEnv], ctx))!;
+    const key = (await apiKey("openai", [options.apiKeyEnv ?? "OPENAI_API_KEY"], ctx))!;
+    checkKeyApart(key, endpoint, options);
     const values = await headers(sources, "openai", ctx);
     const apiCredentials = new ApiKeyCredentials(key, values);
     credentials = apiCredentials;
@@ -604,56 +777,49 @@ async function setupOpenai(
     model = await pickModel(choices, ctx);
   }
   if (!models.includes(model)) throw new AuthError("The selected model is not available for this connection");
-  const fields = { provider: "openai", credentials, model, endpoint, organization, project };
-  const { keyChanged } = await store.add("openai", fields);
-  await ctx.io.stdout.write(`Saved OpenAI ${method} authentication with model ${model}\n`);
-  if (keyChanged) await ctx.io.stdout.write(keyChangedNote("openai"));
-  return model;
+  return { fields: { provider: "openai", credentials, model, endpoint, organization, project }, models };
 }
 
 /**
- * Sign in to an OpenAI subscription by device code, writing JSON lines, and save the login.
+ * Sign in to an OpenAI subscription by device code, writing JSON lines, and save the login as the
+ * connection `name`.
  *
- * Writes a `code` line, a `waiting` line, and a `done` line once the login is saved with `model`,
- * or the subscription's first model; it becomes the default when the store has none. Aborting
- * `signal` stops the sign-in before the store's rename, rejecting with its reason: nothing is saved
- * and no further line is written.
+ * Writes a `code` line, a `waiting` line, and, once the login is saved with `model` or the
+ * subscription's first model, a `done` line, which also holds what `saved` says of it. Aborting the
+ * context's signal stops the sign-in before the store's rename, rejecting with its reason: nothing
+ * is saved and no further line is written.
  *
- * @throws {AuthError} The store is unusable, or sign-in, the listing or the model choice fails.
+ * @throws {AuthError} The store is unusable, `name` is another provider's, or sign-in, the listing
+ *   or the model choice fails.
  */
 async function signInLines(
-  authFile: string | null,
+  store: ConnectionStore,
+  name: string,
   model: string | undefined,
-  io: CliIo,
-  deps: AuthDeps,
-  signal: AbortSignal,
+  ctx: SetupContext,
+  { makeDefault = false, saved = () => ({}) }: {
+    makeDefault?: boolean;
+    saved?: (added: AddedConnection) => Record<string, unknown>;
+  } = {},
 ): Promise<void> {
-  const store = new ConnectionStore(authFile, { env: io.env, signal });
-  // Diagnoses an unusable store before any request.
-  store.read();
-  const service = (deps.openAIAuth ?? newOpenAIAuth)({ signal });
-  const credentials = await service.deviceLogin(async (url, code) => {
-    await printJson({ event: "code", user_code: code, verification_uri: url }, io.stdout);
-    await printJson({ event: "waiting" }, io.stdout);
+  checkName(store, name, "openai");
+  const { stdout } = ctx.io;
+  const done = await withUnsaved(store, ctx, async (unsaved) => {
+    const service = (ctx.deps.openAIAuth ?? newOpenAIAuth)({ signal: ctx.signal });
+    const credentials = await service.deviceLogin(async (url, code) => {
+      await printJson({ event: "code", user_code: code, verification_uri: url }, stdout);
+      await printJson({ event: "waiting" }, stdout);
+    });
+    const models = await service.subscriptionModels(credentials);
+    const chosen = model ?? models[0];
+    if (chosen === undefined || !models.includes(chosen)) {
+      throw new AuthError("The selected model is not available for this connection");
+    }
+    const login = { fields: { provider: "openai", credentials, model: chosen }, models };
+    const added = await checkAndSave(store, unsaved, name, login, makeDefault, ctx);
+    return { models: [...models], model: chosen, ...saved(added) };
   });
-  const models = await service.subscriptionModels(credentials);
-  const chosen = model ?? models[0];
-  if (chosen === undefined || !models.includes(chosen)) {
-    throw new AuthError("The selected model is not available for this connection");
-  }
-  await store.add("openai", { provider: "openai", credentials, model: chosen });
-  await printJson({ event: "done", models: [...models], model: chosen }, io.stdout);
-}
-
-/**
- * What a sign-in that changed only `name`'s key or a header value says: the login keeps its id, and
- * yian can't tell a rotated key from another account's.
- */
-function keyChangedNote(name: string): string {
-  return (
-    "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
-    `another account's, run 'yian auth ${name} --remove', then sign in again\n`
-  );
+  await printJson({ event: "done", ...done }, stdout);
 }
 
 // The texts the reply check's other warnings have emitted, so each shows once per process.
@@ -662,50 +828,33 @@ const WARNED = new Set<string>();
 /**
  * Send the model one short prompt and say why it failed, if it did.
  *
- * The model is built as a run builds it once this login is saved, over a snapshot of this login
- * alone, so no other saved login, default selection or environment credential takes part. The
- * build and the call get `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` (30 by default) together on
- * `deps.scheduler`.
+ * The model is built as a run builds it over `store`, which holds this login alone, so no other
+ * saved login, default selection or environment credential takes part. The build and the call get
+ * `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` (30 by default) together on `deps.scheduler`.
  *
  * An Azure deployment goes where a run with no `api` sends it, by its name. When that is Chat
  * Completions and it refuses with HTTP 400, as Azure refuses an operation a deployment doesn't
  * serve, the Responses API is asked too; if it answers, a line on stdout says to set
  * `api: responses`, else the Chat Completions error is the one reported.
  *
- * @param provider Provider name, `openai` excepted.
- * @param model Model id, or the Azure deployment name.
- * @param key API key to send, or `null` for none.
- * @param endpoint Where the login's calls go.
- * @param headers Connection headers sent beside the key.
+ * @param store The store that holds only the login to check.
+ * @param name Its connection there.
  * @param stop The command's stop.
  * @returns `null` when the model replied; otherwise the error's name and a short message without
  *   any credential the call sent.
  * @throws The stop's reason when `stop` aborts during the check.
  */
 export async function modelAnswers(
-  provider: string,
-  model: string,
-  key: string | null,
-  endpoint: string,
-  headers: Readonly<Record<string, string>>,
+  store: ConnectionStore,
+  name: string,
   io: CliIo,
   deps: AuthDeps,
   stop: AbortSignal,
 ): Promise<string | null> {
-  const credentials = key === null ? null : new ApiKeyCredentials(key, headers);
-  const names = credentials?.headers.map(([name]) => name) ?? [];
-  // The login as a run records it once saved. `savedKeys` has its key already, so no store is read.
-  const id = "unsaved";
-  const login: Connection = {
-    method: key === null ? "none" : "api_key",
-    source: "store",
-    credential_id: id,
-    endpoint: provider === "azure" ? endpoint : null,
-    store_path: "/",
-    ...(names.length > 0 ? { header_names: names } : {}),
-  };
-  const snapshot = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: { [provider]: login } });
-  const savedKeys: SavedKeys = new Map([[id, { credentials, endpoint }]]);
+  const { id, provider, model } = store.get(name)!;
+  const secrets = store.secrets(id);
+  // The defaults the environment sets pick a run's model, not this check's.
+  const snapshot = connectionSnapshot({ store, env: () => undefined });
   const seconds = current().modelCheckTimeoutSeconds;
   const timedOut = new TimeoutError(`The model didn't reply within ${seconds} seconds`);
   let responsesOnly = false;
@@ -717,8 +866,7 @@ export async function modelAnswers(
           const chat = await (deps.chatModel ?? chatModelFromConfig)(sent, {
             env: io.env,
             snapshot,
-            connections: false,
-            savedKeys,
+            connections: store,
             signal,
             onWarning: (message) => {
               // The reply decides whether the model is usable, not yian's catalog.
@@ -751,7 +899,7 @@ export async function modelAnswers(
     // is `timedOut`, reported below like any failure.
     if (stop.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
-    const folded = redactKeys(message, [key, ...Object.values(headers)]).split(/\s+/).filter(Boolean).join(" ");
+    const folded = redactKeys(message, secrets).split(/\s+/).filter(Boolean).join(" ");
     // Cut by code points, so no surrogate pair splits.
     const text = Array.from(folded).slice(0, 200).join("");
     return error instanceof Error ? `${error.name}: ${text}` : text;
@@ -766,36 +914,35 @@ export async function modelAnswers(
 }
 
 /**
- * Read a provider's key, endpoint, and model, check the model, and save the login.
+ * Read a provider's key, endpoint and model, and list its models there.
  *
- * A model in the listing of the endpoint saved with the login (`signInEndpoint`) is accepted as is.
- * Any other model, and every Azure deployment, must answer one short prompt. vLLM's key is optional
- * unless `apiKeyEnv` names its variable or headers are given, since headers are sent only beside a
- * key. The listing and the reply check send the headers, which are saved with the key.
+ * vLLM's key is optional unless the method, `apiKeyEnv` or headers ask for one, since headers are
+ * sent only beside a key. The listing sends the headers, which are saved with the key.
  *
- * @throws {AuthError} A value is missing or invalid, or the model did not answer.
+ * @throws {AuthError} A value is missing or invalid.
  */
-async function setupProvider(
-  store: ConnectionStore,
+async function providerLogin(
   provider: string,
-  model: string | undefined,
-  apiKeyEnv: string | undefined,
-  endpoint: string | undefined,
+  options: LoginOptions,
   sources: ReadonlyMap<string, string | null>,
   ctx: SetupContext,
-): Promise<string> {
+): Promise<Login> {
+  const { method, apiKeyEnv } = options;
+  let { model, endpoint } = options;
   if (provider === "azure" && endpoint === undefined) {
     endpoint = await ask("Azure OpenAI endpoint (https://<resource>.openai.azure.com/):", "--endpoint", ctx);
     checkEndpoint(endpoint);
   }
   let key: string | null = null;
-  if (provider !== "ollama") {
+  if (provider !== "ollama" && method !== "none") {
     // Every provider but ollama has a key variable.
     const variables = apiKeyEnv === undefined ? apiKeyEnvNames(provider) : [apiKeyEnv];
-    const optional = OPTIONAL_API_KEY_PROVIDERS.has(provider) && apiKeyEnv === undefined && sources.size === 0;
+    const optional =
+      OPTIONAL_API_KEY_PROVIDERS.has(provider) && method === undefined && apiKeyEnv === undefined && sources.size === 0;
     key = await apiKey(provider, variables, ctx, { optional });
   }
-  endpoint ??= signInEndpoint(provider, key !== null, ctx.io.env);
+  endpoint = signInEndpoint(provider, key !== null, ctx.io.env, endpoint);
+  if (key !== null) checkKeyApart(key, endpoint, options);
   const values = await headers(sources, provider, ctx);
   let models: readonly string[] | null = null;
   if (provider === "azure") {
@@ -827,52 +974,289 @@ async function setupProvider(
       }
     }
   }
-  if (models === null || !models.includes(model)) {
-    const problem = await modelAnswers(provider, model, key, endpoint, values, ctx.io, ctx.deps, ctx.signal);
-    if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
-  }
   const credentials = key === null ? null : new ApiKeyCredentials(key, values);
-  const { keyChanged } = await store.add(provider, { provider, credentials, model, endpoint });
-  await ctx.io.stdout.write(`Saved ${provider} login (${key ? "api-key" : "none"}) with model ${model}\n`);
-  if (keyChanged) await ctx.io.stdout.write(keyChangedNote(provider));
-  return model;
+  return { fields: { provider, credentials, model, endpoint }, models };
 }
 
 /**
- * Sign in to the provider `name` with `options` (`checkOptions` checked them), save the login in
- * `store` as the connection `name`, and say which one is the default; returns the login's model.
+ * Throw unless a connection of `provider` can be saved in `store` as `name`: before a sign-in, so an
+ * unusable store or another provider's connection of that name is known before anything is sent.
+ */
+function checkName(store: ConnectionStore, name: string, provider: string): void {
+  const saved = store.get(name);
+  if (saved !== null) checkReplaces(saved, provider);
+}
+
+/**
+ * Run `work` with an empty store of its own, in a private folder beside `store`: where a login stays until
+ * it is checked. The folder is removed when `work` ends, or at once when the command is stopped.
  *
- * @throws {AuthError} As `setupOpenai` and `setupProvider` do.
+ * @throws {AuthError} The folder can't be made.
+ */
+async function withUnsaved<T>(
+  store: ConnectionStore,
+  { io, signal }: SetupContext,
+  work: (unsaved: ConnectionStore) => Promise<T>,
+): Promise<T> {
+  const folder = makeLoginFolder(store);
+  const remove = () => fs.rmSync(folder, { recursive: true, force: true });
+  // At once on a stop: a second signal can end the process before the `finally`.
+  const onStop = () => {
+    try {
+      remove();
+    } catch {
+      // The `finally` tries again and says so.
+    }
+  };
+  signal.addEventListener("abort", onStop, { once: true });
+  try {
+    return await work(new ConnectionStore(join(folder, "auth.json"), { env: io.env, signal }));
+  } finally {
+    signal.removeEventListener("abort", onStop);
+    try {
+      remove();
+    } catch (error) {
+      await io.stderr.write(`Couldn't remove ${folder}, which may hold the login (${osReason(error as NodeJS.ErrnoException)}); delete it\n`);
+    }
+  }
+}
+
+/**
+ * Check `login` and save it in `store` as the connection `name`, in two steps: it goes first to
+ * `unsaved` (`withUnsaved`), where its model is checked, then from there to `store`. A failed or
+ * stopped check leaves `store` as it was.
+ *
+ * A model its endpoint lists is accepted as is. Any other, and every Azure deployment, must answer
+ * one short prompt.
+ *
+ * @throws {AuthError} The model didn't answer, `name` is another provider's, another command deleted the
+ *   login meanwhile, or storage fails.
+ */
+async function checkAndSave(
+  store: ConnectionStore,
+  unsaved: ConnectionStore,
+  name: string,
+  { fields, models }: Login,
+  makeDefault: boolean,
+  { io, deps, signal }: SetupContext,
+): Promise<AddedConnection> {
+  await unsaved.add(name, fields);
+  try {
+    if (models === null || !models.includes(fields.model)) {
+      const problem = await modelAnswers(unsaved, name, io, deps, signal);
+      if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
+    }
+    return await store.addFrom(unsaved, name, { makeDefault });
+  } catch (error) {
+    // `ConnectionStore.delete` of `store` takes the login too, and then neither step finds it.
+    if (unsaved.get(name) !== null) throw error;
+    throw new AuthError("Another command deleted this login while it was checked, so it isn't saved; sign in again");
+  }
+}
+
+/**
+ * Sign in to `provider` with `options` (`checkLogin` checked them) and save the login in `store` as the
+ * connection `name`.
+ *
+ * @throws {AuthError} As `checkName`, `withUnsaved`, `openaiLogin`, `providerLogin` and `checkAndSave` do.
  */
 async function saveLogin(
   store: ConnectionStore,
   name: string,
-  options: AuthOptions,
+  provider: string,
+  options: LoginOptions,
   sources: ReadonlyMap<string, string | null>,
+  makeDefault: boolean,
+  ctx: SetupContext,
+): Promise<AddedConnection> {
+  checkName(store, name, provider);
+  // Made before the sign-in, so a folder that can't be used never costs the user the login it gave.
+  return withUnsaved(store, ctx, async (unsaved) => {
+    const login =
+      provider === "openai"
+        ? await openaiLogin(options, sources, ctx)
+        : await providerLogin(provider, options, sources, ctx);
+    return checkAndSave(store, unsaved, name, login, makeDefault, ctx);
+  });
+}
+
+/** `store` without the command's signal, to read what a change left: a stop now undoes nothing. */
+function afterChange(store: ConnectionStore, io: CliIo): ConnectionStore {
+  return new ConnectionStore(store.path, { env: io.env });
+}
+
+/**
+ * Return what `read` returns once a change is made. An `AuthError` it throws is rethrown after `done`, what
+ * the change did, so a store that can't be read again doesn't hide it.
+ */
+function onceDone<T>(done: string, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    if (error instanceof AuthError) throw new AuthError(`${done}, but then: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
+ * Return the name of the connection a run on `provider` uses: its saved default, else the
+ * environment's, `env:` and a variable; null for none.
+ */
+function usedOn(provider: string, { providerDefaults }: StoreState, env: CliIo["env"]): string | null {
+  const saved = providerDefaults[provider];
+  if (saved !== undefined) return saved;
+  // An Azure run takes the token before the key, though only a call that names the token's connection gets it.
+  if (provider === "azure" && env(AZURE_AD_TOKEN_ENV)) return `env:${AZURE_AD_TOKEN_ENV}`;
+  return connectionView(false, env).providerDefault(provider);
+}
+
+/**
+ * Return what a run started now takes from `store` and `env`, or the line that says why none can start, such
+ * as a wrong `YIAN_DEFAULT_PROVIDER`.
+ */
+function runStart(store: ConnectionStore, env: CliIo["env"]): ConnectionSnapshot | string {
+  try {
+    return connectionSnapshot({ store, env });
+  } catch (error) {
+    if (error instanceof RangeError) return `No run can start: ${error.message}\n`;
+    throw error;
+  }
+}
+
+/** `usedOn` for a run started now, null too when it would fail: its variables are refused, or no run can start. */
+function canUseOn(provider: string, store: ConnectionStore, env: CliIo["env"]): string | null {
+  if (typeof runStart(store, env) === "string") return null;
+  const used = usedOn(provider, store.read(), env);
+  return used !== null && envConnections(env).refused.has(used) ? null : used;
+}
+
+/** What to say of runs that use the connection `name` (`usedOn`), such as "use 'work'". */
+function usePhrase(name: string | null, env: CliIo["env"]): string {
+  if (name === null) return "have no connection";
+  if (!name.startsWith("env:")) return `use '${name}'`;
+  const { connections, refused } = envConnections(env);
+  const found = connections.get(name);
+  if (found?.method === "none") return `use '${name}', the server at ${found.endpoint}`;
+  const what = name === `env:${AZURE_AD_TOKEN_ENV}` ? "token" : "key";
+  if (found !== undefined) return `use '${name}', the ${what} in your environment`;
+  return `have only '${name}', from your environment. ${refused.get(name)}`;
+}
+
+/**
+ * Return the lines, two at most, that say which connection runs use after a change of the connection
+ * `name` of `provider`, as a run started now reads the store and the environment:
+ *
+ * - those on `provider`, when it isn't `name`;
+ * - those that name no provider, when they fail or have no connection, or else with `showDefault`.
+ *
+ * They offer one command at most, which puts right all they say.
+ */
+function runsNow(
+  store: ConnectionStore,
+  io: CliIo,
+  commands: Commands,
+  { name, provider }: { name: string; provider: string },
+  { removed = false, showDefault = true }: { removed?: boolean; showDefault?: boolean } = {},
+): string {
+  const { env } = io;
+  const now = afterChange(store, io);
+  const state = now.read();
+  const { connections, default: saved } = state;
+  const usable = connections.filter(isUsableConnection);
+  const snapshot = runStart(now, env);
+  if (typeof snapshot === "string") return snapshot;
+  const used = usedOn(provider, state, env);
+  const unused = !removed && used !== name;
+  // Told that `name` isn't used, the user needs no default that works.
+  const shown = showDefault && !unused;
+  const variable = ["YIAN_DEFAULT_PROVIDER", "YIAN_DEFAULT_CONNECTION"].find((each) => env(each));
+  const unnamed = snapshot.defaults.provider;
+
+  let said = "";
+  // Whether `said` offers the command, which then puts right the line before it too.
+  let fixes = false;
+  if (snapshot.defaultError !== null && variable !== undefined) {
+    said = `${variable} names a connection runs can't use now, so runs that name no provider fail; change or unset it\n`;
+  } else if (snapshot.defaultError !== null) {
+    const failing = connections.find((each) => each.name === saved)!;
+    const owner = failing.provider;
+    let why = `the default connection '${saved}' isn't ${owner}'s default`;
+    let fix = commands.setDefault(unused ? name : (state.providerDefaults[owner] ?? failing.name));
+    if (!isUsableConnection(failing)) {
+      why = `this yian can't use the default connection '${saved}'`;
+      fix = commands.setDefault(usable.some((each) => each.name === name) ? name : "<name>");
+      if (usable.length === 0) fix = commands.add("NAME --default");
+    }
+    said = `Runs that name no provider fail, as ${why}; fix it with ${fix}\n`;
+    fixes = true;
+  } else if (unnamed === undefined) {
+    said = offerDefault(commands, connections);
+    fixes = true;
+  } else {
+    const named = usedOn(unnamed, state, env);
+    if (variable !== undefined && (named === null || named !== saved)) {
+      const why = saved === null ? "is set" : `overrides the saved default '${saved}'`;
+      const what = named === null ? `go to ${unnamed}, which has no connection` : usePhrase(named, env);
+      if (named === null || shown) said = `${variable} ${why}, so runs that name no provider ${what}\n`;
+    } else if (shown) {
+      // No command outranks the variable.
+      const change = named === name || variable !== undefined ? "" : ` (switch with ${commands.setDefault(name)})`;
+      said = `Default connection: ${named}${change}\n`;
+    }
+  }
+
+  if (unused) {
+    // A default of another provider stays.
+    const other = connections.some((each) => each.name === saved && each.provider !== provider);
+    const change = other ? commands.setProviderDefault(name) : commands.setDefault(name);
+    const fix = fixes ? "" : `; switch with ${change}`;
+    return `Runs on ${provider} use its default connection '${used}', not '${name}'${fix}\n${said}`;
+  }
+  if (removed && (used === null || used.startsWith("env:"))) {
+    const choose = !fixes && usable.some((each) => each.provider === provider);
+    const fix = choose ? `; choose a saved one with ${commands.setProviderDefault("<name>")}` : "";
+    return `Runs on ${provider} now ${usePhrase(used, env)}${fix}\n${said}`;
+  }
+  return said;
+}
+
+/**
+ * Return the lines that say what a save leaves to know: that the key may be another account's, and which
+ * connection runs use (`runsNow`).
+ */
+function saveNotes(store: ConnectionStore, io: CliIo, commands: Commands, added: AddedConnection): string {
+  const { connection, keyChanged } = added;
+  const runs = runsNow(store, io, commands, connection);
+  if (!keyChanged) return runs;
+  // The connection keeps its id, as yian can't tell a rotated key from another account's.
+  return (
+    "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
+    `another account's, run ${commands.remove(connection.name)}, then sign in again\n${runs}`
+  );
+}
+
+/**
+ * Sign in to `provider` as `yian auth` does, save the login as the connection named after it, and say
+ * so; returns the login's model.
+ *
+ * @throws {AuthError} As `saveLogin` does.
+ */
+async function authLogin(
+  store: ConnectionStore,
+  provider: string,
+  options: LoginOptions,
+  sources: ReadonlyMap<string, string | null>,
+  commands: Commands,
   ctx: SetupContext,
 ): Promise<string> {
-  // Diagnoses an unusable store before account sign-in.
-  store.read();
-  let saved: string;
-  if (name === "openai") {
-    const { method, login, model, apiKeyEnv, organization, project } = options;
-    const keyEnv = apiKeyEnv ?? "OPENAI_API_KEY";
-    saved = await setupOpenai(store, method, login, model, keyEnv, organization, project, sources, ctx);
-  } else {
-    const { model, apiKeyEnv, endpoint } = options;
-    saved = await setupProvider(store, name, model, apiKeyEnv, endpoint, sources, ctx);
-  }
-  // Read again: `add` makes it the default only when the store has none then.
-  const current = store.read().default;
-  if (current === null) {
-    await ctx.io.stdout.write(`${NO_DEFAULT}\n`);
-  } else if (current === name) {
-    await ctx.io.stdout.write(`Default connection: ${name}\n`);
-  } else {
-    const switching = `switch with 'yian auth ${name} --default'`;
-    await ctx.io.stdout.write(`Default connection: ${current} (${switching})\n`);
-  }
-  return saved;
+  const added = await saveLogin(store, provider, provider, options, sources, false, ctx);
+  const { method, model } = added.connection;
+  const what =
+    provider === "openai" ? `OpenAI ${KINDS[method]} authentication` : `${provider} login (${KINDS[method]})`;
+  await ctx.io.stdout.write(`Saved ${what} with model ${model}\n`);
+  // What the store holds alone: `yian auth` doesn't say what the environment changes.
+  await ctx.io.stdout.write(saveNotes(store, { ...ctx.io, env: () => undefined }, commands, added));
+  return model;
 }
 
 /** How `signIn` asks: its prompts, its model choice and what it says (`SetupContext`). */
@@ -898,9 +1282,9 @@ export interface SignInOptions {
 export async function signIn(provider: string, io: CliIo, options: SignInOptions): Promise<string> {
   const { signal } = options;
   const ctx: SetupContext = { io, ...options };
-  const setup: AuthOptions = { header: [], default: false, remove: false };
-  const [name, sources] = checkOptions(provider, setup, ctx);
-  return saveLogin(new ConnectionStore(null, { env: io.env, signal }), name, setup, sources, ctx);
+  const [name, login, sources] = checkOptions(provider, { header: [], default: false, remove: false }, ctx);
+  const store = new ConnectionStore(null, { env: io.env, signal });
+  return authLogin(store, name, login, sources, authCommands({}), ctx);
 }
 
 /** The first of `provider`'s API-key variables set in `io.env`, or null for none. */
@@ -951,6 +1335,108 @@ export function savedLogins(io: Pick<CliIo, "env">): ReadonlySet<string> | null 
   }
 }
 
+/** The sign-in options of a command line, as given. */
+function loginOptions(o: ParsedArgs["options"]): LoginOptions {
+  return {
+    method: o["method"] as string | undefined,
+    login: o["login"] as string | undefined,
+    model: o["model"] as string | undefined,
+    apiKeyEnv: o["api-key-env"] as string | undefined,
+    endpoint: o["endpoint"] as string | undefined,
+    organization: o["organization"] as string | undefined,
+    project: o["project"] as string | undefined,
+    header: (o["header"] as string[] | undefined) ?? [],
+  };
+}
+
+/**
+ * The store a command line names: `--auth-file`'s, else the environment's.
+ *
+ * @throws {AuthError} `--auth-file` is empty.
+ */
+function commandStore(o: ParsedArgs["options"], { io, signal }: SetupContext): ConnectionStore {
+  const path = o["auth-file"] as string | undefined;
+  // Read as a path, it would be the current folder, and its lock a stray file beside it.
+  if (path === "") throw new AuthError("--auth-file needs a path");
+  return new ConnectionStore(path ?? null, { env: io.env, signal });
+}
+
+/**
+ * Run a command's `work` until it ends or a signal of `names` (SIGINT, SIGTERM and SIGHUP unless given)
+ * stops it, and return its exit code. `work` gets the terminal its prompts ask on and the command's
+ * stop.
+ *
+ * An `AuthError` is printed on stderr, or with `json` on stdout as a document whose error code is
+ * `code`, an `error` event line with `events`.
+ *
+ * @returns 0; 1 when `work` fails or is stopped; 130, printing nothing, when a `json` command is
+ *   stopped.
+ */
+async function guarded(
+  io: CliIo,
+  deps: AuthDeps,
+  { json, code, events = false, names }: {
+    json: boolean;
+    code: string;
+    events?: boolean;
+    names?: readonly NodeJS.Signals[] | undefined;
+  },
+  work: (ctx: SetupContext) => Promise<void>,
+): Promise<number> {
+  const stop = new AbortController();
+  const terminal =
+    deps.terminal !== undefined ? deps.terminal : io.stdin.isTTY === true ? new Terminal({ input: io.stdin }) : null;
+  // Installed right before the `try` whose `finally` removes them.
+  const off = stopOnSignals(stop, deps.signals, names);
+  try {
+    await work({ io, deps, terminal, signal: stop.signal });
+    return 0;
+  } catch (error) {
+    if (stop.signal.aborted) {
+      if (json) return 130;
+      await io.stderr.write(`${CANCELLED}\n`);
+      return 1;
+    }
+    if (!(error instanceof AuthError)) throw error;
+    if (json) {
+      const failure = { code, message: error.message };
+      await printJson(events ? { event: "error", error: failure } : { error: failure }, io.stdout);
+    } else {
+      await io.stderr.write(`${forTerminal(error.message, io.stderr)}\n`);
+    }
+    return 1;
+  } finally {
+    off();
+    terminal?.close();
+  }
+}
+
+/**
+ * Delete the whole file of `store`, a version 1 or damaged one too. Returns what went
+ * (`ConnectionStore.delete`) and the lines that say so, where `what` names the file's contents.
+ */
+async function removeAll(
+  store: ConnectionStore,
+  what: string,
+): Promise<DeletedStore & { said: string }> {
+  let embedding: string | null = null;
+  try {
+    embedding = store.read().defaultEmbedding;
+  } catch (error) {
+    // A damaged file is deleted all the same: that is how it is fixed.
+    if (!(error instanceof AuthError)) throw error;
+  }
+  const { removed, signIns } = await store.delete();
+  const also = embedding === null ? "" : `, and its default embedding model ${embedding}`;
+  let said = `Removed the saved ${what} in ${store.path}${also}\n`;
+  if (removed === null) said = `There was no file ${store.path} to remove\n`;
+  if (removed === "link") said = `Removed the link ${store.path}, not the file it names\n`;
+  if (signIns > 0) {
+    said += `Removed what ${signIns === 1 ? "an unfinished sign-in" : `${signIns} unfinished sign-ins`} left beside it\n`;
+  }
+  return { removed, signIns, said };
+}
+
 /**
  * List, set up, choose the default among, or remove saved provider logins.
  *
@@ -990,18 +1476,7 @@ export function savedLogins(io: Pick<CliIo, "env">): ReadonlySet<string> | null 
 export async function auth(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
   const provider = command.args["provider"] as string | undefined;
   const o = command.options;
-  const options: AuthOptions = {
-    method: o["method"] as string | undefined,
-    login: o["login"] as string | undefined,
-    model: o["model"] as string | undefined,
-    apiKeyEnv: o["api-key-env"] as string | undefined,
-    endpoint: o["endpoint"] as string | undefined,
-    organization: o["organization"] as string | undefined,
-    project: o["project"] as string | undefined,
-    header: (o["header"] as string[] | undefined) ?? [],
-    default: o["default"] === true,
-    remove: o["remove"] === true,
-  };
+  const options: AuthOptions = { ...loginOptions(o), default: o["default"] === true, remove: o["remove"] === true };
   const json = o["json"] === true;
   // A removal refuses setup options, so its error is the plain document even when they describe a
   // device sign-in.
@@ -1013,17 +1488,14 @@ export async function auth(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}):
   if (json && !(options.remove || device)) {
     throw new UsageError("Invalid value: --json applies to --remove and to openai --method subscription --login device");
   }
-  const stop = new AbortController();
-  // Only the JSON device sign-in handles SIGTERM; every form takes Ctrl-C.
-  const names: NodeJS.Signals[] = json && device ? ["SIGTERM", "SIGINT"] : ["SIGINT"];
   const authFile = (o["auth-file"] as string | undefined) ?? null;
-  const open = (path: string | null) => new ConnectionStore(path, { env: io.env, signal: stop.signal });
-  const terminal =
-    deps.terminal !== undefined ? deps.terminal : io.stdin.isTTY === true ? new Terminal({ input: io.stdin }) : null;
-  const ctx: SetupContext = { io, deps, terminal, signal: stop.signal };
-  // Installed right before the `try` whose `finally` removes them.
-  const off = stopOnSignals(stop, deps.signals ?? process, names);
-  try {
+  // A sign-in handles every stop signal, so it always removes the folder it checks the login in;
+  // another form takes only Ctrl-C.
+  const signingIn = provider !== undefined && !options.default && !options.remove;
+  const names = signingIn ? undefined : (["SIGINT"] as const);
+  // Device sign-in writes JSON lines, so its error is an event line too.
+  return guarded(io, deps, { json, code: "auth.failed", events: device, names }, async (ctx) => {
+    const store = commandStore(o, ctx);
     if (provider === undefined) {
       const { method, login, model, apiKeyEnv, endpoint, organization, project } = options;
       const setup =
@@ -1035,69 +1507,266 @@ export async function auth(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}):
             "--remove without a provider deletes the whole --auth-file; it takes no --default or setup option",
           );
         }
-        const store = open(authFile);
-        let embedding: string | null = null;
-        try {
-          embedding = store.read().defaultEmbedding;
-        } catch (error) {
-          // A damaged file is deleted all the same: that is how it is fixed.
-          if (!(error instanceof AuthError)) throw error;
-        }
-        await store.delete();
-        const also = embedding === null ? "" : `, and its default embedding model ${embedding}`;
-        if (json) await printJson({ ok: true }, io.stdout);
-        else await io.stdout.write(`${forTerminal(`Removed the saved logins in ${authFile}${also}`, io.stdout)}\n`);
-        return 0;
+        const { said } = await removeAll(store, "logins");
+        if (json) return printJson({ ok: true }, io.stdout);
+        await io.stdout.write(forTerminal(said, io.stdout));
+        return;
       }
       if (options.default || options.remove || setup) {
         throw new AuthError("Name a provider: yian auth <provider> [options]");
       }
-      await list(open(authFile), io);
-      return 0;
+      return list(store, io);
     }
-    const [name, sources] = checkOptions(provider, options, ctx);
-    if (json && device) {
-      await signInLines(authFile, options.model, io, deps, stop.signal);
-      return 0;
-    }
-    const store = open(authFile);
+    const [name, login, sources] = checkOptions(provider, options, ctx);
+    if (json && device) return signInLines(store, name, login.model, ctx);
     if (options.remove) {
       const cleared = await store.remove(name);
-      if (json) {
-        await printJson({ ok: true }, io.stdout);
-        return 0;
-      }
+      if (json) return printJson({ ok: true }, io.stdout);
       await io.stdout.write(`Removed the saved ${name} login\n`);
-      if (cleared.default) await io.stdout.write(`${NO_DEFAULT}\n`);
-      return 0;
+      if (cleared.default) await io.stdout.write(noDefault(authCommands(o)));
+      return;
     }
     if (options.default) {
       await store.setDefault(name);
       await io.stdout.write(`Default connection: ${name}\n`);
-      return 0;
+      return;
     }
-    await saveLogin(store, name, options, sources, ctx);
-    return 0;
-  } catch (error) {
-    if (stop.signal.aborted) {
-      // A stopped --json command exits 130 and writes no document.
-      if (json) return 130;
-      await io.stderr.write(`${CANCELLED}\n`);
-      return 1;
-    }
-    if (!(error instanceof AuthError)) throw error;
-    if (json) {
-      const failure = { code: "auth.failed", message: error.message };
-      // Device sign-in writes JSON lines, so its error is an event line too.
-      await printJson(device ? { event: "error", error: failure } : { error: failure }, io.stdout);
-    } else {
-      await io.stderr.write(`${forTerminal(error.message, io.stderr)}\n`);
-    }
-    return 1;
-  } finally {
-    off();
-    terminal?.close();
+    await authLogin(store, name, login, sources, authCommands(o), ctx);
+  });
+}
+
+/**
+ * Return the provider a new connection `name` is of: `given` (`--provider`), else the one `name` is, else
+ * the "Provider:" prompt's choice.
+ *
+ * @throws {AuthError} `given` isn't a provider; the message never shows it.
+ */
+async function addedProvider(given: string | undefined, name: string, ctx: SetupContext): Promise<string> {
+  if (given === undefined) {
+    if (isProvider(name)) return name;
+    return choose("Provider:", SUPPORTED_LLM_PROVIDERS, { initial: "openai", option: "--provider" }, ctx);
   }
+  const provider = given.toLowerCase();
+  if (isProvider(provider)) return provider;
+  throw new AuthError(`--provider is one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`);
+}
+
+/**
+ * Return `given`, the options of `yian connection add`, as a sign-in to `provider` takes them. The method
+ * is the one the options given beside it need, or the provider's only one, when `--method` is absent;
+ * Azure's endpoint is its variable's when `--endpoint` is.
+ *
+ * @throws {AuthError} The provider has no such method, an option needs another, the variable of
+ *   `--api-key-env` is unset, or Azure's holds an invalid URL; no message shows a value.
+ */
+function addOptions(provider: string, given: LoginOptions, env: CliIo["env"]): LoginOptions {
+  const { login, apiKeyEnv, organization, project, header } = given;
+  let { method, endpoint } = given;
+  const methods = loginMethods(provider);
+  if (method === undefined) {
+    const settings = [apiKeyEnv, organization, project, provider === "openai" ? endpoint : undefined];
+    if (login !== undefined) method = "subscription";
+    else if (settings.some((value) => value !== undefined) || header.length > 0) method = "api_key";
+    else if (methods.length === 1) [method] = methods;
+  } else if (!Object.hasOwn(KINDS, method)) {
+    throw new AuthError(`--method is one of: ${Object.keys(KINDS).join(", ")}`);
+  }
+  if (method !== undefined && !methods.includes(method)) {
+    throw new AuthError(`${provider} has no ${method} login; it takes ${methods.join(" or ")}`);
+  }
+  if (apiKeyEnv !== undefined && method !== "api_key") throw new AuthError("--api-key-env applies to API-key authentication");
+  if (apiKeyEnv?.trim() && !env(apiKeyEnv)) {
+    // Not named: a mistyped option may put a key where the variable goes.
+    throw new AuthError("The environment variable given for --api-key-env is not set");
+  }
+  if (method === "subscription" && endpoint !== undefined) {
+    throw new AuthError("A subscription has one endpoint, so it takes no --endpoint");
+  }
+  if (provider === "azure" && endpoint === undefined && env("AZURE_OPENAI_ENDPOINT")) {
+    endpoint = signInEndpoint(provider, true, env);
+  }
+  // Refused before anything is asked; held to a key's rules once there is one.
+  if (endpoint !== undefined) signInEndpoint(provider, method === "api_key", env, endpoint);
+  return { ...given, method, endpoint };
+}
+
+/** What `--json` says of a connection: every field but its secret. */
+function connectionDocument(connection: NamedConnection): Record<string, unknown> {
+  const { name, id, provider, method, endpoint, model, organization, project, headerNames } = connection;
+  return { name, id, provider, method, endpoint, model, organization, project, header_names: [...headerNames] };
+}
+
+/** What `--json` says of the store's defaults. */
+function defaultsDocument(state: StoreState): Record<string, unknown> {
+  return { default: state.default, provider_defaults: { ...state.providerDefaults } };
+}
+
+/**
+ * Sign in and save the login as the connection NAME.
+ *
+ * `--provider` is NAME's when NAME is a provider, else asked for. A key comes from `--api-key-env`'s
+ * variable, the provider's own, or a hidden prompt, and a header's value from `--header NAME=VARIABLE`
+ * or a hidden prompt, never from the command line. The endpoint is `--endpoint`, the provider's
+ * base-URL variable or its own. The model must be listed there or answer one short prompt, before the
+ * login is saved (`checkAndSave`).
+ *
+ * A connection of the same provider is replaced, which says whether the id was kept; another
+ * provider's is refused. It becomes the default, and its provider's, with `--default` or when there is
+ * none.
+ *
+ * `--json` prints one document on stdout, what the sign-in says going to stderr; with
+ * `--login device` it prints JSON lines instead: the code to enter, a waiting line, then the
+ * connection or the error.
+ *
+ * @returns As `guarded` does, with `connection.failed` errors; a failed or stopped command saves
+ *   nothing.
+ */
+export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
+  const o = command.options;
+  const json = o["json"] === true;
+  const events = json && o["login"] === "device";
+  return guarded(io, deps, { json, code: "connection.failed", events }, async (guard) => {
+    const ctx: SetupContext = { ...guard, io: json ? { ...io, stdout: io.stderr } : io, saysVariable: true };
+    const name = asAuthError("", () => checkConnectionName(command.args["name"]));
+    const provider = await addedProvider(o["provider"] as string | undefined, name, ctx);
+    const options = addOptions(provider, loginOptions(o), io.env);
+    const sources = checkLogin(provider, options, ctx);
+    const store = commandStore(o, ctx);
+    const makeDefault = o["default"] === true;
+    const document = (added: AddedConnection) => ({
+      connection: connectionDocument(added.connection),
+      replaced: added.replaced !== null,
+      kept_id: added.keptId,
+      key_changed: added.keyChanged,
+      ...onceDone(`Connection '${name}' is saved`, () => defaultsDocument(afterChange(store, io).read())),
+    });
+    if (events) return signInLines(store, name, options.model, { ...ctx, io }, { makeDefault, saved: document });
+    const added = await saveLogin(store, name, provider, options, sources, makeDefault, ctx);
+    if (json) return printJson(document(added), io.stdout);
+    const { connection } = added;
+    const details = [provider, connection.method, ...shownSettings(connection)].join(", ");
+    let said = `Saved connection ${name}: ${details}\n`;
+    if (added.keptId) said += "It replaces the one saved before and keeps its id\n";
+    else if (added.replaced !== null) {
+      said += "It replaces the one saved before under a new id, so an unfinished run on that one can't use it\n";
+    }
+    // Before the store is read again, so a failure there can't hide the save.
+    await io.stdout.write(forTerminal(said, io.stdout));
+    await io.stdout.write(forTerminal(saveNotes(store, io, connectionCommands(o), added), io.stdout));
+  });
+}
+
+/**
+ * List the saved connections and the environment's `env:` ones, with the defaults marked; `--json` adds
+ * their ids. Reads no saved secret and creates nothing.
+ */
+export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
+  const o = command.options;
+  const json = o["json"] === true;
+  return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
+    const state = commandStore(o, ctx).read();
+    const environment = envConnections(io.env);
+    const found = [...environment.connections.values()];
+    if (json) {
+      const unusable = Array.from(environment.refused, ([name, message]) => ({ name, message }));
+      const connections = [...state.connections, ...found].map(connectionDocument);
+      return printJson(
+        {
+          connections,
+          ...defaultsDocument(state),
+          default_embedding: state.defaultEmbedding,
+          unusable,
+          overrides: overrides(io.env),
+        },
+        io.stdout,
+      );
+    }
+    const line = (connection: NamedConnection, marks: string[]) => {
+      const { name, provider, method } = connection;
+      const details = [provider, method, ...shownSettings(connection)].join(", ");
+      return `  ${name}: ${details}${marks.length > 0 ? ` (${marks.join(", ")})` : ""}\n`;
+    };
+    let said = noneSaved(connectionCommands(o));
+    if (state.connections.length > 0) {
+      said = "Saved connections:\n";
+      for (const connection of state.connections) {
+        const { name, provider } = connection;
+        const marks = name === state.default ? ["default"] : [];
+        if (state.providerDefaults[provider] === name) marks.push(`${provider} default`);
+        said += line(connection, marks);
+      }
+      if (state.default === null) said += offerDefault(connectionCommands(o), state.connections);
+      said += overrideNote(io.env);
+    }
+    if (found.length + environment.refused.size > 0) {
+      said += "From the environment:\n";
+      for (const connection of found) said += line(connection, []);
+      for (const message of environment.refused.values()) said += `  ${message}\n`;
+    }
+    await io.stdout.write(forTerminal(said, io.stdout));
+  });
+}
+
+/**
+ * Remove the saved connection NAME and say which one runs use instead, the environment's key maybe, or
+ * with `--all` remove the whole store file, a version 1 or damaged one too.
+ *
+ * @throws {UsageError} Neither or both of NAME and `--all` are given.
+ */
+export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
+  const o = command.options;
+  const name = command.args["name"] as string | undefined;
+  const json = o["json"] === true;
+  if ((name === undefined) !== (o["all"] === true)) throw new UsageError("Give either NAME or --all");
+  return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
+    const store = commandStore(o, ctx);
+    if (name === undefined) {
+      const { removed, signIns, said } = await removeAll(store, "connections");
+      if (json) return printJson({ ok: true, removed, unfinished_sign_ins: BigInt(signIns) }, io.stdout);
+      await io.stdout.write(forTerminal(said, io.stdout));
+      let runs = "";
+      const now = afterChange(store, io);
+      // Runs read this file only where the environment says it is.
+      if (removed !== null && now.path === new ConnectionStore(null, { env: io.env }).path) {
+        const start = runStart(now, io.env);
+        const keys = ENV_CONNECTION_VARIABLES.filter(({ method }) => method !== "none");
+        const used = keys.filter(({ variable, provider }) => canUseOn(provider, now, io.env) === `env:${variable}`);
+        const names = used.map(({ variable }) => `env:${variable}`).join(", ");
+        if (typeof start === "string") runs = start;
+        else if (names !== "") runs = `Runs now use the keys in your environment: ${names}\n`;
+      }
+      await io.stdout.write(forTerminal(runs, io.stdout));
+      return;
+    }
+    const { connection, ...was } = await store.remove(name);
+    const { provider } = connection;
+    if (json) {
+      const cleared = { default: was.default, provider_default: was.providerDefault ? provider : null };
+      const uses = () => canUseOn(provider, afterChange(store, io), io.env);
+      const provider_uses = onceDone(`Connection '${name}' is removed`, uses);
+      return printJson({ ok: true, cleared, provider_uses }, io.stdout);
+    }
+    await io.stdout.write(`Removed connection ${name}\n`);
+    const runs = runsNow(store, io, connectionCommands(o), connection, { removed: true, showDefault: was.default });
+    await io.stdout.write(forTerminal(runs, io.stdout));
+  });
+}
+
+/**
+ * Make the saved connection NAME the default and its provider's, or with `--provider-only` only its
+ * provider's.
+ */
+export async function connectionDefault(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
+  const o = command.options;
+  const name = command.args["name"] as string;
+  const providerOnly = o["provider-only"] === true;
+  return guarded(io, deps, { json: false, code: "connection.failed" }, async (ctx) => {
+    const store = commandStore(o, ctx);
+    const connection = await store.setDefault(name, { providerOnly });
+    const said = providerOnly ? `Default ${connection.provider} connection: ${name}\n` : "";
+    const runs = runsNow(store, io, connectionCommands(o), connection, { showDefault: !providerOnly });
+    await io.stdout.write(forTerminal(said + runs, io.stdout));
+  });
 }
 
 /** One problem in an `llm_config` layer: the field it is at (`null` for none) and what is wrong. */
@@ -1252,14 +1921,11 @@ async function showEmbedding(io: CliIo, store: ConnectionStore): Promise<number>
  * no key, and vllm's key is optional.
  */
 export async function providers(command: ParsedArgs, io: CliIo): Promise<number> {
-  const listed = SUPPORTED_LLM_PROVIDERS.map((name) => {
-    let methods: string[];
-    if (name === "openai") methods = ["api-key", "subscription"];
-    else if (name === "ollama") methods = ["none"];
-    else if (OPTIONAL_API_KEY_PROVIDERS.has(name)) methods = ["api-key", "none"];
-    else methods = ["api-key"];
-    return { name, methods, api_key_env: PROVIDER_API_KEY_ENV[name] ?? null };
-  });
+  const listed = SUPPORTED_LLM_PROVIDERS.map((name) => ({
+    name,
+    methods: loginMethods(name).map((method) => KINDS[method]!),
+    api_key_env: PROVIDER_API_KEY_ENV[name] ?? null,
+  }));
   if (command.options["json"] === true) {
     await printJson({ providers: listed }, io.stdout);
     return 0;

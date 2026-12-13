@@ -1,0 +1,15 @@
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "me", "provider_defaults": {"openai": "me", "anthropic": "claude"}, "connections": {
+      "me": {"provider": "openai", "method": "subscription", "model": "gpt-b",
+             "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
+             "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
+                             "expires_at": 4102444800, "account_id": "acct-1"}},
+      "claude": {"provider": "anthropic", "method": "api_key", "model": "claude-a",
+                 "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "endpoint": "https://api.anthropic.com",
+                 "credentials": {"api_key": "fake-key"}}}}
+args: [connection, remove, me, --auth-file, auth.json, --json]
+expect:
+  exit: 0
+  json: {format: yian.cli.v1, ok: true, cleared: {default: true, provider_default: openai}, provider_uses: null}

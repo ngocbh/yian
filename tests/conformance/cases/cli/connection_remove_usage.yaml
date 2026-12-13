@@ -1,0 +1,5 @@
+kind: cli
+args: [connection, remove, me, --all, --json]
+expect:
+  exit: 2
+  stdout: ""

@@ -15,6 +15,7 @@ This page lists every `yian` command and flag, what each command prints, and its
 | [`yian check`](#yian-check) | Load flows without running them and report whether they load |
 | [`yian status`](#yian-status) | Report where a run stands, or list your runs |
 | [`yian memory`](#yian-memory) | List the memories runs keep, and show, undo, edit, erase, reset, re-embed or compact one |
+| [`yian connection`](#yian-connection) | Add, list, choose the default among, or remove named provider logins |
 | [`yian auth`](#yian-auth) | Set up, list, choose the default among, or remove provider logins |
 | [`yian providers`](#yian-providers) | List the supported providers and their API-key variables |
 | [`yian models`](#yian-models) | List the models a login or an API key offers |
@@ -654,6 +655,81 @@ yian memory show shared/sops/triage.yaml notes --fill-id acme_cli
   FileMemory edit keeps your text in a copy and says where.
 - Every command takes `--json`.
 
+## yian connection
+
+A connection is a saved login with a name of its own, so one provider can have several: a work key
+and a personal one, say. Each has its provider, endpoint and default model.
+
+```sh
+yian connection add work --provider openai --api-key-env WORK_OPENAI_KEY --model gpt-5.5
+yian connection add me --provider openai --login device
+yian connection list
+yian connection default me
+yian connection remove work
+```
+
+### Add a connection
+
+```console
+$ yian connection add work --provider openai --api-key-env WORK_OPENAI_KEY --model gpt-5.5
+Using the openai key in WORK_OPENAI_KEY
+Saved connection work: openai, api_key, model gpt-5.5, endpoint https://api.openai.com/v1
+Default connection: work
+```
+
+A name is 1 to 32 lowercase letters, digits and hyphens.
+
+| Flag | Value | What it does |
+|---|---|---|
+| `--provider` | name | The provider. Default: `NAME` when it is a provider's, else a prompt |
+| `--method` | `api_key`, `subscription` or `none` | How it signs in: a ChatGPT `subscription` is OpenAI's, and `none` is for `ollama` and `vllm`. Default: what the other flags need, or the provider's only one, else a prompt |
+| `--login` | `browser` or `device` | How to sign in to a subscription. `device` works over SSH |
+| `--api-key-env` | name | The variable holding the API key. Default: the provider's own, such as `ANTHROPIC_API_KEY`, else a hidden prompt |
+| `--model` | name | The default model (for azure, the deployment name). Prompts when left out |
+| `--endpoint` | URL | Where its calls go. Default: the provider's base-URL variable, such as `ANTHROPIC_BASE_URL`, else its own endpoint |
+| `--organization`, `--project` | id | OpenAI API key only: the ids sent with each request |
+| `--header` | `NAME=VARIABLE` or `NAME` | An extra request header saved with the key, its value read from `VARIABLE` or a hidden prompt. Repeat it for more |
+| `--default` | | Make it the default connection, and its provider's |
+| `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)) |
+| `--json` | | Print one document, or JSON lines with `--login device` |
+
+- No flag takes a key or a header's value: they come from a variable or a hidden prompt. An endpoint or
+  a `--header` that contains the key is refused, as run logs show both.
+- The model is checked before anything is saved: the endpoint lists it, or it answers one short
+  prompt. Until then the login is in a private folder beside the saved file, which is removed even
+  when the check fails or is stopped. If the process is killed, a sign-in an hour later removes it,
+  or `yian connection remove --all` at once.
+- An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
+  `[::1]`. No endpoint can have a user name, a query or a fragment.
+- Adding a name again replaces its connection, if the provider is the same. It keeps its id, so
+  unfinished runs on it can go on, unless its endpoint, organization, project, header names or
+  subscription account changed. If you put in another account's key, remove the connection first.
+
+### The default connection
+
+The first connection you add is the default, and each provider's first is that provider's default.
+A run that names a provider uses its default, and a run that names none uses the default.
+
+`yian connection default NAME` makes `NAME` both. With `--provider-only` it becomes its provider's
+default alone. If that leaves the default connection another of the same provider, a run that names
+no provider fails until one connection is both.
+
+`add`, `default` and `remove` each say which connection runs use now. They count your environment:
+`YIAN_DEFAULT_PROVIDER` and `YIAN_DEFAULT_CONNECTION` override the saved default.
+
+### List and remove
+
+`yian connection list` shows the saved connections, then the environment's: one for each provider key
+that is set, and the local `ollama` and `vllm` servers. Each is named `env:` and its variable. No
+secret is printed. `--json` adds each connection's id. An `env:` connection's id is derived from its
+key, so use a long random key, not a password you chose.
+
+After `yian connection remove NAME`, no other saved connection becomes a default in its place. Runs
+on its provider then use the provider's key in your environment, if one is set, and `remove` says so.
+`yian connection remove --all` deletes the whole file, its default embedding model included, and
+works on a file yian can't read. If the path is a symbolic link, only the link goes. It also deletes
+what unfinished sign-ins to that file left. Both take `--auth-file` and `--json`.
+
 ## yian auth
 
 `yian auth` saves the provider login a run uses when no `llm_config` names one. See
@@ -792,7 +868,8 @@ one result per directory, in order. See [Agents](/agents/) for the skill format.
 
 With `--json`, a command prints one JSON object and a newline on stdout, and nothing else there.
 Prompts, the banner, progress and warnings still go to stderr. OpenAI device sign-in is the one
-exception: it prints JSON lines (`code`, `waiting`, then `done` or `error`).
+exception: it prints JSON lines (`code`, `waiting`, then `done` or `error`). From
+`yian connection add`, the `done` line also has that command's keys.
 
 | Command | Document keys |
 |---|---|
@@ -812,6 +889,9 @@ exception: it prints JSON lines (`code`, `waiting`, then `done` or `error`).
 | `yian providers` | `providers` |
 | `yian models` | `models` (`null` for azure) |
 | `yian auth --remove` | `ok` |
+| `yian connection add` | `connection`, `replaced`, `kept_id`, `key_changed`, `default`, `provider_defaults` |
+| `yian connection list` | `connections`, `default`, `provider_defaults`, `default_embedding`, `unusable`, `overrides` |
+| `yian connection remove` | `ok`, then `cleared` and `provider_uses`, or with `--all` `removed` and `unfinished_sign_ins` |
 
 - Every document has `"format": "yian.cli.v1"`, and its keys are snake_case.
 - Keys and codes are only ever added within `yian.cli.v1`. Ignore keys you don't know, and treat an

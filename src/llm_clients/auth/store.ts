@@ -21,7 +21,7 @@ import {
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
-import { SUPPORTED_LLM_PROVIDERS } from "../config.ts";
+import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
@@ -384,6 +384,8 @@ class PrivateFile {
   // Named after a digest of the file's name, so a sweep never takes another store's temporary in
   // the folder, and a long name leaves room for it.
   readonly #temporary: string;
+  /** What the names of sign-ins' folders begin with. */
+  readonly #login: string;
 
   constructor(path: string | null | undefined, options: ConnectionStoreOptions) {
     const {
@@ -405,6 +407,7 @@ class PrivateFile {
     this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
     this.#temporary = `.auth-${createHash("sha256").update(basename(this.path)).digest("hex").slice(0, 16)}-`;
+    this.#login = `${this.#temporary}login-`;
     if (
       typeof lockTimeoutMs !== "number" ||
       !(lockTimeoutMs > 0 && lockTimeoutMs <= Number.MAX_VALUE) ||
@@ -616,17 +619,48 @@ class PrivateFile {
     }
   }
 
+  /** Make the empty private folder of a sign-in to this store, and return its path. */
+  loginFolder(): string {
+    return access(() => fs.mkdtempSync(join(dirname(this.path), this.#login)));
+  }
+
   /**
-   * Delete the file under its lock, keeping the lock file, and the temporaries that crashed
-   * writes left, an older yian's included.
+   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), with `age`
+   * only those at least that many milliseconds old, and return how many. Only this user's folders go,
+   * never what a link of such a name points to, and one that can't go stays.
+   */
+  sweepLogins(directory: Directory, age?: number): number {
+    this.checkSameDirectory(directory);
+    const folder = dirname(this.path);
+    let removed = 0;
+    for (const name of access(() => fs.readdirSync(folder))) {
+      // The whole name `mkdtemp` gives, so no folder of a user's own goes.
+      if (!name.startsWith(this.#login) || !/^[A-Za-z0-9]{6}$/.test(name.slice(this.#login.length))) continue;
+      const path = join(folder, name);
+      try {
+        const info = fs.lstatSync(path);
+        if (!info.isDirectory() || info.uid !== process.getuid!()) continue;
+        if (age !== undefined && this.scheduler.now() - info.mtimeMs < age) continue;
+        fs.rmSync(path, { recursive: true, force: true });
+        removed++;
+      } catch {
+        // A leftover that can't go stops nothing.
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Delete the file under its lock, keeping the lock file, the temporaries that crashed writes
+   * left, an older yian's included, and the folders of sign-ins.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
    * is removed, never followed.
    */
-  async delete(): Promise<void> {
+  async delete(): Promise<DeletedStore> {
     this.signal?.throwIfAborted();
     const directory = this.openDirectory();
-    if (directory === null) return;
+    if (directory === null) return { removed: null, signIns: 0 };
     try {
       const exists = (path: string) => {
         try {
@@ -637,25 +671,30 @@ class PrivateFile {
           throw accessError();
         }
       };
+      // Without the lock, which a sign-in doesn't hold either.
+      const signIns = this.sweepLogins(directory);
       if (!exists(this.path) && !exists(`${this.path}.lock`)) {
         // Missing files in a swapped-in directory say nothing about the checked one.
         this.checkSameDirectory(directory);
-        return;
+        return { removed: null, signIns };
       }
       // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
       // the store goes.
-      await this.locked(() => {
+      return await this.locked(() => {
         this.sweep(directory, true);
         // The unlink goes by path, not through the checked directory's descriptor, so check the
         // path still names that directory, as `write` does.
         this.checkSameDirectory(directory);
+        let link: boolean;
         try {
+          link = fs.lstatSync(this.path).isSymbolicLink();
           fs.unlinkSync(this.path);
         } catch (error) {
-          if (isMissing(error)) return;
+          if (isMissing(error)) return { removed: null, signIns };
           throw accessError();
         }
         access(() => fs.fsyncSync(directory.fd));
+        return { removed: link ? "link" : "file", signIns };
       });
     } finally {
       closeFd(directory.fd);
@@ -791,12 +830,26 @@ function sameConnection(
 }
 
 /**
- * Whether `a` and `b` send the same way: the same provider, method, endpoint, organization,
- * project and header names. Their names, ids and models may differ.
+ * Whether `a` and `b` send the same way: the same provider, method, endpoint (`calledEndpoint`),
+ * organization, project and header names. Their names, ids and models may differ.
  */
 function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
-  const fields = ["provider", "method", "endpoint", "organization", "project"] as const;
-  return fields.every((key) => a[key] === b[key]) && a.headerNames.join("\n") === b.headerNames.join("\n");
+  const fields = ["provider", "method", "organization", "project"] as const;
+  return (
+    fields.every((key) => a[key] === b[key]) &&
+    calledEndpoint(a) === calledEndpoint(b) &&
+    a.headerNames.join("\n") === b.headerNames.join("\n")
+  );
+}
+
+/**
+ * Return where calls to a connection go, the same however its endpoint is written: the case of the scheme
+ * and host, the scheme's own port, slashes at the end and Azure's OpenAI suffix don't count.
+ */
+function calledEndpoint({ provider, endpoint }: SavedConnection): string {
+  // As a call does: the route drops those from the endpoint as written, and only then is it parsed.
+  const base = `${provider === "azure" ? azureResourceEndpoint(endpoint) : stripTrailingSlashes(endpoint)}/`;
+  return URL.canParse(base) ? new URL(base).href : base;
 }
 
 /**
@@ -848,6 +901,41 @@ function found(saved: SavedConnections, name: string): Entry {
   return entry;
 }
 
+/** Throw if `saved` is another provider's, so a connection of `provider` can't replace it. */
+export function checkReplaces(saved: SavedConnection, provider: string): void {
+  if (saved.provider === provider) return;
+  throw new AuthError(
+    `'${saved.name}' is a connection of ${saved.provider}; remove it first, or save this one under another name`,
+  );
+}
+
+/**
+ * Make an empty private folder beside the file of `store`, for a store that holds a login until it is
+ * checked and copied to `store` (`addFrom`), and return its path. The caller removes it; first the ones
+ * that killed sign-ins to `store` left at least an hour ago are removed.
+ *
+ * @throws AuthError The folder of `store` isn't private, or storage fails.
+ */
+export function makeLoginFolder(store: ConnectionStore): string {
+  const file = new PrivateFile(store.path, {});
+  const directory = file.openDirectory(true)!;
+  try {
+    // A check takes a minute or two, and writes to its folder, so an hour-old one is a killed sign-in's.
+    file.sweepLogins(directory, 3_600_000);
+    return file.loginFolder();
+  } finally {
+    closeFd(directory.fd);
+  }
+}
+
+/** What `ConnectionStore.delete` deleted. */
+export interface DeletedStore {
+  /** What was at the store's path: the file, a symbolic link, whose file stays, or `null` for nothing. */
+  readonly removed: "file" | "link" | null;
+  /** How many sign-ins left a folder beside it (`makeLoginFolder`), or were still under way. */
+  readonly signIns: number;
+}
+
 /** What `ConnectionStore.add` saves. */
 export interface ConnectionFields {
   provider: string;
@@ -860,6 +948,17 @@ export interface ConnectionFields {
   /** The OpenAI ids an `openai` API key sends. */
   organization?: string | null;
   project?: string | null;
+}
+
+/** What `ConnectionStore.add` saved. */
+export interface AddedConnection {
+  readonly connection: SavedConnection;
+  /** The connection of that name it replaced, if any. */
+  readonly replaced: SavedConnection | null;
+  /** Whether it has the replaced connection's id. */
+  readonly keptId: boolean;
+  /** Whether it kept the id with another API key or header value, which may mean another account. */
+  readonly keyChanged: boolean;
 }
 
 /** A saved connection and its secret, of one read. */
@@ -986,23 +1085,19 @@ export class ConnectionStore {
   }
 
   /**
-   * Save `name`, replacing any connection of that name.
+   * Save `name`, replacing the same provider's connection of that name; another provider's is refused,
+   * as its secret would be lost.
    *
    * A replacement keeps the id when it has the same provider, method, endpoint, organization,
-   * project and header names and, for a subscription, the same account; then `keyChanged` says
-   * whether an API key or a header value changed, which may mean another account. Anything else
-   * mints a new id. The connection becomes its provider's default when the provider has none,
-   * and the store's when there is none; `makeDefault` makes it both. A connection replaced by
-   * another provider's stops being its old provider's default, and none takes its place.
+   * project and header names and, for a subscription, the same account. It then also keeps the
+   * endpoint as it was written, which a run may have recorded. Anything else mints a new id. The
+   * connection becomes its provider's default when the provider has none, and the store's when
+   * there is none; `makeDefault` makes it both.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
-   *   connection, or storage fails.
+   *   connection, the name is another provider's, or storage fails.
    */
-  async add(
-    name: string,
-    fields: ConnectionFields,
-    options: { makeDefault?: boolean } = {},
-  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+  async add(name: string, fields: ConnectionFields, options: { makeDefault?: boolean } = {}): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
     checkCredentialClass(credentials);
     const method = credentials === null ? "none" : credentials.method;
@@ -1024,21 +1119,18 @@ export class ConnectionStore {
       const previous = saved.entries.get(name);
       let keptId = false;
       let keyChanged = false;
+      if (previous !== undefined) checkReplaces(previous[0], provider);
       if (previous !== undefined && sameConnection(previous, connection, credentials)) {
-        connection = new SavedConnection({ ...settings, id: previous[0].id });
+        connection = new SavedConnection({ ...settings, endpoint: previous[0].endpoint, id: previous[0].id });
         keptId = true;
         keyChanged =
           credentials instanceof ApiKeyCredentials &&
           !timingSafeEqual(keyDigest(credentials), keyDigest(previous[1] as ApiKeyCredentials));
       }
-      // Set again below when the provider is the same.
-      if (previous !== undefined && saved.providerDefaults.get(previous[0].provider) === name) {
-        saved.providerDefaults.delete(previous[0].provider);
-      }
       saved.entries.set(name, [connection, credentials]);
       if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);
       if (options.makeDefault || saved.default === null) saved.default = name;
-      return { connection, keptId, keyChanged };
+      return { connection, replaced: previous?.[0] ?? null, keptId, keyChanged };
     }, true);
   }
 
@@ -1064,7 +1156,7 @@ export class ConnectionStore {
     other: ConnectionStore,
     name: string,
     options: { as?: string; makeDefault?: boolean } = {},
-  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+  ): Promise<AddedConnection> {
     if (!(other instanceof ConnectionStore)) throw new YianTypeError("addFrom takes the ConnectionStore to copy from");
     if (sameStoreFile(other.path, this.path)) {
       throw new YianRangeError("addFrom copies a connection of another store; `rename` gives this one's another name");
@@ -1093,16 +1185,19 @@ export class ConnectionStore {
 
   /**
    * Remove the saved connection `name`, and clear the store's default and its provider's when
-   * they name it; return which it cleared. No other connection takes their place.
+   * they name it; return the connection and which it cleared. No other saved one takes their
+   * place, so a call that names only the provider gets the environment's connection, if any.
    *
    * @throws AuthError The name is invalid or saves no connection, or storage fails.
    */
-  async remove(name: string): Promise<{ default: boolean; providerDefault: boolean }> {
+  async remove(name: string): Promise<{ connection: SavedConnection; default: boolean; providerDefault: boolean }> {
     savedName(name);
     return this.#edit((saved) => {
-      const [{ provider }] = found(saved, name);
+      const [connection] = found(saved, name);
+      const { provider } = connection;
       saved.entries.delete(name);
       const cleared = {
+        connection,
         default: saved.default === name,
         providerDefault: saved.providerDefaults.get(provider) === name,
       };
@@ -1137,15 +1232,17 @@ export class ConnectionStore {
 
   /**
    * Make the saved connection `name` its provider's default and, unless `providerOnly`, the
-   * store's.
+   * store's; return it.
    *
    * @throws AuthError The name is invalid or saves no connection, or storage fails.
    */
-  async setDefault(name: string, options: { providerOnly?: boolean } = {}): Promise<void> {
+  async setDefault(name: string, options: { providerOnly?: boolean } = {}): Promise<SavedConnection> {
     savedName(name);
-    await this.#edit((saved) => {
-      saved.providerDefaults.set(found(saved, name)[0].provider, name);
+    return this.#edit((saved) => {
+      const [connection] = found(saved, name);
+      saved.providerDefaults.set(connection.provider, name);
       if (!options.providerOnly) saved.default = name;
+      return connection;
     });
   }
 
@@ -1162,13 +1259,14 @@ export class ConnectionStore {
   }
 
   /**
-   * Delete the whole store, and the temporaries that crashed writes left, without reading it: the
-   * way out of a version 1 or damaged file. Every lock file stays, so a waiter and a newcomer
-   * never lock different files. Creates nothing when there is no store.
+   * Delete the whole store, the temporaries that crashed writes left, and any login a sign-in holds
+   * beside it until it is checked, without reading them: the way out of a version 1 or damaged file.
+   * Every lock file stays, so a waiter and a newcomer never lock different files. Creates nothing
+   * when there is no store.
    *
    * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
    */
-  delete(): Promise<void> {
+  delete(): Promise<DeletedStore> {
     return this.#file.delete();
   }
 

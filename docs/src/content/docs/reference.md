@@ -241,6 +241,7 @@ A `--json` command that fails without its own result prints an error document wh
 | `run.setup` | The run couldn't start or resume: a library file, skills or MCP setup, a missing or changed provider key, the run log (missing, damaged, locked), or an input that fails its check. Also a log or index `yian status` can't read |
 | `run.cancelled` | You cancelled the run at a prompt, input ended there, or the host cancelled the run |
 | `auth.failed` | `yian auth` failed: options that don't go together, an unusable file, a login that isn't saved, or a failed sign-in or model check |
+| `connection.failed` | `yian connection` failed: options that don't go together, a name another provider's connection has, an unusable file, a connection that isn't saved, or a failed sign-in or model check |
 | `models.failed` | `yian models` couldn't list the models. `error.status` is the HTTP status, or `null` |
 | `models.timeout` | The listing took longer than `--timeout`. `error.status` is `null` |
 | `skill.invalid` | `yian skills check`: a directory holds no valid `SKILL.md` |

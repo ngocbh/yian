@@ -29,10 +29,12 @@ export {
 } from "./common.ts";
 export { type AuthRequest, type AuthRequestOptions, OpenAIAuth } from "./openai.ts";
 export {
+  type AddedConnection,
   type ConnectionFields,
   ConnectionStore,
   type ConnectionStoreOptions,
   type CredentialsOptions,
+  type DeletedStore,
   isStorageError,
   type StoredConnection,
   type StoreState,

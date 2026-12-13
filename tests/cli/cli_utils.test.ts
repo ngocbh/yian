@@ -423,6 +423,9 @@ describe("parseCommand", () => {
   test("an extra positional", () => {
     expect(usage(RUN, [flow, "x"])).toBe("Got unexpected extra argument(s) (x)");
     expect(usage(RUN, [flow, "x", "y"])).toBe("Got unexpected extra argument(s) (x y)");
+    expect(usage({ ...RUN, hidesExtra: true }, [flow, "x", "y"])).toBe(
+      "Got an unexpected extra argument; a key is never read from the command line",
+    );
   });
 
   test("an unknown option, a missing value, a value on a boolean", () => {
@@ -584,6 +587,17 @@ describe("stopOnSignals", () => {
       expect(controller.signal.reason.signal).toBe(name);
       expect(listeners(target)).toEqual([0, 0, 0]);
     }
+  });
+
+  test("what listens for the abort runs before the listeners go", () => {
+    const target = new EventEmitter();
+    const controller = new AbortController();
+    const during: number[][] = [];
+    controller.signal.addEventListener("abort", () => during.push(listeners(target)));
+    stopOnSignals(controller, target);
+    target.emit("SIGINT");
+    expect(during).toEqual([[1, 1, 1]]);
+    expect(listeners(target)).toEqual([0, 0, 0]);
   });
 
   test("the disposer removes the listeners", () => {

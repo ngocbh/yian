@@ -896,9 +896,9 @@ test("a pinned connection is read from the store given, never from the file its 
   const id = await seedLogin(env, { ...login, key: "sk-recorded" });
   const recorded = connectionSnapshot({ env }).connections["anthropic"]!;
   expect(recorded).toEqual(storeConnection(id));
-  // It says where the run can go on, without the path.
+  // It says what a resume needs, without the path.
   const elsewhere =
-    "This run started with another auth file, which has the saved anthropic connection it uses; resume it with that " +
+    "This run started with another auth file, which has the saved anthropic connection it uses; a resume needs that " +
     "file, as YIAN_AUTH_FILE or `connections`";
 
   // The same store at another path: the id finds its connection, whatever path was recorded.

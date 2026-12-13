@@ -1052,8 +1052,9 @@ export async function connectionCredentials(
         store !== false && sameStoreFile(store.path, checked.store_path!)
           ? `The saved ${provider} connection this run uses ${missing ? "is gone" : "changed"}; ` +
             `run 'yian auth ${provider}' and start a new run`
-          : `This run started with another auth file, which has the saved ${provider} connection it uses; ` +
-            "resume it with that file, as YIAN_AUTH_FILE or `connections`",
+          : // A resume's check says this, and so does a host's run that failed for it and can't go on.
+            `This run started with another auth file, which has the saved ${provider} connection it uses; ` +
+            "a resume needs that file, as YIAN_AUTH_FILE or `connections`",
         { cause },
       );
     if (store === false) throw changed(true);

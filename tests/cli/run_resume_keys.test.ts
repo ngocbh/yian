@@ -379,7 +379,7 @@ test.each([
 
   expect(result.code, result.output).toBe(1);
   expect(result.output).toContain(
-    "This run started with another auth file, which has the saved openai connection it uses; resume it with that file, " +
+    "This run started with another auth file, which has the saved openai connection it uses; a resume needs that file, " +
       "as YIAN_AUTH_FILE or `connections`",
   );
   expect(result.output).not.toContain("yian auth");

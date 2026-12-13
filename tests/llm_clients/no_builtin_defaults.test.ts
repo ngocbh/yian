@@ -20,7 +20,7 @@ import { type RunFlowOptions, runFlow } from "../../src/run.ts";
 import { NO_ENV, rejected, textReply } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
-const FIXES = ["llm_config.provider/model", "--provider/--model", "yian auth <provider>"];
+const FIXES = ["llm_config.provider/model", "--provider/--model", "yian connection add <provider>"];
 
 // Each test's environment: a private store in a fresh directory and no default provider or
 // model.
@@ -118,7 +118,7 @@ test("provider without model names that provider", async () => {
   const message = (await startError(await flow("{provider: anthropic}"))).message;
   expect(message).toContain("Agent 'write'");
   expect(message).toContain("provider 'anthropic'");
-  expect(message).toContain("yian auth anthropic");
+  expect(message).toContain("yian connection add anthropic");
 
   const nested = await loadFlow(
     "id: f\nname: f\nllm_config: {provider: anthropic}\n" +
@@ -133,7 +133,7 @@ test("a bad YIAN_DEFAULT_CONNECTION stops a run with an agent that needs a defau
   await seedLogin(env, { provider: "anthropic", key: "k", model: "saved-anth" });
   vars.set("YIAN_DEFAULT_CONNECTION", "gone").set("YIAN_DEFAULT_MODEL", "env-m");
   const problem =
-    "YIAN_DEFAULT_CONNECTION='gone' is missing, or this yian can't use it; set it to a login 'yian auth' lists, or unset it";
+    "YIAN_DEFAULT_CONNECTION='gone' is missing, or this yian can't use it; set it to a connection `yian connection list` lists, or unset it";
   expect((await startError(await flow())).message).toBe(`Agent 'write' has no provider or model; ${problem}`);
   expect((await startError(await flow("{model: m}"))).message).toBe(`Agent 'write' has no provider or model; ${problem}`);
 

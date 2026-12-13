@@ -2845,12 +2845,12 @@ describe("/provider", () => {
       stdin.write(ENTER);
       await until(() => shownSince(from, "deepseek API key:"));
       stdin.write(key + ENTER);
-      // The chat's model picker stands for yian auth's "Model:": the login is saved with its pick.
+      // The chat's model picker stands for the sign-in's "Model:": the login is saved with its pick.
       await until(() => shownSince(from, "Model for the next replies"));
       stdin.write(DOWN + ENTER);
       const chosen = "(model: deepseek/deepseek-reasoner, from the next reply)";
       await until(() => shownSince(from, chosen));
-      expect(screen()).toContain("Saved deepseek login (api-key) with model deepseek-reasoner");
+      expect(screen()).toContain("Saved connection deepseek: deepseek, api_key, model deepseek-reasoner");
       expect(screen()).not.toContain("Model:");
       // Logged in now: picking it again goes straight to its models.
       from = screen().length;
@@ -2983,13 +2983,13 @@ describe("/provider", () => {
       expect(existsSync(authFile)).toBe(false);
       stdin.write(`hello${ENTER}`);
       await until(() => output.text.includes("noted"));
-      // Yes: saved as yian auth saves it, with no key prompt, then the model picked.
+      // Yes: saved as yian connection add saves it, with no key prompt, then the model picked.
       from = await pickDeepseek();
       stdin.write(DOWN + ENTER);
       await until(() => shownSince(from, "Model for the next replies"));
       expect(output.text.slice(from)).not.toContain("API key:");
       stdin.write(ENTER);
-      const saved = "Saved deepseek login (api-key) with model deepseek-chat";
+      const saved = "Saved connection deepseek: deepseek, api_key, model deepseek-chat";
       await until(() => shownSince(from, saved));
       expect(readFileSync(authFile, "utf8")).toContain(key);
       stdin.write(`/exit${ENTER}`);

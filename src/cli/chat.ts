@@ -500,7 +500,7 @@ interface ModelPickerOptions {
   readonly view: ChatView | null;
   /** The chat's own streams, under its view. */
   readonly plainIo: CliIo;
-  /** The sign-in's injected parts, as `yian auth` takes them. */
+  /** The sign-in's injected parts, as `yian connection add` takes them. */
   readonly auth: ChatDeps["auth"];
 }
 
@@ -567,7 +567,7 @@ class ModelPicker {
 
   /**
    * Pick a provider among those yian supports, then one of its models (`chooseModel`); one with
-   * no saved login is signed in to first, as `yian auth` does, its model picked in the chat's
+   * no saved login is signed in to first, as `yian connection add` does, its model picked in the chat's
    * picker. One whose key variable is set asks first whether to save the key: No, and off a
    * terminal, leaves the store alone and lists the models that key is offered, for the chat to
    * use the key as it is. Esc or Ctrl-C at any step, the sign-in's wait included, or `stop`,
@@ -635,7 +635,7 @@ class ModelPicker {
       const picked = await this.options.pick(terminal, MODEL_LABEL, titled(titles));
       return picked === null ? null : models[picked]!;
     };
-    // What `yian auth` prints goes out as the chat's notes; off a terminal no step prompts.
+    // What a sign-in prints goes out as the chat's notes; off a terminal no step prompts.
     const authIo: CliIo = { ...this.options.plainIo, stdout: { write: this.options.note } };
     const tty = this.options.plainIo.stdin.isTTY === true;
     // No prompt is up while a browser or device sign-in waits: a watch takes Esc and Ctrl-C.
@@ -649,7 +649,7 @@ class ModelPicker {
         deps: this.options.auth ?? {},
         signal,
         pickModel,
-        noTerminal: `signing in to ${provider} needs a terminal; run yian auth ${provider} first`,
+        noTerminal: `signing in to ${provider} needs a terminal; run \`yian connection add ${provider}\` first`,
         waitNote: "(Esc or Ctrl-C cancels the sign-in)\n",
       });
     } catch (error) {
@@ -762,8 +762,8 @@ export async function chat(
   }
   if (defaults === null) {
     const message =
-      "chat failed: the assistant has no provider or model; run 'yian auth <provider>', or pass " +
-      "--provider and --model";
+      "chat failed: the assistant has no provider or model; run `yian connection add <provider>`, or " +
+      "pass --provider and --model";
     await printStyled(io, message, "red");
     return 1;
   }

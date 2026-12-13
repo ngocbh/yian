@@ -599,7 +599,7 @@ describe("a provider's saved connection this yian can't use is refused, never re
   test.each(rows)("%s %s %#", async (provider, method, credentials, endpoint) => {
     writeStore({ [provider]: { provider, method, credentials, endpoint } });
     for (const { variable } of ENV_CONNECTION_VARIABLES) if (!variable.endsWith("_URL")) vars.set(variable, "env-key");
-    const message = `The saved ${provider} connection '${provider}' can't be used; run 'yian auth ${provider}' again`;
+    const message = `The saved ${provider} connection '${provider}' can't be used; run \`yian connection add ${provider} --provider ${provider}\` again`;
     expect(rangeError(() => connectionSnapshot({ env })).message).toBe(message);
     const { requests, send } = recorder();
     const error = await rejected(ask({ provider, model: "m", ...(provider === "azure" && { base_url: azure }) }, send));
@@ -614,7 +614,7 @@ describe("a provider's saved connection this yian can't use is refused, never re
     const reads = spyOn(store, "read").mockReturnValue(state);
     try {
       expect(rangeError(() => connectionSnapshot({ env, store })).message).toBe(
-        "The saved anthropic connection 'mine' can't be used; run 'yian auth anthropic' again",
+        "The saved anthropic connection 'mine' can't be used; run `yian connection add mine --provider anthropic` again",
       );
     } finally {
       reads.mockRestore();
@@ -645,7 +645,7 @@ test("the snapshot records keyless connections and skips unsupported providers",
     else vars.set("YIAN_DEFAULT_PROVIDER", value);
     expect(connectionSnapshot({ env }).defaultError).toBe(
       "The default connection 'claude' is missing, or this yian can't use it; choose another with " +
-        "'yian auth <name> --default'",
+        "`yian connection default <name>`",
     );
   }
 });
@@ -706,7 +706,7 @@ describe("the default connection", () => {
     await authStore().setDefault("other", { providerOnly: true });
     expect(refusal()).toBe(
       "The default connection 'work' isn't the default of its provider anthropic, 'other'; make one connection " +
-        "both with 'yian auth <name> --default'",
+        "both with `yian connection default <name>`",
     );
     // Whatever sets a provider needs no default.
     expect(resolveModelConfig({ provider: "anthropic" }, { env })["model"]).toBe("m-other");
@@ -714,7 +714,7 @@ describe("the default connection", () => {
     expect(connectionSnapshot({ env }).defaults).toEqual({ provider: "anthropic", model: "m-other" });
   });
 
-  const MISSING = "is missing, or this yian can't use it; set it to a login 'yian auth' lists, or unset it";
+  const MISSING = "is missing, or this yian can't use it; set it to a connection `yian connection list` lists, or unset it";
   const NOT_DEFAULT = "isn't the default of its provider anthropic, 'other'";
   test.each<[string, string]>([
     ["gone", `YIAN_DEFAULT_CONNECTION='gone' ${MISSING}`],
@@ -828,8 +828,9 @@ test("resolve model config attaches without rereading on replay", async () => {
 });
 
 test("connection credentials per provider", async () => {
-  const gone = "The saved anthropic connection this run uses is gone; run 'yian auth anthropic' and start a new run";
-  const changed = gone.replace("is gone", "changed");
+  const gone =
+    "The saved anthropic connection this run uses is gone; run `yian connection add anthropic` and start a new run";
+  const changed = "The saved anthropic connection this run uses changed; start a new run";
   const saved = await seedLogin(env, { provider: "anthropic", key: "saved-anth-key", model: "m" });
   const pinned = storeConnection(saved);
   const read = (connection: unknown) => connectionCredentials(connection, "anthropic", { env });
@@ -883,7 +884,7 @@ test("a recorded connection that isn't what the store says is refused, so no fie
     const error = await rejected(connectionCredentials(record, "openai", { env }));
     expect([error instanceof AuthError, error.message]).toEqual([
       true,
-      "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run",
+      "The saved openai connection this run uses changed; start a new run",
     ]);
   }
   // Nor is an id another provider's record names.
@@ -929,7 +930,7 @@ test("a pinned connection its own store lost is gone, through a linked folder to
   for (const store of [authStore(), linked]) {
     const error = await rejected(connectionCredentials(storeConnection(id), "anthropic", { env, store }));
     expect(error.message).toBe(
-      "The saved anthropic connection this run uses is gone; run 'yian auth anthropic' and start a new run",
+      "The saved anthropic connection this run uses is gone; run `yian connection add anthropic` and start a new run",
     );
   }
 });
@@ -1349,7 +1350,7 @@ test("resaving the login with another key fails the build; resaving it unchanged
   const { requests, send } = recorder();
   const error = await rejected(chatModelFromConfig(recorded, { env, send, onWarning: () => {} }));
   expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("yian auth openai");
+  expect(error.message).toBe("The saved openai connection this run uses changed; start a new run");
   expect(requests).toEqual([]);
 });
 
@@ -1363,7 +1364,7 @@ describe("saved headers must match the recorded names", () => {
     const { requests, send } = recorder();
     const error = await rejected(chatModelFromConfig(changed, { env, send, onWarning: () => {} }));
     expect(error).toBeInstanceOf(AuthError);
-    expect(error.message).toContain("yian auth anthropic");
+    expect(error.message).toBe("The saved anthropic connection this run uses changed; start a new run");
     expect(error.message).not.toContain(SAVED_HEADER);
     expect(requests).toEqual([]);
   });

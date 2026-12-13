@@ -290,72 +290,6 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
         );
     },
   },
-  auth: {
-    spec: {
-      name: "auth",
-      summary: "List, set up, choose the default among, or remove saved provider logins.",
-      positionals: [
-        {
-          name: "provider",
-          help: "Provider to set up, make the default, or remove; omit to list logins.",
-          optional: true,
-        },
-      ],
-      options: [
-        { name: "method", type: "string", help: "OpenAI only: subscription or api-key; prompts when omitted." },
-        { name: "login", type: "string", help: "OpenAI subscription sign-in: browser or device (for SSH)." },
-        {
-          name: "model",
-          type: "string",
-          help: "Model to save (azure: the deployment name); prompts when omitted.",
-        },
-        {
-          name: "api-key-env",
-          type: "string",
-          help:
-            "Environment variable holding the API key; defaults to the provider's own, such as " +
-            "ANTHROPIC_API_KEY.",
-        },
-        {
-          name: "endpoint",
-          type: "string",
-          help: "Azure resource endpoint, such as https://NAME.openai.azure.com/.",
-        },
-        {
-          name: "organization",
-          type: "string",
-          help: "OpenAI API key only: organization id sent with each request.",
-        },
-        { name: "project", type: "string", help: "OpenAI API key only: project id sent with each request." },
-        {
-          name: "header",
-          type: "string",
-          multiple: true,
-          help:
-            "Extra request header, such as a gateway token, saved with the key; repeatable. " +
-            "NAME=VARIABLE reads the value from that environment variable, NAME alone from a hidden prompt.",
-        },
-        { name: "default", type: "boolean", help: "Make an already-saved provider the default." },
-        {
-          name: "remove",
-          type: "boolean",
-          help: "Delete the provider's saved login; without a provider, delete the whole --auth-file.",
-        },
-        AUTH_FILE_OPTION,
-        {
-          name: "json",
-          type: "boolean",
-          help:
-            "Print yian.cli.v1 JSON on stdout; applies to --remove and to openai --method " +
-            "subscription --login device.",
-        },
-      ],
-    },
-    load: async () => {
-      const { auth } = await import("./connection.ts");
-      return auth;
-    },
-  },
   "connection add": {
     spec: {
       name: "connection add",
@@ -422,6 +356,23 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       return connectionList;
     },
   },
+  "connection check": {
+    spec: {
+      name: "connection check",
+      summary: "Check that a saved connection works: its endpoint lists its model, or the model answers a short prompt.",
+      positionals: [{ name: "name", help: "The connection to check." }],
+      hidesExtra: true,
+      options: [
+        { name: "model", type: "string", help: "Model to check. Default: the connection's." },
+        AUTH_FILE_OPTION,
+        JSON_OPTION,
+      ],
+    },
+    load: async () => {
+      const { connectionCheck } = await import("./connection.ts");
+      return connectionCheck;
+    },
+  },
   "connection remove": {
     spec: {
       name: "connection remove",
@@ -457,6 +408,22 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
     load: async () => {
       const { connectionDefault } = await import("./connection.ts");
       return connectionDefault;
+    },
+  },
+  "connection rename": {
+    spec: {
+      name: "connection rename",
+      summary: "Rename a saved connection. It keeps its id, so a run that uses it can go on.",
+      positionals: [
+        { name: "from", help: "The connection to rename." },
+        { name: "to", help: "Its new name: lowercase letters, digits and hyphens." },
+      ],
+      hidesExtra: true,
+      options: [AUTH_FILE_OPTION],
+    },
+    load: async () => {
+      const { connectionRename } = await import("./connection.ts");
+      return connectionRename;
     },
   },
   check: {
@@ -529,10 +496,11 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
   models: {
     spec: {
       name: "models",
-      summary: "List the models an openai subscription login or a provider's key offers.",
+      summary: "List the models a saved connection or a provider's key is offered.",
       positionals: [],
+      hidesExtra: true,
       options: [
-        { name: "auth-file", type: "string", help: "Auth file whose openai subscription login is listed." },
+        { name: "connection", type: "string", metavar: "NAME", help: "Saved connection whose models are listed." },
         { name: "provider", type: "string", help: "Provider whose host is listed, with the key on stdin." },
         { name: "base-url", type: "string", help: "Host to list instead of the provider's own; --provider only." },
         { name: "timeout", type: "float", metavar: "FLOAT", help: "Seconds for the whole listing." },
@@ -743,7 +711,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
 /** The groups by name, each with its one-line summary. */
 export const GROUPS: Readonly<Record<string, string>> = {
   config: "Check an llm_config layer, or set the default embedding model.",
-  connection: "Add, list, choose the default among, or remove named provider logins.",
+  connection: "Add, list, check, rename, choose the default among, or remove named provider logins.",
   memory: "List the memories flows keep, and show or change one.",
   skills: "Check skill directories.",
 };
@@ -789,7 +757,8 @@ function groupHelp(group?: string): string {
  * resolved first (an unknown one is a usage error, 2), then the `YIAN_<NAME>` defaults in `io.env`
  * are checked (a bad value is reported on stderr, and as a `defaults.invalid` document when `argv`
  * holds `--json`, 1); the command runs under them. A group without its command prints the group's
- * help and returns 2. A command line its spec refuses, or a `UsageError` from the handler, prints
+ * help and returns 2. `auth`, which `connection` replaced, says so and returns 2, with `--json` in a
+ * document too. A command line its spec refuses, or a `UsageError` from the handler, prints
  * the usage and the error and returns 2; any other error is a crash: it prints its stack and
  * returns 70, with no document. A warning yian raises while the command runs prints as a
  * `warning: <message>` line on stderr.
@@ -818,6 +787,13 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
     return 2;
   };
   if (first.startsWith("-")) return fail(undefined, `No such option: ${first}`);
+  if (first === "auth") {
+    // Its arguments, which may hold a key, are neither read nor shown.
+    const message = "`yian auth` was replaced by `yian connection add`";
+    await io.stderr.write(`${message}\n`);
+    if (rest.includes("--json")) await printJson({ error: { code: "connection.failed", message } }, io.stdout);
+    return 2;
+  }
   const inGroup = Object.hasOwn(GROUPS, first);
   if (!inGroup && !Object.hasOwn(COMMANDS, first)) return fail(undefined, `No such command '${first}'.`);
 

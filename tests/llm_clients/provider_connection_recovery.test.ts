@@ -137,7 +137,7 @@ test.each([
 
 test("a run never resumes on another connection: one saved since for another endpoint, or an older yian's login", async () => {
   const login = { provider: "anthropic", key: "new-key", model: "claude-x" };
-  const changed = "The saved anthropic connection this run uses changed; run 'yian auth anthropic' and start a new run";
+  const changed = "The saved anthropic connection this run uses changed; start a new run";
   /** Start a run, change what it finds on resume, and return how the resume failed. */
   const resumed = async (change: (at: { env: Env; auth: string; path: string }) => unknown) => {
     const at = fresh();
@@ -165,7 +165,7 @@ test("a run never resumes on another connection: one saved since for another end
     older(at);
     writeFileSync(at.auth, JSON.stringify(versionOne));
   });
-  expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian auth --remove");
+  expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian connection remove --all");
 });
 
 test("environment connection never switches to a later login", async () => {
@@ -194,7 +194,7 @@ test("removed login fails cleanly", async () => {
   const result = await advance({ log: path, models, env });
 
   expect(result.status).toBe("failed");
-  expect(result.failure!.message).toContain("yian auth anthropic");
+  expect(result.failure!.message).toContain("run `yian connection add anthropic` and start a new run");
   expect(models.requests).toEqual([]);
 });
 

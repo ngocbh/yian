@@ -12,11 +12,14 @@ files:
                     "credentials": {"api_key": "fake-key"}},
       "vllm": {"provider": "vllm", "method": "none", "model": "llama", "id": "c_cccccccccccccccccccccccccccccccc",
                "endpoint": "http://localhost:8000/v1", "credentials": null}}}
-args: [auth, --auth-file, auth.json]
+args: [connection, list, --auth-file, auth.json]
 expect:
   exit: 0
   stdout: |
-    Saved logins:
-      openai: subscription, model gpt-5.5, endpoint https://chatgpt.com/backend-api/codex (default)
-      anthropic: api-key, model claude-sonnet-4-5, endpoint https://api.anthropic.com
-      vllm: none, model llama, endpoint http://localhost:8000/v1
+    Saved connections:
+      openai: openai, subscription, model gpt-5.5, endpoint https://chatgpt.com/backend-api/codex (default, openai default)
+      anthropic: anthropic, api_key, model claude-sonnet-4-5, endpoint https://api.anthropic.com (anthropic default)
+      vllm: vllm, none, model llama, endpoint http://localhost:8000/v1 (vllm default)
+    From the environment:
+      env:OLLAMA_BASE_URL: ollama, none, endpoint http://localhost:11434
+      env:VLLM_BASE_URL: vllm, none, endpoint http://localhost:8000/v1

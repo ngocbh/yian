@@ -329,7 +329,7 @@ test(
     const { code, log } = await runChat(io, model);
     expect(code).toBe(1);
     expect(stderr()).toContain(
-      "chat failed: the assistant has no provider or model; run 'yian auth <provider>'",
+      "chat failed: the assistant has no provider or model; run `yian connection add <provider>`",
     );
     expect(existsSync(log)).toBe(false);
     expect(model.requests).toEqual([]);
@@ -1377,7 +1377,7 @@ test(
         "  2. xai · key from XAI_API_KEY (current)\n  3. deepseek · not logged in\n",
     );
     expect(stderr()).toContain(
-      "(signing in to deepseek needs a terminal; run yian auth deepseek first; " +
+      "(signing in to deepseek needs a terminal; run `yian connection add deepseek` first; " +
         "the model is unchanged)\n",
     );
     expect(builtWith(access)).toEqual(["xai/grok-4.3"]);

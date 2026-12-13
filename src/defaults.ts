@@ -439,7 +439,7 @@ export const ENTRIES = Object.freeze([
   }),
   entry("MODEL_CHECK_TIMEOUT_SECONDS", {
     default: 30,
-    description: "Longest wait in seconds for the reply `yian auth` checks a model with before it saves a login",
+    description: "Longest wait in seconds for the reply `yian connection` checks a model with",
     group: "setting",
     minimum: 1,
   }),

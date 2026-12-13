@@ -1,21 +1,32 @@
 /**
  * Model listing per provider host, through an injected `request` (no network), plus two loopback
- * tests through the default `request`, and the `status` a failed listing carries.
+ * tests through the default `request`, and the `status` a failed listing carries; and a saved
+ * connection's models, its expiring subscription token refreshed and kept whatever stops the listing.
  */
 
 import http from "node:http";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { inspect } from "node:util";
 
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { current, withEnv } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
-import { HttpResponse } from "../../src/llm_clients/auth/common.ts";
+import { ApiKeyCredentials, AuthError, HttpResponse, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import type { request } from "../../src/llm_clients/auth/http.ts";
+import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { OPENAI_COMPATIBLE, PROVIDER_BASE_URL } from "../../src/llm_clients/endpoints.ts";
-import { listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
-import { virtualScheduler } from "../../src/platform.ts";
+import {
+  listConnectionModels,
+  type ListConnectionModelsOptions,
+  listModels,
+  ModelListError,
+} from "../../src/llm_clients/model_list.ts";
+import { lockFile, virtualScheduler } from "../../src/platform.ts";
 
 const KEY = "sk-test-SENTINEL-0123456789";
 const BODY_MARKER = "Incorrect API key provided";
@@ -683,4 +694,252 @@ test("default transport does not follow a redirect with the headers", async () =
 test("empty headers need no key", async () => {
   const fake = ok({ models: [] });
   expect(await listModels("ollama", { headers: {}, request: fake })).toEqual([]);
+});
+
+describe("a saved connection's models", () => {
+  const FAR = 4102444800;
+  let folder: string;
+  let store: ConnectionStore;
+
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), "yian-model-list-"));
+    store = new ConnectionStore(join(folder, "auth.json"));
+  });
+
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  const tokens = (turn: number, expiresAt: number, accountId = "acct-1") =>
+    new OAuthCredentials({ accessToken: `access-${turn}`, refreshToken: `refresh-${turn}`, expiresAt, accountId });
+
+  /** Save the subscription `me`, its token expired unless `expiresAt` is given. */
+  const subscribe = async (expiresAt = 1) =>
+    (await store.add("me", { provider: "openai", credentials: tokens(1, expiresAt), model: "gpt-a" })).connection;
+
+  /**
+   * ChatGPT's sign-in host and catalog. A refresh replaces the token as it arrives, then answers `delay`
+   * milliseconds later unless its request is aborted or times out, and a replaced token is refused. `sent`
+   * lists what was asked, with the token used, and `built` the options of each service.
+   */
+  function chatgpt({ delay = 0, during }: { delay?: number; during?: () => Promise<unknown> } = {}) {
+    const sent: string[] = [];
+    let turn = 1;
+    const ask: AuthRequest = async (_, url, { headers, form, signal, timeoutMs }) => {
+      if (url !== "https://auth.openai.com/oauth/token") {
+        const token = headers["Authorization"]!;
+        sent.push(`models ${token}`);
+        if (token !== `Bearer access-${turn}`) return new HttpResponse(401, {});
+        const listed = [{ slug: "gpt-a", visibility: "list", priority: 1n }, { slug: "gpt-b", visibility: "list", priority: 2n }];
+        return new HttpResponse(200, { models: listed });
+      }
+      sent.push(`refresh ${form!["refresh_token"]}`);
+      if (form!["refresh_token"] !== `refresh-${turn}`) return new HttpResponse(400, { error: "invalid_grant" });
+      turn += 1;
+      await during?.();
+      await new Promise<void>((resolve, reject) => {
+        const late = () => reject(new Error("timed out"));
+        const answered = timeoutMs < delay ? setTimeout(late, timeoutMs) : setTimeout(resolve, delay);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(answered);
+          reject(signal.reason);
+        });
+      });
+      return new HttpResponse(200, { access_token: `access-${turn}`, refresh_token: `refresh-${turn}`, expires_in: 3600n });
+    };
+    const built: Parameters<NonNullable<ListConnectionModelsOptions["openAIAuth"]>>[0][] = [];
+    const openAIAuth: ListConnectionModelsOptions["openAIAuth"] = (options) => {
+      built.push(options);
+      return new OpenAIAuth({ ...options, request: ask });
+    };
+    return { openAIAuth, sent, built };
+  }
+
+  /** The options that answer a key's listing with `fake`. */
+  const asking = (fake: typeof request): ListConnectionModelsOptions => ({
+    listModels: (provider, options) => listModels(provider, { ...options, request: fake }),
+  });
+
+  test("are asked at its own endpoint, with its key and settings", async () => {
+    const credentials = new ApiKeyCredentials(KEY, { "X-Gateway": GATEWAY });
+    const endpoint = "https://gateway.example/v1";
+    await store.add("work", { provider: "openai", credentials, model: "m", endpoint, organization: ORG, project: PROJECT });
+    await store.add("other", { provider: "openai", credentials: new ApiKeyCredentials("sk-other"), model: "m" });
+    const fake = ok({ data: [{ id: "b" }, { id: "a" }] });
+    expect(await listConnectionModels(store, "work", asking(fake))).toEqual(["a", "b"]);
+    expect(fake.calls.map(({ url, headers }) => ({ url, headers }))).toEqual([
+      {
+        url: "https://gateway.example/v1/models",
+        headers: {
+          authorization: `Bearer ${KEY}`,
+          "x-gateway": GATEWAY,
+          "openai-organization": ORG,
+          "openai-project": PROJECT,
+        },
+      },
+    ]);
+  });
+
+  test("are asked without a key when it has none, and not at all for azure", async () => {
+    await store.add("local", { provider: "ollama", credentials: null, model: "m", endpoint: "http://gpu.example:11434" });
+    const fake = ok({ models: [{ name: "llama" }] });
+    expect(await listConnectionModels(store, "local", asking(fake))).toEqual(["llama"]);
+    expect(fake.calls.map(({ url, headers }) => [url, headers])).toEqual([["http://gpu.example:11434/api/tags", {}]]);
+    const azure = { provider: "azure", credentials: new ApiKeyCredentials(KEY), model: "dep", endpoint: "https://r.openai.azure.com/" };
+    await store.add("az", azure);
+    expect(await listConnectionModels(store, "az", asking(neverCalled))).toBeNull();
+  });
+
+  test("of a subscription are its catalog's, an expiring token refreshed first and saved", async () => {
+    const { id } = await subscribe();
+    const { openAIAuth, sent } = chatgpt();
+    expect(await listConnectionModels(store, "me", { openAIAuth })).toEqual(["gpt-a", "gpt-b"]);
+    expect(sent).toEqual(["refresh refresh-1", "models Bearer access-2"]);
+    // Saved, so it isn't refreshed again.
+    expect(await listConnectionModels(store, "me", { openAIAuth })).toEqual(["gpt-a", "gpt-b"]);
+    expect(sent.slice(2)).toEqual(["models Bearer access-2"]);
+    expect([store.get("me")!.id, store.secrets(id)]).toEqual([id, ["access-2", "refresh-2", "acct-1"]]);
+  });
+
+  // The server replaced the token as the request arrived: dropping the answer would end the sign-in.
+  test.each(["deadline", "stop"])("a %s during the refresh fails the listing, and the new token is saved", async (which) => {
+    const { id } = await subscribe();
+    const { openAIAuth, sent } = chatgpt({ delay: 300 });
+    const stop = new AbortController();
+    const reason = new Error("stopped");
+    if (which === "stop") setTimeout(() => stop.abort(reason), 50);
+    const options = { openAIAuth, signal: stop.signal, timeout: which === "stop" ? 30 : 0.05 };
+    const error = await rejected(listConnectionModels(store, "me", options));
+    if (which === "stop") expect(error).toBe(reason);
+    else assertClean(error, "timed out");
+    expect(sent).toEqual(["refresh refresh-1"]);
+    expect(store.secrets(id)).toEqual(["access-2", "refresh-2", "acct-1"]);
+    expect(await listConnectionModels(store, "me", { openAIAuth })).toEqual(["gpt-a", "gpt-b"]);
+  });
+
+  test("a token's refresh gets neither the listing's timeout nor its stop", async () => {
+    await subscribe();
+    const { openAIAuth, built } = chatgpt();
+    const { signal } = new AbortController();
+    await listConnectionModels(store, "me", { openAIAuth, signal, timeout: 5 });
+    expect(built.map((options) => [options.requestTimeoutMs, options.signal])).toEqual([
+      [undefined, undefined],
+      [5_000, expect.any(AbortSignal)],
+    ]);
+  });
+
+  test.each(["deadline", "stop"])("the %s ends a wait for another command's refresh at once", async (which) => {
+    const { id } = await subscribe();
+    const lock = lockFile(`${store.path}.${id}.lock`, { private: true });
+    try {
+      const { openAIAuth, sent } = chatgpt();
+      const stop = new AbortController();
+      const reason = new Error("stopped");
+      if (which === "stop") setTimeout(() => stop.abort(reason), 50);
+      const options = { openAIAuth, signal: stop.signal, timeout: which === "stop" ? 10 : 0.1 };
+      const started = performance.now();
+      const error = await rejected(listConnectionModels(store, "me", options));
+      if (which === "stop") expect(error).toBe(reason);
+      else assertClean(error, "timed out");
+      expect(performance.now() - started).toBeLessThan(5_000);
+      expect(sent).toEqual([]);
+    } finally {
+      lock.release();
+    }
+  });
+
+  test.each(["a key's", "a subscription's"])("a stop ends %s listing at once", async (which) => {
+    await store.add("work", { provider: "openai", credentials: new ApiKeyCredentials(KEY), model: "m" });
+    await subscribe(FAR);
+    const stop = new AbortController();
+    const reason = new Error("stopped");
+    let ended: unknown = null;
+    /** A request that stops the listing as it goes out, and ends once its signal is aborted. */
+    const held = (signal: AbortSignal | undefined) =>
+      new Promise<never>((_, reject) => {
+        const end = (error: unknown) => {
+          ended ??= error;
+          reject(error);
+        };
+        signal?.addEventListener("abort", () => end(signal.reason));
+        stop.abort(reason);
+        setTimeout(() => end(new Error("the request went on after the stop")), 100);
+      });
+    const options: ListConnectionModelsOptions = {
+      signal: stop.signal,
+      listModels: (_, { signal } = {}) => held(signal),
+      openAIAuth: (each) => new OpenAIAuth({ ...each, request: (_, __, { signal }) => held(signal) }),
+    };
+    expect(await rejected(listConnectionModels(store, which === "a key's" ? "work" : "me", options))).toBe(reason);
+    expect(ended).toBe(reason);
+  });
+
+  test("the whole listing gets the timeout, the catalog's request too", async () => {
+    await subscribe(FAR);
+    const { openAIAuth, built } = chatgpt();
+    const scheduler = virtualScheduler();
+    await listConnectionModels(store, "me", { openAIAuth, timeout: 60, scheduler });
+    expect(built).toEqual([{ signal: expect.any(AbortSignal), requestTimeoutMs: 60_000, scheduler }]);
+    // No deadline's sleeper stays behind: it would move the virtual clock.
+    await scheduler.sleep(1);
+    expect(scheduler.now()).toBe(1);
+    expect(await listConnectionModels(store, "me", { openAIAuth, timeout: 1e306 })).toEqual(["gpt-a", "gpt-b"]);
+  });
+
+  test.each([0, -1, NaN, Infinity])("a timeout of %p is refused before anything is sent", async (timeout) => {
+    await subscribe();
+    const { openAIAuth, sent } = chatgpt();
+    assertClean(await rejected(listConnectionModels(store, "me", { openAIAuth, timeout })), "invalid request");
+    expect(sent).toEqual([]);
+  });
+
+  test("a refused token or key is an error without a secret", async () => {
+    await subscribe();
+    await store.add("work", { provider: "openai", credentials: new ApiKeyCredentials(KEY), model: "m" });
+    const refused = server(() => new HttpResponse(401, { error: { message: `${BODY_MARKER}: ${KEY}` } }));
+    const error = await rejected(listConnectionModels(store, "work", asking(refused)));
+    assertClean(error, "HTTP 401");
+    expect((error as ModelListError).status).toBe(401);
+    const { openAIAuth } = chatgpt();
+    await listConnectionModels(store, "me", { openAIAuth });
+    // A copy of the store from before that refresh holds a token the server replaced.
+    await store.add("me", { provider: "openai", credentials: tokens(1, 1), model: "gpt-a" });
+    const expired = await rejected(listConnectionModels(store, "me", { openAIAuth }));
+    expect(expired).toBeInstanceOf(AuthError);
+    expect([expired.message, (expired as AuthError).status]).toEqual([
+      "OpenAI authentication request failed (HTTP 400, invalid_grant); sign in again",
+      400,
+    ]);
+  });
+
+  test("a name that isn't saved, or one this yian can't use, sends nothing", async () => {
+    const none = { ...asking(neverCalled), openAIAuth: () => { throw new Error("no service expected"); } };
+    const refusal = async (name: string) => {
+      const error = await rejected(listConnectionModels(store, name, none));
+      expect(error).toBeInstanceOf(AuthError);
+      return error.message;
+    };
+    expect(await refusal("gone")).toBe(
+      `There is no connection 'gone'; run \`yian connection list --auth-file ${store.path}\` to list them`,
+    );
+    expect(await refusal(KEY)).not.toContain(KEY);
+    expect(await refusal("env:OPENAI_API_KEY")).toContain("env:");
+    expect(readdirSync(folder)).toEqual([]);
+    const odd = { id: `c_${"b".repeat(32)}`, provider: "xai", method: "none", endpoint: "https://h", model: "m", credentials: null };
+    const saved = { version: 2, connections: { odd }, default: "odd", provider_defaults: {} };
+    writeFileSync(store.path, JSON.stringify(saved), { mode: 0o600 });
+    expect(await refusal("odd")).toBe("This yian can't use the connection 'odd'");
+  });
+
+  test.each<[string, () => Promise<unknown>]>([
+    ["removed", () => store.remove("me")],
+    ["replaced", () => store.add("me", { provider: "openai", credentials: tokens(9, FAR, "acct-2"), model: "gpt-a" })],
+  ])("one %s during its refresh fails the listing, naming no run", async (_, during) => {
+    await subscribe();
+    const { openAIAuth, sent } = chatgpt({ during });
+    const error = await rejected(listConnectionModels(store, "me", { openAIAuth }));
+    expect([error.constructor, error.message]).toEqual([
+      AuthError,
+      "The connection 'me' was replaced or removed while its models were listed; try again",
+    ]);
+    expect(sent).toEqual(["refresh refresh-1"]);
+  });
 });

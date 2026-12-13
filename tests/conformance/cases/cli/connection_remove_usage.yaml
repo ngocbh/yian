@@ -1,5 +1,15 @@
 kind: cli
-args: [connection, remove, me, --all, --json]
+files:
+  auth.json: |
+    {"version": 2, "default": "openai", "provider_defaults": {"openai": "openai", "vllm": "vllm"}, "connections": {
+      "openai": {"provider": "openai", "method": "subscription", "model": "gpt-5.5",
+                 "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
+                 "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
+                                 "expires_at": 4102444800, "account_id": "account-1"}},
+      "vllm": {"provider": "vllm", "method": "none", "model": "llama", "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+               "endpoint": "http://localhost:8000/v1", "credentials": null}}}
+args: [connection, remove, openai, --all, --auth-file, auth.json, --json]
 expect:
   exit: 2
   stdout: ""
+  exists: {auth.json: true}

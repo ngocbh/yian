@@ -1139,7 +1139,7 @@ export interface RunFlowOptions {
   /**
    * The per-run outer model configuration layer, taken through host intake (`{max_tokens: 1000}`
    * holds the int `1000n`) and recorded. It takes no credential: a provider's key, organization,
-   * project and headers come from its saved login (`yian auth`) or its variables in `env`, so
+   * project and headers come from its saved connection (`yian connection`) or its variables in `env`, so
    * `api_key`, `organization`, `project`, `headers`, and a `base_url` without `provider: "azure"`,
    * are refused.
    */
@@ -1344,12 +1344,14 @@ type DriveOptions = Pick<
 function refuseCredentials(options: object): void {
   if ("apiKey" in options) {
     throw new YianRangeError(
-      "apiKey was removed: save the key with `yian auth`, or set the provider's key variable (such as " +
-        "OPENAI_API_KEY) in env",
+      "apiKey was removed: save the key with `yian connection add NAME`, or set the provider's key variable " +
+        "(such as OPENAI_API_KEY) in env",
     );
   }
   if ("headers" in options) {
-    throw new YianRangeError("headers was removed: save them with the provider's login by `yian auth`");
+    throw new YianRangeError(
+      "headers was removed: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`",
+    );
   }
 }
 

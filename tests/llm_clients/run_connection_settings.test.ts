@@ -80,7 +80,7 @@ describe("a flow file cannot set a connection setting", () => {
         expect(error).toBeInstanceOf(LoadError);
         const message = (error as Error).message;
         expect(message).toContain(`${prefix}${field} `);
-        expect(message).toContain("yian auth");
+        expect(message).toContain("`yian connection add NAME --");
         expect(message).not.toContain(HEADER_VALUE);
       });
     }

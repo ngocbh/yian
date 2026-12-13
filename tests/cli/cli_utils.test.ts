@@ -117,14 +117,14 @@ describe("ensureEnvKey", () => {
   test("a saved login is not consulted", async () => {
     await seedLogin(base, { provider: "anthropic", key: "saved-k", model: "m" });
     const error = await rejection(ensureEnvKey("anthropic", { env: new CommandEnv(base), terminal: null }));
-    expect(error.message).toMatch(/ANTHROPIC_API_KEY.*run 'yian auth anthropic'/);
+    expect(error.message).toMatch(/ANTHROPIC_API_KEY.*run `yian connection add anthropic`/);
   });
 
   test("without a terminal the message names the variable and the login command", async () => {
     const error = await rejection(ensureEnvKey("OpenAI", { env: new CommandEnv(base), terminal: null }));
     expect(error.message).toBe(
       "provider 'OpenAI' needs an API key but $OPENAI_API_KEY is not set (set it in the environment, " +
-        "or run interactively to be prompted). Or run 'yian auth openai' to save a login",
+        "or run interactively to be prompted). Or run `yian connection add openai` to save a connection",
     );
   });
 
@@ -167,7 +167,7 @@ describe("ensureEnvKey", () => {
     const error = await rejection(ensureEnvKey("google", { env: new CommandEnv(base), terminal: null }));
     expect(error.message).toBe(
       "provider 'google' needs an API key but $GOOGLE_API_KEY or $GEMINI_API_KEY is not set (set it in the " +
-        "environment, or run interactively to be prompted). Or run 'yian auth google' to save a login",
+        "environment, or run interactively to be prompted). Or run `yian connection add google` to save a connection",
     );
     const env = new CommandEnv(base);
     const terminal = fakeTerminal(["sk-typed"]);
@@ -404,15 +404,15 @@ describe("parseCommand", () => {
   });
 
   test("an optional positional, given and omitted", () => {
-    const auth: CommandSpec = {
-      name: "auth",
-      summary: "Saved logins.",
-      positionals: [{ name: "provider", help: "Provider.", optional: true }],
+    const chat: CommandSpec = {
+      name: "chat",
+      summary: "Chat.",
+      positionals: [{ name: "flow", help: "Flow.", optional: true }],
       options: [],
     };
-    expect(parseCommand(auth, ["openai"])).toEqual({ help: false, args: { provider: "openai" }, options: {} });
-    expect(parseCommand(auth, [])).toEqual({ help: false, args: {}, options: {} });
-    expect(helpText(auth).startsWith("Usage: yian auth [OPTIONS] [PROVIDER]\n")).toBe(true);
+    expect(parseCommand(chat, ["a.yaml"])).toEqual({ help: false, args: { flow: "a.yaml" }, options: {} });
+    expect(parseCommand(chat, [])).toEqual({ help: false, args: {}, options: {} });
+    expect(helpText(chat).startsWith("Usage: yian chat [OPTIONS] [FLOW]\n")).toBe(true);
   });
 
   test("a missing positional", () => {
@@ -600,6 +600,17 @@ describe("stopOnSignals", () => {
     expect(listeners(target)).toEqual([0, 0, 0]);
   });
 
+  test("with `finishes`, they stay until the disposer runs, and the first signal is the reason", () => {
+    const target = new EventEmitter();
+    const controller = new AbortController();
+    const dispose = stopOnSignals(controller, target, { finishes: true });
+    for (const name of ["SIGTERM", "SIGTERM", "SIGINT"]) target.emit(name);
+    expect(controller.signal.reason.signal).toBe("SIGTERM");
+    expect(listeners(target)).toEqual([1, 1, 1]);
+    dispose();
+    expect(listeners(target)).toEqual([0, 0, 0]);
+  });
+
   test("the disposer removes the listeners", () => {
     const target = new EventEmitter();
     const controller = new AbortController();
@@ -617,17 +628,6 @@ describe("stopOnSignals", () => {
     stopOnSignals(controller, target);
     target.emit("SIGTERM");
     expect(controller.signal.reason).toBe(first);
-    expect(listeners(target)).toEqual([0, 0, 0]);
-  });
-
-  test("names picks the signals listened for", () => {
-    const target = new EventEmitter();
-    const controller = new AbortController();
-    stopOnSignals(controller, target, ["SIGTERM"]);
-    expect(listeners(target)).toEqual([0, 1, 0]);
-    target.emit("SIGTERM");
-    expect(controller.signal.reason).toBeInstanceOf(HostStop);
-    expect(controller.signal.reason.signal).toBe("SIGTERM");
     expect(listeners(target)).toEqual([0, 0, 0]);
   });
 });

@@ -277,6 +277,7 @@ const NAMES: Record<string, string[]> = {
     "validateEndpoint",
     "chatModelTakesImages",
     "listModels",
+    "listConnectionModels",
     "ModelListError",
     "ConnectionStore",
     "OpenAIAuth",
@@ -1043,7 +1044,7 @@ describe.skipIf(!BINARY)("the compiled binary", () => {
   );
 
   test(
-    "auth saves an ollama login after listing the stub server's models",
+    "connection add saves an ollama login after listing the stub server's models",
     async () => {
       const requests: string[] = [];
       const server = createServer((request, response) => {
@@ -1062,14 +1063,14 @@ describe.skipIf(!BINARY)("the compiled binary", () => {
       const file = join(dir, "a.json");
       let result: BinaryResult;
       try {
-        result = await runBinary(dir, ["auth", "ollama", "--model", "m", "--auth-file", file], {
+        result = await runBinary(dir, ["connection", "add", "ollama", "--model", "m", "--auth-file", file], {
           env: { OLLAMA_BASE_URL: `http://127.0.0.1:${port}` },
         });
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
       expect(result.code, context(result)).toBe(0);
-      expect(result.stdout).toContain("Saved ollama login (none) with model m\n");
+      expect(result.stdout).toContain("Saved connection ollama: ollama, none, model m, ");
       expect(requests).toEqual(["GET /api/tags"]);
       const saved = new ConnectionStore(file).get("ollama")!;
       expect([saved.method, saved.model, saved.endpoint]).toEqual(["none", "m", `http://127.0.0.1:${port}`]);

@@ -184,11 +184,11 @@ test("a url with whitespace and a query gets the character message", () => {
 
 // One row per field, with what its message must say.
 const CREDENTIALS: [string, unknown, string][] = [
-  ["api_key", KEY, "save the key with `yian auth`, or set the provider's key variable"],
+  ["api_key", KEY, "save the key with `yian connection add NAME`, or set the provider's key variable"],
   ["base_url", AZURE_V1, "accepted only beside provider: azure"],
-  ["organization", "org-1", "save it with the provider's login by `yian auth`"],
-  ["project", "proj-1", "save it with the provider's login by `yian auth`"],
-  ["headers", { "X-Team": KEY }, "save them with the provider's login by `yian auth`"],
+  ["organization", "org-1", "save it with the key by `yian connection add NAME --organization ID`"],
+  ["project", "proj-1", "save it with the key by `yian connection add NAME --project ID`"],
+  ["headers", { "X-Team": KEY }, "save them with the key by `yian connection add NAME --header HEADER=VARIABLE`"],
 ];
 
 test.each(CREDENTIALS)("an LLMConfig refuses %s whatever its value", (field, value, says) => {

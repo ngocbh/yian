@@ -947,6 +947,30 @@ export async function sleepUntil(scheduler: Scheduler, at: number, signal: Abort
 }
 
 /**
+ * @internal Run `work` with a signal that aborts with `reason` once `ms` milliseconds pass on `scheduler`,
+ * and return its result. The timer ends with the work, so none outlives it.
+ */
+export async function withDeadline<T>(
+  ms: number,
+  reason: Error,
+  scheduler: Scheduler,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const deadline = new AbortController();
+  const cancel = new AbortController();
+  // A cancelled sleep rejects; the handler keeps that rejection from ending the process.
+  void scheduler.sleep(ms, cancel.signal).then(
+    () => deadline.abort(reason),
+    () => {},
+  );
+  try {
+    return await work(deadline.signal);
+  } finally {
+    cancel.abort();
+  }
+}
+
+/**
  * Return a scheduler whose clock starts at `start` and moves only to the deadline of
  * its earliest sleeper.
  *

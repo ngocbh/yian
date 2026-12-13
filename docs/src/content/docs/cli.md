@@ -15,10 +15,9 @@ This page lists every `yian` command and flag, what each command prints, and its
 | [`yian check`](#yian-check) | Load flows without running them and report whether they load |
 | [`yian status`](#yian-status) | Report where a run stands, or list your runs |
 | [`yian memory`](#yian-memory) | List the memories runs keep, and show, undo, edit, erase, reset, re-embed or compact one |
-| [`yian connection`](#yian-connection) | Add, list, choose the default among, or remove named provider logins |
-| [`yian auth`](#yian-auth) | Set up, list, choose the default among, or remove provider logins |
+| [`yian connection`](#yian-connection) | Add, list, check, rename or remove saved provider logins, and choose the default |
 | [`yian providers`](#yian-providers) | List the supported providers and their API-key variables |
-| [`yian models`](#yian-models) | List the models a login or an API key offers |
+| [`yian models`](#yian-models) | List the models a saved connection or an API key offers |
 | [`yian config check`](#yian-config-check) | Check an `llm_config` layer read from stdin |
 | [`yian config embedding`](#yian-config-embedding) | Save the embedding model new VectorDB memories are made with |
 | [`yian skills check`](#yian-skills-check) | Check skill directories |
@@ -312,7 +311,7 @@ yian chat hello.yaml
 | `--continue` | | Goes on from the latest chat in this folder |
 | `--engine-trace` | | On a failure, also print the engine's stack trace |
 
-It needs a model: set one with `yian auth`, or pass `--provider` and `--model`. A chat going on from
+It needs a model: set one with `yian connection add`, or pass `--provider` and `--model`. A chat going on from
 an earlier one keeps the model that chat chose with `/model`, unless you pass `--provider` or
 `--model`. It also keeps that chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
@@ -331,7 +330,7 @@ theirs. Off a terminal, or with `NO_COLOR`, it prints plain lines and numbered l
 | Ctrl-C | Stops the reply, and the flows' reports wait for your next line; the lines you queued start the next turn. A second Ctrl-C within 2 seconds, or one at the prompt, ends the chat |
 | `/` | Lists the commands |
 | `/model` | Picks the model of the next replies, and of the flows the assistant starts after it, from your logins |
-| `/provider` | Picks a provider, signing in to it as `yian auth` does when it has no saved login, then one of its models. A key set in the environment is saved only if you say so |
+| `/provider` | Picks a provider, signing in to it as `yian connection add` does when it has no saved login, then one of its models. A key set in the environment is saved only if you say so |
 | `/resume` | Ends this chat, as `/exit` does, and goes on from an earlier chat in this folder in a new one; its waiting flows stay as they are |
 | `/exit`, `/quit` or Ctrl-D | Leaves the chat. The lines you queued are taken back and printed as `(not sent: ...)` |
 | Ctrl-L | Rerenders the screen |
@@ -664,7 +663,9 @@ and a personal one, say. Each has its provider, endpoint and default model.
 yian connection add work --provider openai --api-key-env WORK_OPENAI_KEY --model gpt-5.5
 yian connection add me --provider openai --login device
 yian connection list
+yian connection check work
 yian connection default me
+yian connection rename me home
 yian connection remove work
 ```
 
@@ -677,7 +678,8 @@ Saved connection work: openai, api_key, model gpt-5.5, endpoint https://api.open
 Default connection: work
 ```
 
-A name is 1 to 32 lowercase letters, digits and hyphens.
+A name is 1 to 32 lowercase letters, digits and hyphens. A provider's name needs no `--provider`:
+`yian connection add anthropic`. Off a terminal, give every value the command would ask for.
 
 | Flag | Value | What it does |
 |---|---|---|
@@ -690,7 +692,7 @@ A name is 1 to 32 lowercase letters, digits and hyphens.
 | `--organization`, `--project` | id | OpenAI API key only: the ids sent with each request |
 | `--header` | `NAME=VARIABLE` or `NAME` | An extra request header saved with the key, its value read from `VARIABLE` or a hidden prompt. Repeat it for more |
 | `--default` | | Make it the default connection, and its provider's |
-| `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)) |
+| `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)). Its folder must be yours, mode `0700` |
 | `--json` | | Print one document, or JSON lines with `--login device` |
 
 - No flag takes a key or a header's value: they come from a variable or a hidden prompt. An endpoint or
@@ -699,11 +701,31 @@ A name is 1 to 32 lowercase letters, digits and hyphens.
   prompt. Until then the login is in a private folder beside the saved file, which is removed even
   when the check fails or is stopped. If the process is killed, a sign-in an hour later removes it,
   or `yian connection remove --all` at once.
+- A connection keeps the endpoint it is saved with: runs call that one whatever the provider's
+  variable says later, so a key goes only where it was checked.
 - An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
-  `[::1]`. No endpoint can have a user name, a query or a fragment.
+  `[::1]`. Without a key, it works for any host. No endpoint can have a user name, a query or a
+  fragment. For an Ollama server behind a password, don't save a connection: set `OLLAMA_BASE_URL`,
+  and give runs `--provider ollama` and `--model`.
 - Adding a name again replaces its connection, if the provider is the same. It keeps its id, so
   unfinished runs on it can go on, unless its endpoint, organization, project, header names or
   subscription account changed. If you put in another account's key, remove the connection first.
+
+### Check a connection
+
+```console
+$ yian connection check work
+Connection work: its endpoint lists 84 models, gpt-5.5 among them
+```
+
+`check` asks the connection's endpoint, with its saved key or sign-in, for its models. If they don't
+include the connection's model, or can't be listed, the model must answer one short prompt. A listed
+model isn't asked, so a host that lists its models to anyone, such as OpenRouter, doesn't show that a
+key works. `--model` checks another model. A failed check exits 1.
+
+It saves nothing, except the new token when an OpenAI sign-in is due for a refresh. If you press
+Ctrl-C during the refresh, `check` ends once the new token is saved, which can take up to 30 s. A
+second Ctrl-C doesn't end it sooner. `check` takes `--auth-file` and `--json` too.
 
 ### The default connection
 
@@ -714,68 +736,30 @@ A run that names a provider uses its default, and a run that names none uses the
 default alone. If that leaves the default connection another of the same provider, a run that names
 no provider fails until one connection is both.
 
-`add`, `default` and `remove` each say which connection runs use now. They count your environment:
+`add`, `default`, `rename` and `remove` each say which connection runs use now. They count your environment:
 `YIAN_DEFAULT_PROVIDER` and `YIAN_DEFAULT_CONNECTION` override the saved default.
 
-### List and remove
+### List, rename and remove
 
 `yian connection list` shows the saved connections, then the environment's: one for each provider key
 that is set, and the local `ollama` and `vllm` servers. Each is named `env:` and its variable. No
 secret is printed. `--json` adds each connection's id. An `env:` connection's id is derived from its
 key, so use a long random key, not a password you chose.
 
+`yian connection rename FROM TO` changes only the name: the defaults follow, and unfinished runs on
+the connection can go on. Change `YIAN_DEFAULT_CONNECTION` yourself if it holds the old name.
+
 After `yian connection remove NAME`, no other saved connection becomes a default in its place. Runs
 on its provider then use the provider's key in your environment, if one is set, and `remove` says so.
 `yian connection remove --all` deletes the whole file, its default embedding model included, and
 works on a file yian can't read. If the path is a symbolic link, only the link goes. It also deletes
-what unfinished sign-ins to that file left. Both take `--auth-file` and `--json`.
-
-## yian auth
-
-`yian auth` saves the provider login a run uses when no `llm_config` names one. See
-[Models and providers](/models/) for how the login is chosen.
-
-```sh
-yian auth
-yian auth anthropic --model claude-sonnet-4-5
-yian auth openai --method subscription --login device
-yian auth openai --default
-yian auth anthropic --remove
-```
-
-| Flag | Value | What it does |
-|---|---|---|
-| `PROVIDER` | name | The provider to set up. With `--default` or `--remove`, the saved login's name. Leave it out to list your logins |
-| `--model` | name | The model to save (for azure, the deployment name). Prompts when left out |
-| `--api-key-env` | name | The variable holding the API key. Default: the provider's own, such as `ANTHROPIC_API_KEY` |
-| `--endpoint` | URL | Azure only: the resource endpoint, such as `https://NAME.openai.azure.com/` |
-| `--method` | `subscription` or `api-key` | OpenAI only: sign in with a ChatGPT subscription or use an API key |
-| `--login` | `browser` or `device` | OpenAI subscription only: how to sign in. `device` works over SSH |
-| `--organization` | id | OpenAI API key only: the organization id sent with each request |
-| `--project` | id | OpenAI API key only: the project id sent with each request |
-| `--header` | `NAME=VARIABLE` or `NAME` | An extra request header saved with the key, its value read from `VARIABLE` or a hidden prompt. Repeat it for more |
-| `--default` | | Make an already-saved login the default |
-| `--remove` | | Delete a saved login. Without a name, delete the whole `--auth-file`, its default embedding model included |
-| `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)). Its folder must be yours, mode `0700` |
-| `--json` | | For `--remove` and for OpenAI device sign-in only |
-
-Setup changes nothing until sign-in and a check of the model succeed. The first provider you save
-becomes the default. Listing never prints a secret. Off a terminal, give every value the setup
-would ask for.
-
-A login is checked at, and saved with, the endpoint its provider's variable names
-(`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `VLLM_BASE_URL` or
-`OLLAMA_BASE_URL`), or the provider's own when it is unset. Runs call that endpoint whatever the
-variable says later, so a key goes only where it was checked. To move a login, save it again.
-
-An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
-`[::1]`. A login without a key can use plain `http` to any host. An `OLLAMA_BASE_URL` with a user
-name or password can't be saved: give runs `--provider ollama` and `--model` instead.
+what unfinished sign-ins to that file left. `list`, `rename` and `remove` take `--auth-file`, and all but
+`rename` take `--json`.
 
 ## yian providers
 
-`yian providers` lists each supported provider, the login kinds `yian auth` can save for it, and
-the variable its API key is read from.
+`yian providers` lists each supported provider, the login kinds `yian connection add` can save for
+it (`api-key` is its `--method api_key`), and the variable its API key is read from.
 
 ```console
 $ yian providers
@@ -800,25 +784,28 @@ With `--json`, `providers` holds each one's `name`, `methods` and `api_key_env` 
 
 ## yian models
 
-`yian models` lists the models a login or a key offers.
+`yian models` lists the models a saved connection or a key offers.
 
 ```sh
-yian models --auth-file ~/.config/yian/auth.json
+yian models --connection work
 printf '%s' "$OPENROUTER_API_KEY" | yian models --provider openrouter
 ```
 
 | Flag | Value | What it does |
 |---|---|---|
-| `--auth-file` | path | List the models of the OpenAI subscription login saved in this file |
+| `--connection` | name | List the models this saved connection's endpoint offers it |
 | `--provider` | name | List the models this provider's host offers for the key on stdin |
 | `--base-url` | URL | With `--provider`: list this host instead of the provider's own |
 | `--timeout` | seconds | Time for the whole listing, above 0 (default 8, or `YIAN_MODEL_LIST_TIMEOUT_SECONDS`) |
 | `--json` | | Print one JSON document |
 
-Give exactly one of `--auth-file` and `--provider`. The key comes from stdin, never from the
-command line or the environment; an empty stdin, or a terminal, sends none. Without `--base-url`,
-`--provider openai` uses `OPENAI_BASE_URL` when it is set. Azure has no model
-listing. A failed listing exits 1.
+Give exactly one of `--connection` and `--provider`. With `--provider`, the key comes from stdin,
+never from the command line or the environment; an empty stdin, or a terminal, sends none. Without
+`--base-url`, `--provider openai` uses `OPENAI_BASE_URL` when it is set. Azure has no model listing.
+A failed listing exits 1.
+
+`--connection` refreshes an OpenAI sign-in as [`check`](#check-a-connection) does: past `--timeout` or
+after Ctrl-C, it still waits for the new token and saves it.
 
 ## yian config check
 
@@ -867,9 +854,9 @@ one result per directory, in order. See [Agents](/agents/) for the skill format.
 ## Machine-readable output
 
 With `--json`, a command prints one JSON object and a newline on stdout, and nothing else there.
-Prompts, the banner, progress and warnings still go to stderr. OpenAI device sign-in is the one
-exception: it prints JSON lines (`code`, `waiting`, then `done` or `error`). From
-`yian connection add`, the `done` line also has that command's keys.
+Prompts, the banner, progress and warnings still go to stderr. `yian connection add --login device`
+is the one exception: it prints JSON lines (`code`, `waiting`, then `error`, or `done` with the
+command's keys).
 
 | Command | Document keys |
 |---|---|
@@ -888,9 +875,9 @@ exception: it prints JSON lines (`code`, `waiting`, then `done` or `error`). Fro
 | `yian config check` | `ok`, `errors` |
 | `yian providers` | `providers` |
 | `yian models` | `models` (`null` for azure) |
-| `yian auth --remove` | `ok` |
 | `yian connection add` | `connection`, `replaced`, `kept_id`, `key_changed`, `default`, `provider_defaults` |
 | `yian connection list` | `connections`, `default`, `provider_defaults`, `default_embedding`, `unusable`, `overrides` |
+| `yian connection check` | `connection`, `model`, `models` and `listing_error` (one of them `null`, both for azure), `answered` |
 | `yian connection remove` | `ok`, then `cleared` and `provider_uses`, or with `--all` `removed` and `unfinished_sign_ins` |
 
 - Every document has `"format": "yian.cli.v1"`, and its keys are snake_case.
@@ -939,5 +926,5 @@ Any other exit prints no document; treat it as an internal error.
 | A model setting is refused | Check the layer with `yian config check` before you pass it to a run |
 | A skill isn't found | `yian skills check DIR` shows why it doesn't load |
 | A resume names a `YIAN_*` variable | Set or unset it as the message says, then resume again |
-| `Credential storage at F is malformed` | Restore F from a backup, or delete its logins with `yian auth --remove --auth-file F` and log in again. An unfinished run that used F resumes only once F is restored; after logging in again, start a new one |
-| `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian auth --remove --auth-file F` and log in again. An unfinished run that used F can't be resumed: start a new one |
+| `Credential storage at F is malformed` | Restore F from a backup, or delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F resumes only once F is restored; after signing in again, start a new one |
+| `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F can't be resumed: start a new one |

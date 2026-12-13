@@ -1,0 +1,22 @@
+# Asked at the connection's own endpoint, though the variable names another host and holds another key.
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "openai", "provider_defaults": {"openai": "openai"}, "connections": {
+      "openai": {"provider": "openai", "method": "api_key", "model": "gpt-a",
+                 "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://api.openai.com/v1",
+                 "credentials": {"api_key": "fake-default"}},
+      "work": {"provider": "openai", "method": "api_key", "model": "gpt-a", "organization": "org-1",
+               "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "endpoint": "https://gateway.example/v1",
+               "credentials": {"api_key": "fake-work"}}}}
+env: {YIAN_AUTH_FILE: auth.json, OPENAI_API_KEY: fake-env, OPENAI_BASE_URL: "https://other.example/v1"}
+args: [models, --connection, work, --json]
+http:
+  - request:
+      method: GET
+      url: "https://gateway.example/v1/models"
+      headers: {authorization: "Bearer fake-work", openai-organization: org-1}
+    response: {status: 200, json: {data: [{id: gpt-b}, {id: gpt-a}]}}
+expect:
+  exit: 0
+  json: {format: yian.cli.v1, models: [gpt-a, gpt-b]}

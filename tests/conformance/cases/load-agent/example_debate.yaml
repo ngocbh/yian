@@ -13,10 +13,10 @@ flow: |
   # structure can't. There is no `edges:` block: the graph is inferred from `${...}`.
   #
   # All four AGENT nodes use the default provider and model: the one saved by
-  # `yian auth <provider>`, or YIAN_DEFAULT_PROVIDER/YIAN_DEFAULT_MODEL.
+  # `yian connection add <provider>`, or YIAN_DEFAULT_PROVIDER/YIAN_DEFAULT_MODEL.
   #
   # Run it with:
-  #   yian auth openai          # or any provider, e.g. yian auth anthropic --model ...
+  #   yian connection add openai   # or any provider, e.g. yian connection add anthropic --model ...
   #   yian run examples/debate.yaml \
   #     --input question="Should a small team adopt a monorepo?"
 

@@ -44,7 +44,7 @@ yian has no built-in model. Save a login for a provider; [the docs](https://yian
 cover the others:
 
 ```sh
-yian auth anthropic
+yian connection add anthropic
 ```
 
 ## Run a flow

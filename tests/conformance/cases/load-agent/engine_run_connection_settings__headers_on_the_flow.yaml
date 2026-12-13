@@ -10,7 +10,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: 'flow: llm_config.headers is not accepted: save them with the provider''s login by `yian auth`'
+      message: 'flow: llm_config.headers is not accepted: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`'
       frames:
       - label: flow.yaml
         range: [3, 41, 3, 71]

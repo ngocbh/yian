@@ -22,8 +22,8 @@ lookup sheet; [starters/](starters/) holds a flow that loads for each common sha
    `call`, `map` or `loop`. Prefer several small typed nodes to one large prompt.
 4. **Check.** `yian check` loads the flow, checks every type and reference, and runs nothing.
    Each error names its place, and most show the rewrite. Fix and repeat until it prints `ok`.
-5. **Run.** Agents need a provider and model: run `yian auth <provider>` once, or pass
-   `--provider` and `--model`. A flow with only `code` nodes and tool calls needs neither.
+5. **Run.** Agents need a provider and model: run `yian connection add <provider>` once, or
+   pass `--provider` and `--model`. A flow with only `code` nodes and tool calls needs neither.
 
 ```console
 $ yian check flow.yaml
@@ -320,8 +320,8 @@ See [Inboxes and waiting](https://yian.readthedocs.io/inboxes/).
 ### Secrets
 
 Never put a credential in a flow file or an input: the run log records both. Keep it in the
-environment: `yian auth` saves a provider login, an MCP server's config reads `${VAR}`, and a code
-node or host tool reads the variable itself. `api_key`, `headers`, `organization` and `project` in
+environment: `yian connection add` saves a provider login, an MCP server's config reads `${VAR}`, and
+a code node or host tool reads the variable itself. `api_key`, `headers`, `organization` and `project` in
 `llm_config:` are load errors, and so is `base_url` outside `provider: azure`.
 
 ## Before you hand the flow over

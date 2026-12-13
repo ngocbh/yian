@@ -1,0 +1,16 @@
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "work", "provider_defaults": {"openrouter": "work"}, "connections": {
+      "work": {"provider": "openrouter", "method": "api_key", "model": "m",
+               "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://openrouter.ai/api/v1",
+               "credentials": {"api_key": "fake-key"}}}}
+args: [connection, check, work, --model, x, --auth-file, auth.json, --json]
+http:
+  - request: {method: GET, url: "https://openrouter.ai/api/v1/models", headers: {authorization: "Bearer fake-key"}}
+    response: {status: 200, json: {data: [{id: m}]}}
+  - request: {method: POST, url: "https://openrouter.ai/api/v1/chat/completions"}
+    response: {status: 401, json: {error: {message: no, code: 401}}}
+expect:
+  exit: 1
+  json: {format: yian.cli.v1, error: {code: connection.failed}}

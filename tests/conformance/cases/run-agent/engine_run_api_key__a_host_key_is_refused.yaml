@@ -14,6 +14,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: 'llm_config.api_key is not accepted: save the key with `yian auth`, or set the provider''s key variable (such as OPENAI_API_KEY) in the run''s environment'
+    message: 'llm_config.api_key is not accepted: save the key with `yian connection add NAME`, or set the provider''s key variable (such as OPENAI_API_KEY) in the run''s environment'
   trace: []
   events: []

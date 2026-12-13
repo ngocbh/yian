@@ -409,7 +409,7 @@ test.each([
     "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or `connections`; " +
       "if its login is gone, start a new run",
   );
-  expect(result.output).not.toContain("yian auth");
+  expect(result.output).not.toContain("yian connection");
   expect(result.output).not.toContain(own);
   expect(readFileSync(log)).toEqual(before);
 
@@ -429,8 +429,7 @@ test("resume refuses a login saved since for another account", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("yian auth openai");
-  expect(result.output).toContain("start a new run");
+  expect(result.output).toContain("The saved openai connection this run uses changed; start a new run");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -480,7 +479,8 @@ test("a run on a version 1 store prints how to sign in again, and uses no key of
   expect(result.code, result.output).toBe(1);
   expect(result.output).toContain(
     `Credential storage at ${auth} holds version 1 logins, which this yian can't read; remove it with ` +
-      `\`yian auth --remove --auth-file ${auth}\` and sign in again with \`yian auth <provider>\``,
+      `\`yian connection remove --all --auth-file ${auth}\` and sign in again with ` +
+      `\`yian connection add NAME --auth-file ${auth}\``,
   );
   expect([reached, existsSync(log), readFileSync(auth, "utf8")]).toEqual([[], false, text]);
 });
@@ -540,8 +540,7 @@ test("resume of a login saved again with other settings fails", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("yian auth openai");
-  expect(result.output).toContain("start a new run");
+  expect(result.output).toContain("The saved openai connection this run uses changed; start a new run");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -585,7 +584,7 @@ test("resume checks saved login of non openai provider", async () => {
   result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("yian auth xai");
+  expect(result.output).toContain("The saved xai connection this run uses changed; start a new run");
   expect(readFileSync(log)).toEqual(before);
 
   await new ConnectionStore(null, { env }).remove("xai");

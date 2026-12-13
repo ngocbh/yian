@@ -578,7 +578,9 @@ describe("forward", () => {
   });
 
   test("a credential resolution AuthError is provider.auth", async () => {
-    const message = "Subscription credentials expired; sign in again. Run 'yian auth openai' and start a new run";
+    const message =
+      "Subscription credentials expired; sign in again. Run `yian connection add openai --provider openai " +
+      "--method subscription` and start a new run";
     const failure = failureOf(
       await evaluate(agent(), () => {
         throw new AuthError(message);

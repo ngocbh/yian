@@ -71,7 +71,7 @@ test("a saved model serves an authored provider", () => {
 test("the default model never serves another provider", () => {
   expect(rangeError(() => resolve({ provider: "openai" }))).toBe(
     "Agent 'review/chat' has no model for provider 'openai'; set " +
-      "llm_config.provider/model, pass --provider/--model, or run 'yian auth openai'",
+      "llm_config.provider/model, pass --provider/--model, or run `yian connection add openai`",
   );
 });
 

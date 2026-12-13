@@ -196,21 +196,19 @@ export function missingModelMessage(
     agent = null;
   }
   let subject: string;
-  let login: string;
   if (provider === null || provider === undefined) {
     subject = agent ? `${agent} has no provider or model` : "No model is set";
     // A default was chosen, so its fix is the one to show.
     if (defaultError !== null) return agent ? `${subject}; ${defaultError}` : defaultError;
-    login = "<provider>";
   } else {
     const quoted = typeof provider === "string" ? reprText(provider) : valueRepr(provider);
     subject = agent ? `${agent} has no model for provider ${quoted}` : `No model is set for provider ${quoted}`;
-    login = typeof provider === "string" ? provider : valueRepr(provider);
   }
-  let message = `${subject}; set llm_config.provider/model, pass --provider/--model, or run 'yian auth ${login}'`;
+  const login = isProvider(provider) ? provider : "<provider>";
+  let message = `${subject}; set llm_config.provider/model, pass --provider/--model, or run \`yian connection add ${login}\``;
   if (strayModel) {
     message +=
-      "; YIAN_DEFAULT_MODEL is set but names no provider; set YIAN_DEFAULT_PROVIDER or run 'yian auth <provider>'";
+      "; YIAN_DEFAULT_MODEL is set but names no provider; set YIAN_DEFAULT_PROVIDER or run `yian connection add <provider>`";
   }
   return message;
 }
@@ -543,7 +541,7 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
       const { connection } = resolveRequested(view, { provider: each })!;
       if (!(connection instanceof SavedConnection) || connection.provider !== each) {
         throw new YianRangeError(
-          `The saved ${each} connection '${name}' can't be used; run 'yian auth ${each}' again`,
+          `The saved ${each} connection '${name}' can't be used; run \`yian connection add ${name} --provider ${each}\` again`,
         );
       }
       models[each] = connection.model;
@@ -594,7 +592,7 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
 function defaultProvider(view: ConnectionView, env: Env): string | null {
   const name = view.overallDefault();
   if (name === null) return null;
-  // `yian auth NAME --default` changes the store's, which the variable outranks.
+  // `yian connection default` changes the store's, which the variable outranks.
   const variable = Boolean(env("YIAN_DEFAULT_CONNECTION"));
   const named = variable ? `YIAN_DEFAULT_CONNECTION='${name}'` : `The default connection '${name}'`;
   let connection: NamedConnection | null;
@@ -607,8 +605,8 @@ function defaultProvider(view: ConnectionView, env: Env): string | null {
   }
   if (connection === null) {
     const fix = variable
-      ? "set it to a login 'yian auth' lists, or unset it"
-      : "choose another with 'yian auth <name> --default'";
+      ? "set it to a connection `yian connection list` lists, or unset it"
+      : "choose another with `yian connection default <name>`";
     throw new YianRangeError(`${named} is missing, or this yian can't use it; ${fix}`);
   }
   const { provider } = connection;
@@ -616,7 +614,7 @@ function defaultProvider(view: ConnectionView, env: Env): string | null {
   if (own !== name) {
     const fix = variable
       ? "set it to a provider's default, or unset it"
-      : "make one connection both with 'yian auth <name> --default'";
+      : "make one connection both with `yian connection default <name>`";
     throw new YianRangeError(
       `${named} isn't the default of its provider ${provider}${own === null ? "" : `, '${own}'`}; ${fix}`,
     );
@@ -1051,8 +1049,8 @@ export async function connectionCredentials(
       new AuthError(
         // `validateConnection` requires a saved connection's path.
         store !== false && sameStoreFile(store.path, checked.store_path!)
-          ? `The saved ${provider} connection this run uses ${missing ? "is gone" : "changed"}; ` +
-            `run 'yian auth ${provider}' and start a new run`
+          ? `The saved ${provider} connection this run uses ` +
+            (missing ? `is gone; run \`yian connection add ${provider}\` and start a new run` : "changed; start a new run")
           : "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or " +
             "`connections`; if its login is gone, start a new run",
         { cause },
@@ -1062,7 +1060,7 @@ export async function connectionCredentials(
     try {
       // `validateConnection` requires a saved connection's id.
       stored = await store.credentials(checked.credential_id!, {
-        // `yian auth` saves a provider's connection under its name.
+        // The record holds no name: only one named after its provider can be told replaced from gone.
         name: provider,
         // Without `signal`: a request cut short may have replaced the saved token with one never seen.
         refresh:
@@ -1076,10 +1074,14 @@ export async function connectionCredentials(
       if (error instanceof ConnectionFault) throw changed(error.code === "provider.connection_missing", error);
       // A storage error names the file and its fix; logging in again would read the same file.
       if (error instanceof AuthError && !(error instanceof StorageError)) {
-        throw new AuthError(`${error.message}. Run 'yian auth ${provider}' and start a new run`, {
-          cause: error,
-          status: error.status ?? undefined,
-        });
+        // Only a subscription's refresh fails so. Its connection may have been renamed since the run started.
+        const name = store.getById(checked.credential_id!)?.name;
+        if (name === undefined) throw changed(true, error);
+        throw new AuthError(
+          `${error.message}. Run \`yian connection add ${name} --provider ${provider} --method subscription\` ` +
+            "and start a new run",
+          { cause: error, status: error.status ?? undefined },
+        );
       }
       throw error;
     }
@@ -1097,12 +1099,15 @@ export async function connectionCredentials(
   if (provider !== "openai") throw new YianRangeError(`An environment connection for ${provider} is read by its client`);
   if (checked.source === "missing") {
     throw new AuthError(
-      "No OpenAI connection was selected; run 'yian auth openai' or set OPENAI_API_KEY before starting a new run",
+      "No OpenAI connection was selected; run `yian connection add openai` or set OPENAI_API_KEY before starting a " +
+        "new run",
     );
   }
   const key = env("OPENAI_API_KEY");
   if (!key) {
-    throw new AuthError("This run needs its OpenAI API key in OPENAI_API_KEY; use 'yian auth openai' for a new run");
+    throw new AuthError(
+      "This run needs its OpenAI API key in OPENAI_API_KEY; for a new run, `yian connection add openai` saves one",
+    );
   }
   if (checked.source === "environment" && keyIdentity(key) !== checked.credential_id) {
     throw new AuthError("The OpenAI environment API key changed since this run started; start a new run");

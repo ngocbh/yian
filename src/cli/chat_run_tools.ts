@@ -28,6 +28,7 @@ import {
   type ChildFlowTarget,
   type ChildStatus,
   cutStatusText,
+  notStarted,
   shownStatus,
 } from "../child_flows.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
@@ -43,10 +44,10 @@ import { isSystemError } from "../platform.ts";
 import { type ConsoleHook, skillGrants, staticNodes } from "../run.ts";
 import type { Skill } from "../skills/catalog.ts";
 import type { ToolContext } from "../tools/context.ts";
-import { ReportedToolError } from "../tools/errors.ts";
+import { modelText, ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
-import { grantText, visibleToolName } from "../tools/grants.ts";
-import type { ToolEntry } from "../tools/registry.ts";
+import { grantName, grantText, type ToolGrant, visibleToolName } from "../tools/grants.ts";
+import { type ToolEntry, toolGroups } from "../tools/registry.ts";
 import {
   type ChatToolHost,
   chatFileTools,
@@ -60,7 +61,9 @@ import {
 } from "./chat_tools.ts";
 import { type AuthoredGrant, AUTHOR_TOOLS, loadAuthorFlow, loadReviewFlow, REVIEW_TOOLS } from "./authoring.ts";
 import { loadConfinedText } from "./confined_load.ts";
+import { fit } from "./cells.ts";
 import { unifiedDiff } from "./diff.ts";
+import { MCP_SET, type NewServers } from "./mcp_config.ts";
 import {
   bindMemories,
   type CliMemory,
@@ -74,6 +77,7 @@ import {
   withoutLocations,
 } from "./memory_bind.ts";
 import { loadReportFlow } from "./report_issue.ts";
+import { sanitize } from "./sanitize.ts";
 import { ensureProviderKeys } from "./startup.ts";
 import { CommandEnv } from "./utils.ts";
 
@@ -122,7 +126,7 @@ export interface ChatRunToolsOptions {
 export type ChatRunsOptions = ChatRunsSettings & ChildFlowsModels;
 
 /** What the chat's child runs need beside their connections. */
-interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memories" | "preflight" | "onConsole"> {
+interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memories" | "preflight" | "onConsole" | "tools"> {
   /** The folder the chat's flows are confined to: their CODE files must resolve inside it. */
   root: string;
   /** The home folder whose `~/.yian/memory` holds the children's default memories. */
@@ -134,6 +138,8 @@ interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memori
    * the chat's terminal; `null` (the default) leaves it on the console.
    */
   consoleFile?: string | null;
+  /** The chat's MCP servers, which each pass of a child gets new in the tool set `mcp`; none when absent. */
+  servers?: NewServers;
 }
 
 /**
@@ -158,11 +164,13 @@ function consoleTo(file: string): ConsoleHook {
  * and its model, which never hold one.
  */
 export class ChatRuns extends ChildFlows {
+  /** The names of the MCP servers a child may reach. */
+  readonly servers: readonly string[];
   readonly #home: string;
   readonly #env: Env;
   readonly #store: ConnectionStore | false | undefined;
 
-  constructor({ root, home, embed, consoleFile = null, ...options }: ChatRunsOptions) {
+  constructor({ root, home, embed, consoleFile = null, servers = () => ({}), ...options }: ChatRunsOptions) {
     const { env } = options;
     const store = givenConnections(options, env);
     super({
@@ -197,7 +205,9 @@ export class ChatRuns extends ChildFlows {
         },
       },
       onConsole: consoleFile === null ? null : consoleTo(consoleFile),
+      tools: () => ({ [MCP_SET]: toolGroups(servers()) }),
     });
+    this.servers = Object.keys(servers());
     this.#home = home;
     this.#env = env;
     this.#store = store;
@@ -246,13 +256,14 @@ function startTitle(file: string, draft: boolean, requester: string | null): str
 }
 
 /**
- * The resolved path of each CODE reference file of `flow` and the flows it uses, sorted: each
- * resolved in its flow's folder, as the CODE worker resolves it. The files those import aren't
- * among them.
+ * The resolved path of each file `flow` and the flows it uses run code from, sorted: a CODE
+ * reference's, resolved in its flow's folder as the CODE worker resolves it, and a tool module's.
+ * The files those import aren't among them.
  */
 function codeFiles(flow: ComposedFlow): string[] {
   const files = new Set<string>();
   for (const [, node] of staticNodes(flow)) {
+    for (const { path } of node.toolModules()) files.add(path);
     // Read kind-blind, as the run boundary reads a grant: only a CODE node has these fields.
     const code = node as { mode?: unknown; code?: unknown; baseDir?: unknown };
     if (node.kind !== "code" || code.mode !== "reference" || typeof code.code !== "string") continue;
@@ -264,8 +275,9 @@ function codeFiles(flow: ComposedFlow): string[] {
 
 /**
  * The sha256 of everything that runs when `flow` starts: its flow files (`text`, the root's, and
- * each file it was loaded from), the bytes of each of its CODE reference `files` (or why one
- * can't be read), and `can`, what the approval card says it can do.
+ * each file it was loaded from), the bytes of each of its code `files` (or why one can't be read),
+ * and `can`, what the approval card says it can do. A name the card cuts is in the flow files, or
+ * the path of a code file, in full.
  */
 function startDigest(flow: ComposedFlow, text: string, files: readonly string[], can: readonly string[]): string {
   const hash = createHash("sha256").update(text).update("\0");
@@ -286,38 +298,75 @@ function startDigest(flow: ComposedFlow, text: string, files: readonly string[],
   return hash.update(can.join("\n")).digest("hex");
 }
 
+/** The cells a name takes on the start card; one longer is cut there. */
+const NAME_CELLS = 80;
+
+/** `name` as the start card shows it: on one line, its invisible characters shown, then cut to `NAME_CELLS`. */
+function shownName(name: string): string {
+  return fit(sanitize(oneLine(name), { sequences: "show" }), NAME_CELLS);
+}
+
 /**
  * What the flow `flow` can do, over its own nodes and the flows it uses: the node kinds, the
- * tools its TOOL nodes call, the tools and skills its agents are granted, and whether it runs
- * code, with the files its CODE references import (`files`, as shown); one line each, for the
- * approval card.
+ * tools its TOOL nodes call, the tools its agents are granted, which of the chat's MCP `servers`
+ * they reach, the skills its agents are granted, and whether it runs code, with the `files` it runs
+ * it from (`codeFiles`, relative to the chat's folder); one line each, for the approval card, which
+ * shows each name as `shownName` does.
  */
-function capabilities(flow: ComposedFlow, files: readonly string[]): string[] {
+function capabilities(flow: ComposedFlow, files: readonly string[], servers: readonly string[]): string[] {
   const kinds = new Set<string>();
   const called = new Set<string>();
-  const granted = new Set<string>();
+  // Each grant in full, with its text on the card: a group's tools are cut one by one.
+  const granted = new Map<string, string>();
+  // The tools and tool groups the nodes name: a server by its key, or all of them by the set's.
+  const wanted = new Set<string>();
+  let modules = false;
   for (const [, node] of staticNodes(flow)) {
+    modules ||= node.toolModules().length > 0;
     // Every flow has its start and end; they do nothing to approve.
     if (node.kind !== "start" && node.kind !== "end") kinds.add(node.kind);
     const call = node.hostToolCall();
-    if (call !== null) called.add(visibleToolName(call.group, call.toolId));
-    for (const grant of node.grantedTools()) granted.add(grantText(grant));
+    if (call !== null) {
+      called.add(visibleToolName(call.group, call.toolId));
+      if (call.module === null) wanted.add(call.group ?? call.toolId);
+    }
+    for (const grant of node.grantedTools()) {
+      const shown: ToolGrant =
+        grant.kind === "name"
+          ? { ...grant, name: shownName(grant.name) }
+          : { ...grant, group: shownName(grant.group), tools: grant.tools.map(shownName) };
+      granted.set(grantText(grant), grantText(shown));
+      wanted.add(grantName(grant));
+    }
   }
   const skills = new Set<string>();
   for (const [, grant] of skillGrants(flow.compiled)) {
     for (const name of grant === "all" ? ["all the skills the run has"] : grant) skills.add(name);
   }
-  const listed = (names: ReadonlySet<string>) => Array.from(names).sort(compareCodeUnits).join(", ");
+  const listed = (names: Iterable<string>, text = shownName) => Array.from(names).sort(compareCodeUnits).map(text).join(", ");
   const lines = [`node kinds: ${listed(kinds) || "none"}`];
   if (called.size > 0) lines.push(`tools it calls: ${listed(called)}`);
-  if (granted.size > 0) lines.push(`tools its agents may call: ${listed(granted)}`);
+  if (granted.size > 0) lines.push(`tools its agents may call: ${listed(granted.keys(), (name) => granted.get(name)!)}`);
+  const reached = servers.filter((name) => wanted.has(name) || wanted.has(MCP_SET));
+  if (reached.length > 0) {
+    lines.push(`MCP servers it can reach: ${listed(reached)} (their calls aren't approved one by one)`);
+  }
   if (skills.size > 0) lines.push(`skills its agents get: ${listed(skills)}`);
-  if (kinds.has("code")) {
-    const named = files.length > 0 ? `; files: ${files.join(", ")}` : "";
-    lines.push(`runs code on this machine (CODE nodes${named})`);
+  const code = [...(kinds.has("code") ? ["CODE nodes"] : []), ...(modules ? ["tool modules"] : [])];
+  if (code.length > 0) {
+    const named = files.length > 0 ? `; files: ${files.map(shownName).join(", ")}` : "";
+    lines.push(`runs code on this machine (${code.join(" and ")}${named})`);
     lines.push("an approval for this chat doesn't cover changes to the files the code imports");
   }
   return lines;
+}
+
+/**
+ * `text`, a line of the card, kept to one line: each control character in it, or other that ends a
+ * line, as its code point (`\u{a}`). A flow's names can hold one, and could forge a line otherwise.
+ */
+function oneLine(text: string): string {
+  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, (char) => `\\u{${char.charCodeAt(0).toString(16)}}`);
 }
 
 /**
@@ -375,28 +424,30 @@ function chatStart(
       try {
         memories = runs.defaultMemories(flow, project);
       } catch (error) {
-        if (error instanceof Error) return error.message;
+        if (error instanceof Error) return modelText(error);
         throw error;
       }
-      const can = capabilities(flow, files.map((each) => slashed(relative(root, each))));
+      const can = capabilities(flow, files.map((each) => slashed(relative(root, each))), runs.servers);
       // The user sees when a flow (a draft, say) would use a memory another flow made. Which one it
       // binds is part of what is approved; whether it exists yet isn't.
       const named = memories.map(({ input, identity }) => `${input} → ${identity}`);
-      const marked = memories.map(({ exists }, i) => `${named[i]} (${exists ? "existing" : "new"})`);
+      const marked = memories.map(
+        ({ input, identity, exists }) => `${shownName(input)} → ${shownName(identity)} (${exists ? "existing" : "new"})`,
+      );
       const memoryLine = (list: readonly string[]) => (list.length === 0 ? [] : [`memories: ${list.join(", ")}`]);
       const digest = startDigest(flow, text, files, [...can, ...memoryLine(named)]);
       if (approved.get(real) === digest) return null;
       // A draft is on no disk for the user to read, so the card shows all of it.
       const answer = await host.approve({
-        title: startTitle(file, draft, requester),
+        title: startTitle(shownName(file), draft, requester),
         body: [
-          `Starts ${draft ? "the draft " : ""}${file} in the background.`,
+          `Starts ${draft ? "the draft " : ""}${shownName(file)} in the background.`,
           `inputs: ${cutStatusText(JSON.stringify(inputs))}`,
           ...can,
           ...memoryLine(marked),
-        ].join("\n"),
+        ].map(oneLine).join("\n"),
         diff: draft
-          ? unifiedDiff("", text, { oldLabel: "/dev/null", newLabel: `${file} (draft)` })
+          ? unifiedDiff("", text, { oldLabel: "/dev/null", newLabel: oneLine(`${file} (draft)`) })
           : null,
         choices: START_CHOICES,
         signal,
@@ -491,8 +542,7 @@ export function chatRunTools(
         const flow = await load();
         ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, tools, skills: options.skills }));
       } catch (error) {
-        if (error instanceof Error) return `not started: ${error.message}`;
-        throw error;
+        return notStarted(error, name);
       }
       // A failure here leaves the child's runs to the chat's end, which cancels them too. A run with
       // no group of its own starts none.
@@ -578,8 +628,7 @@ export function chatRunTools(
           const tools = { file_issue: options.fileIssue };
           ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, tools }));
         } catch (error) {
-          if (error instanceof Error) return `not started: ${error.message}`;
-          throw error;
+          return notStarted(error, "report_issue");
         }
         return show(id);
       },

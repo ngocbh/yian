@@ -65,7 +65,7 @@ import { pending, ToolContext } from "../src/tools/context.ts";
 import { ReportedToolError } from "../src/tools/errors.ts";
 import type { BeforeToolCall, GatedCall, GateDecision } from "../src/tools/gate.ts";
 import { type FunctionTool, tool } from "../src/tools/function_tools.ts";
-import { mcpServer } from "../src/tools/mcp.ts";
+import { mcpServer, type McpServerOptions } from "../src/tools/mcp.ts";
 import { registerTool, TOOL_REGISTRY, toolGroups } from "../src/tools/registry.ts";
 import { BackgroundDetached, isBackgroundCancelled } from "../src/tools/background.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
@@ -88,7 +88,7 @@ import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
 import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
-import { namedOptions } from "./helpers/mcp_helpers.ts";
+import { namedOptions, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
 
@@ -2882,6 +2882,20 @@ describe("interrupt", () => {
       const bare = withAppendHook(full, () => call(tools, "interrupt", args, `${CHAT}/reply/4/0`));
       await expect(bare).rejects.toThrow("disk full");
       expect(pendingCalls(holding.log)).toHaveLength(1);
+      // What only the host may read of a fault is warned, not told to the model.
+      const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+      const down = (_: unknown, record: unknown) => {
+        if (record instanceof InterruptedRecord) throw store;
+      };
+      await call(tools, "message", { run: "r1", inbox: "m", text: "again" }, `${CHAT}/reply/5/0`);
+      const warnings: string[] = [];
+      const kept = await withWarnings(
+        (text) => void warnings.push(text),
+        () => withAppendHook(down, () => call(tools, "interrupt", args, `${CHAT}/reply/6/0`)),
+      );
+      expect(kept).toMatchObject({ note: expect.stringContaining("only the host can fix that"), taken_back: ["again"] });
+      expect(JSON.stringify(kept)).not.toContain("/secret");
+      expect(warnings).toEqual([`run r1 not interrupted: ${store.message}`]);
       expect((await call(tools, "interrupt", args, `${CHAT}/reply/5/0`))["interrupted"]).toBe(
         "interrupted (took back 0 messages; closed 1 question)",
       );
@@ -3871,6 +3885,19 @@ output: \${c.output}
       'not started: YIAN_MAX_VALUE_NESTING="abc" is not an integer; use an integer from 1 to 100, or unset it',
     );
     expect(asked).toEqual(["resolve greet"]);
+    // What only the host may read of the fault is warned, not told to the model.
+    const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+    const unread = (name: string) => {
+      if (name === "YIAN_MAX_VALUE_NESTING") throw store;
+      return NO_ENV(name);
+    };
+    const warnings: string[] = [];
+    const told = await withWarnings(
+      (text) => void warnings.push(text),
+      () => call(childFlows(chat(childRuns({ env: unread })), { start }), "start", { flow: "greet", inputs: { who: "a" } }),
+    );
+    expect<unknown>(told).toBe("not started: The host's saved connections can't be read; only the host can fix that");
+    expect(warnings).toEqual([`flow greet.yaml not started: ${store.message}`]);
   });
 
   test("a value nested past the limit is bad inputs, however deep", async () => {
@@ -5118,6 +5145,44 @@ describe("reports", () => {
         `flow echo not started: ${store.message}`,
       ]);
       expect(readFileSync(log, "utf8")).not.toContain("/secret");
+    },
+    TIMEOUT,
+  );
+
+  // Each row: a server that doesn't start, and what its error says that only the host may read.
+  test.each<[string, () => McpServerOptions, string]>([
+    [
+      "writes to its stderr as it exits",
+      () => {
+        const file = join(root, "stderr.txt");
+        writeFileSync(file, "FATAL: no key in /secret/key");
+        return stdioOptions("--stderr-file", file);
+      },
+      "/secret/key",
+    ],
+    ["has a command that isn't there", () => ({ command: "/secret/bin/server" }), "/secret/bin/server"],
+    ["is given a variable with a NUL", () => ({ ...stdioOptions(), env: { TOKEN_OF_THE_HOST: "ab\0c" } }), "TOKEN_OF_THE_HOST"],
+  ])(
+    "a child failed by a server that %s tells the model the server didn't start, and only its log says why",
+    async (_what, options, why) => {
+      const log = await boss();
+      const children = childRuns({ tools: () => ({ mcp: toolGroups({ broken: mcpServer(options()) }) }) });
+      const owner = reporting(children, log);
+      const tools = childFlows(owner);
+      const calls = await flow("id: f\nname: f\nnodes:\n  n: {kind: call, call: {broken: echo}, input: {text: x}}\noutput: ${n.output}\n");
+      const said = "MCP server 'broken' didn't start (McpConnectError)";
+
+      const { log: failed } = await owner.start(calls, {});
+      await until(() => reports(log).length > 0);
+      expect(reports(log)[0]!.text).toBe(`run r1 failed (node.execute at n): "${said}"`);
+      await owner.start(calls, {});
+      let waited = await call(tools, "wait", { run: "r2", seconds: 60 });
+      while (waited["status"] === "running") waited = await call(tools, "wait", { run: "r2", seconds: 60 });
+
+      expect(waited["failure"]).toEqual({ code: "node.execute", message: said, node: "n" });
+      expect(readFileSync(failed, "utf8")).toContain(why);
+      expect(JSON.stringify([waited, await call(tools, "status", { run: "r1" })])).not.toContain(why);
+      expect(readFileSync(log, "utf8")).not.toContain(why);
     },
     TIMEOUT,
   );

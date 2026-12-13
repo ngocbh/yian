@@ -2309,6 +2309,13 @@ export interface AdvanceOptions {
   background?: BackgroundRunOptions | null;
   /** @internal See `LlmConfigsCheck`; not called for a finished log. */
   checkLlmConfigs?: LlmConfigsCheck | null;
+  /**
+   * @internal Only make the checks of a run that moves, of its tools, skills and memories, though
+   * this one may have nothing to do. It appends nothing, though opening the log cuts off a torn last
+   * line, and opening a memory may settle a change that a crash cut short. Its result says `waiting`
+   * of any run that hasn't ended, a crashed one too.
+   */
+  checkOnly?: boolean;
 }
 
 /**
@@ -2406,7 +2413,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
   const env = options.env ?? processEnv;
   return withEnv(env, async () => {
     current();
-    const { log, context, completesCalls = false, signal = null, flow: hostFlow = null } = options;
+    const { log, context, completesCalls = false, signal = null, flow: hostFlow = null, checkOnly = false } = options;
     if (hostFlow !== null && !(hostFlow instanceof ComposedFlow)) {
       throw new YianTypeError("advance's flow must be a ComposedFlow or null");
     }
@@ -2483,7 +2490,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       const still = () =>
         !forced && state.ready.length === 0 && wakeableNodes(state.waits).length === 0 && dueTimeouts(state.waits, scheduler.now()).size === 0;
       // Nothing can move: the run still waits, and nothing is appended.
-      if (loose.length === 0 && still()) return resultFromState(state, log, [], [], key);
+      if (!checkOnly && loose.length === 0 && still()) return resultFromState(state, log, [], [], key);
       // A hooked segment of a run not gated yet records that it is from now on.
       const resume = forced || (gate !== null && !state.gated);
       if (start.yianVersion !== VERSION) {
@@ -2534,6 +2541,10 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         { signal: signal ?? new AbortController().signal, hostTypes, drift: crashed },
       );
       memories = reopened.memories;
+      if (checkOnly) {
+        const input = copyValue(state.input) as Record<string, unknown>;
+        return new RunResult({ input, runId: opened.runId, log, status: "waiting" });
+      }
 
       // This segment's appends go through the live channel's wrapper.
       const live = options.live ?? null;

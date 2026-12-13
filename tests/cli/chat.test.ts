@@ -3,8 +3,9 @@
  * where an approval is asked) with a scripted model, in a temporary folder with its own home.
  */
 
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -29,6 +30,8 @@ import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
+import { McpSdkMissingError } from "../../src/tools/mcp.ts";
+import { TOOL_REGISTRY, toolGroups } from "../../src/tools/registry.ts";
 import { NodeStepRecord, PoolCommitRecord, readRunLog } from "../../src/runtime/log.ts";
 import { toHost } from "../../src/typesys/values.ts";
 import {
@@ -41,6 +44,7 @@ import {
   textReply,
   withFetch,
 } from "../helpers/run_state_fixtures.ts";
+import { childAlive, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { CTRL_C, ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
@@ -309,6 +313,183 @@ test(
   },
   TIMEOUT,
 );
+
+describe("the MCP servers of ~/.yian/mcp.json", () => {
+  let pid: string;
+
+  beforeEach(() => {
+    pid = join(tmp, "pid");
+    mkdirSync(join(home, ".yian"), { mode: 0o700 });
+  });
+
+  afterEach(() => killMarkers([pid]));
+
+  afterAll(() => expect(strayProcesses()).toEqual([]));
+
+  /** Write `text` as the user's MCP config; return its path. */
+  const userConfig = (text: string): string => {
+    const path = join(home, ".yian", "mcp.json");
+    writeFileSync(path, text, { mode: 0o600 });
+    return path;
+  };
+
+  /** A config entry for the fake server, which lists `echo` alone and writes its pid. */
+  const fake = () => stdioOptions("--only", "echo", "--marker", pid);
+
+  /** The MCP tools `request` offers: each server here is called `fake`. */
+  const mcpTools = (request: Request) => request.tools.map((each) => each.name).filter((name) => name.startsWith("fake_"));
+
+  test(
+    "are the assistant's in each turn, and nothing asks before their calls",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { fake: fake(), off: { disabled: true } } }));
+      const { io, stdin, stdout, stderr } = chatIo();
+      stdin.write("echo\nagain\n/exit\n");
+      const script = [
+        callReply(["fake_echo", { text: "one" }, "c1"]),
+        textReply("first"),
+        callReply(["fake_echo", { text: "two" }, "c2"]),
+        textReply("second"),
+      ];
+      const model = new AnsweringModel((_, count) => script[count - 1]!);
+
+      expect((await runChat(io, model)).code).toBe(0);
+
+      expect(stdout()).toBe("first\nsecond\n");
+      expect(model.requests.map(mcpTools)).toEqual(Array(4).fill(["fake_echo"]));
+      expect(toolResults(model.requests.at(-1)!)).toEqual(expect.arrayContaining(["two"]));
+      expect(stderr()).not.toContain("Approve");
+      expect(stderr()).not.toContain("warning:");
+      for (const each of pids(pid)) expect(await waitFor(() => !childAlive(each), 5_000)).toBe(true);
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
+    "reach the flows it starts, whose card names those the flow can reach",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { fake: fake(), idle: { command: join(tmp, "missing") } } }));
+      const call = "echoed: {kind: call, call: {fake: echo}, input: {text: from a flow}}";
+      writeFileSync(join(root, "say.yaml"), `id: say\nname: say\nnodes:\n  ${call}\noutput: \${echoed.output}\n`);
+      const { io, stdin, stdout, screen } = chatIo({ tty: true });
+      const script = [
+        callReply(["flows_start", { flow: "say.yaml", inputs: {} }, "c1"]),
+        callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"]),
+        textReply("done"),
+      ];
+      const model = new AnsweringModel((_, count) => script[count - 1] ?? textReply("noted"));
+      const chatting = runChat(io, model);
+      await until(() => screen().includes("You:"));
+      stdin.write(`run say${ENTER}`);
+      await until(() => screen().includes("MCP servers it can reach: fake ("));
+      stdin.write(ENTER);
+      await until(() => stdout().includes("done"));
+      stdin.write(`/exit${ENTER}`);
+
+      expect((await chatting).code).toBe(0);
+      expect(JSON.parse(toolResults(model.requests[2]!).at(-1)!)).toMatchObject({ status: "succeeded", output: "from a flow" });
+      for (const each of pids(pid)) expect(await waitFor(() => !childAlive(each), 5_000)).toBe(true);
+    },
+    2 * TIMEOUT,
+  );
+
+  test.each([
+    ["isn't JSON", () => "{", 0o600, "not valid JSON"],
+    ["names a server yian reserves the name of", () => JSON.stringify({ mcpServers: { ask: fake() } }), 0o600, "server 'ask': the name is reserved"],
+    // Its commands run as the user.
+    ["can be changed by others", () => JSON.stringify({ mcpServers: { fake: fake() } }), 0o620, "can be changed by other users"],
+  ])(
+    "are left out with a warning when the file %s, and the chat goes on",
+    async (_, text, mode, problem) => {
+      // Windows has no such bits to check.
+      if (mode !== 0o600 && process.platform === "win32") return;
+      const path = userConfig(text());
+      chmodSync(path, mode);
+      const { io, stdin, stdout, stderr } = chatIo();
+      stdin.write("hi\n/exit\n");
+      const model = new AnsweringModel(() => textReply("hello"));
+
+      expect((await runChat(io, model)).code).toBe(0);
+
+      expect(stdout()).toBe("hello\n");
+      const warned = stderr().split("\n").filter((each) => each.startsWith("warning: "));
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toStartWith(`warning: ${path}: `);
+      expect(warned[0]).toContain(problem);
+      expect(warned[0]).toEndWith("; the chat goes on without your MCP servers");
+      expect(mcpTools(model.requests[0]!)).toEqual([]);
+      expect(pids(pid)).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "are left out with one warning when the MCP SDK isn't installed, from the flows it starts too",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { fake: fake() } }));
+      const agent = "a: {kind: agent, prompt: go, tools: [mcp]}";
+      writeFileSync(join(root, "go.yaml"), `id: go\nname: go\nnodes:\n  ${agent}\noutput: \${a.output}\n`);
+      const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true });
+      const script = [
+        textReply("hello"),
+        callReply(["flows_start", { flow: "go.yaml", inputs: {} }, "c1"]),
+        callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"]),
+        textReply("done"),
+      ];
+      // The flow's agent has no tools: its set is empty.
+      const model = new AnsweringModel((request) =>
+        request.tools.length === 0 ? textReply("from the flow") : (script.shift() ?? textReply("noted")),
+      );
+      const missing = new McpSdkMissingError("MCP servers need the MCP SDK; install it");
+      const chatting = runChat(io, model, undefined, { deps: { checkMcpSdk: () => Promise.reject(missing) } });
+      await until(() => screen().includes("You:"));
+      stdin.write(`hi${ENTER}`);
+      await until(() => stdout().includes("hello"));
+      stdin.write(`run go${ENTER}`);
+      await until(() => screen().includes("Run go.yaml"));
+      stdin.write(ENTER);
+      await until(() => stdout().includes("done"));
+      stdin.write(`/exit${ENTER}`);
+
+      expect((await chatting).code).toBe(0);
+      const warned = stderr().split("\n").filter((each) => each.includes("MCP SDK"));
+      expect(warned).toEqual([expect.stringContaining("warning: MCP servers need the MCP SDK; install it; the chat goes on without your MCP servers")]);
+      const read = model.requests.flatMap(toolResults);
+      expect(read.some((each) => each.includes('"status":"succeeded"') && each.includes('"output":"from the flow"'))).toBe(true);
+      expect(model.requests.map(mcpTools).flat()).toEqual([]);
+      expect(pids(pid)).toEqual([]);
+    },
+    2 * TIMEOUT,
+  );
+
+  test("a config with no server enabled needs no MCP SDK", async () => {
+    userConfig(JSON.stringify({ mcpServers: { fake: { ...fake(), disabled: true } } }));
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("/exit\n");
+    const missing = new McpSdkMissingError("MCP servers need the MCP SDK; install it");
+    const { code } = await runChat(io, new AnsweringModel(() => textReply("hello")), undefined, {
+      deps: { checkMcpSdk: () => Promise.reject(missing) },
+    });
+
+    expect(code).toBe(0);
+    expect(stderr()).not.toContain("warning:");
+  });
+
+  test("can't be passed while a registered tool is named `mcp`, a usage error", async () => {
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("/exit\n");
+    const own = tool({ name: "mcp", description: "Mine.", parameters: { type: "object" }, execute: () => "" });
+    TOOL_REGISTRY.set("mcp", own);
+    try {
+      await expect(runChat(io, new AnsweringModel(() => textReply("hello")))).rejects.toThrow(
+        new UsageError("the registered tool `mcp` has the name yian passes your MCP servers under; rename it"),
+      );
+    } finally {
+      TOOL_REGISTRY.delete("mcp");
+    }
+    expect(stderr()).toBe("");
+  });
+});
 
 test("yian chat --log in a missing folder is a usage error before the banner", async () => {
   const { io, stderr } = chatIo();
@@ -1314,7 +1495,7 @@ async function imageChat(images: number): Promise<string> {
   const parameters = { type: "object", properties: {} };
   const stub = (name: string) => tool({ name, description: name, parameters, execute: () => "" });
   const granted = ["list_flows", "read_flow", "check_flow", "write_flow", "read_docs", "report_issue", "author_flow", "review_flow"];
-  const tools = { ...Object.fromEntries(granted.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")] };
+  const tools = { ...Object.fromEntries(granted.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")], mcp: toolGroups({}) };
   const skill = new Skill({ name: "composing-agents", description: "Compose.", instructions: "." });
   const replies = Array.from({ length: images + 1 },(_, i) => textReply(`re: ${i + 1}`));
   replies.splice(1, 0, textReply("A drawing"));

@@ -28,9 +28,19 @@ import {
 } from "../llm_clients/connection.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../llm_clients/config.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
-import { homeDir, isSystemError, leavesRoot, realScheduler, removeEmptyDir, type Scheduler } from "../platform.ts";
+import {
+  homeDir,
+  isSystemError,
+  leavesRoot,
+  realScheduler,
+  removeEmptyDir,
+  type Scheduler,
+  statOrNull,
+} from "../platform.ts";
 import { pendingCalls, skillGrants } from "../run.ts";
 import { type Skill, SkillError } from "../skills/catalog.ts";
+import { checkMcpSdk, McpSdkMissingError } from "../tools/mcp.ts";
+import { toolGroups } from "../tools/registry.ts";
 import { DOCS, FLOWS } from "./bundled.ts";
 import { bundledSkill } from "./bundled_skill.ts";
 import { ChatRuns, type ChatRunsOptions, chatRunTools } from "./chat_run_tools.ts";
@@ -65,6 +75,15 @@ import {
   sessionSeed,
 } from "./chat_sessions.ts";
 import { type ChatCommandOutcome, inboxChat, type InboxChatHost, type InboxNews } from "./inbox_chat.ts";
+import {
+  checkMcpSetName,
+  configWarning,
+  loadMcpConfig,
+  MCP_SET,
+  McpConfigError,
+  type NewServers,
+  userMcpConfig,
+} from "./mcp_config.ts";
 import { type Colored, paint, printStyled, type Style } from "./render.ts";
 import { type FileIssueHost, fileIssueTool, hostFacts } from "./report_issue.ts";
 import { CHAT_FLOW_FILE, CHAT_FLOW_ID, CHAT_INBOX, CHAT_PERSON, CHAT_QUEUE, validateRunLogOptions } from "./run.ts";
@@ -123,6 +142,8 @@ export interface ChatDeps {
   auth?: AuthDeps;
   /** The models `/model` offers (`loginModels`), for a test that mustn't read logins or list. */
   modelChoices?: () => Promise<{ models: readonly ModelChoice[]; failed: readonly string[] }>;
+  /** Throws when the MCP SDK isn't installed (`checkMcpSdk`), for a test that has it. */
+  checkMcpSdk?: typeof checkMcpSdk;
 }
 
 /** The labels of the pickers of earlier chats and of models. */
@@ -667,6 +688,27 @@ class ModelPicker {
 }
 
 /**
+ * Return the servers of `~/.yian/mcp.json`, read once for the chat and its child runs, each warning
+ * printed on `io.stderr`; none with no such file. A bad one is a warning too, as is the MCP SDK
+ * missing (`checkSdk`): the chat goes on without them.
+ */
+async function chatServers(env: Env, io: CliIo, checkSdk: () => Promise<void>): Promise<NewServers> {
+  const user = userMcpConfig(env);
+  const warn = configWarning(io);
+  try {
+    if (statOrNull(user)?.isFile()) {
+      const servers = loadMcpConfig([user], env, { warn, userConfig: user });
+      if (Object.keys(servers()).length > 0) await checkSdk();
+      return servers;
+    }
+  } catch (error) {
+    if (!(error instanceof McpConfigError || error instanceof McpSdkMissingError)) throw error;
+    warn(`${error.message}; the chat goes on without your MCP servers`);
+  }
+  return () => ({});
+}
+
+/**
  * `yian chat`: chat with Yian, yian's assistant, in the folder `deps.root` (the current directory), with
  * `flowPath` in focus when given: its text and check as they were when the chat opened, fenced as
  * data, go to the assistant each turn (`read_flow` and `check_flow` give its current state), and a
@@ -682,8 +724,10 @@ class ModelPicker {
  * logs go in new run folders under
  * `~/.yian/runs` and whose CODE console output goes to a file beside the chat's log, `report_issue`
  * among them, its report filed through `file_issue` (`fileIssueTool`, on `deps.filing`), and
- * `author_flow` and `review_flow`, their runs given the bundled skill too; and the bundled
- * `composing-agents` skill (`bundledSkill`). When stdin, stdout and stderr are a terminal
+ * `author_flow` and `review_flow`, their runs given the bundled skill too; the bundled
+ * `composing-agents` skill (`bundledSkill`); and, as its child runs do, the MCP servers of
+ * `~/.yian/mcp.json` in the tool set `mcp`, new ones for each call, which no one approves call by
+ * call (`chatServers`). When stdin, stdout and stderr are a terminal
  * and `NO_COLOR` is unset (`richChat`), all of it is drawn through the chat's view (`ChatView`)
  * instead: a banner box naming the model, how it is reached, the folder and the focus; the reply
  * streamed as Markdown; tool calls, the runs' reports and approvals as cards; a spinner on
@@ -711,7 +755,7 @@ class ModelPicker {
  * while it ran.
  *
  * @throws {UsageError} As `validateRunLogOptions` does for `--log`; for both `options.resume` and
- *   `options.continue`.
+ *   `options.continue`; for a registered tool named `mcp`.
  */
 export async function chat(
   flowPath: string | undefined,
@@ -720,6 +764,7 @@ export async function chat(
   deps: ChatDeps = {},
 ): Promise<number> {
   validateRunLogOptions({ flow: CHAT_LABEL, inputValues: [], log: options.log });
+  checkMcpSetName();
   if (options.resume && options.continue) {
     throw new UsageError("--resume and --continue can't be used together");
   }
@@ -826,6 +871,7 @@ export async function chat(
     });
     return rootSkills;
   };
+  const servers = await chatServers(env, out, deps.checkMcpSdk ?? checkMcpSdk);
   const scheduler = deps.scheduler ?? realScheduler;
   const choices = deps.modelChoices ?? (() => loginModels(plainIo, deps.auth));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.
@@ -863,6 +909,7 @@ export async function chat(
       scheduler,
       skillsFor,
       consoleFile: consoleFileFor(fresh.path),
+      servers,
       ...deps.children,
     });
     // Told each report sent to the chat's log, which moves the run to read it, or held.
@@ -990,6 +1037,7 @@ export async function chat(
           inputs: sessionInputs,
           skills: new Map([[skill.name, skill]]),
           tools,
+          callTools: () => ({ [MCP_SET]: toolGroups(servers()) }),
           queue: CHAT_QUEUE,
           news: {
             subscribe: (heard) => {

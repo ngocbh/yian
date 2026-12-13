@@ -107,6 +107,7 @@ const ALLOWED: Record<string, string> = {
   "cli/terminal.ts: ESCAPE_CODE_TIMEOUT_MS": "how long a lone Escape waits for a key to make Alt+key with",
   "cli/chat.ts: LIST_TICK_MS": "how often the chat's run list is drawn again",
   "cli/chat.ts: VIEW_TICK_MS": "how often the chat's run view reads its run's log again",
+  "cli/chat_run_tools.ts: NAME_CELLS": "cells a name takes on the card that approves a start",
   "cli/chat_view.ts: SPIN_MS": "the chat's spinner frame interval",
   "cli/chat_view.ts: ARG_CHARS": "length of an argument value a chat's tool line shows",
   "cli/chat_view.ts: LABEL_CELLS": "width of the label column in the chat's banner",

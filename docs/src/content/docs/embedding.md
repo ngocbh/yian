@@ -1080,6 +1080,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     of; its end; or a send it read that neither the owner's model nor the model of the run it
     reports to made, nor a person through the owner (`people`), nor one of its own children
     reporting.
+  - A failed child's report and status give what a model may read of the failure: its `model_text`,
+    when it has one. The child's log holds its full `message`.
   - A report is the child's line, such as `run r1 waits for a message on inbox "messages"; heard
     from "Bob" on inbox "messages": "stop"; said "stopped"`. It names who made each send it heard:
     a message's author, else the send's `by` name, and both when they differ (`from "the user"

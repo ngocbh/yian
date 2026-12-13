@@ -790,7 +790,7 @@ export function isSetupError(error: unknown): error is Error {
 }
 
 /**
- * @internal Whether a static node of `flow` names a tool or tool group neither yian nor the registry
+ * Whether a static node of `flow` names a tool or tool group neither yian nor the registry
  * has, so one of an MCP server. A TOOL node calling a tool module's tool names none.
  */
 export function needsMcp(flow: ComposedFlow): boolean {
@@ -840,8 +840,8 @@ function offeredAlone(log: string): ReadonlySet<string> {
   return names;
 }
 
-/** The MCP servers `yian run` passes a run (`runServers`). */
-interface RunServers {
+/** The MCP servers `yian run` and its chats pass a run (`runServers`). */
+export interface RunServers {
   /**
    * Return the entries of the run's `tools` that hold the servers, new ones for one `runFlow` or
    * `advance`: the tool set `mcp`. One an agent of the resumed run was offered outside a set goes
@@ -850,6 +850,8 @@ interface RunServers {
   entries(): Record<string, ToolEntry>;
   /** Throw unless each server the flow names that the resumed run was started with is configured. */
   check(): void;
+  /** Whether there is any: the flow needs one (`needsMcp`) and the configs enable some. */
+  readonly any: boolean;
 }
 
 /**
@@ -861,7 +863,7 @@ interface RunServers {
  * @throws {UsageError} For a registered tool named `mcp`.
  * @throws {McpConfigError} For a bad config.
  */
-function runServers(
+export function runServers(
   flow: ComposedFlow,
   files: readonly string[],
   env: Env,
@@ -886,6 +888,7 @@ function runServers(
     check: () => {
       if (missing.length > 0) throw missingServers(missing);
     },
+    any: names.size > 0,
   };
 }
 

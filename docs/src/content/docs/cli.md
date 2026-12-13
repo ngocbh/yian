@@ -192,8 +192,8 @@ at the terminal. See [Inboxes and waiting](/inboxes/).
 On a terminal, `yian run FLOW` chats with a flow that has an `Inbox(str)` or `Inbox(Message)`
 input: each line you type goes to the inbox, and each node named `reply` prints its output. It
 chats when stdin and stderr are a terminal, the flow has one such input (or `--inbox NAME` picks
-one), it uses no MCP tool, and there is no `--json`. Otherwise a `take` on the inbox leaves the run
-waiting; from a script, use [`send` and `advance`](/embedding/#inbox-calls).
+one), and there is no `--json`. Otherwise a `take` on the inbox leaves the run waiting; from a
+script, use [`send` and `advance`](/embedding/#inbox-calls).
 
 ```sh
 yian run chat.yaml
@@ -218,6 +218,7 @@ chat, `yian run` exits once the run returns, and the calls still running end wit
 next resume treats them the same way.
 
 A chat that stops prints `continue with: yian run --resume LOG`; run it on a terminal to go on.
+When the run can't go on, say because one of its memories was moved, the command says why.
 
 ### Memory
 
@@ -257,8 +258,8 @@ has fails before it starts.
 When a flow names a tool that isn't built in, `yian run` reads MCP servers from
 `~/.yian/mcp.json`, when it exists, then from each `--mcp-config` file; a later entry with the same
 name replaces an earlier one. An agent grants every server with `tools: [mcp]`, or one by its name.
-A server starts when an agent or a TOOL node first uses it, and stops when the run ends. See
-[Agents](/agents/#mcp-servers) for the file format.
+A server starts when an agent or a TOOL node first uses it, and stops when the run ends or waits, as
+a chat does after each turn. See [Agents](/agents/#mcp-servers) for the file format.
 
 ### Output and progress
 
@@ -374,8 +375,14 @@ compaction keeps who said and did what.
 | `report_issue` | Reports a problem with yian (see [Reporting a problem](#reporting-a-problem)) |
 | `author_flow` | Builds or reworks a flow with you (see [Building and reviewing flows](#building-and-reviewing-flows)) |
 | `review_flow` | Reviews a flow for security, reliability, cost and clarity |
+| Your MCP servers' tools, `<server>_<tool>` | Every server enabled in `~/.yian/mcp.json`. Nothing asks you before each call |
 
 It also has the `composing-agents` skill, yian's guide to writing flows.
+
+`yian chat` reads `~/.yian/mcp.json` once, as it opens. If the file has an error, or the
+[package MCP needs](/agents/#mcp-servers) isn't installed, the chat prints a warning and goes on
+without your servers. A server named like one of the assistant's own tools is left out, with a note
+to the assistant.
 
 ### Approvals
 
@@ -383,6 +390,14 @@ A write shows its diff on a card, and a start shows the inputs and what the flow
 waits for you. "Approve this flow for this chat" lets it start again without asking until the flow
 or its code changes. Off a terminal nothing is approved. `report_issue`, `author_flow` and
 `review_flow` start without a card, but anything they write, run or file asks on its own.
+
+`yian chat` has no approval for each tool call: the assistant's MCP calls run without one. To narrow
+what a server offers, give its `mcp.json` entry a `"tools"` list, `{"allow": [...]}` or
+`{"deny": [...]}`; `"disabled": true` keeps it from every run.
+
+The flows the assistant starts get the same servers as the tool set `mcp`, and nothing asks before
+their calls either. So the start's card is where you control them: it names the MCP servers the flow
+can reach.
 
 ### Flows the assistant runs
 

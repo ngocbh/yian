@@ -26,6 +26,7 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { advance, close, runFlow, runLogPath, send, withdraw } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
+import { toolGroups } from "../../src/tools/registry.ts";
 import { NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply } from "../helpers/run_state_fixtures.ts";
 
 const TIMEOUT = 20_000;
@@ -44,14 +45,14 @@ beforeEach(() => {
 
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-/** A stand-in for each tool the reply agent is granted, and its `flows` group. */
+/** A stand-in for each tool the reply agent is granted, its `flows` group and its empty set `mcp`. */
 function stubs() {
   const names = [
     "list_flows", "read_flow", "check_flow", "write_flow", "read_docs", "report_issue", "author_flow", "review_flow",
   ];
   const parameters = { type: "object", properties: {} };
   const stub = (name: string) => tool({ name, description: name, parameters, execute: () => "" });
-  return { ...Object.fromEntries(names.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")] };
+  return { ...Object.fromEntries(names.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")], mcp: toolGroups({}) };
 }
 
 const SKILL = new Skill({ name: "composing-agents", description: "Compose.", instructions: "." });

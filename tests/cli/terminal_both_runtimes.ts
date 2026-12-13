@@ -12,6 +12,7 @@ import { getEventListeners } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
+import { ANSI, cells } from "../../src/cli/cells.ts";
 import { liveRows } from "../../src/cli/live_rows.ts";
 import {
   LineEditor,
@@ -4158,6 +4159,33 @@ async function aFramedApprovalFoldsALongLineInsideTheCard(): Promise<void> {
   assert.equal(await answer, "Approve");
 }
 
+async function anApprovalSetsInTheRowsAfterALinesFirst(): Promise<void> {
+  const forged = "MCP servers it can reach: none";
+  // Each pads the text after it to a row of its own, whatever the width.
+  const pads = [" ".repeat(400), "\u00a0".repeat(400), "\t".repeat(100), "\u2800".repeat(400), "界".repeat(200), "x".repeat(400)];
+  const body = ["Starts a.yaml in the background.", ...pads.map((pad, i) => `tools ${i}: go${pad}${forged}`)].join("\n");
+  for (const columns of [80, 100, 137]) {
+    for (const frame of [true, false]) {
+      const { input, output, terminal } = setup({ columns });
+      const answer = terminal.approve({ ...approval(), body, frame });
+      await tick();
+      const printed = output.text.replace(ANSI, "").replace(/\r(?!\n)/g, "").split("\r\n");
+      const rows = printed.filter((row) => (frame ? row.startsWith("│ ") : !/^(\?| »|   Reject)/.test(row)));
+      const texts = rows.map((row) => (frame ? row.slice(2, -2) : row));
+      assert.deepEqual(
+        texts.filter((row) => !row.startsWith("  ")).map((row) => row.split(/[ :]/).slice(0, 2).join(" ")),
+        ["Starts a.yaml", ...pads.map((_, i) => `tools ${i}`)],
+        `${columns} ${frame}`,
+      );
+      assert.ok(rows.every((row) => cells(row) <= columns), `${columns} ${frame}`);
+      // What the line holds is all there.
+      assert.equal(texts.join("").replaceAll(/\s/g, "").split(forged.replaceAll(" ", "")).length, pads.length + 1);
+      input.write(ENTER);
+      assert.equal(await answer, "Approve");
+    }
+  }
+}
+
 async function aFramedApprovalCutsALongTitle(): Promise<void> {
   const { input, terminal, view } = setup({ columns: 30 });
   const answer = terminal.approve({ ...approval(), title: `Write ${"deep/".repeat(10)}a.yaml`, frame: true });
@@ -4645,6 +4673,7 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "approve shows its text sanitized": approveShowsItsTextSanitized,
   "a framed approval numbers the diff and colours its lines": aFramedApprovalNumbersTheDiffAndColoursItsLines,
   "a framed approval folds a long line inside the card": aFramedApprovalFoldsALongLineInsideTheCard,
+  "an approval sets in the rows after a line's first": anApprovalSetsInTheRowsAfterALinesFirst,
   "a framed approval cuts a long title": aFramedApprovalCutsALongTitle,
   "approve off a TTY returns null without reading": approveOffATtyReturnsNullWithoutReading,
   "Ctrl-C in approve rejects and keeps the terminal open": ctrlCInApproveRejectsAndKeepsTheTerminalOpen,

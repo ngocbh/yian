@@ -2,8 +2,8 @@
  * Saved connections and signing in to them, `llm_config` checks, the default embedding model, the
  * provider list, and model listings.
  *
- * `connectionAdd`, `connectionList`, `connectionRemove`, `connectionDefault` and `connectionRename`
- * (`yian connection`) work on the store at `--auth-file`, `$YIAN_AUTH_FILE` or the default path, and so does `auth`, whose
+ * `connectionAdd`, `connectionList`, `connectionCheck`, `connectionRemove`, `connectionDefault` and
+ * `connectionRename` (`yian connection`) work on the store at `--auth-file`, `$YIAN_AUTH_FILE` or the default path, and so does `auth`, whose
  * logins are the connections named after their providers. Both sign in through `saveLogin`, which
  * checks a login in a temporary store before it is saved. With `--json` each prints one
  * `yian.cli.v1` document, and an OpenAI device sign-in JSON lines.
@@ -65,7 +65,8 @@ import {
 } from "../llm_clients/connection_settings.ts";
 import {
   checkedUrl,
-  type ConnectionSnapshot,
+  connectionRecord,
+  ConnectionSnapshot,
   connectionSnapshot,
   connectionView,
   embeddingModel,
@@ -99,6 +100,8 @@ const KINDS: Readonly<Record<string, string>> = { api_key: "api-key", subscripti
 const CANCELLED = "Authentication cancelled; the previous login is unchanged";
 /** What a stopped edit of the store prints: its wait for the store's lock ended, so it wrote nothing. */
 const EDIT_CANCELLED = "Cancelled; nothing was changed";
+/** What a stopped `connectionCheck` prints; a token it had begun to refresh is saved. */
+const CHECK_CANCELLED = "Check cancelled";
 const SETTINGS_NEED_API_KEY = "--organization, --project and --header apply to API-key authentication";
 /** The message for an unknown top-level `llm_config` key, which never names the key. */
 export const EXTRA_FIELD = `llm_config has an extra field; the fields are ${[...LLM_CONFIG_KEYS].sort(compareCodeUnits).join(", ")}`;
@@ -807,8 +810,8 @@ const WARNED = new Set<string>();
 /**
  * Send the model one short prompt and say why it failed, if it did.
  *
- * The model is built as a run builds it over `store`, which holds this login alone, so no other
- * saved login, default selection or environment credential takes part. The build and the call get
+ * The model is built as a run of this connection alone builds it, so no other saved login, default
+ * selection or environment credential takes part. The build and the call get
  * `YIAN_MODEL_CHECK_TIMEOUT_SECONDS` (30 by default) together on `deps.scheduler`.
  *
  * An Azure deployment goes where a run with no `api` sends it, by its name. When that is Chat
@@ -816,8 +819,8 @@ const WARNED = new Set<string>();
  * serve, the Responses API is asked too; if it answers, a line on stdout says to set
  * `api: responses`, else the Chat Completions error is the one reported.
  *
- * @param store The store that holds only the login to check.
- * @param name Its connection there.
+ * @param store The store that holds the login. A subscription's refreshed token is saved there.
+ * @param connection Its connection there, with the model to ask.
  * @param stop The command's stop.
  * @returns `null` when the model replied; otherwise the error's name and a short message without
  *   any credential the call sent.
@@ -825,15 +828,15 @@ const WARNED = new Set<string>();
  */
 export async function modelAnswers(
   store: ConnectionStore,
-  name: string,
+  connection: SavedConnection,
   io: CliIo,
   deps: AuthDeps,
   stop: AbortSignal,
 ): Promise<string | null> {
-  const { id, provider, model } = store.get(name)!;
+  const { id, provider, model } = connection;
   const secrets = store.secrets(id);
-  // The defaults the environment sets pick a run's model, not this check's.
-  const snapshot = connectionSnapshot({ store, env: () => undefined });
+  const connections = { [provider]: connectionRecord(connection, store.path) };
+  const snapshot = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections });
   const seconds = current().modelCheckTimeoutSeconds;
   const timedOut = new TimeoutError(`The model didn't reply within ${seconds} seconds`);
   let responsesOnly = false;
@@ -878,7 +881,8 @@ export async function modelAnswers(
     // is `timedOut`, reported below like any failure.
     if (stop.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
-    const folded = redactKeys(message, secrets).split(/\s+/).filter(Boolean).join(" ");
+    // Read again: the call may have refreshed a token.
+    const folded = redactKeys(message, [...secrets, ...store.secrets(id)]).split(/\s+/).filter(Boolean).join(" ");
     // Cut by code points, so no surrogate pair splits.
     const text = Array.from(folded).slice(0, 200).join("");
     return error instanceof Error ? `${error.name}: ${text}` : text;
@@ -1022,7 +1026,7 @@ async function checkAndSave(
   await unsaved.add(name, fields);
   try {
     if (models === null || !models.includes(fields.model)) {
-      const problem = await modelAnswers(unsaved, name, io, deps, signal);
+      const problem = await modelAnswers(unsaved, unsaved.require(name), io, deps, signal);
       if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
     }
     return await store.addFrom(unsaved, name, { makeDefault });
@@ -1767,6 +1771,60 @@ export async function connectionRename(command: ParsedArgs, io: CliIo, deps: Aut
     const showDefault = afterChange(store, io).read().default === to;
     const runs = runsNow(store, io, connectionCommands(o), connection, { renamed: true, showDefault });
     await io.stdout.write(forTerminal(runs, io.stdout));
+  });
+}
+
+/**
+ * Check that the saved connection NAME offers its saved model, or `--model`'s: its endpoint lists the
+ * model (`listConnectionModels`), or the model answers one short prompt, as a login `connectionAdd`
+ * saves must. Nothing is sent elsewhere, and only a subscription's refreshed token is saved. `--json`
+ * prints the listing too.
+ *
+ * @returns As `guarded` does, with `connection.failed` errors.
+ */
+export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
+  const o = command.options;
+  const json = o["json"] === true;
+  const name = command.args["name"] as string;
+  return guarded(io, deps, { json, code: "connection.failed", cancelled: CHECK_CANCELLED }, async ({ signal, ...ctx }) => {
+    const store = commandStore(o, { signal, ...ctx });
+    const connection = store.require(name);
+    const { id, provider, method } = connection;
+    const model = (o["model"] as string | undefined) ?? connection.model;
+    if (model === "") throw new AuthError("--model needs a model name");
+    let models: readonly string[] | null = null;
+    let listingError: string | null = null;
+    try {
+      models = await listConnectionModels(store, name, { ...deps, signal });
+    } catch (error) {
+      if (!(error instanceof AuthError) && !(error instanceof ModelListError)) throw error;
+      if (error instanceof AuthError) {
+        const ended = /; sign in again$/;
+        if (method !== "subscription" || !(error.status === 401 || ended.test(error.message))) throw error;
+        const command = connectionCommands(o).add(`${name} --provider ${provider} --method subscription`);
+        throw new AuthError(`${error.message.replace(ended, "")}; sign in again with ${command}`);
+      }
+      listingError = error.message;
+    }
+    const listed = models?.includes(model) === true;
+    // What it says on stdout goes to stderr beside a document.
+    const checkIo = json ? { ...io, stdout: io.stderr } : io;
+    const problem = listed ? null : await modelAnswers(store, { ...connection, model }, checkIo, deps, signal);
+    if (store.get(name)?.id !== id) {
+      throw new AuthError(`The connection '${name}' was renamed, replaced or removed while it was checked; try again`);
+    }
+    let said = `Connection ${name}: ${provider} lists no models`;
+    if (listingError !== null) said = `Connection ${name}: its models can't be listed (${listingError})`;
+    if (models !== null) {
+      const count = `${models.length} model${models.length === 1 ? "" : "s"}`;
+      said = `Connection ${name}: its endpoint lists ${count}, ${listed ? `${model} among them` : `but not ${model}`}`;
+    }
+    if (problem !== null) throw new AuthError(`${said}; ${model} didn't answer: ${problem}`);
+    if (json) {
+      const listing = { models: models === null ? null : [...models], listing_error: listingError };
+      return printJson({ connection: connectionDocument(connection), model, ...listing, answered: !listed }, io.stdout);
+    }
+    await io.stdout.write(forTerminal(`${said}${listed ? "" : `; ${model} answered a prompt`}\n`, io.stdout));
   });
 }
 

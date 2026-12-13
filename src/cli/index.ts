@@ -422,6 +422,23 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       return connectionList;
     },
   },
+  "connection check": {
+    spec: {
+      name: "connection check",
+      summary: "Check that a saved connection works: its endpoint lists its model, or the model answers a short prompt.",
+      positionals: [{ name: "name", help: "The connection to check." }],
+      hidesExtra: true,
+      options: [
+        { name: "model", type: "string", help: "Model to check. Default: the connection's." },
+        AUTH_FILE_OPTION,
+        JSON_OPTION,
+      ],
+    },
+    load: async () => {
+      const { connectionCheck } = await import("./connection.ts");
+      return connectionCheck;
+    },
+  },
   "connection remove": {
     spec: {
       name: "connection remove",
@@ -759,7 +776,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
 /** The groups by name, each with its one-line summary. */
 export const GROUPS: Readonly<Record<string, string>> = {
   config: "Check an llm_config layer, or set the default embedding model.",
-  connection: "Add, list, rename, choose the default among, or remove named provider logins.",
+  connection: "Add, list, check, rename, choose the default among, or remove named provider logins.",
   memory: "List the memories flows keep, and show or change one.",
   skills: "Check skill directories.",
 };

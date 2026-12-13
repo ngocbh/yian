@@ -1,0 +1,13 @@
+kind: cli
+files:
+  auth.json: |
+    {"version": 2, "default": "work", "provider_defaults": {"vllm": "work"}, "connections": {
+      "work": {"provider": "vllm", "method": "none", "model": "llama", "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+               "endpoint": "http://localhost:8000/v1", "credentials": null}}}
+env: {YIAN_AUTH_FILE: auth.json}
+args: [connection, rename, work, local]
+expect:
+  exit: 0
+  stdout: |
+    Renamed connection work to local; it keeps its id, so unfinished runs on it can go on
+    Default connection: local

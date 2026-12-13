@@ -13,6 +13,7 @@
     {"$ref": "#/$defs/auth_event"},
     {"$ref": "#/$defs/connection_document"},
     {"$ref": "#/$defs/connections_document"},
+    {"$ref": "#/$defs/connection_check_document"},
     {"$ref": "#/$defs/models_document"},
     {"$ref": "#/$defs/status_document"},
     {"$ref": "#/$defs/runs_document"}
@@ -410,6 +411,19 @@
           }
         },
         "overrides": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "connection_check_document": {
+      "description": "`yian connection check NAME --json`: the connection, the model checked, the models its endpoint lists, or null and why in listing_error (null too for a provider without a listing, such as azure), and whether the model answered a prompt: false when it is listed, so it wasn't asked. A check that fails is a connection.failed error.",
+      "type": "object",
+      "required": ["format", "connection", "model", "models", "listing_error", "answered"],
+      "properties": {
+        "format": {"$ref": "#/$defs/format"},
+        "connection": {"$ref": "#/$defs/connection"},
+        "model": {"type": "string"},
+        "models": {"type": ["array", "null"], "items": {"type": "string"}},
+        "listing_error": {"type": ["string", "null"]},
+        "answered": {"type": "boolean"}
       }
     },
     "auth_event": {

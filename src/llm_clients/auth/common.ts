@@ -5,7 +5,7 @@ import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
-import { isProvider, SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
+import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
 import {
   checkConnectionName,
   checkRequestedName,
@@ -286,21 +286,16 @@ export const CONNECTION_FAULT_CODES = Object.freeze([
 /** One of `CONNECTION_FAULT_CODES`. */
 export type ConnectionFaultCode = (typeof CONNECTION_FAULT_CODES)[number];
 
-/**
- * The message of a fault of `code` on the requested name `connection`, of `provider` when known: what
- * happened, and the two fixes.
- */
-function faultMessage(code: ConnectionFaultCode, connection: string, provider: string | null): string {
-  // Written as the object key a host would type.
-  const key = /^[a-z_$][a-z0-9_$]*$/.test(connection) ? connection : JSON.stringify(connection);
-  const rebind = `rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
-  if (code === "provider.connection_changed") {
-    return `connection '${connection}' this run uses changed since the run bound it; restore it, or ${rebind}`;
-  }
-  const restore = connection.startsWith("env:")
-    ? `set ${connection.slice("env:".length)} again`
-    : `add it back with \`yian connection add ${connection} --provider ${isProvider(provider) ? provider : "<provider>"}\``;
-  return `connection '${connection}' this run uses is gone; ${restore}, or ${rebind}`;
+/** The message of a fault of `code` on the name `connection` that a run bound: what happened, and what helps. */
+function faultMessage(code: ConnectionFaultCode, connection: string): string {
+  const what = code === "provider.connection_changed" ? "changed since the run bound it" : "is gone";
+  const variable = connection.startsWith("env:") ? connection.slice("env:".length) : null;
+  // A keyless server's variable is its endpoint.
+  const values = variable?.endsWith("_BASE_URL") ? "as it was" : "and its endpoint as they were";
+  const fix = variable !== null
+    ? `set ${variable} ${values}`
+    : "put back the login file that held it (a login added again is another connection)";
+  return `connection '${connection}' this run uses ${what}; ${fix}, or start a new run`;
 }
 
 /**
@@ -308,10 +303,10 @@ function faultMessage(code: ConnectionFaultCode, connection: string, provider: s
  * out.
  *
  * It is a host fault, not a failure: the run stays resumable, and goes on once the host restores
- * the connection, or rebinds the run's name for it to another one. `connection` is the name the
- * run requested it by; `provider` the faulted start's provider, when known; `recordedId` the id
- * the run bound, if any; `currentId` the id the name has now, if any. `message` defaults to one that
- * names the connection and both fixes; like any given, it never holds a path or a secret. Throws
+ * the connection. `connection` is the name the run requested it by; `provider` the faulted start's
+ * provider, when known; `recordedId` the id the run bound, if any; `currentId` the id the name has
+ * now, if any. `message` defaults to one for a name the run bound, which says what puts that connection
+ * back; like any given, it never holds a path or a secret. Throws
  * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
  * (`checkRequestedName`), so a value pasted by mistake never shows.
  */
@@ -336,7 +331,7 @@ export class ConnectionFault extends AuthError {
       throw new YianRangeError(`A connection fault's code is ${CONNECTION_FAULT_CODES.join(" or ")}`);
     }
     checkRequestedName(connection);
-    super(fields.message ?? faultMessage(code, connection, provider));
+    super(fields.message ?? faultMessage(code, connection));
     this.code = code;
     this.connection = connection;
     this.provider = provider;

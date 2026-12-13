@@ -241,15 +241,9 @@ function boundIn(vars: Record<string, string>): AgentConfig {
 }
 
 /** The fault of the connection requested as `name`, bound by the run, that is `code` now. */
-function boundFault(name: string, code: "changed" | "missing", fix: string): Failed {
-  const key = /^\w+$/.test(name) ? name : `"${name}"`;
-  return {
-    error: ConnectionFault,
-    code: `provider.connection_${code}`,
-    message:
-      `connection '${name}' this run uses ${code === "changed" ? "changed since the run bound it" : "is gone"}; ` +
-      `${fix}, or rebind it: advance({ rebind: { ${key}: "<connection>" } })`,
-  };
+function boundFault(name: string, how: "changed" | "missing"): Failed {
+  const code = `provider.connection_${how}` as const;
+  return { error: ConnectionFault, code, message: new ConnectionFault({ code, connection: name }).message };
 }
 
 /** The missing-key fault for `provider`'s key `variables`. */
@@ -428,14 +422,14 @@ const CASES: Case[] = [
     config: boundIn({ OPENAI_API_KEY: "test-old-key" }),
     env: { OPENAI_API_KEY: ENV_KEY },
     golden: "openai_responses/plain",
-    expect: boundFault("env:OPENAI_API_KEY", "changed", "restore it"),
+    expect: boundFault("env:OPENAI_API_KEY", "changed"),
   },
   {
     name: "openai environment key removed before the build",
     config: boundIn({ OPENAI_API_KEY: ENV_KEY }),
     env: {},
     golden: "openai_responses/plain",
-    expect: boundFault("env:OPENAI_API_KEY", "missing", "set OPENAI_API_KEY again"),
+    expect: boundFault("env:OPENAI_API_KEY", "missing"),
   },
   {
     // The key belongs to the endpoint it was set beside, so it goes neither there nor to the new one.
@@ -443,7 +437,7 @@ const CASES: Case[] = [
     config: boundIn({ OPENAI_API_KEY: ENV_KEY }),
     env: { OPENAI_API_KEY: ENV_KEY, OPENAI_BASE_URL: "https://other.example/v1" },
     golden: "openai_responses/plain",
-    expect: boundFault("env:OPENAI_API_KEY", "changed", "restore it"),
+    expect: boundFault("env:OPENAI_API_KEY", "changed"),
   },
   {
     name: "openai OPENAI_BASE_URL now plain http to another host",
@@ -458,7 +452,7 @@ const CASES: Case[] = [
     config: boundIn({ OPENAI_API_KEY: ENV_KEY }),
     env: { OPENAI_API_KEY: ENV_KEY, OPENAI_BASE_URL: `${OPENAI_API_ENDPOINT}/` },
     golden: "openai_responses/plain",
-    expect: boundFault("env:OPENAI_API_KEY", "changed", "restore it"),
+    expect: boundFault("env:OPENAI_API_KEY", "changed"),
   },
   {
     name: "openai environment key and base URL changed after the build, which keeps what it read",
@@ -477,7 +471,7 @@ const CASES: Case[] = [
     saved: { ...SAVED_SETTINGS, credentials: new ApiKeyCredentials(SAVED_KEY, { "X-Gateway": "gateway-secret" }) },
     env: {},
     golden: "openai_responses/connection_settings",
-    expect: boundFault("openai", "changed", "restore it"),
+    expect: boundFault("openai", "changed"),
   },
   {
     name: "openai saved login saved again unchanged after resolving",
@@ -513,7 +507,7 @@ const CASES: Case[] = [
     saved: SAVED,
     env: {},
     golden: "openai_responses/plain",
-    expect: boundFault("openai", "changed", "restore it"),
+    expect: boundFault("openai", "changed"),
   },
   {
     name: "subscription refuses store",

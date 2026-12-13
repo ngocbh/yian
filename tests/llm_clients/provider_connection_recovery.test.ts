@@ -159,10 +159,7 @@ test("a run never resumes on another connection: one saved since for another end
     const sent = models.requests.length;
     const error = (await rejected(advance({ log: at.path, models, env: at.env }))) as Error;
     expect(error).toBeInstanceOf(ConnectionFault);
-    expect(error.message).toBe(
-      "connection 'anthropic' this run uses changed since the run bound it; restore it, or rebind it: " +
-        'advance({ rebind: { anthropic: "<connection>" } })',
-    );
+    expect(error.message).toBe(new ConnectionFault({ code: "provider.connection_changed", connection: "anthropic" }).message);
     expect(models.requests).toHaveLength(sent);
     expect(kindsOf(at.path)).not.toContain("node_failed");
     expect(readFileSync(at.path, "utf8")).not.toContain("-key");
@@ -217,9 +214,7 @@ output: \${second.output}
     expect(text).toMatch(/c_[0-9a-f]{32}/);
     writeFileSync(auth, text.replaceAll(/c_[0-9a-f]{32}/g, `c_${"0".repeat(32)}`), { mode: 0o600 });
   };
-  const GONE =
-    "connection 'anthropic' this run uses is gone; add it back with `yian connection add anthropic --provider anthropic`, " +
-    'or rebind it: advance({ rebind: { anthropic: "<connection>" } })';
+  const GONE = new ConnectionFault({ code: "provider.connection_missing", connection: "anthropic" }).message;
 
   test.each<[string, (auth: string) => void, string | null]>([
     ["is gone", (auth) => rmSync(auth), "provider.connection_missing"],

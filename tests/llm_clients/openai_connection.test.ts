@@ -181,7 +181,7 @@ test("the environment's identity is checked at every build, whose model keeps th
   await collect(model.stream(HI));
   const error = await rejected(build(config, send));
   expect(error).toBeInstanceOf(ConnectionFault);
-  expect(error.message).toBe(changed("env:OPENAI_API_KEY", '"env:OPENAI_API_KEY"'));
+  expect(error.message).toBe(changed("env:OPENAI_API_KEY"));
   expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer first-secret"]);
 });
 
@@ -242,10 +242,8 @@ test("saved api key ignores incidental environment", async () => {
 });
 
 const GATEWAY = "https://gateway.example.com/v1";
-/** The message of the fault of the connection requested as `name`, written `key` in a host's object, that changed. */
-const changed = (name: string, key = name) =>
-  `connection '${name}' this run uses changed since the run bound it; restore it, or rebind it: ` +
-  `advance({ rebind: { ${key}: "<connection>" } })`;
+/** The message of the fault of the connection requested as `name`, which the run bound, that changed. */
+const changed = (name: string) => new ConnectionFault({ code: "provider.connection_changed", connection: name }).message;
 const CHANGED = changed("openai");
 
 test.each([

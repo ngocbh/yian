@@ -112,16 +112,10 @@ async function faultOf(promise: Promise<unknown>) {
   return { code, connection, provider, recordedId, currentId, message };
 }
 
-/** The message's other fix, for the requested `name`, written as a host's object key. */
-const rebind = (name: string) =>
-  `rebind it: advance({ rebind: { ${/^[a-z]+$/.test(name) ? name : `"${name}"`}: "<connection>" } })`;
-/** The message of the fault of a saved connection of `provider`, requested as `name`, that is gone. */
-const gone = (provider: string, name = provider) =>
-  `connection '${name}' this run uses is gone; add it back with \`yian connection add ${name} --provider ` +
-  `${provider}\`, or ${rebind(name)}`;
-/** The message of the fault of the connection requested as `name`, that changed. */
-const changed = (name: string) =>
-  `connection '${name}' this run uses changed since the run bound it; restore it, or ${rebind(name)}`;
+/** The message of the fault of the connection requested as `name`, which the run bound, that is gone. */
+const gone = (name: string) => new ConnectionFault({ code: "provider.connection_missing", connection: name }).message;
+/** The message of the fault of the connection requested as `name`, which the run bound, that changed. */
+const changed = (name: string) => new ConnectionFault({ code: "provider.connection_changed", connection: name }).message;
 
 // Each test's environment: conftest's base (a private store in a fresh directory), changed per test.
 let home: string;
@@ -577,9 +571,7 @@ describe("binding a start's connection", () => {
       connection: "work",
       recordedId,
       currentId: null,
-      message:
-        "connection 'work' this run uses is gone; add it back with `yian connection add work --provider anthropic`, or " +
-        rebind("work"),
+      message: gone("work"),
     });
     const { connection } = await add("work");
     expect(fault(() => bind({ connection: "work" }, table))).toEqual({
@@ -605,7 +597,7 @@ describe("binding a start's connection", () => {
     expect(fault(() => bind({ connection: "env:XAI_API_KEY" }, table))).toMatchObject({
       code: "provider.connection_missing",
       currentId: null,
-      message: `connection 'env:XAI_API_KEY' this run uses is gone; set XAI_API_KEY again, or ${rebind("env:XAI_API_KEY")}`,
+      message: gone("env:XAI_API_KEY"),
     });
   });
 
@@ -688,7 +680,7 @@ test("connection credentials per provider", async () => {
   });
   // A fault says the name the run requests it by, which nothing has here.
   const asked = await faultOf(connectionCredentials(pinned, { env, name: "lead" }));
-  expect([asked.connection, asked.message]).toEqual(["lead", gone("anthropic", "lead")]);
+  expect([asked.connection, asked.message]).toEqual(["lead", gone("lead")]);
   await authStore().remove("anthropic");
   expect(await faultOf(read(pinned))).toEqual({
     ...names,
@@ -751,7 +743,7 @@ describe("an environment connection's key goes to the endpoint set beside it", (
     vars.delete("ANTHROPIC_API_KEY");
     expect(await faultOf(read(name, bound))).toEqual({
       ...missing,
-      message: `connection '${name}' this run uses is gone; set ANTHROPIC_API_KEY again, or ${rebind(name)}`,
+      message: gone(name),
     });
     // Nor does a value that can't go in a header.
     vars.delete("ANTHROPIC_BASE_URL");

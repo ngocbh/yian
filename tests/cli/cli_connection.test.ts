@@ -5031,8 +5031,10 @@ describe("a command a message offers works as printed, and puts right what the m
     const bound = (name: string) => connectionRecord(store.get(name)!);
     const recorded = bound("anthropic");
     await store.remove("anthropic");
-    await follow(await refused(() => connectionCredentials(recorded, { env })));
-    expect(store.get("anthropic")).not.toBeNull();
+    // Adding it again makes another connection, which this run stops on too, so no command is offered.
+    expect(offeredIn(await refused(() => connectionCredentials(recorded, { env })))).toEqual([]);
+    await save("anthropic", "anthropic");
+    expect(await refused(() => connectionCredentials(recorded, { env }))).toContain("changed since the run bound it");
 
     const ended = new OAuthCredentials({
       ...{ accessToken: "private-ended", refreshToken: "private-used" },
@@ -5064,12 +5066,12 @@ describe("a command a message offers works as printed, and puts right what the m
       },
     });
     expect(await refused(() => removed)).toBe(
-      "connection 'me' this run uses is gone; add it back with `yian connection add me --provider openai`, or rebind " +
-        'it: advance({ rebind: { me: "<connection>" } })',
+      "connection 'me' this run uses is gone; put back the login file that held it (a login added again is another " +
+        "connection), or start a new run",
     );
   });
 
-  test("no key or connection at a call, a key prompt without a terminal, and a fault", async () => {
+  test("no key or connection at a call, and a key prompt without a terminal", async () => {
     const { env, vars, follow } = offering();
     const noAzureKey = (name: string) => (name === "AZURE_OPENAI_API_KEY" ? undefined : vars[name]);
     const azure = { provider: "azure", model: "m1" };
@@ -5077,16 +5079,14 @@ describe("a command a message offers works as printed, and puts right what the m
       await refused(() => chatModelFromConfig({ provider: "openai", model: "m1" }, { env: (name) => (name === "OPENAI_API_KEY" ? undefined : vars[name]) })),
       await refused(() => chatModelFromConfig(azure, { env: noAzureKey, onWarning: () => {} })),
       await refused(() => ensureEnvKey("xai", { env: new CommandEnv(() => undefined), terminal: null })),
-      new ConnectionFault({ code: "provider.connection_missing", connection: "work", provider: "google" }).message,
-      new ConnectionFault({ code: "provider.connection_missing", connection: "lab" }).message,
     ];
     for (const message of messages) {
       const NAME = / --provider ([a-z]+)`/.exec(message)?.[1] ?? "";
-      await follow(message, { "<provider>": "openrouter", NAME });
+      await follow(message, { NAME });
     }
     const { connections } = new ConnectionStore(vars["YIAN_AUTH_FILE"]!).read();
     expect(connections.map(({ name, provider }) => [name, provider]).sort()).toEqual([
-      ...[["azure", "azure"], ["lab", "openrouter"], ["openai", "openai"], ["work", "google"], ["xai", "xai"]],
+      ...[["azure", "azure"], ["openai", "openai"], ["xai", "xai"]],
     ]);
   });
 

@@ -216,13 +216,13 @@ describe("a name keeps the connection it bound first", () => {
   });
 
   test.each<[string, (rig: Rig) => unknown, string, string]>([
-    ["removed", (rig) => rig.store.remove("work"), "missing", "is gone; add it back with `yian connection add work --provider openai`"],
-    ["saved again for another endpoint", (rig) => rig.save("work", "sk-b", { endpoint: "https://b.example/v1" }), "changed", "changed since the run bound it; restore it"],
+    ["removed", (rig) => rig.store.remove("work"), "missing", "is gone"],
+    ["saved again for another endpoint", (rig) => rig.save("work", "sk-b", { endpoint: "https://b.example/v1" }), "changed", "changed since the run bound it"],
     [
       "given another endpoint by hand",
       (rig) => writeFileSync(rig.auth, readFileSync(rig.auth, "utf8").replace("a.example", "b.example")),
       "changed",
-      "changed since the run bound it; restore it",
+      "changed since the run bound it",
     ],
   ])("one %s stops the run, which the log says", async (_, change, how, said) => {
     const { rig, id, models, outcome, options } = await changing(change);
@@ -230,7 +230,9 @@ describe("a name keeps the connection it bound first", () => {
     expect(error).toBeInstanceOf(ConnectionFault);
     const code = `provider.connection_${how}`;
     expect(error).toMatchObject({ code, connection: "work", provider: "openai", recordedId: id });
-    const message = `connection 'work' this run uses ${said}, or rebind it: advance({ rebind: { work: "<connection>" } })`;
+    const message =
+      `connection 'work' this run uses ${said}; put back the login file that held it (a login added again is another ` +
+      "connection), or start a new run";
     expect(error.message).toBe(message);
     const stopped = { reason: "connection", message, node_ids: ["a1"], connection: { name: "work", code, provider: "openai", node_id: "a1" } };
     expect(rig.records().at(-1)).toMatchObject({ kind: "run_stopped", payload: stopped });

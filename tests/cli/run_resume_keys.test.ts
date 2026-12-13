@@ -433,8 +433,8 @@ test("resume goes on with the saved login's new key", async () => {
 });
 
 test.each([
-  ["with a login of that name", "other-key", "changed since the run bound it; restore it"],
-  ["with no login", null, "is gone; add it back with `yian connection add openai"],
+  ["with a login of that name", "other-key", "changed since the run bound it; put back the login file that held it"],
+  ["with no login", null, "is gone; put back the login file that held it"],
 ])("resume under another auth file, %s, is refused, and the run goes on under its own", async (_, key, problem) => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
@@ -467,7 +467,7 @@ test("resume refuses a login saved since for another account", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("connection 'openai' this run uses changed since the run bound it; restore it");
+  expect(result.output).toContain("connection 'openai' this run uses changed since the run bound it; put back the login file that held it");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -578,7 +578,7 @@ test("resume of a login saved again with other settings fails", async () => {
   const result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("connection 'openai' this run uses changed since the run bound it; restore it");
+  expect(result.output).toContain("connection 'openai' this run uses changed since the run bound it; put back the login file that held it");
   expect(readFileSync(log)).toEqual(before);
 });
 
@@ -622,7 +622,7 @@ test("resume checks saved login of non openai provider", async () => {
   result = await withFetch(noModel, () => resume(log));
 
   expect(result.code, result.output).toBe(1);
-  expect(result.output).toContain("connection 'xai' this run uses changed since the run bound it; restore it");
+  expect(result.output).toContain("connection 'xai' this run uses changed since the run bound it; put back the login file that held it");
   expect(readFileSync(log)).toEqual(before);
 
   await new ConnectionStore(null, { env }).remove("xai");

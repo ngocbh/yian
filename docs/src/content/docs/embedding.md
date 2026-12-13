@@ -11,9 +11,9 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 
 | Import | What it's for |
 |---|---|
-| `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
+| `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
 | `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `nodeView`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
-| `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
+| `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
 | `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `ConnectionStore` (the saved logins), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
@@ -1403,7 +1403,7 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     call to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server
     'github' doesn't offer the tool 'x' now` and is never sent.
   - Each `advance` may [leave out a server](#leave-a-server-out) the run started with, or pass it
-    again.
+    again. Several can go in one [tool set](#tool-sets).
   - Change a server's `version` to have the run list it again: the next agent start lists a server
     whose `version` or `tools` filter is new to the run, and an agent already running keeps its
     tools. It is a token you choose, 1 to 64 letters, digits, `.`, `_`, `:` or `-`. The log holds
@@ -1454,6 +1454,32 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
 - **Skills.** `loadSkills(defaultSkillRoots())` reads the Claude Code and Codex skill folders
   into the `Map` that `skills` takes.
 
+### Tool sets
+
+`toolGroups({ github, linear })` passes several MCP servers as one `tools` entry, such as the
+servers one person turned on:
+
+```ts
+const servers = toolGroups({
+  github: mcpServer({ url: "https://mcp.example.com/github", headers: { Authorization: `Bearer ${token}` } }),
+  notes: mcpServer({ command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", notes] }),
+});
+await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
+```
+
+- A flow names each server by its own key, as a top-level one: `github` or `{github: [search]}`,
+  whose tool shows as `github_search`. It can't grant the set's key, `mcp`.
+- A key names one server in a call: the top-level entry of that key, else the first set's in
+  `tools` order. No other server under that key opens.
+- A bare name finds a static group's tool before a set's server of that key. `runFlow` refuses a
+  flow that also names the server as a group, such as `search` beside `{search: [query]}`, in the
+  same node or another: name the tool as `{toolbox: [search]}`.
+- A set is fixed for one call, and the next may pass other servers. A server you pass unopened
+  belongs to one call at a time, so build new ones for each `runFlow` and `advance`. One you
+  opened yourself is used as it is, and stays open.
+- A member that isn't an MCP server is a `TypeError`. A key yian reserves, such as `ask`, is a
+  `RangeError`.
+
 ### Leave a server out
 
 `runFlow` refuses a flow that names an MCP server it isn't passed. An `advance` doesn't: it may
@@ -1466,6 +1492,9 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | An agent already running | It keeps the tools it was offered, so its requests don't change. A call to one reads `MCP server 'github' isn't available now` |
 | A TOOL node that calls it | It fails with `tool group 'github' isn't available now`, and `retries:` doesn't call it again |
 
+- A server may move between the top level and a tool set, or from one set to another. An agent that
+  starts is offered it where it is now. For an agent already running, a server that moved counts as
+  left out.
 - A running agent also keeps a tool that the server's `tools` filter drops. A call to it reads
   `MCP server 'github' doesn't offer the tool 'x' now`.
 - In both cases the call is refused before its arguments are checked and before `beforeToolCall`
@@ -1473,8 +1502,9 @@ leave out a server the run opens on first use, such as one a person turned off, 
 - A call that a crash cut off may have run. The model reads that its outcome is unknown. A TOOL
   node's failure says the same when the server no longer takes the call, with why. When the server
   doesn't start again, the failure lists the cut attempt as `unfinished`.
-- Pass a server an agent grants unopened each time. An `advance` that has work to do refuses an open
-  server, a tool or an array under its key with a `RangeError`, and the log stays as it was.
+- Pass a server an agent grants unopened each time, or in a tool set. An `advance` that has work to
+  do refuses an open server, a tool, an array or a tool set under its key with a `RangeError`, and
+  the log stays as it was.
 - For a TOOL node that calls a bare name, a static tool passed at a resume answers before a server
   of the same name, unless the run started with that server.
 - `yian run --resume` leaves no server out: it [stops](/cli/#run-logs-and-resuming) when no MCP

@@ -1,4 +1,4 @@
-// `yian connection`, `yian auth`, `yian models`, `yian providers` and `yian config check`: sign-in
+// `yian connection`, `yian models`, `yian providers` and `yian config check`: sign-in
 // and setup, saved logins and their removal, the model listing and the one-reply check, secrets
 // scrubbed from messages and kept off the command line, and a stop at each step.
 // The model listing, OpenAI sign-in service, chat client, pickers, terminal and browser are `deps`
@@ -45,18 +45,22 @@ import {
 import { COMMANDS } from "../../src/cli/index.ts";
 import {
   type CliIo,
+  CommandEnv,
+  ensureEnvKey,
   type OptionValue,
   parseCommand,
   type ParsedArgs,
   UsageError,
   type Writer,
 } from "../../src/cli/utils.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import { current, withEnv } from "../../src/defaults.ts";
 import { PROVIDER_API_KEY_ENV } from "../../src/llm_clients/api_key_env.ts";
 import {
   ApiKeyCredentials,
   AuthError,
   type AuthRequest,
+  ConnectionFault,
   ConnectionStore,
   HttpResponse,
   OAuthCredentials,
@@ -69,7 +73,12 @@ import {
   OpenAIResponsesBlock,
   PROVIDER_BLOCKS,
 } from "../../src/llm_clients/provider_blocks.ts";
-import { ConnectionSnapshot, connectionSnapshot } from "../../src/llm_clients/connection.ts";
+import {
+  connectionCredentials,
+  ConnectionSnapshot,
+  connectionSnapshot,
+  resolveModelConfig,
+} from "../../src/llm_clients/connection.ts";
 import { defaultEndpoint } from "../../src/llm_clients/endpoints.ts";
 import {
   OPENAI_REFUSED_HEADER_NAMES,
@@ -82,6 +91,8 @@ import { type ListModelsOptions, listModels, ModelListError } from "../../src/ll
 import { collect, type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Send, virtualScheduler } from "../../src/platform.ts";
+import { runFlow } from "../../src/run.ts";
+import { shellWords } from "../docs/doc_blocks.ts";
 import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
@@ -257,7 +268,7 @@ describe("configErrors", () => {
         expect(errors).toHaveLength(1);
         expect(errors[0]!.field).toBe(field);
         expect(errors[0]!.message).toStartWith(`llm_config.${field} is `);
-        expect(errors[0]!.message).toMatch(/yian auth|in the run's environment/);
+        expect(errors[0]!.message).toMatch(/yian connection add NAME|in the run's environment/);
         expect(JSON.stringify(errors)).not.toContain(key);
       }
     }
@@ -480,7 +491,7 @@ describe("configCheck", () => {
       { provider: "openai", headers: { "sk-pasted-key": 1 } },
       {
         field: "headers",
-        message: "llm_config.headers is not accepted: save them with the provider's login by `yian auth`",
+        message: "llm_config.headers is not accepted: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`",
       },
     ],
   ])("a bad entry's key in %s is not printed, in text or in JSON", async (_, layer, problem) => {
@@ -545,7 +556,7 @@ describe("configCheck", () => {
       errors: [
         {
           field: "project",
-          message: "llm_config.project is not accepted: save it with the provider's login by `yian auth`",
+          message: "llm_config.project is not accepted: save it with the key by `yian connection add NAME --project ID`",
         },
       ],
     });
@@ -4398,6 +4409,186 @@ describe("a store yian connection can't change or read", () => {
     c.fake.models = ["m1"];
     const again = [...add.replace("NAME", "anthropic").split(" "), "--model", "m1"];
     expect((await connection(again, fakeIo({ env: c.env }), c.deps)).code).toBe(0);
+  });
+});
+
+describe("a command a message offers works as printed, and puts right what the message is about", () => {
+  /** Someone at a terminal: takes an API key over a subscription, and names a model. */
+  const person: NonNullable<AuthDeps["terminal"]> = {
+    askText: async () => "m1",
+    askChoice: async (_, choices) => choices.find((each) => each === "api_key") ?? choices[0]!,
+    close: () => {},
+  };
+
+  /** An empty store, and an environment with every provider's key and Azure's settings. */
+  function offering() {
+    const azure = { AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com", OPENAI_API_VERSION: "2024-10-21" };
+    const c = adding({ ...azure, TEAM: "private-team" });
+    for (const variable of Object.values(PROVIDER_API_KEY_ENV)) c.env[variable!] = "private-key";
+    const env = (name: string) => c.env[name];
+    const call = (...argv: string[]) => connection(argv, fakeIo({ env: c.env }), { ...c.deps, terminal: person });
+    const save = (name: string, provider: string) =>
+      c.store.add(name, { provider, credentials: new ApiKeyCredentials("private-saved"), model: "m1" });
+    /** Run each `yian connection` command `message` offers, its placeholders replaced by what `fill` holds for them. */
+    const follow = async (message: string, fill: Record<string, string> = {}) => {
+      const offered = [...message.matchAll(/`yian (connection [^`]+)`/g)].map((match) => match[1]!);
+      expect(offered).not.toEqual([]);
+      for (const command of offered) {
+        const words = shellWords(command).map((word) => fill[word] ?? word);
+        expect([words, await call(...words.slice(1))]).toEqual([words, { code: 0, out: expect.any(String), err: "" }]);
+      }
+    };
+    return { ...c, vars: c.env, env, call, save, follow };
+  }
+
+  /** The message `attempt` fails with. */
+  async function refused(attempt: () => unknown): Promise<string> {
+    try {
+      await attempt();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    throw new Error("nothing was refused");
+  }
+
+  test.each([...SUPPORTED_LLM_PROVIDERS])("no model for %s", async (provider) => {
+    const { env, follow } = offering();
+    const resolve = () => resolveModelConfig({ provider }, { env });
+    await follow(await refused(resolve));
+    expect(resolve()).toMatchObject({ provider, model: expect.any(String), _connection: { source: "store" } });
+  });
+
+  test("no provider or model, and a model without a provider", async () => {
+    for (const set of [{}, { YIAN_DEFAULT_MODEL: "gpt-x" }]) {
+      const { env, path, vars, follow } = offering();
+      Object.assign(vars, set);
+      await follow(await refused(() => resolveModelConfig({}, { env })), { "<provider>": "anthropic" });
+      expect(resolveModelConfig({}, { env })).toMatchObject({ provider: "anthropic" });
+      rmSync(dirname(path), { recursive: true });
+    }
+  });
+
+  test("a saved connection this yian can't use", async () => {
+    const { env, path, save, follow } = offering();
+    for (const name of ["work", "anthropic"]) {
+      await save(name, "anthropic");
+      await save("other", "google");
+      const damaged = JSON.parse(readFileSync(path, "utf8"));
+      Object.assign(damaged.connections[name], { method: "none", credentials: null });
+      writeFileSync(path, JSON.stringify(damaged));
+      await follow(await refused(() => connectionSnapshot({ env })));
+      expect(connectionSnapshot({ env }).connections["anthropic"]).toMatchObject({ method: "api_key", source: "store" });
+      rmSync(path);
+    }
+  });
+
+  test("a default connection that can't be used, or isn't its provider's", async () => {
+    const { env, path, store, save, follow } = offering();
+    for (const name of ["work", "other"]) await save(name, "anthropic");
+    const resolve = () => resolveModelConfig({}, { env });
+    await store.setDefault("other", { providerOnly: true });
+    await follow(await refused(resolve), { "<name>": "work" });
+    expect(resolve()).toMatchObject({ provider: "anthropic" });
+    const newer = JSON.parse(readFileSync(path, "utf8"));
+    newer.connections.claude = { ...newer.connections.work, id: `c_${"d".repeat(32)}`, provider: "claude" };
+    writeFileSync(path, JSON.stringify({ ...newer, default: "claude" }));
+    await follow(await refused(resolve), { "<name>": "work" });
+    expect(resolve()).toMatchObject({ provider: "anthropic" });
+  });
+
+  test("YIAN_DEFAULT_CONNECTION naming none", async () => {
+    const { env, vars, save, call, follow } = offering();
+    await save("work", "anthropic");
+    vars["YIAN_DEFAULT_CONNECTION"] = "gone";
+    await follow(await refused(() => resolveModelConfig({}, { env })));
+    expect((await call("list")).out).toContain("\n  work: anthropic");
+  });
+
+  test("a run whose connection is gone, or whose sign-in ended, after a rename too", async () => {
+    const { env, store, save, follow } = offering();
+    await save("anthropic", "anthropic");
+    const recorded = connectionSnapshot({ env }).connections["anthropic"];
+    await store.remove("anthropic");
+    await follow(await refused(() => connectionCredentials(recorded, "anthropic", { env })));
+    expect(connectionSnapshot({ env }).connections["anthropic"]).toMatchObject({ source: "store" });
+
+    const ended = new OAuthCredentials({
+      ...{ accessToken: "private-ended", refreshToken: "private-used" },
+      ...{ expiresAt: 1, accountId: "test-account" },
+    });
+    await store.add("me", { provider: "openai", credentials: ended, model: "gpt-test" });
+    const subscription = connectionSnapshot({ env }).connections["openai"];
+    await store.rename("me", "home");
+    const read = () =>
+      connectionCredentials(subscription, "openai", {
+        env,
+        refresh: () => {
+          throw new AuthError("Refresh failed; sign in again");
+        },
+      });
+    const message = await refused(read);
+    expect(message).toContain("`yian connection add home --provider openai --method subscription`");
+    await follow(message);
+    // The same account keeps its id, so the run itself can go on.
+    expect((await read()).credentials).toMatchObject({ accessToken: "private-access" });
+
+    // Removed while its token was refreshed, it has no name to sign in to again.
+    await store.add("home", { provider: "openai", credentials: ended, model: "gpt-test" });
+    const removed = connectionCredentials(subscription, "openai", {
+      env,
+      refresh: async () => {
+        await store.remove("home");
+        throw new AuthError("Refresh failed; sign in again");
+      },
+    });
+    expect(await refused(() => removed)).toBe(
+      "The saved openai connection this run uses is gone; run `yian connection add openai` and start a new run",
+    );
+  });
+
+  test("no key or connection at a call, a key prompt without a terminal, and a fault", async () => {
+    const { env, vars, follow } = offering();
+    const openai = { method: "api_key", endpoint: "https://api.openai.com/v1", store_path: null };
+    const missing = { ...openai, source: "missing", credential_id: null };
+    const unset = { ...openai, source: "environment", credential_id: "0".repeat(64) };
+    const noAzureKey = (name: string) => (name === "AZURE_OPENAI_API_KEY" ? undefined : vars[name]);
+    const azure = { provider: "azure", model: "m1", base_url: "https://r.openai.azure.com" };
+    const messages = [
+      await refused(() => connectionCredentials(missing, "openai", { env })),
+      await refused(() => connectionCredentials(unset, "openai", { env: () => undefined })),
+      await refused(() => chatModelFromConfig(azure, { env: noAzureKey, onWarning: () => {} })),
+      await refused(() => ensureEnvKey("xai", { env: new CommandEnv(() => undefined), terminal: null })),
+      new ConnectionFault({ code: "provider.connection_missing", connection: "work", provider: "google" }).message,
+      new ConnectionFault({ code: "provider.connection_missing", connection: "lab" }).message,
+    ];
+    for (const message of messages) await follow(message, { "<provider>": "openrouter" });
+    const { connections } = new ConnectionStore(vars["YIAN_AUTH_FILE"]!).read();
+    expect(connections.map(({ name, provider }) => [name, provider]).sort()).toEqual([
+      ...[["azure", "azure"], ["lab", "openrouter"], ["openai", "openai"], ["work", "google"], ["xai", "xai"]],
+    ]);
+  });
+
+  test("a credential in a config, or given by a host", async () => {
+    const { store, follow } = offering();
+    const fill = { NAME: "openai", ID: "acme", "HEADER=VARIABLE": "X-Team=TEAM" };
+    const saved = () => {
+      const { organization, project, headerNames } = store.get("openai")!;
+      return { organization, project, headerNames };
+    };
+    const none = { organization: null, project: null, headerNames: [] };
+    for (const [field, kept] of [
+      ["api_key", none],
+      ["organization", { ...none, organization: "acme" }],
+      ["project", { ...none, project: "acme" }],
+      ["headers", { ...none, headerNames: ["X-Team"] }],
+    ] as const) {
+      await follow(configErrors({ [field]: "x" })[0]!.message, fill);
+      expect([field, saved()]).toEqual([field, kept]);
+    }
+    const flow = await loadFlow("id: f\nname: f\nkind: code\ncode: return 1\n");
+    for (const option of ["apiKey", "headers"]) {
+      await follow(await refused(() => runFlow(flow, {}, { [option]: "x" } as object)), fill);
+    }
   });
 });
 

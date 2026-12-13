@@ -17,6 +17,6 @@ run:
 expect:
   raises:
     class: LayerFieldError
-    message: 'flow llm_config.base_url: credentials and where they are sent come from `yian auth` or the run''s environment'
+    message: 'flow llm_config.base_url: credentials and where they are sent come from a saved connection (`yian connection add NAME`) or the run''s environment'
   trace: []
   events: []

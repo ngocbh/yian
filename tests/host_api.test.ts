@@ -632,14 +632,14 @@ describe("a host can't pass a key or connection settings", () => {
 
   const FIELDS: Record<string, string> = {
     api_key:
-      "llm_config.api_key is not accepted: save the key with `yian auth`, or set the provider's key variable " +
+      "llm_config.api_key is not accepted: save the key with `yian connection add NAME`, or set the provider's key variable " +
       "(such as OPENAI_API_KEY) in the run's environment",
     base_url:
       "llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another " +
       "provider's endpoint variable (such as OPENAI_BASE_URL) in the run's environment",
-    organization: "llm_config.organization is not accepted: save it with the provider's login by `yian auth`",
-    project: "llm_config.project is not accepted: save it with the provider's login by `yian auth`",
-    headers: "llm_config.headers is not accepted: save them with the provider's login by `yian auth`",
+    organization: "llm_config.organization is not accepted: save it with the key by `yian connection add NAME --organization ID`",
+    project: "llm_config.project is not accepted: save it with the key by `yian connection add NAME --project ID`",
+    headers: "llm_config.headers is not accepted: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`",
   };
   for (const [field, message] of Object.entries(FIELDS)) {
     test(`runFlow refuses llmConfig.${field} however it is given, creating no log`, async () => {
@@ -664,9 +664,9 @@ describe("a host can't pass a key or connection settings", () => {
 
   const OPTIONS: Record<string, string> = {
     apiKey:
-      "apiKey was removed: save the key with `yian auth`, or set the provider's key variable (such as " +
+      "apiKey was removed: save the key with `yian connection add NAME`, or set the provider's key variable (such as " +
       "OPENAI_API_KEY) in env",
-    headers: "headers was removed: save them with the provider's login by `yian auth`",
+    headers: "headers was removed: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`",
   };
   const calls: Record<string, (log: string, options: Record<string, unknown>) => Promise<unknown>> = {
     runFlow: (_log, options) => runFlow(chatFlow(), {}, options),

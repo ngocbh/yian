@@ -104,10 +104,10 @@ function build(config: Record<string, unknown>, send?: Send) {
 test("no builtin provider or model", () => {
   let error = thrown(() => resolveModelConfig({}, { env }));
   expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toMatch(/^No model is set; .*'yian auth <provider>'/);
+  expect(error.message).toMatch(/^No model is set; .*`yian connection add <provider>`/);
   error = thrown(() => resolveModelConfig({ provider: "anthropic" }, { env }));
   expect(error).toBeInstanceOf(RangeError);
-  expect(error.message).toMatch(/^No model is set for provider 'anthropic'; .*'yian auth anthropic'/);
+  expect(error.message).toMatch(/^No model is set for provider 'anthropic'; .*`yian connection add anthropic`/);
 });
 
 test("azure deployment environment is not a model default", () => {
@@ -210,7 +210,7 @@ test("missing identity does not adopt later environment key", async () => {
   vars.set("OPENAI_API_KEY", "new-secret");
   const error = await rejected(connectionCredentials(config["_connection"], "openai", { env }));
   expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("yian auth openai");
+  expect(error.message).toContain("run `yian connection add openai` or set OPENAI_API_KEY");
 });
 
 test("legacy openai cannot select subscription", async () => {
@@ -263,7 +263,7 @@ test("saved api key ignores incidental environment", async () => {
 });
 
 const GATEWAY = "https://gateway.example.com/v1";
-const CHANGED = "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run";
+const CHANGED = "The saved openai connection this run uses changed; start a new run";
 
 test.each([
   ["a gateway's", GATEWAY, GATEWAY],
@@ -437,7 +437,8 @@ test("a refused refresh keeps its HTTP status on the rewrapped AuthError", async
   );
   expect(error).toBeInstanceOf(AuthError);
   expect(error.message).toBe(
-    "OpenAI authentication request failed (HTTP 401). Run 'yian auth openai' and start a new run",
+    "OpenAI authentication request failed (HTTP 401). Run `yian connection add openai --provider openai " +
+      "--method subscription` and start a new run",
   );
   expect((error as AuthError).status).toBe(401);
   expect(error.cause).toBe(refused);

@@ -5,7 +5,7 @@ import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { ENV_CONNECTION_VARIABLES, OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../api_key_env.ts";
-import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
+import { isProvider, SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../config.ts";
 import { validateHeaderName, validateHeaders, validateOrganization } from "../connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
 
@@ -309,8 +309,11 @@ export function checkRequestedName(name: unknown): string {
 /** The code of a connection fault: the connection a run uses is gone, or is another one now. */
 export type ConnectionFaultCode = "provider.connection_missing" | "provider.connection_changed";
 
-/** The message of a fault of `code` on the requested name `connection`: what happened, and the two fixes. */
-function faultMessage(code: ConnectionFaultCode, connection: string): string {
+/**
+ * The message of a fault of `code` on the requested name `connection`, of `provider` when known: what
+ * happened, and the two fixes.
+ */
+function faultMessage(code: ConnectionFaultCode, connection: string, provider: string | null): string {
   // Written as the object key a host would type.
   const key = /^[a-z_$][a-z0-9_$]*$/.test(connection) ? connection : JSON.stringify(connection);
   const rebind = `rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
@@ -319,7 +322,7 @@ function faultMessage(code: ConnectionFaultCode, connection: string): string {
   }
   const restore = connection.startsWith("env:")
     ? `set ${connection.slice("env:".length)} again`
-    : `add it back with \`yian connection add ${connection}\``;
+    : `add it back with \`yian connection add ${connection} --provider ${isProvider(provider) ? provider : "<provider>"}\``;
   return `connection '${connection}' this run uses is gone; ${restore}, or ${rebind}`;
 }
 
@@ -356,7 +359,7 @@ export class ConnectionFault extends AuthError {
         "A connection fault's code is provider.connection_missing or provider.connection_changed",
       );
     }
-    super(faultMessage(code, checkRequestedName(connection)));
+    super(faultMessage(code, checkRequestedName(connection), provider));
     this.code = code;
     this.connection = connection;
     this.provider = provider;

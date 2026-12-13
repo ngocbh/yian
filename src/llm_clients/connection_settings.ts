@@ -2,7 +2,7 @@
  * Checks for connection settings: an OpenAI organization or project id and extra headers.
  *
  * The settings travel with a provider key, so every caller that accepts them (the auth store,
- * `yian auth`, `listModels`) checks them here. This module imports nothing from `auth/`, so each
+ * `yian connection add`, `listModels`) checks them here. This module imports nothing from `auth/`, so each
  * can use it. Every check throws `RangeError` with a message that never contains a header value or
  * an id, since header values are secrets; header names are not secret and are named.
  */

@@ -80,7 +80,7 @@ export function responsesBlockError(
 }
 
 const CODEX_REMOVED =
-  "Native Codex configuration has been removed. Run 'yian auth openai', use provider: openai, " +
+  "Native Codex configuration has been removed. Run `yian connection add openai`, use provider: openai, " +
   "and remove sandbox/cwd. Yian tools are granted explicitly and run on the host.";
 
 // RFC 3986 characters. Everything else (whitespace, controls, non-ASCII) is something a URL parser
@@ -341,8 +341,8 @@ function readApi(value: unknown, provider: LLMProvider | null, issues: Issue[]):
  *
  * `new LLMConfig(data)` validates a plain record and throws `ValidationError` (title "LLMConfig")
  * on any problem. A field given `null` or `undefined` is unset. Every field is optional: an unset
- * `provider`/`model` comes from `YIAN_DEFAULT_PROVIDER`/`YIAN_DEFAULT_MODEL`, then the login saved
- * by `yian auth`; with neither, building the model fails, since no provider or model is built in.
+ * `provider`/`model` comes from `YIAN_DEFAULT_PROVIDER`/`YIAN_DEFAULT_MODEL`, then the default
+ * connection (`yian connection`); with neither, building the model fails, since no provider or model is built in.
  * Only the block named by the selected provider is sent. An unknown key is refused, so a mistyped
  * `llm_config:` key is loud at load time, and a retired key (`temperature`, `anthropic_effort`,
  * ...) fails with its new form (see `retiredKeyError`). Validation errors never hold an input
@@ -533,7 +533,7 @@ export function azureResourceEndpoint(url: string): string {
 const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
   [
     "api_key",
-    "llm_config.api_key is not accepted: save the key with `yian auth`, or set the provider's key variable " +
+    "llm_config.api_key is not accepted: save the key with `yian connection add NAME`, or set the provider's key variable " +
       "(such as OPENAI_API_KEY) in the run's environment",
   ],
   [
@@ -541,9 +541,15 @@ const CREDENTIAL_FIELDS: ReadonlyMap<string, string> = new Map([
     "llm_config.base_url is accepted only beside provider: azure, as the Azure resource endpoint: set another " +
       "provider's endpoint variable (such as OPENAI_BASE_URL) in the run's environment",
   ],
-  ["organization", "llm_config.organization is not accepted: save it with the provider's login by `yian auth`"],
-  ["project", "llm_config.project is not accepted: save it with the provider's login by `yian auth`"],
-  ["headers", "llm_config.headers is not accepted: save them with the provider's login by `yian auth`"],
+  [
+    "organization",
+    "llm_config.organization is not accepted: save it with the key by `yian connection add NAME --organization ID`",
+  ],
+  ["project", "llm_config.project is not accepted: save it with the key by `yian connection add NAME --project ID`"],
+  [
+    "headers",
+    "llm_config.headers is not accepted: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`",
+  ],
 ]);
 
 /**

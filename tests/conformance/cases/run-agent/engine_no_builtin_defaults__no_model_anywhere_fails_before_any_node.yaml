@@ -10,6 +10,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: Agent 'write' has no provider or model; set llm_config.provider/model, pass --provider/--model, or run 'yian auth <provider>'
+    message: Agent 'write' has no provider or model; set llm_config.provider/model, pass --provider/--model, or run `yian connection add <provider>`
   trace: []
   events: []

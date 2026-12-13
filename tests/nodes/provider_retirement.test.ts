@@ -22,7 +22,7 @@ nodes:
     llm_config: {provider: codex, model: old-model}
 output: \${agent.output}
 `;
-  expect(loadError(() => assembleText(text)).message).toContain("yian auth openai");
+  expect(loadError(() => assembleText(text)).message).toContain("yian connection add openai");
 });
 
 test.each(["load-agent/engine_provider_retirement__provider_codex_is_rejected"])("case %s", (id) =>

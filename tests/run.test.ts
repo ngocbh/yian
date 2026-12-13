@@ -918,7 +918,7 @@ test("an AGENT with no provider fails before the log exists", async () => {
   const error = await runStartError(flow, { models: forbidden });
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toContain("Agent 'write'");
-  for (const fix of ["llm_config.provider/model", "--provider/--model", "yian auth <provider>"]) {
+  for (const fix of ["llm_config.provider/model", "--provider/--model", "yian connection add <provider>"]) {
     expect(error.message).toContain(fix);
   }
 });

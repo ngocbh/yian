@@ -482,7 +482,8 @@ test("a composer value error names the gate", async () => {
   );
 });
 
-const CREDENTIAL = "credentials and where they are sent come from `yian auth` or the run's environment";
+const CREDENTIAL =
+  "credentials and where they are sent come from a saved connection \\(`yian connection add NAME`\\) or the run's environment";
 const CREDENTIAL_FIELDS: [string, unknown][] = [
   ["base_url", "https://elsewhere.example/v1"],
   ["api_key", "sk-from-input"],

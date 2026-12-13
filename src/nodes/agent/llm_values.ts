@@ -55,7 +55,7 @@ export const LLM_CONFIG_KEY = "__llm_config";
 
 /** Why a credential field may not come from a value. */
 export const CREDENTIAL_FROM_VALUE =
-  "credentials and where they are sent come from `yian auth` or the run's environment";
+  "credentials and where they are sent come from a saved connection (`yian connection add NAME`) or the run's environment";
 
 /** Why `base_url` may not come from a value, even beside `provider: azure`. */
 export const BASE_URL_FROM_VALUE =

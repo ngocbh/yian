@@ -84,6 +84,6 @@ test("missing credentials fail before http", async () => {
   await new ConnectionStore(null, { env }).remove("openai");
   const error = await rejected(collect(model.stream(HI)));
   expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("yian auth openai");
+  expect(error.message).toContain("run `yian connection add openai` and start a new run");
   expect(requests).toEqual([]);
 });

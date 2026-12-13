@@ -651,7 +651,7 @@ export async function ensureEnvKey(provider: string, { env, terminal }: PromptCo
     throw new MissingKeyError(
       `provider ${reprText(provider)} needs an API key but ${unset} is not set ` +
         `(set it in the environment, or run interactively to be prompted). ` +
-        `Or run 'yian auth ${provider.toLowerCase()}' to save a login`,
+        `Or run \`yian connection add ${provider.toLowerCase()}\` to save a connection`,
     );
   }
   // An empty answer can't be a wrong key (keys aren't checked here), so it asks again, capped so

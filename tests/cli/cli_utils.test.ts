@@ -117,14 +117,14 @@ describe("ensureEnvKey", () => {
   test("a saved login is not consulted", async () => {
     await seedLogin(base, { provider: "anthropic", key: "saved-k", model: "m" });
     const error = await rejection(ensureEnvKey("anthropic", { env: new CommandEnv(base), terminal: null }));
-    expect(error.message).toMatch(/ANTHROPIC_API_KEY.*run 'yian auth anthropic'/);
+    expect(error.message).toMatch(/ANTHROPIC_API_KEY.*run `yian connection add anthropic`/);
   });
 
   test("without a terminal the message names the variable and the login command", async () => {
     const error = await rejection(ensureEnvKey("OpenAI", { env: new CommandEnv(base), terminal: null }));
     expect(error.message).toBe(
       "provider 'OpenAI' needs an API key but $OPENAI_API_KEY is not set (set it in the environment, " +
-        "or run interactively to be prompted). Or run 'yian auth openai' to save a login",
+        "or run interactively to be prompted). Or run `yian connection add openai` to save a connection",
     );
   });
 
@@ -167,7 +167,7 @@ describe("ensureEnvKey", () => {
     const error = await rejection(ensureEnvKey("google", { env: new CommandEnv(base), terminal: null }));
     expect(error.message).toBe(
       "provider 'google' needs an API key but $GOOGLE_API_KEY or $GEMINI_API_KEY is not set (set it in the " +
-        "environment, or run interactively to be prompted). Or run 'yian auth google' to save a login",
+        "environment, or run interactively to be prompted). Or run `yian connection add google` to save a connection",
     );
     const env = new CommandEnv(base);
     const terminal = fakeTerminal(["sk-typed"]);

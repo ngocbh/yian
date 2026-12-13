@@ -15,6 +15,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: 'llm_config.headers is not accepted: save them with the provider''s login by `yian auth`'
+    message: 'llm_config.headers is not accepted: save them with the key by `yian connection add NAME --header HEADER=VARIABLE`'
   trace: []
   events: []

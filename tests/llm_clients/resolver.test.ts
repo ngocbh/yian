@@ -259,7 +259,7 @@ function blockOnResponses(provider: string, model: string): Failed {
 const AZURE_NO_CREDENTIAL: Failed = {
   error: RangeError,
   message:
-    "provider azure has no credential; run 'yian auth azure', or set AZURE_OPENAI_API_KEY or AZURE_OPENAI_AD_TOKEN",
+    "provider azure has no credential; run `yian connection add azure`, or set AZURE_OPENAI_API_KEY or AZURE_OPENAI_AD_TOKEN",
   at: "build",
 };
 const AZURE_NO_VERSION: Failed = {
@@ -397,7 +397,7 @@ const CASES: Case[] = [
     golden: "openai_responses/plain",
     expect: {
       error: AuthError,
-      message: "No OpenAI connection was selected; run 'yian auth openai' or set OPENAI_API_KEY before starting a new run",
+      message: "No OpenAI connection was selected; run `yian connection add openai` or set OPENAI_API_KEY before starting a new run",
       at: "build",
     },
   },
@@ -462,7 +462,7 @@ const CASES: Case[] = [
     expect: {
       error: AuthError,
       message:
-        "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run",
+        "The saved openai connection this run uses changed; start a new run",
       at: "build",
     },
   },
@@ -502,7 +502,7 @@ const CASES: Case[] = [
     golden: "openai_responses/plain",
     expect: {
       error: AuthError,
-      message: "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run",
+      message: "The saved openai connection this run uses changed; start a new run",
       at: "build",
     },
   },

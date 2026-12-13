@@ -11,6 +11,6 @@ run:
 expect:
   raises:
     class: RangeError
-    message: Agent 'write' has no model for provider 'anthropic'; set llm_config.provider/model, pass --provider/--model, or run 'yian auth anthropic'
+    message: Agent 'write' has no model for provider 'anthropic'; set llm_config.provider/model, pass --provider/--model, or run `yian connection add anthropic`
   trace: []
   events: []

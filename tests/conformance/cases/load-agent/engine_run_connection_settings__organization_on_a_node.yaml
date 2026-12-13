@@ -9,7 +9,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: 'node ''agent'': llm_config.organization is not accepted: save it with the provider''s login by `yian auth`'
+      message: 'node ''agent'': llm_config.organization is not accepted: save it with the key by `yian connection add NAME --organization ID`'
       frames:
       - label: flow.yaml
         range: [4, 81, 4, 88]

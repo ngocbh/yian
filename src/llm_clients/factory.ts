@@ -104,9 +104,7 @@ function credentialsOf<T extends Credentials>(
   // `connectionCredentials` already refuses a connection whose method differs from the recorded
   // one; this narrows the type.
   if (!(credentials instanceof kind)) {
-    throw new AuthError(
-      `The saved connection method changed; run 'yian auth ${provider}' and start a new run`,
-    );
+    throw new AuthError(`The saved ${provider} connection this run uses changed; start a new run`);
   }
   return credentials;
 }
@@ -303,8 +301,8 @@ function azureAuth({ keyAtBuild: key, saved }: Resolved, endpoint: string, env: 
   const envKey = saved ? null : env("AZURE_OPENAI_API_KEY");
   if (envKey) return [new HeaderKeyAuth("api-key", envKey), accountHash(envKey)];
   throw new YianRangeError(
-    "provider azure has no credential; run 'yian auth azure', or set AZURE_OPENAI_API_KEY or " +
-      "AZURE_OPENAI_AD_TOKEN",
+    "provider azure has no credential; run `yian connection add azure`, or set AZURE_OPENAI_API_KEY " +
+      "or AZURE_OPENAI_AD_TOKEN",
   );
 }
 
@@ -487,7 +485,7 @@ async function subscriptionModel(
  * every request; another provider's is left to the route builder. A config `base_url` is the Azure
  * resource endpoint. An environment key sends no settings. `signal` and `scheduler` go to every
  * credential read. With `savedKeys`, a saved API key read before is used again instead of read: a
- * run reads each once, and `yian auth` checks a login it hasn't saved yet. `recorded` goes to
+ * run reads each once, and `yian connection add` checks a login it hasn't saved yet. `recorded` goes to
  * `resolveModelConfig`.
  *
  * Throws `RangeError` if `checkModelConfig` rejects the config; `AuthError` if a pinned saved

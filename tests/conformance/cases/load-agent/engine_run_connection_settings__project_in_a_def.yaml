@@ -15,7 +15,7 @@ expect:
   load:
     diagnostics:
     - code: compose.load
-      message: 'defs entry ''body'': llm_config.project is not accepted: save it with the provider''s login by `yian auth`'
+      message: 'defs entry ''body'': llm_config.project is not accepted: save it with the key by `yian connection add NAME --project ID`'
       frames:
       - label: flow.yaml
         range: [5, 45, 5, 53]

@@ -475,7 +475,7 @@ describe("ConnectionFault", () => {
     expect([missing.name, missing.code, missing.connection, missing.provider, missing.recordedId, missing.currentId])
       .toEqual(["ConnectionFault", "provider.connection_missing", "work", "openai", ID_A, null]);
     expect(missing.message).toBe(
-      "connection 'work' this run uses is gone; add it back with `yian connection add work`, or rebind it: " +
+      "connection 'work' this run uses is gone; add it back with `yian connection add work --provider openai`, or rebind it: " +
         'advance({ rebind: { work: "<connection>" } })',
     );
     const changed = new ConnectionFault({

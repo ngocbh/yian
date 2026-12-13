@@ -439,7 +439,7 @@ test("typesNullable answers from the stored types", () => {
 
 // ---------- refusedResolvedField ----------
 
-const CREDENTIAL = "credentials and where they are sent come from `yian auth` or the run's environment";
+const CREDENTIAL = "credentials and where they are sent come from a saved connection (`yian connection add NAME`) or the run's environment";
 const SUBJECT = "node 'c/a' llm_config";
 
 /** Return why `resolved`, written as `written`, sets a refused field under `SUBJECT`. */

@@ -54,7 +54,7 @@ export interface GatedCall {
   readonly target: Readonly<JsonObject> | null;
   /** The flow calls enclosing the agent, outermost first; empty at the top level. */
   readonly scopes: readonly FlowCallScope[];
-  /** 1, or more for a call sent again after a crash cut it. */
+  /** 1, or more for a call sent again: a crash or a stop cut it off after it started, so it may have run. */
   readonly attempt: number;
 }
 
@@ -89,8 +89,10 @@ export type GateDecision =
  * the run's event bound, refuses the call without asking. A refused flow call never starts its
  * flow. A held call's tool doesn't run: the host answers it with `complete`, whose result the model
  * reads, or runs it once with `release`. The reply's calls before it and in its concurrency group
- * run; its later calls wait until every hold is answered, then are asked about. A call sent again
- * after a cut can't be held, since it may have run: it is closed `crashed`.
+ * run; its later calls wait until every hold is answered, then are asked about. A crash or a stop
+ * before a call starts loses the decision, so the resume asks again. One sent again after it started
+ * (`attempt` above 1) may have run: refused, held, or failed on, it is closed `crashed`, its outcome
+ * unknown to the model.
  */
 export type BeforeToolCall = (call: GatedCall, ctx: GateContext) => GateDecision | PromiseLike<GateDecision>;
 
@@ -99,9 +101,12 @@ export const GATE_TEXT_MAX_BYTES = 4096;
 
 /**
  * What the model reads when the hook fails or gives no valid decision, or when a call's target
- * fails and its tool has no `refuseUngated`.
+ * fails and its tool has no `refuseUngated`. It says that the call didn't run only of its first start
+ * (`attempt` 1): one sent again may have run.
  */
-export const GATE_FAILED_TEXT = "The host's permission check failed; the call didn't run.";
+export function gateFailedText(attempt: number): string {
+  return attempt === 1 ? "The host's permission check failed; the call didn't run." : "The host's permission check failed.";
+}
 
 /** The fields of each kind of tool source after `kind`, and whether each may be `null`. */
 const SOURCE_FIELDS: Readonly<Record<ToolSource["kind"], Readonly<Record<string, boolean>>>> = {
@@ -208,17 +213,22 @@ export function faultText(error: unknown): string {
 }
 
 /**
- * Return the ruling of the hook's `answer`: what it gave, or, when it threw or rejected (`fault`)
- * or gave no valid decision (`checkDecision`), a refusal with `GATE_FAILED_TEXT`, warning `where`
- * and its error through `warn`; the model never reads the error.
+ * Return the ruling of the hook's `answer` about start `attempt` of a call: what it gave, or, when it
+ * threw or rejected (`fault`) or gave no valid decision (`checkDecision`), a refusal with
+ * `gateFailedText`, warning `where` and its error through `warn`; the model never reads the error.
  */
-export function gateRuling(answer: { readonly value: unknown } | { readonly fault: unknown }, where: string, warn: (message: string) => void): GateRuling {
+export function gateRuling(
+  answer: { readonly value: unknown } | { readonly fault: unknown },
+  attempt: number,
+  where: string,
+  warn: (message: string) => void,
+): GateRuling {
   try {
     if ("fault" in answer) throw answer.fault;
     return checkDecision(answer.value);
   } catch (error) {
     warn(`${where}: ${faultText(error)}; the call is refused`);
-    return { refuse: GATE_FAILED_TEXT };
+    return { refuse: gateFailedText(attempt) };
   }
 }
 

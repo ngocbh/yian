@@ -81,7 +81,7 @@ import { isReportedToolError, isToolCheckError, ownModelText, ReportedToolError 
 import {
   type BeforeToolCall,
   type FlowCallScope,
-  GATE_FAILED_TEXT,
+  gateFailedText,
   type GatedCall,
   gatedCall as gatedView,
   type GateRuling,
@@ -710,7 +710,7 @@ interface PlannedCall {
 interface GateTarget {
   /** Return what its tool's `gateTarget` gives (`ToolSet.gateTarget`), unchecked; `null` for none. */
   readonly read: () => unknown;
-  /** The text the model reads when the target fails: the tool's `refuseUngated`, else `GATE_FAILED_TEXT`. */
+  /** The text the model reads when the target fails: the tool's `refuseUngated`, else `gateFailedText`. */
   readonly failed: string;
 }
 
@@ -1025,7 +1025,7 @@ async function checkCall(turn: ToolTurn, call: ToolCallPart, index: number, grou
   const origin = toolset.sourceOf(ref);
   const source = toolset.gate === null || released || asksUser(origin) ? null : origin;
   const options = { node: ctx.nodeId, callId, attempt, signal: nodeSignal(turn), ...signals };
-  const failed = refusal ?? GATE_FAILED_TEXT;
+  const failed = refusal ?? gateFailedText(attempt);
   const target = source === null ? null : { read: () => toolset.gateTarget(checked, options), failed };
   const gate = { source, target, attempt };
   const planned = { call, index, callId, deadline, refused: null, flow: origin.kind === "flow", ...gate, interrupted, steered, window, invoke };
@@ -1455,7 +1455,7 @@ function gatedCall(turn: ToolTurn, planned: AskedCall, groupEnd: number): Asked 
 /**
  * Return the hook's answers about `asking` as the group's refusals, notes and holds, in call order.
  * An answer that threw or rejected, or that isn't a valid decision (`checkDecision`), refuses its
- * call with `GATE_FAILED_TEXT` and warns with its error, which the model never reads. A call whose
+ * call with `gateFailedText` and warns with its error, which the model never reads. A call whose
  * target failed has no answer: it is refused with its target's failure text, with a warning.
  */
 function decide(
@@ -1479,7 +1479,7 @@ function decide(
       continue;
     }
     const where = `node ${reprText(turn.ctx.nodeId)}: beforeToolCall failed for tool ${reprText(planned.call.name)}`;
-    ruling = gateRuling(answers.get(planned)!, where, warn);
+    ruling = gateRuling(answers.get(planned)!, planned.attempt, where, warn);
     if ("refuse" in ruling) refusals.set(planned, ruling.refuse);
     else if ("hold" in ruling) holds.add(planned);
     else if (ruling.note !== null) notes.set(planned, ruling.note);

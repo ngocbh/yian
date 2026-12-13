@@ -57,8 +57,8 @@ import {
 import { commitPrepared, DeliveryRefused, type PreparedTransition } from "../src/runtime/state.ts";
 import { type BackgroundClaim, pending, type ToolContext } from "../src/tools/context.ts";
 import { ReportedToolError } from "../src/tools/errors.ts";
-import { type FunctionTool, tool } from "../src/tools/function_tools.ts";
-import type { GatedCall } from "../src/tools/gate.ts";
+import { FunctionTool, tool } from "../src/tools/function_tools.ts";
+import type { BeforeToolCall, GatedCall } from "../src/tools/gate.ts";
 import { mcpServer } from "../src/tools/mcp.ts";
 import { type ToolEntry, toolGroups } from "../src/tools/registry.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
@@ -2571,15 +2571,26 @@ test("a re-attach without a hook honours the tool's refuseUngated: it is refused
   expect(sendsOf(log).find((sent) => sent.key === `background:${H}:end`)!.value).toMatchObject({ parts: [{ text: expect.stringContaining("never run unchecked") }] });
 });
 
-test("a hook that fails refuses a re-attach with the loop's text, and a host stop while it is asked is the stop", async () => {
-  const one = await movedResumable({ gate: true });
-  await disposeBackground(one.log);
+test.each<[string, BeforeToolCall, (() => never) | null]>([
+  ["throws", () => { throw new Error("SECRET"); }, null],
+  ["gives no valid decision", () => "yes" as never, null],
+  ["isn't asked, as the call's target fails", () => undefined, () => { throw new Error("SECRET"); }],
+])("a re-attach whose hook %s is refused, and its note never says that the call, which had started, didn't run", async (_, beforeToolCall, gateTarget) => {
+  const { log, drive, handles } = await movedResumable({ gate: true });
+  await disposeBackground(log);
   const again = slowTool({ wait: 0 }, { target: { type: "string" } }, { resumable: true });
-  await withWarnings(() => {}, () => advance({ ...one.drive, tools: { build: again.tool }, beforeToolCall: () => { throw new Error("hook bug"); } }));
-  expect(sendsOf(one.log).find((sent) => sent.key === `background:${one.handles[0]}:end`)!.value).toMatchObject({
-    parts: [{ text: expect.stringContaining("The host's permission check failed; the call didn't run.") }],
-  });
-  // A stop while the hook decides, even one that never answers, ends the advance with the stop.
+  const build = gateTarget === null ? again.tool : new FunctionTool({ ...again.tool, gateTarget });
+  await withWarnings(() => {}, () => advance({ ...drive, tools: { build }, beforeToolCall }));
+  expect(again.calls).toEqual([]);
+  const [{ text }] = (sendsOf(log).find((sent) => sent.key === `background:${handles[0]}:end`)!.value as { parts: { text: string }[] }).parts as [{ text: string }];
+  expect(text.slice(text.indexOf("The host"))).toBe(
+    "The host refused to resume it after a restart: The host's permission check failed. How its first run ended is unknown; check before retrying.",
+  );
+});
+
+test("a host stop while the hook is asked about a re-attach is the stop", async () => {
+  // Even when the hook never answers, the stop ends the advance.
+  const again = slowTool({ wait: 0 }, { target: { type: "string" } }, { resumable: true });
   const two = await movedResumable({ gate: true });
   await disposeBackground(two.log);
   const stop = new AbortController();

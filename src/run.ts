@@ -259,7 +259,7 @@ import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
 import { isMcpServer, listingDigest, type McpServer, type MemberGroup, NO_LISTINGS, recordedListing, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
-import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
+import { type BeforeToolCall, checkGateText, gatedCall, gateFailedText, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
 import { type FunctionTool, type RecordedTool, recordedTool } from "./tools/function_tools.ts";
 import {
   checkVisibleNames,
@@ -899,7 +899,7 @@ async function pickUp(state: RunState, call: BackgroundCall, owner: LogOwner, ru
     const { call: gated, fault } = gatedCall(fields, () => tools.gateTarget(checked, options));
     if (fault !== null) {
       warn(`node ${reprText(call.node)}: tool ${reprText(call.tool)}'s gateTarget failed: ${fault}; its re-attach is refused`);
-      return { refused: refusal ?? GATE_FAILED_TEXT };
+      return { refused: refusal ?? gateFailedText(attempt) };
     }
     const asked = (async () => {
       try {
@@ -912,7 +912,7 @@ async function pickUp(state: RunState, call: BackgroundCall, owner: LogOwner, ru
     const stopped = new Promise<null>((resolve) => (stop.aborted ? resolve(null) : stop.addEventListener("abort", () => resolve(null), { once: true })));
     const answer = await Promise.race([asked, stopped]);
     signal?.throwIfAborted();
-    const ruling = gateRuling(answer!, `node ${reprText(call.node)}: beforeToolCall failed for the re-attach of tool ${reprText(call.tool)}`, warn);
+    const ruling = gateRuling(answer!, attempt, `node ${reprText(call.node)}: beforeToolCall failed for the re-attach of tool ${reprText(call.tool)}`, warn);
     if ("refuse" in ruling) return { refused: ruling.refuse };
     if ("hold" in ruling) return { lost: true, held: true };
   }

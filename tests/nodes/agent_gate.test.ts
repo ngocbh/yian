@@ -32,7 +32,7 @@ import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { pending } from "../../src/tools/context.ts";
 import { FunctionTool, tool, type ToolOptions } from "../../src/tools/function_tools.ts";
-import { type BeforeToolCall, GATE_FAILED_TEXT, type GatedCall, type GateDecision, type ToolSource } from "../../src/tools/gate.ts";
+import { type BeforeToolCall, gateFailedText, type GatedCall, type GateDecision, type ToolSource } from "../../src/tools/gate.ts";
 import { nodeScopeKey } from "../../src/tools/grants.ts";
 import { registerTool, TOOL_REGISTRY, ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
@@ -262,8 +262,8 @@ test.each<[string, () => unknown, RegExp]>([
   );
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(ran).toEqual([]);
-  expect(stepsOf(log)[1]).toMatchObject({ call_id: "c1", output: GATE_FAILED_TEXT, closed: "refused" });
-  expect(read(model, 1)).toEqual([["c1", GATE_FAILED_TEXT, true]]);
+  expect(stepsOf(log)[1]).toMatchObject({ call_id: "c1", output: gateFailedText(1), closed: "refused" });
+  expect(read(model, 1)).toEqual([["c1", gateFailedText(1), true]]);
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toStartWith("node 'reply': beforeToolCall failed for tool 'lookup': ");
   expect(warnings[0]).toEndWith("; the call is refused");
@@ -629,7 +629,7 @@ test("a flow call the hook fails on takes no scope number: the allowed call afte
   expect((await quiet(() => run(uncut, model))).status).toBe("succeeded");
   expect([shape(uncut).slice(0, 3), scopesOf(uncut)]).toEqual([["model_call", "refused", "pending"], ["reply/shout#0"]]);
   expect(read(model, 1)).toEqual([
-    ["c1", GATE_FAILED_TEXT, true],
+    ["c1", gateFailedText(1), true],
     ["c2", "YES", false],
   ]);
   for (let k = through(uncut, "model_call"); k < readRunLog(uncut).length; k++) {
@@ -2032,7 +2032,7 @@ test.each<[string, () => unknown, RegExp]>([
 ])("a target that is %s refuses the call with a warning, the model reading the failed check's text or the tool's ungated refusal; the hook isn't asked", async (_, gateTarget, message) => {
   for (const refuseUngated of [null, "Ask the user."]) {
     const run = await targetRun({ gateTarget: gateTarget as ToolOptions["gateTarget"], refuseUngated });
-    expectTargetRefused(run, refuseUngated ?? GATE_FAILED_TEXT, message);
+    expectTargetRefused(run, refuseUngated ?? gateFailedText(1), message);
   }
   // A rejection nothing handled would surface by now.
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -2053,7 +2053,7 @@ test("a target that would make the hold step over the run's YIAN_MAX_EVENT_BYTES
   const message = /failed: its target makes a hold of 3\d\d\d bytes, over the run's limit of 1500 \(YIAN_MAX_EVENT_BYTES\);/;
   for (const refuseUngated of [null, "Ask the user."]) {
     const run = await targetRun({ gateTarget: () => ({ text: "x".repeat(3000) }), refuseUngated }, { YIAN_MAX_EVENT_BYTES: "1500" });
-    expectTargetRefused(run, refuseUngated ?? GATE_FAILED_TEXT, message);
+    expectTargetRefused(run, refuseUngated ?? gateFailedText(1), message);
   }
 });
 

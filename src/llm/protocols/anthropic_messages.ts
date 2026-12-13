@@ -6,8 +6,12 @@
  * lifted to `system`, and a later system message stays in place only where the model accepts
  * it, else it is hoisted to `system` with a warning. An assistant message is sent as its blocks
  * in part order, so a replayed turn goes back as the API sent it; its thinking goes back with its
- * signature to the provider and account that wrote it, from any Claude model. A user message's
- * inline JPEG, PNG, GIF or WebP image is sent as a base64 `image` block. Tool ids the API
+ * signature to the provider and account that wrote it, from any Claude model. A model with preserved
+ * thinking can refuse a thinking block whose prefix (the `system`, `tools`, messages and blocks of
+ * its own message before it) changed since it was written, so its thinking records hold a hash of
+ * that prefix, and a request leaves out all thinking up to the last block whose prefix changed. A
+ * block after one that doesn't go back as written is never sent. A user message's inline
+ * JPEG, PNG, GIF or WebP image is sent as a base64 `image` block. Tool ids the API
  * refuses are hashed to ones it accepts, the same on the call and its result. Tools are sent with
  * their schema as `input_schema`, and a tool choice only with tools. A request that defines no
  * tools sends the history's calls and results as text: the API is reported to refuse `tool_use`
@@ -50,6 +54,7 @@ import {
   type Message,
   NamedTool,
   type Part,
+  put,
   ReasoningPart,
   readReplayRecord,
   type ReplayDegradedReason,
@@ -72,11 +77,12 @@ const EMPTY_USER = "an empty user message was not sent; Anthropic rejects empty 
 const CHOICE_TYPES = { auto: "auto", required: "any", none: "none" } as const;
 // The tool ids the API accepts on `tool_use` and `tool_result`.
 const TOOL_ID = /^[a-zA-Z0-9_-]+$/;
-// The fields of a reasoning part's replay record; it holds exactly one.
-const REASONING_FIELDS = ["signature", "redacted"];
+// The fields of a reasoning part's replay record: exactly one of the first two, and from a model
+// with preserved thinking the hash of the block's prefix, `null` when the prefix can't be sent again.
+const REASONING_FIELDS = ["signature", "redacted", "prefix_sha256"];
 
-// The string field each delta type carries; other delta types (`citations_delta`) are ignored. Read
-// before the block lookup, so a delta's field is checked and unknown deltas skipped in one place.
+// The string field each delta type carries, checked whether or not a part takes it; other delta types
+// (`citations_delta`) are skipped.
 const DELTA_FIELDS: ReadonlyMap<string, string> = new Map([
   ["text_delta", "text"],
   ["thinking_delta", "thinking"],
@@ -102,14 +108,17 @@ const STREAM_ERROR_KINDS: ReadonlyMap<string, ErrorKind> = new Map<string, Error
   ["request_too_large", "bad_request"],
 ]);
 
+/** A thinking block's prefix hash: `null` if the prefix can't be sent again, `undefined` if none was taken. */
+type Prefix = string | null | undefined;
+
 /**
  * A content block being streamed. `index` is its part index, `null` for a text block until its
  * first text; a call's `args` is its joined `partial_json`, `null` until the first piece.
  */
 type Block =
   | { kind: "text"; index: number | null; text: string }
-  | { kind: "thinking"; index: number | null; text: string; signature: string }
-  | { kind: "redacted"; index: number | null; data: string }
+  | { kind: "thinking"; index: number | null; text: string; signature: string; prefix?: Prefix }
+  | { kind: "redacted"; index: number | null; data: string; prefix?: Prefix }
   | { kind: "call"; index: number | null; id: string; name: string; args: string | null; input: JsonValue | undefined };
 
 /** A turn after merging: consecutive system texts, a user turn's blocks, or an assistant message. */
@@ -128,7 +137,7 @@ export interface AnthropicMessagesOptions {
   account?: string | null;
   /** The provider block, merged into every body after yian's fields; copied. */
   block?: JsonObject | null;
-  /** Called once per assistant message holding a reasoning record that can't be used. */
+  /** Called once per assistant message whose reasoning is left out for a record that can't be used. */
   onReplayDegraded?: (reason: ReplayDegradedReason) => void;
 }
 
@@ -193,6 +202,12 @@ export class AnthropicMessages implements SseProtocol {
    * propagates). The final assistant message is stripped at the end, and an empty assistant
    * message is skipped unless it is the final one.
    *
+   * On a model with preserved thinking, when what comes before a history block isn't what its
+   * record's prefix was taken of, all thinking up to and including the last such block is left out,
+   * `onReplayDegraded` being called with `other_prefix` for each message that loses some. Its text
+   * and calls stay, also while a call is open: the API needs thinking before a call only with
+   * `thinking: {type: "enabled"}`, which these models don't take.
+   *
    * A request with no tools sends each call as a text block in its place,
    * `Called the tool NAME (call id ID) with ARGUMENTS.` (the arguments as compact JSON, `{}` for an
    * invalid call), and each tool result as a user text block, `The tool NAME (call id ID) returned:
@@ -207,12 +222,10 @@ export class AnthropicMessages implements SseProtocol {
    */
   buildBody(request: Request): JsonObject {
     const authored = request.messages.map((message) => withAuthorWrapper(message));
-    const [system, messages] = this.#messages(authored, request.tools.length === 0);
-    const body: JsonObject = {
-      model: this.model,
-      max_tokens: modelProfile(PROTOCOL, this.model).maxTokens,
-      messages,
-    };
+    const written = new Map<JsonObject, string>();
+    const [system, messages] = this.#messages(authored, request.tools.length === 0, written);
+    const { maxTokens, preservedThinking } = modelProfile(PROTOCOL, this.model);
+    const body: JsonObject = { model: this.model, max_tokens: maxTokens, messages };
     if (system !== null) body["system"] = system;
     if (request.tools.length > 0) {
       body["tools"] = request.tools.map(tool);
@@ -224,7 +237,41 @@ export class AnthropicMessages implements SseProtocol {
     }
     body["stream"] = true;
     if (this.#block) mergeRequestBody(body, this.#block);
+    // Last, so the prefix is what goes on the wire.
+    if (preservedThinking && written.size > 0) this.#leaveOutStale(body, written);
     return body;
+  }
+
+  /**
+   * Take the thinking out of `body`'s messages up to the last one holding a block whose prefix
+   * changed, calling `onReplayDegraded` for each message that loses some.
+   *
+   * Blocks before that one go too, even where their own prefix is back as it was: the API asks that
+   * a block once out stay out, and that the blocks sent be an unbroken run. The run holds because
+   * the blocks after it were written with these same blocks out, unless a flow edits its own
+   * history.
+   *
+   * @param written The prefix each thinking block was written after, for those whose record holds it.
+   */
+  #leaveOutStale(body: JsonObject, written: ReadonlyMap<JsonObject, string>): void {
+    const messages = body["messages"] as JsonObject[];
+    const now = prefixes(body);
+    const last = messages.findLastIndex(({ content }, i) => {
+      const blocks = blocksOf(content!);
+      let prefix = now[i]!;
+      return blocks.slice(0, blocks.findLastIndex(isThinking) + 1).some((block) => {
+        if (isThinking(block)) return (written.get(block) ?? prefix) !== prefix;
+        prefix = prefixAfter(prefix, block);
+        return false;
+      });
+    });
+    for (const message of messages.slice(0, last + 1)) {
+      const blocks = blocksOf(message["content"]!);
+      const kept = blocks.filter((block) => !isThinking(block));
+      if (kept.length === blocks.length) continue;
+      message["content"] = loneText(kept) ?? kept;
+      this.#onReplayDegraded?.("other_prefix");
+    }
   }
 
   /**
@@ -242,20 +289,37 @@ export class AnthropicMessages implements SseProtocol {
    * `null` value replacing nothing.
    *
    * @param frames The reply's server-sent events, in order.
+   * @param body The body the reply answers, as `buildBody` built it; with `null`, no record holds a
+   *   prefix.
    * @returns The deltas, a `PartDone` at each block's stop (a thinking part with a record of its
-   *   non-empty signature, a redacted one of its non-empty data), then at `message_stop` or the
-   *   end of the stream a `PartDone` for each part still open in index order, `UsageReport` when
-   *   any usage came, and `Finish`: `length` for `max_tokens`, `tool_calls` for any other reason
-   *   when a call came, `stop` for `end_turn`, `stop_sequence` and `tool_use`, else the reason.
-   *   Nothing after `message_stop` is read.
+   *   non-empty signature, a redacted one of its non-empty data, both with the hash of their prefix
+   *   on a model with preserved thinking, `null` after a block that won't go back as written), then
+   *   at `message_stop` or the end of the stream a `PartDone` for each part still open in index
+   *   order, `UsageReport` when any usage came, and `Finish`: `length` for `max_tokens`,
+   *   `tool_calls` for any other reason when a call came, `stop` for `end_turn`, `stop_sequence` and
+   *   `tool_use`, else the reason. Nothing after `message_stop` is read.
    * @throws {ProviderError} For an error event (kind from its type), a `refusal` (`refused`),
    *   `pause_turn` (`incomplete`) or `model_context_window_exceeded` (`context_length`) stop
    *   reason, a stream that ends with no stop reason (`incomplete`, retryable), or an event that
    *   is not JSON or holds a field or usage that cannot be read (`protocol`). The message holds
    *   the provider's text uncapped.
    */
-  async *parse(frames: AsyncIterable<SSEEvent>): AsyncGenerator<Event> {
+  async *parse(frames: AsyncIterable<SSEEvent>, body: JsonObject | null = null): AsyncGenerator<Event> {
     const provider = this.provider;
+    const keepsPrefix = body !== null && modelProfile(PROTOCOL, this.model).preservedThinking;
+    // The prefix of the reply's next thinking block, and the blocks started since the last one, `null`
+    // for what doesn't go back as written. The body is hashed at the first, once for the reply.
+    let prefix: Prefix;
+    const since: (Block | null)[] = [];
+    const prefixHere = (): Prefix => {
+      if (!keepsPrefix) return undefined;
+      if (prefix === undefined) prefix = prefixes(body).at(-1)!;
+      for (const block of since.splice(0)) {
+        const back = block && sentBack(this.#part(block));
+        prefix = prefix && back && prefixAfter(prefix, back);
+      }
+      return prefix;
+    };
     // The started blocks by wire index; a block type that opens no part has none.
     const blocks = new Map<bigint, Block>();
     // The opened parts not yet done, by part index.
@@ -303,6 +367,8 @@ export class AnthropicMessages implements SseProtocol {
           const content = data["content_block"];
           if (!isPlainObject(content)) throw invalid();
           const block = startBlock(content, invalid);
+          if (block?.kind === "thinking" || block?.kind === "redacted") block.prefix = prefixHere();
+          else since.push(losesField(content) ? null : block);
           if (block === null) continue;
           blocks.set(wireIndex, block);
           if (block.kind === "text") {
@@ -321,10 +387,14 @@ export class AnthropicMessages implements SseProtocol {
           if (!isPlainObject(delta)) throw invalid();
           const deltaType = delta["type"];
           const field = typeof deltaType === "string" ? DELTA_FIELDS.get(deltaType) : undefined;
-          if (field === undefined) continue;
+          const block = blocks.get(wireIndex);
+          if (field === undefined) {
+            // Thinking isn't compared as content.
+            if (block?.kind !== "thinking" && block?.kind !== "redacted") since.push(null);
+            continue;
+          }
           const piece = delta[field];
           if (typeof piece !== "string") throw invalid();
-          const block = blocks.get(wireIndex);
           // A delta after its block's stop is dropped: the part is done.
           if (block?.index != null && !open.has(block.index)) continue;
           if (deltaType === "text_delta" && block?.kind === "text") {
@@ -378,12 +448,12 @@ export class AnthropicMessages implements SseProtocol {
    */
   #part(block: Block): Part {
     if (block.kind === "text") return new TextPart(block.text);
-    if (block.kind === "thinking") {
-      const fields: JsonObject = block.signature ? { signature: block.signature } : {};
-      return new ReasoningPart(block.text, replayRecord(this.#key, fields));
-    }
-    if (block.kind === "redacted") {
-      return new ReasoningPart("", replayRecord(this.#key, block.data ? { redacted: block.data } : {}));
+    if (block.kind === "thinking" || block.kind === "redacted") {
+      const fields: JsonObject = {};
+      if (block.kind === "thinking" && block.signature) fields["signature"] = block.signature;
+      if (block.kind === "redacted" && block.data) fields["redacted"] = block.data;
+      if (Object.keys(fields).length > 0 && block.prefix !== undefined) fields["prefix_sha256"] = block.prefix;
+      return new ReasoningPart(block.kind === "thinking" ? block.text : "", replayRecord(this.#key, fields));
     }
     const [args, rawArguments] = block.args === null ? startInput(block.input) : parseArguments(block.args);
     return new ToolCallPart({ id: block.id, name: block.name, arguments: args, rawArguments });
@@ -403,9 +473,13 @@ export class AnthropicMessages implements SseProtocol {
 
   /**
    * Return the `system` field (or `null`) and the rendered turns, as LangChain formats them; with
-   * `lower`, calls and tool results as text.
+   * `lower`, calls and tool results as text. Each thinking block's recorded prefix goes to `written`.
    */
-  #messages(messages: readonly Message[], lower: boolean): [JsonValue | null, JsonObject[]] {
+  #messages(
+    messages: readonly Message[],
+    lower: boolean,
+    written: Map<JsonObject, string>,
+  ): [JsonValue | null, JsonObject[]] {
     checkMedia(PROTOCOL, messages);
     const turns = merge(messages, lower);
     // A user turn with nothing to send is left out, so an assistant turn before it is final.
@@ -427,7 +501,7 @@ export class AnthropicMessages implements SseProtocol {
       }
       let content: JsonValue;
       if (turn.role === "assistant") {
-        content = assistantContent(turn.message, i === lastNonSystem, this.#reasoning(turn.message), lower);
+        content = assistantContent(turn.message, i === lastNonSystem, this.#reasoning(turn.message, written), lower);
         // The API refuses empty content on every message but the final assistant one.
         if (content === "" && i !== lastNonSystem) continue;
         for (const each of pending) rendered.push({ role: "system", content: each });
@@ -453,12 +527,16 @@ export class AnthropicMessages implements SseProtocol {
    * All of the message's reasoning is left out when any reasoning part is unsigned (no record, or
    * this route's envelope-only record) or has an unusable record: with preserved thinking a
    * signature binds every block before it, so sending part of a turn's reasoning risks a refusal.
+   * On a model with preserved thinking, a block whose prefix can't be sent again is left out alone.
+   * Neither it nor an unsigned part is signalled: nothing changed since the reply.
    *
+   * @param written Gets each block's recorded prefix.
    * @returns Each part's `thinking` or `redacted_thinking` block, `null` for a part that isn't
    *   reasoning, all `null` when the reasoning is left out.
    * @throws {TypeError} If the message holds a tool result.
    */
-  #reasoning(message: Message): (JsonObject | null)[] {
+  #reasoning(message: Message, written: Map<JsonObject, string>): (JsonObject | null)[] {
+    const { preservedThinking } = modelProfile(PROTOCOL, this.model);
     const blocks: (JsonObject | null)[] = [];
     let reason: ReplayDegradedReason | null = null;
     let unsigned = false;
@@ -477,10 +555,10 @@ export class AnthropicMessages implements SseProtocol {
       const read = reasoningBlock(part, this.#key);
       if (!read.ok) reason ??= read.reason;
       else if (read.block === null) unsigned = true;
-      blocks.push(read.ok ? read.block : null);
+      else if (typeof read.prefix === "string") written.set(read.block, read.prefix);
+      blocks.push(read.ok && !(preservedThinking && read.prefix === null) ? read.block : null);
     }
     if (reason !== null) this.#onReplayDegraded?.(reason);
-    // An unsigned part is no record mismatch, so nothing is signalled for it.
     return reason !== null || unsigned ? message.parts.map(() => null) : blocks;
   }
 
@@ -580,6 +658,13 @@ function callText(part: ToolCallPart): string {
   return escapeAuthorTags(`Called the tool ${part.name} (call id ${toolId(part.id)}) with ${args}.`);
 }
 
+/** Return a call's `tool_use` block, an invalid one with empty `input`. */
+function toolUse(part: ToolCallPart): JsonObject {
+  // Copied so changing a body cannot change the message it came from.
+  const input = part.arguments === null ? {} : copyJson(part.arguments);
+  return { type: "tool_use", id: toolId(part.id), name: part.name, input };
+}
+
 /** Return a `text` block. */
 function textBlock(text: string): JsonObject {
   return { type: "text", text };
@@ -625,9 +710,7 @@ function assistantContent(
     } else if (part instanceof ToolCallPart && lower) {
       blocks.push(textBlock(callText(part)));
     } else if (part instanceof ToolCallPart) {
-      // Copied so changing a body cannot change the message it came from.
-      const input = part.arguments === null ? {} : copyJson(part.arguments);
-      blocks.push({ type: "tool_use", id: toolId(part.id), name: part.name, input });
+      blocks.push(toolUse(part));
     } else if (thinking !== null) {
       blocks.push(thinking);
     }
@@ -647,28 +730,99 @@ function assistantContent(
 /**
  * Read a reasoning part's replay record and return the block it replays as: `thinking` with its
  * `signature`, or `redacted_thinking` with its `redacted` data; `null` for an envelope-only
- * record, which this route writes for unsigned thinking.
+ * record, which this route writes for unsigned thinking. `prefix` is the hash of the prefix the
+ * block was written after, as its record holds it.
  *
- * A record with fields but not exactly one of them as a non-empty string is `malformed`.
+ * A record with fields but not exactly one of `signature` and `redacted`, as a non-empty string, or
+ * with a prefix that is neither a string nor `null`, is `malformed`.
  */
 function reasoningBlock(
   part: ReasoningPart,
   key: ReplayKey,
-): { ok: true; block: JsonObject | null } | { ok: false; reason: ReplayDegradedReason } {
+): { ok: true; block: JsonObject | null; prefix: Prefix } | { ok: false; reason: ReplayDegradedReason } {
   // Anthropic accepts thinking another Claude model wrote, so the model need not match.
   const read = readReplayRecord(part.providerPayload, key, REASONING_FIELDS, { matchModel: false });
   if (!read.ok) return read;
-  if (Object.keys(read.fields).length === 0) return { ok: true, block: null };
-  const { signature, redacted } = read.fields;
-  if (Object.keys(read.fields).length === 1) {
+  if (Object.keys(read.fields).length === 0) return { ok: true, block: null, prefix: undefined };
+  const { signature, redacted, prefix_sha256: prefix } = read.fields;
+  const prefixReads = prefix === undefined || prefix === null || typeof prefix === "string";
+  if ((signature === undefined) !== (redacted === undefined) && prefixReads) {
     if (typeof signature === "string" && signature !== "") {
-      return { ok: true, block: { type: "thinking", thinking: part.text, signature } };
+      return { ok: true, block: { type: "thinking", thinking: part.text, signature }, prefix };
     }
     if (typeof redacted === "string" && redacted !== "") {
-      return { ok: true, block: { type: "redacted_thinking", data: redacted } };
+      return { ok: true, block: { type: "redacted_thinking", data: redacted }, prefix };
     }
   }
   return { ok: false, reason: "malformed" };
+}
+
+/**
+ * Return the hash of the prefix of each of `body`'s messages, then of a reply to it: the SHA-256 of
+ * the `system`, `tools` and messages before, as sent.
+ *
+ * It leaves out what doesn't count as a change to the API: the body's other fields, key order,
+ * `cache_control` markers, and thinking that was left out since.
+ */
+function prefixes(body: JsonObject): string[] {
+  const hash = createHash("sha256");
+  // Compact JSON holds no line break, so the lines can't run together.
+  const add = (value: JsonValue) => hash.update(`${encodeBody(compared(value))}\n`).copy().digest("hex");
+  const { system = null, tools = null, messages } = body;
+  const turns = (messages as JsonObject[]).map(({ role, content }) => {
+    const kept = blocksOf(content!).filter((block) => !isThinking(block));
+    return { role: role!, content: kept };
+  });
+  return [{ system: system && blocksOf(system), tools }, ...turns].map(add);
+}
+
+/** Return the prefix after `block`, a text or call in a thinking block's own message, from the one before it. */
+function prefixAfter(prefix: string, block: JsonObject): string {
+  return createHash("sha256").update(`${prefix}\n${encodeBody(compared(block))}`).digest("hex");
+}
+
+/**
+ * Return the block a reply's text or call goes back as, or `null` when that isn't as written: a
+ * whitespace-only text, or a call whose arguments can't be read or whose id the API refuses.
+ */
+function sentBack(part: Part): JsonObject | null {
+  if (part instanceof ToolCallPart) return part.arguments === null || toolId(part.id) !== part.id ? null : toolUse(part);
+  const block = textBlock((part as TextPart).text);
+  return isSendable(block) ? block : null;
+}
+
+/**
+ * Return whether a started block holds a field no part keeps: a text's citations, a call's toolset,
+ * or a caller other than the model itself.
+ */
+function losesField({ citations, toolset_name: toolset, caller }: JsonObject): boolean {
+  const cited = Array.isArray(citations) && citations.length > 0;
+  return cited || !!toolset || (isPlainObject(caller) && caller["type"] !== "direct");
+}
+
+/**
+ * Copy `value` as the API compares it: keys sorted and `cache_control` markers left out, but not
+ * inside a tool's `input_schema` or a call's `input`, where the name is data.
+ */
+function compared(value: JsonValue, data = false): JsonValue {
+  if (Array.isArray(value)) return value.map((each) => compared(each, data));
+  if (!isPlainObject(value)) return value;
+  const copy: JsonObject = {};
+  for (const key of Object.keys(value).sort((a, b) => (a < b ? -1 : 1))) {
+    if (key === "cache_control" && !data) continue;
+    put(copy, key, compared(value[key]!, data || key === "input_schema" || key === "input"));
+  }
+  return copy;
+}
+
+/** Return `system` or a message's content as blocks, a string being one text block. */
+function blocksOf(content: JsonValue): JsonObject[] {
+  return typeof content === "string" ? [textBlock(content)] : (content as JsonObject[]);
+}
+
+/** Return whether a block is `thinking` or `redacted_thinking`. */
+function isThinking(block: JsonObject): boolean {
+  return block["type"] === "thinking" || block["type"] === "redacted_thinking";
 }
 
 /**

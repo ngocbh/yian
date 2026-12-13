@@ -274,7 +274,12 @@ const SCENARIOS: Record<string, Scenario> = {
         calls: [doubleCall],
         finish: "tool_calls",
         reasoning: "",
-        records: [{ signature: "SIG-2" }, null],
+        // The hash of the request's prefix. Were it computed otherwise, histories already recorded
+        // would lose their thinking once.
+        records: [
+          { signature: "SIG-2", prefix_sha256: "8e8b1deb0440958ecc15348a035b85ec1a4e13627ac7c48a4a62fd13bb49903c" },
+          null,
+        ],
       },
       answer6,
     ],

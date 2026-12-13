@@ -20,7 +20,7 @@ import { OllamaChat } from "../../src/llm/protocols/ollama_chat.ts";
 import { OpenAIChat } from "../../src/llm/protocols/openai_chat.ts";
 import { OpenAIResponses } from "../../src/llm/protocols/openai_responses.ts";
 import { loadCassette } from "../../src/llm/testing.ts";
-import type { JsonValue } from "../../src/typesys/json.ts";
+import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
 
 const DIR = fileURLToPath(new URL("cassettes/", import.meta.url));
 const SONNET = "claude-sonnet-4-5";
@@ -114,9 +114,11 @@ const SECRET_KEYS = new Set(["signature", "redacted", "encrypted_content", "id",
 
 /** Return the assistant message `protocol` parses from the first reply recorded in `cassette`. */
 async function parsed(protocol: Protocol, cassette: string): Promise<Message> {
-  const chunks = loadCassette(join(DIR, cassette)).interactions[0]!.response.chunks!;
-  const bytes = chunks.map((chunk) => new TextEncoder().encode(chunk));
-  const events = protocol.framing === "sse" ? protocol.parse(iterSse(bytes)) : protocol.parse(iterNdjson(bytes));
+  const { request, response } = loadCassette(join(DIR, cassette)).interactions[0]!;
+  const bytes = response.chunks!.map((chunk) => new TextEncoder().encode(chunk));
+  const body = request.json as JsonObject;
+  const events =
+    protocol.framing === "sse" ? protocol.parse(iterSse(bytes), body) : protocol.parse(iterNdjson(bytes), body);
   return (await collect(events)).message;
 }
 

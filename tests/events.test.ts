@@ -301,6 +301,10 @@ const SAMPLES: readonly { event: RunEvent; data: Record<string, unknown> }[] = [
     event: new ReplayDegraded({ nodeId: "n", reason: "other_account" }),
     data: { node_id: "n", reason: "other_account" },
   },
+  {
+    event: new ReplayDegraded({ nodeId: "n", reason: "other_prefix" }),
+    data: { node_id: "n", reason: "other_prefix" },
+  },
   { event: new NodeWaiting({ nodeId: "heard", callIds: ["r/heard/1", "r/heard/2"] }), data: { node_id: "heard", call_ids: ["r/heard/1", "r/heard/2"] } },
   { event: new NodeWoken({ nodeId: "nap", timedOut: ["r/nap/1"] }), data: { node_id: "nap", timed_out: ["r/nap/1"] } },
   { event: new NodeWoken({ nodeId: "heard", timedOut: [] }), data: { node_id: "heard", timed_out: [] } },

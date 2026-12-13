@@ -58,6 +58,7 @@ import { FunctionTool } from "../src/tools/function_tools.ts";
 import { mcpServer } from "../src/tools/mcp.ts";
 import { type JsonObject, logJson } from "../src/typesys/json.ts";
 import { Type, type ValueRecord, ValueKind } from "../src/typesys/values.ts";
+import { anthropicStream, signedThinking, textBlock, toolUse } from "./helpers/anthropic_stub.ts";
 import { killMarkers, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { RecordingSession } from "./helpers/memory_fakes.ts";
 import { aborted, callReply, crashAfter, NO_ENV, serving, textReply } from "./helpers/run_state_fixtures.ts";
@@ -651,50 +652,20 @@ test("a chat loop then its final structured call: each request is the one sent",
   }
 });
 
-/** An Anthropic Messages stream of `blocks`, each a started block and its deltas, ending with `stop`. */
-function anthropicStream(stop: string, ...blocks: [start: object, deltas: object[]][]): string {
-  const event = (type: string, data: object = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-  const usage = { input_tokens: 10, output_tokens: 5 };
-  const message = { id: "msg_1", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], usage };
-  return [
-    event("message_start", { message }),
-    ...blocks.flatMap(([start, deltas], index) => [
-      event("content_block_start", { index, content_block: start }),
-      ...deltas.map((delta) => event("content_block_delta", { index, delta })),
-      event("content_block_stop", { index }),
-    ]),
-    event("message_delta", { delta: { stop_reason: stop }, usage }),
-    event("message_stop"),
-  ].join("");
-}
-
-/** A text block holding `text`, and its one delta. */
-const textBlock = (text: string): [object, object[]] => [{ type: "text", text: "" }, [{ type: "text_delta", text }]];
-
-/** A `tool_use` block calling `name` with `args`, and its one delta. */
-const toolUse = (id: string, name: string, args: object): [object, object[]] => [
-  { type: "tool_use", id, name, input: {} },
-  [{ type: "input_json_delta", partial_json: JSON.stringify(args) }],
-];
-
-/** A signed `thinking` block, and its signature's delta. */
-const signedThinking = (signature: string): [object, object[]] => [
-  { type: "thinking", thinking: "", signature: "" },
-  [{ type: "signature_delta", signature }],
-];
-
 /**
  * Claude Opus 5.5 on a stubbed Messages route, answering with `replies` in turn; each body sent
- * goes to `sent`. `block` is its `anthropic` block, and `structuredOutput` its setting.
+ * goes to `sent`. `block` is its `anthropic` block, and `structuredOutput` its setting; `protocol`
+ * takes the place of the adapter.
  */
 function opusOnStub(
   replies: string[],
   sent: Record<string, unknown>[],
-  options: { block?: JsonObject; structuredOutput?: "native" | "prompt" } = {},
+  options: { block?: JsonObject; structuredOutput?: "native" | "prompt"; protocol?: AnthropicMessages } = {},
 ): RouteModel {
   return new RouteModel({
     route: new Route({ provider: "anthropic", baseUrl: "https://api.example", path: "v1/messages", auth: new NoAuth() }),
-    protocol: new AnthropicMessages({ model: "claude-opus-5-5", provider: "anthropic", block: options.block }),
+    protocol:
+      options.protocol ?? new AnthropicMessages({ model: "claude-opus-5-5", provider: "anthropic", block: options.block }),
     structuredOutput: options.structuredOutput,
     send: async (_url, init) => {
       sent.push(JSON.parse(String(init.body)));
@@ -717,6 +688,14 @@ function bodyShape(body: Record<string, unknown>) {
     format: (body["output_config"] as Record<string, unknown> | undefined)?.["format"] !== undefined,
     last: blocks.map((block) => String(block["text"] ?? block["content"] ?? "")).join(""),
   };
+}
+
+/** The digests `log` records for its chat requests. */
+function chatDigests(log: string): unknown[] {
+  return [...iterRunRecords(log, { kinds: ["node_step"] })]
+    .map(({ envelope }) => (envelope!.record as NodeStepRecord).step as Record<string, unknown>)
+    .filter((step) => step["kind"] === "model_call" && step["purpose"] === "chat")
+    .map((step) => step["request_sha256"]);
 }
 
 /** Assert every model call `log` lists rebuilds to the request `model` was sent. */
@@ -742,14 +721,10 @@ for (const [output, answer, value, format] of [
     const model = opusOnStub(replies, sent);
     const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5").replace("!int", output);
     const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") } });
-    // The chat requests keep the digests they had when the structured call sent only its own tool.
-    const digests = [...iterRunRecords(log, { kinds: ["node_step"] })]
-      .map(({ envelope }) => (envelope!.record as NodeStepRecord).step as Record<string, unknown>)
-      .filter((step) => step["kind"] === "model_call" && step["purpose"] === "chat")
-      .map((step) => step["request_sha256"]);
-    expect(digests).toEqual([
+    // Pinned, so a change to what a request or a thinking record holds shows here.
+    expect(chatDigests(log)).toEqual([
       "14dc7ed04f44b32ba17604a240c921ec8a2c8e54d78a79e7498fff512d6f5f6c",
-      "27a3cd8b45c97deef592c330d6c12a2fef0a1ba538c22291e4a16525ddb43ef7",
+      "ae075c7a9d7f33f27f6520c26cd9cc7c90e652d3641eac3b81c50efffaf615c8",
     ]);
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(result.output).toEqual(value);
@@ -772,6 +747,41 @@ for (const [output, answer, value, format] of [
     await expectRebuilt(log, model);
   });
 }
+
+/** Writes thinking records as they were before they held the hash of their prefix. */
+class RecordsWithoutPrefix extends AnthropicMessages {
+  override parse(frames: Parameters<AnthropicMessages["parse"]>[0]) {
+    return super.parse(frames);
+  }
+}
+
+test("a run recorded before thinking records held their prefix keeps its digests and goes on as it would have", async () => {
+  const replies = () => [...LOOP_REPLIES(), anthropicStream("end_turn", textBlock('{"value":3}'))];
+  const flow = CHAT_THEN_STRUCTURED.replace("claude-test", "claude-opus-5-5");
+  const options = { tools: { lookup: topicTool("lookup") } };
+  const before = (sent: Record<string, unknown>[]) =>
+    opusOnStub(replies(), sent, {
+      protocol: new RecordsWithoutPrefix({ model: "claude-opus-5-5", provider: "anthropic" }),
+    });
+  const sent: Record<string, unknown>[] = [];
+  const { log: whole } = await run(flow, before(sent), {}, options);
+  // The digests such runs recorded before this version, computed the same way now.
+  expect(chatDigests(whole)).toEqual([
+    "14dc7ed04f44b32ba17604a240c921ec8a2c8e54d78a79e7498fff512d6f5f6c",
+    "27a3cd8b45c97deef592c330d6c12a2fef0a1ba538c22291e4a16525ddb43ef7",
+  ]);
+  await expectRebuilt(whole, opusOnStub([], []));
+
+  // Cut after the tool result, then resumed by this version: the recorded thinking is sent as before.
+  const k = readFileSync(whole, "utf8").split("\n").findIndex((line) => line.includes('"tool_result"')) + 1;
+  const log = runLog();
+  await crashAfter(k, () => run(flow, before([]), {}, { ...options, log }));
+  const resumed: Record<string, unknown>[] = [];
+  const result = await advance({ log, models: serving(opusOnStub(replies().slice(1), resumed)), env: NO_ENV, ...options });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(resumed).toEqual(sent.slice(1));
+  expect(JSON.stringify(resumed[0])).toContain('"signature":"SIG-1"');
+});
 
 /** The loop's first two replies: a signed thought and a lookup call, then the loop's last text. */
 const LOOP_REPLIES = () => [

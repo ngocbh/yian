@@ -231,6 +231,15 @@ say so), so there each call and its result go as text, the result quoted:
 `Called the tool github_search (call id toolu_01) with {"q":"x"}.` and
 `The tool github_search (call id toolu_01) returned: "issue 7"`.
 
+The model's thinking goes back with a history's messages. Claude Fable and Mythos 5.1 and 5.2, and
+Claude Opus, Sonnet and Haiku 5.5, can refuse a request with thinking written before a change to the
+system prompt, the tools or an earlier message. On these models yian leaves that thinking out, and
+still sends the text, the tool calls and any later thinking. To keep it, put text that changes every
+turn, such as the time, in a message that stays in the history, not in `system_prompt:`.
+
+yian can't send back a blank text, or a tool call it can't read, as the model wrote it. On the same
+models, thinking that follows one in its own reply is always left out.
+
 ## Structured output
 
 An `output:` of `!str` or `!Optional(str)` keeps the reply as free text. Any other type, such as
@@ -264,8 +273,7 @@ $ yian run extract.yaml --input text="Ada loved the new release."
 - On Claude Fable and Mythos 5.1 and 5.2, and Claude Opus, Sonnet and Haiku 5.5, an agent with
   tools or skills keeps its tools in the structured request, with `tool_choice: none`, whether or
   not the model called any. These models check the thinking sent back against the tools before it.
-  A request with other tools gets a 400 on Fable 5.2, Mythos 5.2 and Mythos 5.1; on the other four
-  it may get a 400, or the model reads thinking written for other tools.
+  With other tools, the thinking that led to the calls would be [left out](#a-list-prompt).
 - That request asks for the answer with a JSON-schema format. It asks in the prompt instead when
   the output holds a `dict`, `object` or `Any` anywhere, such as `list(Any)` or a record with a
   `dict` field, or when the schema has more than 24 optional fields, or more than 16 union types

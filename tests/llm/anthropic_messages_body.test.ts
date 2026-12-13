@@ -312,6 +312,7 @@ describe("system messages", () => {
     "claude-opus-4-8",
     "claude-opus-5-5",
     "claude-sonnet-5-5",
+    "claude-haiku-5-5",
   ];
   for (const model of inPlaceModels) {
     test(`a later system message stays in place on ${model}`, () => {

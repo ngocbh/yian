@@ -39,15 +39,15 @@ interface ProtocolBase {
 /** A wire protocol whose replies are server-sent events. */
 export interface SseProtocol extends ProtocolBase {
   readonly framing: "sse";
-  /** Turn the reply's events into stream events. */
-  parse(frames: AsyncIterable<SSEEvent>): AsyncIterable<Event>;
+  /** Turn the events of the reply to `body`, as `buildBody` built it, into stream events. */
+  parse(frames: AsyncIterable<SSEEvent>, body: JsonObject): AsyncIterable<Event>;
 }
 
 /** A wire protocol whose replies are newline-delimited JSON. */
 export interface NdjsonProtocol extends ProtocolBase {
   readonly framing: "ndjson";
-  /** Turn the reply's JSON values into stream events. */
-  parse(frames: AsyncIterable<JsonValue>): AsyncIterable<Event>;
+  /** Turn the JSON values of the reply to `body`, as `buildBody` built it, into stream events. */
+  parse(frames: AsyncIterable<JsonValue>, body: JsonObject): AsyncIterable<Event>;
 }
 
 /** A provider wire format: how a `Request` is sent and how its reply is read. */
@@ -116,11 +116,12 @@ export class RouteModel implements ChatModel {
   async *#call(request: Request, signal: AbortSignal): AsyncGenerator<Event> {
     const { route, protocol } = this;
     signal.throwIfAborted();
-    const body = encodeBody(protocol.buildBody(request));
+    const body = protocol.buildBody(request);
+    const encoded = encodeBody(body);
     const headers = await route.requestHeaders();
     const exchange = await openExchange(
       route.url(),
-      { method: "POST", headers, body },
+      { method: "POST", headers, body: encoded },
       {
         provider: route.provider,
         credentials: () => route.auth.credentials(),
@@ -139,12 +140,12 @@ export class RouteModel implements ChatModel {
     const head: Head = { chunks: [], size: 0 };
     try {
       if (protocol.framing === "sse") {
-        yield* protocol.parse(iterSse(keepHead(exchange.body, head, () => sse.sseLines === 0), undefined, sse));
+        yield* protocol.parse(iterSse(keepHead(exchange.body, head, () => sse.sseLines === 0), undefined, sse), body);
       } else {
         // A view that stopping leaves open, so a body that turns out not to be NDJSON is read on.
         const view = { [Symbol.asyncIterator]: () => ({ next: () => exchange.body.next() }) };
-        const body = keepHead(view, head, () => ndjson.jsonLines === 0);
-        yield* protocol.parse(iterNdjson(body, undefined, ndjson));
+        const lines = keepHead(view, head, () => ndjson.jsonLines === 0);
+        yield* protocol.parse(iterNdjson(lines, undefined, ndjson), body);
       }
     } catch (error) {
       if (!(error instanceof ProviderError)) throw error;

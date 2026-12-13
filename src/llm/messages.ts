@@ -1016,6 +1016,7 @@ export type ReplayDegradedReason =
   | "other_provider"
   | "other_model"
   | "other_account"
+  | "other_prefix"
   | "unknown_field";
 
 const REPLAY_ENVELOPE: ReadonlySet<string> = new Set(["kind", "v", "provider", "model", "account"]);

@@ -45,6 +45,7 @@ import {
 import { ConnectionStore } from "./auth/store.ts";
 import { azureResourceEndpoint, credentialFieldError, LLMConfig } from "./config.ts";
 import {
+  allowedConnections,
   checkEmbeddingProvider,
   checkModelConfig,
   type Connection,
@@ -342,7 +343,7 @@ function subscriptionModel(
 /**
  * Return the provider, model and connection an `llm_config` (a record of host values, or an `LLMConfig`)
  * selects: those it is bound to, as a run's is, or those it requests of `store` (default the one `env`
- * names) and `env` now (`resolveModelConfig`). Reads no credential.
+ * names) and `env` now, among those `allow` lists (`resolveModelConfig`). Reads no credential.
  *
  * Throws `RangeError` if `checkModelConfig` rejects the config, or nothing gives the provider or its
  * model; `ConnectionFault` if the connection it requests is missing; a `TypeCheckError` for a record
@@ -350,12 +351,17 @@ function subscriptionModel(
  */
 function selectModel(
   config: Readonly<Record<string, unknown>> | LLMConfig,
-  options: { env: Env; store: ConnectionStore | false | undefined },
+  options: { env: Env; store: ConnectionStore | false | undefined; allow: readonly string[] | null },
 ): Selection {
   const selected = selectionOf(resolveModelConfig(configValues(config), options));
   // `resolveModelConfig` binds one or throws.
   const connection = selected.connection!;
   return { ...selected, connection, requested: selected.requested ?? connection.name };
+}
+
+/** Return the allow-list a call's options give (`allowedConnections`): `null`, for all, without the option. */
+function allowOption(options: { readonly allow?: readonly string[] | null }): readonly string[] | null {
+  return "allow" in options ? allowedConnections(options.allow) : null;
 }
 
 /** Return a host's `config` as yian values. Throws `TypeCheckError` for a record that holds a non-yian value. */
@@ -401,9 +407,10 @@ async function resolveAccess(selection: Selection, reading: Reading): Promise<Re
  * Resolve an `llm_config` (a record of host values, or an `LLMConfig`) into a ready chat model.
  *
  * The provider, model and connection come from `selectModel`, with the saved connections of `connections`
- * (`connectionStore`), by default of the store `env` names. The connection's credentials, header values and
- * endpoint are read once, at build, so every call of the model sends one key to its own endpoint; only a
- * ChatGPT subscription's tokens are read again on every request. A model outside the provider's known list
+ * (`connectionStore`), by default of the store `env` names, among those `allow` lists
+ * (`allowedConnections`), by default all. The connection's credentials, header values and endpoint are read
+ * once, at build, so every call of the model sends one key to its own endpoint; only a ChatGPT
+ * subscription's tokens are read again on every request. A model outside the provider's known list
  * gets `onWarning("Model '<model>' is not in the known model list for provider '<p>'. Continuing
  * anyway.")` (default: `warn`, once per text per process); the subscription never warns. A
  * Chat Completions vendor's or Azure deployment's call goes to the Responses API when its `api` is
@@ -415,13 +422,15 @@ async function resolveAccess(selection: Selection, reading: Reading): Promise<Re
  *
  * Throws what `selectModel` and `connectionCredentials` throw: `ConnectionFault` if the connection is gone
  * or changed, or its environment variables are unset or refused; `RangeError` if Azure has no
- * `OPENAI_API_VERSION`; a `TypeError` for `connections` that `connectionStore` refuses.
+ * `OPENAI_API_VERSION`; a `TypeError` for `connections` that `connectionStore` refuses; and what
+ * `allowedConnections` does for `allow`.
  */
 export async function chatModelFromConfig(
   config: Readonly<Record<string, unknown>> | LLMConfig,
   options: {
     env?: Env;
     connections?: Connections;
+    allow?: readonly string[] | null;
     send?: Send;
     scheduler?: Scheduler;
     signal?: AbortSignal;
@@ -434,7 +443,7 @@ export async function chatModelFromConfig(
   // Resolved once, so a relative path names one store for the build and every request after it.
   const store = connectionStore(options, env);
   const reading: Reading = { env, store, signal, scheduler };
-  const resolved = await resolveAccess(selectModel(config, { env, store }), reading);
+  const resolved = await resolveAccess(selectModel(config, { env, store, allow: allowOption(options) }), reading);
   const { provider, model, connection } = resolved;
   const wiring: Wiring = { env, send, scheduler, onReplayDegraded, structuredOutput: resolved.structuredOutput };
   if (connection.method === "subscription") {
@@ -461,20 +470,22 @@ export async function chatModelFromConfig(
  * the route speaks, the Anthropic provider block, whether the route is the ChatGPT subscription,
  * and its `structured_output`.
  *
- * A config a run recorded reads nothing. Any other's connection comes from `connections` and `env`, as
- * `chatModelFromConfig` finds it, and may be missing when the config sets both its provider and model
+ * A config a run recorded reads nothing. Any other's connection comes from `connections`, `allow` and `env`,
+ * as `chatModelFromConfig` finds it, and may be missing when the config sets both its provider and model
  * (`describedModelConfig`).
  *
  * Throws `RangeError` if `checkModelConfig` rejects the config, or nothing gives the provider or its
  * model; `ConnectionFault` if what gives them is a connection that is missing; a `TypeCheckError` for a
- * record that holds a non-yian value; a `TypeError` for `connections` that `connectionStore` refuses.
+ * record that holds a non-yian value; a `TypeError` for `connections` that `connectionStore` refuses; and
+ * what `allowedConnections` does for `allow`.
  */
 export function chatModelTarget(
   config: Readonly<Record<string, unknown>> | LLMConfig,
-  options: { env?: Env; connections?: Connections } = {},
+  options: { env?: Env; connections?: Connections; allow?: readonly string[] | null } = {},
 ): StructuredTarget {
   const { env = processEnv } = options;
-  const described = describedModelConfig(configValues(config), { env, store: connectionStore(options, env) });
+  const given = { env, store: connectionStore(options, env), allow: allowOption(options) };
+  const described = describedModelConfig(configValues(config), given);
   const selection = selectionOf(described);
   const { provider, api, connection, structuredOutput } = selection;
   const subscription = connection?.method === "subscription";
@@ -495,7 +506,7 @@ export function chatModelTarget(
  */
 export function chatModelTakesImages(
   config: Readonly<Record<string, unknown>> | LLMConfig,
-  options: { env?: Env; connections?: Connections } = {},
+  options: { env?: Env; connections?: Connections; allow?: readonly string[] | null } = {},
 ): boolean {
   const target = chatModelTarget(config, options);
   return target.protocol !== null && modelProfile(target.protocol, target.model).imageInput;
@@ -520,8 +531,8 @@ function routeProtocol(provider: string, model: string, api: ChatApi | null, sub
  *
  * The provider and model are both required, never filled from the chat defaults. The connection is the
  * provider's, resolved and read once, at build, as a chat model's (`chatModelFromConfig`), with the saved
- * connections of `connections`; a keyless vLLM sends no auth header. `send` and `scheduler` go to the
- * client, `signal` to the credential read.
+ * connections of `connections`, among those `allow` lists; a keyless vLLM sends no auth header. `send` and
+ * `scheduler` go to the client, `signal` to the credential read.
  *
  * Throws `RangeError` for a config with a credential field (`credentialFieldError`), a provider
  * outside `OPENAI_COMPATIBLE` or an empty model, before anything is read; `AuthError` for an
@@ -533,6 +544,7 @@ export async function embedderFromConfig(
   options: {
     env?: Env;
     connections?: Connections;
+    allow?: readonly string[] | null;
     send?: Send;
     scheduler?: Scheduler;
     signal?: AbortSignal;
@@ -545,7 +557,7 @@ export async function embedderFromConfig(
   if (typeof model !== "string" || model === "") throw new YianRangeError("an embedding model needs a model name");
   const { env = processEnv, send, scheduler, signal } = options;
   const store = connectionStore(options, env);
-  const selection = selectModel({ provider, model }, { env, store });
+  const selection = selectModel({ provider, model }, { env, store, allow: allowOption(options) });
   if (selection.connection.method === "subscription") {
     throw new AuthError("a ChatGPT subscription can't embed; sign in with an API key");
   }
@@ -562,36 +574,38 @@ export async function embedderFromConfig(
   });
 }
 
-/** Each `defaultEmbed` made without `connections`. */
-const ENVIRONMENT_EMBEDS = new WeakSet<Embed>();
+/** The options each `defaultEmbed` was made without, of those a run may be given too. */
+const EMBEDS_WITHOUT = new WeakMap<Embed, ReadonlySet<"connections" | "allow">>();
 
 /**
  * Return the `Embed` that builds a client through `embedderFromConfig` with `env` (default
- * `processEnv`) and `connections` on every call, from that call's provider and model, so each call
- * reads the current saved login; the call's `signal` goes to the build and the requests. `send` and
- * `scheduler` go to each client. Give a run's memories the `connections` the run gets: a run given its
- * own refuses a memory whose embed was made without them (`embedsOnEnvironment`).
+ * `processEnv`), `connections` and `allow` on every call, from that call's provider and model, so each
+ * call reads the current saved login; the call's `signal` goes to the build and the requests. `send` and
+ * `scheduler` go to each client. Give a run's memories the `connections` the run gets, and its
+ * `allowConnections` as `allow`: a run given either refuses a memory whose embed was made without it
+ * (`embedMadeWithout`).
  *
- * Throws `TypeError` for `connections` that `connectionStore` refuses.
+ * Throws what `connectionStore` does for `connections` and `allowedConnections` for `allow`.
  */
 export function defaultEmbed(
   env: Env = processEnv,
-  options: { connections?: Connections; send?: Send; scheduler?: Scheduler } = {},
+  options: { connections?: Connections; allow?: readonly string[] | null; send?: Send; scheduler?: Scheduler } = {},
 ): Embed {
   const connections = connectionStore(options, env);
+  const allow = allowOption(options);
   const embed: Embed = async (texts, config) => {
     const { signal } = config;
     // The whole config, so that a credential field beside the model is refused, not dropped.
-    const embedder = await embedderFromConfig(config, { ...options, env, ...connectionsOption(connections), signal });
+    const embedder = await embedderFromConfig(config, { ...options, env, ...connectionsOption(connections), allow, signal });
     return embedder(texts, { signal });
   };
-  if (connections === undefined) ENVIRONMENT_EMBEDS.add(embed);
+  EMBEDS_WITHOUT.set(embed, new Set((["connections", "allow"] as const).filter((option) => !(option in options))));
   return embed;
 }
 
-/** Return whether `embed` is a `defaultEmbed` on the environment's saved connections. */
-export function embedsOnEnvironment(embed: Embed | undefined): boolean {
-  return embed !== undefined && ENVIRONMENT_EMBEDS.has(embed);
+/** Return whether `embed` is a `defaultEmbed` made without `option`, so not held to what a run was given. */
+export function embedMadeWithout(embed: Embed | undefined, option: "connections" | "allow"): boolean {
+  return embed !== undefined && EMBEDS_WITHOUT.get(embed)?.has(option) === true;
 }
 
 /**
@@ -606,6 +620,11 @@ export interface ModelAccess {
    * the run binds no connection: its agents' `llm_config`s set their provider and model themselves.
    */
   readonly connections?: ConnectionStore | false;
+  /**
+   * The names of the only connections a run may bind, saved or `env:`; `null` or absent for all. A start whose
+   * connection isn't listed under its current name finds it missing.
+   */
+  readonly allow?: readonly string[] | null;
   /**
    * Build the chat model `config` (a record of host values) selects for node `nodeId`; `signal`
    * aborts any credential read the build makes, and the model calls `onReplayDegraded` for each
@@ -631,39 +650,43 @@ export interface ModelAccess {
  * Return the connections an agent's start binds from, as of now: `connectionView`'s of `models`, or
  * `null` for a model access without `connections`, which binds none. Throws as `connectionView` does.
  */
-export function accessView({ connections, env }: Pick<ModelAccess, "connections" | "env">): ConnectionView | null {
-  return connections === undefined ? null : connectionView(connections, env);
+export function accessView({ connections, allow = null, env }: Pick<ModelAccess, "connections" | "allow" | "env">): ConnectionView | null {
+  return connections === undefined ? null : connectionView(connections, env, { allow });
 }
 
 /**
  * Return the model access that builds through `chatModelFromConfig` with `env` (default
  * `processEnv`) and the saved connections of `connections` (`connectionStore`), passing on `signal`
- * and `onReplayDegraded`, and reads structured targets through `chatModelTarget`. Without
+ * and `onReplayDegraded`, and reads structured targets through `chatModelTarget`. With `allow`, a run
+ * on it binds only the connections that lists (`ModelAccess.allow`). Without
  * `connections`, the store is the one `env` names when it is first needed, then kept. Each model reads
  * its connection once, when it is built, so an agent start finishes on the key it read: one replaced
  * or removed meanwhile is caught by the next start.
  *
- * Throws `TypeError` for `connections` that `connectionStore` refuses.
+ * Throws what `connectionStore` does for `connections` and `allowedConnections` for `allow`.
  */
 export function defaultModelAccess(
   env: Env = processEnv,
-  options: { connections?: Connections } = {},
+  options: { connections?: Connections; allow?: readonly string[] | null } = {},
 ): ModelAccess {
   let store = connectionStore(options, env);
+  const allow = allowOption(options);
   const connections = () => (store ??= new ConnectionStore(null, { env }));
   return {
     env,
     get connections() {
       return connections();
     },
+    allow,
     createModel: (config, { signal, onReplayDegraded }) =>
       chatModelFromConfig(config, {
         env,
         connections: connections(),
+        allow,
         signal,
         onReplayDegraded,
       }),
-    structuredTarget: (config) => chatModelTarget(config, { env, connections: connections() }),
+    structuredTarget: (config) => chatModelTarget(config, { env, connections: connections(), allow }),
   };
 }
 
@@ -695,4 +718,25 @@ export function givenConnections(
     );
   }
   return store;
+}
+
+/**
+ * Return the allow-list a host's options give as `allowConnections` (`allowedConnections`), a copy of its own,
+ * so a later change of the host's list doesn't widen it; `null`, for all, without the option.
+ *
+ * Throws what `allowedConnections` does, and `RangeError` when the options give a list and `models` too, which
+ * has its own.
+ */
+export function givenAllow(options: {
+  readonly allowConnections?: readonly string[] | null;
+  readonly models?: ModelAccess | null;
+}): readonly string[] | null {
+  const allow = "allowConnections" in options ? allowedConnections(options.allowConnections, "allowConnections") : null;
+  if (allow !== null && (options.models ?? null) !== null) {
+    throw new YianRangeError(
+      "models and allowConnections can't be given together: a model access has its own " +
+        "(defaultModelAccess(env, { connections, allow }))",
+    );
+  }
+  return allow;
 }

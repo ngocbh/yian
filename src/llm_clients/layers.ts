@@ -86,7 +86,7 @@ function fillFromConnection(config: AgentConfig, view: ConnectionView, subject: 
   }
   if (requested !== null) {
     const { name, connection } = requested;
-    if (connection === null) throw refused(absentConnection(name, { provider, isDefault: named === null }));
+    if (connection === null) throw refused(absentConnection(view, name, { provider, isDefault: named === null }));
     if (provider !== null && provider !== connection.provider) {
       throw refused(otherProvider(name, connection.provider, provider));
     }

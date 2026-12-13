@@ -244,7 +244,7 @@ tool is resumable. Background calls go on. Of any other fault the log records no
 
 | Error | When | What to do |
 |---|---|---|
-| A `ConnectionFault` with `code` `provider.connection_missing` | The connection an agent asks for isn't there: its saved login was removed, its key variable isn't set, or its endpoint variable can't be used | Put back the login's file, fix the variable, or [rebind the name](/embedding/#rebind-a-connection). Before any agent used that name, adding a login under it works too |
+| A `ConnectionFault` with `code` `provider.connection_missing` | The connection an agent asks for isn't there: its saved login was removed, its key variable isn't set, its endpoint variable can't be used, or the host doesn't [allow it](/embedding/#limit-the-connections) | Put back the login's file, fix the variable, or [rebind the name](/embedding/#rebind-a-connection). Before any agent used that name, adding a login under it works too |
 | A `ConnectionFault` with `code` `provider.connection_changed` | The name an agent asks for is another [connection](/models/#connections) than the run bound it to: a login removed and added again, or saved with another provider, endpoint, organization, project, account or header names; or another value of a key variable or its endpoint variable | Put back the login's file or the variable, or [rebind the name](/embedding/#rebind-a-connection) |
 | An error `isStorageError` recognizes | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
 

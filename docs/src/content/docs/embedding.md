@@ -197,6 +197,7 @@ layer's.
 | `skills` | none | A `Map` of skills by name, from `loadSkills` |
 | `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys [through `env`](/models/#keys-from-a-host) and its logins from `connections`. `advance` refuses it: a run keeps the settings its log recorded |
 | `connections` | the store `env` names | The saved logins the run may use: a `ConnectionStore`, its path, or `false` for none (see [Pass your own connections](#pass-your-own-connections)). `advance` takes it too |
+| `allowConnections` | `null`, for all | The names of the only connections the run's agents may use (see [Limit the connections](#limit-the-connections)). `advance` takes it too. Never recorded |
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
@@ -265,6 +266,28 @@ provider's: then they throw. `addFrom` waits for a refresh of the login in progr
 and copies the new tokens. A subscription's copies share one refresh token, so don't use the
 temporary one again.
 
+### Limit the connections
+
+A flow may ask for any connection in your store, and for any key in `env`. `allowConnections` names the only
+ones a run may use, so a flow you didn't write can't spend on the others:
+
+```ts check=fragment
+import { defaultEmbed } from "@ngocbh/yian/llm_clients";
+
+const allow = ["work", "env:OPENAI_API_KEY"];
+const cases = new VectorDBMemory({ path, embedding, embed: defaultEmbed(env, { connections, allow }) });
+await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow });
+```
+
+- An agent that asks for another one, by name or by a default, finds it missing: the run doesn't start, or it
+  stops there with a `ConnectionFault` that says the host doesn't allow it.
+- The log doesn't hold the list, so give it to each `advance`. A connection counts by the name it has now, so
+  one you rename, or [rebind](#rebind-a-connection) an agent to, must be on the list you pass next.
+- Give it to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was made
+  without one.
+- `[]` allows none. `undefined` is a `TypeError`, so a host whose lookup of its list finds nothing doesn't
+  allow all.
+
 ### Rebind a connection
 
 A run keeps the [connections](/models/#connections) it started with. When one is gone for good, `rebind` says
@@ -298,7 +321,7 @@ was:
 |---|---|
 | `rebind.unknown_name` | No agent has used the name, and none about to start asks for it |
 | `rebind.name` | No run can ask for a name like this one, or it is a key |
-| `rebind.target` | The new connection isn't there or can't be used. The message doesn't show the name you gave, in case it was a key |
+| `rebind.target` | The new connection isn't there, can't be used, or isn't [allowed](#limit-the-connections). The message doesn't show the name you gave, in case it was a key |
 | `rebind.provider`, `rebind.method` | The new connection is another provider's, or logs in another way, such as with a key in place of a ChatGPT subscription |
 | `rebind.model` | An agent about to start sets no model, the new connection has none, as an `env:` one, and `YIAN_DEFAULT_MODEL` isn't set |
 | `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |

@@ -199,7 +199,7 @@ function defaultModel(
   const model = requested === null ? (layer["model"] ?? view.defaultModel) : requested.model;
   if (provider !== null && model !== null) return { provider, model };
   if (requested === null || requested.connection !== null) return null;
-  throw new YianRangeError(absentConnection(requested.name, { provider, isDefault: true }));
+  throw new YianRangeError(absentConnection(view, requested.name, { provider, isDefault: true }));
 }
 
 /**

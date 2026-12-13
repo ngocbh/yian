@@ -222,6 +222,84 @@ describe("a name keeps the connection it bound first", () => {
   });
 });
 
+describe("a run held to an allow-list", () => {
+  /** A rig holding `work`, the list's only name by default, and `home`, the default; and the options of a run on it. */
+  async function held(vars: Record<string, string> = {}, allow: readonly string[] = ["work"]) {
+    const rig = new Rig(vars);
+    const ids = { work: await rig.save("work", "sk-work"), home: await rig.save("home", "sk-home") };
+    await rig.save("claude", "sk-ant", { provider: "anthropic", model: "claude-x" });
+    await rig.store.setDefault("home");
+    const models = { ...recording(rig.env, answers("one", "two")), allow };
+    return { rig, ids, models, options: { log: rig.log, env: rig.env, models } };
+  }
+
+  /** What is said of the unlisted connection `name`. */
+  const unlisted = (name: string) => `connection '${name}' isn't one the host allows here (its \`allowConnections\`)`;
+
+  test.each<[string, string, string]>([
+    ["the connection an agent names", "{connection: home}", "home"],
+    ["one there isn't", "{connection: nowhere}", "nowhere"],
+    ["the default", "{}", "home"],
+    ["an environment key", "{connection: 'env:OPENAI_API_KEY', model: gpt-x}", "env:OPENAI_API_KEY"],
+  ])("isn't started when the list leaves out %s", async (_, config, name) => {
+    const { rig, models, options } = await held({ OPENAI_API_KEY: "sk-env" });
+    const error = (await rejected(runFlow(await agents("{connection: work}", config), {}, options))) as Error;
+    expect([error instanceof RangeError, error.message]).toEqual([true, `Agent 'a1': ${unlisted(name)}`]);
+    expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
+  });
+
+  test.each<[string, string, string]>([
+    ["its provider's default", "{provider: anthropic, model: claude-x}", "claude"],
+    ["a local server no variable names", "{provider: ollama, model: llama}", "env:OLLAMA_BASE_URL"],
+    ["one a value gives it", '{connection: !str "${a0.output}"}', "home"],
+  ])("stops at an agent that asks for an unlisted one, %s, as if it were missing", async (_, config, name) => {
+    const { rig, ids, models, options } = await held({ OPENAI_API_KEY: "sk-env" });
+    models.createModel = recording(rig.env, answers("home")).createModel;
+    const error = (await rejected(runFlow(await agents("{connection: work}", config), {}, options))) as ConnectionFault;
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: name, currentId: null, message: unlisted(name) });
+    expect(rig.bound()).toEqual([["work", "work", ids.work]]);
+    expect(inspectRun(rig.log)).toMatchObject({ status: "stopped", stop: { reason: "connection", connection: name } });
+    expect(rig.text()).not.toContain(ids.home);
+    // Nothing is kept of the list: the next call gives its own.
+    const before = rig.text();
+    expect(await rejected(advance(options))).toMatchObject({ connection: name, message: unlisted(name) });
+    expect(rig.text()).toBe(before);
+    if (name !== "home") return;
+    expect((await advance({ ...options, models: { ...models, allow: ["home"] } })).output).toBe("home");
+    expect(rig.bound().at(-1)).toEqual(["home", "home", ids.home]);
+  });
+
+  test("goes on with the connection it bound while the list holds the name that has now", async () => {
+    const { rig, ids, models, options } = await held();
+    await rejected(runFlow(await agents("{connection: work}"), {}, { ...options, onEvent: stopAtCall }));
+    await rig.store.rename("work", "team");
+    const before = rig.text();
+    const error = (await rejected(advance(options))) as ConnectionFault;
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "work", recordedId: ids.work });
+    expect(error.message).toBe("connection 'work', named 'team' now, isn't one the host allows here (its `allowConnections`)");
+    expect(rig.text()).toBe(before);
+    expect((await advance({ ...options, models: { ...models, allow: ["team"] } })).output).toBe("one");
+    expect(rig.bound().at(-1)).toEqual(["work", "team", ids.work]);
+  });
+
+  test("is told of a listed connection that is gone, or another one now, as any run is", async () => {
+    const { rig, options } = await held();
+    await rejected(runFlow(await agents("{connection: work}"), {}, { ...options, onEvent: stopAtCall }));
+    await rig.store.remove("work");
+    expect(String(await rejected(advance(options)))).toContain("connection 'work' this run uses is gone");
+    await rig.save("work", "sk-new");
+    expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_changed" });
+  });
+
+  test("may use none with an empty list, and is refused a name that is a key without showing it", async () => {
+    const { rig, options } = await held({}, []);
+    expect(String(await rejected(runFlow(await agents("{connection: work}"), {}, options)))).toContain(unlisted("work"));
+    const key = "sk-home";
+    const refused = await rejected(runFlow(await agents("{}"), {}, { ...options, llmConfig: { connection: key } }));
+    expect([refused instanceof RangeError, String(refused).includes(key), existsSync(rig.log)]).toEqual([true, false, false]);
+  });
+});
+
 test("a run of many agents binds whole connections while another process saves them", async () => {
   const rig = new Rig();
   const ids = new Map<string, string>();

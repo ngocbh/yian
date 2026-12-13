@@ -1556,9 +1556,8 @@ describe("connection views", () => {
     expect([only("work").byId(work.id), only("work").byName("work")]).toEqual([null, null]);
     expect(only("work-2").byId(work.id)?.name).toBe("work-2");
     expect(connectionView(store, vars, { allow: null }).byId(work.id)?.name).toBe("work-2");
-    for (const allow of [["Work"], ["env:HOME"], "work"]) {
-      expect(() => connectionView(store, vars, { allow: allow as never })).toThrow(RangeError);
-    }
+    for (const allow of [["Work"], ["env:HOME"]]) expect(() => connectionView(store, vars, { allow })).toThrow(RangeError);
+    expect(() => connectionView(store, vars, { allow: "work" as never })).toThrow(TypeError);
   });
 
   test("without a store, only the environment's connections are there", async () => {

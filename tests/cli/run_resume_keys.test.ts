@@ -1155,6 +1155,23 @@ describe("--rebind", () => {
     expect(JSON.parse(result.stdout)).toEqual(errorDocument("run.storage", expect.stringContaining("is malformed")));
     expect([result.code, reached], result.output).toEqual([1, []]);
     expect(result.output).not.toContain("a-plain-looking-key");
+    // So the command to go on with leaves it out, and says so.
+    const resumes = `yian run --resume ${log}`;
+    expect(result.output).toContain(
+      `continue with: ${resumes} or, after signing in again: ${resumes} --rebind NAME=CONNECTION give your \`--rebind\` again`,
+    );
+  });
+
+  test("a rebind that met a login folder open to others is to be given again, once that is put right", async () => {
+    for (const name of ["work", "work-2"]) await saveNamed(name);
+    const log = await unfinishedLog(flowFile(tmp, "", ON_WORK), { envVar: null });
+    const folder = join(tmp, "auth");
+    chmodSync(folder, 0o755);
+    const refused = await withFetch(noModel, () => rebound(log, ["work=work-2"]));
+    expect(refused.output).toEndWith(`continue with: yian run --resume ${log} give your \`--rebind\` again`);
+    chmodSync(folder, 0o700);
+    const result = await withFetch(fakeModel, () => rebound(log, ["work=work-2"]));
+    expect([result.code, authorizations], result.output).toEqual([0, ["Bearer key-of-work-2"]]);
   });
 
   test("it goes with --resume only", async () => {

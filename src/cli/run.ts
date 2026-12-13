@@ -1504,7 +1504,8 @@ function faultCode(error: unknown): "run.connection" | "run.storage" | null {
  * (`resumeCommand`); and when a connection is gone or the saved logins are, on another connection.
  *
  * @param rebind What this command was to rebind. A connection fault may have come before any was recorded,
- *   and after all were checked, so its lines repeat them.
+ *   and after all were checked, so its lines repeat them. Logins that can't be read may have kept one from
+ *   being checked, and so a key given by mistake from being refused: then they say only to give them again.
  */
 export function goOnText(error: unknown, resume: string, rebind: Readonly<Record<string, string>>): string {
   let command = resume;
@@ -1518,7 +1519,8 @@ export function goOnText(error: unknown, resume: string, rebind: Readonly<Record
   } else if (isStorageError(error) && error.damaged) {
     other = `or, after signing in again: ${command} --rebind NAME=CONNECTION\n`;
   }
-  return `continue with: ${command}\n${other}`;
+  const again = isStorageError(error) && Object.keys(rebind).length > 0 ? "give your `--rebind` again\n" : "";
+  return `continue with: ${command}\n${other}${again}`;
 }
 
 /**

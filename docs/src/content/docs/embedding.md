@@ -207,7 +207,9 @@ layer's.
 | `signal` | none | An `AbortSignal` that stops the run |
 | `env` | `process.env` | A function `(name) => string \| undefined` that yian reads instead of `process.env` |
 
-`scheduler`, `random` and `models` exist for yian's own tests; leave them unset.
+`scheduler`, `random` and `models` exist for yian's own tests; leave them unset. A run given `models`
+without `connections` uses no connection, so it has no default model: set both `provider` and `model` in the
+flow or in `llmConfig`.
 
 ### Pass your own connections
 

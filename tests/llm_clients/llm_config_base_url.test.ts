@@ -217,8 +217,8 @@ test("only azure takes a base_url, and nothing else that says where a key goes",
   for (const other of [["api_key"], null, "api_key", { model: "m" }]) expect(credentialFieldError(other)).toBeNull();
 });
 
-test("azure config without base_url fails the model check", () => {
-  expect(() => checkModelConfig({ provider: "azure", model: "gpt-4o" })).toThrow(/set llm_config\.base_url/);
+test("an azure config may leave base_url to its connection", () => {
+  expect(checkModelConfig({ provider: "azure", model: "gpt-4o" })[0].baseUrl).toBeNull();
   const [validated] = checkModelConfig({ provider: "azure", model: "gpt-4o", base_url: AZURE_RESOURCE });
   expect(validated.baseUrl).toBe(AZURE_RESOURCE);
 });

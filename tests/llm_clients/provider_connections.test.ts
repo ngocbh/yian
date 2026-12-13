@@ -513,7 +513,6 @@ describe("edge cases", () => {
 
   test("refusedBlock names the block only when the block alone was refused", () => {
     expect(refusedBlock({ provider: "anthropic", model: 1n })).toBe("");
-    expect(refusedBlock({ provider: "azure", model: "m" })).toBe("");
     expect(refusedBlock({ model: "m" })).toBe("");
     expect(refusedBlock(subscription)).toBe(".openai");
   });

@@ -31,13 +31,13 @@ import {
 import {
   ApiKeyCredentials,
   AuthError,
+  ConnectionFault,
   HttpResponse,
   OAuthCredentials,
 } from "../../src/llm_clients/auth/common.ts";
 import { OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import {
-  AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
   LLM_CONFIG_KEYS,
   LLMConfig,
@@ -263,14 +263,16 @@ test("azure reads no deployment from the environment", async () => {
   }
 });
 
-test("azure without base_url fails and says to set it", async () => {
+test("azure without base_url goes to AZURE_OPENAI_ENDPOINT, and without either says to set it", async () => {
   vars.set("AZURE_OPENAI_API_KEY", "x");
   vars.set("OPENAI_API_VERSION", "2024-02-01");
   vars.set("AZURE_OPENAI_ENDPOINT", "https://env-resource.openai.azure.com");
-  const error = await build({ provider: "azure", model: "gpt-4o" }).catch((thrown: Error) => thrown);
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toBe(AZURE_NEEDS_BASE_URL);
-  expect(AZURE_NEEDS_BASE_URL).toContain("llm_config.base_url");
+  const config = { provider: "azure", model: "gpt-4o" };
+  expect((await build(config)).route.url()).toStartWith("https://env-resource.openai.azure.com/openai/deployments/gpt-4o/");
+  vars.delete("AZURE_OPENAI_ENDPOINT");
+  const error = await build(config).catch((thrown: Error) => thrown);
+  expect(error).toBeInstanceOf(ConnectionFault);
+  expect((error as Error).message).toContain("set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint");
 });
 
 // --- factory: dual-region providers --- //

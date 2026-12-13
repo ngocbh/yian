@@ -215,6 +215,24 @@ describe("an environment key never goes to another resource than AZURE_OPENAI_EN
     expect(error.message).toStartWith(`Agent 'agent': ${message}`);
     expect(existsSync(path)).toBe(false);
   });
+
+  test("the refusal of a config from an input names the layer, not a block", async () => {
+    const text = AZURE_FLOW.replace("name: az\n", "name: az\ninput: {m: !str }\n").replace("model: deploy-a", "model: '${input.m}'");
+    const flow = await loadFlow(text, { env: azureEnv });
+    const error = (await rejected(runFlow(flow, { m: "d" }, { env: azureAt(ELSEWHERE) }))) as Error;
+    expect(error.message).toStartWith(`node 'agent' llm_config: ${other}`);
+  });
+});
+
+test("a host's own models send what they like, so a run start holds them to no resource", async () => {
+  const flow = await loadFlow(AZURE_FLOW, { env: azureEnv });
+  for (const endpoint of [ELSEWHERE, ""]) {
+    const runEnv = azureAt(endpoint);
+    const models = fakeModels(runEnv);
+    const result = await runFlow(flow, {}, { models, env: runEnv });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(built(models)).toEqual([["azure", "deploy-a", AZURE_RESOURCE]]);
+  }
 });
 
 test.each([
@@ -268,19 +286,29 @@ test("azure resume uses the recorded endpoint", async () => {
   expect(sentTo(models.requests)).toEqual([[azureUrl(AZURE_RESOURCE, "deploy-a"), "sk-azure-environment"]]);
 });
 
-describe("an azure run without base url fails before any request", () => {
+describe("an azure run without base url goes to AZURE_OPENAI_ENDPOINT, and without either fails before any request", () => {
   test.each([
     ["flow", FLOW.replace("prompt: hi}", "prompt: hi, llm_config: {provider: azure, model: d}}"), null],
     ["host", FLOW, { provider: "azure", model: "d" }],
   ] as const)("%s", async (_id, source, llmConfig) => {
-    const models = fakeClients(azureEnv, "ok");
-    const error = (await rejected(
-      runFlow(await loadFlow(source, { env: azureEnv }), {}, { llmConfig, models, env: azureEnv }),
-    )) as Error;
-    expect(error).toBeInstanceOf(RangeError);
-    expect(error.message).toMatch(/Agent 'agent'.*set llm_config\.base_url/);
-    expect(models.configs).toEqual([]);
-    expect(models.requests).toEqual([]);
+    const flow = await loadFlow(source, { env: azureEnv });
+    await withFetch(answers("ok"), async (requests) => {
+      const path = join(fresh(), "run.jsonl");
+      const result = await runFlow(flow, {}, { log: path, llmConfig, env: azureEnv });
+      expect(result.status, result.failure?.message).toBe("succeeded");
+      expect(sentTo(requests)).toEqual([[azureUrl(AZURE_RESOURCE, "d"), "sk-azure-environment"]]);
+      expect(effective(path)["agent"]).not.toHaveProperty("base_url");
+    });
+
+    // A host's own models send what they like, but the run still needs to say where.
+    const nowhere = azureAt("");
+    const models = fakeClients(nowhere, "ok");
+    for (const given of [models, undefined]) {
+      const error = (await rejected(runFlow(flow, {}, { llmConfig, models: given, env: nowhere }))) as Error;
+      expect(error).toBeInstanceOf(RangeError);
+      expect(error.message).toMatch(/^Agent 'agent'.*: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint/);
+    }
+    expect([models.configs, models.requests]).toEqual([[], []]);
   });
 });
 

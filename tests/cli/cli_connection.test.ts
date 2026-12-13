@@ -94,7 +94,7 @@ import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Scheduler, type Send, virtualScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { shellWords } from "../docs/doc_blocks.ts";
-import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
+import { chatText, recorder, rejected, type Replier, responsesText, withFetch } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
 let tmp: string;
@@ -3883,6 +3883,33 @@ describe("connection remove", () => {
     await store.add("spare", azure);
     expect(JSON.parse((await call("remove", "spare", "--json")).out).provider_uses).toBe("box");
     expect(JSON.parse((await call("remove", "box", "--json")).out).provider_uses).toBe("env:AZURE_OPENAI_AD_TOKEN");
+  });
+
+  test.each<[string, Record<string, string>, string | null, [string, string] | null]>([
+    ["its key", AZURE, "env:AZURE_OPENAI_API_KEY", ["api-key", "k"]],
+    ["its token", { ...AZURE, AZURE_OPENAI_API_KEY: "", AZURE_OPENAI_AD_TOKEN: "t" }, "env:AZURE_OPENAI_AD_TOKEN", ["authorization", "Bearer t"]],
+    ["its key with no endpoint", { AZURE_OPENAI_API_KEY: "k" }, null, null],
+    ["its key, for a run that names no provider", { ...AZURE, YIAN_DEFAULT_PROVIDER: "azure" }, "env:AZURE_OPENAI_API_KEY", ["api-key", "k"]],
+  ])("an azure run sends what the commands say it uses: %s", async (_, vars, name, sent) => {
+    const { store, call, env } = await threeConnections({ ...vars, OPENAI_API_VERSION: "2024-10-21", HOME: tmp });
+    await store.add("box", { provider: "azure", credentials: new ApiKeyCredentials("private-box"), model: "d", endpoint: "https://box.openai.azure.com" });
+    expect(JSON.parse((await call("remove", "box", "--json")).out).provider_uses).toBe(name);
+    const said = (await call("default", "claude")).out;
+    const unnamed = "YIAN_DEFAULT_PROVIDER" in vars;
+    if (unnamed) expect(said).toContain(`so runs that name no provider use '${name}', the key in your environment\n`);
+
+    const agent = unnamed ? "{model: d}" : "{provider: azure, model: d}";
+    const flow = await loadFlow(`id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: ${agent}}\noutput: \${a.output}\n`);
+    await withFetch(chatText("ok"), async (requests) => {
+      const run = runFlow(flow, {}, { env: (variable) => env[variable] });
+      if (sent === null) {
+        expect(((await rejected(run)) as Error).message).toContain("set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint");
+        expect(requests).toEqual([]);
+        return;
+      }
+      expect((await run).status).toBe("succeeded");
+      expect(requests.map(({ url, headers }) => [new URL(url).origin, headers.get(sent[0])])).toEqual([["https://r.openai.azure.com", sent[1]]]);
+    });
   });
 
   test.each([

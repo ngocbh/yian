@@ -1667,8 +1667,8 @@ type CallTimeLlm = {
  * @param located The `llm_config` subject of each agent whose layers carry values
  *   (`valueConfigSubjects`), keyed by static agent path; its message names the subject, and the
  *   provider's block when the block is what is refused.
- * @param env The environment whose credentials the run's own models send, else `null`: a host's models
- *   send what they like.
+ * @param env The run's environment.
+ * @param given Whether a host gave the run's models, which send what they like.
  * @throws RangeError when a config would be rejected by its model call; the message names its agent
  *   path, or the authored site of a synthesized agent.
  */
@@ -1676,17 +1676,22 @@ function checkEffectiveLlm(
   effectiveLlm: Readonly<Record<string, Readonly<AgentConfig>>>,
   labels: ReadonlyMap<string, string>,
   located: ReadonlyMap<string, string>,
-  env: Env | null,
+  env: Env,
+  given: boolean,
 ): void {
   for (const [path, config] of Object.entries(effectiveLlm)) {
+    // Whether the config itself passed, so that what is refused is where its call goes.
+    let passed = false;
     try {
       const [validated, connection] = checkModelConfig(config);
-      if (env !== null) checkAzureResource(validated, connection, env);
+      passed = true;
+      checkAzureResource(validated, connection, env, given);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       const subject = located.get(path);
       if (subject !== undefined) {
-        throw new YianRangeError(blockProblem(subject, refusedBlock(config).slice(1), error.message), { cause: error });
+        const block = passed ? "" : refusedBlock(config).slice(1);
+        throw new YianRangeError(blockProblem(subject, block, error.message), { cause: error });
       }
       const where = labels.get(path) ?? `Agent ${reprText(path)}`;
       throw new YianRangeError(`${where}: ${error.message}`, { cause: error });
@@ -1836,8 +1841,8 @@ async function startRun(
       callTimeLlm = { selection: callTimeSelection(snapshot, known), agents: runLlm.callTime };
     }
     applyEffectiveLlmMap(privateFlow, effectiveLlm, callTimeLlm);
-    const ownEnv = (options.models ?? null) === null ? env : null;
-    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow), ownEnv);
+    const given = (options.models ?? null) !== null;
+    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow), env, given);
 
     // Last before the log: a memory read now is each memory's recall for the whole run.
     memories = await RunMemories.open(memoryBound, {
@@ -4224,8 +4229,7 @@ function listedToolCalls(
  *   line throws `RunLogLineTooLongError`.
  * @returns The call's view.
  * @throws RangeError when the log has no model call `n` of `nodeId`, or the node's binding, which
- *   finished in the run, no longer does (the `BindingError` is its cause), as for a call-time Azure
- *   agent whose key and endpoint its host passed, when hosts did; `foldRunLog`'s errors.
+ *   finished in the run, no longer does (the `BindingError` is its cause); `foldRunLog`'s errors.
  * @throws RangeError when `apiKey`, `headers`, `learnable` or `memory`, a removed option, is given.
  *
  * @example
@@ -4275,12 +4279,7 @@ export async function agentCall(
           // A node that failed at binding in the run has no steps, so it never gets here: the
           // binding finished then and fails now (an edited log, or a yian that binds differently).
           if (!(error instanceof BindingError)) throw error;
-          // Such a run recorded a call-time agent's Azure endpoint only beside its host's key.
-          const callTime = start.callTimeLlm as CallTimeLlm | null;
-          const hosted = callTime?.selection.host != null && Object.hasOwn(callTime.agents, staticPathOf(nodeId));
-          const why = hosted
-            ? `this run used a provider key its host passed, so node ${reprText(nodeId)}'s request can't be rebuilt`
-            : `node ${reprText(nodeId)}'s binding no longer finishes, so no request is rebuilt`;
+          const why = `node ${reprText(nodeId)}'s binding no longer finishes, so no request is rebuilt`;
           throw new YianRangeError(`run log ${log}: ${why}`, { cause: error });
         }
       },

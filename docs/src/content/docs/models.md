@@ -227,10 +227,10 @@ key or endpoint isn't noticed: the key is sent to the endpoint beside it.
 
 ### Azure and local models
 
-**Azure.** `model` is the deployment name and `base_url` the resource endpoint. Both may go in
-a flow. A deployment's name is yours, so set `api: responses` for one served only through the
-Responses API, such as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API version, for runs and
-for `yian connection add azure`:
+**Azure.** `model` is the deployment name. `base_url`, which you may leave out, says which resource
+it is on. Both may go in a flow. A deployment's name is yours, so set `api: responses` for one
+served only through the Responses API, such as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API
+version, for runs and for `yian connection add azure`:
 
 ```yaml check=fragment
 llm_config:

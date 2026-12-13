@@ -65,7 +65,6 @@ import {
   type StoredConnection,
 } from "./auth/store.ts";
 import {
-  AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
   credentialFieldError,
   credentialFieldValues,
@@ -841,14 +840,13 @@ export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LL
  * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
  * entry points (`runFlow`, the factory).
  *
- * Throws `RangeError` if a field is invalid, the connection rejects a set field, an `azure` config
- * has no `base_url`, or the provider's block does not fit the API the call actually reaches (e.g. an `openai` block
- * with `temperature` on a ChatGPT subscription connection, or any block on a model routed to the
- * Responses API, `responsesBlockError`).
+ * Throws `RangeError` if a field is invalid, the connection rejects a set field, or the provider's
+ * block does not fit the API the call actually reaches (e.g. an `openai` block with `temperature` on a
+ * ChatGPT subscription connection, or any block on a model routed to the Responses API,
+ * `responsesBlockError`).
  */
 export function checkModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LLMConfig, Connection | null] {
   const [validated, connection] = splitModelConfig(config);
-  if (validated.provider === "azure" && validated.baseUrl === null) throw new YianRangeError(AZURE_NEEDS_BASE_URL);
   const { provider, model } = validated;
   if (provider !== null) {
     checkProviderBlock(validated, provider, connection);
@@ -862,8 +860,8 @@ export function checkModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LL
 /**
  * Return `.<provider>` when `checkModelConfig` refused only the provider's block, else `""`.
  *
- * Its fields and connection are checked first and an Azure config needs a `base_url`; a config that
- * passes those was refused for its block alone. Never throws for a refused config.
+ * Its fields and connection are checked first; a config that passes those was refused for its block
+ * alone. Never throws for a refused config.
  */
 export function refusedBlock(config: Readonly<AgentConfig>): string {
   let validated: LLMConfig;
@@ -874,8 +872,7 @@ export function refusedBlock(config: Readonly<AgentConfig>): string {
     if (error instanceof RangeError) return "";
     throw error;
   }
-  if (validated.provider === null || (validated.provider === "azure" && validated.baseUrl === null)) return "";
-  return `.${validated.provider}`;
+  return validated.provider === null ? "" : `.${validated.provider}`;
 }
 
 const LEADING_KEY_PATH = /^`[^`.]+\.([^`]+)`: ([\s\S]*)$/;
@@ -1210,10 +1207,11 @@ function refusal(name: string, error: Error): string {
 /**
  * Refuse, before a run starts, an Azure config whose call would be refused for where it goes: on the
  * environment's `connection`, it needs `AZURE_OPENAI_ENDPOINT`, and a `base_url` naming the same resource
- * (`otherAzureResource`). Throws `RangeError` naming the variable.
+ * (`otherAzureResource`). With `given`, a host's models make the calls: the config then only needs either
+ * one. Throws `RangeError` naming the variable.
  */
-export function checkAzureResource(config: LLMConfig, connection: Connection | null, env: Env): void {
-  if (config.provider !== "azure" || connection?.source === "store") return;
+export function checkAzureResource(config: LLMConfig, connection: Connection | null, env: Env, given: boolean): void {
+  if (config.provider !== "azure" || connection?.source === "store" || (given && config.baseUrl !== null)) return;
   const other = otherAzureResource(config.baseUrl, keyedEndpoint("azure", env));
   if (other !== null) throw new YianRangeError(other);
 }

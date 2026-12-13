@@ -111,11 +111,11 @@ async function runStartError(text: string, inputs: Record<string, unknown>): Pro
 
 test("a run start error names the gate", async () => {
   const message = await runStartError(GATE_FLOW.replace(OPENAI, AZURE), { proj: "x" });
-  expect(message).toStartWith(`${LLM_SITE}: provider azure needs llm_config.base_url`);
+  expect(message).toStartWith(`${LLM_SITE}: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint`);
   expect(message).not.toContain("ask__compose");
 });
 
 test("a plain agent run start error is unchanged", async () => {
   const message = await runStartError(AGENT_FLOW.replace(OPENAI, AZURE), {});
-  expect(message).toStartWith("Agent 'w': provider azure");
+  expect(message).toStartWith("Agent 'w': set AZURE_OPENAI_ENDPOINT");
 });

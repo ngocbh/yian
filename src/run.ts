@@ -1224,9 +1224,9 @@ export interface RunFlowOptions {
   /**
    * The names of the only connections the run's agents may use, saved or `env:`, whatever its flow asks for;
    * `null` (the default) for all. An agent whose connection isn't listed under the name it has then stops the
-   * run as if it were missing. Never recorded: give it to each `advance` too, and to a memory's `defaultEmbed`
-   * as `allow`, as one made without it is refused. `undefined` is refused, so a host whose lookup of its list
-   * finds nothing doesn't allow all by accident.
+   * run as if it were missing. The log records only that there was a list: give it to each `advance` too, and to
+   * a memory's `defaultEmbed` as `allow`, as one made without it is refused. `undefined` is refused, so a host
+   * whose lookup of its list finds nothing doesn't allow all by accident.
    */
   allowConnections?: readonly string[] | null;
   /**
@@ -1922,6 +1922,7 @@ async function startRun(
       gated: gate !== null,
       perStart: perStartNames(flow.compiled, runTools),
       ownConnections: isOwnStore(models.connections, env),
+      limitedConnections: (models.allow ?? null) !== null,
     });
 
     // Taken once, so a later directory change can't move the log.
@@ -2316,7 +2317,8 @@ export interface AdvanceOptions {
   connections?: Connections;
   /**
    * As `runFlow`'s, given again, as no record holds it: an agent whose connection the list leaves out, by the
-   * name it has now, stops the run, though an earlier call under another list bound it, or rebound it there.
+   * name it has now, stops the run, though an earlier call under another list bound it, or rebound it there. An
+   * unfinished run whose `runFlow` was given a list is refused without this; `null` is for all.
    */
   allowConnections?: readonly string[] | null;
   /**
@@ -2422,7 +2424,8 @@ export interface AdvanceOptions {
  *   recorded isn't bound or isn't at its location, or differs from the recorded one. Also, before
  *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked)
  *   advanced without a hook: `run log <log> is gated: a host checked its tool calls with
- *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
+ *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`; and so for one given its own
+ *   `connections`, or a list of `allowConnections`, and advanced without that option.
  * @throws ConnectionFault when the connection of an agent it would start or wake is gone or another one
  *   now, with nothing appended; or of one it starts later, recorded as a stop.
  * @throws RebindRefused (a RangeError) when `rebind` can't be done, with its `code`; nothing is appended.
@@ -2516,6 +2519,13 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       if (state.ownConnections && (connections ?? options.models?.connections) === undefined) {
         throw new YianRangeError(
           `run log ${log} was given its own saved connections; pass them again (advance({ log, connections }))`,
+        );
+      }
+      // Forgotten, its agents could use every login the host has.
+      if (state.limitedConnections && !("allowConnections" in options) && !("allow" in (options.models ?? {}))) {
+        throw new YianRangeError(
+          `run log ${log} was held to a list of connections; pass it again, or null for all ` +
+            "(advance({ log, allowConnections }))",
         );
       }
       const models = options.models ?? defaultModelAccess(env, { ...connectionsOption(connections), allow });

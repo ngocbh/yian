@@ -197,7 +197,7 @@ layer's.
 | `skills` | none | A `Map` of skills by name, from `loadSkills` |
 | `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys [through `env`](/models/#keys-from-a-host) and its logins from `connections`. `advance` refuses it: a run keeps the settings its log recorded |
 | `connections` | the store `env` names | The saved logins the run may use: a `ConnectionStore`, its path, or `false` for none (see [Pass your own connections](#pass-your-own-connections)). `advance` takes it too |
-| `allowConnections` | `null`, for all | The names of the only connections the run's agents may use (see [Limit the connections](#limit-the-connections)). `advance` takes it too. Never recorded |
+| `allowConnections` | `null`, for all | The names of the only connections the run's agents may use (see [Limit the connections](#limit-the-connections)). `advance` takes it too. Never recorded, but the run records that it was limited |
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
@@ -281,8 +281,10 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
 
 - An agent that asks for another one, by name or by a default, finds it missing: the run doesn't start, or it
   stops there with a `ConnectionFault` that says the host doesn't allow it.
-- The log doesn't hold the list, so give it to each `advance`. A connection counts by the name it has now, so
-  one you rename, or [rebind](#rebind-a-connection) an agent to, must be on the list you pass next.
+- The log doesn't hold the list, only that `runFlow` was given one, so give it to each `advance`. While the run
+  hasn't ended, an `advance` that leaves it out is refused, and so is `yian run --resume`; `null` allows all.
+- A connection counts by the name it has now, so one you rename, or [rebind](#rebind-a-connection) an agent
+  to, must be on the list you pass next.
 - Give it to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was made
   without one.
 - [`ChildFlows`](#child-flows) requires the list beside `connections`, for every child: it can't see the one

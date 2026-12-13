@@ -221,6 +221,8 @@ export interface RunStartedFields {
   perStart?: PerStart;
   /** Whether the host gives the run the saved connections it binds; defaults to `false`. */
   ownConnections?: boolean;
+  /** Whether the host holds the run to a list of connections (`allowConnections`); defaults to `false`. */
+  limitedConnections?: boolean;
 }
 
 /**
@@ -277,6 +279,8 @@ export class RunStartedRecord {
   readonly perStart: PerStart;
   /** Whether its host gave the run the saved connections it binds; every later segment needs them too. */
   readonly ownConnections: boolean;
+  /** Whether its host held the run to a list of connections, which isn't recorded; every later segment needs one. */
+  readonly limitedConnections: boolean;
 
   /**
    * JSON fields keep `±Infinity` and read `-0` back as `0`.
@@ -285,8 +289,8 @@ export class RunStartedRecord {
    *   configuration or one agent's configuration isn't a JSON object, `numWorkers` isn't a safe
    *   integer, `defaults` isn't a plain object of `bigint`s, `callTimeLlm` or one of its parts
    *   isn't a plain object, a part of `flow`, `skills`, `tools`, `toolModules` or `yianVersion` has
-   *   the wrong type, `gated` or `ownConnections` isn't a boolean, or `perStart` or one of its lists
-   *   has the wrong type.
+   *   the wrong type, `gated`, `ownConnections` or `limitedConnections` isn't a boolean, or `perStart`
+   *   or one of its lists has the wrong type.
    * @throws RangeError when the fingerprint isn't 64 lowercase hex digits, `numWorkers` is
    *   negative, a defaults name is empty, `callTimeLlm` has no agent, an empty agent path or a
    *   non-JSON value, `flow.files`
@@ -309,6 +313,7 @@ export class RunStartedRecord {
       gated = false,
       perStart = NO_PER_START,
       ownConnections = false,
+      limitedConnections = false,
     } = fields;
     this.flowFingerprint = requireSha256(fields.flowFingerprint, "flow_fingerprint");
     const wiring = canonicalCopy(jsonPart(fields.startWiringOverride, [], "mapping"));
@@ -337,6 +342,7 @@ export class RunStartedRecord {
     this.gated = wireBool(gated, "RunStarted gated");
     this.perStart = validatedPerStart(perStart);
     this.ownConnections = wireBool(ownConnections, "RunStarted own_connections");
+    this.limitedConnections = wireBool(limitedConnections, "RunStarted limited_connections");
     Object.freeze(this);
   }
 }
@@ -3549,8 +3555,8 @@ function gatedFromPayload(payload: JsonObject, label: string): boolean {
 /**
  * The fields of a `run_started` payload; every `run_started` payload holds each one, `tool_modules`
  * too when the run's agents grant a tool module, `gated` when a host checks its tool calls,
- * `per_start` when the flow resolves a set or a group per agent start, and `own_connections` when its
- * host gave it the saved connections it binds.
+ * `per_start` when the flow resolves a set or a group per agent start, `own_connections` when its
+ * host gave it the saved connections it binds, and `limited_connections` when it held it to a list.
  */
 const RUN_STARTED_FIELDS = [
   "flow_fingerprint",
@@ -3635,10 +3641,12 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         : { per_start: { sets: [...record.perStart.sets], groups: [...record.perStart.groups] } }),
       // Left out for the connections of the environment's store, like gated.
       ...(record.ownConnections ? { own_connections: true } : {}),
+      // Left out for a run that may use any, like gated.
+      ...(record.limitedConnections ? { limited_connections: true } : {}),
     }),
     decode: (payload, label) => {
       const modules = Object.hasOwn(payload, "tool_modules");
-      const optional = ["tool_modules", "gated", "per_start", "own_connections"];
+      const optional = ["tool_modules", "gated", "per_start", "own_connections", "limited_connections"];
       requireFields(payload, presentFields(payload, RUN_STARTED_FIELDS, optional), label);
       // The record's constructor checks the fields cast here (the pool, the agents' configs, the
       // defaults and the call-time agents), so a bad value is named by its entry.
@@ -3661,6 +3669,7 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         gated: gatedFromPayload(payload, label),
         perStart: perStartFromPayload(payload, label),
         ownConnections: flagFromPayload(payload, "own_connections", label, "a run on the environment's saved connections"),
+        limitedConnections: flagFromPayload(payload, "limited_connections", label, "a run that may use any connection"),
       });
     },
   }),

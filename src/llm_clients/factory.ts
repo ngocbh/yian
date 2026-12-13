@@ -658,8 +658,8 @@ export function accessView({ connections, allow = null, env }: Pick<ModelAccess,
  * Return the model access that builds through `chatModelFromConfig` with `env` (default
  * `processEnv`) and the saved connections of `connections` (`connectionStore`), passing on `signal`
  * and `onReplayDegraded`, and reads structured targets through `chatModelTarget`. With `allow`, a run
- * on it binds only the connections that lists (`ModelAccess.allow`). Without
- * `connections`, the store is the one `env` names when it is first needed, then kept. Each model reads
+ * on it binds only the connections that lists (`ModelAccess.allow`); without it, the access has no `allow`.
+ * Without `connections`, the store is the one `env` names when it is first needed, then kept. Each model reads
  * its connection once, when it is built, so an agent start finishes on the key it read: one replaced
  * or removed meanwhile is caught by the next start.
  *
@@ -677,7 +677,7 @@ export function defaultModelAccess(
     get connections() {
       return connections();
     },
-    allow,
+    ...("allow" in options ? { allow } : {}),
     createModel: (config, { signal, onReplayDegraded }) =>
       chatModelFromConfig(config, {
         env,

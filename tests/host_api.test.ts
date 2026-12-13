@@ -1907,6 +1907,46 @@ output: \${b.output}
       expect(requests.map(keyOf)).toEqual([OWN_KEY, "sk-ant-own", OWN_KEY]);
     });
 
+    test("an unfinished run held to a list is refused an advance that leaves it out, before it changes", async () => {
+      const connections = await ownStore();
+      await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async () => {
+          const flow = await loadFlow(TWO_AGENTS, { env: runEnv });
+          const given = { env: runEnv, connections };
+          const list = ["openai", "anthropic"];
+          const cases = memory(defaultEmbed(runEnv, { connections, allow: list }));
+          const onEvent = (event: RunEvent) => {
+            if (event instanceof NodeStarted) throw new Error("host stopped");
+          };
+          // What each is started with, and what lets it go on.
+          for (const [allowConnections, next] of [
+            [list, { ...given, allowConnections: list }],
+            [list, { ...given, allowConnections: null }],
+            [list, { env: runEnv, models: defaultModelAccess(runEnv, { connections, allow: null }) }],
+            [null, given],
+          ] as const) {
+            const log = freshLog();
+            await rejected(runFlow(flow, { cases }, { ...given, log, allowConnections, onEvent }));
+            const before = readFileSync(log, "utf8");
+            expect(before.includes('"limited_connections":true')).toBe(allowConnections !== null);
+            const resume = { log, memory: { cases } };
+            for (const forgot of allowConnections === null ? [] : [given, { env: runEnv, models: defaultModelAccess(runEnv, { connections }) }]) {
+              const error = (await rejected(advance({ ...resume, ...forgot }))) as Error;
+              expect([error instanceof RangeError, error.message]).toEqual([
+                true,
+                `run log ${log} was held to a list of connections; pass it again, or null for all (advance({ log, allowConnections }))`,
+              ]);
+            }
+            expect(readFileSync(log, "utf8")).toBe(before);
+            const done = await advance({ ...resume, ...next });
+            expect(done.status, done.failure?.message).toBe("succeeded");
+            // A finished run gives its result without one.
+            expect((await advance({ ...resume, ...given })).output).toEqual(done.output);
+          }
+        }),
+      );
+    });
+
     test("a memory embeds only on a listed connection, and one whose embed has no list is refused", async () => {
       const connections = await ownStore();
       const refused =

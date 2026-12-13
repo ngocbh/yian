@@ -516,6 +516,8 @@ export class RunState {
   readonly connections = new Map<string, Connection>();
   /** Whether the run's host gave it the saved connections it binds (`RunStartedRecord.ownConnections`). */
   ownConnections = false;
+  /** Whether the run's host held it to a list of connections (`RunStartedRecord.limitedConnections`). */
+  limitedConnections = false;
   /** The skills `RunStarted` recorded, by name, which the request rebuild renders prompts with. */
   recordedSkills: Readonly<Record<string, RecordedSkill>> = {};
   /** The tool specs `RunStarted` recorded, by name, which the request rebuild sends. */
@@ -839,6 +841,8 @@ export interface RunStartData {
   perStart?: PerStart;
   /** Whether the host gives the run the saved connections it binds; defaults to `false`. */
   ownConnections?: boolean;
+  /** Whether the host holds the run to a list of connections; defaults to `false`. */
+  limitedConnections?: boolean;
 }
 
 /**
@@ -1290,6 +1294,7 @@ export function prepareRunStarted(state: RunState, data: RunStartData): Prepared
     gated: data.gated ?? false,
     ...(data.perStart === undefined ? {} : { perStart: data.perStart }),
     ownConnections: data.ownConnections ?? false,
+    limitedConnections: data.limitedConnections ?? false,
   });
   const { envelopeJson, envelope, canonical } = canonicalEnvelope(state, candidate, [RunStartedRecord], "run-start", data.runId);
   const plan: RunStartedPlan = Object.freeze({ kind: "runStarted", ...planAnchors(state, envelopeJson) });
@@ -3755,6 +3760,7 @@ export function replayRecords(
     gated: start.gated,
     perStart: start.perStart,
     ownConnections: start.ownConnections,
+    limitedConnections: start.limitedConnections,
   });
   commitPrepared(cursor, state, prepared);
 
@@ -7738,6 +7744,7 @@ function requirePristine(state: RunState): void {
     state.callTimeLlm === null &&
     state.connections.size === 0 &&
     state.ownConnections === false &&
+    state.limitedConnections === false &&
     sameIds(state.initialStaticIds, flow.nodes.keys());
   if (!pristine) throw new YianRangeError("RunStarted requires a pristine RunState at sequence 0");
 }
@@ -7789,6 +7796,7 @@ interface RunStartedApply {
   runDefaults: Defaults;
   gated: boolean;
   ownConnections: boolean;
+  limitedConnections: boolean;
   observers: readonly RunEvent[];
 }
 
@@ -7836,6 +7844,7 @@ function materializeRunStarted(state: RunState, prepared: PreparedTransition, pl
     runDefaults: fromRecorded(record.defaults),
     gated: record.gated,
     ownConnections: record.ownConnections,
+    limitedConnections: record.limitedConnections,
     observers: [new RunStarted()],
   };
 }
@@ -7866,6 +7875,7 @@ function applyRunStarted(state: RunState, apply: RunStartedApply): void {
   state.runDefaults = apply.runDefaults;
   state.gated = apply.gated;
   state.ownConnections = apply.ownConnections;
+  state.limitedConnections = apply.limitedConnections;
   state.nextSequence = apply.nextSequence;
 }
 

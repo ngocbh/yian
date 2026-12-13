@@ -940,13 +940,13 @@ export async function openMcpServers<T>(
 
 /**
  * Return `error`'s message with what lets the run resume. A resume needs the saved login it
- * pinned, so deleting a damaged file's logins and logging in again means a new run.
+ * pinned, which only a restored file has: signing in again means a new run.
  */
 function resumeAdvice(error: StorageError): string {
   if (error.damaged) {
     return (
-      `${error.message}. Only restoring the file lets this run resume; after deleting its logins, log in ` +
-      "again and start a new run"
+      `${error.message}. This run resumes only on the login it started with, from a restored file; ` +
+      "after signing in again, start a new run"
     );
   }
   return `${error.message}. Resume again once it is fixed`;

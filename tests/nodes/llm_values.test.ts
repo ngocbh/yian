@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { connectionSnapshot } from "../../src/llm_clients/connection.ts";
 import {
@@ -648,8 +648,8 @@ describe("callTimeConfig", () => {
   });
 
   /** Return the test's credential store. */
-  function store(): AuthStore {
-    return new AuthStore(join(home, "auth.json"), { env });
+  function store(): ConnectionStore {
+    return new ConnectionStore(join(home, "auth.json"), { env });
   }
 
   /** Return what run start fixes for the agent `chat`. */

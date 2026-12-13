@@ -232,65 +232,8 @@ function isLoginMethod(value: unknown): value is LoginMethod {
 }
 
 /**
- * The nonsecret provider choice that a run may pin to one connection.
- *
- * `method` is `"none"` for a provider saved without a credential, such as a local server.
- * `endpoint` is the provider's base URL when it needs one: an Azure resource, or the endpoint an
- * OpenAI API-key login was made for (`null` on one saved before logins recorded it); otherwise
- * `null`. `organization` and `project` are the OpenAI ids an `openai` API-key login sends.
- * `headerNames` names, sorted, the extra headers its API-key credential sends; their values stay
- * with the credential. Throws `AuthError` if a field is invalid.
- */
-export class ProviderSelection {
-  readonly provider: string;
-  readonly method: LoginMethod;
-  readonly model: string;
-  readonly credentialId: string;
-  readonly endpoint: string | null;
-  readonly organization: string | null;
-  readonly project: string | null;
-  readonly headerNames: readonly string[];
-
-  constructor(fields: {
-    provider: unknown;
-    method: unknown;
-    model: unknown;
-    credentialId: unknown;
-    endpoint?: unknown;
-    organization?: unknown;
-    project?: unknown;
-    headerNames?: unknown;
-  }) {
-    const { provider, method, model, credentialId } = fields;
-    const endpoint = fields.endpoint ?? null;
-    const organization = fields.organization ?? null;
-    const project = fields.project ?? null;
-    const headerNames = fields.headerNames ?? [];
-    if (
-      !isVisibleText(provider) ||
-      !isVisibleText(model) ||
-      !isVisibleText(credentialId) ||
-      !isLoginMethod(method) ||
-      (endpoint !== null && !isVisibleText(endpoint)) ||
-      !Array.isArray(headerNames)
-    ) {
-      throw new AuthError("Invalid provider selection");
-    }
-    const settings = checkSettings(provider, method, organization, project, headerNames, "Invalid provider selection");
-    this.provider = provider;
-    this.method = method;
-    this.model = model;
-    this.credentialId = credentialId;
-    this.endpoint = endpoint;
-    [this.organization, this.project, this.headerNames] = settings;
-    Object.freeze(this);
-  }
-}
-
-/**
- * Return the checked organization, project and sorted header names of a login or connection of
- * `provider` and `method`. Throws `AuthError` if it can't send them, a range problem's message
- * after `invalid`.
+ * Return the checked organization, project and sorted header names of a connection of `provider`
+ * and `method`. Throws `AuthError` if it can't send them.
  */
 function checkSettings(
   provider: string,
@@ -298,7 +241,6 @@ function checkSettings(
   organization: unknown,
   project: unknown,
   headerNames: unknown[],
-  invalid: string,
 ): [organization: string | null, project: string | null, headerNames: readonly string[]] {
   const openaiKey = provider === "openai" && method === "api_key";
   if (!openaiKey && (organization !== null || project !== null)) {
@@ -321,7 +263,7 @@ function checkSettings(
     if (names.length > limit) throw new YianRangeError(`headers must have at most ${limit} headers`);
     return [checkedOrganization, checkedProject, Object.freeze(names.sort(compareCodeUnits))];
   } catch (error) {
-    if (error instanceof RangeError) throw new AuthError(`${invalid}: ${error.message}`);
+    if (error instanceof RangeError) throw new AuthError(`Invalid connection: ${error.message}`);
     throw error;
   }
 }
@@ -429,9 +371,10 @@ export class ConnectionFault extends AuthError {
  * `id` is `c_` and 32 hex digits, minted when the connection is added. `method` is `"none"` for
  * a connection without a credential, such as a local server. `endpoint` is the URL its calls go
  * to: never with userinfo, a query or a fragment, and `https://` (or `http://` to loopback)
- * unless `method` is `"none"`; a subscription's is exactly `SUBSCRIPTION_ENDPOINT`. `organization` and `project` are the OpenAI ids an `openai` API
- * key sends; `headerNames` names, sorted, the extra headers its API key sends, whose values stay
- * with the secret. `model` is the default model. Throws `AuthError` if a field is invalid.
+ * unless `method` is `"none"`; a subscription's is exactly `SUBSCRIPTION_ENDPOINT`.
+ * `organization` and `project` are the OpenAI ids an `openai` API key sends; `headerNames` names,
+ * sorted, the extra headers its API key sends, whose values stay with the secret. `model` is the
+ * default model. Throws `AuthError` if a field is invalid.
  */
 export class SavedConnection {
   readonly name: string;
@@ -490,7 +433,6 @@ export class SavedConnection {
       organization,
       project,
       headerNames,
-      "Invalid connection",
     );
     this.model = model;
     Object.freeze(this);
@@ -498,41 +440,10 @@ export class SavedConnection {
 }
 
 /** Providers whose saved login may hold no credential: those that take no key or may run without one. */
-const KEYLESS_LOGINS: ReadonlySet<string> = new Set([
+export const KEYLESS_LOGINS: ReadonlySet<string> = new Set([
   ...Object.keys(PROVIDER_API_KEY_ENV).filter((provider) => PROVIDER_API_KEY_ENV[provider] === null),
   ...OPTIONAL_API_KEY_PROVIDERS,
 ]);
-
-/**
- * Whether a supported provider's login is a kind it can use.
- *
- * It isn't if a provider that needs a key (per `api_key_env.ts`) has no credential; a provider
- * other than OpenAI has a subscription; a login other than Azure's or an OpenAI API key's has an
- * endpoint; Azure has no valid endpoint; an OpenAI API key's endpoint is invalid
- * (`validateEndpoint`); or Ollama has a key. An OpenAI API key without an endpoint is usable here;
- * its calls refuse it (`checkLoginEndpoint`).
- */
-export function isUsableLogin(selection: ProviderSelection): boolean {
-  const { provider, method, endpoint } = selection;
-  const openaiKey = provider === "openai" && method === "api_key";
-  if (
-    (method === "none" && !KEYLESS_LOGINS.has(provider)) ||
-    (provider !== "openai" && method === "subscription") ||
-    (provider !== "azure" && !openaiKey && endpoint !== null) ||
-    (provider === "azure" && endpoint === null) ||
-    (provider === "ollama" && method !== "none")
-  ) {
-    return false;
-  }
-  if (provider !== "azure" && (!openaiKey || endpoint === null)) return true;
-  try {
-    (openaiKey ? validateEndpoint : validateBaseUrl)(endpoint);
-  } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
-    return false;
-  }
-  return true;
-}
 
 /**
  * Whether this yian can run a saved connection: its provider is supported; it has no credential
@@ -556,14 +467,6 @@ export function isUsableConnection(connection: SavedConnection): boolean {
     return false;
   }
   return true;
-}
-
-/** A detached, nonsecret snapshot of saved provider choices. */
-export interface AuthState {
-  readonly defaultProvider: string | null;
-  readonly selections: readonly ProviderSelection[];
-  /** The saved `provider/model` a new VectorDB memory is made with, if any. */
-  readonly defaultEmbedding: string | null;
 }
 
 /** A decoded HTTP result; the body may contain credentials, so it stays out of inspection. */

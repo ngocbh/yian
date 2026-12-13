@@ -14,7 +14,7 @@ import type { Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { AuthError, isAuthFailure } from "../../src/llm_clients/auth/common.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
@@ -81,7 +81,7 @@ test("auth failure does not fall back to api key", async () => {
 test("missing credentials fail before http", async () => {
   const { requests, send } = recorder(200);
   const model = await chatModelFromConfig({}, { env, send, onWarning: () => {} });
-  await new AuthStore(null, { env }).remove("openai");
+  await new ConnectionStore(null, { env }).remove("openai");
   const error = await rejected(collect(model.stream(HI)));
   expect(error).toBeInstanceOf(AuthError);
   expect(error.message).toContain("yian auth openai");

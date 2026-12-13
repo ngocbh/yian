@@ -3,11 +3,11 @@
  * store and an empty home, and from an environment that an earlier test's changes no longer
  * reach.
  *
- * At load it clears `XDG_CONFIG_HOME`, every defaults variable, `YIAN_DEFAULT_PROVIDER` and
- * `YIAN_DEFAULT_MODEL` (never `YIAN_TEST_*`, which switch test groups on), and the provider
- * credentials the conformance runner strips too (`*_API_KEY`, `*_BASE_URL`, `*_ENDPOINT`,
- * `*_API_VERSION`) with `AZURE_OPENAI_AD_TOKEN`, so no test resolves a developer's key or endpoint;
- * a test that calls a real provider reads its key from a `YIAN_TEST_*` variable. It keeps that
+ * At load it clears `XDG_CONFIG_HOME`, every defaults variable, `YIAN_DEFAULT_PROVIDER`,
+ * `YIAN_DEFAULT_CONNECTION` and `YIAN_DEFAULT_MODEL` (never `YIAN_TEST_*`, which switch test groups
+ * on), and the provider credentials the conformance runner strips too (`*_API_KEY`, `*_BASE_URL`,
+ * `*_ENDPOINT`, `*_API_VERSION`) with `AZURE_OPENAI_AD_TOKEN`, so no test resolves a developer's key
+ * or endpoint; a test that calls a real provider reads its key from a `YIAN_TEST_*` variable. It keeps that
  * environment as the baseline. Before each test, `process.env` is put back to the baseline, with
  * `YIAN_AUTH_FILE` at `auth.json` (not created) and `HOME` at `home/`, both in a fresh dir inside
  * one per-process `yian-test-*` dir, and the cached defaults are dropped, so the next `current()`
@@ -39,6 +39,7 @@ const CLEARED = [
   "XDG_CONFIG_HOME",
   ...ENTRIES.map((each) => each.variable),
   "YIAN_DEFAULT_PROVIDER",
+  "YIAN_DEFAULT_CONNECTION",
   "YIAN_DEFAULT_MODEL",
   "AZURE_OPENAI_AD_TOKEN",
   ...Object.keys(process.env).filter(

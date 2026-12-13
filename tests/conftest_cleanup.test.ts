@@ -121,9 +121,10 @@ const CREDENTIALS = {
   AZURE_OPENAI_ENDPOINT: "https://dev.openai.azure.com/",
   AZURE_OPENAI_API_VERSION: "2025-01-01",
   AZURE_OPENAI_AD_TOKEN: "dev-ad-token",
+  YIAN_DEFAULT_CONNECTION: "dev-login",
 };
 
-test("a test sees none of the developer's provider credentials, and keeps the YIAN_TEST_ gates", () => {
+test("a test sees none of the developer's provider credentials or default login, and keeps the YIAN_TEST_ gates", () => {
   const work = fs.mkdtempSync(join(tmpdir(), "yian-conftest-"));
   try {
     const tmp = join(work, "tmp");

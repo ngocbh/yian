@@ -1,6 +1,6 @@
 /**
- * Authentication scenarios written once for both runtimes: the credential and connection stores
- * across processes, the browser callback listener, `http.ts`'s `request`, and the device flow over HTTP. They are
+ * Authentication scenarios written once for both runtimes: the connection store across processes,
+ * the browser callback listener, `http.ts`'s `request`, and the device flow over HTTP. They are
  * plain async functions using `node:assert/strict`, so the same checks run as Bun tests
  * (`provider_auth.test.ts`) and, built, on Node, where this module is the main one and prints one
  * JSON line per scenario. Run with `child` as its first argument, it is one of the processes a
@@ -26,7 +26,7 @@ import {
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { AuthStore, ConnectionStore } from "../../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { realScheduler, USER_AGENT } from "../../src/platform.ts";
 
 /** A spawned child, with everything it printed so far and its exit. */
@@ -37,9 +37,11 @@ interface Child {
   exited: Promise<number | null>;
 }
 
-/** Spawn this module as a child with `args` after `child`. */
-function spawnChild(...args: string[]): Child {
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "child", ...args], { stdio: "pipe" });
+/** Spawn this module as a child doing `job`; its argv holds no secret. */
+function spawnChild(job: ConnectionJob): Child {
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "child", JSON.stringify(job)], {
+    stdio: "pipe",
+  });
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -73,40 +75,6 @@ function ready(child: Child): Promise<void> {
   });
 }
 
-/** Three processes refresh one expiring login at once: exactly one refresh runs. */
-async function refreshIsSerializedAcrossProcesses(): Promise<void> {
-  const children: Child[] = [];
-  let tmp: string | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    tmp = fs.mkdtempSync(join(tmpdir(), "yian-auth-"));
-    const path = join(tmp, "auth", "auth.json");
-    const counterFile = join(tmp, "refreshes");
-    fs.writeFileSync(counterFile, "");
-    const expiring = new OAuthCredentials({ accessToken: "old", refreshToken: "refresh", expiresAt: 900, accountId: "acct" });
-    const selection = await new AuthStore(path).save("openai", expiring, "model");
-    for (let i = 0; i < 3; i++) children.push(spawnChild(path, selection.credentialId, counterFile));
-    const limit = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("the children didn't finish within 20 s")), 20_000);
-    });
-    await Promise.race([Promise.all(children.map(ready)), limit]);
-    for (const child of children) child.process.stdin!.end("go\n");
-    const codes = await Promise.race([Promise.all(children.map((child) => child.exited)), limit]);
-    for (const [i, child] of children.entries()) {
-      assert.equal(codes[i], 0, `a child failed; stderr:\n${child.stderr()}`);
-      assert.deepEqual(child.stdout().trim().split("\n"), ["ready", "new"]);
-    }
-    assert.equal(fs.readFileSync(counterFile, "utf8"), "refresh\n");
-    assert.deepEqual(new AuthStore(path).selection(), selection);
-  } finally {
-    clearTimeout(timer);
-    for (const child of children) child.process.kill("SIGKILL");
-    // Reaped first, so no child still writes into the directory being removed.
-    await Promise.allSettled(children.map((child) => child.exited));
-    if (tmp !== undefined) fs.rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
 /** Print `ready`, then wait for `go` on stdin. */
 async function awaitGo(): Promise<void> {
   console.log("ready");
@@ -117,20 +85,6 @@ async function awaitGo(): Promise<void> {
   }
 }
 
-/** The child side: print `ready`, wait for `go`, resolve the login, print its access token. */
-async function child(path: string, credentialId: string, counterFile: string): Promise<void> {
-  await awaitGo();
-  const store = new AuthStore(path, { scheduler: { now: () => 1_000_000, sleep: realScheduler.sleep } });
-  const credentials = await store.credentials("openai", credentialId, {
-    refresh: async () => {
-      fs.appendFileSync(counterFile, "refresh\n");
-      await realScheduler.sleep(200);
-      return new OAuthCredentials({ accessToken: "new", refreshToken: "rotated", expiresAt: 5000, accountId: "acct" });
-    },
-  });
-  console.log((credentials as OAuthCredentials).accessToken);
-}
-
 /** What a connection child does: refresh `id` (`hang` holds its refresh until killed), or add `names`. */
 interface ConnectionJob {
   mode: "refresh" | "hang" | "add";
@@ -139,11 +93,6 @@ interface ConnectionJob {
   name?: string;
   origin?: string;
   names?: string[];
-}
-
-/** Spawn a child doing `job`; its argv holds no secret. */
-function spawnConnectionChild(job: ConnectionJob): Child {
-  return spawnChild("connection", JSON.stringify(job));
 }
 
 /** Return an `AuthRequest` sending every OpenAI URL to `origin` instead. */
@@ -166,7 +115,7 @@ async function connectionChild(job: ConnectionJob): Promise<void> {
     return;
   }
   const auth = new OpenAIAuth({ request: toServer(job.origin!), scheduler: realScheduler });
-  const credentials = await store.credentials(job.id!, {
+  const { credentials } = await store.credentials(job.id!, {
     name: job.name!,
     refresh: async (current) => {
       const fresh = await auth.refresh(current);
@@ -249,11 +198,11 @@ async function connectionRefreshIsSharedAcrossProcesses(): Promise<void> {
       const path = join(tmp, "auth", "auth.json");
       const { id } = await expired(path, "me", "r");
       const job: ConnectionJob = { mode: "refresh", path, id, name: "me", origin: server.origin };
-      for (let i = 0; i < 3; i++) children.push(spawnConnectionChild(job));
+      for (let i = 0; i < 3; i++) children.push(spawnChild(job));
       await finish(children, limit);
       for (const child of children) assert.deepEqual(child.stdout().trim().split("\n"), ["ready", accessFor("r")]);
       assert.deepEqual(server.received.map(grant), ["r"]);
-      const stored = (await new ConnectionStore(path).credentials(id, { name: "me" })) as OAuthCredentials;
+      const stored = (await new ConnectionStore(path).credentials(id, { name: "me" })).credentials as OAuthCredentials;
       assert.equal(stored.refreshToken, "r-next");
     });
   } finally {
@@ -273,7 +222,7 @@ async function connectionsRefreshInParallelAcrossProcesses(): Promise<void> {
       const path = join(tmp, "auth", "auth.json");
       for (const name of ["a", "b"]) {
         const { id } = await expired(path, name, `${name}-r`);
-        children.push(spawnConnectionChild({ mode: "refresh", path, id, name, origin: server.origin }));
+        children.push(spawnChild({ mode: "refresh", path, id, name, origin: server.origin }));
       }
       await finish(children, limit);
       assert.deepEqual(children.map((child) => child.stdout().trim().split("\n")), [
@@ -304,7 +253,7 @@ async function refreshKilledBeforeWriteBackIsBounded(): Promise<void> {
     await withChildren(async (tmp, children, limit) => {
       const path = join(tmp, "auth", "auth.json");
       const { id } = await expired(path, "me", "r");
-      const child = spawnConnectionChild({ mode: "hang", path, id, name: "me", origin: server.origin });
+      const child = spawnChild({ mode: "hang", path, id, name: "me", origin: server.origin });
       children.push(child);
       await Promise.race([ready(child), limit]);
       child.process.stdin!.end("go\n");
@@ -340,10 +289,10 @@ async function addsAndRefreshesAcrossProcessesLoseNothing(): Promise<void> {
       const ids = new Map<string, string>();
       for (const name of ["a", "b"]) ids.set(name, (await expired(path, name, `${name}-r`)).id);
       const added = [0, 1, 2].map((i) => [0, 1, 2, 3].map((j) => `added-${i}-${j}`));
-      for (const names of added) children.push(spawnConnectionChild({ mode: "add", path, names }));
+      for (const names of added) children.push(spawnChild({ mode: "add", path, names }));
       for (const [name, id] of ids) {
         const job: ConnectionJob = { mode: "refresh", path, id, name, origin: server.origin };
-        for (let i = 0; i < 2; i++) children.push(spawnConnectionChild(job));
+        for (let i = 0; i < 2; i++) children.push(spawnChild(job));
       }
       await finish(children, limit);
       assert.deepEqual(server.received.map(grant).sort(), ["a-r", "b-r"]);
@@ -353,7 +302,7 @@ async function addsAndRefreshesAcrossProcessesLoseNothing(): Promise<void> {
         ["a", "b", ...added.flat()].sort(),
       );
       for (const [name, id] of ids) {
-        const stored = (await store.credentials(id, { name })) as OAuthCredentials;
+        const stored = (await store.credentials(id, { name })).credentials as OAuthCredentials;
         assert.deepEqual([stored.accessToken, stored.refreshToken], [accessFor(`${name}-r`), `${name}-r-next`]);
       }
     });
@@ -611,7 +560,6 @@ async function deviceFlowEndToEndOverHttp(): Promise<void> {
 
 /** The scenarios by name, in the order `main` runs them. */
 export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
-  test_refresh_is_serialized_across_processes: refreshIsSerializedAcrossProcesses,
   "a connection's refresh is shared across processes": connectionRefreshIsSharedAcrossProcesses,
   "connections refresh in parallel across processes": connectionsRefreshInParallelAcrossProcesses,
   "a refresh killed before its write-back is bounded": refreshKilledBeforeWriteBackIsBounded,
@@ -640,11 +588,8 @@ async function main(): Promise<number> {
 
 // `import.meta.main` doesn't exist on Node 22.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  if (process.argv[2] === "child" && process.argv[3] === "connection") {
-    await connectionChild(JSON.parse(process.argv[4]!) as ConnectionJob);
-  } else if (process.argv[2] === "child") {
-    const [path, credentialId, counterFile] = process.argv.slice(3) as [string, string, string];
-    await child(path, credentialId, counterFile);
+  if (process.argv[2] === "child") {
+    await connectionChild(JSON.parse(process.argv[3]!) as ConnectionJob);
   } else {
     // No process.exit: a leaked timer or socket then shows as a hang.
     process.exitCode = (await main()) ? 1 : 0;

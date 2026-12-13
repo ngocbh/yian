@@ -9,8 +9,8 @@ model.
 
 ## Log in once
 
-Save a login for each provider you use. `yian auth` checks the model and stores the credential
-and model together:
+Save a login for each provider you use. `yian auth` checks the model and stores the credential, its
+endpoint and the model together, under the provider's name:
 
 ```sh
 yian auth anthropic --model claude-sonnet-4-5
@@ -25,15 +25,16 @@ you leave out; for an API key it reads the provider's key variable or asks with 
 |---|---|
 | `yian auth` | List the saved logins and the default; never prints a secret |
 | `yian auth PROVIDER` | Save or replace that provider's login |
-| `yian auth PROVIDER --default` | Make a saved provider the default |
-| `yian auth PROVIDER --remove` | Delete that provider's login |
+| `yian auth NAME --default` | Make a saved login the default |
+| `yian auth NAME --remove` | Delete a saved login |
 | `yian providers` | List every provider, the login kinds it takes and its key variables |
 | `yian models --provider P` | List the models P offers to the key read from stdin (not for Azure) |
 
 Logins live in `~/.config/yian/auth.json` (or `$XDG_CONFIG_HOME/yian/auth.json`), a file only
 you can read. Set `YIAN_AUTH_FILE`, or pass `--auth-file F`, to use another file. Its folder must
-be yours too: mode `0700` and not a symbolic link. yian creates a missing folder that way. The
-[CLI](/cli/) page lists every flag.
+be yours too: mode `0700` and not a symbolic link. yian creates a missing folder that way. Logins
+an older yian saved (version 1) aren't read: sign in again, as the error says. The [CLI](/cli/) page
+lists every flag.
 
 ## Providers
 
@@ -64,7 +65,8 @@ first value set in this order:
 1. the agent's own `llm_config:`;
 2. the enclosing flow's top-level `llm_config:`, then each parent flow's, outward;
 3. `yian run --provider/--model`, or the `llm_config` a host passes to the run;
-4. the provider: `YIAN_DEFAULT_PROVIDER`, else the saved default;
+4. the provider: `YIAN_DEFAULT_PROVIDER`, else that of the login `YIAN_DEFAULT_CONNECTION` names, else
+   the saved default;
 5. the model: `YIAN_DEFAULT_MODEL` for the default provider only, else the provider's saved model.
 
 <!-- yian-test {"replies": ["Ship it.", "Approved."]} -->
@@ -183,9 +185,11 @@ A connection is where requests go and the credentials sent with them. None of it
 | Extra headers, such as a gateway token | `yian auth PROVIDER --header NAME=VARIABLE` (the value is read from that variable) |
 | Another endpoint | `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `VLLM_BASE_URL` or `OLLAMA_BASE_URL` |
 
-`OPENAI_BASE_URL` must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
-`[::1]`, so a key never crosses the network in cleartext. A saved OpenAI key is sent only to the
-endpoint it was saved with (see [yian auth](/cli/#yian-auth)).
+A saved login is sent only to the endpoint it was saved with: its variable counts when you run
+`yian auth`, not when a flow runs (see [yian auth](/cli/#yian-auth)). For a key from the
+environment, the variable counts when the flow runs. `OPENAI_BASE_URL` must use `https`; plain
+`http` works only for `localhost`, `127.0.0.1` and `[::1]`, so a key never crosses the network in
+cleartext.
 
 Header values are secrets: run logs record only the header names, and a value a provider echoes
 in an error is replaced with `[REDACTED]`. Each save replaces these settings, so
@@ -205,8 +209,8 @@ await runFlow(flow, inputs, { log, env, llmConfig: { provider: "openai", model: 
 
 A variable that still comes from `process.env` can change which key is sent, or where.
 `AZURE_OPENAI_AD_TOKEN` wins over `AZURE_OPENAI_API_KEY` and `GOOGLE_API_KEY` over
-`GEMINI_API_KEY`, and `OPENAI_BASE_URL` and the other endpoint variables say where the key goes. To
-hide one, set it to `""` in `own`.
+`GEMINI_API_KEY`, and `OPENAI_BASE_URL` and the other endpoint variables say where such a key goes.
+To hide one, set it to `""` in `own`.
 
 Pass the same `env` to `advance`, since the key is never recorded. Without the key, an agent that
 needs it fails, and so does one whose OpenAI key changed. The run is then recorded as `failed`, and
@@ -239,7 +243,8 @@ to set `api: responses`. Without a saved login, a run uses
 
 **Local models.** Ollama takes no key and is called at `OLLAMA_BASE_URL` (default
 `http://localhost:11434`). vLLM is called at `VLLM_BASE_URL` (default `http://localhost:8000/v1`)
-and needs `VLLM_API_KEY` only when its server was started with a key.
+and needs `VLLM_API_KEY` only when its server was started with a key. A saved login keeps the address
+it was saved with.
 
 ## ChatGPT subscription
 
@@ -256,8 +261,13 @@ Its requests are always stateless, as with `store: false`, so the `openai` block
 sets any of them for such an agent fails before its first node. List the models the
 subscription offers with `yian models --auth-file F`; `F` is the auth file, even the default one.
 
-A run records which login each agent used, never the key. Saving the same login again, even
-with another model, keeps it. If you replace that login (another key, header, endpoint,
-organization or project, or a new subscription sign-in) or remove it, an unfinished run's resume
-fails and names `yian auth PROVIDER`, rather than switching accounts silently. Until then, a run
-keeps using an API key it has read; on a subscription it fails at its next model call.
+A run records which login each agent used, never the key. Saving that login again with a new key,
+new header values or another model keeps it, and so does signing in again to the same ChatGPT
+account: an unfinished run resumes with what is saved now. If you remove the login, or save it with
+another endpoint, organization, project, ChatGPT account or other header names, the resume fails and
+names `yian auth PROVIDER`. Until then, a run keeps using an API key it has read; on a subscription it
+fails at its next model call.
+
+yian can't tell a new API key from another account's, so `yian auth PROVIDER` says when the key or a
+header value changed. For another account, remove the login before you save it, so no unfinished run
+switches to it.

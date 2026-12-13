@@ -136,17 +136,31 @@ test("an error reply echoing a saved login's secret header value comes back scru
   expect(error.stack).not.toContain(value);
 });
 
-test("an OpenAI key changed after the build fails the next request with AuthError, sending nothing", async () => {
-  await seedLogin(env, { provider: "openai", key: "sk-first-0a1b", model: "gpt-x" });
+test("an environment OpenAI key changed after the build fails the next request with AuthError, sending nothing", async () => {
+  vars.set("OPENAI_API_KEY", "sk-first-0a1b");
   const { requests, send } = recorder();
   const embed = await embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env, send });
   await embed(["a"], { signal });
-  await seedLogin(env, { provider: "openai", key: "sk-second-2c3d", model: "gpt-x" });
+  vars.set("OPENAI_API_KEY", "sk-second-2c3d");
   const error = await rejected(embed(["b"], { signal }));
   expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("yian auth openai");
-  expect(error.message).not.toContain("sk-second-2c3d");
+  expect(error.message).toBe("The OpenAI environment API key changed since this run started; start a new run");
   expect(routes(requests)).toEqual([["https://api.openai.com/v1/embeddings", "Bearer sk-first-0a1b"]]);
+});
+
+test("a saved OpenAI key is read once, at build, so one client keeps its key and endpoint together", async () => {
+  const login = { provider: "openai", model: "gpt-x" };
+  const { requests, send } = recorder();
+  const build = () => embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env, send });
+  await seedLogin(env, { ...login, key: "sk-first-0a1b", endpoint: "https://gw.example/v1" });
+  const embed = await build();
+  await seedLogin(env, { ...login, key: "sk-second-2c3d" });
+  await embed(["a"], { signal });
+  await (await build())(["b"], { signal });
+  expect(routes(requests)).toEqual([
+    ["https://gw.example/v1/embeddings", "Bearer sk-first-0a1b"],
+    ["https://api.openai.com/v1/embeddings", "Bearer sk-second-2c3d"],
+  ]);
 });
 
 test("a vendor with no key is refused, naming its key variable", async () => {

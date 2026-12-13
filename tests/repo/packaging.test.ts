@@ -24,16 +24,16 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { LICENSES } from "../../src/cli/licenses.ts";
-import { AuthStore } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import type {
   AuthRequest,
   AuthRequestOptions,
-  AuthState,
-  AuthStoreOptions,
+  ConnectionStoreOptions,
   Credentials,
   Issue,
   ListModelsOptions,
   LLMProvider,
+  SavedConnection,
 } from "../../src/llm_clients/index.ts";
 import type {
   FileLock,
@@ -271,13 +271,12 @@ const NAMES: Record<string, string[]> = {
     "chatModelTakesImages",
     "listModels",
     "ModelListError",
-    "AuthStore",
+    "ConnectionStore",
     "OpenAIAuth",
     "AuthError",
     "HttpResponse",
     "OAuthCredentials",
     "ApiKeyCredentials",
-    "ProviderSelection",
   ],
   // Imported for its side effect, as a bundling host's compile entry; its named exports are internal.
   "./code-worker": [],
@@ -452,9 +451,9 @@ describe("entry points", () => {
       ListModelsOptions?,
       AuthRequest?,
       AuthRequestOptions?,
-      AuthStoreOptions?,
+      ConnectionStoreOptions?,
       Credentials?,
-      AuthState?,
+      SavedConnection?,
       Issue?,
       Message?,
       MessagePart?,
@@ -1065,8 +1064,8 @@ describe.skipIf(!BINARY)("the compiled binary", () => {
       expect(result.code, context(result)).toBe(0);
       expect(result.stdout).toContain("Saved ollama login (none) with model m\n");
       expect(requests).toEqual(["GET /api/tags"]);
-      const selected = new AuthStore(file).selection("ollama")!;
-      expect([selected.method, selected.model]).toEqual(["none", "m"]);
+      const saved = new ConnectionStore(file).get("ollama")!;
+      expect([saved.method, saved.model, saved.endpoint]).toEqual(["none", "m", `http://127.0.0.1:${port}`]);
     },
     BINARY_TEST_LIMIT,
   );

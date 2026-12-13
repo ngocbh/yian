@@ -153,8 +153,9 @@ matches the run's flow id.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
 - Before it appends anything, the resume checks each provider key or saved login the run
-  recorded. A missing key prompts in a terminal; a changed key, a replaced login, or a key that
-  came from a host stops the resume with exit 1 and leaves the log as it was.
+  recorded. A missing key prompts in a terminal; a changed key, a login that was removed or now has
+  another account or endpoint, or a key that came from a host stops the resume with exit 1 and leaves
+  the log as it was.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.
@@ -664,7 +665,7 @@ yian auth anthropic --remove
 
 | Flag | Value | What it does |
 |---|---|---|
-| `PROVIDER` | name | The provider to set up, make the default, or remove. Leave it out to list your logins |
+| `PROVIDER` | name | The provider to set up. With `--default` or `--remove`, the saved login's name. Leave it out to list your logins |
 | `--model` | name | The model to save (for azure, the deployment name). Prompts when left out |
 | `--api-key-env` | name | The variable holding the API key. Default: the provider's own, such as `ANTHROPIC_API_KEY` |
 | `--endpoint` | URL | Azure only: the resource endpoint, such as `https://NAME.openai.azure.com/` |
@@ -673,8 +674,8 @@ yian auth anthropic --remove
 | `--organization` | id | OpenAI API key only: the organization id sent with each request |
 | `--project` | id | OpenAI API key only: the project id sent with each request |
 | `--header` | `NAME=VARIABLE` or `NAME` | An extra request header saved with the key, its value read from `VARIABLE` or a hidden prompt. Repeat it for more |
-| `--default` | | Make an already-saved provider the default |
-| `--remove` | | Delete the provider's login. Without a provider, delete the whole `--auth-file`, its default embedding model included |
+| `--default` | | Make an already-saved login the default |
+| `--remove` | | Delete a saved login. Without a name, delete the whole `--auth-file`, its default embedding model included |
 | `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)). Its folder must be yours, mode `0700` |
 | `--json` | | For `--remove` and for OpenAI device sign-in only |
 
@@ -682,9 +683,14 @@ Setup changes nothing until sign-in and a check of the model succeed. The first 
 becomes the default. Listing never prints a secret. Off a terminal, give every value the setup
 would ask for.
 
-An OpenAI API key is checked against `OPENAI_BASE_URL` when it is set, and saved with that
-endpoint (OpenAI's API when it is unset). A run whose `OPENAI_BASE_URL` names another endpoint is
-refused, so the key goes only where it was checked.
+A login is checked at, and saved with, the endpoint its provider's variable names
+(`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `VLLM_BASE_URL` or
+`OLLAMA_BASE_URL`), or the provider's own when it is unset. Runs call that endpoint whatever the
+variable says later, so a key goes only where it was checked. To move a login, save it again.
+
+An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
+`[::1]`. A login without a key can use plain `http` to any host. An `OLLAMA_BASE_URL` with a user
+name or password can't be saved: give runs `--provider ollama` and `--model` instead.
 
 ## yian providers
 
@@ -849,4 +855,5 @@ Any other exit prints no document; treat it as an internal error.
 | A model setting is refused | Check the layer with `yian config check` before you pass it to a run |
 | A skill isn't found | `yian skills check DIR` shows why it doesn't load |
 | A resume names a `YIAN_*` variable | Set or unset it as the message says, then resume again |
-| `Credential storage at F is malformed` | Restore F from a backup, or delete its logins with `yian auth --remove --auth-file F` and log in again. A run that used F resumes only after a restore |
+| `Credential storage at F is malformed` | Restore F from a backup, or delete its logins with `yian auth --remove --auth-file F` and log in again. An unfinished run that used F resumes only once F is restored; after logging in again, start a new one |
+| `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian auth --remove --auth-file F` and log in again. An unfinished run that used F can't be resumed: start a new one |

@@ -4,7 +4,7 @@
  */
 
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,7 +16,7 @@ import { ProviderError } from "../src/llm/errors.ts";
 import { ApiKeyCredentials, AuthError } from "../src/llm_clients/auth/common.ts";
 import { request } from "../src/llm_clients/auth/http.ts";
 import { OpenAIAuth } from "../src/llm_clients/auth/openai.ts";
-import { AuthStore } from "../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../src/llm_clients/auth/store.ts";
 import { validateBaseUrl } from "../src/llm_clients/config.ts";
 import { parseQuestions, QuestionSpecError } from "../src/nodes/tool/questions.ts";
 import { realScheduler } from "../src/platform.ts";
@@ -87,48 +87,20 @@ test("question count cap", () => {
   expect(() => parseQuestions(questions)).toThrow("expected 1..1 questions, got 2");
 });
 
-test("auth store cap", () => {
+test("an auth store at the cap loads and one byte over it is refused", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "yian-auth-"));
   try {
-    const directory = join(tmp, "auth");
-    mkdirSync(directory, { mode: 0o700 });
-    const file = join(directory, "auth.json");
-    const entry = {
-      method: "api_key",
-      model: "claude-x",
-      credential_id: "c".repeat(32),
-      credentials: { api_key: "sk-saved" },
-    };
-    writeFileSync(file, JSON.stringify({ version: 1, default_provider: "anthropic", providers: { anthropic: entry } }));
-    chmodSync(file, 0o600);
-    expect(new AuthStore(file).read().selections).not.toEqual([]);
-    install({ ...BUILTIN, maxAuthStoreBytes: 10 });
-    expect(() => new AuthStore(file).read()).toThrow(AuthError);
-    expect(() => new AuthStore(file).read()).toThrow(
-      `Credential storage at ${file} exceeds its size limit; restore it, or delete every saved login in it`,
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("an auth store at the cap loads and one byte over it is refused", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "yian-auth-"));
-  try {
-    const directory = join(tmp, "auth");
-    mkdirSync(directory, { mode: 0o700 });
-    const file = join(directory, "auth.json");
-    const entry = { method: "api_key", model: "m", credential_id: "c".repeat(32), credentials: { api_key: "sk" } };
-    const text = JSON.stringify({ version: 1, default_provider: "anthropic", providers: { anthropic: entry } });
-    writeFileSync(file, text);
-    chmodSync(file, 0o600);
-    const size = Buffer.byteLength(text);
+    const file = join(tmp, "auth", "auth.json");
+    const store = new ConnectionStore(file);
+    await store.add("work", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-saved"), model: "m" });
+    const size = statSync(file).size;
     for (const limit of [size, size + 1, 2 * size]) {
       install({ ...BUILTIN, maxAuthStoreBytes: limit });
-      expect(new AuthStore(file).read().selections.map((selection) => selection.model)).toEqual(["m"]);
+      expect(store.list().map((connection) => connection.model)).toEqual(["m"]);
     }
     install({ ...BUILTIN, maxAuthStoreBytes: size - 1 });
-    expect(() => new AuthStore(file).read()).toThrow(`Credential storage at ${file} exceeds its size limit`);
+    expect(() => store.read()).toThrow(AuthError);
+    expect(() => store.read()).toThrow(`Credential storage at ${file} exceeds its size limit; restore it, or remove it`);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -138,8 +110,9 @@ test("auth store cap applies to writes", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "yian-auth-"));
   try {
     install({ ...BUILTIN, maxAuthStoreBytes: 10 });
-    const store = new AuthStore(join(tmp, "auth", "auth.json"));
-    const save = store.save("anthropic", new ApiKeyCredentials("sk-saved"), "claude-x");
+    const store = new ConnectionStore(join(tmp, "auth", "auth.json"));
+    const fields = { provider: "anthropic", credentials: new ApiKeyCredentials("sk-saved"), model: "m" };
+    const save = store.add("work", fields);
     await expect(save).rejects.toThrow(AuthError);
     await expect(save).rejects.toThrow("Credential storage exceeds its size limit");
   } finally {

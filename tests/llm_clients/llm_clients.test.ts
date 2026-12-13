@@ -33,10 +33,9 @@ import {
   AuthError,
   HttpResponse,
   OAuthCredentials,
-  ProviderSelection,
 } from "../../src/llm_clients/auth/common.ts";
 import { OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import {
   AZURE_NEEDS_BASE_URL,
   azureResourceEndpoint,
@@ -514,13 +513,12 @@ describe("the @ngocbh/yian/llm_clients entry", () => {
     expect(entry.azureResourceEndpoint).toBe(azureResourceEndpoint);
     expect(entry.listModels).toBe(listModels);
     expect(entry.ModelListError).toBe(ModelListError);
-    expect(entry.AuthStore).toBe(AuthStore);
+    expect(entry.ConnectionStore).toBe(ConnectionStore);
     expect(entry.OpenAIAuth).toBe(OpenAIAuth);
     expect(entry.AuthError).toBe(AuthError);
     expect(entry.HttpResponse).toBe(HttpResponse);
     expect(entry.OAuthCredentials).toBe(OAuthCredentials);
     expect(entry.ApiKeyCredentials).toBe(ApiKeyCredentials);
-    expect(entry.ProviderSelection).toBe(ProviderSelection);
   });
 
   test.skipIf(!NODE)(
@@ -530,8 +528,8 @@ describe("the @ngocbh/yian/llm_clients entry", () => {
 const entry = await import(${JSON.stringify(ENTRY)});
 const names = [
   "LLMConfig", "LLM_CONFIG_KEYS", "SUPPORTED_LLM_PROVIDERS", "ValidationError", "azureResourceEndpoint",
-  "listModels", "ModelListError", "AuthStore", "OpenAIAuth", "AuthError", "HttpResponse",
-  "OAuthCredentials", "ApiKeyCredentials", "ProviderSelection",
+  "listModels", "ModelListError", "ConnectionStore", "OpenAIAuth", "AuthError", "HttpResponse",
+  "OAuthCredentials", "ApiKeyCredentials",
 ];
 const types = Object.fromEntries(names.map((n) => [n, typeof entry[n]]));
 let listing = "listed";
@@ -572,13 +570,12 @@ console.log(JSON.stringify({
         azureResourceEndpoint: "function",
         listModels: "function",
         ModelListError: "function",
-        AuthStore: "function",
+        ConnectionStore: "function",
         OpenAIAuth: "function",
         AuthError: "function",
         HttpResponse: "function",
         OAuthCredentials: "function",
         ApiKeyCredentials: "function",
-        ProviderSelection: "function",
       });
       expect(listing).toEqual({ modelListError: true, status: 401 });
       expect(config).toEqual(["anthropic", true]);

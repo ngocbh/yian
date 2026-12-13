@@ -114,6 +114,8 @@ export class RunLLM {
  *   a provider with no saved model needs an authored one.
  * @param options.strayModel Whether `YIAN_DEFAULT_MODEL` was set without a default provider; an
  *   agent missing its provider or model then says so. Defaults to `false`.
+ * @param options.defaultError Why the default connection can't be used, which an agent missing its
+ *   provider then says. Defaults to `null`.
  * @param options.runInputs The run's supplied inputs, coerced at the run boundary; `null` (the
  *   default) is none.
  * @returns The resolved configurations.
@@ -129,10 +131,11 @@ export function resolveRunLlm(
     defaults: Readonly<Config>;
     providerModels?: Readonly<Record<string, string>> | null;
     strayModel?: boolean;
+    defaultError?: string | null;
     runInputs?: Readonly<Record<string, unknown>> | null;
   },
 ): RunLLM {
-  const { defaults, providerModels = null, strayModel = false, runInputs = null } = options;
+  const { defaults, providerModels = null, strayModel = false, defaultError = null, runInputs = null } = options;
   const inherited = findInheritedLlmValue(flow);
   if (inherited !== null) {
     const where =
@@ -153,6 +156,7 @@ export function resolveRunLlm(
     defaults: copied(defaults),
     providerModels: { ...providerModels },
     strayModel,
+    defaultError,
     path: [],
     effective,
     callTime,
@@ -510,6 +514,7 @@ function resolveFlow(
     defaults: Readonly<Config>;
     providerModels: Readonly<Record<string, string>>;
     strayModel: boolean;
+    defaultError: string | null;
     path: readonly string[];
     effective: Record<string, Config>;
     callTime: Record<string, Config>;
@@ -542,6 +547,7 @@ function resolveFlow(
           defaults: scope.defaults,
           providerModels: scope.providerModels,
           strayModel: scope.strayModel,
+          defaultError: scope.defaultError,
           path: key,
           label,
         });

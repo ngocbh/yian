@@ -87,6 +87,7 @@ test.each([
   "https://gateway.example.com:65535/v1",
   "https://xn--gtewy-hra.example.com/v1",
   "https://gateway.example.com/openai/v1/deployments/a-b_c~d%20e",
+  "https://my_gateway:8443/v1",
   GATEWAY + "a".repeat(2048 - GATEWAY.length),
 ])("https and local http url %# is accepted", (url) => {
   expect(new LLMConfig({ provider: "azure", base_url: url }).baseUrl).toBe(url);
@@ -95,6 +96,9 @@ test.each([
 test.each([
   "http://gateway.example.com/v1",
   "http://localhost.example.com/v1",
+  "http://my_gateway:8000/v1",
+  "http://localhost_/v1",
+  "http://_localhost/v1",
   "ftp://localhost/v1",
   "res.openai.azure.com/openai/v1/",
   "https://",

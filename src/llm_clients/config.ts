@@ -87,10 +87,11 @@ const CODEX_REMOVED =
 // or HTTP client would strip, normalise, or encode, so the string sent would differ from the one
 // checked here.
 const URL_CHARACTERS = /^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*$/;
-// A DNS name or bracketed IPv6 literal, an optional all-digit port, then a path. The host part has
-// no "@" and the path no "?" or "#", so userinfo, a query, or a fragment never matches.
+// A DNS name (or a container's, which may hold "_") or bracketed IPv6 literal, an optional all-digit
+// port, then a path. The host part has no "@" and the path no "?" or "#", so userinfo, a query, or a
+// fragment never matches.
 const URL_SHAPE =
-  /^(?<scheme>https?):\/\/(?<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::(?<port>[0-9]{1,5}))?(?<path>\/[^?#]*)?$/;
+  /^(?<scheme>https?):\/\/(?<host>[A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::(?<port>[0-9]{1,5}))?(?<path>\/[^?#]*)?$/;
 
 const PROVIDER_CHOICES = `Input should be ${choices(SUPPORTED_LLM_PROVIDERS)}`;
 

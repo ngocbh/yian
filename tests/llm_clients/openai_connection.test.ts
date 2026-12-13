@@ -20,7 +20,7 @@ import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { planStructured, structuredTarget } from "../../src/llm/structured.ts";
 import { ApiKeyCredentials, AuthError, HttpResponse, OAuthCredentials } from "../../src/llm_clients/auth/common.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { AuthStore } from "../../src/llm_clients/auth/store.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { LLMConfig } from "../../src/llm_clients/config.ts";
 import {
   checkModelConfig,
@@ -53,8 +53,8 @@ afterEach(() => {
 });
 
 /** Return the test's store. */
-function authStore(): AuthStore {
-  return new AuthStore(null, { env });
+function authStore(): ConnectionStore {
+  return new ConnectionStore(null, { env });
 }
 
 /** Save an OpenAI subscription for `gpt-selected`, make it the default, and return its credential id. */
@@ -195,16 +195,14 @@ test("changed environment key says start a new run", async () => {
   expect(error.message).not.toContain("restore");
 });
 
-test("reconnected store credential names one fix", async () => {
-  // A pinned saved credential that was replaced names one fix, without 'reconnect'.
+test("a replaced store connection names one fix", async () => {
+  // A pinned saved connection that was replaced names one fix, without 'reconnect'.
   await seedLogin(env, { provider: "openai", key: "old-secret", model: "gpt-5.5" });
   const connection = connectionSnapshot({ env }).connections["openai"];
-  await seedLogin(env, { provider: "openai", key: "new-secret", model: "gpt-5.5" });
+  await seedLogin(env, { provider: "openai", key: "new-secret", model: "gpt-5.5", organization: "org-b" });
   const error = await rejected(connectionCredentials(connection, "openai", { env }));
   expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toContain("changed");
-  expect(error.message.split("start a new run").length - 1).toBe(1);
-  expect(error.message).not.toContain("reconnect");
+  expect(error.message).toBe(CHANGED);
 });
 
 test("missing identity does not adopt later environment key", async () => {
@@ -265,55 +263,28 @@ test("saved api key ignores incidental environment", async () => {
 });
 
 const GATEWAY = "https://gateway.example.com/v1";
-const OTHER_ENDPOINT =
-  "The saved OpenAI API-key login was made for another endpoint than this run's OPENAI_BASE_URL " +
-  "(unset is OpenAI's API); set OPENAI_BASE_URL to the endpoint 'yian auth' lists for it, or run " +
-  "'yian auth openai' again, and start a new run";
+const CHANGED = "The saved openai connection this run uses changed; run 'yian auth openai' and start a new run";
 
-test("a run after a gateway login, without OPENAI_BASE_URL, sends nothing to api.openai.com", async () => {
-  await seedLogin(env, { provider: "openai", key: "gateway-key", model: "gpt-5.5", endpoint: GATEWAY });
+test.each([
+  ["a gateway's", GATEWAY, GATEWAY],
+  ["a gateway's with a trailing slash", `${GATEWAY}/`, GATEWAY],
+  // Every connection records an endpoint: OpenAI's own when none is named.
+  ["OpenAI's", undefined, "https://api.openai.com/v1"],
+])("a saved key runs at the endpoint it was saved for, %s, whatever OPENAI_BASE_URL says", async (_, endpoint, base) => {
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5", endpoint });
+  expect(authStore().get("openai")?.endpoint).toBe(endpoint ?? base);
   const { requests, send } = recorder(TEXT_REPLY);
-
-  const error = await rejected(build({}, send));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toBe(OTHER_ENDPOINT);
-  const flow = await loadFlow(SLOW_THEN_AGENT.replace("{extra}", ""));
-  const models = { env, createModel: (config: Record<string, unknown>) => build(config, send) };
-  const result = await runFlow(flow, { topic: "x" }, { env, models });
-  expect(result.status).toBe("failed");
-  expect(result.failure?.message).toContain(OTHER_ENDPOINT);
-  expect(requests).toEqual([]);
+  for (const url of ["", "https://other.example.com/v1"]) {
+    vars.set("OPENAI_BASE_URL", url);
+    await collect((await build({}, send)).stream(HI));
+  }
+  const sent = requests.map(({ url, headers }) => [url, headers.get("authorization")]);
+  expect(sent).toEqual(Array(2).fill([`${base}/responses`, "Bearer saved-key"]));
 });
 
-test("a gateway login runs at its endpoint when OPENAI_BASE_URL names it, a trailing slash or not", async () => {
-  await seedLogin(env, { provider: "openai", key: "gateway-key", model: "gpt-5.5", endpoint: `${GATEWAY}/` });
-  vars.set("OPENAI_BASE_URL", GATEWAY);
-  const { requests, send } = recorder(TEXT_REPLY);
-  await collect((await build({}, send)).stream(HI));
-  expect(requests[0]!.url).toBe(`${GATEWAY}/responses`);
-  expect(requests[0]!.headers.get("authorization")).toBe("Bearer gateway-key");
-  // An OpenAI login doesn't run at a gateway either.
-  vars.set("OPENAI_BASE_URL", "https://other.example.com/v1");
-  expect((await rejected(build({}, send))).message).toBe(OTHER_ENDPOINT);
-  expect(requests).toHaveLength(1);
-});
-
-test("an OpenAI API-key login saved without its endpoint is refused until it is saved again", async () => {
-  // As logins were saved before they recorded their endpoint.
-  await seedLogin(env, { provider: "openai", key: "old-key", model: "gpt-5.5", endpoint: null });
-  const { requests, send } = recorder(TEXT_REPLY);
-  const error = await rejected(build({}, send));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toBe(
-    "The saved OpenAI API-key login doesn't record its endpoint; run 'yian auth openai' again and start a new run",
-  );
-  expect(requests).toEqual([]);
-});
-
-test("a pinned record whose endpoint isn't its login's is refused, as on a resume", async () => {
+test("a pinned record whose endpoint isn't its connection's is refused, as on a resume", async () => {
   const login = { provider: "openai", key: "gateway-key", model: "gpt-5.5", endpoint: GATEWAY };
   const credentialId = await seedLogin(env, login);
-  // A run started before the login recorded its endpoint pinned OpenAI's API.
   const pinned: Connection = {
     method: "api_key",
     source: "store",
@@ -322,13 +293,18 @@ test("a pinned record whose endpoint isn't its login's is refused, as on a resum
     store_path: authStore().path,
   };
   const error = await rejected(connectionCredentials(pinned, "openai", { env }));
-  expect(error.message).toBe(OTHER_ENDPOINT);
+  expect(error.message).toBe(CHANGED);
   const { requests, send } = recorder(TEXT_REPLY);
   const config = { provider: "openai", model: "gpt-5.5", _connection: pinned };
-  expect((await rejected(build(config, send))).message).toBe(OTHER_ENDPOINT);
+  expect((await rejected(build(config, send))).message).toBe(CHANGED);
+  const flow = await loadFlow(SLOW_THEN_AGENT.replace("{extra}", ""));
+  const models = { env, createModel: () => build(config, send) };
+  const result = await runFlow(flow, { topic: "x" }, { env, models });
+  expect(result.status).toBe("failed");
+  expect(result.failure?.message).toContain(CHANGED);
   expect(requests).toEqual([]);
-  const credentials = await connectionCredentials({ ...pinned, endpoint: GATEWAY }, "openai", { env });
-  expect((credentials as ApiKeyCredentials).apiKey).toBe("gateway-key");
+  const { credentials, endpoint } = await connectionCredentials({ ...pinned, endpoint: GATEWAY }, "openai", { env });
+  expect([(credentials as ApiKeyCredentials).apiKey, endpoint]).toEqual(["gateway-key", GATEWAY]);
 });
 
 describe("OpenAI login and runs accept and refuse the same endpoints", () => {
@@ -419,14 +395,14 @@ test("refresh retains connection identity on model requests", async () => {
     const connection = resolveModelConfig({}, { env })["_connection"] as Connection;
     const tokens: string[] = [];
     for (let call = 0; call < 2; call++) {
-      const credentials = await connectionCredentials(connection, "openai", { env });
+      const { credentials } = await connectionCredentials(connection, "openai", { env });
       tokens.push((credentials as OAuthCredentials).accessToken);
     }
     expect(refreshed.length).toBe(1);
     expect(refreshed[0]!.accessToken).toBe("expired-token");
     expect(tokens).toEqual(["fresh-token", "fresh-token"]);
     expect(connection.credential_id).toBe(credentialId);
-    expect(authStore().selection("openai")?.credentialId).toBe(credentialId);
+    expect(authStore().get("openai")?.id).toBe(credentialId);
   } finally {
     spy.mockRestore();
   }
@@ -439,7 +415,7 @@ test("an explicit refresh wins over OpenAI's", async () => {
   });
   try {
     const connection = resolveModelConfig({}, { env })["_connection"];
-    const credentials = await connectionCredentials(connection, "openai", { env, refresh: () => freshTokens() });
+    const { credentials } = await connectionCredentials(connection, "openai", { env, refresh: () => freshTokens() });
     expect((credentials as OAuthCredentials).accessToken).toBe("fresh-token");
     expect(spy).not.toHaveBeenCalled();
   } finally {

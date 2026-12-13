@@ -129,6 +129,19 @@ test("provider without model names that provider", async () => {
   expect((await startError(nested)).message).toContain("Agent 'review/draft' has no model for provider 'anthropic'");
 });
 
+test("a bad YIAN_DEFAULT_CONNECTION stops a run with an agent that needs a default, and no other", async () => {
+  await seedLogin(env, { provider: "anthropic", key: "k", model: "saved-anth" });
+  vars.set("YIAN_DEFAULT_CONNECTION", "gone").set("YIAN_DEFAULT_MODEL", "env-m");
+  const problem =
+    "YIAN_DEFAULT_CONNECTION='gone' is missing, or this yian can't use it; set it to a login 'yian auth' lists, or unset it";
+  expect((await startError(await flow())).message).toBe(`Agent 'write' has no provider or model; ${problem}`);
+  expect((await startError(await flow("{model: m}"))).message).toBe(`Agent 'write' has no provider or model; ${problem}`);
+
+  const models = { env, createModel: async () => new ScriptedModel([textReply("hi")]) };
+  const ran = await runFlow(await flow(), {}, { env, models, llmConfig: { provider: "anthropic" } });
+  expect([ran.status, ran.output]).toEqual(["succeeded", "hi"]);
+});
+
 /** A flow whose TOOL `ask` composes its question with `adaptive_questions`. */
 function gateFlow(adaptiveQuestions: string): Promise<ComposedFlow> {
   return loadFlow(

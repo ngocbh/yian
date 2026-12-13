@@ -268,6 +268,7 @@ const NAMES: Record<string, string[]> = {
     "SUPPORTED_LLM_PROVIDERS",
     "ValidationError",
     "azureResourceEndpoint",
+    "validateEndpoint",
     "chatModelTakesImages",
     "listModels",
     "ModelListError",

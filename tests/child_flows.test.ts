@@ -4,7 +4,7 @@
  * hooks that do nothing unless a test gives its own.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,6 +14,7 @@ import {
   type ChildFlowOwnerOptions,
   ChildFlows,
   type ChildFlowsOptions,
+  type ChildFlowsSettings,
   type ChildFlowStart,
   type ChildReport,
   type ChildStatus,
@@ -46,7 +47,9 @@ import type { ChatModel } from "../src/llm/events.ts";
 import { withAuthorWrapper } from "../src/llm/body.ts";
 import { type Response, ToolResultPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { type Connections, ConnectionStore, defaultEmbed, type ModelAccess } from "../src/llm_clients/index.ts";
 import { FileMemory } from "../src/memory/file.ts";
+import { VectorDBMemory } from "../src/memory/vectordb.ts";
 import { lockFile, withWarnings } from "../src/platform.ts";
 import {
   InterruptedRecord,
@@ -79,8 +82,11 @@ import {
   turnsOf,
 } from "./helpers/forged_messages.ts";
 import { chatLoop, slowTool } from "./helpers/background_flows.ts";
-import { callReply, NO_ENV, serving, textReply, userText } from "./helpers/run_state_fixtures.ts";
+import { besideDecoys } from "./helpers/decoy_store.ts";
+import { movingCwd } from "./helpers/moving_cwd.ts";
+import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
+import { seedLogin } from "./helpers/seed_login.ts";
 
 const TIMEOUT = 10_000;
 const CHAT = "chat-1";
@@ -99,11 +105,14 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** The options a test gives its `ChildFlows`. */
+type Given = Partial<ChildFlowsSettings & { connections: Connections; models: ModelAccess }>;
+
 /**
  * `ChildFlows` over the temporary root, its logs under `<root>/runs`, on a held clock: its preflight
- * passes, it binds no memories, and it reports errors as they are.
+ * passes, it binds no memories and has no saved connections, and it reports errors as they are.
  */
-function childRuns(options: Partial<ChildFlowsOptions> = {}): ChildFlows {
+function childRuns(options: Given = {}): ChildFlows {
   runs = new ChildFlows({
     codeRoot: root,
     logDir: join(root, "runs"),
@@ -113,8 +122,9 @@ function childRuns(options: Partial<ChildFlowsOptions> = {}): ChildFlows {
     skillsFor: () => null,
     preflight: () => {},
     memories: { bind: () => ({}), drift: (drift) => `drift ${drift.input}`, scrub: (error) => error },
+    ...(options.models === undefined ? { connections: false } : {}),
     ...options,
-  });
+  } as ChildFlowsOptions);
   return runs;
 }
 
@@ -228,6 +238,7 @@ test(
         },
       },
       onConsole: ({ text }) => void calls.push(`console ${text}`),
+      connections: false,
     });
     runs = children;
     await chat(children).start(await flow(CHATTY), {}, { project: "p" });
@@ -255,6 +266,130 @@ test(
   },
   TIMEOUT,
 );
+
+test.each(["its path", "a ConnectionStore"])(
+  "the children and their memories read the store passed as %s, and never the environment's",
+  async (form) => {
+    mkdirSync(join(root, "own"), { mode: 0o700 });
+    const own = join(root, "own", "auth.json");
+    await seedLogin(own, { provider: "openai", key: "sk-own-2c9d4e6f", model: "gpt-5.5" });
+    const connections = form === "its path" ? own : new ConnectionStore(own);
+    const waits = `id: waits
+name: waits
+input:
+  m: !Inbox(str)
+  cases: !VectorDBMemory
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.m}", take: one}}
+  said: {kind: agent, depends_on: [heard], prompt: hi, output: !str}
+  found: {kind: call, depends_on: [said], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${said.output}
+`;
+    const requests = await besideDecoys({}, (env) =>
+      withFetch(
+        ({ url }) =>
+          url.endsWith("/embeddings")
+            ? globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] })
+            : responsesText("ok"),
+        async (sent) => {
+          const cases = new VectorDBMemory({
+            path: join(root, "cases.db"),
+            embedding: { provider: "openai", model: "small" },
+            embed: defaultEmbed(env, { connections }),
+          });
+          const memories = { bind: () => ({ cases }), drift: () => "", scrub: (error: unknown) => error };
+          const children = childRuns({ env, connections, memories });
+          const loaded = await loadFlow(waits, { baseDir: root, codeRoot: root, env });
+          const { id, seq } = await chat(children).start(loaded, {});
+          const waiting = await settled(children, id);
+          expect(waiting.status, waiting.note).toBe("waiting");
+          // Its agent runs in the pass this send starts, an `advance`.
+          await children.message(id, "m", "go");
+          const done = await settled(children, id, Math.max(seq, waiting.seq));
+          expect([done.status, done.output], JSON.stringify(done)).toEqual(["succeeded", "ok"]);
+          await children.dispose();
+          return sent;
+        },
+      ),
+    );
+    expect(requests.map(({ url, headers }) => [new URL(url).pathname, headers.get("authorization")])).toEqual([
+      ["/v1/responses", "Bearer sk-own-2c9d4e6f"],
+      ["/v1/embeddings", "Bearer sk-own-2c9d4e6f"],
+    ]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "a relative path names the file it named when the driver was made, wherever the process goes since",
+  async () => {
+    const logins = {
+      login: { provider: "openai", key: "sk-own-2c9d4e6f", model: "gpt-5.5" },
+      other: { provider: "openai", key: "sk-other", model: "gpt-5.5" },
+    };
+    const requests = await besideDecoys({}, (env) =>
+      withFetch(responsesText("ok"), async (sent) => {
+        const says = await flow("id: says\nname: says\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n");
+        await movingCwd(root, logins, async (connections) => {
+          const children = childRuns({ env, connections });
+          await null;
+          const { id } = await chat(children).start(says, {});
+          const done = await settled(children, id);
+          expect(done.status, JSON.stringify(done)).toBe("succeeded");
+        });
+        return sent;
+      }),
+    );
+    expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer sk-own-2c9d4e6f"]);
+  },
+  TIMEOUT,
+);
+
+test("a child given connections isn't started with a memory that embeds on the environment's", async () => {
+  const cases = new VectorDBMemory({ path: join(root, "cases.db"), embed: defaultEmbed(NO_ENV) });
+  const children = childRuns({ memories: { bind: () => ({ cases }), drift: () => "", scrub: (error) => error } });
+  const loaded = await flow("id: f\nname: f\ninput:\n  cases: !VectorDBMemory\nnodes:\n  a: {kind: call, call: {cases: search}, input: {query: q, k: 1}}\n");
+  await expect(chat(children).start(loaded, {})).rejects.toThrow(
+    "memory `cases` has a defaultEmbed made without `connections`, and this run was given some",
+  );
+});
+
+test("the driver needs connections or models, and refuses both", () => {
+  const options = {
+    codeRoot: root,
+    logDir: join(root, "runs"),
+    env: NO_ENV,
+    llmConfig: {},
+    scheduler: heldScheduler().scheduler,
+    skillsFor: () => null,
+    preflight: () => {},
+    memories: { bind: () => ({}), drift: () => "", scrub: (error: unknown) => error },
+  };
+  const needed =
+    "ChildFlows needs `connections`, the ones its parent's run got: a store's path, a ConnectionStore or false; " +
+    "pass new ConnectionStore(null, { env }) for the environment's store";
+  // @ts-expect-error: the type asks for one of them too.
+  expect(() => new ChildFlows(options)).toThrow(new TypeError(needed));
+  for (const none of [null, undefined]) {
+    const connections = none as unknown as false;
+    expect(() => new ChildFlows({ ...options, connections })).toThrow(new TypeError(needed));
+    // @ts-expect-error: no model access is neither.
+    expect(() => new ChildFlows({ ...options, models: none })).toThrow(new TypeError(needed));
+  }
+  expect(() => new ChildFlows({ ...options, connections: "" })).toThrow("connections must be a store's path");
+  const models = serving(new ScriptedModel([]));
+  // @ts-expect-error: one of them, not both.
+  expect(() => new ChildFlows({ ...options, connections: false, models })).toThrow(
+    "models and connections can't be given together",
+  );
+  for (const none of [null, undefined]) {
+    const connections = none as undefined;
+    expect(() => new ChildFlows({ ...options, models, connections })).toThrow("connections must be a store's path");
+  }
+  for (const given of [{ models }, { connections: false }, { connections: join(root, "auth.json") }] as const) {
+    expect(new ChildFlows({ ...options, ...given })).toBeInstanceOf(ChildFlows);
+  }
+});
 
 test(
   "a child started with tools of its own can call them, and only that child",
@@ -2362,7 +2497,7 @@ describe("interrupt", () => {
    * The driver over `model` and `options`, with `STEERED` started as `r1` (its agent granted `hold`,
    * or `shout` with `shout: true`) and settled at its first take.
    */
-  async function steered(model: ScriptedModel, options: Partial<ChildFlowsOptions> & { shout?: boolean } = {}) {
+  async function steered(model: ScriptedModel, options: Given & { shout?: boolean } = {}) {
     const { shout = false, ...given } = options;
     const children = childRuns({ env, llmConfig: LLM, models: serving(model, env), ...given });
     const owner = chat(children);
@@ -5302,7 +5437,7 @@ describe("background calls", () => {
       log?: string | null;
       replies?: Response[];
       more?: Partial<ChildFlowOwnerOptions>;
-      driver?: Partial<ChildFlowsOptions>;
+      driver?: Given;
     } = {},
   ) {
     const { text = BUILDS, builds = 1, log = null, replies = [textReply("got it")], more = {}, driver = {} } = options;

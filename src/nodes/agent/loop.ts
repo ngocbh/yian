@@ -61,7 +61,7 @@ import { reprText } from "../../diagnostics.ts";
 import { ReplayDegraded } from "../../events.ts";
 import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
-import { scrubCallCredentials } from "../../llm_clients/connection.ts";
+import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
 import {
   Message,
   Request,
@@ -226,7 +226,10 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     ctx.steps,
     () => (ctx.scheduler ?? realScheduler).now(),
     ctx.runDir ?? null,
-    (error) => scrubCallCredentials(error, ctx.llmConfig, { env: ctx.models.env, sent: sentCredentials(ctx) }),
+    (error) => {
+      const { env, connections } = ctx.models;
+      return scrubCallCredentials(error, ctx.llmConfig, { ...connectionsOption(connections), env, sent: sentCredentials(ctx) });
+    },
     ctx.nodeId,
   );
   const retry = { scheduler: ctx.scheduler, random: ctx.random };

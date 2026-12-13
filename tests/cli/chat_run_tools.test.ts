@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { type ChildFlowOwner, type ChildFlows, type ChildStatus, childEvent } from "../../src/child_flows.ts";
 import { AUTHOR_TOOLS } from "../../src/cli/authoring.ts";
@@ -34,8 +34,10 @@ import type { Embed } from "../../src/llm/embeddings.ts";
 import { type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { compareCodeUnits } from "../../src/diagnostics.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionStore } from "../../src/llm_clients/index.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
+import { lockFile } from "../../src/platform.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { ToolContext } from "../../src/tools/context.ts";
 import { toolText } from "../../src/nodes/agent/results.ts";
@@ -43,8 +45,11 @@ import { isReportedToolError } from "../../src/tools/errors.ts";
 import { type FunctionTool, stringArguments, tool } from "../../src/tools/function_tools.ts";
 import type { ToolEntry } from "../../src/tools/registry.ts";
 import { ASKED, FORGED } from "../helpers/forged_messages.ts";
-import { callReply, NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { besideDecoys } from "../helpers/decoy_store.ts";
+import { callReply, NO_ENV, responsesText, serving, textReply, withFetch } from "../helpers/run_state_fixtures.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
+import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
 
 let tmp: string;
 let root: string;
@@ -199,6 +204,7 @@ output: done
       llmConfig: {},
       scheduler,
       skillsFor: () => null,
+      connections: false,
       ...(children.embed === undefined ? {} : { embed: children.embed }),
     });
     const requests: ApproveRequest[] = [];
@@ -1410,7 +1416,7 @@ describe("ChatRuns", () => {
     runs = null;
   });
 
-  /** The chat's runs over the temporary root, its logs under `<root>/runs`, on a held clock. */
+  /** The chat's runs over the temporary root, its logs under `<root>/runs`, on a held clock, with no saved connections. */
   function childRuns(options: Partial<ChatRunsOptions> = {}): ChatRuns {
     runs = new ChatRuns({
       root,
@@ -1420,8 +1426,9 @@ describe("ChatRuns", () => {
       llmConfig: {},
       scheduler: heldScheduler().scheduler,
       skillsFor: () => null,
+      ...(options.models === undefined ? { connections: false } : {}),
       ...options,
-    });
+    } as ChatRunsOptions);
     return runs;
   }
 
@@ -1448,6 +1455,87 @@ describe("ChatRuns", () => {
       const children = childRuns({ llmConfig: { provider: "openai", model: "gpt-5.5" } });
       await expect(chat(children).start(await flow(AGENT), {})).rejects.toThrow(MissingKeyError);
       await expect(chat(children).start(await flow(AGENT), {})).rejects.toThrow("$OPENAI_API_KEY is not set");
+      expect(existsSync(join(root, "runs"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a child is checked, run and given memories on the store the chat passes, never the environment's",
+    async () => {
+      mkdirSync(join(root, "own"), { mode: 0o700 });
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      await seedLogin(connections.path, { provider: "openai", key: "own-key", model: "gpt-5.5" });
+      await connections.setDefaultEmbedding("openai/small");
+      const recall = AGENT.replace("nodes:", "input:\n  cases: !VectorDBMemory\nnodes:").replace(
+        "output: ${a.output}",
+        "  found: {kind: call, depends_on: [a], call: {cases: search}, input: {query: bravo, k: 1}}\noutput: ${a.output}",
+      );
+      const requests = await besideDecoys({}, (env) =>
+        withFetch(
+          ({ url }) =>
+            url.endsWith("/embeddings")
+              ? globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] })
+              : responsesText("ok"),
+          async (sent) => {
+            const children = childRuns({ env, connections });
+            const loaded = await flow(recall);
+            expect(children.defaultMemories(loaded, root)).toMatchObject([{ input: "cases", exists: false }]);
+            const { id } = await chat(children).start(loaded, {}, { project: root });
+            const done = await settled(children, id);
+            expect(done.status, JSON.stringify(done)).toBe("succeeded");
+            return sent;
+          },
+        ),
+      );
+      expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer own-key", "Bearer own-key"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a stop ends a start whose key check waits on another process's refresh, and nothing is written",
+    async () => {
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      const id = await seedLogin(connections.path, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+      // As another process holds it while its refresh request is out.
+      const holder = lockFile(`${connections.path}.${id}.lock`, { private: true });
+      const stop = new AbortController();
+      try {
+        const start = rejection(chat(childRuns({ connections })).start(await flow(AGENT), {}, { signal: stop.signal }));
+        // Long enough for the check to find the lock held and wait for its next try.
+        await new Promise((done) => setTimeout(done, 300));
+        const stopped = performance.now();
+        stop.abort(new Error("turn stopped"));
+        expect((await start).message).toBe("turn stopped");
+        // The wait for the lock would last 30 s.
+        expect(performance.now() - stopped).toBeLessThan(5_000);
+      } finally {
+        holder.release();
+      }
+      expect(existsSync(join(root, "runs"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a stop ends a start once the refresh its key check sent is saved",
+    async () => {
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      await seedLogin(connections.path, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+      const server = slowRefresh();
+      const stop = new AbortController();
+      const fetch = spyOn(globalThis, "fetch").mockImplementation(server.fetch as typeof globalThis.fetch);
+      try {
+        const start = rejection(chat(childRuns({ connections })).start(await flow(AGENT), {}, { signal: stop.signal }));
+        await server.asked;
+        stop.abort(new Error("turn stopped"));
+        server.answer();
+        expect((await start).message).toBe("turn stopped");
+      } finally {
+        fetch.mockRestore();
+      }
+      expect(readFileSync(connections.path, "utf8")).toContain('"rt-new"');
       expect(existsSync(join(root, "runs"))).toBe(false);
     },
     TIMEOUT,

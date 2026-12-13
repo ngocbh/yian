@@ -85,9 +85,14 @@ async function awaitGo(): Promise<void> {
   }
 }
 
-/** What a connection child does: refresh `id` (`hang` holds its refresh until killed), or add `names`. */
+/**
+ * What a connection child does: refresh `id`, or add `names`. `hang` refreshes, then holds its locks
+ * until killed: before writing the new tokens, and at `rename` or `renamed`, before or after the
+ * written file takes the store's place.
+ */
 interface ConnectionJob {
   mode: "refresh" | "hang" | "add";
+  at?: "refreshed" | "rename" | "renamed";
   path: string;
   id?: string;
   name?: string;
@@ -115,11 +120,21 @@ async function connectionChild(job: ConnectionJob): Promise<void> {
     return;
   }
   const auth = new OpenAIAuth({ request: toServer(job.origin!), scheduler: realScheduler });
+  const { mode, at = "refreshed" } = job;
+  if (mode === "hang" && at !== "refreshed") {
+    // The store's write is synchronous, so only a blocked thread stops inside it.
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (at === "renamed") rename(from, to);
+      fs.writeSync(1, "refreshed\n");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+    };
+  }
   const { credentials } = await store.credentials(job.id!, {
     name: job.name!,
     refresh: async (current) => {
       const fresh = await auth.refresh(current);
-      if (job.mode === "hang") {
+      if (mode === "hang" && at === "refreshed") {
         console.log("refreshed");
         // Holds the refresh lock, never writing back, until the parent kills this process.
         await realScheduler.sleep(60_000);
@@ -255,14 +270,7 @@ async function refreshKilledBeforeWriteBackIsBounded(): Promise<void> {
       const { id } = await expired(path, "me", "r");
       const child = spawnChild({ mode: "hang", path, id, name: "me", origin: server.origin });
       children.push(child);
-      await Promise.race([ready(child), limit]);
-      child.process.stdin!.end("go\n");
-      const refreshed = new Promise<void>((resolve) => {
-        const check = () => child.stdout().includes("refreshed\n") && resolve();
-        child.process.stdout!.on("data", check);
-        check();
-      });
-      await Promise.race([refreshed, limit]);
+      await hung(child, limit);
       child.process.kill("SIGKILL");
       await child.exited;
 
@@ -274,6 +282,73 @@ async function refreshKilledBeforeWriteBackIsBounded(): Promise<void> {
       assert.deepEqual(server.received.map(grant), ["r", "r"]);
       const stored = new ConnectionStore(path).read().connections;
       assert.deepEqual(stored.map((connection) => connection.id), [id]);
+    });
+  } finally {
+    await server.close();
+  }
+}
+
+/** Start the `hang` child and wait, within `limit`, until it holds its locks. */
+async function hung(child: Child, limit: Promise<never>): Promise<void> {
+  await Promise.race([ready(child), limit]);
+  child.process.stdin!.end("go\n");
+  const refreshed = new Promise<void>((resolve) => {
+    const check = () => child.stdout().includes("refreshed\n") && resolve();
+    child.process.stdout!.on("data", check);
+    check();
+  });
+  await Promise.race([refreshed, limit]);
+}
+
+/**
+ * `addFrom` waits while a process refreshes its source. Once that process is killed, before, during or
+ * after its write, it goes on at once and copies the old login or the new one, whole. The server
+ * rotated the token already, so the old one's next refresh says to sign in again.
+ */
+async function addFromAfterItsSourceRefreshIsKilled(): Promise<void> {
+  const used = new Set<string>();
+  const server = await localServer((res, received) => {
+    const token = grant(received)!;
+    if (used.has(token)) return reply(res, 400, { error: { code: "refresh_token_reused" } });
+    used.add(token);
+    rotate(res, received);
+  });
+  try {
+    await withChildren(async (tmp, children, limit) => {
+      for (const at of ["refreshed", "rename", "renamed"] as const) {
+        const path = join(tmp, at, "auth.json");
+        const { id } = await expired(path, "me", at);
+        const child = spawnChild({ mode: "hang", at, path, id, name: "me", origin: server.origin });
+        children.push(child);
+        await hung(child, limit);
+        const real = new ConnectionStore(join(tmp, `${at}-real`, "auth.json"));
+        let settled = false;
+        const added = real.addFrom(new ConnectionStore(path), "me").finally(() => {
+          settled = true;
+        });
+        await realScheduler.sleep(300);
+        assert.deepEqual([settled, fs.existsSync(real.path)], [false, false]);
+        child.process.kill("SIGKILL");
+        await child.exited;
+        const freed = performance.now();
+        const { connection } = await Promise.race([added, limit]);
+        // Far below the 30 s a wait for a held lock lasts.
+        assert.ok(performance.now() - freed < 5_000);
+
+        const read = (file: string) => JSON.parse(fs.readFileSync(file, "utf8")).connections.me.credentials;
+        const saved = read(real.path);
+        assert.deepEqual(saved, read(path));
+        const tokens = at === "renamed" ? [accessFor(at), `${at}-next`] : ["old", at];
+        assert.deepEqual([saved.access_token, saved.refresh_token], tokens);
+
+        const auth = new OpenAIAuth({ request: toServer(server.origin), scheduler: realScheduler });
+        const next = real.credentials(connection.id, { name: "me", refresh: (current) => auth.refresh(current) });
+        if (at === "renamed") {
+          await Promise.race([next, limit]);
+        } else {
+          await Promise.race([assert.rejects(next, /refresh_token_reused\); sign in again$/), limit]);
+        }
+      }
     });
   } finally {
     await server.close();
@@ -563,6 +638,7 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a connection's refresh is shared across processes": connectionRefreshIsSharedAcrossProcesses,
   "connections refresh in parallel across processes": connectionsRefreshInParallelAcrossProcesses,
   "a refresh killed before its write-back is bounded": refreshKilledBeforeWriteBackIsBounded,
+  "addFrom copies a whole login after its source's refresh is killed": addFromAfterItsSourceRefreshIsKilled,
   "adds and refreshes across processes lose nothing": addsAndRefreshesAcrossProcessesLoseNothing,
   "browser login through the listener": browserLoginThroughTheListener,
   "listener answers bad requests and times out": listenerAnswersBadRequestsAndTimesOut,

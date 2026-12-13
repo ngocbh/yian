@@ -52,7 +52,7 @@ import {
 import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
 import { AuthError } from "../llm_clients/auth/index.ts";
 import { defaultEmbed } from "../llm_clients/factory.ts";
-import { StorageError } from "../llm_clients/auth/store.ts";
+import { ConnectionStore, StorageError } from "../llm_clients/auth/store.ts";
 import {
   type AgentConfig,
   type Connection,
@@ -134,6 +134,7 @@ import {
   flowFileOptions,
   freshLog,
   holeFiller,
+  type KeyCheckContext,
   loadFlowFile,
   NotUtf8Error,
   parseKv,
@@ -153,7 +154,6 @@ import {
   HostStop,
   osReason,
   printJson,
-  type PromptContext,
   stopOnSignals,
   UsageError,
   type Writer,
@@ -980,8 +980,8 @@ export class ResumeKeyError extends Error {
   override name = "ResumeKeyError";
 }
 
-/** The resume key checks' arguments: the command's environment, its terminal if any, the stop. */
-interface ResumeKeyContext extends PromptContext {
+/** The resume key checks' arguments: the key check's, with the stop. */
+interface ResumeKeyContext extends KeyCheckContext {
   signal: AbortSignal;
 }
 
@@ -1061,12 +1061,14 @@ async function resumeEnvKey(
  * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
  *   prompt, or a recorded saved or OpenAI connection can no longer resolve its credentials.
  * @throws {RangeError} As `connectionCredentials` does, for invalid connection metadata.
- * @throws The signal's reason when the stop closes a prompt.
+ * @throws The signal's reason when the stop closes a prompt or ends the wait for a saved login another
+ *   process is refreshing.
  */
 async function checkResumeCredentials(
   effective: Readonly<Record<string, AgentConfig>>,
   context: ResumeKeyContext,
 ): Promise<void> {
+  const { signal } = context;
   const connections: [string, Connection][] = [];
   const providers: string[] = [];
   for (const config of Object.values(effective)) {
@@ -1088,7 +1090,7 @@ async function checkResumeCredentials(
   }
   for (const [provider, connection] of connections) {
     try {
-      await connectionCredentials(connection, provider, { env: context.env.read });
+      await connectionCredentials(connection, provider, { env: context.env.read, store: context.connections, signal });
     } catch (error) {
       if (!(error instanceof AuthError)) throw error;
       throw new ResumeKeyError(error instanceof StorageError ? resumeAdvice(error) : error.message, { cause: error });
@@ -1329,6 +1331,8 @@ async function startRun(
   try {
     outcome = await (async () => {
       const skills = await readGrantedSkills(flow, commandEnv.read, io);
+      // One store for the whole command: its key check, its memories and the run.
+      const connections = new ConnectionStore(null, { env: commandEnv.read });
 
       // MCP configs are read only when the flow needs a tool yian doesn't already have, so a
       // broken config file can't block flows that never use MCP. The servers stay unopened here;
@@ -1395,11 +1399,12 @@ async function startRun(
         const memory = resumeMemories(flow, log, options.memory, {
           home: homeDir(io.env),
           note: memoryNote,
-          embed: io.embed ?? defaultEmbed(commandEnv.read),
+          embed: io.embed ?? defaultEmbed(commandEnv.read, { connections }),
           accountHome: io.accountHome ?? accountHome,
         });
         const keyContext = {
           env: commandEnv,
+          connections,
           terminal: io.stdin.isTTY === true ? terminal : null,
           signal: controller.signal,
         };
@@ -1418,6 +1423,7 @@ async function startRun(
             tools,
             skills,
             env: commandEnv.read,
+            connections,
             signal: controller.signal,
             checkLlmConfigs,
             memory,
@@ -1432,8 +1438,8 @@ async function startRun(
         note: memoryNote,
         project: projectFolder(flowPath!),
         embedding: embeddingFlag(options.embedding),
-        defaultEmbedding: () => defaultEmbedding({ env: commandEnv.read }),
-        embed: io.embed ?? defaultEmbed(commandEnv.read),
+        defaultEmbedding: () => defaultEmbedding({ env: commandEnv.read, store: connections }),
+        embed: io.embed ?? defaultEmbed(commandEnv.read, { connections }),
         accountHome: io.accountHome ?? accountHome,
       });
       // A signal during the load stops the command before it prompts.
@@ -1449,6 +1455,7 @@ async function startRun(
       // Any required key is asked for before the run creates its log.
       const keyRefusal = await preflightKeys(flow, cliCfg, supplied, io, {
         env: commandEnv,
+        connections,
         terminal: prompter,
         signal: controller.signal,
       });
@@ -1467,6 +1474,7 @@ async function startRun(
             tools,
             skills,
             env: commandEnv.read,
+            connections,
             signal: controller.signal,
           }),
         runDir,

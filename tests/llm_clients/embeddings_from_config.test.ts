@@ -4,7 +4,7 @@
  * answers every request, so a test checks what was sent.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
 import { AuthError } from "../../src/llm_clients/auth/common.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { defaultEmbed, embedderFromConfig } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
@@ -253,6 +254,39 @@ test("defaultEmbed builds a client per call, from that call's provider, model an
     { model: "e1", input: ["b"] },
     { model: "e2", input: ["c", "d"] },
   ]);
+});
+
+test("with `connections`, the store it names is read and the environment's never is", async () => {
+  // Reading the environment's store would throw.
+  mkdirSync(join(home, "own"), { mode: 0o700 });
+  writeFileSync(vars.get("YIAN_AUTH_FILE")!, "not json", { mode: 0o600 });
+  vars.set("OPENROUTER_API_KEY", "or-environment");
+  const own = join(home, "own", "auth.json");
+  await seedLogin(own, { provider: "openrouter", key: "or-own", model: "m" });
+  const config = { provider: "openrouter", model: "e1" };
+  const { requests, send } = recorder();
+  for (const connections of [own, new ConnectionStore(own), false] as const) {
+    await (await embedderFromConfig(config, { env, connections, send }))(["a"], { signal });
+    await defaultEmbed(env, { connections, send })(["a"], { ...config, signal });
+  }
+  expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual([
+    ...Array(4).fill("Bearer or-own"),
+    ...Array(2).fill("Bearer or-environment"),
+  ]);
+  await expect(embedderFromConfig(config, { env, send })).rejects.toThrow("is malformed");
+});
+
+test.each([null, undefined])("`connections: %p` is refused, so a host whose store isn't found never uses the user's", async (none) => {
+  await seedLogin(env, { provider: "openrouter", key: "or-user", model: "m" });
+  const { requests, send } = recorder();
+  const connections = none as unknown as false;
+  const config = { provider: "openrouter", model: "e1" };
+  const refused = "omit `connections` for the environment's store, or pass `false` for none";
+  const error = await rejected(embedderFromConfig(config, { env, connections, send }));
+  expect(error).toBeInstanceOf(TypeError);
+  expect(error.message).toContain(refused);
+  expect(() => defaultEmbed(env, { connections, send })).toThrow(refused);
+  expect(requests).toEqual([]);
 });
 
 test("defaultEmbed passes its signal to the request", async () => {

@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { copyGraph, FlowOutput, START_ID } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
@@ -22,7 +22,6 @@ import {
   connectionSnapshot,
 } from "../../src/llm_clients/connection.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
-import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import { withAuthorWrapper } from "../../src/llm/body.ts";
 import { kindForStatus, ProviderError } from "../../src/llm/errors.ts";
 import { type ChatModel, type Event, EventStream } from "../../src/llm/events.ts";
@@ -636,12 +635,15 @@ describe("forward", () => {
     expect(model.requests).toHaveLength(2);
   });
 
-  test("without models the node builds through defaultModelAccess", async () => {
-    // An unknown provider fails in the factory's config check, before any network.
-    const node = new AgentNode("n", { prompt: "hi", llmConfig: { provider: "no-such-provider", model: "m" } });
-    const error = await rejected(node.run({}, {}));
-    expect(error).toBeInstanceOf(ValidationError);
-    expect((error as Error).message).toStartWith("1 validation error for LLMConfig");
+  test("without the run's model access the node fails, and never takes the environment's", async () => {
+    const node = new AgentNode("n", { prompt: "hi", llmConfig: { provider: "openai", model: "gpt-5.5" } });
+    const credentials = spyOn(ConnectionStore.prototype, "credentials");
+    try {
+      expect(((await rejected(node.run({}, {}))) as Error).message).toBe("agent node 'n' needs the run's model access");
+      expect(credentials).not.toHaveBeenCalled();
+    } finally {
+      credentials.mockRestore();
+    }
   });
 
   test("a failing credentials read doesn't replace the error being scrubbed", async () => {

@@ -73,8 +73,10 @@ import {
   type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
+import type { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
-import type { ModelAccess } from "./llm_clients/factory.ts";
+import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
+import { givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
 import { checkInputNames } from "./nodes/binding.ts";
@@ -301,7 +303,31 @@ export interface MemoryHooks {
 }
 
 /** What a `ChildFlows` needs from its host. */
-export interface ChildFlowsOptions {
+export type ChildFlowsOptions = ChildFlowsSettings & ChildFlowsModels;
+
+/**
+ * The connections the children's models use: one of the two, never both. Leave the other out:
+ * `connections: undefined` is refused, and doesn't compile under `exactOptionalPropertyTypes`.
+ */
+export type ChildFlowsModels =
+  | {
+      /**
+       * The saved connections every child may use, as `runFlow`'s: the ones their parent's run got.
+       * The `defaultEmbed` of the memories `memories.bind` makes gets them too. There is no default,
+       * since a host that forgot them would run the children on the user's own logins: for the store
+       * `env` names, pass `new ConnectionStore(null, { env })`.
+       */
+      connections: Connections;
+      models?: never;
+    }
+  | {
+      /** For tests: the model builder AGENT nodes use, which has its own connections. */
+      models: ModelAccess;
+      connections?: never;
+    };
+
+/** What a `ChildFlows` needs beside its connections. */
+export interface ChildFlowsSettings {
   /**
    * The folder a child's CODE files must resolve inside, when its flow was loaded confined to
    * one: each delivery to it passes this as `codeRoot`.
@@ -312,20 +338,20 @@ export interface ChildFlowsOptions {
   env: Env;
   /** The `--provider`/`--model` layer, possibly empty; `setLlmConfig` replaces it and checks both. */
   llmConfig: Readonly<Record<string, string>>;
-  /** For tests: the model builder AGENT nodes use. */
-  models?: ModelAccess | null;
   /** The clock the children's records and waits, and the group's `wait`, run on. */
   scheduler: Scheduler;
   /** How the children's memory inputs are bound. */
   memories: MemoryHooks;
   /**
    * Check that `flow` can start with `llmConfig` and `inputs` before anything is written: that
-   * the provider keys its agents need are there, say. What it throws, `start` throws.
+   * the provider keys its agents need are there, say. What it throws, `start` throws. `signal` is
+   * the start's (`ChildStartOptions.signal`), which should end a wait: later starts wait for it too.
    */
   preflight: (
     flow: ComposedFlow,
     llmConfig: Readonly<Record<string, string>>,
     inputs: Readonly<Record<string, unknown>>,
+    signal: AbortSignal | null,
   ) => Promise<void> | void;
   /** The skills a child's flow grants, as `yian run` reads them, or `null` for none. */
   skillsFor: (flow: ComposedFlow) => ReadonlyMap<string, Skill> | null;
@@ -1083,6 +1109,8 @@ function relaySender(person: string, owner: Owned): ChildSender {
  */
 export class ChildFlows {
   readonly #options: ChildFlowsOptions;
+  /** `ChildFlowsOptions.connections`, a path resolved once; `undefined` with `models`. */
+  readonly #connections: ConnectionStore | false | undefined;
   /** The provider and model layer the children started from now on get. */
   #llmConfig: Readonly<Record<string, string>> = {};
   readonly #children = new Map<string, Child>();
@@ -1107,9 +1135,20 @@ export class ChildFlows {
   /** Aborted by `haltAll`: a dispose waits no longer. */
   readonly #halting = new AbortController();
 
-  /** @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does. */
+  /**
+   * @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does, or
+   *   both `models` and `connections` are given.
+   * @throws {TypeError} When neither is given, or `options.connections` is a value `runFlow` refuses.
+   */
   constructor(options: ChildFlowsOptions) {
+    if ((options.connections ?? options.models ?? null) === null) {
+      throw new YianTypeError(
+        "ChildFlows needs `connections`, the ones its parent's run got: a store's path, a ConnectionStore or false; " +
+          "pass new ConnectionStore(null, { env }) for the environment's store",
+      );
+    }
     this.#options = options;
+    this.#connections = givenConnections(options, options.env);
     this.setLlmConfig(options.llmConfig);
   }
 
@@ -1378,7 +1417,7 @@ export class ChildFlows {
     try {
       const { logDir, skillsFor, memories } = this.#options;
       try {
-        await this.#options.preflight(flow, this.#llmConfig, inputs);
+        await this.#options.preflight(flow, this.#llmConfig, inputs, signal);
       } catch (error) {
         throw memories.scrub(error, {});
       }
@@ -1955,6 +1994,7 @@ export class ChildFlows {
       signal: child.halt.signal,
       env,
       scheduler,
+      ...connectionsOption(this.#connections),
       models,
       beforeToolCall,
       background,

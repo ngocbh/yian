@@ -46,6 +46,7 @@ import {
   type Credentials,
   OAuthCredentials,
 } from "./auth/common.ts";
+import { ConnectionStore } from "./auth/store.ts";
 import { azureResourceEndpoint, credentialFieldError, LLMConfig, splitOllamaBaseUrl } from "./config.ts";
 import {
   checkEmbeddingProvider,
@@ -53,7 +54,10 @@ import {
   type Connection,
   type ConnectionAccess,
   connectionCredentials,
+  type Connections,
   type ConnectionSnapshot,
+  connectionsOption,
+  connectionStore,
   keyIdentity,
   resolveModelConfig,
 } from "./connection.ts";
@@ -167,35 +171,30 @@ function routeModel(route: Route, protocol: WireProtocol, wiring: Wiring): Route
 type Read = (connection: Connection, provider: string) => Promise<ConnectionAccess>;
 
 /**
- * What one run has read of its saved connections, by store path and id, so the run reads each API
- * key once, with its endpoint. Subscription tokens are never kept: they expire and refresh.
+ * What one run has read of its store's connections, by id, so the run reads each API key once, with
+ * its endpoint. Subscription tokens are never kept: they expire and refresh.
  */
 export type SavedKeys = Map<string, ConnectionAccess>;
 
-/** The `SavedKeys` key of the saved `connection`. */
-export function savedKeyId(connection: Connection): string {
-  return [connection.store_path, connection.credential_id].join("\0");
+/** Where a `Read` finds credentials, and how it waits: `connectionCredentials`' options. */
+interface Reading {
+  env: Env;
+  store: ConnectionStore | false | undefined;
+  signal: AbortSignal | undefined;
+  scheduler: Scheduler | undefined;
 }
 
 /**
- * Return the `Read` that resolves pinned credentials through `env`, `signal` and `scheduler`; with
- * `savedKeys`, a saved API key it read before is returned again without a read.
+ * Return the `Read` that resolves pinned credentials through `reading`; with `savedKeys`, a saved
+ * API key it read before is returned again without a read.
  */
-function reader(
-  env: Env,
-  signal: AbortSignal | undefined,
-  scheduler: Scheduler | undefined,
-  savedKeys: SavedKeys | undefined,
-): Read {
+function reader(reading: Reading, savedKeys?: SavedKeys): Read {
   return async (connection, provider) => {
-    const id =
-      savedKeys !== undefined && connection.source === "store" && connection.method !== "subscription"
-        ? savedKeyId(connection)
-        : null;
-    const kept = id === null ? undefined : savedKeys!.get(id);
+    const id = connection.source === "store" && connection.method !== "subscription" ? connection.credential_id : null;
+    const kept = id === null ? undefined : savedKeys?.get(id);
     if (kept !== undefined) return kept;
-    const access = await connectionCredentials(connection, provider, { env, signal, scheduler });
-    if (id !== null) savedKeys!.set(id, access);
+    const access = await connectionCredentials(connection, provider, reading);
+    if (id !== null) savedKeys?.set(id, access);
     return access;
   };
 }
@@ -476,10 +475,11 @@ async function subscriptionModel(
  * model and the key, endpoint and headers its calls use, as `chatModelFromConfig` does before it
  * picks a route.
  *
- * Unset `provider`/`model` come from one saved and environment selection snapshot (`snapshot`,
- * else one read from `env`). A recorded connection keeps its pinned method and identity, so a
- * later login or removal fails here instead of changing accounts. A ChatGPT subscription
- * connection comes back as `subscription`, with nothing else resolved.
+ * Saved connections are those of `connections` (`connectionStore`), by default of the store `env`
+ * names. Unset `provider`/`model` come from one saved and environment selection snapshot
+ * (`snapshot`, else one read from `connections` and `env`). A recorded connection keeps its pinned
+ * method and identity, so a later login or removal fails here instead of changing accounts. A
+ * ChatGPT subscription connection comes back as `subscription`, with nothing else resolved.
  *
  * A saved connection's key, header values and endpoint are read once here, together; `saved` then
  * keeps the route from reading the environment's. OpenAI's environment key is read once here too
@@ -492,13 +492,15 @@ async function subscriptionModel(
  *
  * Throws `RangeError` if `checkModelConfig` rejects the config; `AuthError` if a pinned saved
  * connection changed or was removed, or an OpenAI key is missing or changed; a `TypeCheckError` for
- * a record that holds a non-yian value.
+ * a record that holds a non-yian value; a `TypeError` for `connections` that `connectionStore`
+ * refuses.
  */
 export async function resolveProviderAccess(
   config: Readonly<Record<string, unknown>> | LLMConfig,
   options: {
     env?: Env;
     snapshot?: ConnectionSnapshot;
+    connections?: Connections;
     scheduler?: Scheduler;
     signal?: AbortSignal;
     savedKeys?: SavedKeys;
@@ -506,10 +508,11 @@ export async function resolveProviderAccess(
   } = {},
 ): Promise<Resolved> {
   const { env = processEnv, snapshot, scheduler, signal, savedKeys, recorded } = options;
+  const store = connectionStore(options, env);
   const values = config instanceof LLMConfig
     ? config
     : (fromHost(config, "llm_config") as Record<string, unknown>);
-  const [validated, connection] = checkModelConfig(resolveModelConfig(values, { env, snapshot, recorded }));
+  const [validated, connection] = checkModelConfig(resolveModelConfig(values, { env, store, snapshot, recorded }));
   // `resolveModelConfig` sets both or throws.
   const provider = validated.provider!;
   const model = validated.model!;
@@ -520,7 +523,7 @@ export async function resolveProviderAccess(
     const none = { saved: true, key: null, keyAtBuild: null, baseUrl: null, idHeaders: {}, secretHeaders: {} };
     return { provider, model, block, api, subscription: connection, ...none, structuredOutput };
   }
-  const read = reader(env, signal, scheduler, savedKeys);
+  const read = reader({ env, store, signal, scheduler }, savedKeys);
 
   const saved = connection !== null && connection.source === "store" ? connection : null;
   let key: Secret | null = null;
@@ -570,8 +573,8 @@ export async function resolveProviderAccess(
  * written in `OLLAMA_BASE_URL`, never a key.
  *
  * `send` and `scheduler` go to the model's transport (`scheduler` also to the credential store),
- * `signal` to every credential read, `savedKeys` and `recorded` to `resolveProviderAccess`, and
- * `onReplayDegraded` to the protocol.
+ * `signal` to every credential read, `connections`, `savedKeys` and `recorded` to
+ * `resolveProviderAccess`, and `onReplayDegraded` to the protocol.
  *
  * Throws what `resolveProviderAccess` throws; `RangeError` if a vendor, Anthropic or Google key is
  * missing, `OLLAMA_BASE_URL` is malformed, or Azure has no credential or no `OPENAI_API_VERSION`;
@@ -582,6 +585,7 @@ export async function chatModelFromConfig(
   options: {
     env?: Env;
     snapshot?: ConnectionSnapshot;
+    connections?: Connections;
     send?: Send;
     scheduler?: Scheduler;
     signal?: AbortSignal;
@@ -591,13 +595,16 @@ export async function chatModelFromConfig(
     onWarning?: (message: string) => void;
   } = {},
 ): Promise<RouteModel> {
-  const { env = processEnv, snapshot, send, scheduler, signal, savedKeys, recorded, onReplayDegraded } = options;
+  const { env = processEnv, send, scheduler, signal, onReplayDegraded } = options;
   const onWarning = options.onWarning ?? ((message: string) => warnOnce(WARNED, message));
-  const resolved = await resolveProviderAccess(config, { env, snapshot, scheduler, signal, savedKeys, recorded });
+  // Resolved once, so a relative path names one store for the build and every request after it.
+  const connections = connectionStore(options, env);
+  const resolved = await resolveProviderAccess(config, { ...options, env, ...connectionsOption(connections) });
   const { provider, model, subscription } = resolved;
   const wiring: Wiring = { env, send, scheduler, onReplayDegraded, structuredOutput: resolved.structuredOutput };
   if (subscription !== null) {
-    return subscriptionModel(subscription, model, resolved.block, wiring, reader(env, signal, scheduler, undefined));
+    const read = reader({ env, store: connections, signal, scheduler });
+    return subscriptionModel(subscription, model, resolved.block, wiring, read);
   }
   // After the credential read, so a removed connection raises without a warning, while a missing
   // environment key (outside OpenAI) still warns first.
@@ -622,18 +629,20 @@ export async function chatModelFromConfig(
  * and its `structured_output`.
  *
  * A config with its provider, model and connection (a recorded one) reads nothing; otherwise the
- * gaps come from `snapshot`, else one read from `env`, as `resolveProviderAccess` fills them.
+ * gaps come from `connections` and `env`, as `resolveProviderAccess` fills them.
  *
  * Throws `RangeError` if `checkModelConfig` rejects the config, or no layer sets the provider or
- * its model; a `TypeCheckError` for a record that holds a non-yian value.
+ * its model; a `TypeCheckError` for a record that holds a non-yian value; a `TypeError` for
+ * `connections` that `connectionStore` refuses.
  */
 export function chatModelTarget(
   config: Readonly<Record<string, unknown>> | LLMConfig,
-  options: { env?: Env; snapshot?: ConnectionSnapshot; recorded?: boolean } = {},
+  options: { env?: Env; connections?: Connections; recorded?: boolean } = {},
 ): StructuredTarget {
-  const { env = processEnv, snapshot, recorded } = options;
+  const { env = processEnv, recorded } = options;
+  const store = connectionStore(options, env);
   const values = config instanceof LLMConfig ? config : (fromHost(config, "llm_config") as Record<string, unknown>);
-  const [validated, connection] = checkModelConfig(resolveModelConfig(values, { env, snapshot, recorded }));
+  const [validated, connection] = checkModelConfig(resolveModelConfig(values, { env, store, recorded }));
   const provider = validated.provider!;
   const subscription = connection !== null && connection.method === "subscription";
   const protocol = routeProtocol(provider, validated.model!, validated.api, subscription);
@@ -647,15 +656,14 @@ export function chatModelTarget(
 /**
  * Return whether the model `chatModelFromConfig(config)` would build takes an image part, so a
  * host can refuse an image before it sends one. Only a route whose adapter sends images says
- * true, and a model yian doesn't know says false. Reads no credential, as `chatModelTarget`.
+ * true, and a model yian doesn't know says false. Reads no credential, as `chatModelTarget`; whether
+ * the call goes to a subscription comes from `connections`, as a run given the same ones decides it.
  *
- * Throws as `chatModelTarget` does: `RangeError` if `checkModelConfig` rejects the config, or no
- * layer sets the provider or its model; a `TypeCheckError` for a record that holds a non-yian
- * value.
+ * Throws as `chatModelTarget` does.
  */
 export function chatModelTakesImages(
   config: Readonly<Record<string, unknown>> | LLMConfig,
-  options: { env?: Env; snapshot?: ConnectionSnapshot } = {},
+  options: { env?: Env; connections?: Connections } = {},
 ): boolean {
   const target = chatModelTarget(config, options);
   return target.protocol !== null && modelProfile(target.protocol, target.model).imageInput;
@@ -679,10 +687,10 @@ function routeProtocol(provider: string, model: string, api: ChatApi | null, sub
  * with the key, endpoint and headers that provider's chat calls would use.
  *
  * The provider and model are both required, never filled from the chat defaults. Credentials
- * resolve through `resolveProviderAccess`, saved connections included: OpenAI's environment key is
- * read again on every request; a vendor's key and base URL are its chat route's (`keyedAccess`),
- * and a keyless vLLM sends no auth header. `send` and `scheduler` go to the client, `signal` to
- * every credential read the build makes.
+ * resolve through `resolveProviderAccess`, with the saved connections of `connections`: OpenAI's
+ * environment key is read again on every request; a vendor's key and base URL are its chat route's
+ * (`keyedAccess`), and a keyless vLLM sends no auth header. `send` and `scheduler` go to the client,
+ * `signal` to every credential read the build makes.
  *
  * Throws `RangeError` for a config with a credential field (`credentialFieldError`), a provider
  * outside `OPENAI_COMPATIBLE` or an empty model, before anything is read; `AuthError` for an
@@ -693,7 +701,7 @@ export async function embedderFromConfig(
   config: EmbeddingModel,
   options: {
     env?: Env;
-    snapshot?: ConnectionSnapshot;
+    connections?: Connections;
     send?: Send;
     scheduler?: Scheduler;
     signal?: AbortSignal;
@@ -731,19 +739,36 @@ export async function embedderFromConfig(
   });
 }
 
+/** Each `defaultEmbed` made without `connections`. */
+const ENVIRONMENT_EMBEDS = new WeakSet<Embed>();
+
 /**
  * Return the `Embed` that builds a client through `embedderFromConfig` with `env` (default
- * `processEnv`) on every call, from that call's provider and model, so each call reads the
- * current saved login; the call's `signal` goes to the build and the requests. `send` and
- * `scheduler` go to each client.
+ * `processEnv`) and `connections` on every call, from that call's provider and model, so each call
+ * reads the current saved login; the call's `signal` goes to the build and the requests. `send` and
+ * `scheduler` go to each client. Give a run's memories the `connections` the run gets: a run given its
+ * own refuses a memory whose embed was made without them (`embedsOnEnvironment`).
+ *
+ * Throws `TypeError` for `connections` that `connectionStore` refuses.
  */
-export function defaultEmbed(env: Env = processEnv, options: { send?: Send; scheduler?: Scheduler } = {}): Embed {
-  return async (texts, config) => {
+export function defaultEmbed(
+  env: Env = processEnv,
+  options: { connections?: Connections; send?: Send; scheduler?: Scheduler } = {},
+): Embed {
+  const connections = connectionStore(options, env);
+  const embed: Embed = async (texts, config) => {
     const { signal } = config;
     // The whole config, so that a credential field beside the model is refused, not dropped.
-    const embedder = await embedderFromConfig(config, { ...options, env, signal });
+    const embedder = await embedderFromConfig(config, { ...options, env, ...connectionsOption(connections), signal });
     return embedder(texts, { signal });
   };
+  if (connections === undefined) ENVIRONMENT_EMBEDS.add(embed);
+  return embed;
+}
+
+/** Return whether `embed` is a `defaultEmbed` on the environment's saved connections. */
+export function embedsOnEnvironment(embed: Embed | undefined): boolean {
+  return embed !== undefined && ENVIRONMENT_EMBEDS.has(embed);
 }
 
 /**
@@ -753,6 +778,8 @@ export function defaultEmbed(env: Env = processEnv, options: { send?: Send; sche
 export interface ModelAccess {
   /** The environment model defaults and credentials are read from. */
   readonly env: Env;
+  /** The saved connections a run binds and its models read, `false` for none; absent, the store `env` names. */
+  readonly connections?: ConnectionStore | false;
   /**
    * Build the chat model `config` (a record of host values) selects for node `nodeId`; `signal`
    * aborts any credential read the build makes, and the model calls `onReplayDegraded` with the
@@ -776,17 +803,57 @@ export interface ModelAccess {
 
 /**
  * Return the model access that builds through `chatModelFromConfig` with `env` (default
- * `processEnv`), passing on `signal` and `onReplayDegraded`, and reads structured targets through
- * `chatModelTarget`, taking each config as one a run bound (`recorded`). Its models share one
- * `SavedKeys`, so a run, which makes one model access, reads each saved API key once: a connection
- * replaced or removed meanwhile is caught when the run resumes, or by the next run.
+ * `processEnv`) and the saved connections of `connections` (`connectionStore`), passing on `signal`
+ * and `onReplayDegraded`, and reads structured targets through `chatModelTarget`, taking each config
+ * as one a run bound (`recorded`). Without `connections`, the store is the one `env` names when it is
+ * first needed, then kept. Its models share one `SavedKeys`, so a run, which makes one model access,
+ * reads each saved API key once: a connection replaced or removed meanwhile is caught when the run
+ * resumes, or by the next run.
+ *
+ * Throws `TypeError` for `connections` that `connectionStore` refuses.
  */
-export function defaultModelAccess(env: Env = processEnv): ModelAccess {
+export function defaultModelAccess(
+  env: Env = processEnv,
+  options: { connections?: Connections } = {},
+): ModelAccess {
+  let store = connectionStore(options, env);
+  const connections = () => (store ??= new ConnectionStore(null, { env }));
   const savedKeys: SavedKeys = new Map();
   return {
     env,
+    get connections() {
+      return connections();
+    },
     createModel: (config, { signal, onReplayDegraded }) =>
-      chatModelFromConfig(config, { env, signal, savedKeys, recorded: true, onReplayDegraded }),
-    structuredTarget: (config) => chatModelTarget(config, { env, recorded: true }),
+      chatModelFromConfig(config, {
+        env,
+        connections: connections(),
+        signal,
+        savedKeys,
+        recorded: true,
+        onReplayDegraded,
+      }),
+    structuredTarget: (config) => chatModelTarget(config, { env, connections: connections(), recorded: true }),
   };
+}
+
+/**
+ * Return the saved connections a host's options give (`connectionStore`): taken once, so a later
+ * change of directory can't move a relative path to another store.
+ *
+ * Throws `TypeError` for connections `connectionStore` refuses, and `RangeError` when the options
+ * give `models` too, whose connections would be another choice.
+ */
+export function givenConnections(
+  options: { readonly connections?: Connections; readonly models?: ModelAccess | null },
+  env: Env,
+): ConnectionStore | false | undefined {
+  const store = connectionStore(options, env);
+  if (store !== undefined && (options.models ?? null) !== null) {
+    throw new YianRangeError(
+      "models and connections can't be given together: a model access has its own " +
+        "(defaultModelAccess(env, { connections }))",
+    );
+  }
+  return store;
 }

@@ -9,12 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { main } from "../../src/cli/index.ts";
-import type { CliIo } from "../../src/cli/utils.ts";
+import { type CliIo, HostStop } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { type RunEvent, NodeStarted } from "../../src/events.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { lockFile, realScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
+import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -159,8 +161,8 @@ function resume(log: string, keys?: (input: FakeInput) => void) {
   return command(["run", "--resume", log, "--quiet"], keys);
 }
 
-/** Run the CLI with `args`, stdin a fake TTY given `keys` when set. */
-async function command(args: string[], keys?: (input: FakeInput) => void) {
+/** Run the CLI with `args`, stdin a fake TTY given `keys` when set, until `stop`. */
+async function command(args: string[], keys?: (input: FakeInput) => void, stop?: AbortSignal) {
   const chunks: string[] = [];
   const stdout: string[] = [];
   const output = new FakeOutput();
@@ -173,6 +175,7 @@ async function command(args: string[], keys?: (input: FakeInput) => void) {
     stdin: input,
     stderrStream: output,
     env,
+    stop,
   };
   const code = await main(args, io);
   // Each prompt takes the terminal once, setting raw mode on and then off.
@@ -223,6 +226,60 @@ test("resume with a changed key exits before writing", async () => {
   );
   expect(readFileSync(log)).toEqual(before);
   expect(reached).toEqual([]);
+});
+
+test.each(["a run", "its resume"])("a stop ends %s whose key check waits on another process's refresh", async (which) => {
+  const tokens = { accessToken: "access", refreshToken: "refresh", expiresAt: 1, accountId: "account" };
+  const id = await seedLogin(env, { provider: "openai", tokens, model: "gpt-5.5" });
+  const flow = flowFile();
+  const log = await unfinishedLog(flow, { envVar: null });
+  const before = readFileSync(log);
+  const args = which === "a run" ? ["run", flow, "--log", join(tmp, "new.jsonl"), "--input", "topic=x"] : ["run", "--resume", log];
+  // As another process holds it while its refresh request is out.
+  const holder = lockFile(`${vars["YIAN_AUTH_FILE"]}.${id}.lock`, { private: true });
+  const stop = new AbortController();
+  try {
+    const result = withFetch(noModel, () => command([...args, "--quiet"], undefined, stop.signal));
+    // Long enough for the check to find the lock held and wait for its next try.
+    await realScheduler.sleep(500);
+    const stopped = performance.now();
+    stop.abort(new HostStop("SIGINT"));
+    const { code, output } = await result;
+    expect(code, output).toBe(130);
+    expect(output).toContain("cancelled by user");
+    // The wait for the lock would last 30 s.
+    expect(performance.now() - stopped).toBeLessThan(5_000);
+  } finally {
+    holder.release();
+  }
+  expect(reached).toEqual([]);
+  expect(existsSync(join(tmp, "new.jsonl"))).toBe(false);
+  expect(readFileSync(log)).toEqual(before);
+}, 10_000);
+
+test.each(["a run", "its resume"])("a stop ends %s once the refresh its key check sent is saved", async (which) => {
+  await seedLogin(env, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+  const flow = flowFile();
+  const log = await unfinishedLog(flow, { envVar: null });
+  const before = readFileSync(log);
+  const args = which === "a run" ? ["run", flow, "--log", join(tmp, "new.jsonl"), "--input", "topic=x"] : ["run", "--resume", log];
+  const server = slowRefresh();
+  const stop = new AbortController();
+  const { code, output } = await withFetch(server.fetch, async () => {
+    const result = command([...args, "--quiet"], undefined, stop.signal);
+    await server.asked;
+    stop.abort(new HostStop("SIGINT"));
+    await realScheduler.sleep(50);
+    server.answer();
+    return result;
+  });
+
+  expect(code, output).toBe(130);
+  expect(output).toContain("cancelled by user");
+  // The old token is spent: only the new one can sign in again.
+  expect(readFileSync(vars["YIAN_AUTH_FILE"]!, "utf8")).toContain('"rt-new"');
+  expect(existsSync(join(tmp, "new.jsonl"))).toBe(false);
+  expect(readFileSync(log)).toEqual(before);
 });
 
 test("resume prompts for a missing key on a tty", async () => {
@@ -330,6 +387,36 @@ test("resume goes on with the saved login's new key", async () => {
 
   expect(result.code, result.output).toBe(0);
   expect(authorizations).toEqual(["Bearer saved-key-2"]);
+});
+
+test.each([
+  ["in another folder, with a login of its own", join("other", "auth.json"), "other-key"],
+  ["in another folder, with no login", join("other", "auth.json"), null],
+  ["in the same folder", "other.json", "other-key"],
+])("resume under another auth file, %s, says to use the run's, and the run goes on there", async (_, other, key) => {
+  const flow = flowFile();
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
+  const log = await unfinishedLog(flow, { envVar: null });
+  const own = vars["YIAN_AUTH_FILE"]!;
+  vars["YIAN_AUTH_FILE"] = join(own, "..", other);
+  if (key !== null) await seedLogin(env, { provider: "openai", key, model: "gpt-5.5" });
+  const before = readFileSync(log);
+
+  const result = await withFetch(noModel, () => resume(log));
+
+  expect(result.code, result.output).toBe(1);
+  expect(result.output).toContain(
+    "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or `connections`; " +
+      "if its login is gone, start a new run",
+  );
+  expect(result.output).not.toContain("yian auth");
+  expect(result.output).not.toContain(own);
+  expect(readFileSync(log)).toEqual(before);
+
+  vars["YIAN_AUTH_FILE"] = own;
+  const resumed = await withFetch(fakeModel, () => resume(log));
+  expect([resumed.code, resumed.stdout], resumed.output).toEqual([0, "written offline\n"]);
+  expect(authorizations).toEqual(["Bearer saved-key"]);
 });
 
 test("resume refuses a login saved since for another account", async () => {
@@ -556,4 +643,66 @@ test("resume of a call time agent's run asks for its key and runs", async () => 
   const log = await unfinishedLog(flow);
   expect(readFileSync(log, "utf8")).toContain('"call_time_llm"');
   await resumesWithTheKey(flow, log);
+});
+
+/** An agent, then a search of a VectorDB memory. */
+const RECALL = `id: recall
+name: recall
+input:
+  cases: !VectorDBMemory
+nodes:
+  write: {kind: agent, prompt: hi, output: !str}
+  found: {kind: call, depends_on: [write], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${write.output}
+`;
+
+/**
+ * Let the environment name the test's store when it is first asked, and another login's afterwards:
+ * a command that asks twice uses two accounts.
+ */
+async function nameTheStoreOnce(): Promise<void> {
+  const other = join(tmp, "other", "auth.json");
+  await seedLogin(other, { provider: "openai", key: "other-key", model: "gpt-5.5" });
+  const own = vars["YIAN_AUTH_FILE"]!;
+  let asked = false;
+  Object.defineProperty(vars, "YIAN_AUTH_FILE", {
+    configurable: true,
+    get: () => {
+      if (asked) return other;
+      asked = true;
+      return own;
+    },
+  });
+}
+
+test("a run and its resume each check, run and embed on the store the environment named first", async () => {
+  const flow = flowFile(tmp, "openai", RECALL);
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
+  const own = vars["YIAN_AUTH_FILE"]!;
+  await new ConnectionStore(own).setDefaultEmbedding("openai/small");
+  const keys: (string | null)[] = [];
+  const model: FakeFetch = async (input, init) => {
+    const request = new Request(input as string, init);
+    keys.push(request.headers.get("authorization"));
+    if (!request.url.endsWith("/embeddings")) return fakeModel(input, init);
+    return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+  };
+  const log = join(tmp, "run.jsonl");
+  await nameTheStoreOnce();
+  const fresh = await withFetch(model, () => command(["run", flow, "--log", log, "--quiet"]));
+  expect([fresh.code, fresh.stdout], fresh.output).toEqual([0, "written offline\n"]);
+  expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
+
+  // The same run, cut off before its first node.
+  const cut = join(tmp, "cut.jsonl");
+  const lines = readFileSync(log, "utf8").split("\n");
+  const started = lines.findIndex((line) => line !== "" && JSON.parse(line).kind === "node_started");
+  expect(started).toBeGreaterThan(0);
+  writeFileSync(cut, `${lines.slice(0, started).join("\n")}\n`, { mode: 0o600 });
+  keys.length = 0;
+  Object.defineProperty(vars, "YIAN_AUTH_FILE", { value: own, configurable: true });
+  await nameTheStoreOnce();
+  const resumed = await withFetch(model, () => resume(cut));
+  expect([resumed.code, resumed.stdout], resumed.output).toEqual([0, "written offline\n"]);
+  expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
 });

@@ -873,12 +873,30 @@ export interface StoredConnection {
 export interface CredentialsOptions {
   /** The name the caller requested the connection by, which a fault names. */
   name: string;
-  /** Return fresh subscription tokens for the expiring `current` ones, of the same account. */
+  /**
+   * Return fresh subscription tokens for the expiring `current` ones, of the same account. Let it
+   * finish whatever `signal` says: the server may already have replaced the saved token.
+   */
   refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials>;
-  /** This call's signal, over the store's: once aborted, the call rejects with its reason, a lock wait included. */
+  /**
+   * This call's signal, over the store's: once aborted, the call rejects with its reason, a lock wait
+   * included, but a `refresh` it has begun is awaited and saved.
+   */
   signal?: AbortSignal;
   /** This call's clock and sleep, over the store's. */
   scheduler?: Scheduler;
+}
+
+/** Whether the store files at `a` and `b`, absolute paths, are one file, whatever links lead to their folders. */
+export function sameStoreFile(a: string, b: string): boolean {
+  // The file and its folder are never links themselves (`ConnectionStore`).
+  const real = (path: string) => join(fs.realpathSync(dirname(path)), basename(path));
+  try {
+    return a === b || real(a) === real(b);
+  } catch {
+    // A folder that isn't there holds no store.
+    return false;
+  }
 }
 
 /** A detached, nonsecret snapshot of a store. */
@@ -1022,6 +1040,55 @@ export class ConnectionStore {
       if (options.makeDefault || saved.default === null) saved.default = name;
       return { connection, keptId, keyChanged };
     }, true);
+  }
+
+  /**
+   * Copy the connection `name` of the store `other` here, as `options.as` or under its own name: how
+   * a connection checked in a store of its own, at a private temporary path, is saved. It is added as
+   * `add` adds one, so its id is minted or kept by this store's rules, not `other`'s.
+   *
+   * The entry and its secret are read holding the connection's own lock in `other`, as a refresh
+   * does: this waits for one in progress, in any process, and copies the tokens it wrote. Where the
+   * refreshing process died, the lock is free and the stored tokens are copied; if the server had
+   * already rotated them, the next refresh says to sign in again. `other` is left as it was, so stop
+   * using a subscription's copy there: a refresh by either store ends the other's login.
+   *
+   * A signal of either store ends the wait.
+   *
+   * @throws AuthError `other` has no connection `name`, it was removed or replaced there during the
+   *   wait, or as `add` throws.
+   * @throws {TypeError} `other` isn't a `ConnectionStore`.
+   * @throws {RangeError} `other` is this store, whatever links lead to its folder.
+   */
+  async addFrom(
+    other: ConnectionStore,
+    name: string,
+    options: { as?: string; makeDefault?: boolean } = {},
+  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+    if (!(other instanceof ConnectionStore)) throw new YianTypeError("addFrom takes the ConnectionStore to copy from");
+    if (sameStoreFile(other.path, this.path)) {
+      throw new YianRangeError("addFrom copies a connection of another store; `rename` gives this one's another name");
+    }
+    const { as = name, makeDefault } = options;
+    savedName(name);
+    savedName(as);
+    const source = other.#file;
+    const signals = [this.#file.signal, source.signal].filter((signal) => signal !== undefined);
+    const signal = AbortSignal.any(signals);
+    signal.throwIfAborted();
+    const read = () => source.snapshot(other.#parse) ?? emptyStore();
+    const [{ id }] = found(read(), name);
+    const copied = () => {
+      const { entries } = read();
+      for (const entry of entries.values()) if (entry[0].id === id) return entry;
+      throw new AuthError(
+        `Connection '${name}' was ${entries.has(name) ? "replaced" : "removed"} in the other store while it was ` +
+          "being copied, so nothing was saved here; sign in again",
+      );
+    };
+    const lock = { path: `${other.path}.${id}.lock`, signal };
+    const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(copied, lock);
+    return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault });
   }
 
   /**

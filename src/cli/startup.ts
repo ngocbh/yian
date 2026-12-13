@@ -21,7 +21,7 @@ import { hostFills } from "../compose/host_layer.ts";
 import { isPlainId, PLAIN_ID_RULE } from "../compose/template.ts";
 import { current, type Env, withEnv } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
-import { AuthError } from "../llm_clients/auth/index.ts";
+import { AuthError, type ConnectionStore } from "../llm_clients/auth/index.ts";
 import { type Connection, connectionCredentials, connectionSnapshot } from "../llm_clients/connection.ts";
 import { coerceInputs } from "../nodes/binding.ts";
 import {
@@ -257,14 +257,22 @@ export function cliLayer(flags: { provider?: string | undefined; model?: string 
   return layer;
 }
 
+/** A key check's arguments: the key prompt's, the saved connections the run will get, and the stop. */
+export interface KeyCheckContext extends PromptContext {
+  /** By default, those of the store `env` names. */
+  connections?: ConnectionStore | false;
+  /** Ends the wait for a saved login another process is refreshing; a refresh of the check's own is finished. */
+  signal?: AbortSignal;
+}
+
 /**
  * Check that every provider `flow`'s agents use under `layer` and the `supplied` inputs has its
  * key (`ensureProviderKeys`, which prompts at `context.terminal`), returning `null`; or, for a
  * missing key or a failed saved login, write the message to `io.stderr` and return it as a
  * `run.setup` `Diagnostic` (the command then exits 1).
  *
- * @throws `context.signal`'s reason once it aborted: a key prompt the stop closed is the stop, not
- *   a missing key.
+ * @throws `context.signal`'s reason once it aborted: a key prompt or a wait the stop ended is the
+ *   stop, not a missing key.
  * @throws Any other error `ensureProviderKeys` throws.
  */
 export async function preflightKeys(
@@ -272,7 +280,7 @@ export async function preflightKeys(
   layer: Readonly<Record<string, string>>,
   supplied: Readonly<Record<string, unknown>>,
   io: CliIo,
-  context: PromptContext & { signal?: AbortSignal },
+  context: KeyCheckContext,
 ): Promise<Diagnostic | null> {
   try {
     await ensureProviderKeys(flow, layer, supplied, context);
@@ -380,7 +388,8 @@ export function defaultRunsDir(env: Env): string {
  * Azure one with the `base_url` its layers set; otherwise its key is checked at its model call.
  *
  * @param cliCfg The `--provider`/`--model` layer, possibly empty.
- * @param inputs The run's supplied inputs, before coercion; absent supplies none.
+ * @param options.inputs The run's supplied inputs, before coercion; absent supplies none.
+ * @param options.store The run's saved connections, as `connectionSnapshot`'s.
  * @returns The distinct `[provider, connection]` pairs in first-seen order, the connection `null`
  *   for a provider without one (`ollama`).
  * @throws {RangeError} If no layer gives an agent a provider and model, a supplied input can't be
@@ -391,10 +400,11 @@ export function defaultRunsDir(env: Env): string {
 export function agentConnections(
   flow: ComposedFlow,
   cliCfg: Readonly<Record<string, string>>,
-  { inputs = {}, env }: { inputs?: Readonly<Record<string, unknown>>; env: Env },
+  options: { inputs?: Readonly<Record<string, unknown>>; env: Env; store?: ConnectionStore | false },
 ): [string, Connection | null][] {
+  const { inputs = {}, env, store } = options;
   const probe = copyGraph(flow.compiled);
-  const snapshot = connectionSnapshot({ env });
+  const snapshot = connectionSnapshot({ env, store });
   // Coerced as `runFlow` coerces, so an input selects the provider the run will use.
   const coerced = coerceInputs(flow.input, hostInputs(flow.input, inputs));
   const runLlm = runStartLlm(probe, coerced, { ...cliCfg }, snapshot);
@@ -437,17 +447,18 @@ export function agentConnections(
  * @throws {RangeError} As `agentConnections` and `connectionCredentials` do.
  * @throws {TypeError} As `agentConnections` does, for inputs that can't be coerced.
  * @throws {Error} A system error when a saved login can't be read.
+ * @throws `context.signal`'s reason once it aborted a wait for a saved login.
  */
 export async function ensureProviderKeys(
   flow: ComposedFlow,
   cliCfg: Readonly<Record<string, string>>,
   supplied: Readonly<Record<string, unknown>>,
-  context: PromptContext,
+  context: KeyCheckContext,
 ): Promise<void> {
-  const env = context.env.read;
-  for (const [provider, connection] of agentConnections(flow, cliCfg, { inputs: supplied, env })) {
+  const [env, store, signal] = [context.env.read, context.connections, context.signal];
+  for (const [provider, connection] of agentConnections(flow, cliCfg, { inputs: supplied, env, store })) {
     if (connection !== null && connection.source === "store") {
-      await connectionCredentials(connection, provider, { env });
+      await connectionCredentials(connection, provider, { env, store, signal });
     } else {
       await ensureEnvKey(provider, context);
     }

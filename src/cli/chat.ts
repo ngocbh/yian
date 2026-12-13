@@ -20,7 +20,7 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
-import { AuthError } from "../llm_clients/auth/index.ts";
+import { AuthError, ConnectionStore } from "../llm_clients/auth/index.ts";
 import {
   connectionSnapshot,
   type ConnectionSnapshot,
@@ -166,15 +166,19 @@ const NO_MODEL = /^No model is set/;
 
 /**
  * The provider and model the chat's agents use under `layer` (`--provider`, `--model`) and the
- * saved defaults while none is chosen, or `null` when nothing gives them.
+ * defaults saved in `store` while none is chosen, or `null` when nothing gives them.
  *
  * @throws {RangeError} As `resolveModelConfig` does for anything else, a bad default in `env` say.
  * @throws {AuthError} When the saved logins can't be read.
  */
-function defaultModel(layer: Readonly<Record<string, string>>, env: Env): ModelChoice | null {
+function defaultModel(
+  layer: Readonly<Record<string, string>>,
+  env: Env,
+  store: ConnectionStore,
+): ModelChoice | null {
   let config: Readonly<Record<string, unknown>>;
   try {
-    config = resolveModelConfig({ ...layer }, { env });
+    config = resolveModelConfig({ ...layer }, { env, store });
   } catch (error) {
     if (error instanceof RangeError && NO_MODEL.test(error.message)) return null;
     throw error;
@@ -182,11 +186,11 @@ function defaultModel(layer: Readonly<Record<string, string>>, env: Env): ModelC
   return { provider: config["provider"] as string, model: config["model"] as string };
 }
 
-/** How `provider` is reached under `env`'s logins (`loginLabel`); null when they can't be read. */
-function loginOf(provider: string, env: Env): string | null {
+/** How `provider` is reached under the logins of `env` and `store` (`loginLabel`); null when they can't be read. */
+function loginOf(provider: string, env: Env, store: ConnectionStore): string | null {
   let snapshot: ConnectionSnapshot;
   try {
-    snapshot = connectionSnapshot({ env });
+    snapshot = connectionSnapshot({ env, store });
   } catch (error) {
     if (error instanceof RangeError || error instanceof AuthError) return null;
     throw error;
@@ -746,9 +750,11 @@ export async function chat(
     inputs["focus"] = focused.focus;
     hint = focused.hint;
   }
+  // One store for the chat's choice of model, its run and its child runs.
+  const connections = new ConnectionStore(null, { env });
   let defaults: ModelChoice | null;
   try {
-    defaults = defaultModel(cliLayer(options), env);
+    defaults = defaultModel(cliLayer(options), env, connections);
   } catch (error) {
     if (!(error instanceof RangeError || error instanceof AuthError)) throw error;
     await printStyled(io, `chat failed: ${error.message}`, "red");
@@ -801,7 +807,7 @@ export async function chat(
     if (view !== null) {
       const home = env("HOME");
       const cwd = homePath(reachedAs(root, env("PWD")), home, realHome(home));
-      const info = { model: name, login: loginOf(model.provider, env), cwd, focus };
+      const info = { model: name, login: loginOf(model.provider, env, connections), cwd, focus };
       const box = chatBanner(info, out.stderrStream, env);
       await out.stderr.write(`${box}${view.note(sanitize(hint))}`);
       view.model(name);
@@ -852,7 +858,8 @@ export async function chat(
       env,
       home: homeDir(env),
       llmConfig: seeded === null ? cliLayer(options) : { ...seeded },
-      models: deps.models ?? null,
+      // A test's models have their own connections.
+      ...(deps.models ? { models: deps.models } : { connections }),
       scheduler,
       skillsFor,
       consoleFile: consoleFileFor(fresh.path),
@@ -979,6 +986,7 @@ export async function chat(
         {
           flow,
           runId: chatRunId,
+          connections,
           inputs: sessionInputs,
           skills: new Map([[skill.name, skill]]),
           tools,

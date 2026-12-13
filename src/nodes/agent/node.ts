@@ -22,8 +22,8 @@ import {
   resolveInRecord,
 } from "../../expr/expressions.ts";
 import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../../expr/template.ts";
-import { scrubCallCredentials } from "../../llm_clients/connection.ts";
-import { defaultModelAccess, type ModelAccess } from "../../llm_clients/factory.ts";
+import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
+import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
 import { structuredTarget } from "../../llm/structured.ts";
 import { checkSkillName, type Skill, SkillError } from "../../skills/catalog.ts";
@@ -1152,7 +1152,7 @@ export class AgentNode extends Node {
    * Each model call is recorded as a `model_call` step and each tool result as a `tool_result`
    * step (`runAgent`); a later start replays them before calling the model again.
    *
-   * The model is built through `caps.models`, else `defaultModelAccess()`. Every error from the
+   * The model is built through `caps.models`, which the run supplies. Every error from the
    * loop has the credentials the call sent scrubbed before it leaves.
    *
    * @param inputs Delivered inputs, kept separate from local variables.
@@ -1183,7 +1183,9 @@ export class AgentNode extends Node {
     const { signal, localTypes } = caps;
     const rendered = this.renderPrompt(inputs, caps.skills ?? null, { signal, localTypes });
     const config = this.callConfig(inputs);
-    const models = caps.models ?? defaultModelAccess();
+    const { models } = caps;
+    // No default: the environment's logins may not be the run's.
+    if (models === undefined) throw new Error(`agent node ${reprText(this.id)} needs the run's model access`);
     const env = models.env;
     checkStopped(caps);
     const bound = await bindToolGroups(this.memoryPlan(inputs).tools, caps.tools ?? null, caps.steps, {
@@ -1204,7 +1206,7 @@ export class AgentNode extends Node {
       result = await runAgent(ctx);
     } catch (error) {
       // Providers may echo any credential the call sent; the failure record must not carry it.
-      throw scrubCallCredentials(error, config, { env, sent: sentCredentials(ctx) });
+      throw scrubCallCredentials(error, config, { ...connectionsOption(models.connections), env, sent: sentCredentials(ctx) });
     }
     if (!(result instanceof Interrupted)) return result;
     // An interrupted reply has no answer: null, which only an output that allows it takes. No

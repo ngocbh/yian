@@ -414,6 +414,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "connection list",
       summary: "List the saved connections and the ones the environment's keys make, with the defaults marked.",
       positionals: [],
+      hidesExtra: true,
       options: [AUTH_FILE_OPTION, JSON_OPTION],
     },
     load: async () => {
@@ -426,6 +427,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "connection remove",
       summary: "Remove a saved connection, or the whole store.",
       positionals: [{ name: "name", help: "The connection to remove.", optional: true }],
+      hidesExtra: true,
       options: [
         {
           name: "all",
@@ -446,6 +448,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "connection default",
       summary: "Make a saved connection the default, and its provider's.",
       positionals: [{ name: "name", help: "The connection to make the default." }],
+      hidesExtra: true,
       options: [
         { name: "provider-only", type: "boolean", help: "Make it only its provider's default." },
         AUTH_FILE_OPTION,
@@ -839,9 +842,13 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
       await io.stdout.write(groupHelp(first));
       return sub === undefined ? 2 : 0;
     }
-    if (sub.startsWith("-")) return fail(first, `No such option: ${sub}`);
+    // Not what follows a `=`, as a command's options are refused.
+    if (sub.startsWith("-")) return fail(first, `No such option: ${sub.split("=", 1)[0]}`);
     key = `${first} ${sub}`;
-    if (!Object.hasOwn(COMMANDS, key)) return fail(first, `No such command '${sub}'.`);
+    if (!Object.hasOwn(COMMANDS, key)) {
+      // As `hidesExtra` says of these commands, it may be a pasted key.
+      return fail(first, first === "connection" ? "No such command." : `No such command '${sub}'.`);
+    }
     args = subRest;
   }
 

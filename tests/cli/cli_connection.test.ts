@@ -1192,15 +1192,15 @@ describe("auth option checks", () => {
       refused("OpenAI-Project", OPENAI_REFUSED_HEADER_NAMES["openai-project"]!),
     ],
     ["anthropic", { header: ["X G=GW_TOKEN"] }, `Invalid --header: ${rangeMessage(() => validateHeaderName("X G", "anthropic"))}`],
-    ["anthropic", { header: ["X-G=UNSET_TOKEN"] }, "The environment variable given for --header X-G is not set"],
-    ["anthropic", { header: ["X-G=EMPTY_TOKEN"] }, "The environment variable given for --header X-G is not set"],
+    ["anthropic", { header: ["X-G=UNSET_TOKEN"] }, "The environment variable given for --header is not set"],
+    ["anthropic", { header: ["X-G=EMPTY_TOKEN"] }, "The environment variable given for --header is not set"],
     [
       "anthropic",
       { header: ["X-G=BAD_TOKEN"] },
-      `Invalid --header: ${rangeMessage(() => validateHeaderValue("X-G", " private-bad"))}`,
+      "Invalid --header: the value must be non-empty visible ASCII, with spaces or tabs only between characters",
     ],
-    ["anthropic", { header: ["X-G="] }, "--header X-G=VARIABLE needs an environment variable name"],
-    ["anthropic", { header: ["X-G=GW_TOKEN", "x-g=GW_TOKEN"] }, "--header x-g is given more than once (names ignore case)"],
+    ["anthropic", { header: ["X-G="] }, "--header NAME=VARIABLE needs an environment variable name"],
+    ["anthropic", { header: ["X-G=GW_TOKEN", "x-g=GW_TOKEN"] }, "--header gives one name more than once (names ignore case)"],
     ["anthropic", { default: true, header: ["X-G=GW_TOKEN"] }, "--default does not take --header"],
     ["openai", { remove: true, organization: "org-1" }, "--remove does not take --organization"],
     [undefined, { project: "proj-1" }, "Name a provider: yian auth <provider> [options]"],
@@ -1212,7 +1212,7 @@ describe("auth option checks", () => {
     await refuses(
       "anthropic",
       { header: ["X-G=sk_private_typed_value"], model: "m" },
-      "The environment variable given for --header X-G is not set",
+      "The environment variable given for --header is not set",
     );
   });
 
@@ -1220,7 +1220,7 @@ describe("auth option checks", () => {
     await refuses(
       "anthropic",
       { header: ["X-G"], model: "m1" },
-      "--header X-G reads its value from a hidden prompt, which needs a terminal; use --header NAME=VARIABLE to read it from a variable",
+      "--header NAME reads its value from a hidden prompt, which needs a terminal; use --header NAME=VARIABLE to read it from a variable",
       { ANTHROPIC_API_KEY: "private-key" },
     );
   });
@@ -2093,7 +2093,12 @@ describe("auth OpenAI setup", () => {
     ["a cancelled key prompt", [null], CANCELLED],
     ["an empty key", ["  "], "Authentication cancelled; no API key was supplied"],
     ["a cancelled header prompt", ["typed-key", null], CANCELLED],
-    ["an empty header value", ["typed-key", ""], "Authentication cancelled; no value was given for X-G"],
+    [
+      "a header value that can't be sent",
+      ["typed-key", "private\nbad"],
+      "Invalid --header: the value must be non-empty visible ASCII, with spaces or tabs only between characters",
+    ],
+    ["an empty header value", ["typed-key", ""], "Authentication cancelled; no header value was given"],
   ])("%s saves nothing", async (_, answers, message) => {
     const setup = setupAuth();
     const { OPENAI_API_KEY: __, ...env } = setup.env;
@@ -3098,8 +3103,7 @@ describe("auth provider setup", () => {
     fake = fakeTerminal(["private bad "]);
     result = await runAuth(c, "anthropic", { header: ["X-G"], model: "m2" }, { terminal: fake.terminal });
     expect(result.code).toBe(1);
-    expect(result.err).toStartWith("Invalid --header: ");
-    expect(result.err).toContain("X-G");
+    expect(result.err).toStartWith("Invalid --header: the value must be ");
     expect(result.output).not.toContain("private");
     expect(c.store.get("anthropic")?.model).toBe("m1");
   });
@@ -3558,7 +3562,7 @@ describe("connection add", () => {
     expect(result.out).not.toContain("private-");
     expect(terminal.asked).toEqual([{ kind: "text", label: "X-B header value:", secret: true }]);
     expect(c.fake.listingHeaders).toEqual([{ "X-A": "private-a", "X-B": "private-b" }]);
-    expect((await c.add(argv)).err).toContain("--header X-B reads its value from a hidden prompt, which needs a terminal");
+    expect((await c.add(argv)).err).toContain("--header NAME reads its value from a hidden prompt, which needs a terminal");
   });
 
   test.each<[string, string[], string, string | null]>([
@@ -3617,7 +3621,7 @@ describe("connection add", () => {
     ["a project for another provider", ["xai", "--project", "proj-1"], "--organization and --project apply only to openai"],
     ["an unset --api-key-env", ["anthropic", "--api-key-env", PASTED], "The environment variable given for --api-key-env is not set"],
     ["an empty --api-key-env", ["anthropic", "--api-key-env", " "], "--api-key-env needs an environment variable name"],
-    ["an unset header variable", ["anthropic", "--header", `X-A=${PASTED}`], "The environment variable given for --header X-A is not set"],
+    ["an unset header variable", ["anthropic", "--header", `X-A=${PASTED}`], "The environment variable given for --header is not set"],
     ["userinfo in the endpoint", ["anthropic", "--endpoint", `https://user:${PASTED}@gw.example`], `--endpoint ${BASE}`],
     ["a query in the endpoint", ["anthropic", "--endpoint", `https://gw.example/?key=${PASTED}`], `--endpoint ${BASE}`],
     ["a fragment in the endpoint", ["anthropic", "--endpoint", `https://gw.example/#${PASTED}`], `--endpoint ${BASE}`],
@@ -3657,6 +3661,11 @@ describe("connection add", () => {
       ...refused.map((name) => ["openai", `--${name}`, PASTED]),
       ...refused.map((name) => ["openai", `--${name}=${PASTED}`]),
       ["openai", "--header", `X-A=${PASTED}`],
+      ["openai", "--header", PASTED],
+      ["openai", "--header", `${PASTED}=`],
+      ["openai", "--header", `${PASTED}=UNSET`],
+      ["openai", "--header", `${PASTED}=BAD`],
+      ["openai", "--header", `${PASTED}=OPENAI_API_KEY`, "--header", `${PASTED}=OPENAI_API_KEY`],
       ["openai", "--header", `X-A: ${PASTED}`],
       ["openai", "--header", `Bearer ${PASTED}=`],
       ["openai", "--endpoint", `https://${PASTED}@gw.example/v1`],
@@ -3670,7 +3679,7 @@ describe("connection add", () => {
       ["openai", "--key", PASTED, "--model", "m1"],
     ]) {
       for (const also of [[], ["--json"]]) {
-        const c = adding({ OPENAI_API_KEY: "private-key" });
+        const c = adding({ OPENAI_API_KEY: "private-key", BAD: "private\nbad" });
         const { code, out, err } = await c.add([...argv, ...also]);
         expect([argv, code === 1 || code === 2]).toEqual([argv, true]);
         expect(out + err).not.toContain(PASTED);

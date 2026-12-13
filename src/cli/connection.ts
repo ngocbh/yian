@@ -21,6 +21,7 @@ import { join } from "node:path";
 
 import { current } from "../defaults.ts";
 import { compareCodeUnits, reprText, shellQuote } from "../diagnostics.ts";
+import { headerValueProblem } from "../llm/auth.ts";
 import type { EmbeddingModel } from "../llm/embeddings.ts";
 import { ProviderError } from "../llm/errors.ts";
 import { collect } from "../llm/events.ts";
@@ -58,7 +59,6 @@ import {
 import {
   validateHeaderName,
   validateHeaders,
-  validateHeaderValue,
   validateOrganization,
 } from "../llm_clients/connection_settings.ts";
 import {
@@ -322,12 +322,19 @@ function asAuthError<T>(prefix: string, fn: () => T): T {
   }
 }
 
+/** Return a `--header` value that may be sent; the error shows neither it nor the header's name. */
+function checkHeaderValue(value: string): string {
+  const problem = headerValueProblem(value);
+  if (problem !== null) throw new AuthError(`Invalid --header: the ${problem}`);
+  return value;
+}
+
 /**
  * Check each `--header` and read the values given through environment variables.
  *
  * `NAME=VARIABLE` reads the value from that variable; `NAME` alone leaves it to a hidden prompt,
- * which needs a terminal. Messages never contain a value or the variable's name, since a mistyped
- * option may put a value where the variable goes.
+ * which needs a terminal. Messages never contain a value, the header's name or the variable's, since a
+ * mistyped option may put a value in either place.
  *
  * @param specs The `--header` options as given.
  * @param provider The provider the headers go to.
@@ -344,22 +351,22 @@ function headerSources(specs: readonly string[], provider: string, ctx: SetupCon
     const name = split === -1 ? spec : spec.slice(0, split);
     const variable = split === -1 ? null : spec.slice(split + 1);
     asAuthError("Invalid --header: ", () => validateHeaderName(name, provider));
-    if (seen.has(name.toLowerCase())) throw new AuthError(`--header ${name} is given more than once (names ignore case)`);
+    if (seen.has(name.toLowerCase())) throw new AuthError("--header gives one name more than once (names ignore case)");
     seen.add(name.toLowerCase());
     if (variable === null) {
       if (ctx.terminal === null) {
         throw new AuthError(
-          `--header ${name} reads its value from a hidden prompt, which needs a terminal; ` +
+          "--header NAME reads its value from a hidden prompt, which needs a terminal; " +
             "use --header NAME=VARIABLE to read it from a variable",
         );
       }
       sources.set(name, null);
       continue;
     }
-    if (!variable) throw new AuthError(`--header ${name}=VARIABLE needs an environment variable name`);
+    if (!variable) throw new AuthError("--header NAME=VARIABLE needs an environment variable name");
     const value = ctx.io.env(variable);
-    if (!value) throw new AuthError(`The environment variable given for --header ${name} is not set`);
-    sources.set(name, asAuthError("Invalid --header: ", () => validateHeaderValue(name, value)));
+    if (!value) throw new AuthError("The environment variable given for --header is not set");
+    sources.set(name, checkHeaderValue(value));
   }
   return sources;
 }
@@ -384,7 +391,8 @@ async function headers(
       // headerSources refused a bare header without a terminal.
       value = await ctx.terminal!.askText(`${name} header value:`, { secret: true, signal: ctx.signal });
       if (value === null) throw new AuthError(CANCELLED);
-      if (!value) throw new AuthError(`Authentication cancelled; no value was given for ${name}`);
+      if (!value) throw new AuthError("Authentication cancelled; no header value was given");
+      checkHeaderValue(value);
     }
     values[name] = value;
   }

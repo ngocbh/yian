@@ -562,6 +562,26 @@ describe("main", () => {
     }
   });
 
+  test("yian connection never shows what it refuses, which may be a pasted key", async () => {
+    const key = "sk-Pasted-SECRET";
+    const extra = "Got an unexpected extra argument; a key is never read from the command line";
+    for (const [argv, message] of [
+      [[key], "No such command."],
+      [[`--api-key=${key}`], "No such option: --api-key"],
+      [["add", "work", key], extra],
+      [["list", key], extra],
+      [["remove", "work", key], extra],
+      [["default", "work", key], extra],
+      [["default", "work", `--api-key=${key}`], "No such option: --api-key"],
+    ] as const) {
+      const { io, stdout, stderr } = testIo();
+      expect(await main(["connection", ...argv], io)).toBe(2);
+      expect(stdout()).toBe("");
+      expect(stderr()).toContain(`Error: ${message}\n`);
+      expect(stderr()).not.toContain(key);
+    }
+  });
+
   test("an unknown command or option shows its control characters on a terminal", async () => {
     for (const [argv, message] of [
       [["n\x1b]0;T\x07ope"], "No such command 'n^[]0;T^Gope'."],

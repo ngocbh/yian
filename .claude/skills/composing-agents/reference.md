@@ -231,8 +231,9 @@ Any other wider return (`str` over `!Mode a`) is a load error, tagged or not.
 
 [Models and providers](https://yian.readthedocs.io/models/). Each agent field takes the first
 value set: the agent's `llm_config:`, then each enclosing flow's outward, then
-`--provider`/`--model` (or the host's), then `YIAN_DEFAULT_PROVIDER` or the saved default
-login. `inherit: false` on an agent skips the flow and CLI layers.
+`--provider`/`--model` (or the host's), then the default connection's. `connection:` names the saved
+login or key variable (`env:OPENAI_API_KEY`) to use, and gives its provider and model; a shared flow
+leaves it out. `inherit: false` on an agent skips the flow and CLI layers.
 
 ```yaml
 llm_config:

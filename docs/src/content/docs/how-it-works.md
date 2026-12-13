@@ -168,12 +168,12 @@ The log is append-only:
 Every line has the same envelope. This is the record that stores `greet`'s value:
 
 ```json
-{"at":"2026-10-27T08:43:00.746Z","kind":"pool_commit","payload":{"key":"greet","kind":"str","node_id":"greet","value":"hi Ada"},"run_id":"281f84a4cdb54f26a59aaa23c0f1b593","schema":45,"seq":9}
+{"at":"2026-10-27T08:43:00.746Z","kind":"pool_commit","payload":{"key":"greet","kind":"str","node_id":"greet","value":"hi Ada"},"run_id":"281f84a4cdb54f26a59aaa23c0f1b593","schema":46,"seq":9}
 ```
 
 | Field | Meaning |
 |---|---|
-| `schema` | The log format version. This yian reads and writes only schema 45 |
+| `schema` | The log format version. This yian reads and writes only schema 46 |
 | `run_id` | The run's id; the same on every line |
 | `seq` | The record's place in the log, from 0 with no gaps |
 | `at` | When the record was written (UTC). Use `seq` for order, since clocks can move |
@@ -212,8 +212,9 @@ The `run_started` record holds everything the run needs to be rebuilt later:
 A [memory](/memory/) input's value, in START's inputs, holds the memory's identity, settings,
 tools, version and recall, never its location.
 
-Steps inside a node are records too. An agent writes a `node_step` for each model reply and each
-tool result, as it goes. A tool that retries writes one for each failed attempt and one as the next
+Steps inside a node are records too. An agent writes a `node_step` for the
+[connection](/models/#connections) it uses as it starts, then for each model reply and each tool result,
+as it goes. A tool that retries writes one for each failed attempt and one as the next
 attempt starts. A call that moves to the [background](/agents/#background-calls) writes its yield,
 a tool result with a `background` field, and its end comes back later as a send to the agent's
 inbox whose `pool_commit` holds the call's `background` too.
@@ -289,8 +290,8 @@ A resume does this:
 |---|---|---|
 | `succeeded`, `failed`, `cancelled` | The run ended | Returns the recorded result and writes nothing |
 | `waiting` | Every unfinished node is waiting | Wakes the nodes whose answer or deadline has arrived; if none has, no background call is left to reconcile and `--num-workers` is unchanged, writes nothing and returns `waiting` |
-| `stopped` | The host stopped the run (`run_stopped`) | Runs the stopped nodes again |
-| `crashed` | The process ended without a stop, or a [host fault](/reference/#host-faults) such as a missing login cut the run | Runs the unfinished nodes again, each counted as a crashed attempt |
+| `stopped` | The host stopped the run, or an agent's connection was missing or another one (`run_stopped`) | Runs the stopped nodes again |
+| `crashed` | The process ended without a stop, or any other [host fault](/reference/#host-faults), such as an unreadable login file, cut the run | Runs the unfinished nodes again, each counted as a crashed attempt |
 | `unstarted` | The process ended before the run's inputs were recorded | Refuses; delete the log and start the run again |
 | `running` | Another process holds the lock | Refuses |
 
@@ -308,7 +309,7 @@ You give these again, since the log doesn't hold them:
 
 | Give again | Why |
 |---|---|
-| API keys, in the environment, and saved logins | The log records which login an agent uses, never a key, its header values or your login file's contents |
+| API keys, in the environment, and saved logins | The log records which connection an agent uses, never a key, its header values or your login file's contents |
 | The same MCP servers and skills | Agents' tools and skills must match the recorded descriptions, and tools their recorded `resumable` flags. A server yian opens on first use isn't checked: an agent keeps the tools it was offered, and a new agent start reuses the run's listing of the server, unless its `version` or `tools` filter changed. You may also leave such a server out, pass it again at a later resume, or move it into a tool set ([what each case does](/embedding/#leave-a-server-out)), but not give its key to a tool of your own. Nor is an array in a tool set: an agent keeps its offer, but never runs a tool that changed since. A tool set an agent grants must be passed again, though it may be empty |
 | The same tool modules, at the same paths | A resume imports each module again; agents' module tools must match the recorded ones, and a module granted whole must export the same tools |
 | The same `YIAN_*` settings | A resume refuses settings that differ from the recorded ones |

@@ -152,11 +152,11 @@ matches the run's flow id.
 - A finished run prints its recorded result again and runs nothing.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
-- Before it appends anything, the resume checks each provider key or saved login the run
-  recorded. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
-  to, a login that was removed or now has another account or endpoint, or a key that came from a host
-  stops the resume with exit 1 and leaves the log as it was. So does a login from another auth file: resume with the `YIAN_AUTH_FILE`
-  the run started with.
+- Before it appends anything, the resume checks the [connection](/models/#connections) of each agent that
+  had started. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
+  to, or a login that was removed or now has another account or endpoint stops the resume with exit 1 and
+  leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
+  with.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.
@@ -713,7 +713,8 @@ Saved connection work: openai, api_key, model gpt-5.5, endpoint https://api.open
 Default connection: work
 ```
 
-A name is 1 to 32 lowercase letters, digits and hyphens. A provider's name needs no `--provider`:
+A name is 1 to 32 lowercase letters, digits and hyphens, and one that looks like an API key, or holds
+the key it is saved with, is refused, as run logs show names. A provider's name needs no `--provider`:
 `yian connection add anthropic`. Off a terminal, give every value the command would ask for.
 
 | Flag | Value | What it does |
@@ -765,14 +766,14 @@ minute. A second Ctrl-C doesn't end it sooner. `check` takes `--auth-file` and `
 ### The default connection
 
 The first connection you add is the default, and each provider's first is that provider's default.
-A run that names a provider uses its default, and a run that names none uses the default.
+An agent that names a provider uses its default, and one that names neither a
+[connection](/models/#connections) nor a provider uses the default.
 
 `yian connection default NAME` makes `NAME` both. With `--provider-only` it becomes its provider's
-default alone. If that leaves the default connection another of the same provider, a run that names
-no provider fails until one connection is both.
+default alone.
 
 `add`, `default`, `rename` and `remove` each say which connection runs use now. They count your environment:
-`YIAN_DEFAULT_PROVIDER` and `YIAN_DEFAULT_CONNECTION` override the saved default.
+`YIAN_DEFAULT_CONNECTION` overrides the saved default.
 
 ### List, rename and remove
 

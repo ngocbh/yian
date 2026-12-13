@@ -72,9 +72,9 @@ Useful commands:
 | `yian connection default ollama` | Makes a saved login the default |
 | `yian connection remove ollama` | Deletes a saved login |
 
-You can also skip the saved login and set the provider and model for one run with
-`--provider` and `--model`, or in your shell with `YIAN_DEFAULT_PROVIDER` and
-`YIAN_DEFAULT_MODEL`. A flow can name its own model too.
+You can also set the provider and model for one run with `--provider` and `--model`, or use a key
+in your shell: set `YIAN_DEFAULT_CONNECTION` to its variable, such as `env:OPENAI_API_KEY`, and
+`YIAN_DEFAULT_MODEL`. A flow can name its own connection and model too.
 [Models and providers](/models/) covers all of these, including which one wins, ChatGPT
 subscription logins, Azure, local models and custom endpoints.
 

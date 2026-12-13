@@ -577,14 +577,16 @@ export class LogOwner {
    * is exact. A label the run, a claim or a signer already holds, one that reads as another call's
    * or a signer's, or one `labels` refuse for `tool` (`toolLabelRefusal`) falls back to
    * `<tool> <k>`, or to `<stem> <k>` when `labels` refuse the name itself, `stem` being the tool's
-   * own label, which the run checked at its start; `k` is the first number above the run's labels
+   * own label, which the run checked at its start, or the agent at its own for a tool of a tool
+   * set's array; `k` is the first number above the run's labels
    * of it that none of these refuse.
    * So does a call whose hook `failed`, which says why it named no label. A fallback warns once, in
    * the caller's context. The claim takes this owner's lease (`owner()`), and holds until
    * `committed()` or `drop()`; a dropped number is free again, and a drop that leaves nothing live
    * gives the lease back.
    *
-   * @throws RangeError when `labels` refuse `stem` too, which a run's start rules out.
+   * @throws RangeError when `labels` refuse `stem` too, which that check rules out unless the host
+   *   changed them since the agent started.
    */
   claimLabel(
     label: string,

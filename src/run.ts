@@ -137,6 +137,7 @@ import {
 } from "./nodes/agent/messages.ts";
 import { callEnd } from "./nodes/agent/background.ts";
 import { readRunFile, writeRunFile } from "./nodes/agent/context.ts";
+import { type BoundGroups, offeredGrants, offeredGroups, withBoundGroups } from "./nodes/agent/servers.ts";
 import { staticPathOf } from "./nodes/ids.ts";
 import { type CompleteResult, type LocalToolSpec, type Node, type NodeBackground, NodeKind, type RebuildCaps } from "./nodes/base.ts";
 import { applyDefaults, BindingError, checkInputNames, coerceInputs, copyValue } from "./nodes/binding.ts";
@@ -835,25 +836,29 @@ function sendCancelNotes(key: string, state: RunState, seq: number, append: (op:
 
 /**
  * Return how the open background call `call` of the run in `state`, which no live owner runs, is
- * picked up with the segment's `tools`. It re-attaches when its tool, as its agent is granted it
- * (`backgroundGrants`), is resumable and declares `background:`, its recorded arguments (yian's
- * `wait` left out) pass the tool's checks, and the host's gate, asked again (`attempt` one more, no
- * scopes), lets it run; the call then runs again under its handle with `moved` aborted, timed from
- * its first start. A gate that refuses it, or arguments that fail, refuse it; a gate that holds it,
- * or a tool that can't resume, leave it lost. A gate that throws or gives no decision refuses it,
- * with a warning.
+ * picked up with the segment's `tools`. It re-attaches when its tool, as its agent is granted it and
+ * was offered it (`backgroundGrants`), is resumable and declares `background:`, its recorded
+ * arguments (yian's `wait` left out) pass the tool's checks, and the host's gate, asked again
+ * (`attempt` one more, no scopes), lets it run; the call then runs again under its handle with
+ * `moved` aborted, timed from its first start. A gate that refuses it, arguments that fail, or a
+ * tool set's array that no longer holds the tool it was offered refuse it; a gate that holds it, or
+ * a tool that can't resume, leave it lost. A gate that throws or gives no decision refuses it, with
+ * a warning.
  */
 async function pickUp(state: RunState, call: BackgroundCall, owner: LogOwner, runTools: ToolSet, signal: AbortSignal | null): Promise<PickUp> {
   const lost = { lost: true, held: false } as const;
-  const args = state.reattach.get(call.handle);
+  const kept = state.reattach.get(call.handle);
   const node = staticNodes(state.flow).find(([path]) => path === staticPathOf(call.node))?.[1];
-  if (args === undefined || node === undefined || !node.allowsBackgroundTools()) return lost;
-  const { tools, granted: all } = backgroundGrants(node, runTools);
+  if (kept === undefined || node === undefined || !node.allowsBackgroundTools()) return lost;
+  const { args, offer } = kept;
+  const bound = offer === null ? null : offeredGroups(offer, runTools, state.runDefaults);
+  const { tools, granted: all } = backgroundGrants(node, runTools, bound);
   const granted = all.find((each) => each.visible === call.tool);
   if (granted === undefined) return lost;
   const { ref, tool } = granted;
   const shown = recordedBackground(tool, state.runDefaults);
   if (!tool.resumable || shown === null) return lost;
+  if (tools.unavailable(ref) !== null) return { refused: `tool ${reprText(call.tool)} isn't available now` };
   const read = readWait(args, shown);
   if ("error" in read) return { refused: read.error };
   // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
@@ -1490,11 +1495,14 @@ function checkBackgroundLabels(flow: CompiledFlow, tools: ToolSet, labels: Backg
 /**
  * Return the tools `node`'s model is granted that declare `background:`, each by the name the model
  * sees, with the ref it resolves by, and the tool set they resolve in: the node's tool modules'
- * stand-ins first, then the run's `tools`, as its live loop resolves them.
+ * stand-ins and the groups `bound` for an invocation first, then the run's `tools`, as its live loop
+ * resolves them. Without `bound`, the groups the run resolves at each agent start are left out.
  */
-function backgroundGrants(node: Node, tools: ToolSet): { tools: ToolSet; granted: { visible: string; ref: ToolRef; tool: FunctionTool }[] } {
-  const own = tools.withNodeScope(moduleScope(node.toolModules(), tools));
-  const granted = expandGrants([...hostGrants(node, tools), ...node.moduleGrants()], own.scopes()).map(({ visible, group, tool: name }) => {
+function backgroundGrants(node: Node, tools: ToolSet, bound: BoundGroups | null = null): { tools: ToolSet; granted: { visible: string; ref: ToolRef; tool: FunctionTool }[] } {
+  const modules = moduleScope(node.toolModules(), tools);
+  const own = tools.withNodeScope(bound === null ? modules : withBoundGroups(modules, bound));
+  const grants = bound === null ? hostGrants(node, tools) : offeredGrants(node.grantedTools(), bound);
+  const granted = expandGrants([...grants, ...node.moduleGrants()], own.scopes()).map(({ visible, group, tool: name }) => {
     const ref = { group, name };
     return { visible, ref, tool: own.resolve([ref])[0]! };
   });

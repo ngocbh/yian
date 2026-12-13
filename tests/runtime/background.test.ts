@@ -661,9 +661,9 @@ test("the run's copy of a moved call keeps the model's arguments for a restart w
   const args = { target: "a", wait: 0n };
   const { log, state } = runningAgent("chat", { args });
   commitPrepared(log, state, prepareNodeStep(state, "chat", yieldStep()));
-  expect(state.reattach.get(H)).toEqual(args);
+  expect(state.reattach.get(H)).toEqual({ args, offer: null });
   const records = readRunLog(log.path);
-  expect(replayRecords(new RunState(state.flow), records, { growBuilder: buildGrow }).reattach.get(H)).toEqual(args);
+  expect(replayRecords(new RunState(state.flow), records, { growBuilder: buildGrow }).reattach.get(H)).toEqual({ args, offer: null });
   // The run's calls and the scan's agree, and the scan stores none of it.
   const scan = emptyRunScan();
   for (const envelope of records) foldRunScan(scan, envelope);

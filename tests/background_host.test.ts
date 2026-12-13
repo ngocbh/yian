@@ -53,9 +53,10 @@ import {
 import { commitPrepared, DeliveryRefused, type PreparedTransition } from "../src/runtime/state.ts";
 import { type BackgroundClaim, pending, type ToolContext } from "../src/tools/context.ts";
 import { ReportedToolError } from "../src/tools/errors.ts";
-import { tool } from "../src/tools/function_tools.ts";
+import { type FunctionTool, tool } from "../src/tools/function_tools.ts";
 import type { GatedCall } from "../src/tools/gate.ts";
-import type { ToolEntry } from "../src/tools/registry.ts";
+import { mcpServer } from "../src/tools/mcp.ts";
+import { type ToolEntry, toolGroups } from "../src/tools/registry.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
 import {
   type BackgroundCancelled,
@@ -2100,6 +2101,86 @@ test("a re-attach the gate refuses fails loudly; one it holds gets a lost note; 
     [H1, "refused", "failed", true],
     [H2, "held", "lost", true],
   ]);
+});
+
+/** A tool set whose member `notes` is the array of `tools`. */
+const inNotes = (...tools: FunctionTool[]) => toolGroups({ notes: tools });
+
+/** A resumable `build` as a set's array holds it; `properties` sets its parameters apart from another's. */
+const memberTool = (properties: Readonly<Record<string, JsonObject>> = {}, resumable = true) => slowTool({ wait: 0 }, properties, { resumable });
+
+/**
+ * A chat granted the tool sets `mcp` and `other` whose call `c1` of `first`, the tool of `mcp`'s array
+ * `notes`, moved at once and still runs, while the run waits for a message; it goes on for `times` turns.
+ */
+async function movedMember(first: ReturnType<typeof memberTool>, ...replies: ScriptedReply[]) {
+  const model = new ScriptedModel([callReply(["notes_build", {}, "c1"]), textReply("started"), ...replies], CONFIG);
+  const tools = { mcp: inNotes(first.tool), other: toolGroups({}) };
+  const { log, env, drive } = await chat(chatLoop({ tools: ["mcp", "other"], times: 4 }), { tools, models: serving(model), beforeToolCall: () => undefined }, "go");
+  return { log, env, drive, H: handleOf(log, "c1") };
+}
+
+test("a loose call of a tool in a set's array re-attaches while the next call passes it at the same place, and the gate sees its key", async () => {
+  const { log, drive, H } = await movedMember(memberTool());
+  await disposeBackground(log);
+  const asked: GatedCall[] = [];
+  const again = memberTool();
+  await advance({ ...drive, tools: { mcp: inNotes(again.tool), other: toolGroups({}) }, beforeToolCall: (call) => void asked.push(call) });
+  expect(asked.map(({ callId, tool, source, attempt }) => [callId, tool, source, attempt])).toEqual([
+    [H, "notes_build", { kind: "host", group: "notes", tool: "build" }, 2],
+  ]);
+  expect([callOf(log, H)!.state, again.calls.map(({ ctx }) => [ctx.callId, ctx.attempt])]).toEqual(["open", [[H, 2]]]);
+  again.finish("done");
+  await until(() => settled(log, H));
+  expect(sendsOf(log).at(-1)).toMatchObject({ key: `background:${H}:end`, value: { author: "notes_build 1" }, background: { handle: H, outcome: "done" } });
+});
+
+test("a loose call of the run's own tool re-attaches beside one of an array that is gone", async () => {
+  const model = new ScriptedModel([callReply(["build", {}, "c1"], ["notes_build", {}, "c2"]), textReply("started"), textReply("heard")], CONFIG);
+  const tools = { build: memberTool().tool, mcp: inNotes(memberTool().tool) };
+  const { log, drive } = await chat(chatLoop({ tools: ["build", "mcp"] }), { tools, models: serving(model) }, "go");
+  await disposeBackground(log);
+  const again = memberTool();
+  await advance({ ...drive, tools: { build: again.tool, mcp: toolGroups({}) } });
+  const [own, gone] = [handleOf(log, "c1"), handleOf(log, "c2")];
+  expect(again.calls.map(({ ctx }) => ctx.callId)).toEqual([own]);
+  expect([callOf(log, own), callOf(log, gone)]).toMatchObject([{ state: "open", attempt: 2 }, { outcome: "failed" }]);
+});
+
+const REMOVED: [what: string, pass: (tool: FunctionTool) => Record<string, ToolEntry>][] = [
+  ["removed", () => ({ mcp: toolGroups({}), other: toolGroups({}) })],
+  ["moved to another set", (same) => ({ mcp: toolGroups({}), other: inNotes(same) })],
+  ["passed changed", () => ({ mcp: inNotes(memberTool({ target: { type: "string" } }).tool), other: toolGroups({}) })],
+  ["named by a top-level entry", (same) => ({ notes: [same], mcp: inNotes(same), other: toolGroups({}) })],
+  ["passed as a server", () => ({ mcp: toolGroups({ notes: mcpServer({ command: "/never/started" }) }), other: toolGroups({}) })],
+];
+test.each(REMOVED)("a loose call of a tool in a set's array that is %s is refused, the gate not asked; one that can't resume is lost", async (_what, pass) => {
+  for (const resumable of [true, false]) {
+    const { log, drive, H } = await movedMember(memberTool({}, resumable), textReply("heard"));
+    await disposeBackground(log);
+    const asked: string[] = [];
+    const again = memberTool({}, resumable);
+    await advance({ ...drive, tools: pass(again.tool), beforeToolCall: ({ tool }) => void asked.push(tool) });
+    expect([asked, again.calls]).toEqual([[], []]);
+    expect(callOf(log, H)).toMatchObject({ outcome: resumable ? "failed" : "lost", delivered: "note" });
+    const said = JSON.stringify(sendsOf(log).at(-1)!.value);
+    expect(said.includes("The host refused to resume it after a restart: tool 'notes_build' isn't available now.")).toBe(resumable);
+  }
+});
+
+test("a loose call re-attaches by the listing its agent was offered, after its array changed and the run went on", async () => {
+  const [old, changed] = [memberTool(), memberTool({ target: { type: "string" } })];
+  const { log, env, drive, H } = await movedMember(old, callReply(["notes_build", {}, "c2"]), textReply("started"), textReply("heard"));
+  // The next turn's agent is offered the changed array, while the first call runs on.
+  await send(log, "m", userText("again"), { env });
+  await advance({ ...drive, tools: { mcp: inNotes(changed.tool), other: toolGroups({}) } });
+  const H2 = handleOf(log, "c2");
+  expect([old.calls.length, changed.calls.length, callOf(log, H)!.state, callOf(log, H2)!.state]).toEqual([1, 1, "open", "open"]);
+  await disposeBackground(log);
+  const again = memberTool();
+  await advance({ ...drive, tools: { mcp: inNotes(again.tool), other: toolGroups({}) } });
+  expect(again.calls.map(({ ctx }) => ctx.callId)).toEqual([H]);
+  expect([callOf(log, H), callOf(log, H2)]).toMatchObject([{ state: "open", attempt: 2 }, { outcome: "failed", delivered: "note" }]);
 });
 
 test("reconcile sends a dead owner's owed note unless a hold stands here; the hold's release sends it", async () => {

@@ -382,6 +382,10 @@ test("the driver needs connections or models, and refuses both", () => {
   expect(() => new ChildFlows({ ...options, connections: false, models })).toThrow(
     "models and connections can't be given together",
   );
+  for (const none of [null, undefined]) {
+    const connections = none as undefined;
+    expect(() => new ChildFlows({ ...options, models, connections })).toThrow("connections must be a store's path");
+  }
   for (const given of [{ models }, { connections: false }, { connections: join(root, "auth.json") }] as const) {
     expect(new ChildFlows({ ...options, ...given })).toBeInstanceOf(ChildFlows);
   }

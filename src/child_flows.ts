@@ -305,7 +305,10 @@ export interface MemoryHooks {
 /** What a `ChildFlows` needs from its host. */
 export type ChildFlowsOptions = ChildFlowsSettings & ChildFlowsModels;
 
-/** The connections the children's models use: one of the two, never both. */
+/**
+ * The connections the children's models use: one of the two, never both. Leave the other out:
+ * `connections: undefined` is refused, and doesn't compile under `exactOptionalPropertyTypes`.
+ */
 export type ChildFlowsModels =
   | {
       /**
@@ -315,12 +318,12 @@ export type ChildFlowsModels =
        * `env` names, pass `new ConnectionStore(null, { env })`.
        */
       connections: Connections;
-      models?: undefined;
+      models?: never;
     }
   | {
       /** For tests: the model builder AGENT nodes use, which has its own connections. */
       models: ModelAccess;
-      connections?: undefined;
+      connections?: never;
     };
 
 /** What a `ChildFlows` needs beside its connections. */

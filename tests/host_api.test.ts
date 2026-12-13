@@ -1605,16 +1605,17 @@ output: \${b.output}
     const before = readFileSync(waiting);
     const models = serving(new ScriptedModel([]));
     const log = freshLog();
+    const both =
+      "models and connections can't be given together: a model access has its own (defaultModelAccess(env, { connections }))";
     for (const connections of [ownPath(), new ConnectionStore(ownPath()), false, ...NONE] as const) {
+      // `null` and `undefined` are no connections beside `models` either.
+      const [Class, message] = connections == null ? [TypeError, REFUSED] : [RangeError, both];
       for (const refused of [
         runFlow(chatFlow(), {}, { log, env, models, connections }),
         advance({ log: waiting, flow, env, models, connections }),
       ]) {
         const error = (await rejected(refused)) as Error;
-        expect([error instanceof RangeError, error.message]).toEqual([
-          true,
-          "models and connections can't be given together: a model access has its own (defaultModelAccess(env, { connections }))",
-        ]);
+        expect([error instanceof Class, error.message]).toEqual([true, expect.stringContaining(message)]);
       }
     }
     expect(existsSync(log)).toBe(false);

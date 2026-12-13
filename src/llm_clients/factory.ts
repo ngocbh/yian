@@ -841,18 +841,19 @@ export function defaultModelAccess(
  * Return the saved connections a host's options give (`connectionStore`): taken once, so a later
  * change of directory can't move a relative path to another store.
  *
- * Throws `RangeError` when they give `models` too, whose connections would be another choice, and
- * `TypeError` for connections `connectionStore` refuses.
+ * Throws `TypeError` for connections `connectionStore` refuses, and `RangeError` when the options
+ * give `models` too, whose connections would be another choice.
  */
 export function givenConnections(
   options: { readonly connections?: Connections; readonly models?: ModelAccess | null },
   env: Env,
 ): ConnectionStore | false | undefined {
-  if ("connections" in options && (options.models ?? null) !== null) {
+  const store = connectionStore(options, env);
+  if (store !== undefined && (options.models ?? null) !== null) {
     throw new YianRangeError(
       "models and connections can't be given together: a model access has its own " +
         "(defaultModelAccess(env, { connections }))",
     );
   }
-  return connectionStore(options, env);
+  return store;
 }

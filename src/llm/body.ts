@@ -176,17 +176,17 @@ export function oneLineJson(text: string): string {
 /** The tag name of the wrapper that carries a user message's author. */
 export const AUTHOR_TAG = "authored_message";
 
-// Any run of whitespace, backslashes, slashes, format characters and other default-ignorable
-// characters (zero-width, bidi controls, variation selectors, Hangul fillers) may sit between
-// `<` and the name, because `<\/authored_message>` (the JSON escaped-slash form a tool may return
-// as text) and an invisible character after `<` read as the tag. So may a JSON escape (`\n`,
-// `\u0001`), since JSON text, such as an object a tool returned or an action's arguments, writes
-// a line break or control character that way. A `<` is escaped too when the rest of its text is
-// such a run and the start of the name or of a `\u` escape, because adapters join parts and
-// Anthropic merges consecutive user and tool messages, so the next part or message can finish
-// the tag. Global regexes are stateful under `.test()`, so a change is detected by comparing the
+// Any run of whitespace, backslashes, slashes, control and format characters and other
+// default-ignorable characters (zero-width, bidi controls, variation selectors, Hangul fillers) may
+// sit between `<` and the name, because `<\/authored_message>` (the JSON escaped-slash form a tool
+// may return as text) and an invisible character after `<` read as the tag. So may a JSON escape
+// (`\n`, `\u0001`), since JSON text, such as an object a tool returned or an action's arguments,
+// writes a line break or control character that way. A `<` is escaped too when the rest of its text
+// is such a run and the start of the name or of a `\u` escape, because adapters join parts and
+// Anthropic merges consecutive user and tool messages, so the next part or message can finish the
+// tag. Global regexes are stateful under `.test()`, so a change is detected by comparing the
 // replaced string with the original.
-const FILLER = String.raw`(?:\\[bfnrt]|\\u[0-9a-f]{4}|[\s\\\/\p{Cf}\p{Default_Ignorable_Code_Point}])`;
+const FILLER = String.raw`(?:\\[bfnrt]|\\u[0-9a-f]{4}|[\s\\\/\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}])`;
 const NAME_STARTS = Array.from({ length: AUTHOR_TAG.length }, (_, i) => AUTHOR_TAG.slice(0, AUTHOR_TAG.length - 1 - i));
 const ESCAPE_START = String.raw`\\u[0-9a-f]{0,3}`;
 const TAG_OPENING = new RegExp(`<(?=${FILLER}*(?:${AUTHOR_TAG}|(?:${ESCAPE_START}|${NAME_STARTS.join("|")})$))`, "giu");
@@ -199,15 +199,17 @@ export function escapeAuthorTags(text: string): string {
   return text.replace(TAG_OPENING, "&lt;");
 }
 
-/** Return `value` escaped for an XML attribute: `&`, `<`, `>`, `"` and line breaks. */
+/**
+ * Return `value` escaped for an XML attribute: `&`, `<`, `>`, `"` and line breaks, U+0085, U+2028 and
+ * U+2029 included.
+ */
 function attr(value: string): string {
   return value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
-    .replaceAll("\n", "&#10;")
-    .replaceAll("\r", "&#13;");
+    .replace(/[\n\r\u0085\u2028\u2029]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 /** Return the wrapper's opening tag naming `author`. */

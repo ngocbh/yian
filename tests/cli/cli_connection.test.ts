@@ -885,8 +885,11 @@ describe("models --connection", () => {
 
   test("lists a subscription's models in its order, one per line or as one document", async () => {
     await subscribed();
-    const fake = fakeServices(async () => ["gpt-b", "gpt-a"]);
+    const signals = new EventEmitter();
+    const fake = { ...fakeServices(async () => ["gpt-b", "gpt-a"]), signals };
     expect(await list("work", fake)).toEqual({ code: 0, out: "gpt-b\ngpt-a\n", err: "" });
+    // Its listeners, which take every signal, go with it.
+    expect(signals.eventNames()).toEqual([]);
     expect(fake.calls).toEqual(["list old-access"]);
     const { code, out } = await list("work", fake, { json: true });
     expect([code, JSON.parse(out)]).toEqual([0, { format: "yian.cli.v1", models: ["gpt-b", "gpt-a"] }]);
@@ -4824,6 +4827,18 @@ describe("a command a message offers works as printed, and puts right what the m
     ]);
   });
 
+  test("a name that a file doesn't hold, its path quoted", async () => {
+    const { call, follow } = offering();
+    mkdirSync(join(tmp, "my logins"), { mode: 0o700 });
+    const at = ["--auth-file", join(tmp, "my logins", "auth.json")];
+    expect((await call("add", "home", "--provider", "anthropic", "--model", "m1", ...at)).code).toBe(0);
+    for (const words of [["check", "gone"], ["default", "gone"], ["rename", "gone", "new"]]) {
+      const { err } = await call(...words, ...at);
+      expect(offeredIn(err)).toEqual([["connection", "list", ...at]]);
+      await follow(err);
+    }
+  });
+
   test("another key under the same name, and an empty store", async () => {
     const { vars, store, call, follow } = offering();
     const add = ["add", "work", "--provider", "anthropic", "--model", "m1"];
@@ -5197,6 +5212,21 @@ describe("loginModels", () => {
     expect(keys).toHaveLength(2);
     expect(keys).toContainEqual(["anthropic", "private-key"]);
     expect(keys).toContainEqual(["ollama", null]);
+  });
+
+  test("an openai key offers its text models, and each listing gets the timeout", async () => {
+    const setup = setupAuth();
+    await seedLogin(setup.path, { provider: "openai", key: "private-key", model: "gpt-test" });
+    await seedLogin(setup.path, { provider: "xai", key: "private-x", model: "grok" });
+    const timeouts: unknown[] = [];
+    const listing = async (provider: unknown, options: ListModelsOptions = {}) => {
+      timeouts.push(options.timeout);
+      return provider === "openai" ? ["gpt-image-1", "gpt-other", "text-embedding-3-small"] : ["grok-image"];
+    };
+    const { io } = fakeIo({ env: setup.env });
+    const result = await loginModels(io, { ...setup.deps, listModels: listing }, 3);
+    expect(result.models.map((each) => each.model)).toEqual(["gpt-test", "gpt-other", "grok", "grok-image"]);
+    expect(timeouts).toEqual([3, 3]);
   });
 
   test("each key is listed only at its own endpoint, whatever the environment says", async () => {

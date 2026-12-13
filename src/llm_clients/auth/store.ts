@@ -21,7 +21,7 @@ import {
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
-import { stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
+import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS } from "../config.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
@@ -791,25 +791,25 @@ function sameConnection(
 }
 
 /**
- * Whether `a` and `b` send the same way: the same provider, method, endpoint (`sameEndpoint`),
+ * Whether `a` and `b` send the same way: the same provider, method, endpoint (`calledEndpoint`),
  * organization, project and header names. Their names, ids and models may differ.
  */
 function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
   const fields = ["provider", "method", "organization", "project"] as const;
   return (
     fields.every((key) => a[key] === b[key]) &&
-    sameEndpoint(a.endpoint, b.endpoint) &&
+    calledEndpoint(a) === calledEndpoint(b) &&
     a.headerNames.join("\n") === b.headerNames.join("\n")
   );
 }
 
 /**
- * Whether calls to `a` and `b` go to the same place, however each is written: the case of the scheme
- * and host, the scheme's own port and slashes at the end don't count.
+ * Return where calls to a connection go, the same however its endpoint is written: the case of the scheme
+ * and host, the scheme's own port, slashes at the end and Azure's OpenAI suffix don't count.
  */
-function sameEndpoint(a: string, b: string): boolean {
-  const called = (endpoint: string) => stripTrailingSlashes(URL.canParse(endpoint) ? new URL(endpoint).href : endpoint);
-  return called(a) === called(b);
+function calledEndpoint({ provider, endpoint }: SavedConnection): string {
+  const url = URL.canParse(endpoint) ? new URL(endpoint).href : endpoint;
+  return provider === "azure" ? azureResourceEndpoint(url) : stripTrailingSlashes(url);
 }
 
 /**

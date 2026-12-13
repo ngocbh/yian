@@ -908,6 +908,22 @@ describe("ConnectionStore", () => {
     });
   }
 
+  // Calls to Azure drop these suffixes (`azureResourceEndpoint`); another provider's path is what it says.
+  test.each(["/openai/v1", "/openai/v1/", "/openai", ":443/openai/v1"])(
+    "an azure endpoint written with %s keeps the id; another provider's mints one",
+    async (suffix) => {
+      const store = new ConnectionStore(file);
+      const azure = { provider: "azure", credentials: key("sk-1"), model: "d", endpoint: "https://r.openai.azure.com" };
+      const { connection } = await store.add("box", azure);
+      const again = await store.add("box", { ...azure, endpoint: `https://r.openai.azure.com${suffix}` });
+      expect(again).toEqual({ connection, replaced: connection, keptId: true, keyChanged: false });
+      const gateway = { ...openaiKey(), endpoint: "https://gateway.example" };
+      await store.add("work", gateway);
+      const other = await store.add("work", { ...gateway, endpoint: `https://gateway.example${suffix}` });
+      expect(other.keptId).toBe(false);
+    },
+  );
+
   test("add refuses to replace another provider's connection, writing nothing", async () => {
     const store = new ConnectionStore(file);
     const { connection, replaced } = await store.add("work", openaiKey());

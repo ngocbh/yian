@@ -899,34 +899,39 @@ test("run start still refuses a name the call doesn't pass, an agent's or a TOOL
 
 const KIND = "resume refused: 'fake' was given as an MCP server the run opens on first use when the run started; pass it the same way, or leave it out";
 
-test(
-  "a key keeps its kind: a server an agent grants, passed at advance as a group, a tool or an open server, is refused, and nothing is appended",
-  async () => {
-    const log = join(dir, "run.jsonl");
-    const chat = await chatFlow("fake");
-    const [server, marker] = fake();
-    expect((await run(chat, {}, { log, tools: { fake: server } })).status).toBe("waiting");
-    await send(log, "m", userText("go"), { env: hostEnv(dir) });
-    const before = readFileSync(log, "utf8");
-    const last = readRunLog(log).at(-1)!.seq;
-    const [opened] = fake();
-    await opened.open();
-    try {
-      for (const entry of [[staticTool("echo")], [], staticTool("fake"), opened]) {
-        const options = { log, tools: { fake: entry }, models: serving(new ScriptedModel([])) };
-        const error = (await rejected(resume(chat, options))) as Error;
-        expect(error).toBeInstanceOf(RangeError);
-        expect(error.message).toBe(KIND);
+for (const grant of ["fake", "{fake: [echo]}"]) {
+  test(
+    `a key keeps its kind: a server an agent grants (${grant}), passed at advance as a group, a tool or an open server, is refused before any server is claimed, and nothing is appended`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const chat = await chatFlow(grant);
+      const [server, marker] = fake();
+      expect((await run(chat, {}, { log, tools: { fake: server } })).status).toBe("waiting");
+      await send(log, "m", userText("go"), { env: hostEnv(dir) });
+      const before = readFileSync(log, "utf8");
+      const last = readRunLog(log).at(-1)!.seq;
+      const [opened] = fake();
+      await opened.open();
+      // Another run holds it, so a claim would be refused, with another message.
+      const [held] = fake();
+      expect(held.claimForRun("another run")).toBeNull();
+      try {
+        for (const entry of [[staticTool("echo")], [], staticTool("fake"), opened]) {
+          const options = { log, tools: { fake: entry, held }, models: serving(new ScriptedModel([])) };
+          const error = (await rejected(resume(chat, options))) as Error;
+          expect(error).toBeInstanceOf(RangeError);
+          expect(error.message).toBe(KIND);
+        }
+      } finally {
+        await opened.close();
       }
-    } finally {
-      await opened.close();
-    }
-    expect(readFileSync(log, "utf8")).toBe(before);
-    expect(readRunLog(log).at(-1)!.seq).toBe(last);
-    expect(pids(marker)).toEqual([]);
-  },
-  SLOW,
-);
+      expect(readFileSync(log, "utf8")).toBe(before);
+      expect(readRunLog(log).at(-1)!.seq).toBe(last);
+      expect(pids(marker)).toEqual([]);
+    },
+    SLOW,
+  );
+}
 
 test(
   "a server only a TOOL node calls may be passed at advance as a group or an open server, which the node calls",
@@ -951,6 +956,35 @@ test(
     } finally {
       await opened.close();
     }
+  },
+  SLOW,
+);
+
+test("a TOOL node's call a host completes keeps its answer when its group is left out since", async () => {
+  const log = join(dir, "run.jsonl");
+  const flow = await toolChat("{fake: echo}");
+  const [server, marker] = fake();
+  expect((await run(flow, {}, { log, tools: { fake: server } })).status).toBe("waiting");
+  await send(log, "m", userText("go"), { env: hostEnv(dir) });
+  const parameters = { type: "object", properties: { text: { type: "string" } } };
+  const echo = tool({ name: "echo", description: "Answer later.", parameters, execute: () => pending() });
+  expect((await resume(flow, { log, tools: { fake: [echo] } })).status).toBe("waiting");
+  await complete(log, pendingCalls(log)[0]!.callId, { output: "the host's answer" }, { env: hostEnv(dir) });
+  const result = await resume(flow, { log, tools: {} });
+  expect([result.failure, result.output]).toEqual([null, "the host's answer"]);
+  expect(pids(marker)).toEqual([]);
+});
+
+test(
+  "a server passed at advance under a group's name a TOOL node calls answers, whatever static tool has that name",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    // Started with a static group `fake`, so the run recorded no group to resolve per start.
+    await crashedRun(log);
+    const [server, marker] = fake();
+    const resumed = await resume(await loadFlow(WHOAMI_FLOW), { log, tools: { fake: server, toolbox: [staticTool("fake")] } });
+    expect([resumed.failure, resumed.output]).toEqual([null, "run-5c2e/call 2"]);
+    await expectClosed(server, marker);
   },
   SLOW,
 );

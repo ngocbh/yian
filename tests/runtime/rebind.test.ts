@@ -124,7 +124,7 @@ test("a run whose connection was added again goes on once its name is rebound to
   const before = rig.text();
   const fault = (await rejected(advance(options))) as ConnectionFault;
   expect(fault).toMatchObject({ code: "provider.connection_changed", connection: "work" });
-  expect(fault.message).toContain('advance({ rebind: { work: "<connection>" } })');
+  expect(fault.message).toContain("or rebind it to another connection");
   expect(rig.text()).toBe(before);
 
   const degraded: string[] = [];
@@ -194,7 +194,7 @@ test("a key variable set to another key, which the flow names", async () => {
   await rejected(runFlow(await flowOf(`a: {kind: agent, prompt: hi, llm_config: {connection: "${name}", model: gpt-x}}`), {}, { ...options, onEvent: stopAtCall }));
   rig.vars["OPENAI_API_KEY"] = "sk-new";
   const fault = (await rejected(advance(options))) as ConnectionFault;
-  expect(fault.message).toContain('advance({ rebind: { "env:OPENAI_API_KEY": "<connection>" } })');
+  expect(fault.message).toContain("or rebind it to another connection");
   expect((await advance({ ...options, rebind: { [name]: name } })).output).toBe("ok");
   expect(models.requests.map(keyOf).at(-1)).toBe("sk-new");
   expect(rig.text()).not.toContain("sk-new");
@@ -732,7 +732,7 @@ test.each([
     connection: "work",
     standsFor: target,
     message:
-      `connection 'work', which stands for '${target}', is gone; ${fix}, or rebind it: advance({ rebind: { work: "<connection>" } })`,
+      `connection 'work', which stands for '${target}', is gone; ${fix}, or rebind it to another connection`,
   });
   if (target !== "work-2") return;
   await rig.save("work-2", "sk-c");

@@ -20,7 +20,9 @@
  * - a log's schema number, which must be this yian's.
  *
  * Then it counts the steps and records the new text names (an `n`, a seq, a call id) without the
- * inserted ones. In the old text it leaves out the old `_connection`s and the schema number. A case's
+ * inserted ones. A request's digest may differ only where the request can hold a call id so
+ * renumbered; the runner checks what it is. In the old text it leaves out the old `_connection`s, the
+ * schema number, and all but the agents of `call_time_llm`, which are now the whole of it. A case's
  * comments and layout aren't compared.
  */
 
@@ -52,6 +54,16 @@ interface Side {
   readonly problems: string[];
   /** What in the new text could be right or wrong, and the text doesn't show which. */
   readonly unclear: string[];
+  /** The digest of each request, taken out of its `model_call` step, in the text's order. */
+  readonly digests: Digest[];
+}
+
+/** A request's digest. */
+interface Digest {
+  readonly at: string;
+  readonly value: Value | undefined;
+  /** Whether the request can hold a call id whose number the inserted steps changed. */
+  readonly moved: boolean;
 }
 
 const isRecord = (value: Value | undefined): value is Case =>
@@ -159,7 +171,14 @@ function normalRun(
       const where = `${started!.at}["effective_llm_by_static_path"][${JSON.stringify(path)}]`;
       if (pinned === null) take(side, where, config, "connection", undefined);
     }
-  } else for (const config of Object.values(configs) as Case[]) delete config["_connection"];
+  } else {
+    for (const config of Object.values(configs) as Case[]) delete config["_connection"];
+    const callTime = started?.data["call_time_llm"];
+    if (isRecord(callTime)) {
+      delete callTime["selection"];
+      if (Object.keys(callTime).join() === "agents") started!.data["call_time_llm"] = callTime["agents"]!;
+    }
+  }
   for (const [seq, { kind, node, data, at }] of entries.entries()) {
     // A resume starts each node again that was running, so no step after it belongs to a start before it.
     if (kind === "run_resumed") {
@@ -284,6 +303,39 @@ function renumberCalls(value: Value, runId: string, numbers: Numbers): Value {
   return replace(value);
 }
 
+/**
+ * Take each request's digest out of `entries`, which `renumber` has counted. A call id reaches a
+ * request from the agent's own steps, or from another node's through a commit after it.
+ */
+function takeDigests(entries: readonly Entry[], runId: string, numbers: Numbers, side: Side): void {
+  const own = new Set<string | null>();
+  let [anywhere, committed] = [false, false];
+  for (const { kind, node, data, at } of entries) {
+    const step = data["step"];
+    if (isRecord(step) && step["kind"] === "model_call") {
+      side.digests.push({ at: `${at}["step"]["request_sha256"]`, value: step["request_sha256"], moved: own.has(node) || committed });
+      delete step["request_sha256"];
+    }
+    if (firstDifference(flat("", data), flat("", renumberCalls(data, runId, numbers))) !== null) {
+      if (kind === "node_step") own.add(node);
+      anywhere = true;
+    }
+    if (kind === "pool_commit") committed ||= anywhere;
+  }
+}
+
+/** Return the first digest in `now` that isn't `old`'s, and may not be another; `null` for none. */
+function digestDifference(old: readonly Digest[], now: readonly Digest[]): string | null {
+  const isDigest = (value: Value | undefined) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  for (const [index, { at, value, moved }] of now.entries()) {
+    const wanted = old[index]!.value;
+    if (value !== wanted && !(moved && isDigest(value) && isDigest(wanted))) {
+      return firstDifference(flat(at, wanted), flat(at, value));
+    }
+  }
+  return null;
+}
+
 /** Return the records of the run log `text`, which a reader finds at `at`, in the form both sides share. */
 function normalLog(text: string, side: Side, at: string): Value {
   const records = text
@@ -310,9 +362,11 @@ function normalLog(text: string, side: Side, at: string): Value {
     const rest = { ...records[seq - 1], kind: "node_step", payload: { node_id: entries[seq]!.node } };
     check(side, `${at}[${seq}]`, records[seq], rest);
   }
-  renumber(entries.filter((_, seq) => !numbers.inserted.has(seq)), numbers);
-  const kept = records.filter((_, seq) => !numbers.inserted.has(seq));
-  return renumberCalls(kept, records[0]!["run_id"] as string, numbers);
+  const runId = records[0]!["run_id"] as string;
+  const rest = entries.filter((_, seq) => !numbers.inserted.has(seq));
+  renumber(rest, numbers);
+  takeDigests(rest, runId, numbers, side);
+  return renumberCalls(records.filter((_, seq) => !numbers.inserted.has(seq)), runId, numbers);
 }
 
 /** Return the case `text` in the form both sides share. */
@@ -340,7 +394,10 @@ function normalCase(text: string, side: Side): Value {
     check(side, `["expect"]["trace"][${seq}]`, trace[seq], ["node_step", entries[seq]!.node, {}]);
   }
   const numbers: Numbers = serial ? run : { ...run, seq: (seq) => seq };
-  renumber(entries.filter((_, seq) => !run.inserted.has(seq)), numbers);
+  const rest = entries.filter((_, seq) => !run.inserted.has(seq));
+  const runId = (args["run_id"] ?? "<id:1>") as string;
+  renumber(rest, numbers);
+  takeDigests(rest, runId, numbers, side);
   expect["trace"] = trace.filter((_, seq) => !run.inserted.has(seq));
   for (const [index, event] of ((expect["events"] ?? []) as Value[][]).entries()) {
     const data = event[1] as Case | undefined;
@@ -361,7 +418,7 @@ function normalCase(text: string, side: Side): Value {
     // A cut after an inserted step is one after the record before it.
     host["crash_after_record"] = numbers.seq(run.inserted.has(Number(cut)) ? cut - 1n : cut);
   }
-  return renumberCalls(value, (args["run_id"] ?? "<id:1>") as string, numbers);
+  return renumberCalls(value, runId, numbers);
 }
 
 /** What `compare` found: the first way in which the texts differ, and what it can't judge; `null` for none. */
@@ -383,10 +440,12 @@ export function compare(path: string, old: string, current: string, connections:
   const normal = (text: string, side: Side) => {
     return flat("", path.endsWith(".jsonl") ? normalLog(text, side, "") : normalCase(text, side));
   };
-  const before: Side = { isNew: false, connections, problems: [], unclear: [] };
-  const after: Side = { isNew: true, connections, problems: [], unclear: [] };
+  const before: Side = { isNew: false, connections, problems: [], unclear: [], digests: [] };
+  const after: Side = { isNew: true, connections, problems: [], unclear: [], digests: [] };
   const found = firstDifference(normal(old, before), normal(current, after));
-  return { differs: after.problems[0] ?? found, unclear: after.unclear[0] ?? null };
+  // With nothing else different, the two texts hold the same requests.
+  const differs = after.problems[0] ?? found ?? digestDifference(before.digests, after.digests);
+  return { differs, unclear: after.unclear[0] ?? null };
 }
 
 /** The folder the command compares, from the repository's root. */

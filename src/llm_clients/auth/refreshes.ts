@@ -2,8 +2,8 @@
  * The token refreshes this process has sent whose new token isn't saved yet.
  *
  * The sign-in server may replace the old token as soon as it is asked, so a process that ends before the
- * answer is saved loses the sign-in. The store counts each refresh here (`refreshSent`); a host that ends
- * its process on a signal, as the `yian` command does, waits for them.
+ * answer is saved loses the sign-in. The store counts each refresh here (`refreshSent`); whatever ends the
+ * process on a signal waits for them: a host with the store's `waitForRefreshes`, the `yian` command here.
  */
 
 /** How long the sign-in server has to answer a request, in milliseconds. */
@@ -12,7 +12,7 @@ export const ANSWER_TIMEOUT_MS = 30_000;
 export const LOCK_TIMEOUT_MS = 30_000;
 
 let unsaved = 0;
-let saved = Promise.withResolvers<void>();
+let saved = Promise.withResolvers<unknown>();
 // Why the first that failed of those out together did, or `undefined`.
 let failure: unknown;
 const watchers = new Set<(out: boolean, failure?: unknown) => void>();
@@ -24,7 +24,7 @@ const watchers = new Set<(out: boolean, failure?: unknown) => void>();
 export function refreshSent(): (error?: unknown) => void {
   unsaved += 1;
   if (unsaved === 1) {
-    saved = Promise.withResolvers<void>();
+    saved = Promise.withResolvers<unknown>();
     failure = undefined;
     for (const watcher of watchers) watcher(true);
   }
@@ -36,12 +36,12 @@ export function refreshSent(): (error?: unknown) => void {
     unsaved -= 1;
     if (unsaved > 0) return;
     for (const watcher of watchers) watcher(false, failure);
-    saved.resolve();
+    saved.resolve(failure);
   };
 }
 
-/** Resolves once no refresh is out; `null` when none is. */
-export function refreshSaved(): Promise<void> | null {
+/** Resolves once no refresh is out, to the error of the first that failed, if any; `null` when none is out. */
+export function refreshSaved(): Promise<unknown> | null {
   return unsaved === 0 ? null : saved.promise;
 }
 

@@ -28,6 +28,7 @@ export type {
   AuthRequestOptions,
   ConnectionStoreOptions,
   Credentials,
+  RefreshWait,
   SavedConnection,
 } from "./auth/index.ts";
 export {
@@ -38,6 +39,7 @@ export {
   isStorageError,
   OAuthCredentials,
   OpenAIAuth,
+  waitForRefreshes,
 } from "./auth/index.ts";
 export {
   azureResourceEndpoint,

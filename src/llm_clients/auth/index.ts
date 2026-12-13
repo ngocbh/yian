@@ -36,6 +36,8 @@ export {
   type CredentialsOptions,
   type DeletedStore,
   isStorageError,
+  type RefreshWait,
   type StoredConnection,
   type StoreState,
+  waitForRefreshes,
 } from "./store.ts";

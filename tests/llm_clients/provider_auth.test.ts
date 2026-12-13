@@ -34,7 +34,7 @@ import {
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { onRefreshes, refreshSaved } from "../../src/llm_clients/auth/refreshes.ts";
+import { onRefreshes, refreshSaved, refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import {
   type ConnectionFields,
   ConnectionStore,
@@ -42,9 +42,11 @@ import {
   StorageError,
   type StoredConnection,
   makeLoginFolder,
+  type RefreshWait,
+  waitForRefreshes,
 } from "../../src/llm_clients/auth/store.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
-import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
+import { type FileLock, lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
 import { SCENARIOS } from "./auth_both_runtimes.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
@@ -88,6 +90,7 @@ test("auth/index.ts exports the auth package names", async () => {
     "OpenAIAuth",
     "isAuthFailure",
     "isStorageError",
+    "waitForRefreshes",
   ]);
 });
 
@@ -1530,6 +1533,129 @@ describe("ConnectionStore credentials", () => {
       off();
     }
   });
+
+  test("a host's wait ends at once when no refresh is out, and else once each new token is saved", async () => {
+    const sleeps: [number, AbortSignal][] = [];
+    const scheduler: Scheduler = {
+      now: () => 0,
+      sleep: (ms, signal) => {
+        sleeps.push([ms, signal!]);
+        return new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason)));
+      },
+    };
+    expect(await waitForRefreshes({ scheduler })).toEqual({ status: "saved", error: null });
+    expect(sleeps).toEqual([]);
+
+    const [first, second] = [refreshSent(), refreshSent()];
+    let ended: unknown = null;
+    const waited = waitForRefreshes({ scheduler }).then((how) => (ended = how));
+    second();
+    await realScheduler.sleep(1);
+    expect(ended).toBeNull();
+    // One that goes out as the last is saved is waited for too.
+    first();
+    const third = refreshSent();
+    await realScheduler.sleep(1);
+    expect(ended).toBeNull();
+    third();
+    expect(await waited).toEqual({ status: "saved", error: null });
+    // One end for the whole wait, whose timer doesn't outlive it.
+    expect(sleeps.map(([ms, signal]) => [ms, signal.aborted])).toEqual([[60_000, true]]);
+  });
+
+  test("a host's wait says why the first refresh that failed did, with no path and nothing of an error yian didn't write", async () => {
+    const store = open({ lockTimeoutMs: 200 });
+    /** How the wait ends for `me`'s refresh, the wait begun as `refresh` does. */
+    const waited = async (refresh: () => Promise<OAuthCredentials>) => {
+      await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+      let how!: Promise<RefreshWait>;
+      const fetched = store.credentials(store.get("me")!.id, {
+        name: "me",
+        refresh: () => {
+          how = waitForRefreshes();
+          return refresh();
+        },
+      });
+      const error = await rejected(fetched);
+      return [await how, error.message] as const;
+    };
+    const failed = (error: string): RefreshWait => ({ status: "failed", error });
+    const refused = "OpenAI authentication request failed (HTTP 400, invalid_grant); sign in again";
+    expect(await waited(async () => Promise.reject(new AuthError(refused)))).toEqual([failed(refused), refused]);
+    expect((await waited(async () => Promise.reject(new TypeError("token private-1 is bad"))))[0]).toEqual(failed("TypeError"));
+    expect((await waited(async () => Promise.reject("private-1")))[0]).toEqual(failed("string"));
+
+    const unsafe = "Could not access private credential storage";
+    const [how, damaged] = await waited(async () => {
+      fs.writeFileSync(file, "{");
+      return oauth("new", "new-refresh", 5000);
+    });
+    expect([how, damaged.includes(file)]).toEqual([failed(unsafe), true]);
+    await store.delete();
+
+    let lock: FileLock | null = null;
+    try {
+      const [busy] = await waited(async () => {
+        lock = lockFile(`${file}.lock`, { private: true });
+        return oauth("new", "new-refresh", 5000);
+      });
+      expect(busy).toEqual(failed("Timed out waiting for credential storage"));
+    } finally {
+      (lock as FileLock | null)?.release();
+    }
+
+    const [first, second] = [refreshSent(), refreshSent()];
+    first(new AuthError("the first"));
+    const both = waitForRefreshes();
+    second(new AuthError("the second"));
+    // One that follows and is saved doesn't hide it.
+    const third = refreshSent();
+    await realScheduler.sleep(1);
+    third();
+    expect(await both).toEqual(failed("the first"));
+  });
+
+  test("a host's wait gives up after the longest an answer and its save take", async () => {
+    const sent = refreshSent();
+    try {
+      const scheduler = virtualScheduler();
+      expect(await waitForRefreshes({ scheduler })).toEqual({ status: "timed_out", error: null });
+      expect(scheduler.now()).toBe(60_000);
+    } finally {
+      sent();
+    }
+  });
+
+  test("a host that waits before it ends its process on a signal keeps the sign-in", async () => {
+    const store = new ConnectionStore(file);
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const source = join(tmp, "host.ts");
+    fs.writeFileSync(
+      source,
+      `import { OAuthCredentials } from ${JSON.stringify(COMMON_URL)};\n` +
+        `import { ConnectionStore, waitForRefreshes } from ${JSON.stringify(STORE_URL)};\n` +
+        `process.once("SIGTERM", async () => {\n` +
+        `  console.log(JSON.stringify(await waitForRefreshes()));\n` +
+        `  process.exit(143);\n` +
+        `});\n` +
+        `const refresh = async () => {\n` +
+        `  console.log("asked");\n` +
+        `  await new Promise((resolve) => setTimeout(resolve, 500));\n` +
+        `  return new OAuthCredentials({ accessToken: "new", refreshToken: "r", expiresAt: 2 ** 33, accountId: "acct" });\n` +
+        `};\n` +
+        `await new ConnectionStore(process.argv[2]).credentials(process.argv[3], { name: "me", refresh });\n` +
+        `setInterval(() => {}, 1_000);\n`,
+    );
+    const child = spawn(process.execPath, [source, file, connection.id], { env: { HOME: tmp, TMPDIR: tmp } });
+    let said = "";
+    child.stdout.setEncoding("utf8").on("data", (text: string) => {
+      if (said === "") child.kill("SIGTERM");
+      said += text;
+    });
+    const ended = await new Promise((resolve) => child.once("close", (...how) => resolve(how)));
+    expect([ended, said]).toEqual([[143, null], 'asked\n{"status":"saved","error":null}\n']);
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).connections.me.credentials.access_token).toBe("new");
+  }, 30_000);
 
   test("parallel callers share one refresh per store path and id", async () => {
     const store = open();

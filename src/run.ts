@@ -1163,10 +1163,10 @@ export interface RunFlowOptions {
   live?: LiveChannel | null;
   /**
    * The per-run outer model configuration layer, taken through host intake (`{max_tokens: 1000}`
-   * holds the int `1000n`) and recorded. It takes no credential: a provider's key, organization,
-   * project and headers come from its saved connection (`yian connection`) or its variables in `env`, so
-   * `api_key`, `organization`, `project`, `headers`, and a `base_url` without `provider: "azure"`,
-   * are refused.
+   * holds the int `1000n`) and recorded. Its `connection` is the name of a saved connection (`yian
+   * connection`) or of a key variable in `env` (`env:OPENAI_API_KEY`), which holds the key, endpoint,
+   * organization, project and headers, so `api_key`, `base_url`, `organization`, `project` and
+   * `headers` are refused.
    */
   llmConfig?: Readonly<Record<string, unknown>> | null;
   /**
@@ -4319,9 +4319,8 @@ function listedToolCalls(
  * flow is used whatever the files on disk hold now. The node is bound from the replayed pool when
  * it first starts, as the run bound it, and rendered with the skills and tool specs the run
  * recorded; the steps before the call give the history, steers and tool results its request
- * carried. The model config comes from `run_started` (or the call's `llm_config` step for a
- * call-time agent), without its connection. The reply, tool results,
- * attempts and usage are read from the steps as recorded.
+ * carried. The model config is the one the agent's start recorded (its `llm_config` step), without
+ * its connection. The reply, tool results, attempts and usage are read from the steps as recorded.
  *
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
  * returns it with `digestMismatch: true` rather than throwing. A structured call's request needs

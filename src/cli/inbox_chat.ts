@@ -1522,7 +1522,7 @@ export async function inboxChat(
     if (!(error instanceof RunBusyError || isSetupError(error))) throw error;
     await io.stderr.write(`chat failed: ${forTerminal(error.message, io.stderr)}\n`);
     await writeEngineTrace(error, options.engineTrace, io);
-    // The run holds no record of it, so it goes on once the connection is back.
+    // Neither ends the run, which goes on once the connection or the login file is back.
     if (log !== null && (error instanceof ConnectionFault || isStorageError(error))) await note(stopped(log));
     return 1;
   } finally {

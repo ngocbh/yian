@@ -415,10 +415,10 @@ function callViews(state: RunState, nodeId: string): CallView[] {
  * while its signal was live (see `NodeSteps.record`).
  *
  * Each node runs under its own signal (its `caps.signal`), aborted with the run signal's reason and
- * unlinked from it when the node settles. A host stop (the `signal` option aborting) or a failing
- * host callback is recorded as one `RunStopped` naming the in-flight nodes, appended when the stop
- * is requested and before the drain; any other host fault, and a `RunFailed`, ends the run with no
- * such record. A capability fault (a refused step, an opener fault) ends it at once, even when the
+ * unlinked from it when the node settles. A host stop (the `signal` option aborting), a failing
+ * host callback or a `ConnectionFault` is recorded as one `RunStopped` naming the in-flight nodes,
+ * appended when the stop is requested and before the drain; any other host fault, and a `RunFailed`,
+ * ends the run with no such record. A capability fault (a refused step, an opener fault) ends it at once, even when the
  * node catches it.
  *
  * Each evaluation runs in its own async resource, started in the `run()` caller's async context: an

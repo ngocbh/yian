@@ -1,5 +1,5 @@
 # An agent granted `{lessons: [append]}` sees one tool, `lessons_append`. Its call appends a line
-# to notes.md through the run's session, with the call id r1/answer/1/0 as the change id; the
+# to notes.md through the run's session, with the call id r1/answer/2/0 as the change id; the
 # tool_result step, and the next request, hold `{path, hash, version}`. The folder then holds the
 # line once.
 kind: run

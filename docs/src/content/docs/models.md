@@ -194,7 +194,11 @@ llm_config:
   it must be its own.
 - The name may be a value, such as `connection: ${input.choice}`. A chat whose next message says which
   one to use switches from one turn to the next, between providers too.
-- A name a flow or a run's start sets must be there as the run starts.
+- A name a flow or a run's start sets must be there as the run starts. For an agent whose `llm_config:`
+  also has a value the run gives, such as a node's output, `yian run` checks the name then, and
+  a [host's](/embedding/) run as the agent starts.
+- An agent that sets a provider and a model but no connection asks for its provider's default as it
+  first starts, not as the run does.
 - A name stands for one connection during a run: the one its first agent found. Renaming that one, or
   giving it a new key or model, changes nothing for the run. If it is gone by a later agent's start or a
   resume, or the name is another connection's by then, the run stops, as a

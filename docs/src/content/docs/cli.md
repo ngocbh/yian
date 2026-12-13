@@ -617,7 +617,7 @@ unread: notes 14 from user Ada, notes 15
 | `running` | A process is writing the log now |
 | `succeeded`, `failed`, `cancelled` | The run ended |
 | `waiting` | Every unfinished node waits on a take, a sleep or a host call |
-| `stopped` | A signal or the host stopped the run; `--resume` continues it |
+| `stopped` | A signal or the host stopped the run, or an agent's [connection](/models/#connections) was gone; `--resume` continues it, once the connection is back |
 | `crashed` | The process ended mid-run; `--resume` continues it |
 | `unstarted` | The process ended before the run's inputs were recorded; `--resume` refuses it, so delete the log and start the run again |
 

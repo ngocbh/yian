@@ -1,6 +1,6 @@
 # The crash cuts the agent after its reply's model_call (record 10), once its `lessons_append` call
 # wrote to MEMORY.md but before its tool_result was recorded. Memory tools are resumable, so the
-# resumed agent sends the call again with the same id (r1/answer/1/0) instead of closing it
+# resumed agent sends the call again with the same id (r1/answer/2/0) instead of closing it
 # `crashed`; the memory knows that change id and returns its stored result, so the line lands once.
 # The resumed request still renders the recall the run started with, and the resume reports that
 # the memory moved while the run was down.

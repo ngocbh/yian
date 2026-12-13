@@ -626,12 +626,13 @@ class PrivateFile {
 
   /**
    * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), with `age`
-   * only those at least that many milliseconds old. Only this user's folders go, never what a link of
-   * such a name points to, and one that can't go stays.
+   * only those at least that many milliseconds old, and return how many. Only this user's folders go,
+   * never what a link of such a name points to, and one that can't go stays.
    */
-  sweepLogins(directory: Directory, age?: number): void {
+  sweepLogins(directory: Directory, age?: number): number {
     this.checkSameDirectory(directory);
     const folder = dirname(this.path);
+    let removed = 0;
     for (const name of access(() => fs.readdirSync(folder))) {
       // The whole name `mkdtemp` gives, so no folder of a user's own goes.
       if (!name.startsWith(this.#login) || !/^[A-Za-z0-9]{6}$/.test(name.slice(this.#login.length))) continue;
@@ -641,10 +642,12 @@ class PrivateFile {
         if (!info.isDirectory() || info.uid !== process.getuid!()) continue;
         if (age !== undefined && this.scheduler.now() - info.mtimeMs < age) continue;
         fs.rmSync(path, { recursive: true, force: true });
+        removed++;
       } catch {
         // A leftover that can't go stops nothing.
       }
     }
+    return removed;
   }
 
   /**
@@ -652,12 +655,12 @@ class PrivateFile {
    * left, an older yian's included, and the folders of sign-ins.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
-   * is removed, never followed; returns which was there, `null` for nothing.
+   * is removed, never followed.
    */
-  async delete(): Promise<"file" | "link" | null> {
+  async delete(): Promise<DeletedStore> {
     this.signal?.throwIfAborted();
     const directory = this.openDirectory();
-    if (directory === null) return null;
+    if (directory === null) return { removed: null, signIns: 0 };
     try {
       const exists = (path: string) => {
         try {
@@ -669,11 +672,11 @@ class PrivateFile {
         }
       };
       // Without the lock, which a sign-in doesn't hold either.
-      this.sweepLogins(directory);
+      const signIns = this.sweepLogins(directory);
       if (!exists(this.path) && !exists(`${this.path}.lock`)) {
         // Missing files in a swapped-in directory say nothing about the checked one.
         this.checkSameDirectory(directory);
-        return null;
+        return { removed: null, signIns };
       }
       // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
       // the store goes.
@@ -687,11 +690,11 @@ class PrivateFile {
           link = fs.lstatSync(this.path).isSymbolicLink();
           fs.unlinkSync(this.path);
         } catch (error) {
-          if (isMissing(error)) return null;
+          if (isMissing(error)) return { removed: null, signIns };
           throw accessError();
         }
         access(() => fs.fsyncSync(directory.fd));
-        return link ? "link" : "file";
+        return { removed: link ? "link" : "file", signIns };
       });
     } finally {
       closeFd(directory.fd);
@@ -923,6 +926,14 @@ export function makeLoginFolder(store: ConnectionStore): string {
   } finally {
     closeFd(directory.fd);
   }
+}
+
+/** What `ConnectionStore.delete` deleted. */
+export interface DeletedStore {
+  /** What was at the store's path: the file, a symbolic link, whose file stays, or `null` for nothing. */
+  readonly removed: "file" | "link" | null;
+  /** How many sign-ins left a folder beside it (`makeLoginFolder`), or were still under way. */
+  readonly signIns: number;
 }
 
 /** What `ConnectionStore.add` saves. */
@@ -1253,10 +1264,9 @@ export class ConnectionStore {
    * Every lock file stays, so a waiter and a newcomer never lock different files. Creates nothing
    * when there is no store.
    *
-   * @returns What was at the path: the file, a symbolic link, whose file stays, or `null` for nothing.
    * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
    */
-  delete(): Promise<"file" | "link" | null> {
+  delete(): Promise<DeletedStore> {
     return this.#file.delete();
   }
 

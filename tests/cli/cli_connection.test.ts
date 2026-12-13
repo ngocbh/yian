@@ -4262,9 +4262,9 @@ describe("connection remove", () => {
     const { path, store, call } = await threeConnections();
     const removed = async () => JSON.parse((await call("remove", "--all", "--json")).out);
     const format = "yian.cli.v1";
-    expect(await removed()).toEqual({ format, ok: true, removed: "file" });
+    expect(await removed()).toEqual({ format, ok: true, removed: "file", unfinished_sign_ins: 0 });
     expect(await call("remove", "--all")).toEqual({ code: 0, out: `There was no file ${path} to remove\n`, err: "" });
-    expect(await removed()).toEqual({ format, ok: true, removed: null });
+    expect(await removed()).toEqual({ format, ok: true, removed: null, unfinished_sign_ins: 0 });
 
     const other = join(tmp, "auth", "other.json");
     await store.add("work", { provider: "openai", credentials: new ApiKeyCredentials("private-a"), model: "gpt-a" });
@@ -4272,11 +4272,33 @@ describe("connection remove", () => {
     const before = readFileSync(other);
     for (const json of [false, true]) {
       fs.symlinkSync(other, path);
-      if (json) expect(await removed()).toEqual({ format, ok: true, removed: "link" });
+      if (json) expect(await removed()).toEqual({ format, ok: true, removed: "link", unfinished_sign_ins: 0 });
       else expect((await call("remove", "--all")).out).toBe(`Removed the link ${path}, not the file it names\n`);
       expect(existsSync(path)).toBe(false);
       expect(readFileSync(other)).toEqual(before);
     }
+  });
+
+  test("--all says when it removed what unfinished sign-ins left, with a file or none", async () => {
+    const { path, env, call } = await threeConnections();
+    const killed = (...suffixes: string[]) => {
+      for (const suffix of suffixes) mkdirSync(loginFolder(path, suffix), { mode: 0o700 });
+    };
+    killed("aB3xY9");
+    const one = "Removed what an unfinished sign-in left beside it\n";
+    expect((await call("remove", "--all")).out).toBe(`Removed the saved connections in ${path}\n${one}`);
+    killed("aB3xY9");
+    expect((await call("remove", "--all")).out).toBe(`There was no file ${path} to remove\n${one}`);
+    killed("aB3xY9", "aB3xY8");
+    expect((await call("remove", "--all")).out).toBe(
+      `There was no file ${path} to remove\nRemoved what 2 unfinished sign-ins left beside it\n`,
+    );
+    killed("aB3xY9");
+    expect(JSON.parse((await call("remove", "--all", "--json")).out)).toMatchObject({ removed: null, unfinished_sign_ins: 1 });
+    killed("aB3xY9");
+    const removed = await run(auth, authArgs(undefined, { remove: true, "auth-file": path }), fakeIo({ env }));
+    expect(removed).toEqual({ code: 0, out: `There was no file ${path} to remove\n${one}`, err: "" });
+    expect(loginFolders(path)).toEqual([]);
   });
 
   test("--all removes the file --auth-file names, and says that runs go to the environment's keys", async () => {

@@ -41,6 +41,7 @@ import {
   type ConnectionFields,
   ConnectionFault,
   ConnectionStore,
+  type DeletedStore,
   type OAuthCredentials,
   OpenAIAuth,
   type SavedConnection,
@@ -1357,13 +1358,13 @@ async function guarded(
 }
 
 /**
- * Delete the whole file of `store`, a version 1 or damaged one too. Returns what was there
- * (`ConnectionStore.delete`) and the line that says so, where `what` names the file's contents.
+ * Delete the whole file of `store`, a version 1 or damaged one too. Returns what went
+ * (`ConnectionStore.delete`) and the lines that say so, where `what` names the file's contents.
  */
 async function removeAll(
   store: ConnectionStore,
   what: string,
-): Promise<{ removed: "file" | "link" | null; said: string }> {
+): Promise<DeletedStore & { said: string }> {
   let embedding: string | null = null;
   try {
     embedding = store.read().defaultEmbedding;
@@ -1371,11 +1372,15 @@ async function removeAll(
     // A damaged file is deleted all the same: that is how it is fixed.
     if (!(error instanceof AuthError)) throw error;
   }
-  const removed = await store.delete();
-  if (removed === null) return { removed, said: `There was no file ${store.path} to remove\n` };
-  if (removed === "link") return { removed, said: `Removed the link ${store.path}, not the file it names\n` };
+  const { removed, signIns } = await store.delete();
   const also = embedding === null ? "" : `, and its default embedding model ${embedding}`;
-  return { removed, said: `Removed the saved ${what} in ${store.path}${also}\n` };
+  let said = `Removed the saved ${what} in ${store.path}${also}\n`;
+  if (removed === null) said = `There was no file ${store.path} to remove\n`;
+  if (removed === "link") said = `Removed the link ${store.path}, not the file it names\n`;
+  if (signIns > 0) {
+    said += `Removed what ${signIns === 1 ? "an unfinished sign-in" : `${signIns} unfinished sign-ins`} left beside it\n`;
+  }
+  return { removed, signIns, said };
 }
 
 /**
@@ -1661,8 +1666,8 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
   return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
     const store = commandStore(o, ctx);
     if (name === undefined) {
-      const { removed, said } = await removeAll(store, "connections");
-      if (json) return printJson({ ok: true, removed }, io.stdout);
+      const { removed, signIns, said } = await removeAll(store, "connections");
+      if (json) return printJson({ ok: true, removed, unfinished_sign_ins: BigInt(signIns) }, io.stdout);
       // Runs read this file only where the environment says it is.
       const read = removed !== null && store.path === new ConnectionStore(null, { env: io.env }).path;
       const keys = ENV_CONNECTION_VARIABLES.filter(({ variable, method }) => method !== "none" && io.env(variable));

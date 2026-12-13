@@ -342,7 +342,7 @@
       }
     },
     "remove_document": {
-      "description": "`yian auth --remove --auth-file F --json` and `yian auth NAME --remove --json`: the whole auth file, or the login saved under that name, is removed. Removing an auth file that doesn't exist succeeds; removing a login that isn't saved is an auth.failed error. `yian connection remove --json` prints the same, its error connection.failed; for one connection, cleared says whether it was the default, and names its provider when it was the provider's default, and provider_uses names the connection that runs on its provider use now: another saved one, or the environment's, env: and its variable; null for none. With --all, removed says what was at the file's path: the file, a symbolic link, whose file stays, or null for nothing.",
+      "description": "`yian auth --remove --auth-file F --json` and `yian auth NAME --remove --json`: the whole auth file, or the login saved under that name, is removed. Removing an auth file that doesn't exist succeeds; removing a login that isn't saved is an auth.failed error. `yian connection remove --json` prints the same, its error connection.failed; for one connection, cleared says whether it was the default, and names its provider when it was the provider's default, and provider_uses names the connection that runs on its provider use now: another saved one, or the environment's, env: and its variable; null for none. With --all, removed says what was at the file's path: the file, a symbolic link, whose file stays, or null for nothing; unfinished_sign_ins counts the sign-ins whose unsaved login it also removed.",
       "type": "object",
       "required": ["format", "ok"],
       "properties": {
@@ -357,7 +357,8 @@
           }
         },
         "provider_uses": {"type": ["string", "null"]},
-        "removed": {"enum": ["file", "link", null]}
+        "removed": {"enum": ["file", "link", null]},
+        "unfinished_sign_ins": {"type": "integer", "minimum": 0}
       }
     },
     "connection": {

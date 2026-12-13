@@ -34,6 +34,7 @@ export {
   ConnectionStore,
   type ConnectionStoreOptions,
   type CredentialsOptions,
+  type DeletedStore,
   isStorageError,
   type StoredConnection,
   type StoreState,

@@ -5,5 +5,5 @@ files:
 args: [connection, remove, --all, --auth-file, auth.json, --json]
 expect:
   exit: 0
-  json: {format: yian.cli.v1, ok: true, removed: file}
+  json: {format: yian.cli.v1, ok: true, removed: file, unfinished_sign_ins: 0}
   exists: {auth.json: false}

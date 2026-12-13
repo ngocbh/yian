@@ -1211,7 +1211,8 @@ describe("ConnectionStore", () => {
     let made: string;
     try {
       made = makeLoginFolder(store);
-      await store.delete();
+      // The one that stays isn't counted.
+      expect(await store.delete()).toEqual({ removed: "file", signIns: 2 });
     } finally {
       spy.mockRestore();
     }
@@ -1224,7 +1225,7 @@ describe("ConnectionStore", () => {
     const { folder, outside, ours, others } = loginLeftovers();
     // The clock of a network file system can be ahead.
     fs.utimesSync(join(folder, `${ours}Zz09Zz`), minutesAgo(-60), minutesAgo(-60));
-    await new ConnectionStore(file).delete();
+    expect(await new ConnectionStore(file).delete()).toEqual({ removed: null, signIns: 2 });
     expect(fs.readdirSync(folder).sort()).toEqual([...others].sort());
     expect(fs.readdirSync(outside)).toEqual(["keep"]);
   });
@@ -2396,7 +2397,7 @@ describe("a ConnectionStore's private-file rules", () => {
         return info;
       };
       await patched("fstatSync", swap, async () => {
-        const error = await rejected(Promise.resolve().then(() => call(open(file))));
+        const error = await rejected(Promise.resolve().then<unknown>(() => call(open(file))));
         expect([swapped, error.message]).toEqual([true, `Credential storage folder ${folder} changed while in use; try again`]);
       });
       expect(fs.readdirSync(folder)).toEqual([login]);
@@ -2516,17 +2517,17 @@ describe("a ConnectionStore's private-file rules", () => {
     fs.renameSync(file, other);
     fs.symlinkSync(other, file);
     fs.unlinkSync(`${file}.lock`);
-    expect(await open(file).delete()).toBe("link");
+    expect(await open(file).delete()).toEqual({ removed: "link", signIns: 0 });
     expect(fs.readdirSync(folder).sort()).toEqual(["auth.json.lock", "other.json"]);
     // The lock file alone, then a file.
-    expect(await open(file).delete()).toBeNull();
+    expect(await open(file).delete()).toEqual({ removed: null, signIns: 0 });
     fs.renameSync(other, file);
-    expect(await open(file).delete()).toBe("file");
+    expect(await open(file).delete()).toEqual({ removed: "file", signIns: 0 });
     const empty = join(tmp, "empty");
     fs.mkdirSync(empty, { mode: 0o700 });
-    expect(await open(join(empty, "auth.json")).delete()).toBeNull();
+    expect(await open(join(empty, "auth.json")).delete()).toEqual({ removed: null, signIns: 0 });
     expect(fs.readdirSync(empty)).toEqual([]);
-    expect(await open(join(tmp, "missing", "auth.json")).delete()).toBeNull();
+    expect(await open(join(tmp, "missing", "auth.json")).delete()).toEqual({ removed: null, signIns: 0 });
   });
 
   test("an aborted signal stops a read, an edit and a delete before they touch storage", async () => {

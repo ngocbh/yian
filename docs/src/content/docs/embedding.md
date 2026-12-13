@@ -265,6 +265,42 @@ provider's: then they throw. `addFrom` waits for a refresh of the login in progr
 and copies the new tokens. A subscription's copies share one refresh token, so don't use the
 temporary one again.
 
+### Rebind a connection
+
+A run keeps the [connections](/models/#connections) it started with. When one is gone for good, `rebind` says
+which takes its place, by the name the run asks for (the `connection` of the `ConnectionFault`):
+
+```ts check=fragment
+import { advance } from "@ngocbh/yian/run";
+
+await advance({ log, env, connections, rebind: { work: "work-2" } });
+```
+
+- The new one is named as your store or `env` names it now. For a login removed and added again as `work`,
+  that is `{ work: "work" }`.
+- The log records it, so later calls need no `rebind`. Each agent that asks for the name goes on there with
+  its conversation so far: one that was cut reuses its recorded steps, and only its earlier
+  [thinking](/agents/#thinking-in-a-history) stays behind.
+- If several names are lost, rebind them in one call: nothing is recorded until every agent about to start
+  finds its connection.
+- An entry that changes nothing writes nothing, so after a crash you can make the same call again.
+- yian doesn't check that the new connection serves the agents' models. Check that yourself: a model it lacks
+  fails the next call.
+
+A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
+was:
+
+| `code` | Why |
+|---|---|
+| `rebind.unknown_name` | No agent has used the name, and none about to start asks for it |
+| `rebind.name` | No run can ask for a name like this one, or it is a key |
+| `rebind.target` | The new connection isn't there or can't be used. The message doesn't show the name you gave, in case it was a key |
+| `rebind.provider`, `rebind.method` | The new connection is another provider's, or logs in another way, such as with a key in place of a ChatGPT subscription |
+| `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |
+| `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. [Interrupt](#interrupt-and-cancel) it, then rebind |
+| `rebind.finished` | The run has ended |
+| `rebind.models` | You passed `models` of your own, which use no connections |
+
 ### Check inputs before a run
 
 A program that starts runs for someone else, from a form or a model's tool call, can check the
@@ -425,8 +461,8 @@ logins come from.
 Before it writes anything, `advance` checks the [connection](/models/#connections) of every agent it is about
 to start or wake. If one can't be used, it throws the [host fault](/reference/#host-faults) and leaves the
 log as it was, so the answers and approvals you gave still stand. Only that error says why the run doesn't go
-on: `inspectRun` and `yian status` show the run as it was before. Put the connection right, then call
-`advance` again.
+on: `inspectRun` and `yian status` show the run as it was before. Put the connection right, or
+[rebind its name](#rebind-a-connection), then call `advance` again.
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one

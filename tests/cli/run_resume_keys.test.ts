@@ -295,6 +295,26 @@ test("resume prompts for a missing key on a tty", async () => {
   expect(authorizations).toEqual(["Bearer sk-fake"]);
 });
 
+test("a run prompts for a missing key on a tty, and its calls send it", async () => {
+  const args = ["run", flowFile(), "-i", "topic=x", "--log", join(tmp, "fresh.jsonl"), "--quiet"];
+
+  const result = await withFetch(fakeModel, () => command(args, (keys) => keys.write("sk-fake\r")));
+
+  expect([result.code, result.prompts], result.output).toEqual([0, 1]);
+  expect(authorizations).toEqual(["Bearer sk-fake"]);
+});
+
+test("resume of a run that started without a connection asks for no key, which it couldn't use", async () => {
+  const log = await unfinishedLog(flowFile(), { envVar: null });
+  const before = readFileSync(log);
+
+  const result = await withFetch(noModel, () => resume(log, (keys) => keys.write("sk-fake\r")));
+
+  expect([result.code, result.prompts, reached], result.output).toEqual([1, 0, []]);
+  expect(result.output).toContain("No OpenAI connection was selected");
+  expect(readFileSync(log)).toEqual(before);
+});
+
 test("resume rejects a typed key that does not match", async () => {
   const flow = flowFile();
   const log = await unfinishedLog(flow);
@@ -655,6 +675,24 @@ describe("a run and its resume check the environment's connection as its calls u
     }
     expect(readFileSync(log)).toEqual(before);
     expect(existsSync(join(tmp, "fresh.jsonl"))).toBe(false);
+  });
+
+  test("a resume of an agent whose resource AZURE_OPENAI_ENDPOINT no longer names writes nothing", async () => {
+    Object.assign(vars, AZURE, { AZURE_OPENAI_API_KEY: "k" });
+    const log = await unfinishedLog(flowFile(tmp, "azure", azureFlow), { envVar: null });
+    const before = readFileSync(log);
+    vars["AZURE_OPENAI_ENDPOINT"] = "https://other.openai.azure.com";
+
+    const moved = await withFetch(noModel, () => resume(log));
+
+    expect([moved.code, reached], moved.output).toEqual([1, []]);
+    expect(moved.output).toContain("llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT");
+    expect(readFileSync(log)).toEqual(before);
+
+    // The same resource in another spelling goes on.
+    vars["AZURE_OPENAI_ENDPOINT"] = "https://R.openai.azure.com:443/openai/v1/";
+    const result = await withFetch(fakeModel, () => resume(log));
+    expect(result.code, result.output).toBe(0);
   });
 });
 

@@ -154,9 +154,9 @@ matches the run's flow id.
   that was cut off may run twice.
 - Before it appends anything, the resume checks each provider key or saved login the run
   recorded. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
-  to, a login that was removed or now has another account or endpoint, or a key that came from a host
-  stops the resume with exit 1 and leaves the log as it was. So does a login from another auth file: resume with the `YIAN_AUTH_FILE` the
-  run started with.
+  to or that names another Azure resource, a login that was removed or now has another account or
+  endpoint, or a key that came from a host stops the resume with exit 1 and leaves the log as it was.
+  So does a login from another auth file: resume with the `YIAN_AUTH_FILE` the run started with.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.
@@ -801,8 +801,8 @@ printf '%s' "$OPENROUTER_API_KEY" | yian models --provider openrouter
 
 Give exactly one of `--connection` and `--provider`. With `--provider`, the key comes from stdin,
 never from the command line or the environment; an empty stdin, or a terminal, sends none. Without
-`--base-url`, `--provider openai` uses `OPENAI_BASE_URL` when it is set. Azure has no model listing.
-A failed listing exits 1.
+`--base-url`, it asks the host that a run with the key calls: the provider's endpoint variable, such as
+`OPENAI_BASE_URL`, when it is set. Azure has no model listing. A failed listing exits 1.
 
 `--connection` refreshes an OpenAI sign-in as [`check`](#check-a-connection) does: past `--timeout` or
 after Ctrl-C, it still waits for the new token and saves it.

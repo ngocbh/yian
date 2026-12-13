@@ -614,9 +614,12 @@ output: \${add.output.path}
     TIMEOUT,
   );
 
-  test(
-    "a connection gone mid-chat ends the chat, not its run, and says how to go on",
-    async () => {
+  test.each<[string, (auth: string) => void, string]>([
+    ["a connection gone", (auth) => rmSync(auth), "The saved anthropic connection this run uses is gone; restore it to resume this run"],
+    ["a store that can't be read", (auth) => writeFileSync(auth, "not json"), "is malformed"],
+  ])(
+    "%s mid-chat ends the chat, not its run, and says how to go on",
+    async (_, spoil, says) => {
       const reply = `      reply:
         kind: agent
         depends_on: [heard]
@@ -629,11 +632,12 @@ output: \${add.output.path}
       await seedLogin(io.env, { provider: "anthropic", key: "private-key", model: "claude-x" });
       const chatting = runChat(flowFile(turnFlow(reply)), io);
       await until(() => (io.stderrStream as FakeOutput).text.includes("> You: "));
-      rmSync(auth);
+      spoil(auth);
       stdin.write("hi\n");
       const { code, log } = await chatting;
       expect(code).toBe(1);
-      expect(stderr()).toContain("chat failed: The saved anthropic connection this run uses is gone; restore it to resume this run");
+      expect(stderr()).toMatch(/^chat failed: /m);
+      expect(stderr()).toContain(says);
       expect(stderr()).toContain(`chat stopped; the run is in ${log}\ncontinue with: yian run --resume ${log}\n`);
       expect(inspectRun(log).status).toBe("crashed");
     },

@@ -59,6 +59,7 @@ import {
   connectionCredentials,
   defaultEmbedding,
   keyIdentity,
+  otherAzureResource,
   usedVariable,
 } from "../llm_clients/connection.ts";
 import { checkInputNames } from "../nodes/binding.ts";
@@ -1051,14 +1052,14 @@ async function resumeEnvKey(
  * Like a fresh run's preflight, it requires each provider's environment key unless the agent
  * recorded a saved login; it also requires an OpenAI environment key to be the one the run started
  * with. Only a missing key prompts. Each distinct connection then resolves what its calls send
- * (`connectionCredentials`), so one that is gone, replaced or refused fails here instead of at the
- * first model call.
+ * (`connectionCredentials`), so one that is gone, replaced or refused, or whose Azure resource isn't
+ * the one a config names, fails here instead of at the first model call.
  *
  * @param effective The recorded effective model map, keyed by static agent path, with the config
- *   each started call-time agent recorded. Only each config's `provider` and `_connection` are
- *   read.
+ *   each started call-time agent recorded. Only each config's `provider`, `_connection` and
+ *   `base_url` are read.
  * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
- *   prompt, or a recorded connection can no longer resolve its credentials.
+ *   prompt, or a recorded connection can no longer resolve its credentials or reach a config's resource.
  * @throws {RangeError} As `connectionCredentials` does, for invalid connection metadata.
  * @throws The signal's reason when the stop closes a prompt or ends the wait for a saved login another
  *   process is refreshing.
@@ -1069,13 +1070,14 @@ async function checkResumeCredentials(
 ): Promise<void> {
   const { signal, connections: store } = context;
   const env = context.env.read;
-  const connections: [string, Connection | null][] = [];
+  const connections: [string, Connection | null, string | null][] = [];
   for (const config of Object.values(effective)) {
-    const pair: [string, Connection | null] = [
+    const used: [string, Connection | null, string | null] = [
       config["provider"] as string,
       (config["_connection"] as Connection | undefined) ?? null,
+      (config["base_url"] as string | undefined) ?? null,
     ];
-    if (!connections.some((other) => isDeepStrictEqual(other, pair))) connections.push(pair);
+    if (!connections.some((other) => isDeepStrictEqual(other, used))) connections.push(used);
   }
 
   for (const [provider, connection] of connections) {
@@ -1086,13 +1088,17 @@ async function checkResumeCredentials(
       await resumeEnvKey(provider, apiKeyEnvNames(provider), identity, context);
     }
   }
-  for (const [provider, connection] of connections) {
+  for (const [provider, connection, baseUrl] of connections) {
+    let endpoint: string;
     try {
-      await connectionCredentials(connection, provider, { env, store, signal });
+      ({ endpoint } = await connectionCredentials(connection, provider, { env, store, signal }));
     } catch (error) {
       if (!(error instanceof AuthError)) throw error;
       throw new ResumeKeyError(error instanceof StorageError ? resumeAdvice(error) : error.message, { cause: error });
     }
+    // As the model's build compares them.
+    const other = provider === "azure" ? otherAzureResource(baseUrl, endpoint) : null;
+    if (other !== null) throw new ResumeKeyError(other);
   }
 }
 

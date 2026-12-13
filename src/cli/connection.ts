@@ -491,6 +491,19 @@ function signInEndpoint(provider: string, keyed: boolean, env: CliIo["env"], giv
   });
 }
 
+/**
+ * Return the URL whose models `yian models --provider` lists for `key`: where a run's calls with it go,
+ * as the key belongs to no other host, or `null` for Azure, which has no listing. Ollama's keeps the
+ * user name and password in its variable, which the listing sends.
+ *
+ * @throws {AuthError} As `signInEndpoint` does, for the variable.
+ */
+function listedEndpoint(provider: string, key: string | null, env: CliIo["env"]): string | null {
+  if (provider === "azure") return null;
+  const keyless = provider === "ollama" || (key === null && OPTIONAL_API_KEY_PROVIDERS.has(provider));
+  return keyless ? asAuthError("", () => keylessEndpoint(provider, env)[1]) : signInEndpoint(provider, true, env);
+}
+
 /** The settings a line of a listing shows of a connection; never a secret, only a header's name. */
 function shownSettings({ model, endpoint, organization, project, headerNames }: NamedConnection): string[] {
   const shown = model === null ? [] : [`model ${model}`];
@@ -1890,12 +1903,11 @@ export async function loginModels(
  *
  * `yian models --connection NAME` lists what the saved connection NAME is offered at its own endpoint
  * (`listConnectionModels`), refreshing a subscription's expiring token first. `yian models --provider
- * P` lists the model ids P's host gives the key read from stdin (none when stdin is empty or a
- * terminal), sorted; `--base-url` lists another host, and for openai `OPENAI_BASE_URL` does when it is
- * set. azure has no model listing. `--timeout` (default 8) bounds the whole listing, in seconds, but a
- * refresh that was sent is finished and saved, past it or a stop. Prints a `yian.cli.v1` document
- * `{models}` or `{error: {code, message, status}}` with `--json`, else one id per line, or the failure
- * on stderr.
+ * P` lists the model ids the host of P's runs (`listedEndpoint`) gives the key read from stdin (none
+ * when stdin is empty or a terminal), sorted; `--base-url` lists another host. azure has no model
+ * listing. `--timeout` (default 8) bounds the whole listing, in seconds, but a refresh that was sent is
+ * finished and saved, past it or a stop. Prints a `yian.cli.v1` document `{models}` or
+ * `{error: {code, message, status}}` with `--json`, else one id per line, or the failure on stderr.
  *
  * @returns 0; 1 when the listing fails; 130, printing nothing, when a signal stops a connection's.
  * @throws {UsageError} Not exactly one of `--connection` and `--provider` is given, `--base-url`
@@ -1932,13 +1944,13 @@ export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}
       key = text.trim() || null;
     }
     try {
-      // Runs with an openai key go to OPENAI_BASE_URL when it is set, so its key must not go to OpenAI's host.
-      const listedUrl = baseUrl ?? ((provider === "openai" && io.env("OPENAI_BASE_URL")) || null);
+      const listedUrl = baseUrl ?? listedEndpoint(provider, key, io.env);
       listed = await (deps.listModels ?? listModels)(provider, { apiKey: key, baseUrl: listedUrl, timeout });
     } catch (failure) {
-      if (!(failure instanceof ModelListError)) throw failure;
+      const timedOut = failure instanceof ModelListError && failure.timedOut;
+      if (!(failure instanceof ModelListError || failure instanceof AuthError)) throw failure;
       error = {
-        code: failure.timedOut ? "models.timeout" : "models.failed",
+        code: timedOut ? "models.timeout" : "models.failed",
         message: `Couldn't list the ${provider} models: ${failure.message}`,
         status: failure.status === null ? null : BigInt(failure.status),
       };

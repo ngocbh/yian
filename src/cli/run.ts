@@ -850,6 +850,8 @@ export interface RunServers {
   entries(): Record<string, ToolEntry>;
   /** Throw unless each server the flow names that the resumed run was started with is configured. */
   check(): void;
+  /** Whether there is any: the flow needs one (`needsMcp`) and the configs enable some. */
+  readonly any: boolean;
 }
 
 /**
@@ -886,6 +888,7 @@ export function runServers(
     check: () => {
       if (missing.length > 0) throw missingServers(missing);
     },
+    any: names.size > 0,
   };
 }
 

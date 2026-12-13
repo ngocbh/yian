@@ -60,6 +60,7 @@ import {
 } from "../runtime/log.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import type { Skill } from "../skills/catalog.ts";
+import { checkMcpSdk } from "../tools/mcp.ts";
 import { registeredTools, type ToolEntry } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { builtinType } from "../typesys/types.ts";
@@ -149,6 +150,8 @@ export interface InboxChatDeps {
   models?: ModelAccess | null;
   advance?: typeof advance;
   send?: typeof send;
+  /** Throws when the MCP SDK isn't installed (`checkMcpSdk`), for a test that has it. */
+  checkMcpSdk?: typeof checkMcpSdk;
 }
 
 /** A send of a host's to the chat's inbox (`InboxChatHost.news`). */
@@ -549,9 +552,9 @@ function inboxClosed(log: string, inbox: string): boolean {
  * (`--engine-trace` included), except that the inbox input is never asked for or supplied and
  * `host.inputs` are supplied beside the given ones. Skills are `host.skills`, or else read as
  * `yian run` reads them, once per chat, before any input prompt. So are the MCP configs without
- * `host.callTools`, and a resume that lacks a server its flow names, which the run was started with,
- * is refused then, its log as it was. A host failure prints `chat failed: <message>`, its stack below
- * under `engineTrace`, and exits 1.
+ * `host.callTools`. A resume that lacks a server its flow names, which the run was started with, is
+ * refused then, its log as it was, and so is any chat with servers while the MCP SDK isn't installed.
+ * A host failure prints `chat failed: <message>`, its stack below under `engineTrace`, and exits 1.
  *
  * With `options.resume` there is no `flowPath`: the chat picks up the run recorded in that log,
  * with the flow it recorded (`loadRecordedFlow`), as `yian run --resume` does. Its first move is an
@@ -965,6 +968,7 @@ export async function inboxChat(
       const servers = runServers(flow, options.mcpConfig ?? [], env.read, io, options.resume);
       // Now, not at the next move: the line the user types would be in the log before it.
       servers.check();
+      if (servers.any) await (deps.checkMcpSdk ?? checkMcpSdk)();
       callTools = servers.entries;
     }
     const perCall = callTools;

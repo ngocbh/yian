@@ -1129,6 +1129,7 @@ describe("runOrChat", () => {
    * `yian run`'s command on `flow` with a fresh log in `tmp` (`flow` undefined under `--resume`),
    * stdin and stderr fake TTYs when `tty`, `typed` written ahead, the chat's clock virtual and its
    * signals the test's; `models` serves its agents, and `env` holds their model and key.
+   * `checkMcpSdk` stands in for the look for the MCP SDK, which the tests have.
    */
   async function runOn(
     flow: string | undefined,
@@ -1136,9 +1137,10 @@ describe("runOrChat", () => {
       tty = true,
       typed = "",
       models,
+      checkMcpSdk,
       env = {},
       ...options
-    }: Partial<RunOrChatOptions> & { tty?: boolean; typed?: string; env?: Record<string, string> } & Pick<InboxChatDeps, "models"> = {},
+    }: Partial<RunOrChatOptions> & { tty?: boolean; typed?: string; env?: Record<string, string> } & Pick<InboxChatDeps, "models" | "checkMcpSdk"> = {},
   ) {
     const { io, stdin, stdout, stderr } = chatIo({ tty, env });
     stdin.write(typed);
@@ -1157,7 +1159,7 @@ describe("runOrChat", () => {
         ...options,
       },
       io,
-      { scheduler: virtualScheduler(Date.parse("2026-01-01T00:00:00Z")), signals, ...(models === undefined ? {} : { models }) },
+      { scheduler: virtualScheduler(Date.parse("2026-01-01T00:00:00Z")), signals, checkMcpSdk, ...(models === undefined ? {} : { models }) },
     );
     return { code, stdout: stdout(), stderr: stderr(), log };
   }
@@ -1467,8 +1469,27 @@ describe("runOrChat", () => {
     /** The look for the MCP SDK where it isn't installed. */
     const missingSdk = () => Promise.reject(new McpSdkMissingError("MCP servers need the MCP SDK; install it"));
 
+    test(
+      "without the MCP SDK a chat that has servers ends before its first line, with no log; one that has none goes on",
+      async () => {
+        const missing = { typed: BYE, env: XAI, checkMcpSdk: missingSdk };
+        const result = await runOn(flowFile(AGENT_CHAT), { ...missing, mcpConfig: [config(fake())] });
+        expect([result.code, result.stdout]).toEqual([1, ""]);
+        expect(result.stderr).toBe("chat failed: MCP servers need the MCP SDK; install it\n");
+        expect(existsSync(result.log)).toBe(false);
+
+        const off = config({ fake: { ...fake().fake, disabled: true } }, "off.json");
+        const model = new ScriptedModel([textReply("first"), textReply("bye")], { provider: "xai", model: "grok-4.3" });
+        const none = await runOn(flowFile(AGENT_CHAT), { ...missing, models: serving(model), mcpConfig: [off] });
+        expect([none.code, none.stdout], none.stderr).toEqual([0, "first\nbye\n"]);
+        const plain = await runOn(flowFile(ECHO), { ...missing, mcpConfig: [config(fake())] });
+        expect([plain.code, plain.stdout], plain.stderr).toEqual([0, "echo: hi\necho: \n"]);
+      },
+      2 * TIMEOUT,
+    );
+
     test.each(["sent", "taken"])(
-      "a line %s before the MCP SDK went missing is answered by a --resume once it is back, and the chat goes on",
+      "a line %s before the MCP SDK went missing is answered once it is back, and a --resume before then leaves the log as it was",
       async (how) => {
         const log = join(tmp, "line.jsonl");
         const env = (name: string) => (Object.hasOwn(XAI, name) ? XAI[name as keyof typeof XAI] : NO_ENV(name));
@@ -1487,9 +1508,17 @@ describe("runOrChat", () => {
             McpServer.prototype.openForRun = openForRun;
           }
         }
+        const before = readFileSync(log);
+        const options = { resume: log, env: XAI, mcpConfig: [config(fake())] };
+
+        const refused = await runOn(undefined, { ...options, typed: `again${ENTER}`, checkMcpSdk: missingSdk });
+        expect([refused.code, refused.stdout]).toEqual([1, ""]);
+        expect(refused.stderr).toBe("chat failed: MCP servers need the MCP SDK; install it\n");
+        expect(readFileSync(log)).toEqual(before);
+
         const replies = [callReply(["fake_echo", { text: "one" }, "c1"]), textReply("first"), textReply("bye")];
         const model = new ScriptedModel(replies, grok);
-        const chatting = runOn(undefined, { resume: log, env: XAI, models: serving(model), mcpConfig: [config(fake())] });
+        const chatting = runOn(undefined, { ...options, models: serving(model) });
         await until(() => model.requests.length === 2 && records(log).at(-1) instanceof RunWaitingRecord);
         stdin!.write(`/exit${ENTER}`);
         const result = await chatting;

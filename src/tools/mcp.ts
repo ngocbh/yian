@@ -2111,6 +2111,16 @@ async function loadSdk(stdio: boolean): Promise<{ sdk: typeof Sdk; defaultEnv: R
 }
 
 /**
+ * @internal Check that the MCP SDK is installed, for a host that goes on without its servers when it
+ * isn't, rather than have each run that uses one reject.
+ *
+ * @throws {McpSdkMissingError} The SDK is not installed.
+ */
+export async function checkMcpSdk(): Promise<void> {
+  await loadSdk(true);
+}
+
+/**
  * Return the error an HTTP connect failed with: under the `EraNegotiationFailed` wrappers that
  * the `auto` probe puts around it, so both modes report the same error.
  */

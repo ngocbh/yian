@@ -378,9 +378,10 @@ compaction keeps who said and did what.
 
 It also has the `composing-agents` skill, yian's guide to writing flows.
 
-`yian chat` reads `~/.yian/mcp.json` once, as it opens. If the file has an error, the chat prints it
-as a warning and goes on without your servers. A server named like one of the assistant's own tools
-is left out, with a note to the assistant.
+`yian chat` reads `~/.yian/mcp.json` once, as it opens. If the file has an error, or the
+[package MCP needs](/agents/#mcp-servers) isn't installed, the chat prints a warning and goes on
+without your servers. A server named like one of the assistant's own tools is left out, with a note
+to the assistant.
 
 ### Approvals
 

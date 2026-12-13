@@ -5,6 +5,7 @@
 
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -29,6 +30,7 @@ import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
+import { McpSdkMissingError } from "../../src/tools/mcp.ts";
 import { TOOL_REGISTRY, toolGroups } from "../../src/tools/registry.ts";
 import { NodeStepRecord, PoolCommitRecord, readRunLog } from "../../src/runtime/log.ts";
 import { toHost } from "../../src/typesys/values.ts";
@@ -392,12 +394,17 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
   );
 
   test.each([
-    ["isn't JSON", () => "{", "not valid JSON"],
-    ["names a server yian reserves the name of", () => JSON.stringify({ mcpServers: { ask: fake() } }), "server 'ask': the name is reserved"],
+    ["isn't JSON", () => "{", 0o600, "not valid JSON"],
+    ["names a server yian reserves the name of", () => JSON.stringify({ mcpServers: { ask: fake() } }), 0o600, "server 'ask': the name is reserved"],
+    // Its commands run as the user.
+    ["can be changed by others", () => JSON.stringify({ mcpServers: { fake: fake() } }), 0o620, "can be changed by other users"],
   ])(
     "are left out with a warning when the file %s, and the chat goes on",
-    async (_, text, problem) => {
+    async (_, text, mode, problem) => {
+      // Windows has no such bits to check.
+      if (mode !== 0o600 && process.platform === "win32") return;
       const path = userConfig(text());
+      chmodSync(path, mode);
       const { io, stdin, stdout, stderr } = chatIo();
       stdin.write("hi\n/exit\n");
       const model = new AnsweringModel(() => textReply("hello"));
@@ -415,6 +422,58 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "are left out with one warning when the MCP SDK isn't installed, from the flows it starts too",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { fake: fake() } }));
+      const agent = "a: {kind: agent, prompt: go, tools: [mcp]}";
+      writeFileSync(join(root, "go.yaml"), `id: go\nname: go\nnodes:\n  ${agent}\noutput: \${a.output}\n`);
+      const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true });
+      const script = [
+        textReply("hello"),
+        callReply(["flows_start", { flow: "go.yaml", inputs: {} }, "c1"]),
+        callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"]),
+        textReply("done"),
+      ];
+      // The flow's agent has no tools: its set is empty.
+      const model = new AnsweringModel((request) =>
+        request.tools.length === 0 ? textReply("from the flow") : (script.shift() ?? textReply("noted")),
+      );
+      const missing = new McpSdkMissingError("MCP servers need the MCP SDK; install it");
+      const chatting = runChat(io, model, undefined, { deps: { checkMcpSdk: () => Promise.reject(missing) } });
+      await until(() => screen().includes("You:"));
+      stdin.write(`hi${ENTER}`);
+      await until(() => stdout().includes("hello"));
+      stdin.write(`run go${ENTER}`);
+      await until(() => screen().includes("Run go.yaml"));
+      stdin.write(ENTER);
+      await until(() => stdout().includes("done"));
+      stdin.write(`/exit${ENTER}`);
+
+      expect((await chatting).code).toBe(0);
+      const warned = stderr().split("\n").filter((each) => each.includes("MCP SDK"));
+      expect(warned).toEqual([expect.stringContaining("warning: MCP servers need the MCP SDK; install it; the chat goes on without your MCP servers")]);
+      const read = model.requests.flatMap(toolResults);
+      expect(read.some((each) => each.includes('"status":"succeeded"') && each.includes('"output":"from the flow"'))).toBe(true);
+      expect(model.requests.map(mcpTools).flat()).toEqual([]);
+      expect(pids(pid)).toEqual([]);
+    },
+    2 * TIMEOUT,
+  );
+
+  test("a config with no server enabled needs no MCP SDK", async () => {
+    userConfig(JSON.stringify({ mcpServers: { fake: { ...fake(), disabled: true } } }));
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("/exit\n");
+    const missing = new McpSdkMissingError("MCP servers need the MCP SDK; install it");
+    const { code } = await runChat(io, new AnsweringModel(() => textReply("hello")), undefined, {
+      deps: { checkMcpSdk: () => Promise.reject(missing) },
+    });
+
+    expect(code).toBe(0);
+    expect(stderr()).not.toContain("warning:");
+  });
 
   test("can't be passed while a registered tool is named `mcp`, a usage error", async () => {
     const { io, stdin, stderr } = chatIo();

@@ -39,6 +39,7 @@ import {
 } from "../platform.ts";
 import { pendingCalls, skillGrants } from "../run.ts";
 import { type Skill, SkillError } from "../skills/catalog.ts";
+import { checkMcpSdk, McpSdkMissingError } from "../tools/mcp.ts";
 import { toolGroups } from "../tools/registry.ts";
 import { DOCS, FLOWS } from "./bundled.ts";
 import { bundledSkill } from "./bundled_skill.ts";
@@ -141,6 +142,8 @@ export interface ChatDeps {
   auth?: AuthDeps;
   /** The models `/model` offers (`loginModels`), for a test that mustn't read logins or list. */
   modelChoices?: () => Promise<{ models: readonly ModelChoice[]; failed: readonly string[] }>;
+  /** Throws when the MCP SDK isn't installed (`checkMcpSdk`), for a test that has it. */
+  checkMcpSdk?: typeof checkMcpSdk;
 }
 
 /** The labels of the pickers of earlier chats and of models. */
@@ -686,16 +689,20 @@ class ModelPicker {
 
 /**
  * Return the servers of `~/.yian/mcp.json`, read once for the chat and its child runs, each warning
- * printed on `io.stderr`; none with no such file. A bad one is a warning too: the chat goes on
- * without them.
+ * printed on `io.stderr`; none with no such file. A bad one is a warning too, as is the MCP SDK
+ * missing (`checkSdk`): the chat goes on without them.
  */
-function chatServers(env: Env, io: CliIo): NewServers {
+async function chatServers(env: Env, io: CliIo, checkSdk: () => Promise<void>): Promise<NewServers> {
   const user = userMcpConfig(env);
   const warn = configWarning(io);
   try {
-    if (statOrNull(user)?.isFile()) return loadMcpConfig([user], env, { warn, userConfig: user });
+    if (statOrNull(user)?.isFile()) {
+      const servers = loadMcpConfig([user], env, { warn, userConfig: user });
+      if (Object.keys(servers()).length > 0) await checkSdk();
+      return servers;
+    }
   } catch (error) {
-    if (!(error instanceof McpConfigError)) throw error;
+    if (!(error instanceof McpConfigError || error instanceof McpSdkMissingError)) throw error;
     warn(`${error.message}; the chat goes on without your MCP servers`);
   }
   return () => ({});
@@ -864,7 +871,7 @@ export async function chat(
     });
     return rootSkills;
   };
-  const servers = chatServers(env, out);
+  const servers = await chatServers(env, out, deps.checkMcpSdk ?? checkMcpSdk);
   const scheduler = deps.scheduler ?? realScheduler;
   const choices = deps.modelChoices ?? (() => loginModels(plainIo, deps.auth));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.

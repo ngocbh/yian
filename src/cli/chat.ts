@@ -53,7 +53,7 @@ import {
   loginModels,
   savedLogins,
   signIn,
-} from "./auth.ts";
+} from "./connection.ts";
 import {
   type ChatSession,
   chatSessions,

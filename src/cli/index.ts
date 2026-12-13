@@ -351,7 +351,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       ],
     },
     load: async () => {
-      const { auth } = await import("./auth.ts");
+      const { auth } = await import("./connection.ts");
       return auth;
     },
   },
@@ -418,7 +418,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       options: [JSON_OPTION],
     },
     load: async () => {
-      const { providers } = await import("./auth.ts");
+      const { providers } = await import("./connection.ts");
       return providers;
     },
   },
@@ -436,7 +436,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       ],
     },
     load: async () => {
-      const { models } = await import("./auth.ts");
+      const { models } = await import("./connection.ts");
       return models;
     },
   },
@@ -448,7 +448,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       options: [JSON_OPTION],
     },
     load: async () => {
-      const { configCheck } = await import("./auth.ts");
+      const { configCheck } = await import("./connection.ts");
       return configCheck;
     },
   },
@@ -466,7 +466,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       options: [],
     },
     load: async () => {
-      const { configEmbedding } = await import("./auth.ts");
+      const { configEmbedding } = await import("./connection.ts");
       return configEmbedding;
     },
   },

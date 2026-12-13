@@ -27,7 +27,7 @@ import {
   models,
   openBrowser,
   providers,
-} from "../../src/cli/auth.ts";
+} from "../../src/cli/connection.ts";
 import { type CliIo, type OptionValue, type ParsedArgs, UsageError, type Writer } from "../../src/cli/utils.ts";
 import { current, withEnv } from "../../src/defaults.ts";
 import { PROVIDER_API_KEY_ENV } from "../../src/llm_clients/api_key_env.ts";

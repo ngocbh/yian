@@ -4148,7 +4148,10 @@ export interface AgentCallAttempt {
   readonly usage: AgentCallUsage | null;
 }
 
-/** The request an AGENT model call sent, rebuilt (see `agentCall`). */
+/**
+ * The request of an AGENT model call, rebuilt (see `agentCall`), as it was before the provider's protocol left out
+ * reasoning that can't go back and before an image became a note (`callModel`).
+ */
 export interface AgentCallRequest {
   /** The model the call reached, as its step records it. */
   readonly model: string;
@@ -4318,7 +4321,7 @@ function listedToolCalls(
 }
 
 /**
- * Rebuild one AGENT model call of the run log at `log`: the request it sent, and what it got back.
+ * Rebuild one AGENT model call of the run log at `log`: its request, and what it got back.
  *
  * The log is replayed as `foldRunLog` replays it, up to the node's last step, so the recorded
  * flow is used whatever the files on disk hold now. The node is bound from the replayed pool when

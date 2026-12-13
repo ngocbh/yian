@@ -465,7 +465,8 @@ The file uses the `mcpServers` format other MCP clients use:
   that list.
 - The config files are read only when the flow names a tool yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
-  tools, and its system prompt says the server didn't start. A call to it is a failed call, which
+  tools, and its system prompt says the server didn't start. `yian run` and `yian chat`
+  [warn you](/cli/#skills-and-mcp-servers) with the reason. A call to it is a failed call, which
   the model reads. A later agent, or call, in the same run reads that failure without starting the
   server again; a resumed run tries again. A TOOL node starts it again on each of its `retries:`,
   a failed start counting as an attempt, then fails.

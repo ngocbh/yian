@@ -1467,17 +1467,31 @@ const servers = toolGroups({
 await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
 ```
 
-- A flow names each server by its own key, as a top-level one: `github` or `{github: [search]}`,
-  whose tool shows as `github_search`. It can't grant the set's key, `mcp`.
+- An agent grants the whole set by its key, `tools: [mcp]`. Or it names one server by its own key,
+  as a top-level one: `github` or `{github: [search]}`. `{mcp: [github]}` is refused. Either way a
+  tool shows as `github_search`, and `beforeToolCall` reads its server's key, never the set's.
 - A key names one server in a call: the top-level entry of that key, else the first set's in
   `tools` order. No other server under that key opens.
+- A granted set's server is left out, and never opens, when its key names another entry of the call,
+  or when the agent's `tools:` use that name for something else, such as `search` for `toolbox`'s
+  tool. It is also left out when one of its tools would show under a name that another of the agent's
+  tools has, that yian reserves or that a model can't call. A line of the system prompt says so, and
+  the server's `left_out` entry in the `tools_offered` step has the `reason` `name_clash`,
+  `reserved_name` or `bad_name`. When the agent names the server itself, such a tool name fails the
+  agent's start instead.
+- The agents of a flow granted as a tool, of a `call:` child, and of a child run you pass the set to
+  may grant it too. `beforeToolCall` is asked about each call their models make, but not about a TOOL
+  node's, which the flow's author wrote: a flow that calls `{github: merge}` from a TOOL node runs it
+  unchecked.
+- Pass a set an agent grants to each `advance` too, or the resume is refused. It may be empty:
+  `toolGroups({})`.
 - A bare name finds a static group's tool before a set's server of that key. `runFlow` refuses a
   flow that also names the server as a group, such as `search` beside `{search: [query]}`, in the
   same node or another: name the tool as `{toolbox: [search]}`.
 - A set is fixed for one call, and the next may pass other servers. A server you pass unopened
   belongs to one call at a time, so build new ones for each `runFlow` and `advance`. One you
-  opened yourself is used as it is, and stays open; name it by its key, as a bare name doesn't
-  reach its tools there.
+  opened yourself is used as it is, and stays open; name it by its key or grant the set, as a bare
+  name doesn't reach its tools there.
 - The run lists a server once and reuses the list for every later server with the same key, `version`
   and `tools` filter. So give two servers that take turns under one key, such as one person's and
   their team's `github`, each its own `version`.
@@ -1504,6 +1518,8 @@ leave out a server the run opens on first use, such as one a person turned off, 
   `MCP server 'github' doesn't offer the tool 'x' now`.
 - In both cases the call is refused before its arguments are checked and before `beforeToolCall`
   is asked, and no server starts for it.
+- An agent that starts with a tool set is offered the servers the set holds now. It reads no line
+  about one that left the set. An agent already running isn't offered one added since.
 - A call that a crash cut off may have run. The model reads that its outcome is unknown. A TOOL
   node's failure says the same when the server no longer takes the call, with why. When the server
   doesn't start again, the failure lists the cut attempt as `unfinished`.
@@ -1513,7 +1529,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 - For a TOOL node that calls a bare name, a static tool passed at a resume answers before a server
   of the same name, unless the run started with that server.
 - `yian run --resume` leaves no server out: it [stops](/cli/#run-logs-and-resuming) when no MCP
-  config has one the run started with.
+  config has one the run started with. It passes no tool set, so it can't resume a run that grants one.
 - When the tools differ from an earlier start's, some Claude models get the history
   [without its thinking](/agents/#a-list-prompt).
 

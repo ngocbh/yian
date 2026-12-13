@@ -27,25 +27,29 @@ import { loadConfinedText } from "../../src/cli/confined_load.ts";
 import { main } from "../../src/cli/index.ts";
 import { defaultIdentity, defaultLocation, projectKey } from "../../src/cli/memory_bind.ts";
 import { type CliIo, MissingKeyError } from "../../src/cli/utils.ts";
+import type { NewServers } from "../../src/cli/mcp_config.ts";
 import type { ApproveRequest } from "../../src/cli/terminal.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import type { Env } from "../../src/defaults.ts";
 import type { Embed } from "../../src/llm/embeddings.ts";
-import { type Response, ToolResultPart } from "../../src/llm/messages.ts";
+import { type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { compareCodeUnits } from "../../src/diagnostics.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionStore } from "../../src/llm_clients/index.ts";
+import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
-import { lockFile } from "../../src/platform.ts";
+import { lockFile, realScheduler } from "../../src/platform.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { ToolContext } from "../../src/tools/context.ts";
 import { toolText } from "../../src/nodes/agent/results.ts";
 import { isReportedToolError } from "../../src/tools/errors.ts";
 import { type FunctionTool, stringArguments, tool } from "../../src/tools/function_tools.ts";
+import { type McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import type { ToolEntry } from "../../src/tools/registry.ts";
 import { ASKED, FORGED } from "../helpers/forged_messages.ts";
 import { besideDecoys } from "../helpers/decoy_store.ts";
+import { namedOptions } from "../helpers/mcp_helpers.ts";
 import { callReply, NO_ENV, responsesText, serving, textReply, withFetch } from "../helpers/run_state_fixtures.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
@@ -92,6 +96,10 @@ function host(fields: Partial<ChatToolHost> = {}): ChatToolHost {
     ...fields,
   };
 }
+
+/** The text of each tool result in `request`, in order. */
+const toolResults = (request: Request): string[] =>
+  request.messages.flatMap((message) => message.parts.filter((part) => part instanceof ToolResultPart).map((part) => part.content));
 
 /** What `promise` rejected with. */
 async function rejection(promise: Promise<unknown>): Promise<Error> {
@@ -194,7 +202,7 @@ output: done
   function runTools(
     answer: string | null = "Approve",
     scheduler = heldScheduler().scheduler,
-    children: { env?: Env; embed?: Embed } = {},
+    children: { env?: Env; embed?: Embed; servers?: NewServers; models?: ModelAccess } = {},
   ) {
     runs = new ChatRuns({
       root,
@@ -204,8 +212,9 @@ output: done
       llmConfig: {},
       scheduler,
       skillsFor: () => null,
-      connections: false,
+      ...(children.models === undefined ? { connections: false } : { models: children.models }),
       ...(children.embed === undefined ? {} : { embed: children.embed }),
+      ...(children.servers === undefined ? {} : { servers: children.servers }),
     });
     const requests: ApproveRequest[] = [];
     const owner = runs.owner({ runId: "chat-1", group: "flows", label: "yian-chat" });
@@ -334,6 +343,67 @@ output: done
       expect(requests[0]!.body).toBe("Starts main.yaml in the background.\ninputs: {}\nnode kinds: call, tool\ntools it calls: sleep");
     },
     TIMEOUT,
+  );
+
+  // Each row: the nodes of a flow, and the servers its card names.
+  test.each([
+    ["an agent granted the set `mcp`", "work: {kind: agent, prompt: go, tools: [sleep, mcp]}", "github, linear"],
+    ["an agent granted one server's tool", "work: {kind: agent, prompt: go, tools: [{github: [search]}]}", "github"],
+    ["a TOOL node calling a server", "work: {kind: call, call: {linear: search}}", "linear"],
+    ["an agent granted neither", "work: {kind: agent, prompt: go, tools: [sleep]}", null],
+  ])(
+    "the approval names the MCP servers the flow reaches: %s",
+    async (_, node, reached) => {
+      const text = `id: go\nname: go\nllm_config: {provider: openai, model: test-model}\nnodes:\n  ${node}\noutput: \${work.output}\n`;
+      writeFileSync(join(root, "go.yaml"), text);
+      const server = () => mcpServer({ command: join(tmp, "missing") });
+      const { requests, invoke } = runTools("Reject", heldScheduler().scheduler, {
+        servers: () => ({ linear: server(), github: server() }),
+      });
+      expect(await invoke("flows_start", { flow: "go.yaml", inputs: {} })).toBe("not started: rejected");
+      const lines = requests[0]!.body.split("\n");
+      const at = lines.findIndex((line) => line.startsWith("MCP servers"));
+      if (reached === null) expect(at).toBe(-1);
+      else {
+        expect(lines[at]).toBe(`MCP servers it can reach: ${reached} (their calls aren't approved one by one)`);
+        expect(lines[at - 1]).toStartWith("tools it");
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a started flow reaches the chat's MCP servers in the set `mcp`, new ones each time it goes on",
+    async () => {
+      const text =
+        "id: served\nname: served\nllm_config: {provider: openai, model: test-model}\ninput: {m: !Inbox(Message)}\nnodes:\n" +
+        "  first: {kind: agent, tools: [mcp], prompt: hi}\n" +
+        '  heard: {kind: call, runs_after: [first], call: take, input: {from: "${input.m}", take: one}}\n' +
+        "  then: {kind: agent, runs_after: [heard], tools: [mcp], prompt: more}\noutput: ${then.output}\n";
+      writeFileSync(join(root, "served.yaml"), text);
+      const built: McpServer[] = [];
+      const servers = () => {
+        const notes = mcpServer({ ...namedOptions("read"), label: "notes" });
+        built.push(notes);
+        return { notes };
+      };
+      const replies = [callReply(["notes_read", {}, "c1"]), textReply("a"), callReply(["notes_read", {}, "c2"]), textReply("b")];
+      const model = new ScriptedModel(replies, { provider: "openai", model: "test-model" });
+      const env = (name: string) => (name === "OPENAI_API_KEY" ? "test-key" : NO_ENV(name));
+      const { json, requests } = runTools("Approve", realScheduler, { env, servers, models: serving(model, env) });
+
+      await json("flows_start", { flow: "served.yaml", inputs: {} });
+      expect(await settledJson(json, "r1")).toMatchObject({ status: "waiting" });
+      await json("flows_message", { run: "r1", inbox: "m", text: "go" });
+
+      expect(await settledJson(json, "r1")).toMatchObject({ status: "succeeded", output: "b" });
+      expect(model.requests.map((request) => request.tools.map(({ name }) => name))).toEqual(Array(4).fill(["notes_read"]));
+      expect(toolResults(model.requests.at(-1)!)).toEqual(["read ran"]);
+      // One approval, for the start: none for a call.
+      expect(requests).toHaveLength(1);
+      expect(built.filter((server) => server.isOpen)).toEqual([]);
+    },
+    2 * TIMEOUT,
   );
 
   test(

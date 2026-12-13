@@ -5,7 +5,7 @@
  * wrote it. How the reply reads the summary: as data, in one user message.
  */
 
-import { expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 import { loadFlow } from "../../src/compose/loader.ts";
 import { encodeBody, escapeAuthorTags } from "../../src/llm/body.ts";
-import type { Request } from "../../src/llm/messages.ts";
+import { type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { Gemini } from "../../src/llm/protocols/gemini.ts";
 import { OllamaChat } from "../../src/llm/protocols/ollama_chat.ts";
@@ -22,13 +22,17 @@ import { OpenAIResponses } from "../../src/llm/protocols/openai_responses.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import { advance, close, runFlow, send, staticNodes } from "../../src/run.ts";
+import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
+import { mcpServer } from "../../src/tools/mcp.ts";
+import { toolGroups } from "../../src/tools/registry.ts";
 import { builtinType } from "../../src/typesys/types.ts";
 import { canonicalTypeLabel, isInboxType, typeEquals } from "../../src/typesys/values.ts";
 import { writeRunFile } from "../../src/nodes/agent/context.ts";
-import { NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { childAlive, killMarkers, namedOptions, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
+import { callReply, NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { grantText } from "../../src/tools/grants.ts";
 
 /** The skill the reply agent is granted, as a stand-in. */
@@ -103,6 +107,7 @@ test("the reply agent gets the tools, the skill and steering, with no tool-call 
     "report_issue",
     "author_flow",
     "review_flow",
+    "mcp",
   ]);
   expect(reply.skills).toEqual(["composing-agents"]);
   expect(reply.steerInbox).toBe(true);
@@ -254,14 +259,17 @@ test("the report flow's scrub redacts each kind of secret and shows the home as 
   ]);
 });
 
-/** A stand-in for each tool the chat's reply agent is granted, and its `flows` group; none is called here. */
-function replyToolStubs() {
+/**
+ * A stand-in for each tool the chat's reply agent is granted, which answers `the chat's <name>`,
+ * its `flows` group and the set `mcp` of its MCP servers.
+ */
+function replyToolStubs(mcp = toolGroups({})) {
   const names = [
     "list_flows", "read_flow", "check_flow", "write_flow", "read_docs", "report_issue", "author_flow", "review_flow",
   ];
   const parameters = { type: "object", properties: {} };
-  const stub = (name: string) => tool({ name, description: name, parameters, execute: () => "" });
-  return { ...Object.fromEntries(names.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")] };
+  const stub = (name: string) => tool({ name, description: name, parameters, execute: () => `the chat's ${name}` });
+  return { ...Object.fromEntries(names.map((name) => [name, stub(name)])), flows: [stub("start"), stub("status")], mcp };
 }
 
 /** A user message holding `text`; authored `yian` when `yian`. */
@@ -367,17 +375,23 @@ test("a transcript and a model given at the start seed the chat's first reply", 
   }
 });
 
-/** The chat flow run in a fresh folder with stand-ins, its scripted model answering `replies`. */
-async function chatFlowRun(replies: string[], inputs: Record<string, unknown> = {}) {
+/**
+ * The chat flow run in a fresh folder with stand-ins, its scripted model answering `replies` and
+ * each call of the run given the MCP servers `mcp` makes.
+ */
+async function chatFlowRun(replies: (string | Response)[], inputs: Record<string, unknown> = {}, mcp = () => toolGroups({})) {
   const dir = mkdtempSync(join(tmpdir(), "yian-chat-flow-"));
   const flow = await loadChat();
   const log = join(dir, "log.jsonl");
-  const model = new ScriptedModel(replies.map(textReply), { provider: "xai", model: "grok-4.3" });
+  const scripted = replies.map((each) => (typeof each === "string" ? textReply(each) : each));
+  const model = new ScriptedModel(scripted, { provider: "xai", model: "grok-4.3" });
   const access = serving(model);
   const llmConfig = { provider: "xai", model: "grok-4.3" };
   const options = {
     env: NO_ENV,
-    tools: replyToolStubs(),
+    get tools() {
+      return replyToolStubs(mcp());
+    },
     skills: new Map([[SKILL.name, SKILL]]),
     models: access,
   };
@@ -906,4 +920,106 @@ test("the budget counts an image as the length of its mark in the summary", asyn
   const below = await compact(image, { budget: 13n, keep: 0n });
   expect(below.result.output).toEqual({ summary: "S", history: [] });
   expect(below.model.requests).toHaveLength(1);
+});
+
+describe("the assistant's MCP servers", () => {
+  const SLOW = 30_000;
+  let dir: string;
+  let pid: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "yian-chat-mcp-"));
+    pid = join(dir, "pid");
+  });
+
+  afterEach(() => {
+    killMarkers([pid]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  afterAll(() => expect(strayProcesses()).toEqual([]));
+
+  /** What the reply agent is offered with no MCP server. */
+  const OWN = [
+    "check_flow", "list_flows", "read_docs", "read_flow", "report_issue", "write_flow", "author_flow", "review_flow", "flows_start", "flows_status",
+    "load_skill",
+  ].sort();
+
+  /** The names of the tools `request` offers, sorted. */
+  const offered = (request: Request) => request.tools.map((each) => each.name).sort();
+
+  /** The text of the last message of `request`, a tool's result. */
+  const lastResult = (request: Request) => (request.messages.at(-1)!.parts[0] as ToolResultPart).content;
+
+  /** What the first reply's start recorded of the sets and groups it was offered and not. */
+  const offer = (log: string) =>
+    readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.step["kind"] === "tools_offered" ? [record.step] : []))[0]!;
+
+  const note = (server: string) => `The tools of MCP server '${server}' aren't offered: their names can't be used here.`;
+
+  test("with none, it is offered its own tools alone, and its prompt says nothing of servers", async () => {
+    const run = await chatFlowRun(["hello", "Greeting"]);
+    try {
+      expect((await run.turn(said("hi"))).status).toBe("waiting");
+      expect(offered(run.model.requests[0]!)).toEqual(OWN);
+      expect(run.model.requests[0]!.messages[0]!.text()).not.toContain("aren't offered");
+      expect(offer(run.log)).toMatchObject({ sets: { mcp: [] }, groups: [], left_out: [] });
+    } finally {
+      run.done();
+    }
+  });
+
+  test(
+    "are offered to it beside its own tools, each turn's new",
+    async () => {
+      const server = () => mcpServer({ ...stdioOptions("--only", "echo", "--marker", pid), label: "fake" });
+      const script = [callReply(["fake_echo", { text: "hi" }, "c1"]), "done", "Echoing", callReply(["fake_echo", { text: "bye" }, "c2"]), "again"];
+      const run = await chatFlowRun(script, {}, () => toolGroups({ fake: server() }));
+      try {
+        expect((await run.turn(said("echo hi"))).status).toBe("waiting");
+        expect(offered(run.model.requests[0]!)).toEqual([...OWN, "fake_echo"].sort());
+        expect(lastResult(run.model.requests[1]!)).toBe("hi");
+        // The call that names the chat is given no tool.
+        expect(offered(run.model.requests[2]!)).toEqual([]);
+        expect((await run.turn(said("echo bye"))).status).toBe("waiting");
+        expect(lastResult(run.model.requests[4]!)).toBe("bye");
+        for (const each of pids(pid)) expect(await waitFor(() => !childAlive(each), 5_000)).toBe(true);
+      } finally {
+        run.done();
+      }
+    },
+    SLOW,
+  );
+
+  test(
+    "that would take the names of its own tools, or of the set, are left out with a note",
+    async () => {
+      const never = () => mcpServer({ ...stdioOptions("--marker", pid), label: "never" });
+      // `list`'s tool `flows` would show as `list_flows`.
+      const servers = () => ({ read_flow: never(), list: mcpServer({ ...namedOptions("flows"), label: "list" }), flows: never(), mcp: never() });
+      const run = await chatFlowRun(
+        [callReply(["read_flow", {}, "c1"], ["list_flows", {}, "c2"]), "done", "Reading"],
+        {},
+        () => toolGroups(servers()),
+      );
+      try {
+        expect((await run.turn(said("list my flows"))).status).toBe("waiting");
+        const [first, second] = run.model.requests;
+        expect(offered(first!)).toEqual(OWN);
+        const system = first!.messages[0]!.text();
+        for (const key of Object.keys(servers())) expect(system).toContain(note(key));
+        const left = offer(run.log)["left_out"] as { group: string; reason: string }[];
+        expect(left.map(({ group, reason }) => [group, reason]).sort()).toEqual(
+          ["flows", "list", "mcp", "read_flow"].map((key) => [key, "name_clash"]),
+        );
+        const results = second!.messages.flatMap((message) => message.parts.filter((part) => part instanceof ToolResultPart));
+        expect(results.map((part) => part.content)).toEqual(["the chat's read_flow", "the chat's list_flows"]);
+        // One that its key alone rules out never starts.
+        expect(pids(pid)).toEqual([]);
+      } finally {
+        run.done();
+      }
+    },
+    SLOW,
+  );
 });

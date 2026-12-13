@@ -45,8 +45,8 @@ import type { Skill } from "../skills/catalog.ts";
 import type { ToolContext } from "../tools/context.ts";
 import { ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
-import { grantText, visibleToolName } from "../tools/grants.ts";
-import type { ToolEntry } from "../tools/registry.ts";
+import { grantName, grantText, visibleToolName } from "../tools/grants.ts";
+import { type ToolEntry, toolGroups } from "../tools/registry.ts";
 import {
   type ChatToolHost,
   chatFileTools,
@@ -61,6 +61,7 @@ import {
 import { type AuthoredGrant, AUTHOR_TOOLS, loadAuthorFlow, loadReviewFlow, REVIEW_TOOLS } from "./authoring.ts";
 import { loadConfinedText } from "./confined_load.ts";
 import { unifiedDiff } from "./diff.ts";
+import { MCP_SET, type NewServers } from "./mcp_config.ts";
 import {
   bindMemories,
   type CliMemory,
@@ -122,7 +123,7 @@ export interface ChatRunToolsOptions {
 export type ChatRunsOptions = ChatRunsSettings & ChildFlowsModels;
 
 /** What the chat's child runs need beside their connections. */
-interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memories" | "preflight" | "onConsole"> {
+interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memories" | "preflight" | "onConsole" | "tools"> {
   /** The folder the chat's flows are confined to: their CODE files must resolve inside it. */
   root: string;
   /** The home folder whose `~/.yian/memory` holds the children's default memories. */
@@ -134,6 +135,8 @@ interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memori
    * the chat's terminal; `null` (the default) leaves it on the console.
    */
   consoleFile?: string | null;
+  /** The chat's MCP servers, which each pass of a child gets new in the tool set `mcp`; none when absent. */
+  servers?: NewServers;
 }
 
 /**
@@ -158,11 +161,13 @@ function consoleTo(file: string): ConsoleHook {
  * and its model, which never hold one.
  */
 export class ChatRuns extends ChildFlows {
+  /** The names of the MCP servers a child may reach. */
+  readonly servers: readonly string[];
   readonly #home: string;
   readonly #env: Env;
   readonly #store: ConnectionStore | false | undefined;
 
-  constructor({ root, home, embed, consoleFile = null, ...options }: ChatRunsOptions) {
+  constructor({ root, home, embed, consoleFile = null, servers = () => ({}), ...options }: ChatRunsOptions) {
     const { env } = options;
     const store = givenConnections(options, env);
     super({
@@ -197,7 +202,9 @@ export class ChatRuns extends ChildFlows {
         },
       },
       onConsole: consoleFile === null ? null : consoleTo(consoleFile),
+      tools: () => ({ [MCP_SET]: toolGroups(servers()) }),
     });
+    this.servers = Object.keys(servers());
     this.#home = home;
     this.#env = env;
     this.#store = store;
@@ -288,20 +295,28 @@ function startDigest(flow: ComposedFlow, text: string, files: readonly string[],
 
 /**
  * What the flow `flow` can do, over its own nodes and the flows it uses: the node kinds, the
- * tools its TOOL nodes call, the tools and skills its agents are granted, and whether it runs
- * code, with the files its CODE references import (`files`, as shown); one line each, for the
- * approval card.
+ * tools its TOOL nodes call, the tools its agents are granted, which of the chat's MCP `servers`
+ * they reach, the skills its agents are granted, and whether it runs code, with the files its CODE
+ * references import (`files`, as shown); one line each, for the approval card.
  */
-function capabilities(flow: ComposedFlow, files: readonly string[]): string[] {
+function capabilities(flow: ComposedFlow, files: readonly string[], servers: readonly string[]): string[] {
   const kinds = new Set<string>();
   const called = new Set<string>();
   const granted = new Set<string>();
+  // The tools and tool groups the nodes name: a server by its key, or all of them by the set's.
+  const wanted = new Set<string>();
   for (const [, node] of staticNodes(flow)) {
     // Every flow has its start and end; they do nothing to approve.
     if (node.kind !== "start" && node.kind !== "end") kinds.add(node.kind);
     const call = node.hostToolCall();
-    if (call !== null) called.add(visibleToolName(call.group, call.toolId));
-    for (const grant of node.grantedTools()) granted.add(grantText(grant));
+    if (call !== null) {
+      called.add(visibleToolName(call.group, call.toolId));
+      if (call.module === null) wanted.add(call.group ?? call.toolId);
+    }
+    for (const grant of node.grantedTools()) {
+      granted.add(grantText(grant));
+      wanted.add(grantName(grant));
+    }
   }
   const skills = new Set<string>();
   for (const [, grant] of skillGrants(flow.compiled)) {
@@ -311,6 +326,10 @@ function capabilities(flow: ComposedFlow, files: readonly string[]): string[] {
   const lines = [`node kinds: ${listed(kinds) || "none"}`];
   if (called.size > 0) lines.push(`tools it calls: ${listed(called)}`);
   if (granted.size > 0) lines.push(`tools its agents may call: ${listed(granted)}`);
+  const reached = servers.filter((name) => wanted.has(name) || wanted.has(MCP_SET));
+  if (reached.length > 0) {
+    lines.push(`MCP servers it can reach: ${listed(new Set(reached))} (their calls aren't approved one by one)`);
+  }
   if (skills.size > 0) lines.push(`skills its agents get: ${listed(skills)}`);
   if (kinds.has("code")) {
     const named = files.length > 0 ? `; files: ${files.join(", ")}` : "";
@@ -378,7 +397,7 @@ function chatStart(
         if (error instanceof Error) return error.message;
         throw error;
       }
-      const can = capabilities(flow, files.map((each) => slashed(relative(root, each))));
+      const can = capabilities(flow, files.map((each) => slashed(relative(root, each))), runs.servers);
       // The user sees when a flow (a draft, say) would use a memory another flow made. Which one it
       // binds is part of what is approved; whether it exists yet isn't.
       const named = memories.map(({ input, identity }) => `${input} → ${identity}`);

@@ -133,6 +133,7 @@ defs:
           - report_issue
           - author_flow
           - review_flow
+          - mcp                          # the user's MCP servers
         skills: [composing-agents]
         system_prompt: |-
           You are Yian, yian's assistant in `yian chat`. You work with the user on their flows:

@@ -1025,6 +1025,49 @@ export class ConnectionStore {
   }
 
   /**
+   * Copy the connection `name` of the store `other` here, as `options.as` or under its own name: how
+   * a connection checked in a store of its own, at a private temporary path, is saved. It is added as
+   * `add` adds one, so its id is minted or kept by this store's rules, not `other`'s.
+   *
+   * The entry and its secret are read holding the connection's own lock in `other`, as a refresh
+   * does: this waits for one in progress, in any process, and copies the tokens it wrote. Where the
+   * refreshing process died, the lock is free and the stored tokens are copied; if the server had
+   * already rotated them, the next refresh says to sign in again. `other` is left as it was, so stop
+   * using a subscription's copy there: a refresh by either store ends the other's login.
+   *
+   * A signal of either store ends the wait.
+   *
+   * @throws AuthError `other` has no connection `name`, or as `add` throws.
+   * @throws ConnectionFault The connection was removed or replaced during the wait.
+   * @throws {TypeError} `other` isn't a `ConnectionStore`.
+   * @throws {RangeError} `other` is this store.
+   */
+  async addFrom(
+    other: ConnectionStore,
+    name: string,
+    options: { as?: string; makeDefault?: boolean } = {},
+  ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
+    if (!(other instanceof ConnectionStore)) throw new YianTypeError("addFrom takes the ConnectionStore to copy from");
+    if (other.path === this.path) {
+      throw new YianRangeError("addFrom copies a connection of another store; `rename` gives this one's another name");
+    }
+    const { as = name, makeDefault } = options;
+    savedName(name);
+    savedName(as);
+    const source = other.#file;
+    const signals = [this.#file.signal, source.signal].filter((signal) => signal !== undefined);
+    const signal = AbortSignal.any(signals);
+    signal.throwIfAborted();
+    const read = () => source.snapshot(other.#parse) ?? emptyStore();
+    const [{ id }] = found(read(), name);
+    const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(
+      () => pinned(read(), id, name),
+      { path: `${other.path}.${id}.lock`, signal },
+    );
+    return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault });
+  }
+
+  /**
    * Remove the saved connection `name`, and clear the store's default and its provider's when
    * they name it; return which it cleared. No other connection takes their place.
    *

@@ -1769,6 +1769,174 @@ describe("ConnectionStore credentials", () => {
   });
 });
 
+describe("ConnectionStore addFrom", () => {
+  let tmp: string;
+  let real: ConnectionStore;
+  let unsaved: ConnectionStore;
+
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(join(tmpdir(), "yian-unsaved-"));
+    real = new ConnectionStore(join(tmp, "real", "auth.json"));
+    unsaved = new ConnectionStore(join(tmp, "unsaved", "auth.json"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /** An openai API key with everything a connection can hold. */
+  const full = (key = "sk-work"): ConnectionFields => ({
+    provider: "openai",
+    credentials: new ApiKeyCredentials(key, { "X-Team": "team-secret" }),
+    model: "gpt",
+    endpoint: "https://eu.api.openai.com/v1",
+    organization: "org-1",
+    project: "proj-1",
+  });
+
+  /** An openai subscription of `accountId`, expired at epoch second 900 by default. */
+  const subscribed = (accessToken: string, refreshToken: string, accountId = "acct", expiresAt = 900): ConnectionFields => ({
+    provider: "openai",
+    credentials: new OAuthCredentials({ accessToken, refreshToken, expiresAt, accountId }),
+    model: "gpt",
+  });
+
+  /** What `store`'s file holds of the connection `name`, without its id. */
+  function held(store: ConnectionStore, name: string): Record<string, unknown> {
+    const { id, ...entry } = JSON.parse(fs.readFileSync(store.path, "utf8")).connections[name];
+    expect(id).toMatch(/^c_[0-9a-f]{32}$/);
+    return entry;
+  }
+
+  test("copies a connection and its secret whole, under its name or another, and leaves the source as it was", async () => {
+    const source = await unsaved.add("work", full());
+    const before = fs.readFileSync(unsaved.path);
+    const added = await real.addFrom(unsaved, "work");
+    expect(added).toEqual({ connection: real.get("work")!, keptId: false, keyChanged: false });
+    // A connection new to a store is minted an id there.
+    expect(added.connection.id).not.toBe(source.connection.id);
+    expect(held(real, "work")).toEqual(held(unsaved, "work"));
+    await real.addFrom(unsaved, "work", { as: "eu" });
+    expect(held(real, "eu")).toEqual(held(unsaved, "work"));
+    expect([real.read().default, real.read().providerDefaults]).toEqual(["work", { openai: "work" }]);
+    await real.addFrom(unsaved, "work", { as: "eu", makeDefault: true });
+    expect([real.read().default, real.read().providerDefaults]).toEqual(["eu", { openai: "eu" }]);
+    expect(fs.readFileSync(unsaved.path)).toEqual(before);
+
+    await unsaved.add("box", { provider: "ollama", credentials: null, model: "llama3" });
+    await real.addFrom(unsaved, "box");
+    expect(held(real, "box")).toEqual(held(unsaved, "box"));
+  });
+
+  test("keeps the id of the connection it replaces by `add`'s rules", async () => {
+    const { connection: work } = await real.add("work", full("sk-old"));
+    const { connection: me } = await real.add("me", subscribed("old", "old-refresh"));
+    await unsaved.add("work", full("sk-new"));
+    await unsaved.add("me", subscribed("new", "new-refresh"));
+    await unsaved.add("other", subscribed("other", "other-refresh", "acct-2"));
+    const replaced = async (name: string, as?: string) => {
+      const { connection, keptId, keyChanged } = await real.addFrom(unsaved, name, { as });
+      return [connection.id, keptId, keyChanged];
+    };
+    expect(await replaced("work")).toEqual([work.id, true, true]);
+    expect(await replaced("me")).toEqual([me.id, true, false]);
+    expect(held(real, "me")).toEqual(held(unsaved, "me"));
+    expect(await replaced("other", "me")).toEqual([expect.not.stringContaining(me.id), false, false]);
+  });
+
+  test("waits for a refresh of the source in progress, and saves the tokens it got", async () => {
+    const { connection } = await unsaved.add("me", subscribed("old", "old-refresh"));
+    const [asked, answer] = [Promise.withResolvers<void>(), Promise.withResolvers<OAuthCredentials>()];
+    const refreshed = unsaved.credentials(connection.id, {
+      name: "me",
+      refresh: () => {
+        asked.resolve();
+        return answer.promise;
+      },
+    });
+    await asked.promise;
+    let settled = false;
+    const added = real.addFrom(new ConnectionStore(unsaved.path), "me").finally(() => {
+      settled = true;
+    });
+    await realScheduler.sleep(250);
+    expect([settled, fs.existsSync(real.path)]).toEqual([false, false]);
+    const fresh = { accessToken: "new", refreshToken: "new-refresh", expiresAt: 4_000_000_000, accountId: "acct" };
+    answer.resolve(new OAuthCredentials(fresh));
+    await Promise.all([refreshed, added]);
+    expect(held(real, "me")["credentials"]).toEqual({
+      access_token: "new",
+      refresh_token: "new-refresh",
+      expires_at: 4_000_000_000,
+      account_id: "acct",
+    });
+  });
+
+  test("copies an expired login as it is, without refreshing it", async () => {
+    await unsaved.add("me", subscribed("old", "old-refresh"));
+    await real.addFrom(unsaved, "me");
+    expect(held(real, "me")).toEqual(held(unsaved, "me"));
+  });
+
+  test.each(["real", "unsaved"])("a stop of the %s store's signal ends the wait for a refresh", async (which) => {
+    const { connection } = await unsaved.add("me", subscribed("old", "old-refresh"));
+    const lock = lockFile(`${unsaved.path}.${connection.id}.lock`, { private: true });
+    try {
+      const stop = new AbortController();
+      const open = ({ path }: ConnectionStore, name: string) =>
+        new ConnectionStore(path, name === which ? { signal: stop.signal } : {});
+      const added = rejected(open(real, "real").addFrom(open(unsaved, "unsaved"), "me"));
+      await realScheduler.sleep(150);
+      const reason = new Error("stopped");
+      stop.abort(reason);
+      expect(await added).toBe(reason);
+      // Stopped already, it touches neither store.
+      expect(await rejected(open(real, "real").addFrom(open(unsaved, "unsaved"), "none"))).toBe(reason);
+    } finally {
+      lock.release();
+    }
+    expect(fs.existsSync(real.path)).toBe(false);
+  });
+
+  test("fails when the connection is replaced by another account's during the wait", async () => {
+    const { connection } = await unsaved.add("me", subscribed("old", "old-refresh"));
+    const lock = lockFile(`${unsaved.path}.${connection.id}.lock`, { private: true });
+    const added = rejected(real.addFrom(unsaved, "me"));
+    try {
+      await realScheduler.sleep(150);
+      await new ConnectionStore(unsaved.path).add("me", subscribed("other", "other-refresh", "acct-2"));
+    } finally {
+      lock.release();
+    }
+    const error = await added;
+    expect(error).toBeInstanceOf(ConnectionFault);
+    expect((error as ConnectionFault).code).toBe("provider.connection_changed");
+    expect(fs.existsSync(real.path)).toBe(false);
+  });
+
+  test("refuses a name it can't find or save, its own store and anything but a store, writing nothing", async () => {
+    const refusal = async (other: unknown, name: string, as?: string) => {
+      const error = await rejected(real.addFrom(other as ConnectionStore, name, { as }));
+      return [error.constructor.name, error.message];
+    };
+    expect(await refusal(unsaved, "work")).toEqual([
+      "AuthError",
+      "There is no connection 'work'; run `yian auth` to list them",
+    ]);
+    expect(fs.readdirSync(tmp)).toEqual([]);
+    await unsaved.add("work", full());
+    const files = fs.readdirSync(dirname(unsaved.path));
+    expect((await refusal(unsaved, "work", "env:work"))[0]).toBe("AuthError");
+    expect((await refusal(unsaved, "env:work"))[0]).toBe("AuthError");
+    const own = "addFrom copies a connection of another store; `rename` gives this one's another name";
+    expect((await refusal(new ConnectionStore(real.path), "work"))[1]).toBe(own);
+    for (const other of [unsaved.path, null, undefined, {}]) {
+      expect((await refusal(other, "work"))[1]).toBe("addFrom takes the ConnectionStore to copy from");
+    }
+    expect([fs.readdirSync(tmp), fs.readdirSync(dirname(unsaved.path))]).toEqual([["unsaved"], files]);
+  });
+});
+
 describe("a ConnectionStore's private-file rules", () => {
   let tmp: string;
   let folder: string;

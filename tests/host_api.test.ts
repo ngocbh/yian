@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -21,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -888,6 +889,7 @@ test("codeRoot: an offline call refuses a CODE file outside the recorded root be
 
 const HOLD_SCRIPT = fileURLToPath(new URL("./helpers/yian-host-api-child-hold.ts", import.meta.url));
 const SEND_SCRIPT = fileURLToPath(new URL("./helpers/yian-host-api-child-send.ts", import.meta.url));
+const CHECK_SCRIPT = fileURLToPath(new URL("./helpers/yian-host-api-child-check.ts", import.meta.url));
 const PROBE_SCRIPT = fileURLToPath(new URL("./helpers/yian-host-api-child-probe.ts", import.meta.url));
 // Without `--no-install`, Bun may try to install the script's imports from the network.
 const FLAGS = process.versions.bun === undefined ? [] : ["--no-install"];
@@ -1575,4 +1577,54 @@ output: \${a.output}
     }
     expect(readFileSync(own).equals(saved)).toBe(true);
   });
+
+  /** Start the child that runs `PLAIN` on the store at `connections`, its refresh answered by `tokens`. */
+  function checks(connections: string, log: string, tokens: Record<string, unknown> | null): ChildProcess {
+    const proc = child(CHECK_SCRIPT, []);
+    const job = { flow: PLAIN, connections, log, tokens, reply: responsesText("ok").join("") };
+    proc.stdin!.end(`${JSON.stringify(job)}\n`);
+    return proc;
+  }
+
+  /** An access token of `account`, whose `auth` claim a refresh checks. */
+  function accessToken(account: string): string {
+    const claims = { "https://api.openai.com/auth": { chatgpt_account_id: account } };
+    return `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.x`;
+  }
+
+  const EXPIRED = { accessToken: "at-old", refreshToken: "rt-old", expiresAt: 1, accountId: "acct" };
+
+  test("a check in another process of a login not saved yet: addFrom saves the tokens it refreshed", async () => {
+    const [unsaved, log, real] = [ownPath(), freshLog(), new ConnectionStore(ownPath())];
+    await seedLogin(unsaved, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+    const access = accessToken("acct");
+    const proc = checks(unsaved, log, { access_token: access, refresh_token: "rt-new", expires_in: 3600 });
+    try {
+      expect(JSON.parse(await firstLine(proc.stdout!))).toEqual(["succeeded", "ok"]);
+      expect(await exited(proc)).toBe(0);
+    } finally {
+      reap(proc);
+    }
+    const { connection } = await real.addFrom(new ConnectionStore(unsaved), "openai", { as: "me" });
+    expect(real.secrets(connection.id)).toEqual(expect.arrayContaining([access, "rt-new"]));
+    expect(real.read().default).toBe("me");
+    const recorded = readFileSync(log, "utf8");
+    for (const secret of [access, "rt-new", "at-old", "rt-old"]) expect(recorded).not.toContain(secret);
+  }, 30_000);
+
+  test("a check killed in its refresh leaves the host's store as it was", async () => {
+    const [unsaved, real] = [ownPath(), ownPath()];
+    await seedLogin(unsaved, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+    await seedLogin(real, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+    const [saved, files] = [readFileSync(real), readdirSync(dirname(real))];
+    const proc = checks(unsaved, freshLog(), null);
+    try {
+      expect(await firstLine(proc.stdout!)).toBe("asked");
+    } finally {
+      reap(proc);
+    }
+    await exited(proc);
+    expect(readFileSync(real).equals(saved)).toBe(true);
+    expect(readdirSync(dirname(real))).toEqual(files);
+  }, 30_000);
 });

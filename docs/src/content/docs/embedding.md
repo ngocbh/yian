@@ -1676,8 +1676,8 @@ yian records all that `skill`, `tool`, `offer` and `steps` need, so a log withou
 damaged. More reasons may come, so show one you don't know as it is.
 
 `request` is the request before yian writes it for the provider, so the model may have read less than
-it lists. `reasoning` parts go only to a provider
-[that takes them back](/agents/#thinking-in-a-history), and an image may have gone as a
+it lists. `reasoning` parts go only to the connection they came from, and
+[not to every provider](/agents/#thinking-in-a-history), and an image may have gone as a
 [short note](/agents/#a-list-prompt). The view marks neither.
 
 `nodeView(log, nodeId, attempt, { env, codeRoot })` reads one attempt of a node of any kind,

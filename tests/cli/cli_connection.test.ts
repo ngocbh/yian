@@ -31,11 +31,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   type AuthDeps,
+  checkTypedModel,
   configCheck,
   configErrors,
   type ConfigProblem,
+  envModels,
   EXTRA_FIELD,
-  keyModels,
   loginModels,
   modelAnswers,
   models,
@@ -80,6 +81,7 @@ import {
   connectionRecord,
   type ConnectionView,
   defaultsView,
+  envConnections,
   resolveModelConfig,
 } from "../../src/llm_clients/connection.ts";
 import { defaultEndpoint } from "../../src/llm_clients/endpoints.ts";
@@ -1318,6 +1320,8 @@ const WAIT = Symbol("wait");
  */
 function fakeTerminal(answers: (string | null | typeof WAIT)[]) {
   const asked: { kind: string; label: string; choices?: readonly string[]; initial?: string; secret?: boolean }[] = [];
+  // What each answer `validate` refused got: it is asked for again, as the terminal does.
+  const refusals: string[] = [];
   const signals: (AbortSignal | undefined)[] = [];
   let closed = 0;
   const answer = (signal: AbortSignal | undefined): Promise<string | null> => {
@@ -1328,9 +1332,17 @@ function fakeTerminal(answers: (string | null | typeof WAIT)[]) {
     return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
   };
   const terminal = {
-    askText: async (label: string, options: { initial?: string; secret?: boolean; signal?: AbortSignal } = {}) => {
+    askText: async (
+      label: string,
+      options: { initial?: string; secret?: boolean; signal?: AbortSignal; validate?: (text: string) => string | undefined } = {},
+    ) => {
       asked.push({ kind: "text", label, secret: options.secret === true });
-      return answer(options.signal);
+      for (;;) {
+        const text = await answer(options.signal);
+        const refused = text === null ? undefined : options.validate?.(text);
+        if (refused === undefined) return text;
+        refusals.push(refused);
+      }
     },
     askChoice: async (label: string, choices: readonly string[], options: { initial?: string; signal?: AbortSignal } = {}) => {
       asked.push({ kind: "choice", label, choices: [...choices], initial: options.initial });
@@ -1338,7 +1350,7 @@ function fakeTerminal(answers: (string | null | typeof WAIT)[]) {
     },
     close: () => void (closed += 1),
   };
-  return { terminal, asked, signals, closed: () => closed };
+  return { terminal, asked, signals, refusals, closed: () => closed };
 }
 
 describe("connection add: openai", () => {
@@ -1637,7 +1649,7 @@ describe("connection add: openai", () => {
 
   test.each<[string, (string | null)[], string]>([
     ["a cancelled key prompt", [null], CANCELLED],
-    ["an empty key", ["  "], "Authentication cancelled; no API key was supplied"],
+    ["an empty key, asked for again, then a cancel", ["  ", null], CANCELLED],
     ["a cancelled header prompt", ["typed-key", null], CANCELLED],
     [
       "a header value that can't be sent",
@@ -2265,6 +2277,93 @@ describe("connection add: other providers", () => {
     expect(c.store.get("anthropic")?.model).toBe("claude-x");
   });
 
+  test("a typed model name that looks like a key, or is or holds one yian has, is refused unshown and asked again", async () => {
+    const c = checks();
+    c.env["ANTHROPIC_API_KEY"] = "private-key-of-env";
+    await c.store.add("work", { provider: "xai", credentials: new ApiKeyCredentials("saved-key-of-work"), model: "grok" });
+    c.fake.models = new ModelListError("can't reach host");
+    const typed = ["sk-proj-AbCdEf0123456789XyZq", "0123456789abcdef0123456789abcdef", "private-key-of-env", "x saved-key-of-work"];
+    const fake = fakeTerminal([...typed, "claude-x"]);
+    const result = await runAdd(c, "anthropic", {}, { terminal: fake.terminal });
+    expect(result.code).toBe(0);
+    const refusal = "A model name can't look like an API key, or be or hold a key or a header value yian has";
+    expect(fake.refusals).toEqual(Array(4).fill(refusal));
+    expect(c.store.get("anthropic")?.model).toBe("claude-x");
+    for (const each of typed) expect(result.output).not.toContain(each.slice(-12));
+  });
+
+  test("a typed model name is taken unless it may be a key, whatever its shape; the refusal never shows it", async () => {
+    const env = (name: string) => (name === "OPENAI_API_KEY" ? "sk-proj-EnvKeyAbCdEf0123456789" : undefined);
+    const store = new ConnectionStore(join(tmp, "typed", "auth.json"), { env });
+    await store.add("x", { provider: "xai", credentials: new ApiKeyCredentials("xai-SavedKeyOfX0123456789"), model: "grok-4" });
+    const refused = (text: string): boolean => {
+      try {
+        checkTypedModel(text, store, ["typed-key-ZZZ12345"]);
+        return false;
+      } catch (error) {
+        expect((error as Error).message).not.toContain(text);
+        return true;
+      }
+    };
+    for (const name of [
+      "gpt-4o-2024-08-06",
+      "ft:gpt-4o-mini-2024-07-18:acme:support:9aBcDeF1",
+      "llama3@sha256:a6990ed6be412c6a217614b0ec8e9cd6800a743d5dd7e1d7fbe4d5ffbcd4bb87",
+      "gpt4o-2b7f9c1e4a5d6f70",
+      "my-deployment-2b7f9c1e4a5d6f70",
+      "e5f0c1a2-9b8d-4c3e-a1f2-0d9e8c7b6a54",
+      "skynet-v2",
+      "task-runner",
+    ]) {
+      expect([name, refused(name)]).toEqual([name, false]);
+    }
+    for (const key of [
+      "sk-proj-AbCdEf0123456789XyZq",
+      "Bearer sk-proj-AbCdEf0123456789XyZq",
+      '"sk-proj-AbCdEf0123456789XyZq"',
+      "OPENAI_API_KEY=sk-proj-AbCdEf0123456789XyZq",
+      "OPENAI_API_KEY=plain",
+      "xai-AbCdEfGhIjKlMnOpQrStUvWx",
+      "AIzaSyD-AbCdEfGhIjKlMnOpQrStUvWxYz012",
+      "gsk_AbCdEfGhIjKlMnOpQrStUvWxYz",
+      "0123456789ABCDEF0123456789ABCDEF",
+      "0123456789abcdef0123456789abcdef",
+      "0123456789abcdef".repeat(4),
+      "x sk-proj-EnvKeyAbCdEf0123456789 y",
+      "xai-SavedKeyOfX0123456789",
+      "typed-key-ZZZ12345",
+      // A model name that starts as a key does.
+      "sk-model-alias",
+    ]) {
+      expect([key, refused(key)]).toEqual([key, true]);
+    }
+  });
+
+  test("a model typed after a typed key can't be that key", async () => {
+    const c = checks();
+    c.fake.models = new ModelListError("can't reach host");
+    const fake = fakeTerminal(["typed-key-of-mine-1", "typed-key-of-mine-1", "claude-x"]);
+    const result = await runAdd(c, "anthropic", {}, { terminal: fake.terminal });
+    expect(result.code).toBe(0);
+    expect(fake.refusals).toEqual(["A model name can't look like an API key, or be or hold a key or a header value yian has"]);
+    expect(c.store.get("anthropic")?.model).toBe("claude-x");
+  });
+
+  test("azure's typed endpoint and deployment are checked as typed, and asked again", async () => {
+    const c = checks();
+    c.env["AZURE_OPENAI_API_KEY"] = "private-key-of-azure";
+    c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
+    const endpoint = "https://r.openai.azure.com/";
+    const fake = fakeTerminal(["http://r.example.com", endpoint, "private-key-of-azure", "dep"]);
+    const result = await runAdd(c, "azure", {}, { terminal: fake.terminal });
+    expect(result.code).toBe(0);
+    expect(fake.refusals).toEqual([
+      expect.stringContaining("Invalid Azure endpoint: "),
+      "A model name can't look like an API key, or be or hold a key or a header value yian has",
+    ]);
+    expect(c.answers()).toEqual([["azure", "dep", "private-key-of-azure", endpoint]]);
+  });
+
   test("an empty listing on a terminal asks for a model name", async () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
@@ -2484,10 +2583,12 @@ describe("connection add: other providers", () => {
     expect(fake.asked).toEqual([{ kind: "text", label: "vllm API key (leave empty for none):", secret: true }]);
     expect(c.store.get("vllm")?.method).toBe("none");
 
-    fake = fakeTerminal([""]);
+    // Where a key is needed, an empty answer is asked again: a paste's line break can't end it.
+    fake = fakeTerminal(["", null]);
     result = await runAdd(c, "vllm", { model: "m2", method: "api_key" }, { terminal: fake.terminal });
-    expect(result).toMatchObject({ code: 1, err: "Authentication cancelled; no API key was supplied\n" });
+    expect(result).toMatchObject({ code: 1, err: `${CANCELLED}\n` });
     expect(fake.asked).toEqual([{ kind: "text", label: "vllm API key:", secret: true }]);
+    expect(fake.refusals).toEqual(["Type or paste the key"]);
     expect(c.store.get("vllm")?.model).toBe("m1");
   });
 
@@ -4830,20 +4931,44 @@ test("a sign-in for a host says what connection add does, its environment counte
     const c = adding({ XAI_API_KEY: "private-x", VLLM_API_KEY: "private-v", YIAN_DEFAULT_CONNECTION: "env:VLLM_API_KEY" });
     const io = fakeIo({ env: c.env });
     const { signal } = new AbortController();
+    // The host's own store, not the one its environment names.
+    const store = host ? new ConnectionStore(join(tmp, "hosts", "auth.json"), { env: io.io.env }) : c.store;
     if (host) {
-      const terminal = { askText: async () => null, askChoice: async () => "m1", close: () => {} };
-      expect(await signIn("xai", io.io, { terminal, deps: c.deps, signal })).toBe("m1");
+      const terminal = { askText: async () => "private-typed", askChoice: async () => "m1", close: () => {} };
+      expect(await signIn(store, "xai", "xai", io.io, { terminal, deps: c.deps, signal })).toBe("m1");
+      expect(existsSync(c.path)).toBe(false);
     } else {
       expect((await connection(["add", "xai", "--model", "m1"], io, c.deps)).code).toBe(0);
     }
-    expect(c.store.get("xai")).toMatchObject({ provider: "xai", method: "api_key", model: "m1" });
+    expect(store.get("xai")).toMatchObject({ provider: "xai", method: "api_key", model: "m1" });
+    // The host's user can use the variable's key as it is, so a key is asked for.
+    expect(((await savedSecret(store, "xai")) as ApiKeyCredentials).apiKey).toBe(host ? "private-typed" : "private-x");
     said.push(io.out());
     rmSync(join(tmp, "auth"), { recursive: true });
   }
-  // The host has asked whether to use the variable's key.
   expect(said[1]).toBe(`Using the xai key in XAI_API_KEY\n${said[0]}`);
   expect(said[0]).toContain("YIAN_DEFAULT_CONNECTION overrides the saved default 'xai'");
 });
+
+test("a sign-in for a host that is stopped while another command holds the store ends, and saves nothing", async () => {
+  const c = adding();
+  const stop = new AbortController();
+  // Its last question: by the stop, only the store's lock is left to wait for.
+  const askChoice = async () => {
+    setTimeout(() => stop.abort(new Error("stopped")), 500);
+    return "m1";
+  };
+  const terminal = { askText: async () => "private-typed", askChoice, close: () => {} };
+  const lock = lockFile(`${c.path}.lock`, { private: true });
+  try {
+    const signing = signIn(c.store, "xai", "xai", fakeIo({ env: c.env }).io, { terminal, deps: c.deps, signal: stop.signal });
+    await expect(signing).rejects.toThrow("stopped");
+  } finally {
+    lock.release();
+  }
+  expect(c.store.get("xai")).toBeNull();
+  // Well before the wait for the store would end by itself.
+}, 10_000);
 
 describe("a sign-in to Azure for a host", () => {
   const RESOURCE = "https://r.openai.azure.com/";
@@ -4865,9 +4990,9 @@ describe("a sign-in to Azure for a host", () => {
     };
     const io = { ...fakeIo({ env: c.env }).io, stdout: { write: async (text: string) => void shown.push(text) } };
     const { signal } = new AbortController();
-    expect(await signIn("azure", io, { terminal, deps: c.deps, signal })).toBe("dep");
-    const saved = c.store.get("azure")!;
-    expect(c.answers().map((each) => each.slice(2))).toEqual([[env["AZURE_OPENAI_API_KEY"] ?? "private-typed", saved.endpoint]]);
+    expect(await signIn(c.store, "work", "azure", io, { terminal, deps: c.deps, signal })).toBe("dep");
+    const saved = c.store.get("work")!;
+    expect(c.answers().map((each) => each.slice(2))).toEqual([["private-typed", saved.endpoint]]);
     return { shown: shown.slice(0, shown.indexOf("Deployment name:")), endpoint: saved.endpoint };
   }
 
@@ -4885,13 +5010,6 @@ describe("a sign-in to Azure for a host", () => {
     expect(await signsIn({ AZURE_OPENAI_ENDPOINT: `https://${PASTED}@r.example/` })).toEqual({
       ...asked,
       shown: [expect.stringMatching(/^AZURE_OPENAI_ENDPOINT must be a lowercase https:.*\n$/), ...asked.shown],
-    });
-  });
-
-  test("says no endpoint before a key it doesn't ask for, which the endpoint could hold by mistake", async () => {
-    expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE, AZURE_OPENAI_API_KEY: "private-key" })).toEqual({
-      shown: [],
-      endpoint: RESOURCE,
     });
   });
 });
@@ -5595,25 +5713,46 @@ describe("loginModels", () => {
   });
 });
 
-describe("keyModels", () => {
+describe("envModels", () => {
   const GATEWAY = "https://gateway.example.com";
   test.each([
-    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
-    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
-    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL"],
-    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
-  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, url) => {
+    ["anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", GATEWAY],
+    ["openai", "OPENAI_API_KEY", "OPENAI_BASE_URL", GATEWAY],
+    ["vllm", "VLLM_API_KEY", "VLLM_BASE_URL", GATEWAY],
+    ["google", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", GATEWAY],
+    // Keyless, so named by its server's variable, and plain http may go to any host.
+    ["vllm", null, "VLLM_BASE_URL", "http://gpu-box:8000/v1"],
+  ])("%s lists the key in %s, with %s set, where its runs go", async (provider, variable, base, url) => {
     const c = checks();
-    Object.assign(c.env, { [variable]: "private-key", [url]: GATEWAY });
-    c.fake.models = ["gpt-m"];
+    const key = variable === null ? null : "private-key";
+    Object.assign(c.env, { [variable ?? base]: key, [base]: url });
+    c.fake.models = ["gpt-m", "gpt-image-1"];
     const { io } = fakeIo({ env: c.env });
-    expect(await keyModels(provider, variable, io, c.deps)).toEqual(["gpt-m"]);
-    expect(c.fake.listings).toEqual([[provider, "private-key", GATEWAY]]);
+    const connection = envConnections(io.env).connections.get(`env:${variable ?? base}`)!;
+    // OpenAI lists models of every kind.
+    expect(await envModels(connection, io.env, c.deps)).toEqual(provider === "openai" ? ["gpt-m"] : ["gpt-m", "gpt-image-1"]);
+    expect(c.fake.listings).toEqual([[provider, key, url]]);
 
     const { requests, send } = recorder(refusal(400, "stop"));
     const chat = await realChatModel(send)({ provider, model: "gpt-m" }, { env: io.env });
     const prompt = new Message({ role: "user", parts: [new TextPart("hi")] });
     await expect(collect(chat.stream(new Request({ messages: [prompt] })))).rejects.toThrow();
-    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${GATEWAY}/`)]);
+    expect(requests.map((each) => each.url)).toEqual([expect.stringContaining(`${url}/`)]);
+  });
+
+  test("gives null for a listing that is empty or fails, and for Azure, which has none", async () => {
+    const c = checks();
+    Object.assign(c.env, { XAI_API_KEY: "private-key", AZURE_OPENAI_API_KEY: "private-azure", AZURE_OPENAI_ENDPOINT: "https://r.openai.azure.com/" });
+    const { io } = fakeIo({ env: c.env });
+    const { connections } = envConnections(io.env);
+    c.fake.models = [];
+    expect(await envModels(connections.get("env:XAI_API_KEY")!, io.env, c.deps)).toBeNull();
+    const refused = async () => {
+      throw new ModelListError("refused", { status: 401 });
+    };
+    expect(await envModels(connections.get("env:XAI_API_KEY")!, io.env, { listModels: refused })).toBeNull();
+    c.fake.listings.length = 0;
+    expect(await envModels(connections.get("env:AZURE_OPENAI_API_KEY")!, io.env, c.deps)).toBeNull();
+    expect(c.fake.listings).toEqual([]);
   });
 });

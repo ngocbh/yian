@@ -20,11 +20,13 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
-import { AuthError, ConnectionStore } from "../llm_clients/auth/index.ts";
+import { isUsableConnection } from "../llm_clients/auth/common.ts";
+import { AuthError, ConnectionStore, type SavedConnection } from "../llm_clients/auth/index.ts";
 import {
   absentConnection,
   connectionView,
   defaultsView,
+  envConnections,
   type NamedConnection,
   resolveRequested,
   startName,
@@ -63,11 +65,12 @@ import { cells, columnsOf, fit } from "./cells.ts";
 import {
   type AuthDeps,
   type AuthTerminal,
-  keyModels,
-  keyVariable,
+  checkNewName,
+  checkTypedModel,
+  envModels,
   type LoginModel,
   loginModels,
-  savedLogins,
+  refusalOf,
   signIn,
 } from "./connection.ts";
 import {
@@ -150,7 +153,7 @@ export interface ChatDeps {
   /** How `/provider` signs in and lists models (`signIn`, `loginModels`), for a test's fakes. */
   auth?: AuthDeps;
   /** The models `/model` offers (`loginModels`), for a test that mustn't read logins or list. */
-  modelChoices?: () => Promise<{ models: readonly LoginModel[]; failed: readonly string[] }>;
+  modelChoices?: ModelPickerOptions["choices"];
   /** Throws when the MCP SDK isn't installed (`checkMcpSdk`), for a test that has it. */
   checkMcpSdk?: typeof checkMcpSdk;
 }
@@ -159,14 +162,18 @@ export interface ChatDeps {
 const RESUME_LABEL = "Resume which chat?";
 const MODEL_LABEL = "Model for the next replies";
 const PROVIDER_LABEL = "Provider for the next replies";
-const SAVE_KEY_LABEL = "Save this key as a yian login?";
-/** The answers to `SAVE_KEY_LABEL`, No first: a key is saved only when asked to. */
-const SAVE_KEY_ANSWERS = ["No, use it for this chat only", "Yes, save it as a yian login"];
+const CONNECTION_LABEL = "Connection for the next replies";
+/** `/provider`'s last choice of connection. */
+const ADD_CONNECTION = "Add a connection";
+
+/** What marks the choice the replies use now. */
+const CURRENT = " (current)";
+const UNREAD_LOGINS = "(couldn't read the saved logins)\n";
 
 /** The chat's own commands, beside `/exit`. */
 const COMMANDS: readonly PromptCommand[] = [
   { name: "/model", description: "Choose the model for the next replies" },
-  { name: "/provider", description: "Choose a provider and its model, signing in" },
+  { name: "/provider", description: "Add a connection, or pick one by its provider" },
   { name: "/resume", description: "Go on from an earlier chat in this folder" },
 ];
 
@@ -504,17 +511,12 @@ export async function focusInputs(
   return { name, focus: text, hint };
 }
 
-/** Return choices of `titles` alone. */
-function titled(titles: readonly string[]): PickChoice[] {
-  return titles.map((title) => ({ title }));
-}
-
 /** What a chat's `ModelPicker` asks and shows with, and where a chosen model goes. */
 interface ModelPickerOptions {
   /** The model the chat starts with when none is chosen. */
   readonly defaults: ModelChoice;
-  /** The models the saved connections offer, and the connections whose list couldn't be read. */
-  readonly choices: () => Promise<{ models: readonly LoginModel[]; failed: readonly string[] }>;
+  /** The models the saved connections offer, or only `only`'s, and the connections whose list couldn't be read. */
+  readonly choices: (only?: string) => Promise<{ models: readonly LoginModel[]; failed: readonly string[] }>;
   /** Print a note in the chat. */
   readonly note: (text: string) => Promise<void>;
   /** Ask the user to pick one of `choices` under `label`; `null` when cancelled. */
@@ -552,32 +554,44 @@ class ModelPicker {
   }
 
   /**
-   * Pick the model of the next replies among the saved connections' (`choices`), or only those of
-   * `provider`, or among `given`, the current one first when it is among them; picking it again
-   * changes nothing.
+   * Pick the model of the next replies among the saved connections' (`choices`), the current one first;
+   * picking it again changes nothing.
    */
-  async chooseModel(
+  async chooseModel(terminal: Terminal): Promise<ChatCommandOutcome> {
+    return this.pickModel(terminal, await this.savedModels(), true);
+  }
+
+  /** The models the saved connections offer, or only `only`'s, saying which logins or lists can't be read. */
+  private async savedModels(only?: string): Promise<readonly LoginModel[]> {
+    try {
+      const { models, failed } = await this.options.choices(only);
+      for (const each of failed) {
+        await this.options.note(`(couldn't list the models of ${each}; showing its saved one)\n`);
+      }
+      return models;
+    } catch (error) {
+      if (!(error instanceof AuthError)) throw error;
+      await this.options.note(UNREAD_LOGINS);
+      return [];
+    }
+  }
+
+  /** Pick one of `models`, the current one first when `keeps`. */
+  private async pickModel(
     terminal: Terminal,
-    provider: string | null = null,
-    given: readonly LoginModel[] | null = null,
+    models: readonly LoginModel[],
+    keeps: boolean,
   ): Promise<ChatCommandOutcome> {
     const shown = this.current ?? this.options.defaults;
-    const { models, failed } = given === null ? await this.options.choices() : { models: given, failed: [] };
-    const listed = models.filter((each) => provider === null || each.provider === provider);
-    const providers = new Map(listed.map((each) => [each.connection, each.provider]));
-    for (const each of failed) {
-      if (provider !== null && !providers.has(each)) continue;
-      await this.options.note(`(couldn't list the models of ${each}; showing its saved one)\n`);
-    }
-    const keeps = provider === null || providers.has(shown.connection);
-    const others = listed.filter((each) => choiceName(each) !== choiceName(shown));
+    const providers = new Map(models.map((each) => [each.connection, each.provider]));
+    const others = models.filter((each) => choiceName(each) !== choiceName(shown));
     const choices = [...(keeps ? [shown] : []), ...others].map((each): PickChoice => {
-      const title = `${choiceName(each)}${each === shown ? " (current)" : ""}`;
+      const title = `${choiceName(each)}${each === shown ? CURRENT : ""}`;
       const detail = providers.get(each.connection);
       return detail === undefined || detail === each.connection ? { title } : { title, detail };
     });
     if (choices.length === 0) {
-      await this.options.note(`(no ${provider} models to choose from)\n`);
+      await this.options.note("(no models to choose from)\n");
       return null;
     }
     const index = await this.options.pick(terminal, MODEL_LABEL, choices);
@@ -600,61 +614,115 @@ class ModelPicker {
   }
 
   /**
-   * Pick a provider among those yian supports, then one of its models (`chooseModel`); one with
-   * no saved login is signed in to first, as `yian connection add` does, its model picked in the chat's
-   * picker. One whose key variable is set asks first whether to save the key: No, and off a
-   * terminal, leaves the store alone and lists the models that key is offered, for the chat to
-   * use the key as it is. Esc or Ctrl-C at any step, the sign-in's wait included, or `stop`,
-   * keeps the model.
+   * Pick a provider among those yian supports, one of its connections, saved or the environment's, then one
+   * of that one's models; or add a connection (`add`), the only choice for a provider that has none. Esc or
+   * Ctrl-C at any step, the sign-in's wait included, or `stop`, keeps the model.
    */
-  async chooseProvider(
+  async chooseProvider(terminal: Terminal, stop: AbortSignal): Promise<ChatCommandOutcome> {
+    const { pick, plainIo } = this.options;
+    const { saved, connections } = await this.connections();
+    const current = (this.current ?? this.options.defaults).connection;
+    const title = (name: string) => `${name}${name === current ? CURRENT : ""}`;
+    const providers = SUPPORTED_LLM_PROVIDERS.map((name): PickChoice => {
+      const names = connections.filter((each) => each.provider === name).map((each) => title(each.name));
+      return { title: name, detail: names.join(", ") || "no connection" };
+    });
+    const now = connections.find((each) => each.name === current);
+    const at = Math.max(0, SUPPORTED_LLM_PROVIDERS.findIndex((name) => name === now?.provider));
+    const index = await pick(terminal, PROVIDER_LABEL, providers, at);
+    if (index === null) return null;
+    const provider = SUPPORTED_LLM_PROVIDERS[index]!;
+    const among = connections.filter((each) => each.provider === provider);
+    if (among.length === 0) return this.add(provider, saved, terminal, stop);
+    const rows = among.map((each): PickChoice => {
+      const detail = loginLabel(each);
+      return { title: title(each.name), ...(detail === null ? {} : { detail }) };
+    });
+    const start = Math.max(0, among.findIndex((each) => each.name === current));
+    const picked = await pick(terminal, CONNECTION_LABEL, [...rows, { title: ADD_CONNECTION }], start);
+    if (picked === null) return null;
+    const connection = among[picked];
+    if (connection === undefined) return this.add(provider, saved, terminal, stop);
+    const { name } = connection;
+    if (connection.model !== null) return this.pickModel(terminal, await this.savedModels(name), name === current);
+    const models = await envModels(connection, plainIo.env, this.options.auth);
+    if (models !== null) {
+      const offered = models.map((model) => ({ connection: name, provider, model }));
+      return this.pickModel(terminal, offered, name === current);
+    }
+    if (!this.prompts) {
+      await this.options.note(`(couldn't list the models of ${name}; the model is unchanged)\n`);
+      return null;
+    }
+    await this.options.note(`(couldn't list the models of ${name}; type a model name)\n`);
+    const validate = (text: string) => refusalOf(() => checkTypedModel(text.trim(), this.options.store));
+    const model = (await terminal.askText("Model:", { signal: stop, cancellable: true, validate }))?.trim();
+    return model ? this.choose({ connection: name, provider, model }) : null;
+  }
+
+  /** Whether a step can ask for text; off a terminal, only a pick by number is. */
+  private get prompts(): boolean {
+    return this.options.plainIo.stdin.isTTY === true;
+  }
+
+  /**
+   * The saved connections, and those a reply can use: the saved ones, then the environment's. When the saved
+   * ones can't be read, it says so and leaves them out (`saved` is null).
+   */
+  private async connections(): Promise<{
+    saved: readonly SavedConnection[] | null;
+    connections: readonly NamedConnection[];
+  }> {
+    const { plainIo, store } = this.options;
+    const inEnv = (from: ConnectionStore | false) => [...envConnections(plainIo.env, from).connections.values()];
+    try {
+      const saved = store.list();
+      return { saved, connections: [...saved.filter(isUsableConnection), ...inEnv(store)] };
+    } catch (error) {
+      if (!(error instanceof AuthError)) throw error;
+      await this.options.note(UNREAD_LOGINS);
+      return { saved: null, connections: inEnv(false) };
+    }
+  }
+
+  /**
+   * Add a connection of `provider` (`signInTo`), and make the model picked for it the next replies'. The
+   * provider's first is named after it, if no connection of `saved` has that name; any other, or any when the
+   * saved ones couldn't be read (`saved` is null), as the user types (`newName`). Off a terminal, which can't be
+   * asked for a key, it says what to run instead.
+   */
+  private async add(
+    provider: string,
+    saved: readonly SavedConnection[] | null,
     terminal: Terminal,
     stop: AbortSignal,
   ): Promise<ChatCommandOutcome> {
-    const shown = this.current ?? this.options.defaults;
-    const current = connectionOf(shown.connection, this.options.plainIo.env, this.options.store)?.provider;
-    const saved = savedLogins(this.options.plainIo);
-    if (saved === null) await this.options.note("(couldn't read the saved logins)\n");
-    // A key set in the environment, with no saved login, can serve the chat as it is.
-    const keys = new Map(
-      SUPPORTED_LLM_PROVIDERS.map((name) => [name, keyVariable(name, this.options.plainIo)]),
-    );
-    const choices = SUPPORTED_LLM_PROVIDERS.map((name): PickChoice => {
-      const variable = keys.get(name);
-      const login = saved?.has(name)
-        ? "logged in"
-        : variable
-          ? `key from ${variable}`
-          : "not logged in";
-      return { title: name, detail: `${login}${name === current ? " (current)" : ""}` };
-    });
-    const at = Math.max(0, SUPPORTED_LLM_PROVIDERS.findIndex((name) => name === current));
-    const index = await this.options.pick(terminal, PROVIDER_LABEL, choices, at);
-    if (index === null) return null;
-    const provider = SUPPORTED_LLM_PROVIDERS[index]!;
-    if (saved?.has(provider)) return this.chooseModel(terminal, provider);
-    const variable = keys.get(provider);
-    if (variable) {
-      // Off a terminal nothing is saved: the key serves this chat only.
-      const tty = this.options.plainIo.stdin.isTTY === true;
-      const answer = tty ? await this.options.pick(terminal, SAVE_KEY_LABEL, titled(SAVE_KEY_ANSWERS)) : 0;
-      if (answer === null) return null;
-      if (answer === 0) {
-        const models = await keyModels(provider, variable, this.options.plainIo, this.options.auth);
-        if (models === null) {
-          await this.options.note(`(couldn't list the ${provider} models; the model is unchanged)\n`);
-          return null;
-        }
-        const connection = `env:${variable}`;
-        return this.chooseModel(terminal, provider, models.map((model) => ({ connection, provider, model })));
-      }
+    if (!this.prompts) {
+      const command = `yian connection add NAME --provider ${provider}`;
+      await this.options.note(`(adding a connection needs a terminal; run \`${command}\` first; the model is unchanged)\n`);
+      return null;
     }
-    const model = await this.signInTo(provider, terminal, stop);
-    return model === null ? null : this.choose({ connection: provider, provider, model });
+    const taken = (saved ?? []).map((each) => each.name);
+    let free = provider;
+    for (let n = 2; taken.includes(free); n += 1) free = `${provider}-${n}`;
+    const first = saved !== null && free === provider && saved.every((each) => each.provider !== provider);
+    const name = first ? free : await this.newName(free, terminal, stop);
+    if (name === null) return null;
+    const model = await this.signInTo(name, provider, terminal, stop);
+    return model === null ? null : this.choose({ connection: name, provider, model });
   }
 
-  /** Sign in to `provider` (`signIn`), returning the model picked; null once it is cancelled. */
-  async signInTo(
+  /** The name typed for a new connection, `free` for none; one it can't have is asked for again, a cancel gives null. */
+  private async newName(free: string, terminal: Terminal, stop: AbortSignal): Promise<string | null> {
+    const label = `Name for the new connection (Enter for ${free}):`;
+    const validate = (text: string) => refusalOf(() => checkNewName(this.options.store, text.trim() || free));
+    const typed = await terminal.askText(label, { signal: stop, cancellable: true, validate });
+    return typed === null ? null : typed.trim() || free;
+  }
+
+  /** Sign in to `provider` as the connection `name` (`signIn`), returning the model picked; null once it is cancelled. */
+  private async signInTo(
+    name: string,
     provider: string,
     terminal: Terminal,
     stop: AbortSignal,
@@ -667,25 +735,23 @@ class ModelPicker {
       close: () => {},
     };
     const pickModel = async (models: readonly string[]) => {
-      const titles = models.map((model) => `${provider}/${model}`);
-      const picked = await this.options.pick(terminal, MODEL_LABEL, titled(titles));
+      const choices = models.map((model) => ({ title: choiceName({ connection: name, model }) }));
+      const picked = await this.options.pick(terminal, MODEL_LABEL, choices);
       return picked === null ? null : models[picked]!;
     };
-    // What a sign-in prints goes out as the chat's notes; off a terminal no step prompts.
+    // What a sign-in prints goes out as the chat's notes.
     const authIo: CliIo = { ...this.options.plainIo, stdout: { write: this.options.note } };
-    const tty = this.options.plainIo.stdin.isTTY === true;
     // No prompt is up while a browser or device sign-in waits: a watch takes Esc and Ctrl-C.
     const cancel = new AbortController();
     const watching = new AbortController();
     terminal.watchKeys(watching.signal, () => cancel.abort());
     const signal = AbortSignal.any([cancel.signal, stop]);
     try {
-      return await signIn(provider, authIo, {
-        terminal: tty ? prompts : null,
+      return await signIn(this.options.store, name, provider, authIo, {
+        terminal: prompts,
         deps: this.options.auth ?? {},
         signal,
         pickModel,
-        noTerminal: `signing in to ${provider} needs a terminal; run \`yian connection add ${provider}\` first`,
         waitNote: "(Esc or Ctrl-C cancels the sign-in)\n",
       });
     } catch (error) {
@@ -900,7 +966,7 @@ export async function chat(
   // Shared, so a server the chat has told of isn't told again for a flow it starts.
   const newLive = leftOutServers(configWarning(out));
   const scheduler = deps.scheduler ?? realScheduler;
-  const choices = deps.modelChoices ?? (() => loginModels(connections, deps.auth));
+  const choices = deps.modelChoices ?? ((only?: string) => loginModels(connections, deps.auth, { only }));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.
   let typed: readonly Key[] = [];
 

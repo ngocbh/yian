@@ -63,6 +63,9 @@ import {
   RunCancelledRecord,
 } from "../../src/runtime/log.ts";
 import { TypedValue } from "../../src/typesys/values.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { ModelListError } from "../../src/llm_clients/model_list.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 import {
   callReply,
   chatServing,
@@ -1417,7 +1420,7 @@ describe("the command menu", () => {
       // Above the box, its hint under it.
       expect(rows().slice(-9)).toEqual([
         MODEL,
-        menuRow("/provider", "Choose a provider and its model, signing in"),
+        menuRow("/provider", "Add a connection, or pick one by its provider"),
         menuRow("/resume", "Go on from an earlier chat in this folder"),
         menuRow("/exit", "Leave the chat"),
         QUIT,
@@ -2811,7 +2814,7 @@ const DEEPSEEK_MODELS = ["deepseek-chat", "deepseek-reasoner"];
 
 describe("/provider", () => {
   test(
-    "/provider signs in to a provider without a login, its model picked once; a cancel keeps it",
+    "/provider adds a provider's first connection under its name, its model picked once; a cancel keeps the model",
     async () => {
       const key = "sk-deepseek-typed-secret";
       const sentKeys: (string | null)[] = [];
@@ -2833,15 +2836,14 @@ describe("/provider", () => {
       });
       const shownSince = (from: number, text: string) => screen().slice(from).includes(text);
       await until(() => rows().includes(HINT));
-      // openai, xai, deepseek: deepseek has no login yet.
       let from = screen().length;
       stdin.write(`/provider${ENTER}`);
       await until(() => shownSince(from, "Provider for the next replies"));
-      // A searchable picker, on the current provider, each login dim after its name.
-      await until(() => rows().includes("» xai  key from XAI_API_KEY (current)"));
-      expect(rows()).toContain("  deepseek  not logged in");
+      // A searchable picker, on the current provider, each one's connections dim after its name.
+      await until(() => rows().includes("» xai  env:XAI_API_KEY (current)"));
+      expect(rows()).toContain("  deepseek  no connection");
       stdin.write("deeps");
-      await until(() => rows().at(-1) === "» deepseek  not logged in");
+      await until(() => rows().at(-1) === "» deepseek  no connection");
       stdin.write(ENTER);
       await until(() => shownSince(from, "deepseek API key:"));
       stdin.write(key + ENTER);
@@ -2852,12 +2854,16 @@ describe("/provider", () => {
       await until(() => shownSince(from, chosen));
       expect(screen()).toContain("Saved connection deepseek: deepseek, api_key, model deepseek-reasoner");
       expect(screen()).not.toContain("Model:");
-      // Logged in now: picking it again goes straight to its models.
+      // There is one now: picking it again goes straight to its models.
       from = screen().length;
       stdin.write(`/provider${ENTER}`);
-      await until(() => rows().includes("» deepseek  logged in (current)"));
+      await until(() => rows().includes("» deepseek  deepseek (current)"));
       stdin.write(ENTER);
-      await until(() => shownSince(from, "Model for the next replies"));
+      await until(() => rows().includes("» deepseek (current)  API key"));
+      expect(rows().at(-1)).toBe("  Add a connection");
+      stdin.write(ENTER);
+      await until(() => rows().includes("» deepseek/deepseek-reasoner (current)"));
+      expect(rows().at(-1)).toBe("  deepseek/deepseek-chat");
       expect(screen().slice(from)).not.toContain("API key:");
       stdin.write(ESCAPE);
       await new Promise((resolve) => setTimeout(resolve, 600));
@@ -2873,7 +2879,7 @@ describe("/provider", () => {
       await until(() => screen().includes("noted"));
       stdin.write(`/exit${ENTER}`);
       expect(await chatting).toBe(0);
-      const built = access.configs.map((config) => `${config["provider"]}/${config["model"]}`);
+      const built = access.configs.map((config) => `${config["connection"]}/${config["model"]}`);
       expect(built).toEqual(["deepseek/deepseek-reasoner"]);
       expect(sentKeys).toContain(key);
       // The key went to the saved login, and nowhere the chat writes.
@@ -2937,66 +2943,275 @@ describe("/provider", () => {
     TIMEOUT,
   );
 
+  /** Chat with `extra` in the environment and deepseek's listing faked, and what its screen shows. */
+  function deepseekChat(extra: Record<string, string> = {}, auth: ChatDeps["auth"] = {}) {
+    const { io, stdin, output, rows } = terminalIo({ extra });
+    const access = chatServing(new AnsweringModel(() => textReply("noted")), io.env);
+    const log = join(mkdtempSync(join(tmp, "log-")), "chat.jsonl");
+    const sentKeys: (string | null)[] = [];
+    const listModels = async (_: unknown, options: { apiKey?: string | null } = {}) => {
+      sentKeys.push(options.apiKey ?? null);
+      return DEEPSEEK_MODELS;
+    };
+    const signals = new EventEmitter();
+    const chatting = chat(undefined, { engineTrace: false, log }, io, {
+      root,
+      models: access,
+      signals,
+      ticker: manualClock(),
+      auth: { listModels, ...auth },
+    });
+    const shownSince = (from: number, text: string) => output.text.slice(from).includes(text);
+    /** Pick deepseek in /provider and wait for its connections; where the screen was before. */
+    const connections = async (): Promise<number> => {
+      await until(() => rows().includes(HINT));
+      const from = output.text.length;
+      stdin.write(`/provider${ENTER}`);
+      await until(() => shownSince(from, "Provider for the next replies"));
+      stdin.write(`deepseek${ENTER}`);
+      await until(() => shownSince(from, "Connection for the next replies"));
+      return from;
+    };
+    /** Leave the chat; the models its replies used, as `connection/model`. */
+    const leave = async () => {
+      await until(() => rows().includes(HINT));
+      stdin.write(`hello${ENTER}`);
+      await until(() => output.text.includes("noted"));
+      stdin.write(`/exit${ENTER}`);
+      expect(await chatting).toBe(0);
+      return access.configs.map((config) => `${config["connection"]}/${config["model"]}`);
+    };
+    return { stdin, output, rows, log, sentKeys, shownSince, connections, leave, signals, chatting };
+  }
+
   test(
-    "a key from the environment is saved only on Yes; No uses it for the chat, Esc changes nothing",
+    "another connection of a provider gets a name of its own: one that is taken or like a key is refused, and asked for again",
     async () => {
-      const key = "sk-deepseek-env-secret";
-      const listModels = async () => DEEPSEEK_MODELS;
-      const { io, stdin, output, rows } = terminalIo({ extra: { DEEPSEEK_API_KEY: key } });
-      const model = new AnsweringModel(() => textReply("noted"));
-      const access = chatServing(model, io.env);
-      const log = join(tmp, "chat.jsonl");
-      const chatting = chat(undefined, { engineTrace: false, log }, io, {
-        root,
-        models: access,
-        signals: new EventEmitter(),
-        ticker: manualClock(),
-        auth: { listModels },
-      });
-      const authFile = join(home, ".config", "yian", "auth.json");
-      const shownSince = (from: number, text: string) => output.text.slice(from).includes(text);
-      /** Pick deepseek in /provider and wait for the question about its key. */
-      const pickDeepseek = async (): Promise<number> => {
-        const from = output.text.length;
-        stdin.write(`/provider${ENTER}`);
-        await until(() => shownSince(from, "Provider for the next replies"));
-        stdin.write("deepseek");
-        await until(() => rows().at(-1)!.startsWith("» deepseek  key from DEEPSEEK_API_KEY"));
-        stdin.write(ENTER);
-        await until(() => shownSince(from, "Save this key as a yian login?"));
+      const path = join(home, ".config", "yian", "auth.json");
+      await seedLogin(path, { provider: "deepseek", key: "key-of-first", model: "deepseek-chat" });
+      const { stdin, rows, sentKeys, shownSince, connections, leave } = deepseekChat();
+      const label = "Name for the new connection (Enter for deepseek-2):";
+      const asksName = async (): Promise<number> => {
+        const from = await connections();
+        stdin.write(`Add${ENTER}`);
+        await until(() => shownSince(from, label));
         return from;
       };
-      await until(() => rows().includes(HINT));
-      let from = await pickDeepseek();
+      await asksName();
+      // Esc leaves the name, and the model as it is.
+      stdin.write(ESCAPE);
+      await pastEscape();
+      const from = await asksName();
+      const refused = (text: string) => rows().some((row) => row.startsWith(text));
+      // A name taken, then the shape of a key, and the key of the first: refused, and cleared from the prompt.
+      const pasted = ["sk-0123456789abcdef", "key-of-first"];
+      for (const each of pasted) {
+        stdin.write(`deepseek${ENTER}`);
+        await until(() => refused("There is a connection 'deepseek' already"));
+        stdin.write(each + ENTER);
+        await until(() => refused("A connection name can't look like an API key"));
+        expect(rows().filter((row) => row.startsWith("? Name")).at(-1)).toBe(`? ${label}`);
+      }
+      stdin.write(`work${ENTER}`);
+      await until(() => shownSince(from, "deepseek API key:"));
+      // No refused name stays on the screen as an answer.
+      const answered = rows().filter((row) => row.startsWith(`? ${label}`));
+      expect(answered).toEqual([`? ${label}`, `? ${label} work`]);
+      for (const each of pasted) expect(rows().join("\n")).not.toContain(each);
+      stdin.write(`key-of-second${ENTER}`);
+      await until(() => shownSince(from, "work/deepseek-reasoner"));
+      stdin.write(DOWN + ENTER);
+      await until(() => shownSince(from, "(model: work/deepseek-reasoner, from the next reply)"));
+      // Picked again, the provider starts on the connection in use.
+      await connections();
+      await until(() => rows().includes("» work (current)  deepseek, API key"));
+      stdin.write(ESCAPE);
+      await pastEscape();
+      expect(sentKeys).toEqual(["key-of-second"]);
+      expect(await leave()).toEqual(["work/deepseek-reasoner"]);
+      const saved = new ConnectionStore(path).read();
+      expect(saved.connections.map(({ name, model }) => [name, model])).toEqual([
+        ["deepseek", "deepseek-chat"],
+        ["work", "deepseek-reasoner"],
+      ]);
+      // The chat's own choice: every other run stays on the default.
+      expect(saved.default).toBe("deepseek");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a key from the environment serves the chat unsaved; adding a connection asks for a key, and never saves that one",
+    async () => {
+      const key = "sk-deepseek-env-secret";
+      const { stdin, output, rows, log, sentKeys, shownSince, connections, leave } = deepseekChat({ DEEPSEEK_API_KEY: key });
+      const authFile = join(home, ".config", "yian", "auth.json");
+      let from = await connections();
+      expect(rows().slice(-2)).toEqual(["» env:DEEPSEEK_API_KEY  deepseek, API key", "  Add a connection"]);
       // Esc changes nothing.
       stdin.write(ESCAPE);
       await pastEscape();
       await until(() => rows().includes(HINT));
       expect(output.text.slice(from)).not.toContain("Model for the next replies");
-      // No, highlighted first: the key serves the chat, and nothing is saved.
-      from = await pickDeepseek();
+      from = await connections();
       stdin.write(ENTER);
       await until(() => shownSince(from, "Model for the next replies"));
       stdin.write(DOWN + ENTER);
-      const chosen = "(model: env:DEEPSEEK_API_KEY/deepseek-reasoner, from the next reply)";
-      await until(() => shownSince(from, chosen));
+      await until(() => shownSince(from, "(model: env:DEEPSEEK_API_KEY/deepseek-reasoner, from the next reply)"));
+      expect(sentKeys).toEqual([key]);
       expect(existsSync(authFile)).toBe(false);
-      stdin.write(`hello${ENTER}`);
-      await until(() => output.text.includes("noted"));
-      // Yes: saved as yian connection add saves it, with no key prompt, then the model picked.
-      from = await pickDeepseek();
-      stdin.write(DOWN + ENTER);
-      await until(() => shownSince(from, "Model for the next replies"));
-      expect(output.text.slice(from)).not.toContain("API key:");
+      expect(await leave()).toEqual(["env:DEEPSEEK_API_KEY/deepseek-reasoner"]);
+
+      const again = deepseekChat({ DEEPSEEK_API_KEY: key });
+      from = await again.connections();
+      again.stdin.write(`Add${ENTER}`);
+      await until(() => again.shownSince(from, "deepseek API key:"));
+      again.stdin.write(`sk-typed-secret${ENTER}`);
+      await until(() => again.shownSince(from, "Model for the next replies"));
+      again.stdin.write(ENTER);
+      await until(() => again.shownSince(from, "Saved connection deepseek: deepseek, api_key, model deepseek-chat"));
+      expect(again.sentKeys).toEqual(["sk-typed-secret"]);
+      expect(await again.leave()).toEqual(["deepseek/deepseek-chat"]);
+      expect(readFileSync(authFile, "utf8")).toContain("sk-typed-secret");
+      for (const text of [output.text, again.output.text, readFileSync(log, "utf8"), readFileSync(authFile, "utf8")]) {
+        expect(text).not.toContain(key);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a provider's first connection is asked a name too when another provider's has that one, Enter taking the next free",
+    async () => {
+      const path = join(home, ".config", "yian", "auth.json");
+      const credentials = new ApiKeyCredentials("key-of-xai");
+      await new ConnectionStore(path).add("deepseek", { provider: "xai", credentials, model: "grok-4.3" });
+      const { stdin, output, rows, shownSince, leave } = deepseekChat();
+      await until(() => rows().includes(HINT));
+      const from = output.text.length;
+      stdin.write(`/provider${ENTER}`);
+      await until(() => rows().includes("  deepseek  no connection"));
+      stdin.write(`deepseek${ENTER}`);
+      await until(() => shownSince(from, "Name for the new connection (Enter for deepseek-2):"));
       stdin.write(ENTER);
-      const saved = "Saved connection deepseek: deepseek, api_key, model deepseek-chat";
-      await until(() => shownSince(from, saved));
-      expect(readFileSync(authFile, "utf8")).toContain(key);
-      stdin.write(`/exit${ENTER}`);
-      expect(await chatting).toBe(0);
-      const built = access.configs.map((config) => `${config["connection"]}/${config["model"]}`);
-      expect(built).toEqual(["env:DEEPSEEK_API_KEY/deepseek-reasoner"]);
-      for (const text of [output.text, readFileSync(log, "utf8")]) expect(text).not.toContain(key);
+      await until(() => shownSince(from, "deepseek API key:"));
+      stdin.write(`key-of-deepseek${ENTER}`);
+      await until(() => shownSince(from, "Model for the next replies"));
+      stdin.write(ENTER);
+      expect(await leave()).toEqual(["deepseek-2/deepseek-chat"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a SIGTERM ends the chat while /provider asks for a name or a model",
+    async () => {
+      await seedLogin(join(home, ".config", "yian", "auth.json"), { provider: "deepseek", key: "key-of-first", model: "deepseek-chat" });
+      const listModels = async () => {
+        throw new ModelListError("refused", { status: 500 });
+      };
+      for (const [choice, label] of [
+        ["Add", "Name for the new connection"],
+        ["env:", "Model:"],
+      ]) {
+        const { stdin, rows, connections, signals, chatting } = deepseekChat({ DEEPSEEK_API_KEY: "sk-env" }, { listModels });
+        await connections();
+        stdin.write(`${choice}${ENTER}`);
+        await until(() => rows().at(-1)!.includes(label!));
+        signals.emit("SIGTERM");
+        expect(await chatting).toBe(130);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a provider's first connection never replaces one another program saved under its name meanwhile",
+    async () => {
+      const path = join(home, ".config", "yian", "auth.json");
+      const precious = { provider: "deepseek", key: "key-PRECIOUS-999", model: "deepseek-chat", makeDefault: false };
+      for (const when of ["the list is up", "the key is asked for"]) {
+        const { stdin, rows, shownSince, leave } = deepseekChat();
+        const from = 0;
+        await until(() => rows().includes(HINT));
+        stdin.write(`/provider${ENTER}`);
+        await until(() => shownSince(from, "Provider for the next replies"));
+        if (when === "the list is up") await seedLogin(path, precious);
+        stdin.write(`deepseek${ENTER}`);
+        if (when === "the key is asked for") {
+          await until(() => shownSince(from, "deepseek API key:"));
+          await seedLogin(path, precious);
+          stdin.write(`key-of-second${ENTER}`);
+          await until(() => shownSince(from, "Model for the next replies"));
+          stdin.write(ENTER);
+        }
+        await until(() => shownSince(from, "(There is a connection 'deepseek' already; the model is unchanged)"));
+        expect(await leave()).toEqual(["env:XAI_API_KEY/grok-4.3"]);
+        const saved = new ConnectionStore(path);
+        expect(saved.get("deepseek")).toMatchObject({ model: "deepseek-chat" });
+        expect(readFileSync(path, "utf8")).toContain("key-PRECIOUS-999");
+        rmSync(path);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "with the saved logins unreadable as /provider opens, a new connection's name is asked for",
+    async () => {
+      const path = join(home, ".config", "yian", "auth.json");
+      await seedLogin(path, { provider: "deepseek", key: "key-PRECIOUS-999", model: "deepseek-chat" });
+      const saved = readFileSync(path);
+      const { stdin, output, rows, leave, shownSince } = deepseekChat();
+      await until(() => rows().includes(HINT));
+      writeFileSync(path, "not json");
+      const from = output.text.length;
+      stdin.write(`/provider${ENTER}`);
+      await until(() => shownSince(from, "(couldn't read the saved logins)"));
+      await until(() => shownSince(from, "Provider for the next replies"));
+      stdin.write(`deepseek${ENTER}`);
+      await until(() => shownSince(from, "Name for the new connection (Enter for deepseek):"));
+      writeFileSync(path, saved);
+      stdin.write(ENTER);
+      await until(() => shownSince(from, "There is a connection 'deepseek' already"));
+      stdin.write(`mine${ENTER}`);
+      await until(() => shownSince(from, "deepseek API key:"));
+      stdin.write(`key-of-mine-4567${ENTER}`);
+      await until(() => shownSince(from, "Model for the next replies"));
+      stdin.write(ENTER);
+      expect(await leave()).toEqual(["mine/deepseek-chat"]);
+      expect(new ConnectionStore(path).get("deepseek")).toMatchObject({ model: "deepseek-chat" });
+      expect(readFileSync(path, "utf8")).toContain("key-PRECIOUS-999");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a connection whose models can't be listed takes a typed one, and Esc keeps the model",
+    async () => {
+      const listModels = async () => {
+        throw new ModelListError("refused", { status: 500 });
+      };
+      const key = "envkey-of-deepseek-1";
+      const { stdin, rows, shownSince, connections, leave } = deepseekChat({ DEEPSEEK_API_KEY: key }, { listModels });
+      for (const typed of [ESCAPE, `my-model${ENTER}`]) {
+        const from = await connections();
+        stdin.write(ENTER);
+        await until(() => shownSince(from, "(couldn't list the models of env:DEEPSEEK_API_KEY; type a model name)"));
+        await until(() => rows().at(-1)!.includes("Model:"));
+        if (typed !== ESCAPE) {
+          // A key, the connection's own or one shaped so, is refused unshown and cleared.
+          for (const each of [key, "sk-proj-AbCdEf0123456789XyZq"]) {
+            const before = rows().length;
+            stdin.write(each + ENTER);
+            await until(() => rows().some((row, i) => i >= before - 2 && row.includes("A model name can't look like an API key")));
+            expect(rows().join("\n")).not.toContain(each);
+          }
+        }
+        stdin.write(typed);
+        if (typed === ESCAPE) await pastEscape();
+      }
+      expect(await leave()).toEqual(["env:DEEPSEEK_API_KEY/my-model"]);
     },
     TIMEOUT,
   );

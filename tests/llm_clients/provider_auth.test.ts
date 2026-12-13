@@ -2393,6 +2393,20 @@ describe("ConnectionStore addFrom", () => {
     expect(held(real, "box")).toEqual(held(unsaved, "box"));
   });
 
+  test("with `replace: false`, add and addFrom refuse a name that has a connection, writing nothing", async () => {
+    await real.add("work", full("sk-old"));
+    await unsaved.add("work", full("sk-new"));
+    const before = fs.readFileSync(real.path);
+    for (const adding of [
+      () => real.add("work", full("sk-new"), { replace: false }),
+      () => real.addFrom(unsaved, "work", { replace: false }),
+    ]) {
+      expect((await rejected(adding())).message).toBe("There is a connection 'work' already");
+    }
+    expect(fs.readFileSync(real.path)).toEqual(before);
+    expect((await real.addFrom(unsaved, "work", { as: "eu", replace: false })).replaced).toBeNull();
+  });
+
   test("keeps the id of the connection it replaces by `add`'s rules", async () => {
     const { connection: work } = await real.add("work", full("sk-old"));
     const { connection: me } = await real.add("me", subscribed("old", "old-refresh"));

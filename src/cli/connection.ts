@@ -47,7 +47,7 @@ import {
   type SavedConnection,
   type StoreState,
 } from "../llm_clients/auth/index.ts";
-import { checkReplaces, makeLoginFolder } from "../llm_clients/auth/store.ts";
+import { checkReplaces, makeLoginFolder, takenName } from "../llm_clients/auth/store.ts";
 import {
   isProvider,
   LLM_CONFIG_KEYS,
@@ -76,6 +76,7 @@ import {
   type ConnectionView,
   defaultsView,
   embeddingModel,
+  type EnvConnection,
   envConnections,
   keyedEndpoint,
   keylessEndpoint,
@@ -94,6 +95,7 @@ import { showForTerminal } from "./sanitize.ts";
 import {
   type CliIo,
   forTerminal,
+  mayBeKey,
   osReason,
   type ParsedArgs,
   printJson,
@@ -193,10 +195,10 @@ interface SetupContext {
   signal: AbortSignal;
   /** Picks the login's model among those listed, null for a cancel; "Model:" asks when absent. */
   pickModel?: ((models: readonly string[]) => Promise<string | null>) | undefined;
-  /** Why a step can't go on without a terminal, instead of naming the option it needs. */
-  noTerminal?: string | undefined;
   /** Printed once a sign-in waits on the browser or a device code. */
   waitNote?: string | undefined;
+  /** Whether a key is always asked for, and none read from a provider's variable. */
+  asksKey?: boolean;
   /** Whether to say which variable a key was read from. */
   saysVariable?: boolean;
 }
@@ -229,8 +231,7 @@ function stdinText(bytes: Buffer): string | null {
  */
 function requireTerminal(option: string, ctx: SetupContext): AuthTerminal {
   if (ctx.terminal === null) {
-    const message = `Authentication needs ${option} when no interactive terminal is available`;
-    throw new AuthError(ctx.noTerminal ?? message);
+    throw new AuthError(`Authentication needs ${option} when no interactive terminal is available`);
   }
   return ctx.terminal;
 }
@@ -258,16 +259,49 @@ async function pickModel(models: readonly string[], ctx: SetupContext): Promise<
   return picked;
 }
 
-/** Read a typed value on a terminal, or require an explicit command option. */
-async function ask(message: string, option: string, ctx: SetupContext): Promise<string> {
+/**
+ * Read a typed value on a terminal, or require an explicit command option. A value `check` throws for is
+ * refused, and asked for again.
+ */
+async function ask(
+  message: string,
+  option: string,
+  ctx: SetupContext,
+  check: (value: string) => void = () => {},
+): Promise<string> {
   const terminal = requireTerminal(option, ctx);
-  const answer = await terminal.askText(message, { signal: ctx.signal });
+  const validate = (text: string) => (text.trim() ? refusalOf(() => check(text.trim())) : undefined);
+  const answer = await terminal.askText(message, { signal: ctx.signal, validate });
   if (answer === null || !answer.trim()) throw new AuthError(CANCELLED);
   return answer.trim();
 }
 
+/** What `check` refuses with: the message of the `AuthError` it throws; `undefined` when it throws none. */
+export function refusalOf(check: () => void): string | undefined {
+  try {
+    check();
+    return undefined;
+  } catch (error) {
+    if (error instanceof AuthError) return error.message;
+    throw error;
+  }
+}
+
 /**
- * Read the provider's key from the first set variable of `variables`, or a hidden prompt.
+ * Check `model`, a model name typed at a prompt, which is saved, shown and logged: it can't look like an API
+ * key (`mayBeKey`), or be or hold one of `secrets`, or a key or a header value of `store` or its environment
+ * (`showsKey`). No message shows it.
+ *
+ * @throws {AuthError} It is refused, or `store` can't be read.
+ */
+export function checkTypedModel(model: string, store: ConnectionStore, secrets: readonly string[] = []): void {
+  if (mayBeKey(model) || holdsKey(model, secrets) || store.showsKey(model)) {
+    throw new AuthError("A model name can't look like an API key, or be or hold a key or a header value yian has");
+  }
+}
+
+/**
+ * Read the provider's key from the first set variable of `variables`, unless `ctx.asksKey`, or a hidden prompt.
  *
  * @param provider Provider name shown in the prompt.
  * @param variables Environment variables checked first, in order.
@@ -282,7 +316,7 @@ async function apiKey(
   ctx: SetupContext,
   { optional = false }: { optional?: boolean } = {},
 ): Promise<string | null> {
-  for (const variable of variables) {
+  for (const variable of ctx.asksKey ? [] : variables) {
     const key = ctx.io.env(variable);
     if (!key) continue;
     if (ctx.saysVariable) await ctx.io.stdout.write(`Using the ${provider} key in ${variable}\n`);
@@ -291,11 +325,12 @@ async function apiKey(
   if (ctx.terminal === null) {
     if (optional) return null;
     const names = variables.join(" or ");
-    const message = `Set ${names} before API-key setup, or run in an interactive terminal`;
-    throw new AuthError(ctx.noTerminal ?? message);
+    throw new AuthError(`Set ${names} before API-key setup, or run in an interactive terminal`);
   }
   const hint = optional ? " (leave empty for none)" : "";
-  const answer = await ctx.terminal.askText(`${provider} API key${hint}:`, { secret: true, signal: ctx.signal });
+  // A key pasted without bracketed paste, a line break first, must not end the prompt with none.
+  const validate = optional ? undefined : (text: string) => (text.trim() ? undefined : "Type or paste the key");
+  const answer = await ctx.terminal.askText(`${provider} API key${hint}:`, { secret: true, signal: ctx.signal, validate });
   if (answer === null) throw new AuthError(CANCELLED);
   if (!answer.trim()) {
     if (optional) return null;
@@ -845,7 +880,8 @@ export async function modelAnswers(
  * Read a provider's key, endpoint and model, and list its models there.
  *
  * vLLM's key is optional unless the method, `apiKeyEnv` or headers ask for one, since headers are
- * sent only beside a key. The listing sends the headers, which are saved with the key.
+ * sent only beside a key. The listing sends the headers, which are saved with the key. A typed model
+ * is checked against the keys of `store` (`checkTypedModel`) and this login's.
  *
  * @throws {AuthError} A value is missing or invalid.
  */
@@ -854,11 +890,12 @@ async function providerLogin(
   options: LoginOptions,
   sources: ReadonlyMap<string, string | null>,
   ctx: SetupContext,
+  store: ConnectionStore,
 ): Promise<Login> {
   const { method, apiKeyEnv } = options;
   let { model, endpoint } = options;
   if (provider === "azure" && endpoint === undefined) {
-    endpoint = await ask("Azure OpenAI endpoint (https://<resource>.openai.azure.com/):", "--endpoint", ctx);
+    endpoint = await ask("Azure OpenAI endpoint (https://<resource>.openai.azure.com/):", "--endpoint", ctx, checkEndpoint);
     checkEndpoint(endpoint);
   }
   let key: string | null = null;
@@ -872,9 +909,10 @@ async function providerLogin(
   endpoint = signInEndpoint(provider, key !== null, ctx.io.env, endpoint);
   if (key !== null) checkKeyApart(key, endpoint, options);
   const values = await headers(sources, provider, ctx);
+  const typedModel = (typed: string) => checkTypedModel(typed, store, [key ?? "", ...Object.values(values)]);
   let models: readonly string[] | null = null;
   if (provider === "azure") {
-    model ||= await ask("Deployment name:", "--model", ctx);
+    model ||= await ask("Deployment name:", "--model", ctx, typedModel);
   } else {
     // Before the listing request.
     if (model === undefined && ctx.pickModel === undefined) requireTerminal("--model", ctx);
@@ -898,7 +936,7 @@ async function providerLogin(
         await ctx.io.stdout.write(
           `Couldn't list the ${provider} models (${forTerminal(failure || "none were returned", ctx.io.stdout)}); type a model name\n`,
         );
-        model = await ask("Model:", "--model", ctx);
+        model = await ask("Model:", "--model", ctx, typedModel);
       }
     }
   }
@@ -907,11 +945,12 @@ async function providerLogin(
 }
 
 /**
- * Throw unless a connection of `provider` can be saved in `store` as `name`: before a sign-in, so an
- * unusable store or another provider's connection of that name is known before anything is sent.
+ * Throw unless a connection of `provider` can be saved in `store` as `name`, which, without `replace`, no
+ * connection has: before a sign-in, so an unusable store or a name taken is known before anything is sent.
  */
-function checkName(store: ConnectionStore, name: string, provider: string): void {
+function checkName(store: ConnectionStore, name: string, provider: string, replace = true): void {
   const saved = store.get(name);
+  if (saved !== null && !replace) throw new AuthError(takenName(name));
   if (saved !== null) checkReplaces(saved, provider);
 }
 
@@ -957,8 +996,8 @@ async function withUnsaved<T>(
  * A model its endpoint lists is accepted as is. Any other, and every Azure deployment, must answer
  * one short prompt.
  *
- * @throws {AuthError} The model didn't answer, `name` is another provider's, another command deleted the
- *   login meanwhile, or storage fails.
+ * @throws {AuthError} The model didn't answer, `name` is another provider's, or taken without `replace`,
+ *   another command deleted the login meanwhile, or storage fails.
  */
 async function checkAndSave(
   store: ConnectionStore,
@@ -967,6 +1006,7 @@ async function checkAndSave(
   { fields, models }: Login,
   makeDefault: boolean,
   { io, deps, signal }: SetupContext,
+  replace = true,
 ): Promise<AddedConnection> {
   await unsaved.add(name, fields);
   try {
@@ -974,7 +1014,7 @@ async function checkAndSave(
       const problem = await modelAnswers(unsaved, unsaved.require(name), io, deps, signal);
       if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
     }
-    return await store.addFrom(unsaved, name, { makeDefault });
+    return await store.addFrom(unsaved, name, { makeDefault, replace });
   } catch (error) {
     // `ConnectionStore.delete` of `store` takes the login too, and then neither step finds it.
     if (unsaved.get(name) !== null) throw error;
@@ -984,7 +1024,7 @@ async function checkAndSave(
 
 /**
  * Sign in to `provider` with `options` (`checkLogin` checked them) and save the login in `store` as the
- * connection `name`.
+ * connection `name`, which, without `replace`, no connection may have, as found when it is saved too.
  *
  * @throws {AuthError} As `checkName`, `withUnsaved`, `openaiLogin`, `providerLogin` and `checkAndSave` do.
  */
@@ -996,15 +1036,16 @@ async function saveLogin(
   sources: ReadonlyMap<string, string | null>,
   makeDefault: boolean,
   ctx: SetupContext,
+  replace = true,
 ): Promise<AddedConnection> {
-  checkName(store, name, provider);
+  checkName(store, name, provider, replace);
   // Made before the sign-in, so a folder that can't be used never costs the user the login it gave.
   return withUnsaved(store, ctx, async (unsaved) => {
     const login =
       provider === "openai"
         ? await openaiLogin(options, sources, ctx)
-        : await providerLogin(provider, options, sources, ctx);
-    return checkAndSave(store, unsaved, name, login, makeDefault, ctx);
+        : await providerLogin(provider, options, sources, ctx, store);
+    return checkAndSave(store, unsaved, name, login, makeDefault, ctx, replace);
   });
 }
 
@@ -1171,35 +1212,54 @@ function savedNote({ connection, replaced, keptId }: AddedConnection): string {
   return said;
 }
 
+/**
+ * Check `name`, typed for a connection to add to `store`.
+ *
+ * @throws {AuthError} It isn't a name a connection can have, is or holds a key, which no message shows, or
+ *   is another connection's; or the store can't be read.
+ */
+export function checkNewName(store: ConnectionStore, name: string): void {
+  asAuthError("", () => checkConnectionName(name));
+  if (store.showsKey(name)) throw new AuthError(keyNameError().message);
+  if (store.get(name) !== null) throw new AuthError(takenName(name));
+}
+
 /** How `signIn` asks: its prompts, its model choice and what it says (`SetupContext`). */
 export interface SignInOptions {
-  /** The terminal its prompts go to; with none, a key must come from its variable. */
-  terminal: AuthTerminal | null;
+  /** The terminal its prompts go to. */
+  terminal: AuthTerminal;
   deps: AuthDeps;
   /** Cancels every prompt and request, the browser or device sign-in's wait too. */
   signal: AbortSignal;
   pickModel?: SetupContext["pickModel"];
-  noTerminal?: string;
   waitNote?: string;
 }
 
 /**
- * Sign in to `provider` and save the login in `io.env`'s store, as `yian connection add PROVIDER` does,
- * what it says going to `io.stdout`; returns the login's model. When AZURE_OPENAI_ENDPOINT can't be used, it
- * asks for an endpoint instead of refusing. A cancelled or failed sign-in saves nothing.
+ * Sign in to `provider` and save the login in `store` as the connection `name`, as `yian connection add NAME
+ * --provider PROVIDER` does, what it says going to `io.stdout`; returns the login's model. Two things differ:
+ * it asks for a key though the provider's variable holds one, as that one is a connection already (`env:`),
+ * and for an endpoint when AZURE_OPENAI_ENDPOINT can't be used. It never replaces a connection: a name
+ * another program takes meanwhile is refused. A cancelled or failed sign-in saves nothing.
  *
  * @throws {AuthError} The sign-in failed or was cancelled.
  * @throws The signal's reason once it aborts.
  */
-export async function signIn(provider: string, io: CliIo, options: SignInOptions): Promise<string> {
+export async function signIn(
+  store: ConnectionStore,
+  name: string,
+  provider: string,
+  io: CliIo,
+  options: SignInOptions,
+): Promise<string> {
   const { signal } = options;
-  const ctx: SetupContext = { io, ...options };
+  const ctx: SetupContext = { io, ...options, asksKey: true };
   let login = addOptions(provider, { header: [] }, io.env);
   const sources = checkLogin(provider, login, ctx);
   try {
     login = withAzureVariable(provider, login, io.env);
-    // Where a key typed next goes.
-    if (login.endpoint !== undefined && keyVariable(provider, io) === null) {
+    // Where the key typed next goes.
+    if (login.endpoint !== undefined) {
       await io.stdout.write(`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${login.endpoint}\n`);
     }
   } catch (error) {
@@ -1207,57 +1267,11 @@ export async function signIn(provider: string, io: CliIo, options: SignInOptions
     // The sign-in asks for another.
     await io.stdout.write(`${error.message}\n`);
   }
-  const store = new ConnectionStore(null, { env: io.env, signal });
-  const added = await saveLogin(store, provider, provider, login, sources, false, ctx);
+  const saving = new ConnectionStore(store.path, { env: io.env, signal });
+  const added = await saveLogin(saving, name, provider, login, sources, false, ctx, false);
   await io.stdout.write(savedNote(added));
-  await io.stdout.write(saveNotes(store, io, connectionCommands({}), added));
+  await io.stdout.write(saveNotes(saving, io, connectionCommands({}), added));
   return added.connection.model;
-}
-
-/** The first of `provider`'s API-key variables set in `io.env`, or null for none. */
-export function keyVariable(provider: string, io: Pick<CliIo, "env">): string | null {
-  return apiKeyEnvNames(provider).find((name) => io.env(name)) ?? null;
-}
-
-/**
- * The models the key in `variable` is offered for `provider`, as `loginModels` lists a saved key's,
- * asked where a run that reads the key there goes; null when there is no listing (azure) or it
- * failed. The listing gets `timeout` seconds.
- */
-export async function keyModels(
-  provider: string,
-  variable: string,
-  io: Pick<CliIo, "env">,
-  deps: AuthDeps = {},
-  timeout: number = current().modelListTimeoutSeconds,
-): Promise<readonly string[] | null> {
-  if (provider === "azure") return null;
-  try {
-    const apiKey = io.env(variable) ?? null;
-    const baseUrl = signInEndpoint(provider, true, io.env);
-    const listed = await (deps.listModels ?? listModels)(provider, { apiKey, baseUrl, timeout });
-    if (listed === null) return null;
-    return provider === "openai" ? textModels(listed) : listed;
-  } catch (error) {
-    if (error instanceof ModelListError || error instanceof AuthError) return null;
-    throw error;
-  }
-}
-
-/** The saved connections a run uses: each provider's default, unless this yian can't run it. */
-function defaultConnections({ connections, providerDefaults }: StoreState): SavedConnection[] {
-  return connections.filter((each) => providerDefaults[each.provider] === each.name && isUsableConnection(each));
-}
-
-/** The providers with a usable login saved in `io.env`'s store; null when it can't be read. */
-export function savedLogins(io: Pick<CliIo, "env">): ReadonlySet<string> | null {
-  try {
-    const state = new ConnectionStore(null, { env: io.env }).read();
-    return new Set(defaultConnections(state).map(({ provider }) => provider));
-  } catch (error) {
-    if (error instanceof AuthError) return null;
-    throw error;
-  }
 }
 
 /** The sign-in options of a command line, as given. */
@@ -1846,20 +1860,23 @@ export interface LoginModel {
 }
 
 /**
- * The models the saved connections of `store` offer, for `yian chat`'s `/model`: for each one this yian can
- * run, in the store's order, its saved model, then the others its listing gives (an openai subscription's, or
- * its own endpoint's). One whose listing fails, or that has none (azure), offers its saved model only, and
- * `failed` names it when its listing failed. Each listing gets `timeout` seconds, and the answer to a token
- * refresh is awaited past it (`listConnectionModels`).
+ * The models the saved connections of `store` offer, for `yian chat`'s `/model`, or only the connection
+ * `only`'s: for each one this yian can run, in the store's order, its saved model, then the others its
+ * listing gives (an openai subscription's, or its own endpoint's). One whose listing fails, or that has none
+ * (azure), offers its saved model only, and `failed` names it when its listing failed. Each listing gets
+ * `timeout` seconds, and the answer to a token refresh is awaited past it (`listConnectionModels`).
+ *
+ * @throws {AuthError} The store can't be read.
  */
 export async function loginModels(
   store: ConnectionStore,
   deps: AuthDeps = {},
-  { timeout = current().modelListTimeoutSeconds }: { timeout?: number } = {},
+  { only, timeout = current().modelListTimeoutSeconds }: { only?: string | undefined; timeout?: number } = {},
 ): Promise<{ models: LoginModel[]; failed: string[] }> {
   const failed: string[] = [];
+  const asked = store.list().filter((each) => isUsableConnection(each) && (only === undefined || each.name === only));
   const lists = await Promise.all(
-    store.list().filter(isUsableConnection).map(async ({ name, provider, method, model: saved }) => {
+    asked.map(async ({ name, provider, method, model: saved }) => {
       let listed: readonly string[] = [];
       try {
         listed = (await listConnectionModels(store, name, { ...deps, timeout })) ?? [];
@@ -1873,6 +1890,31 @@ export async function loginModels(
     }),
   );
   return { models: lists.flat(), failed };
+}
+
+/**
+ * The models the environment's `connection` is offered in `env`, as `loginModels` lists a saved one's, asked
+ * where its runs go (`listedEndpoint`); null when there is no listing (azure), it failed or it is empty. The
+ * listing gets `timeout` seconds.
+ */
+export async function envModels(
+  { name, provider, method }: EnvConnection,
+  env: CliIo["env"],
+  deps: AuthDeps = {},
+  { timeout = current().modelListTimeoutSeconds }: { timeout?: number } = {},
+): Promise<readonly string[] | null> {
+  // The name of one with a key is the key's variable, after `env:`.
+  const apiKey = method === "api_key" ? (env(name.slice("env:".length)) ?? null) : null;
+  try {
+    const baseUrl = listedEndpoint(provider, apiKey, env);
+    if (baseUrl === null) return null;
+    const listed = await (deps.listModels ?? listModels)(provider, { apiKey, baseUrl, timeout });
+    const models = provider === "openai" ? textModels(listed ?? []) : (listed ?? []);
+    return models.length === 0 ? null : models;
+  } catch (error) {
+    if (error instanceof ModelListError || error instanceof AuthError) return null;
+    throw error;
+  }
 }
 
 /**

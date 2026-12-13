@@ -1958,33 +1958,57 @@ test(
 );
 
 test(
-  "/provider off a terminal lists the providers by number, and a login it can't prompt for fails",
+  "/provider off a terminal lists the providers and their connections by number, and adds none",
   async () => {
+    await saveOwnAndWork();
     const { io, stdin, stderr } = chatIo();
-    stdin.write("/provider\n3\nhello\n/exit\n");
-    const model = new AnsweringModel(() => textReply("noted"));
-    const access = chatServing(model, env);
-    const code = await chat(undefined, { engineTrace: false }, io, {
-      root,
-      models: access,
-      signals: new EventEmitter(),
-    });
+    // deepseek, which has none; then xai: one more, the variable's, then `work` and the second of its models.
+    stdin.write("/provider\n3\n/provider\n2\n4\n/provider\n2\n3\n/provider\n2\n2\n2\nhello\n/exit\n");
+    const deps = { modelChoices: undefined, auth: { listModels: listed } };
+    const { code, access } = await homeChat(io, new AnsweringModel(() => textReply("noted")), {}, deps);
     expect(code).toBe(0);
     expect(stderr()).toContain(
-      "Provider for the next replies:\n  1. openai · not logged in\n" +
-        "  2. xai · key from XAI_API_KEY (current)\n  3. deepseek · not logged in\n",
+      "Provider for the next replies:\n  1. openai · no connection\n" +
+        `  2. xai · own, work, ${XAI} (current)\n  3. deepseek · no connection\n`,
     );
+    for (const provider of ["deepseek", "xai"]) {
+      expect(stderr()).toContain(
+        `(adding a connection needs a terminal; run \`yian connection add NAME --provider ${provider}\` first; the model is unchanged)\n`,
+      );
+    }
+    expect(stderr()).toContain(`(couldn't list the models of ${XAI}; the model is unchanged)\n`);
     expect(stderr()).toContain(
-      "(signing in to deepseek needs a terminal; run `yian connection add deepseek` first; " +
-        "the model is unchanged)\n",
+      "Connection for the next replies:\n  1. own · xai, API key\n  2. work · xai, API key\n" +
+        `  3. ${XAI} (current) · xai, API key\n  4. Add a connection\n`,
     );
-    expect(builtWith(access)).toEqual([`${XAI}/grok-4.3`]);
+    expect(stderr()).toContain("Model for the next replies:\n  1. work/grok-work · xai\n  2. work/grok-5-work · xai\n");
+    expect(builtWith(access)).toEqual(["work/grok-5-work"]);
   },
   TIMEOUT,
 );
 
 test(
-  "/provider says when the saved logins can't be read, and lists each provider as not logged in",
+  "/provider leaves out a connection no run can use: one this yian can't, and the environment's when its endpoint holds a key",
+  async () => {
+    await saveOwnAndWork();
+    const path = join(home, ".config", "yian", "auth.json");
+    const damaged = JSON.parse(readFileSync(path, "utf8"));
+    Object.assign(damaged.connections.own, { method: "none", credentials: null });
+    writeFileSync(path, JSON.stringify(damaged));
+    const set: Record<string, string> = {
+      OPENAI_API_KEY: "test-openai-key",
+      OPENAI_BASE_URL: "https://gateway.example/key-of-work/v1",
+    };
+    const { io, stdin, stderr } = chatIo({ environment: (name) => set[name] ?? env(name) });
+    stdin.write("/provider\n\n/exit\n");
+    expect((await homeChat(io, new AnsweringModel(() => textReply("noted")))).code).toBe(0);
+    expect(stderr()).toContain(`  1. openai · no connection\n  2. xai · work, ${XAI} (current)\n`);
+  },
+  TIMEOUT,
+);
+
+test(
+  "/model and /provider say when the saved logins can't be read, and offer what needs none",
   async () => {
     const { io, stdin, stderr } = chatIo();
     const model = new AnsweringModel(() => textReply("noted"));
@@ -1997,12 +2021,11 @@ test(
     await until(() => stderr().includes("Run log:"));
     mkdirSync(join(home, ".config", "yian"), { recursive: true });
     writeFileSync(join(home, ".config", "yian", "auth.json"), "not json");
-    stdin.write("/provider\n\n/exit\n");
+    stdin.write("/model\n\n/provider\n\n/exit\n");
     expect(await chatting).toBe(0);
-    expect(stderr()).toContain(
-      "(couldn't read the saved logins)\nProvider for the next replies:\n" +
-        "  1. openai · not logged in\n",
-    );
+    const unread = "(couldn't read the saved logins)\n";
+    expect(stderr()).toContain(`${unread}Model for the next replies:\n  1. ${XAI}/grok-4.3 (current)\n`);
+    expect(stderr()).toContain(`${unread}Provider for the next replies:\n  1. openai · no connection\n  2. xai · ${XAI} (current)\n`);
   },
   TIMEOUT,
 );
@@ -2013,7 +2036,7 @@ test(
     const key = "sk-deepseek-env-secret";
     const environment = (name: string) => (name === "DEEPSEEK_API_KEY" ? key : env(name));
     const { io, stdin, stderr, stdout } = chatIo({ environment });
-    stdin.write("/provider\n3\n2\nhello\n/exit\n");
+    stdin.write("/provider\n3\n1\n2\n/provider\n3\n1\n\nhello\n/exit\n");
     const model = new AnsweringModel(() => textReply("noted"));
     const access = chatServing(model, environment);
     const sent: (string | null)[] = [];
@@ -2029,13 +2052,13 @@ test(
       auth: { listModels },
     });
     expect(code).toBe(0);
-    expect(stderr()).toContain("  3. deepseek · key from DEEPSEEK_API_KEY\n");
-    expect(stderr()).not.toContain("Save this key");
+    expect(stderr()).toContain("  3. deepseek · env:DEEPSEEK_API_KEY\n");
     expect(stderr()).toContain(
       "Model for the next replies:\n  1. env:DEEPSEEK_API_KEY/deepseek-chat · deepseek\n  2. env:DEEPSEEK_API_KEY/deepseek-reasoner · deepseek\n",
     );
+    expect(stderr()).toContain("Model for the next replies:\n  1. env:DEEPSEEK_API_KEY/deepseek-reasoner (current) ");
     expect(builtWith(access)).toEqual(["env:DEEPSEEK_API_KEY/deepseek-reasoner"]);
-    expect(sent).toEqual([key]);
+    expect(sent).toEqual([key, key]);
     expect(existsSync(join(home, ".config", "yian", "auth.json"))).toBe(false);
     for (const text of [stderr(), stdout(), readFileSync(log, "utf8")]) {
       expect(text).not.toContain(key);

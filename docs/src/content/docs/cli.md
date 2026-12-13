@@ -366,7 +366,7 @@ yian chat hello.yaml
 | `--engine-trace` | | On a failure, also print the engine's stack trace |
 
 It needs a model: set one with `yian connection add`, or pass `--connection`, or `--provider` and `--model`.
-A chat going on from an earlier one keeps the connection and model that chat chose with `/model`, unless you
+A chat going on from an earlier one keeps the connection and model that chat chose with `/model` or `/provider`, unless you
 pass one of those flags. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
 outside `~/.yian/runs` can't be resumed. After its first
@@ -384,7 +384,7 @@ theirs. Off a terminal, or with `NO_COLOR`, it prints plain lines and numbered l
 | Ctrl-C | Stops the reply, and the flows' reports wait for your next line; the lines you queued start the next turn. A second Ctrl-C within 2 seconds, or one at the prompt, ends the chat |
 | `/` | Lists the commands |
 | `/model` | Picks the model of the next replies, and of the flows the assistant starts after it, from those of your saved [connections](/models/#connections), each shown as `connection/model` |
-| `/provider` | Picks a provider, signing in to it as `yian connection add` does when it has no saved login, then one of its models. A key set in the environment is saved only if you say so |
+| `/provider` | Picks a provider, then one of its connections, saved or from the environment (`env:...`), then a model. Or adds a connection, as `yian connection add NAME --provider P` does. A provider's first is named after it when the saved logins can be read, and a new one never replaces a saved one. Its key is always typed: one in the provider's variable serves as its `env:...` connection and is never saved |
 | `/resume` | Ends this chat, as `/exit` does, and goes on from an earlier chat in this folder in a new one; its waiting flows stay as they are |
 | `/exit`, `/quit` or Ctrl-D | Leaves the chat. The lines you queued are taken back and printed as `(not sent: ...)` |
 | Ctrl-L | Rerenders the screen |

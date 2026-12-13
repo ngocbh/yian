@@ -26,8 +26,9 @@ import { parseArgs } from "node:util";
 import { current, type Env, processEnv } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
-import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
+import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES, envKeys, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
 import { onRefreshes, refreshSaved } from "../llm_clients/auth/refreshes.ts";
+import { holdsKey, looksLikeKey } from "../llm_clients/connection_settings.ts";
 import { realScheduler, type Scheduler } from "../platform.ts";
 import { logJson } from "../typesys/json.ts";
 import { SEQUENCE_SOURCE } from "./sanitize.ts";
@@ -363,6 +364,20 @@ export class CommandEnv {
 /** A command line that doesn't match its command: the CLI prints the usage and exits with 2. */
 export class UsageError extends Error {
   override name = "UsageError";
+}
+
+/** The variables that hold keys, which a text `NAME=...` may set. */
+const KEY_VARIABLES: ReadonlySet<string> = new Set(
+  ENV_CONNECTION_VARIABLES.filter(({ method }) => method !== "none").map(({ variable }) => variable),
+);
+
+/**
+ * Whether `text`, typed at a prompt or given as an argument, may be a key: it, or a part of it between `=`, looks
+ * like one (`looksLikeKey`), it sets a key variable (`OPENAI_API_KEY=...`), or it is or holds a key of `env`.
+ */
+export function mayBeKey(text: string, env: Env = () => undefined): boolean {
+  const parts = text.split("=");
+  return parts.some(looksLikeKey) || (parts.length > 1 && KEY_VARIABLES.has(parts[0]!)) || holdsKey(text, envKeys(env));
 }
 
 /**

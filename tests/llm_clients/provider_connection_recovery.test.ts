@@ -165,7 +165,7 @@ test("a run never resumes on another connection: one saved since for another end
     older(at);
     writeFileSync(at.auth, JSON.stringify(versionOne));
   });
-  expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian auth --remove");
+  expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian connection remove --all");
 });
 
 test("environment connection never switches to a later login", async () => {

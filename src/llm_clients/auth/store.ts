@@ -230,10 +230,8 @@ function unsafeLock(path: string): StorageError {
 
 /** Return the way out of a store at `path` whose logins can't be read: remove it and sign in again. */
 function signInAgain(path: string): string {
-  return (
-    `remove it with \`yian auth --remove --auth-file ${shellQuote(path)}\` and sign in again with ` +
-    "`yian auth <provider>`"
-  );
+  const at = `--auth-file ${shellQuote(path)}`;
+  return `remove it with \`yian connection remove --all ${at}\` and sign in again with \`yian connection add NAME ${at}\``;
 }
 
 /** Return the error for `part` at `path` being replaced while the store used it. */
@@ -892,15 +890,6 @@ function savedName(name: unknown): string {
   }
 }
 
-/** Return the saved entry `name`; throw if there is none. */
-function found(saved: SavedConnections, name: string): Entry {
-  const entry = saved.entries.get(name);
-  if (entry === undefined) {
-    throw new AuthError(`There is no connection '${name}'; run \`yian auth\` to list them`);
-  }
-  return entry;
-}
-
 /** Throw if `saved` is another provider's, so a connection of `provider` can't replace it. */
 export function checkReplaces(saved: SavedConnection, provider: string): void {
   if (saved.provider === provider) return;
@@ -1028,11 +1017,22 @@ export class ConnectionStore {
   /** The store file's absolute path. */
   readonly path: string;
   readonly #file: PrivateFile;
+  // Whether it is at the path the environment gives, so a command finds it without `--auth-file`.
+  readonly #isDefault: boolean;
   readonly #parse = (text: string) => parseStore(text, this.path);
 
   constructor(path?: string | null, options: ConnectionStoreOptions = {}) {
     this.#file = new PrivateFile(path, options);
     this.path = this.#file.path;
+    this.#isDefault = path === undefined || path === null;
+  }
+
+  /** Return the entry `name` of `saved`, read from this store; throw if there is none. */
+  #found(saved: SavedConnections, name: string): Entry {
+    const entry = saved.entries.get(name);
+    if (entry !== undefined) return entry;
+    const at = this.#isDefault ? "" : ` --auth-file ${shellQuote(this.path)}`;
+    throw new AuthError(`There is no connection '${name}'; run \`yian connection list${at}\` to list them`);
   }
 
   /**
@@ -1169,7 +1169,7 @@ export class ConnectionStore {
     const signal = AbortSignal.any(signals);
     signal.throwIfAborted();
     const read = () => source.snapshot(other.#parse) ?? emptyStore();
-    const [{ id }] = found(read(), name);
+    const [{ id }] = other.#found(read(), name);
     const copied = () => {
       const { entries } = read();
       for (const entry of entries.values()) if (entry[0].id === id) return entry;
@@ -1193,7 +1193,7 @@ export class ConnectionStore {
   async remove(name: string): Promise<{ connection: SavedConnection; default: boolean; providerDefault: boolean }> {
     savedName(name);
     return this.#edit((saved) => {
-      const [connection] = found(saved, name);
+      const [connection] = this.#found(saved, name);
       const { provider } = connection;
       saved.entries.delete(name);
       const cleared = {
@@ -1217,7 +1217,8 @@ export class ConnectionStore {
     savedName(from);
     savedName(to);
     return this.#edit((saved) => {
-      const [connection, credentials] = found(saved, from);
+      const [connection, credentials] = this.#found(saved, from);
+      if (from === to) throw new AuthError(`The connection '${to}' already has that name`);
       if (saved.entries.has(to)) {
         throw new AuthError(`There is already a connection '${to}'; remove it or pick another name`);
       }
@@ -1239,7 +1240,7 @@ export class ConnectionStore {
   async setDefault(name: string, options: { providerOnly?: boolean } = {}): Promise<SavedConnection> {
     savedName(name);
     return this.#edit((saved) => {
-      const [connection] = found(saved, name);
+      const [connection] = this.#found(saved, name);
       saved.providerDefaults.set(connection.provider, name);
       if (!options.providerOnly) saved.default = name;
       return connection;

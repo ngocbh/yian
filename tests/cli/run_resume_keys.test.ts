@@ -480,7 +480,8 @@ test("a run on a version 1 store prints how to sign in again, and uses no key of
   expect(result.code, result.output).toBe(1);
   expect(result.output).toContain(
     `Credential storage at ${auth} holds version 1 logins, which this yian can't read; remove it with ` +
-      `\`yian auth --remove --auth-file ${auth}\` and sign in again with \`yian auth <provider>\``,
+      `\`yian connection remove --all --auth-file ${auth}\` and sign in again with ` +
+      `\`yian connection add NAME --auth-file ${auth}\``,
   );
   expect([reached, existsSync(log), readFileSync(auth, "utf8")]).toEqual([[], false, text]);
 });

@@ -698,7 +698,8 @@ describe("ConnectionStore", () => {
   /** The error a malformed store reports. */
   const damagedMessage = () =>
     `Credential storage at ${file} is malformed; restore it, or remove it with ` +
-    `\`yian auth --remove --auth-file ${file}\` and sign in again with \`yian auth <provider>\``;
+    `\`yian connection remove --all --auth-file ${file}\` and sign in again with ` +
+    `\`yian connection add NAME --auth-file ${file}\``;
 
   const EXAMPLE =
     '{"connections": {"me": {"credentials": {"access_token": "at-secret", "account_id": "acct", "expires_at": ' +
@@ -837,7 +838,8 @@ describe("ConnectionStore", () => {
     );
     const message =
       `Credential storage at ${file} holds version 1 logins, which this yian can't read; remove it with ` +
-      `\`yian auth --remove --auth-file ${file}\` and sign in again with \`yian auth <provider>\``;
+      `\`yian connection remove --all --auth-file ${file}\` and sign in again with ` +
+      `\`yian connection add NAME --auth-file ${file}\``;
     const store = new ConnectionStore(file);
     const error = thrown(() => store.read());
     expect(error).toBeInstanceOf(StorageError);
@@ -996,10 +998,15 @@ describe("ConnectionStore", () => {
     expect([renamed.name, renamed.id]).toEqual(["team", work.connection.id]);
     expect(pointers(store)).toEqual(["team", { openai: "team" }]);
     expect(store.get("work")).toBeNull();
-    for (const target of ["me", "team"]) {
+    const refusals = {
+      me: "There is already a connection 'me'; remove it or pick another name",
+      // Removing that one would lose the login.
+      team: "The connection 'team' already has that name",
+    };
+    for (const [target, message] of Object.entries(refusals)) {
       const error = await rejected(store.rename("team", target));
       expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(`There is already a connection '${target}'; remove it or pick another name`);
+      expect(error.message).toBe(message);
     }
     expect(store.get("team")).toEqual(renamed);
   });
@@ -1047,8 +1054,15 @@ describe("ConnectionStore", () => {
     for (const edit of missing) {
       const error = await rejected(edit());
       expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe("There is no connection 'gone'; run `yian auth` to list them");
+      expect(error.message).toBe(
+        `There is no connection 'gone'; run \`yian connection list --auth-file ${file}\` to list them`,
+      );
     }
+    // The environment's own store needs no option.
+    const own = new ConnectionStore(null, { env: (name) => (name === "YIAN_AUTH_FILE" ? file : undefined) });
+    expect((await rejected(own.remove("gone"))).message).toBe(
+      "There is no connection 'gone'; run `yian connection list` to list them",
+    );
     expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
   });
 
@@ -2155,7 +2169,7 @@ describe("ConnectionStore addFrom", () => {
     };
     expect(await refusal(unsaved, "work")).toEqual([
       "AuthError",
-      "There is no connection 'work'; run `yian auth` to list them",
+      `There is no connection 'work'; run \`yian connection list --auth-file ${unsaved.path}\` to list them`,
     ]);
     expect(fs.readdirSync(tmp)).toEqual([]);
     await unsaved.add("work", full());

@@ -1260,7 +1260,7 @@ function loginLines(text: string): Record<string, string> {
 
 describe("auth list, default and remove", () => {
   /** Run `yian auth [provider] options` on `setup`'s store with its environment changed by `env` (`null` unsets). */
-  const gone = (name: string) => `There is no connection '${name}'; run \`yian auth\` to list them`;
+  const gone = (name: string) => `There is no connection '${name}'; run \`yian connection list\` to list them`;
 
   async function runAuth(
     setup: ReturnType<typeof setupAuth>,
@@ -1480,8 +1480,8 @@ describe("auth list, default and remove", () => {
     const setup = setupAuth();
     writeFileSync(setup.path, text, { mode: 0o600 });
     const message =
-      `Credential storage at ${setup.path} ${problem} \`yian auth --remove --auth-file ${setup.path}\` and sign in ` +
-      "again with `yian auth <provider>`";
+      `Credential storage at ${setup.path} ${problem} \`yian connection remove --all --auth-file ${setup.path}\` and ` +
+      `sign in again with \`yian connection add NAME --auth-file ${setup.path}\``;
     setup.env["ANTHROPIC_API_KEY"] = "private-key";
     for (const [provider, options] of [
       [undefined, {}],

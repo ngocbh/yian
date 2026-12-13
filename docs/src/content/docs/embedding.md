@@ -16,7 +16,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
-| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `ConnectionStore` (the saved logins), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
+| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `ConnectionStore` (the saved logins), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
 | `@ngocbh/yian/code-worker` | Import it only for its side effect, as a bundle entry (see [Bundling](#bundling)) |
 
 On Bun each import loads the TypeScript source; on Node it loads the built JavaScript. The event
@@ -112,7 +112,8 @@ refuses a flow that sets `system.paths`.
 A [memory](/memory/) input takes a memory instance as its value:
 `runFlow(flow, { question, lessons: new FileMemory({ root, id }) })`. A `VectorDBMemory` also takes
 its embedding model and the function that embeds:
-`new VectorDBMemory({ path, embedding: { provider, model }, embed: defaultEmbed() })`.
+`new VectorDBMemory({ path, embedding: { provider, model }, embed: defaultEmbed() })`. Give `defaultEmbed` the [connections](#pass-your-own-connections) the
+run gets.
 
 A flow that fails still resolves, with `status: "failed"`. `runFlow` rejects for problems in your
 program or setup: a bad option, a tool, provider or model the flow needs but the run lacks, a bad
@@ -193,7 +194,8 @@ layer's.
 | `numWorkers` | `8` | How many nodes run at once; `0` runs them one at a time |
 | `tools` | the registered tools | Tools by id. Passing it replaces the registered set, so list every tool the flow uses |
 | `skills` | none | A `Map` of skills by name, from `loadSkills` |
-| `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys and logins [through `env`](/models/#keys-from-a-host). `advance` refuses it: a run keeps the settings its log recorded |
+| `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys [through `env`](/models/#keys-from-a-host) and its logins from `connections`. `advance` refuses it: a run keeps the settings its log recorded |
+| `connections` | the store `env` names | The saved logins the run may use: a `ConnectionStore`, its path, or `false` for none (see [Pass your own connections](#pass-your-own-connections)). `advance` takes it too |
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
@@ -205,6 +207,49 @@ layer's.
 | `env` | `process.env` | A function `(name) => string \| undefined` that yian reads instead of `process.env` |
 
 `scheduler`, `random` and `models` exist for yian's own tests; leave them unset.
+
+### Pass your own connections
+
+A run uses the logins `yian auth` saved on the machine. A host with logins of its own keeps them in
+its own `ConnectionStore` and passes it, or its path, as `connections`:
+
+```ts check=fragment
+import { ConnectionStore, defaultEmbed } from "@ngocbh/yian/llm_clients";
+
+const connections = new ConnectionStore("/srv/app/logins/auth.json");
+const cases = new VectorDBMemory({ path, embedding, embed: defaultEmbed(env, { connections }) });
+await runFlow(flow, { cases }, { log, env, connections });
+```
+
+- The run then never reads `YIAN_AUTH_FILE` or the auth file in the home folder. A provider your
+  store has no login for still uses its key in `env`. `false` uses the keys in `env` alone.
+- `null` is a `TypeError`, so a host that finds no store of its own doesn't run on the user's.
+- The log doesn't hold your store, so pass it to `advance` again. The run finds its logins there by
+  their ids, wherever the file is now.
+- `ChildFlows` takes it for every child. Pass it to `defaultEmbed(env, { connections })` and
+  `chatModelTakesImages(config, { env, connections })` too.
+
+To check a login before you save it, add it to a store in a private temporary folder and pass that
+store to the check. Then copy it to your own:
+
+```ts check=fragment
+import { ApiKeyCredentials, ConnectionStore } from "@ngocbh/yian/llm_clients";
+
+const folder = mkdtempSync(join(tmpdir(), "login-"));
+const unsaved = new ConnectionStore(join(folder, "auth.json"));
+try {
+  await unsaved.add("work", { provider: "openai", credentials: new ApiKeyCredentials(key), model });
+  const result = await runFlow(check, {}, { env, connections: unsaved });
+  if (result.status === "succeeded") await connections.addFrom(unsaved, "work", { makeDefault: true });
+} finally {
+  rmSync(folder, { recursive: true });
+}
+```
+
+`addFrom(other, name, { as, makeDefault })` saves the connection as `add` does, under `as` or the
+same name, and returns the same. It waits for a refresh of the login in progress, in any process,
+and copies the new tokens. A subscription's copies share one refresh token, so don't use the
+temporary one again.
 
 ### Check inputs before a run
 
@@ -346,8 +391,9 @@ such as which run started which, are your host's to keep.
 `advance` runs the flow the log recorded, not the file on disk, with the log's inputs, run id and
 model settings. Pass again what the log doesn't hold: `tools`, `skills`, `context`,
 `completesCalls`, `beforeToolCall`, the memories (`memory: { lessons: instance }`, for any
-unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` its provider keys come from:
-without the key, the run can fail for good (see [Keys from a host](/models/#keys-from-a-host)).
+unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` and `connections` its keys and
+logins come from: without the one an agent uses, the run can fail for good (see
+[Keys from a host](/models/#keys-from-a-host)).
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one

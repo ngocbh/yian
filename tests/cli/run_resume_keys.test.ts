@@ -16,6 +16,7 @@ import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { lockFile, realScheduler } from "../../src/platform.ts";
 import { runFlow } from "../../src/run.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
+import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
@@ -255,6 +256,31 @@ test.each(["a run", "its resume"])("a stop ends %s whose key check waits on anot
   expect(existsSync(join(tmp, "new.jsonl"))).toBe(false);
   expect(readFileSync(log)).toEqual(before);
 }, 10_000);
+
+test.each(["a run", "its resume"])("a stop ends %s once the refresh its key check sent is saved", async (which) => {
+  await seedLogin(env, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+  const flow = flowFile();
+  const log = await unfinishedLog(flow, { envVar: null });
+  const before = readFileSync(log);
+  const args = which === "a run" ? ["run", flow, "--log", join(tmp, "new.jsonl"), "--input", "topic=x"] : ["run", "--resume", log];
+  const server = slowRefresh();
+  const stop = new AbortController();
+  const { code, output } = await withFetch(server.fetch, async () => {
+    const result = command([...args, "--quiet"], undefined, stop.signal);
+    await server.asked;
+    stop.abort(new HostStop("SIGINT"));
+    await realScheduler.sleep(50);
+    server.answer();
+    return result;
+  });
+
+  expect(code, output).toBe(130);
+  expect(output).toContain("cancelled by user");
+  // The old token is spent: only the new one can sign in again.
+  expect(readFileSync(vars["YIAN_AUTH_FILE"]!, "utf8")).toContain('"rt-new"');
+  expect(existsSync(join(tmp, "new.jsonl"))).toBe(false);
+  expect(readFileSync(log)).toEqual(before);
+});
 
 test("resume prompts for a missing key on a tty", async () => {
   const flow = flowFile();

@@ -1024,7 +1024,8 @@ export interface ConnectionAccess {
  * also resolves its environment key, checking that it is the recorded one. Another provider's
  * `environment` connection resolves nothing here: its client reads the key variable itself.
  * `provider` is the provider of the config that carries `connection`; `signal` and `scheduler` go
- * to the store and the default refresh.
+ * to the store, and `scheduler` to the default refresh. A stop ends a wait for another caller's
+ * refresh at once, but one this call has sent is finished and saved.
  *
  * Rejects with `AuthError` if the saved connection changed, was removed, isn't in `store` because
  * the run started on another, which it then says without its path, or cannot be read, or an
@@ -1064,9 +1065,10 @@ export async function connectionCredentials(
       stored = await store.credentials(checked.credential_id!, {
         // `yian auth` saves a provider's connection under its name.
         name: provider,
+        // Without `signal`: a request cut short may have replaced the saved token with one never seen.
         refresh:
           provider === "openai"
-            ? (refresh ?? ((current) => new OpenAIAuth({ signal, scheduler }).refresh(current)))
+            ? (refresh ?? ((current) => new OpenAIAuth({ scheduler }).refresh(current)))
             : undefined,
         signal,
         scheduler,

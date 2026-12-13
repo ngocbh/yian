@@ -87,6 +87,7 @@ import {
   withFetch,
 } from "./helpers/run_state_fixtures.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
+import { EXPIRED, slowRefresh } from "./helpers/slow_refresh.ts";
 
 const ROOT = mkdtempSync(join(tmpdir(), "host-api-"));
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -1697,6 +1698,30 @@ output: \${b.output}
     expect(readFileSync(own).equals(saved)).toBe(true);
   });
 
+  test("a stop ends a run once the refresh it sent is saved", async () => {
+    const own = ownPath();
+    await seedLogin(own, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+    const server = slowRefresh();
+    const stop = new AbortController();
+    const reason = new Error("host stopped");
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(server.fetch as typeof globalThis.fetch);
+    try {
+      const log = freshLog();
+      const flow = await loadFlow(PLAIN, { env });
+      const run = rejected(runFlow(flow, {}, { log, env, connections: own, signal: stop.signal }));
+      await server.asked;
+      stop.abort(reason);
+      await new Promise((done) => setTimeout(done, 50));
+      server.answer();
+      expect(await run).toBe(reason);
+      // The old token is spent: only the new one can sign in again.
+      expect(readFileSync(own, "utf8")).toContain('"rt-new"');
+      expect(readRunLog(log).at(-1)!.record.constructor.name).toBe("RunStoppedRecord");
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   /** Start the child that runs `PLAIN` on the store at `connections`, its refresh answered by `tokens`. */
   function checks(connections: string, log: string, tokens: Record<string, unknown> | null): ChildProcess {
     const proc = child(CHECK_SCRIPT, []);
@@ -1710,8 +1735,6 @@ output: \${b.output}
     const claims = { "https://api.openai.com/auth": { chatgpt_account_id: account } };
     return `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.x`;
   }
-
-  const EXPIRED = { accessToken: "at-old", refreshToken: "rt-old", expiresAt: 1, accountId: "acct" };
 
   test("a check in another process of a login not saved yet: addFrom saves the tokens it refreshed", async () => {
     const [unsaved, log, real] = [ownPath(), freshLog(), new ConnectionStore(ownPath())];

@@ -261,7 +261,7 @@ export function cliLayer(flags: { provider?: string | undefined; model?: string 
 export interface KeyCheckContext extends PromptContext {
   /** By default, those of the store `env` names. */
   connections?: ConnectionStore | false;
-  /** Ends the wait for a saved login another process is refreshing. */
+  /** Ends the wait for a saved login another process is refreshing; a refresh of the check's own is finished. */
   signal?: AbortSignal;
 }
 

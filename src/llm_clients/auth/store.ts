@@ -873,9 +873,15 @@ export interface StoredConnection {
 export interface CredentialsOptions {
   /** The name the caller requested the connection by, which a fault names. */
   name: string;
-  /** Return fresh subscription tokens for the expiring `current` ones, of the same account. */
+  /**
+   * Return fresh subscription tokens for the expiring `current` ones, of the same account. Let it
+   * finish whatever `signal` says: the server may already have replaced the saved token.
+   */
   refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials>;
-  /** This call's signal, over the store's: once aborted, the call rejects with its reason, a lock wait included. */
+  /**
+   * This call's signal, over the store's: once aborted, the call rejects with its reason, a lock wait
+   * included, but a `refresh` it has begun is awaited and saved.
+   */
   signal?: AbortSignal;
   /** This call's clock and sleep, over the store's. */
   scheduler?: Scheduler;

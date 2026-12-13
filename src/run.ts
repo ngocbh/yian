@@ -2379,13 +2379,13 @@ export interface AdvanceOptions {
  * again (`LogOwner.reconcile`), unless a hold stands here.
  *
  * `RunResumed` is written only when the last segment crashed or stopped (work in flight, a
- * recorded stop, or no `run_waiting` as its last frontier record), `numWorkers` changes, or a
- * `beforeToolCall` hook first gates a run that can move (`gated: true`, kept from then on); then the
- * starts the log left unfinished are retried first, in their recorded order, after one
- * `RunResumed` observer and one `NodeAttemptResumed` per retried node. A waiting run with a node
- * that is wakeable (its calls settled by a delivery) or due (a deadline past by the scheduler's
- * clock) goes straight to `node_woken`. A waiting run with neither, and no background call to
- * reconcile, appends nothing and returns `waiting`.
+ * recorded stop, or no `run_waiting` as its last frontier record), `numWorkers` changes, `rebind` moves
+ * a name, or a `beforeToolCall` hook or a list of connections first holds a run that can move
+ * (`gated: true`, `limited_connections: true`, kept from then on); then the starts the log left
+ * unfinished are retried first, in their recorded order, after one `RunResumed` observer and one
+ * `NodeAttemptResumed` per retried node. A waiting run with a node that is wakeable (its calls settled
+ * by a delivery) or due (a deadline past by the scheduler's clock) goes straight to `node_woken`. A
+ * waiting run with neither, and no background call to reconcile, appends nothing and returns `waiting`.
  *
  * When the run ends waiting, the log's lock is released and its state stays in an in-process
  * registry keyed by the log's real path, so a later `advance` (or delivery) in this process reuses
@@ -2617,9 +2617,10 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         // A re-attach alone moves nothing.
         if (still()) return resultFromState(state, log, [], reopened.drift, key);
       }
-      // A hooked segment of a run not gated yet records that it is from now on.
-      const resume = forced || (gate !== null && !state.gated);
-      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null, rebound }) : null;
+      // A hooked segment of a run not gated yet records that it is from now on, as does the first one held to a list.
+      const limitedConnections = (models.allow ?? null) !== null;
+      const resume = forced || (gate !== null && !state.gated) || (limitedConnections && !state.limitedConnections);
+      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null, rebound, limitedConnections }) : null;
       const observers = prepared === null ? [] : commitPrepared(appender, state, prepared);
       const lead =
         prepared === null ? [] : [...observers, ...resumedAttemptEvents(state, prepared.record as RunResumedRecord)];

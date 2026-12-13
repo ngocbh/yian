@@ -516,7 +516,10 @@ export class RunState {
   readonly connections = new Map<string, Connection>();
   /** Whether the run's host gave it the saved connections it binds (`RunStartedRecord.ownConnections`). */
   ownConnections = false;
-  /** Whether the run's host held it to a list of connections (`RunStartedRecord.limitedConnections`). */
+  /**
+   * Whether a host held the run to a list of connections: set by `RunStarted.limitedConnections` or any
+   * `RunResumed.limitedConnections`, and never cleared, so each later `advance` must say which it may use.
+   */
   limitedConnections = false;
   /** The skills `RunStarted` recorded, by name, which the request rebuild renders prompts with. */
   recordedSkills: Readonly<Record<string, RecordedSkill>> = {};
@@ -878,6 +881,7 @@ interface RunResumedDelta {
   readonly closedCalls: readonly string[];
   readonly gated: boolean;
   readonly rebound: Readonly<Record<string, Connection>>;
+  readonly limitedConnections: boolean;
 }
 
 /**
@@ -2631,6 +2635,7 @@ function retireScope(state: RunState, scope: string): void {
  *   (default `false`); a gated run's resume must say so.
  * @param options.rebound The connections that replace those the run bound, by requested name
  *   (default none).
+ * @param options.limitedConnections Whether the segment's host holds the run to a list of connections (default `false`).
  * @returns The canonical `RunResumedRecord`, whose retries keep dispatch order, and its observers:
  *   `RunResumed`, then a `CallClosed` for each closed call.
  * @throws TypeError when `state` has the wrong type or the worker count isn't a safe integer.
@@ -2639,14 +2644,19 @@ function retireScope(state: RunState, scope: string): void {
  */
 export function prepareRunResumed(
   state: RunState,
-  options: { numWorkers: number; gated?: boolean; rebound?: Readonly<Record<string, Connection>> },
+  options: {
+    numWorkers: number;
+    gated?: boolean;
+    rebound?: Readonly<Record<string, Connection>>;
+    limitedConnections?: boolean;
+  },
 ): PreparedTransition {
   if (!isExactly(state, RunState)) throw new YianTypeError("prepareRunResumed expects a RunState");
-  const { numWorkers, gated = false, rebound = {} } = options;
+  const { numWorkers, ...given } = options;
   requireWorkerCount(numWorkers);
   requireInitializedNonterminal(state);
   const closed = retriedAgentCalls(state);
-  return prepareRecord(state, new RunResumedRecord([...state.inFlight], numWorkers, closed, { gated, rebound }));
+  return prepareRecord(state, new RunResumedRecord([...state.inFlight], numWorkers, closed, given));
 }
 
 /**
@@ -2844,6 +2854,7 @@ export function prepareRecord(
       closedCalls: canonical.closedCalls,
       gated: canonical.gated,
       rebound: canonical.rebound,
+      limitedConnections: canonical.limitedConnections,
     };
   } else if (isExactly(canonical, NodeStepRecord)) {
     validateNodeStep(state, canonical);
@@ -3894,7 +3905,8 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       !sameItems(delta.retryNodeIds, record.retryNodeIds) ||
       !Number.isSafeInteger(delta.numWorkers) ||
       delta.numWorkers !== record.numWorkers ||
-      delta.gated !== record.gated
+      delta.gated !== record.gated ||
+      delta.limitedConnections !== record.limitedConnections
     ) {
       throw new YianRangeError("frontier resume delta disagrees with its record");
     }
@@ -3965,6 +3977,7 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       state.pendingMessages.clear();
       state.numWorkers = delta.numWorkers;
       if (delta.gated) state.gated = true;
+      if (delta.limitedConnections) state.limitedConnections = true;
       for (const [name, connection] of Object.entries(delta.rebound)) state.connections.set(name, connection);
       break;
     case "step":

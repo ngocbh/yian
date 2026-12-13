@@ -281,8 +281,9 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
 
 - An agent that asks for another one, by name or by a default, finds it missing: the run doesn't start, or it
   stops there with a `ConnectionFault` that says the host doesn't allow it.
-- The log doesn't hold the list, only that `runFlow` was given one, so give it to each `advance`. While the run
-  hasn't ended, an `advance` that leaves it out is refused, and so is `yian run --resume`; `null` allows all.
+- The log doesn't hold the list, only that `runFlow` or an `advance` was given one, so give it to each later
+  `advance`. While the run hasn't ended, an `advance` that leaves it out is refused, and so is
+  `yian run --resume`; `null` allows all.
 - A connection counts by the name it has now, so one you rename, or [rebind](#rebind-a-connection) an agent
   to, must be on the list you pass next.
 - Give the same list to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was

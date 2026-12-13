@@ -313,6 +313,7 @@ test("RunResumed preparation keeps the retry order ahead of ready work", () => {
     closedCalls: [],
     gated: false,
     rebound: {},
+    limitedConnections: false,
   });
   expect(state.ready).toEqual(["ordinary", END_ID]);
   expect([...state.inFlight]).toEqual(["first", "second"]);

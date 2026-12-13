@@ -629,27 +629,31 @@ export class RunResumedRecord {
   readonly gated: boolean;
   /** The frozen connections the host put in place of those the run bound, by requested name; possibly none. */
   readonly rebound: Readonly<Record<string, Connection>>;
+  /** Whether the segment's host held the run to a list of connections. Once one did, no later one may forget it. */
+  readonly limitedConnections: boolean;
 
   /**
    * @param options.gated Whether the segment's host checks each agent tool call (default `false`).
    * @param options.rebound The connections that replace the run's, by requested name (default none).
+   * @param options.limitedConnections Whether the segment's host held the run to a list (default `false`).
    * @throws RangeError when `retryNodeIds` or `closedCalls` isn't an array of unique non-empty
    *   strings, `numWorkers` is negative, or `rebound` has a name no run can request or a value that
    *   isn't a recorded connection (`connectionForm`).
-   * @throws TypeError when `numWorkers` isn't a safe integer, `gated` isn't a boolean, or `rebound`
-   *   isn't a plain object.
+   * @throws TypeError when `numWorkers` isn't a safe integer, `gated` or `limitedConnections` isn't a
+   *   boolean, or `rebound` isn't a plain object.
    */
   constructor(
     retryNodeIds: readonly string[],
     numWorkers: number,
     closedCalls: readonly string[] = [],
-    options: { gated?: boolean; rebound?: Readonly<Record<string, Connection>> } = {},
+    options: { gated?: boolean; rebound?: Readonly<Record<string, Connection>>; limitedConnections?: boolean } = {},
   ) {
     this.retryNodeIds = validatedIdArray(retryNodeIds, "retry_node_ids");
     this.numWorkers = validatedCount(numWorkers, "num_workers");
     this.closedCalls = validatedIdArray(closedCalls, "closed_calls");
     this.gated = wireBool(options.gated ?? false, "RunResumed gated");
     this.rebound = validatedRebound(options.rebound ?? {});
+    this.limitedConnections = wireBool(options.limitedConnections ?? false, "RunResumed limited_connections");
     Object.freeze(this);
   }
 }
@@ -3682,10 +3686,11 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       closed_calls: [...record.closedCalls],
       ...(record.gated ? { gated: true } : {}),
       ...(Object.keys(record.rebound).length === 0 ? {} : { rebound: record.rebound as unknown as JsonObject }),
+      ...(record.limitedConnections ? { limited_connections: true } : {}),
     }),
     decode: (payload, label) => {
       const fields = ["retry_node_ids", "num_workers", "closed_calls"];
-      requireFields(payload, presentFields(payload, fields, ["gated", "rebound"]), label);
+      requireFields(payload, presentFields(payload, fields, ["gated", "rebound", "limited_connections"]), label);
       const rebound = Object.hasOwn(payload, "rebound") ? wireObject(payload["rebound"], `${label} rebound`) : null;
       if (rebound !== null && Object.keys(rebound).length === 0) {
         throw new YianRangeError(`${label} rebound must name a connection; a resume that rebinds none leaves it out`);
@@ -3694,7 +3699,11 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         wireTextArray(payload["retry_node_ids"], `${label} retry_node_ids`),
         wireInt(payload["num_workers"], `${label} num_workers`),
         wireTextArray(payload["closed_calls"], `${label} closed_calls`),
-        { gated: gatedFromPayload(payload, label), rebound: (rebound ?? {}) as unknown as Record<string, Connection> },
+        {
+          gated: gatedFromPayload(payload, label),
+          rebound: (rebound ?? {}) as unknown as Record<string, Connection>,
+          limitedConnections: flagFromPayload(payload, "limited_connections", label, "a resume that may use any connection"),
+        },
       );
     },
   }),

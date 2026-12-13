@@ -1947,6 +1947,46 @@ output: \${b.output}
       );
     });
 
+    test("a run first held to a list by an advance needs one from then on", async () => {
+      const connections = await ownStore();
+      await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async () => {
+          const given = { log: freshLog(), env: runEnv, connections };
+          const access = { log: given.log, env: runEnv, models: defaultModelAccess(runEnv, { connections, allow: ["openai"] }) };
+          const ask = `id: ask
+name: ask
+nodes:
+  one: {kind: call, call: ask, input: {prompt: "One?"}, output: !str}
+  two: {kind: call, call: ask, depends_on: [one], input: {prompt: "Two?"}, output: !str}
+  three: {kind: call, call: ask, depends_on: [two], input: {prompt: "Three?"}, output: !str}
+output: "\${three.output}"
+`;
+          const tools = { ask: () => pending() };
+          const say = (text: string) => complete(given.log, pendingCalls(given.log)[0]!.callId, { output: text }, { env: runEnv });
+          const listed = () => readFileSync(given.log, "utf8").split('"limited_connections":true').length - 1;
+          for (const held of [{ ...given, allowConnections: ["openai"] }, access]) {
+            given.log = held.log = freshLog();
+            await runFlow(await loadFlow(ask, { env: runEnv }), {}, { ...given, tools });
+            // Nothing moves, so nothing is written.
+            await advance({ ...held, tools });
+            await say("a");
+            // All of them is no list.
+            await advance({ ...given, tools, allowConnections: null });
+            expect(listed()).toBe(0);
+            await say("b");
+            expect((await advance({ ...held, tools })).status).toBe("waiting");
+            expect(listed()).toBe(1);
+            await say("c");
+            const before = readFileSync(given.log, "utf8");
+            expect(((await rejected(advance({ ...given, tools }))) as Error).message).toContain("was held to a list of connections");
+            expect(readFileSync(given.log, "utf8")).toBe(before);
+            expect((await advance({ ...held, tools })).output).toBe("c");
+            expect(listed()).toBe(1);
+          }
+        }),
+      );
+    });
+
     test("a memory embeds only on a listed connection, and one whose embed has no list is refused", async () => {
       const connections = await ownStore();
       const refused =

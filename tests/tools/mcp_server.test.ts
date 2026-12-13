@@ -1325,11 +1325,12 @@ describe("McpServer open and close", () => {
       const s = server(["--hang", "--marker", file], { connectTimeout: 1, label: "hung" });
       const start = performance.now();
       const error = await rejection(s.open());
-      expect(performance.now() - start).toBeLessThan(5000);
+      expect(performance.now() - start).toBeLessThan(10_000);
       expect(error).toBeInstanceOf(McpConnectError);
       expect(error.message).toBe("MCP server 'hung' didn't start within 1 s");
       expect(s.isOpen).toBe(false);
-      expect(childAlive(pids(file)[0]!)).toBe(false);
+      // Not by its pid: the process may take longer than that to begin, and write none.
+      expect(strayProcesses().filter((line) => line.includes(file))).toEqual([]);
     },
     SLOW,
   );

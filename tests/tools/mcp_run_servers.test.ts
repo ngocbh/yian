@@ -358,18 +358,20 @@ test(
   "an open its signal aborted isn't remembered: the next open starts the server, and its failure is",
   async () => {
     const file = marker();
-    const server = mcpServer({ ...stdioOptions("--marker", file, "--hang"), label: "hang", connectTimeout: 2 });
+    // Its first start hangs until the abort, however long the process takes to begin; its second fails at once.
+    const options = stdioOptions("--marker", file, "--hang", "--restart", "fail");
+    const server = mcpServer({ ...options, label: "hang", connectTimeout: 25 });
     const servers = new RunServers([["hang", server]], "run-test");
     try {
       const cut = new AbortController();
       const first = rejection(servers.open("hang", cut.signal, { remember: true }));
-      expect(await waitFor(() => existsSync(file), 20_000)).toBe(true);
+      expect(await waitFor(() => pids(file).length === 1, 20_000)).toBe(true);
       const reason = new Error("stopped");
       cut.abort(reason);
       expect(await first).toBe(reason);
       const late = await rejection(servers.open("hang", undefined, { remember: true }));
       expect(late).toBeInstanceOf(McpConnectError);
-      expect(late.message).toStartWith("MCP server 'hang' didn't start within 2 s");
+      expect(late.message).toContain("can't start again");
       expect(pids(file)).toHaveLength(2);
       expect((await rejection(servers.list("hang"))).message).toBe(late.message);
       expect(pids(file)).toHaveLength(2);

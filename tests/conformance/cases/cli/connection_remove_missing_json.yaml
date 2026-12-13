@@ -8,11 +8,11 @@ files:
                                  "expires_at": 4102444800, "account_id": "account-1"}},
       "vllm": {"provider": "vllm", "method": "none", "model": "llama", "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                "endpoint": "http://localhost:8000/v1", "credentials": null}}}
-args: [auth, --remove, --auth-file, auth.json, --model, x, --json]
+args: [connection, remove, anthropic, --auth-file, auth.json, --json]
 expect:
   exit: 1
   json:
     format: yian.cli.v1
     error:
-      code: auth.failed
+      code: connection.failed
   exists: {auth.json: true}

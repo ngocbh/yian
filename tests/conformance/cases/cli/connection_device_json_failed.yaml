@@ -1,5 +1,5 @@
 kind: cli
-args: [auth, openai, --method, subscription, --login, device, --auth-file, auth.json, --json]
+args: [connection, add, openai, --login, device, --auth-file, auth.json, --json]
 http:
   - request: {method: POST, url: "https://auth.openai.com/api/accounts/deviceauth/usercode",
               json: {client_id: app_EMoamEEZ73f0CkXaXp7hrann}}
@@ -7,5 +7,5 @@ http:
 expect:
   exit: 1
   json_lines:
-    - {format: yian.cli.v1, event: error, error: {code: auth.failed}}
+    - {format: yian.cli.v1, event: error, error: {code: connection.failed}}
   exists: {auth.json: false}

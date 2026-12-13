@@ -2192,9 +2192,9 @@ describe("runCli", () => {
   test(
     "checks `json` against cli.schema.json, then compares it in codec form",
     async () => {
-      const error = { format: "yian.cli.v1", error: { code: "auth.failed", message: "m" } };
+      const error = { format: "yian.cli.v1", error: { code: "connection.failed", message: "m" } };
       await cli(
-        "kind: cli\nexpect: {exit: 0, json: {format: yian.cli.v1, error: {code: auth.failed}}}\n",
+        "kind: cli\nexpect: {exit: 0, json: {format: yian.cli.v1, error: {code: connection.failed}}}\n",
         PRINT(`${q(error)}\n`),
       );
       const models = { format: "yian.cli.v1", models: ["a"] };

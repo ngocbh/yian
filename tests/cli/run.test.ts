@@ -634,14 +634,8 @@ describe("main", () => {
     expect(stdout().split("\n")[0]).toBe("openai: api-key, subscription (OPENAI_API_KEY)");
     expect(stderr()).toBe("");
     ({ io, stdout, stderr } = testIo());
-    expect(await main(["auth", "--json"], io)).toBe(2);
-    expect(stdout()).toBe("");
-    expect(stderr()).toContain(
-      "Error: Invalid value: --json applies to --remove and to openai --method subscription --login device\n",
-    );
-    ({ io, stdout, stderr } = testIo());
     expect(await main(["connection"], io)).toBe(2);
-    expect(stdout().match(/^  (add|list|remove|default) /gm)).toHaveLength(4);
+    expect(stdout().match(/^  (add|list|check|remove|default|rename) /gm)).toHaveLength(6);
     ({ io, stdout, stderr } = testIo());
     expect(await main(["connection", "remove"], io)).toBe(2);
     expect(stderr()).toContain("Error: Give either NAME or --all\n");
@@ -649,6 +643,24 @@ describe("main", () => {
     ({ io, stdout, stderr } = testIo());
     expect(await main(["models", "--provider", "openai", "--timeout", "soon"], io)).toBe(2);
     expect(stderr()).toContain("Error: Invalid value for '--timeout': 'soon' is not a valid float.\n");
+  });
+
+  test("auth names the command that replaced it, whatever it is given, and shows none of it", async () => {
+    const message = "`yian auth` was replaced by `yian connection add`";
+    const pasted = "sk-Pasted-SECRET";
+    const given = [[], ["openai", "--method", "api-key"], ["--remove", "--auth-file", pasted], ["--help"], [pasted, `--key=${pasted}`]];
+    for (const argv of given) {
+      const text = testIo();
+      expect(await main(["auth", ...argv], text.io)).toBe(2);
+      expect([text.stdout(), text.stderr()]).toEqual(["", `${message}\n`]);
+      const json = testIo();
+      expect(await main(["auth", ...argv, "--json"], json.io)).toBe(2);
+      expect(JSON.parse(json.stdout())).toEqual({ format: "yian.cli.v1", error: { code: "connection.failed", message } });
+      expect(json.stderr()).toBe(`${message}\n`);
+    }
+    const help = testIo();
+    expect(await main(["--help"], help.io)).toBe(0);
+    expect(help.stdout()).not.toMatch(/^ {2}auth /m);
   });
 
   test("--licenses prints LICENSES and exits 0; the root help lists it", async () => {

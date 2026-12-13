@@ -36,9 +36,9 @@ export interface LoginFields {
 }
 
 /**
- * Save a connection named after its provider, as `yian auth` does, in the store at `auth`, a path or
- * the environment a run finds its store in, replacing the one of that name; return its id, which a
- * run on it records.
+ * Save a connection named after its provider, as `yian connection add PROVIDER` does, in the store at
+ * `auth`, a path or the environment a run finds its store in, replacing the one of that name; return
+ * its id, which a run on it records.
  */
 export async function seedLogin(auth: string | Env, login: LoginFields): Promise<string> {
   const { provider, key, headers, tokens, makeDefault = true, ...fields } = login;

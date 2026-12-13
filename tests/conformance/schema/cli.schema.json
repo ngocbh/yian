@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "yian.cli.v1",
-  "description": "The documents yian's --json commands write. A command writes exactly one JSON object and a newline on stdout, and nothing else there, except device sign-in (`auth_event`), which writes JSON lines: one document per line, ending with a `done` line or a line with an `error` key. Every document has \"format\": \"yian.cli.v1\". Keys are snake_case. Every key a document lists is always present (null where it allows null). Consumers ignore unknown keys; keys are only added within v1. Codes and enum values are only added within v1; a consumer treats an unknown error code as a generic error and ignores an unknown login method. Message and note text is not part of the contract, nor are the number and order of `config check` errors; codes and fields are. Conformance cases still pin the number and order, so the implementations agree. Numbers use yian's lossless JSON form: a float always has a fraction or an exponent (2.0), an int never does. Exit codes: 0 success; 1 a reported problem, with its document on stdout; 2 a usage error (text on stderr, no document); 130 stopped by SIGINT, or by SIGTERM or SIGHUP for a sign-in and every `yian connection` command (no document, or no further line). Any other exit, a crash included (exit 1 with a traceback), has no document; a consumer treats stdout that doesn't parse as an internal error. stderr is free-form.",
+  "description": "The documents yian's --json commands write. A command writes exactly one JSON object and a newline on stdout, and nothing else there, except device sign-in (`sign_in_event`), which writes JSON lines: one document per line, ending with a `done` line or a line with an `error` key. Every document has \"format\": \"yian.cli.v1\". Keys are snake_case. Every key a document lists is always present (null where it allows null). Consumers ignore unknown keys; keys are only added within v1. Codes and enum values are only added within v1; a consumer treats an unknown error code as a generic error and ignores an unknown login method. Message and note text is not part of the contract, nor are the number and order of `config check` errors; codes and fields are. Conformance cases still pin the number and order, so the implementations agree. Numbers use yian's lossless JSON form: a float always has a fraction or an exponent (2.0), an int never does. Exit codes: 0 success; 1 a reported problem, with its document on stdout; 2 a usage error (text on stderr, no document, except `yian auth`, which prints an error_document naming the command that replaced it); 130 stopped by SIGINT, or by SIGTERM or SIGHUP for a sign-in and every `yian connection` command (no document, or no further line). Any other exit, a crash included (exit 1 with a traceback), has no document; a consumer treats stdout that doesn't parse as an internal error. stderr is free-form.",
   "anyOf": [
     {"$ref": "#/$defs/error_document"},
     {"$ref": "#/$defs/check_document"},
@@ -10,7 +10,7 @@
     {"$ref": "#/$defs/providers_document"},
     {"$ref": "#/$defs/skills_document"},
     {"$ref": "#/$defs/remove_document"},
-    {"$ref": "#/$defs/auth_event"},
+    {"$ref": "#/$defs/sign_in_event"},
     {"$ref": "#/$defs/connection_document"},
     {"$ref": "#/$defs/connections_document"},
     {"$ref": "#/$defs/connection_check_document"},
@@ -128,8 +128,7 @@
                 "code": {
                   "enum": [
                     "compose.load", "expr.nullable_field_read", "defaults.invalid", "run.setup",
-                    "run.cancelled", "auth.failed", "connection.failed", "models.failed",
-                    "models.timeout"
+                    "run.cancelled", "connection.failed", "models.failed", "models.timeout"
                   ]
                 },
                 "status": {"type": ["integer", "null"]}
@@ -280,7 +279,7 @@
       }
     },
     "provider": {
-      "description": "One supported provider: the login kinds `yian auth` can save for it, and the environment variable its API key is read from (null when it takes no key).",
+      "description": "One supported provider: the login kinds `yian connection add` can save for it (api-key is its `--method api_key`), and the environment variable its API key is read from (null when it takes no key).",
       "type": "object",
       "required": ["name", "methods", "api_key_env"],
       "properties": {
@@ -343,7 +342,7 @@
       }
     },
     "remove_document": {
-      "description": "`yian auth --remove --auth-file F --json` and `yian auth NAME --remove --json`: the whole auth file, or the login saved under that name, is removed. Removing an auth file that doesn't exist succeeds; removing a login that isn't saved is an auth.failed error. `yian connection remove --json` prints the same, its error connection.failed; for one connection, cleared says whether it was the default, and names its provider when it was the provider's default, and provider_uses names the connection that runs on its provider use now: another saved one, or the environment's, env: and its variable; null when they have none they can use. With --all, removed says what was at the file's path: the file, a symbolic link, whose file stays, or null for nothing; unfinished_sign_ins counts the sign-ins whose unsaved login it also removed.",
+      "description": "`yian connection remove NAME --json` and `yian connection remove --all --json`: the connection, or the whole store, is removed. Removing a store that doesn't exist succeeds; removing a connection that isn't saved is a connection.failed error. For one connection, cleared says whether it was the default, and names its provider when it was the provider's default, and provider_uses names the connection that runs on its provider use now: another saved one, or the environment's, env: and its variable; null when they have none they can use. With --all, removed says what was at the file's path: the file, a symbolic link, whose file stays, or null for nothing; unfinished_sign_ins counts the sign-ins whose unsaved login it also removed.",
       "type": "object",
       "required": ["format", "ok"],
       "properties": {
@@ -426,8 +425,8 @@
         "answered": {"type": "boolean"}
       }
     },
-    "auth_event": {
-      "description": "One line of `yian auth openai --method subscription --login device --json` or `yian connection add NAME --login device --json`: `code` (enter user_code at verification_uri), then `waiting` at once, before the first poll, then `done` once the login is saved, or `error`. done.models lists the subscription's models in its order; done.model is the one saved: --model when given, else the first. An error before the code is the only line. Exit 0 after done, 1 after error, 130 when SIGINT, SIGTERM or SIGHUP stops the sign-in, after which no line follows and nothing is saved. `yian connection add` writes connection_document's keys into done, and its error is connection.failed.",
+    "sign_in_event": {
+      "description": "One line of `yian connection add NAME --login device --json`: `code` (enter user_code at verification_uri), then `waiting` at once, before the first poll, then `done` once the login is saved, or `error`. done.models lists the subscription's models in its order; done.model is the one saved: --model when given, else the first. An error before the code is the only line. Exit 0 after done, 1 after error, 130 when SIGINT, SIGTERM or SIGHUP stops the sign-in, after which no line follows and nothing is saved. done holds connection_document's other keys too.",
       "oneOf": [
         {
           "type": "object",
@@ -449,7 +448,7 @@
         },
         {
           "type": "object",
-          "required": ["format", "event", "models", "model"],
+          "required": ["format", "event", "models", "model", "connection", "replaced", "kept_id", "key_changed", "default", "provider_defaults"],
           "properties": {
             "format": {"$ref": "#/$defs/format"},
             "event": {"const": "done"},
@@ -476,7 +475,7 @@
             "error": {
               "allOf": [
                 {"$ref": "#/$defs/diagnostic"},
-                {"properties": {"code": {"enum": ["auth.failed", "connection.failed"]}}}
+                {"properties": {"code": {"const": "connection.failed"}}}
               ]
             }
           }
@@ -484,7 +483,7 @@
       ]
     },
     "models_document": {
-      "description": "`yian models --json`: the models the openai subscription login in --auth-file offers, in its order, or the model ids the --provider's host lists, sorted; null when the provider has no model listing (azure).",
+      "description": "`yian models --json`: the model ids the --connection's endpoint or the --provider's host lists, sorted, or a subscription's models in its order; null when the provider has no model listing (azure).",
       "type": "object",
       "required": ["format", "models"],
       "properties": {

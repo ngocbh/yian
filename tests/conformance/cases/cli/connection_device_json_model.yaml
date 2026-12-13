@@ -1,5 +1,12 @@
 kind: cli
-args: [auth, openai, --method, subscription, --login, device, --auth-file, auth.json, --json]
+files:
+  auth.json: |
+    {"version": 2, "default": "openai", "provider_defaults": {"openai": "openai"}, "connections": {
+      "openai": {"provider": "openai", "method": "subscription", "model": "gpt-a",
+                 "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
+                 "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
+                                 "expires_at": 4102444800, "account_id": "acct-1"}}}}
+args: [connection, add, openai, --login, device, --auth-file, auth.json, --json, --model, gpt-b]
 http:
   - request: {method: POST, url: "https://auth.openai.com/api/accounts/deviceauth/usercode",
               json: {client_id: app_EMoamEEZ73f0CkXaXp7hrann}}
@@ -41,5 +48,16 @@ expect:
       user_code: ABCD-1234
       verification_uri: "https://auth.openai.com/codex/device"
     - {format: yian.cli.v1, event: waiting}
-    - {format: yian.cli.v1, event: done, models: [gpt-a, gpt-b], model: gpt-a}
+    - format: yian.cli.v1
+      event: done
+      models: [gpt-a, gpt-b]
+      model: gpt-b
+      connection: {name: openai, id: c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, provider: openai, method: subscription,
+                   endpoint: "https://chatgpt.com/backend-api/codex", model: gpt-b, organization: null,
+                   project: null, header_names: []}
+      replaced: true
+      kept_id: true
+      key_changed: false
+      default: openai
+      provider_defaults: {openai: openai}
   exists: {auth.json: true}

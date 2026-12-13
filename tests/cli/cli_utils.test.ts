@@ -404,15 +404,15 @@ describe("parseCommand", () => {
   });
 
   test("an optional positional, given and omitted", () => {
-    const auth: CommandSpec = {
-      name: "auth",
-      summary: "Saved logins.",
-      positionals: [{ name: "provider", help: "Provider.", optional: true }],
+    const chat: CommandSpec = {
+      name: "chat",
+      summary: "Chat.",
+      positionals: [{ name: "flow", help: "Flow.", optional: true }],
       options: [],
     };
-    expect(parseCommand(auth, ["openai"])).toEqual({ help: false, args: { provider: "openai" }, options: {} });
-    expect(parseCommand(auth, [])).toEqual({ help: false, args: {}, options: {} });
-    expect(helpText(auth).startsWith("Usage: yian auth [OPTIONS] [PROVIDER]\n")).toBe(true);
+    expect(parseCommand(chat, ["a.yaml"])).toEqual({ help: false, args: { flow: "a.yaml" }, options: {} });
+    expect(parseCommand(chat, [])).toEqual({ help: false, args: {}, options: {} });
+    expect(helpText(chat).startsWith("Usage: yian chat [OPTIONS] [FLOW]\n")).toBe(true);
   });
 
   test("a missing positional", () => {
@@ -617,17 +617,6 @@ describe("stopOnSignals", () => {
     stopOnSignals(controller, target);
     target.emit("SIGTERM");
     expect(controller.signal.reason).toBe(first);
-    expect(listeners(target)).toEqual([0, 0, 0]);
-  });
-
-  test("names picks the signals listened for", () => {
-    const target = new EventEmitter();
-    const controller = new AbortController();
-    stopOnSignals(controller, target, ["SIGTERM"]);
-    expect(listeners(target)).toEqual([0, 1, 0]);
-    target.emit("SIGTERM");
-    expect(controller.signal.reason).toBeInstanceOf(HostStop);
-    expect(controller.signal.reason.signal).toBe("SIGTERM");
     expect(listeners(target)).toEqual([0, 0, 0]);
   });
 });

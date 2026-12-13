@@ -30,7 +30,6 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
-  auth,
   type AuthDeps,
   configCheck,
   configErrors,
@@ -63,7 +62,7 @@ import {
   OAuthCredentials,
   OpenAIAuth,
 } from "../../src/llm_clients/auth/index.ts";
-import { LLM_CONFIG_KEYS, SUPPORTED_LLM_PROVIDERS, validateBaseUrl } from "../../src/llm_clients/config.ts";
+import { LLM_CONFIG_KEYS, SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import {
   type Field,
   type ObjectSchema,
@@ -76,7 +75,6 @@ import {
   OPENAI_REFUSED_HEADER_NAMES,
   REFUSED_HEADER_NAMES,
   validateHeaderName,
-  validateHeaderValue,
   validateOrganization,
 } from "../../src/llm_clients/connection_settings.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
@@ -85,7 +83,7 @@ import { collect, type Event, Finish, PartDone, TextDelta } from "../../src/llm/
 import { Message, Request, TextPart } from "../../src/llm/messages.ts";
 import { lockFile, type Send, virtualScheduler } from "../../src/platform.ts";
 import { chatText, recorder, type Replier, responsesText } from "../helpers/run_state_fixtures.ts";
-import { type LoginFields, seedLogin } from "../helpers/seed_login.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 let tmp: string;
 
@@ -964,13 +962,12 @@ describe("models --connection", () => {
   });
 });
 
-/** The `ParsedArgs` of `yian auth [provider]` with `options`: flags absent are `false`, `--header` absent `[]`. */
-function authArgs(provider?: string, options: Record<string, OptionValue> = {}): ParsedArgs {
-  return {
-    help: false,
-    args: provider === undefined ? {} : { provider },
-    options: { header: [], default: false, remove: false, json: false, ...options },
-  };
+/** The words of `yian connection add provider` with `options`, each option's value by its name. */
+function addWords(provider: string, options: Record<string, OptionValue> = {}): string[] {
+  const words = Object.entries(options).flatMap(([name, value]) =>
+    value === true ? [`--${name}`] : [value].flat().flatMap((each) => [`--${name}`, String(each)]),
+  );
+  return ["add", provider, ...words];
 }
 
 /**
@@ -1040,8 +1037,6 @@ function setupAuth({ storeOpen = true }: { storeOpen?: boolean } = {}) {
   const env: Record<string, string> = {
     YIAN_AUTH_FILE: path,
     OPENAI_API_KEY: "private-key",
-    YIAN_DEFAULT_PROVIDER: "openai",
-    YIAN_DEFAULT_MODEL: "gpt-5.5",
   };
   const service = fakeService();
   // Recorded, so no test opens a real browser.
@@ -1060,89 +1055,21 @@ function rangeMessage(check: () => unknown): string {
   throw new Error("no RangeError");
 }
 
-describe("auth option checks", () => {
-  const unsupported = (name: string) => `Unsupported provider '${name}'; choose one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`;
-  const subscriptionOnly = "--login applies to subscription authentication";
-  const azure = "https://x.openai.azure.com/";
+describe("connection add's settings", () => {
   const refused = (name: string, reason: string) => `Invalid --header: header ${name} is refused: ${reason}`;
+  const env = { GW_TOKEN: "private-gw", EMPTY_TOKEN: "", BAD_TOKEN: " private-bad", ANTHROPIC_API_KEY: "private-key" };
 
-  /** Run `yian auth` on a store any read of which fails; expect exit 1 and `message` alone. */
-  async function refuses(provider: string | undefined, options: Record<string, OptionValue>, message: string, env: Record<string, string> = {}) {
-    const setup = setupAuth({ storeOpen: false });
-    const io = fakeIo({ env: { ...setup.env, ...env } });
-    const result = await run(auth, authArgs(provider, options), io, setup.deps);
-    expect(result).toEqual({ code: 1, out: "", err: `${message}\n` });
-    expect(result.err).not.toContain("private");
-    expect(setup.service.calls).toEqual([]);
-    expect(existsSync(setup.path)).toBe(false);
-  }
-
-  // Invalid setup options fail before external requests.
-  test.each<[string | undefined, Record<string, OptionValue>, string]>([
-    ["unknown", {}, unsupported("unknown")],
-    ["openai", { method: "unknown" }, "Choose --method subscription or --method api-key"],
-    ["openai", { method: "subscription", login: "unknown" }, "Choose --login browser or --login device"],
-    ["openai", { method: "api-key", login: "device" }, subscriptionOnly],
-  ])("invalid setup option: %p %j", async (provider, options, message) => {
-    await refuses(provider, options, message);
-  });
-
-  // Option combinations fail before any request.
-  test.each<[string | undefined, Record<string, OptionValue>, string]>([
-    ["codex", {}, unsupported("codex")],
-    ["anthropic", { method: "api-key" }, "--method and --login apply only to openai"],
-    ["anthropic", { login: "device" }, "--method and --login apply only to openai"],
-    ["openai", { endpoint: azure }, "--endpoint applies only to azure"],
-    ["ollama", { "api-key-env": "X" }, "ollama takes no API key; omit --api-key-env"],
-    ["anthropic", { "api-key-env": "" }, "--api-key-env needs an environment variable name"],
-    ["openai", { remove: true, model: "x" }, "--remove does not take --model"],
-    ["azure", { default: true, endpoint: azure }, "--default does not take --endpoint"],
-  ])("option combination: %p %j", async (provider, options, message) => {
-    await refuses(provider, options, message);
-  });
-
-  test("--default with --remove", async () => {
-    await refuses("openai", { default: true, remove: true }, "Use either --default or --remove, not both");
-  });
-
-  // Azure options are checked before the store.
-  test.each<[string | undefined, string, string]>([
-    [undefined, "https://r.openai.azure.com/", "Azure needs OPENAI_API_VERSION set to its API version (runs read it too)"],
-    [
-      "2025-03-01-preview",
-      "http://r.example.com",
-      `Invalid Azure endpoint: ${rangeMessage(() => validateBaseUrl("http://r.example.com"))}`,
-    ],
-  ])("azure options: version %p, endpoint %p", async (version, endpoint, message) => {
-    const env: Record<string, string> = version === undefined ? {} : { OPENAI_API_VERSION: version };
-    await refuses("azure", { endpoint, model: "dep" }, message, env);
-  });
-
-  // Connection settings are refused before any request.
-  const settingsEnv = { GW_TOKEN: "private-gw", EMPTY_TOKEN: "", BAD_TOKEN: " private-bad" };
-  const subscription = { method: "subscription" };
-  const apiKey = { method: "api-key" };
-  test.each<[string | undefined, Record<string, OptionValue>, string]>([
-    ["anthropic", { organization: "org-1" }, "--organization and --project apply only to openai"],
-    ["anthropic", { project: "proj-1" }, "--organization and --project apply only to openai"],
-    ["openai", { ...subscription, organization: "org-1" }, "--organization and --project apply to API-key authentication"],
-    ["openai", { ...subscription, project: "proj-1" }, "--organization and --project apply to API-key authentication"],
-    ["openai", { ...subscription, header: ["X-G=GW_TOKEN"] }, "--header applies to API-key authentication"],
+  // On a store any read of which fails, so each is refused before the store is read.
+  test.each<[string, Record<string, OptionValue>, string]>([
     [
       "openai",
-      { ...apiKey, organization: "org 1" },
+      { method: "api_key", organization: "org 1" },
       `Invalid --organization: ${rangeMessage(() => validateOrganization("org 1", "organization"))}`,
     ],
-    ["ollama", { header: ["X-G=GW_TOKEN"] }, "ollama takes no API key, so it takes no --header"],
     ["anthropic", { header: ["Authorization=GW_TOKEN"] }, refused("Authorization", REFUSED_HEADER_NAMES["authorization"]!)],
     ["anthropic", { header: ["Content-Type=GW_TOKEN"] }, refused("Content-Type", REFUSED_HEADER_NAMES["content-type"]!)],
-    [
-      "openai",
-      { ...apiKey, header: ["OpenAI-Project=GW_TOKEN"] },
-      refused("OpenAI-Project", OPENAI_REFUSED_HEADER_NAMES["openai-project"]!),
-    ],
+    ["openai", { header: ["OpenAI-Project=GW_TOKEN"] }, refused("OpenAI-Project", OPENAI_REFUSED_HEADER_NAMES["openai-project"]!)],
     ["anthropic", { header: ["X G=GW_TOKEN"] }, `Invalid --header: ${rangeMessage(() => validateHeaderName("X G", "anthropic"))}`],
-    ["anthropic", { header: ["X-G=UNSET_TOKEN"] }, "The environment variable given for --header is not set"],
     ["anthropic", { header: ["X-G=EMPTY_TOKEN"] }, "The environment variable given for --header is not set"],
     [
       "anthropic",
@@ -1151,28 +1078,18 @@ describe("auth option checks", () => {
     ],
     ["anthropic", { header: ["X-G="] }, "--header NAME=VARIABLE needs an environment variable name"],
     ["anthropic", { header: ["X-G=GW_TOKEN", "x-g=GW_TOKEN"] }, "--header gives one name more than once (names ignore case)"],
-    ["anthropic", { default: true, header: ["X-G=GW_TOKEN"] }, "--default does not take --header"],
-    ["openai", { remove: true, organization: "org-1" }, "--remove does not take --organization"],
-    [undefined, { project: "proj-1" }, "Name a provider: yian auth <provider> [options]"],
-  ])("connection settings: %p %j", async (provider, options, message) => {
-    await refuses(provider, options, message, settingsEnv);
-  });
-
-  test("an unset header variable is not echoed", async () => {
-    await refuses(
+    [
       "anthropic",
-      { header: ["X-G=sk_private_typed_value"], model: "m" },
-      "The environment variable given for --header is not set",
-    );
-  });
-
-  test("a bare header without a terminal names the variable form", async () => {
-    await refuses(
-      "anthropic",
-      { header: ["X-G"], model: "m1" },
+      { header: ["X-G"] },
       "--header NAME reads its value from a hidden prompt, which needs a terminal; use --header NAME=VARIABLE to read it from a variable",
-      { ANTHROPIC_API_KEY: "private-key" },
-    );
+    ],
+  ])("refused before anything is sent: %p %j", async (provider, options, message) => {
+    const setup = setupAuth({ storeOpen: false });
+    const io = fakeIo({ env: { ...setup.env, ...env } });
+    const result = await connection(addWords(provider, { model: "m1", ...options }), io, setup.deps);
+    expect(result).toEqual({ code: 1, out: "", err: `${message}\n` });
+    expect(setup.service.calls).toEqual([]);
+    expect(existsSync(setup.path)).toBe(false);
   });
 });
 
@@ -1195,367 +1112,8 @@ async function saveEachKind(path: string) {
   });
 }
 
-/** The indented login lines of a listing, by provider. */
-function loginLines(text: string): Record<string, string> {
-  const lines = text.split("\n").filter((line) => line.startsWith("  "));
-  return Object.fromEntries(lines.map((line) => [line.split(":")[0]!.trim(), line]));
-}
-
-describe("auth list, default and remove", () => {
-  /** Run `yian auth [provider] options` on `setup`'s store with its environment changed by `env` (`null` unsets). */
-  const gone = (name: string) => `There is no connection '${name}'; run \`yian connection list\` to list them`;
-
-  async function runAuth(
-    setup: ReturnType<typeof setupAuth>,
-    provider?: string,
-    options: Record<string, OptionValue> = {},
-    env: Record<string, string | null> = {},
-  ) {
-    const merged: Record<string, string> = { ...setup.env };
-    for (const [name, value] of Object.entries(env)) {
-      if (value === null) delete merged[name];
-      else merged[name] = value;
-    }
-    const result = await run(auth, authArgs(provider, options), fakeIo({ env: merged }), setup.deps);
-    return { ...result, output: result.out + result.err };
-  }
-  const noDefaults = { YIAN_DEFAULT_PROVIDER: null, YIAN_DEFAULT_MODEL: null };
-
-  test("the list shows saved logins without secrets", async () => {
-    const setup = setupAuth();
-    let result = await runAuth(setup, undefined, {}, noDefaults);
-    expect(result.code).toBe(0);
-    expect(result.out).toBe("No login is saved; run 'yian auth <provider>' to add one\n");
-
-    await saveEachKind(setup.path);
-    await setup.store.setDefault("anthropic");
-    result = await runAuth(setup, undefined, {}, noDefaults);
-    expect(result.code).toBe(0);
-    const lines = loginLines(result.out);
-    expect(Object.keys(lines).sort()).toEqual(["anthropic", "azure", "ollama", "openai"]);
-    expect(lines["openai"]).toBe(
-      "  openai: subscription, model gpt-test, endpoint https://chatgpt.com/backend-api/codex",
-    );
-    expect(lines["anthropic"]).toBe(
-      "  anthropic: api-key, model claude-test, endpoint https://api.anthropic.com (default)",
-    );
-    expect(lines["ollama"]).toBe("  ollama: none, model llama-test, endpoint http://localhost:11434");
-    expect(lines["azure"]).toBe("  azure: api-key, model gpt-azure, endpoint https://r.openai.azure.com/");
-    expect(result.output).not.toContain("private-");
-    expect(result.output).not.toContain("YIAN_DEFAULT");
-    expect(setup.service.calls).toEqual([]);
-
-    result = await runAuth(setup, undefined, {}, { ...noDefaults, YIAN_DEFAULT_PROVIDER: "openai" });
-    expect(result.code).toBe(0);
-    expect(result.out).toContain("YIAN_DEFAULT_PROVIDER");
-    expect(result.out).not.toContain("YIAN_DEFAULT_MODEL");
-  });
-
-  test("--default switches without sign-in", async () => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    for (const provider of ["openai", "ollama", "azure", "anthropic"]) {
-      const result = await runAuth(setup, provider, { default: true });
-      expect(result).toMatchObject({ code: 0, out: `Default connection: ${provider}\n` });
-      expect(setup.store.read().default).toBe(provider);
-    }
-    expect(setup.service.calls).toEqual([]);
-
-    let result = await runAuth(setup, "google", { default: true });
-    expect(result.code).toBe(1);
-    expect(result.err).toBe(`${gone("google")}\n`);
-    result = await runAuth(setup, "openai", { default: true, model: "x" });
-    expect(result.code).toBe(1);
-    expect(setup.store.read().default).toBe("anthropic");
-  });
-
-  test("--remove deletes one login", async () => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    await setup.store.setDefault("openai");
-
-    let result = await runAuth(setup, "anthropic", { remove: true }, noDefaults);
-    expect(result).toMatchObject({ code: 0, out: "Removed the saved anthropic login\n" });
-    let state = setup.store.read();
-    expect(state.default).toBe("openai");
-    expect(state.connections.map(({ name }) => name).sort()).toEqual(["azure", "ollama", "openai"]);
-
-    result = await runAuth(setup, "openai", { remove: true }, noDefaults);
-    expect(result).toMatchObject({
-      code: 0,
-      out: "Removed the saved openai login\nNo default connection is saved; choose one with 'yian auth <name> --default'\n",
-    });
-    expect(setup.store.read().default).toBeNull();
-    result = await runAuth(setup, undefined, {}, noDefaults);
-    expect(result.code).toBe(0);
-    expect(result.out).toContain("No default connection is saved; choose one with 'yian auth <name> --default'\n");
-
-    for (const provider of ["ollama", "azure"]) {
-      expect((await runAuth(setup, provider, { remove: true })).code).toBe(0);
-    }
-    expect(setup.store.read().connections).toEqual([]);
-    result = await runAuth(setup, "anthropic", { remove: true });
-    expect(result.code).toBe(1);
-    expect(result.err).toBe(`${gone("anthropic")}\n`);
-    result = await runAuth(setup, "anthropic", { remove: true, default: true });
-    expect(result.code).toBe(1);
-    expect(setup.service.calls).toEqual([]);
-  });
-
-  test("the list, --default and --remove go by name, whatever the provider", async () => {
-    const setup = setupAuth();
-    await seedLogin(setup.path, { provider: "openai", key: "private-key", model: "gpt-test" });
-    const credentials = new ApiKeyCredentials("private-work");
-    await setup.store.add("work", { provider: "openai", credentials, model: "gpt-work" });
-    // A provider this yian doesn't run, as another version may save.
-    const saved = JSON.parse(readFileSync(setup.path, "utf8"));
-    const endpoint = "https://legacy.example";
-    saved.connections["legacy-x"] = { ...saved.connections.work, id: `c_${"9".repeat(32)}`, provider: "legacy", endpoint };
-    writeFileSync(setup.path, JSON.stringify(saved));
-
-    let result = await runAuth(setup, undefined, {}, noDefaults);
-    const lines = loginLines(result.out);
-    expect(lines["work"]).toBe("  work: openai, api-key, model gpt-work, endpoint https://api.openai.com/v1");
-    expect(lines["legacy-x"]).toBe("  legacy-x: legacy, api-key, model gpt-work, endpoint https://legacy.example");
-    expect(result.output).not.toContain("private-");
-
-    result = await runAuth(setup, "WORK", { default: true });
-    expect(result).toMatchObject({ code: 0, out: "Default connection: work\n" });
-    const state = setup.store.read();
-    expect([state.default, state.providerDefaults["openai"]]).toEqual(["work", "work"]);
-
-    result = await runAuth(setup, "legacy-x", { remove: true });
-    expect(result).toMatchObject({ code: 0, out: "Removed the saved legacy-x login\n" });
-    expect(setup.store.list().map(({ name }) => name).sort()).toEqual(["openai", "work"]);
-  });
-
-  test("--remove finds a lowercase saved name", async () => {
-    const setup = setupAuth();
-    await seedLogin(setup.path, { provider: "vllm", model: "m1" });
-    const result = await runAuth(setup, "VLLM", { remove: true });
-    expect(result.code).toBe(0);
-    expect(result.out).toStartWith("Removed the saved vllm login\n");
-    expect(setup.store.read().connections).toEqual([]);
-  });
-
-  test("the environment override note agrees with the number of variables", async () => {
-    const setup = setupAuth();
-    let result = await runAuth(setup);
-    expect(result.out).toBe("No login is saved; run 'yian auth <provider>' to add one\n");
-    await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
-    result = await runAuth(setup);
-    expect(result.out).toEndWith(
-      "YIAN_DEFAULT_PROVIDER and YIAN_DEFAULT_MODEL are set in the environment and override the saved choice\n",
-    );
-    result = await runAuth(setup, undefined, {}, { YIAN_DEFAULT_MODEL: null });
-    expect(result.out).toEndWith("YIAN_DEFAULT_PROVIDER is set in the environment and overrides the saved choice\n");
-  });
-
-  test("the list shows connection settings by name only", async () => {
-    const setup = setupAuth();
-    await seedLogin(setup.path, {
-      provider: "openai",
-      key: "private-key",
-      headers: { "X-G": "private-gw" },
-      model: "gpt-test",
-      organization: "org-1",
-      project: "proj-1",
-    });
-    await seedLogin(setup.path, {
-      provider: "anthropic",
-      key: "private-key",
-      headers: { "X-B": "private-b", "X-A": "private-a" },
-      model: "claude-test",
-    });
-    const result = await runAuth(setup);
-    expect(result.code).toBe(0);
-    const lines = loginLines(result.out);
-    expect(lines["openai"]).toBe(
-      "  openai: api-key, model gpt-test, endpoint https://api.openai.com/v1, organization org-1, project proj-1, headers X-G",
-    );
-    expect(lines["anthropic"]).toBe(
-      "  anthropic: api-key, model claude-test, endpoint https://api.anthropic.com, headers X-A, X-B (default)",
-    );
-    expect(result.output).not.toContain("private-");
-  });
-
-  const jsonUsage = "Invalid value: --json applies to --remove and to openai --method subscription --login device";
-  test.each<[string, string | undefined, Record<string, OptionValue>]>([
-    ["the list", undefined, {}],
-    ["--default", "openai", { default: true }],
-    ["API-key setup", "openai", { method: "api-key", model: "gpt-test" }],
-    ["browser sign-in", "openai", { method: "subscription", login: "browser" }],
-  ])("--json on %s is a usage error", async (_, provider, options) => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    const before = readFileSync(setup.path);
-    const result = await runAuth(setup, provider, { ...options, json: true });
-    expect(result).toMatchObject({ code: 2, out: "", err: `Error: ${jsonUsage}\n` });
-    expect(readFileSync(setup.path)).toEqual(before);
-    expect(setup.service.calls).toEqual([]);
-  });
-
-  test("a store folder others can read is named, with the chmod that fixes it", async () => {
-    const setup = setupAuth({ storeOpen: false });
-    const directory = join(tmp, "auth");
-    const message = `Credential storage folder ${directory} must be private to its owner; fix it with: chmod 700 ${directory}\n`;
-    for (const [provider, options] of [[undefined, {}], ["anthropic", { remove: true }]] as const) {
-      expect(await runAuth(setup, provider, options)).toMatchObject({ code: 1, out: "", err: message });
-    }
-    chmodSync(directory, 0o700);
-    expect((await runAuth(setup, undefined, {}, noDefaults)).code).toBe(0);
-  });
-
-  test.each([
-    ["a damaged store", '{"version": 2, "conne', "is malformed; restore it, or remove it with"],
-    [
-      "a version 1 store",
-      JSON.stringify({
-        version: 1,
-        default_provider: "anthropic",
-        providers: {
-          anthropic: { method: "api_key", model: "m", credential_id: "abcd", credentials: { api_key: "private-v1" } },
-        },
-      }),
-      "holds version 1 logins, which this yian can't read; remove it with",
-    ],
-  ])("%s is refused and left as it is, naming the command that deletes it", async (_, text, problem) => {
-    const setup = setupAuth();
-    writeFileSync(setup.path, text, { mode: 0o600 });
-    const message =
-      `Credential storage at ${setup.path} ${problem} \`yian connection remove --all --auth-file ${setup.path}\` and ` +
-      `sign in again with \`yian connection add NAME --auth-file ${setup.path}\``;
-    setup.env["ANTHROPIC_API_KEY"] = "private-key";
-    for (const [provider, options] of [
-      [undefined, {}],
-      ["anthropic", { model: "m1" }],
-      ["anthropic", { default: true }],
-      ["anthropic", { remove: true }],
-      ["openai", { method: "subscription", login: "device" }],
-    ] as const) {
-      expect(await runAuth(setup, provider, options)).toMatchObject({ code: 1, out: "", err: `${message}\n` });
-    }
-    const listed = await run(models, modelsArgs({ connection: "work" }), fakeIo({ env: setup.env }), setup.deps);
-    expect(listed).toMatchObject({ code: 1, out: "", err: `Couldn't list the connection's models: ${message}\n` });
-    expect(readFileSync(setup.path, "utf8")).toBe(text);
-    const removed = await runAuth(setup, undefined, { remove: true, "auth-file": setup.path });
-    expect(removed).toMatchObject({ code: 0, out: `Removed the saved logins in ${setup.path}\n` });
-    expect(setup.service.calls).toEqual([]);
-  });
-
-  test("--remove --auth-file F without a provider deletes F", async () => {
-    const setup = setupAuth();
-    const path = join(tmp, "auth", "other.json");
-    for (const json of [false, true]) {
-      await saveEachKind(path);
-      const result = await runAuth(setup, undefined, { remove: true, "auth-file": path, json });
-      expect(result.code).toBe(0);
-      if (json) expect(JSON.parse(result.out)).toEqual({ format: "yian.cli.v1", ok: true });
-      else expect(result.out).toBe(`Removed the saved logins in ${path}\n`);
-      expect(existsSync(path)).toBe(false);
-    }
-    expect(existsSync(setup.path)).toBe(false);
-  });
-
-  test("--remove --auth-file F says it also took F's default embedding model", async () => {
-    const setup = setupAuth();
-    const path = join(tmp, "auth", "other.json");
-    await saveEachKind(path);
-    await new ConnectionStore(path).setDefaultEmbedding("openai/text-embedding-3-small");
-    const result = await runAuth(setup, undefined, { remove: true, "auth-file": path });
-    expect(result).toMatchObject({
-      code: 0,
-      out: `Removed the saved logins in ${path}, and its default embedding model openai/text-embedding-3-small\n`,
-    });
-  });
-
-  const wholeFile = "--remove without a provider deletes the whole --auth-file; it takes no --default or setup option";
-  test.each<[string, Record<string, OptionValue>]>([
-    ["--default", { default: true }],
-    ["--model", { model: "x" }],
-    ["--header", { header: ["X-G=GW_TOKEN"] }],
-  ])("whole-file removal refuses %s", async (_, options) => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    const args = { remove: true, "auth-file": setup.path, ...options };
-    const text = await runAuth(setup, undefined, args);
-    expect(text).toMatchObject({ code: 1, out: "", err: `${wholeFile}\n` });
-    const json = await runAuth(setup, undefined, { ...args, json: true });
-    expect(json.code).toBe(1);
-    expect(JSON.parse(json.out)).toEqual({ format: "yian.cli.v1", error: { code: "auth.failed", message: wholeFile } });
-    expect(existsSync(setup.path)).toBe(true);
-  });
-
-  test("--remove without a provider or --auth-file names a provider", async () => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    const message = "Name a provider: yian auth <provider> [options]";
-    const text = await runAuth(setup, undefined, { remove: true });
-    expect(text).toMatchObject({ code: 1, out: "", err: `${message}\n` });
-    const json = await runAuth(setup, undefined, { remove: true, json: true });
-    expect(json.code).toBe(1);
-    expect(JSON.parse(json.out)).toEqual({ format: "yian.cli.v1", error: { code: "auth.failed", message } });
-    expect(existsSync(setup.path)).toBe(true);
-  });
-
-  test("a JSON removal prints ok, or an auth.failed document", async () => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    const removed = await runAuth(setup, "anthropic", { remove: true, json: true });
-    expect(removed.code).toBe(0);
-    expect(removed.out).toBe('{"format":"yian.cli.v1","ok":true}\n');
-    const missing = await runAuth(setup, "anthropic", { remove: true, json: true });
-    expect(missing).toMatchObject({ code: 1, err: "" });
-    expect(JSON.parse(missing.out)).toEqual({
-      format: "yian.cli.v1",
-      error: { code: "auth.failed", message: gone("anthropic") },
-    });
-  });
-
-  test.each([false, true])("SIGINT during a removal waiting for the lock stops it (--json %p)", async (json) => {
-    const setup = setupAuth();
-    await saveEachKind(setup.path);
-    const signals = new EventEmitter();
-    const holder = lockFile(`${setup.path}.lock`);
-    // The store's first try at the lock fails busy and goes on to sleep, all in the same turn of the
-    // event loop as this lstat; so once `tried` resolves, the removal is waiting for the lock.
-    const lstat = fs.lstatSync;
-    let tried!: () => void;
-    const trying = new Promise<void>((resolve) => (tried = resolve));
-    const spy = spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
-      if (path === `${setup.path}.lock`) tried();
-      return (lstat as (...args: unknown[]) => unknown)(path, ...rest);
-    }) as typeof fs.lstatSync);
-    try {
-      const io = fakeIo({ env: setup.env });
-      const running = auth(authArgs("anthropic", { remove: true, json }), io.io, { ...setup.deps, signals });
-      await trying;
-      expect(signals.listenerCount("SIGINT")).toBe(1);
-      expect(signals.listenerCount("SIGTERM")).toBe(0);
-      signals.emit("SIGINT");
-      const code = await running;
-      if (json) expect({ code, out: io.out(), err: io.err() }).toEqual({ code: 130, out: "", err: "" });
-      else expect({ code, out: io.out(), err: io.err() }).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
-    } finally {
-      spy.mockRestore();
-      holder.release();
-    }
-    expect(signals.listenerCount("SIGINT")).toBe(0);
-    expect(signals.listenerCount("SIGTERM")).toBe(0);
-    expect(setup.store.get("anthropic")?.model).toBe("claude-test");
-  });
-
-  test("a finished command leaves no signal listener", async () => {
-    const setup = setupAuth();
-    const signals = new EventEmitter();
-    const result = await run(auth, authArgs(), fakeIo({ env: setup.env }), { ...setup.deps, signals });
-    expect(result.code).toBe(0);
-    expect(signals.listenerCount("SIGINT")).toBe(0);
-  });
-});
-
-describe("auth device sign-in as JSON lines", () => {
-  const DEVICE_JSON = { method: "subscription", login: "device", json: true };
+describe("connection add: a device sign-in as JSON lines", () => {
+  const DEVICE_JSON = { login: "device", json: true };
   const CODE = {
     format: "yian.cli.v1",
     event: "code",
@@ -1583,10 +1141,10 @@ describe("auth device sign-in as JSON lines", () => {
     return { ...setup, service, calls: setup.service.calls, signals, built, deps };
   }
 
-  /** Run `yian auth openai --method subscription --login device --json` with `options`; parse each stdout line. */
+  /** Run `yian connection add openai --login device --json` with `options`; parse each stdout line. */
   async function runDevice(setup: ReturnType<typeof deviceJson>, options: Record<string, OptionValue> = {}) {
     const io = fakeIo({ env: setup.env });
-    const result = await run(auth, authArgs("openai", { ...DEVICE_JSON, ...options }), io, setup.deps);
+    const result = await connection(addWords("openai", { ...DEVICE_JSON, ...options }), io, setup.deps);
     return { ...result, lines: result.out.split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
   }
 
@@ -1635,7 +1193,7 @@ describe("auth device sign-in as JSON lines", () => {
     }
     expect(renames).toBe(1);
     expect(result).toMatchObject({ code: 0, err: "" });
-    expect(result.lines).toEqual([
+    expect(result.lines).toMatchObject([
       CODE,
       WAITING,
       { format: "yian.cli.v1", event: "done", models: ["gpt-test", "gpt-other"], model: "gpt-test" },
@@ -1659,7 +1217,7 @@ describe("auth device sign-in as JSON lines", () => {
       {
         format: "yian.cli.v1",
         event: "error",
-        error: { code: "auth.failed", message: "The selected model is not available for this connection" },
+        error: { code: "connection.failed", message: "The selected model is not available for this connection" },
       },
     ]);
     expect(existsSync(setup.path)).toBe(false);
@@ -1680,7 +1238,7 @@ describe("auth device sign-in as JSON lines", () => {
     expect(message).toContain("holds version 1 logins");
     const result = await runDevice(setup);
     expect(result).toMatchObject({ code: 1, err: "" });
-    expect(result.lines).toEqual([{ format: "yian.cli.v1", event: "error", error: { code: "auth.failed", message } }]);
+    expect(result.lines).toEqual([{ format: "yian.cli.v1", event: "error", error: { code: "connection.failed", message } }]);
     expect(setup.built).toEqual([]);
     expect(setup.calls).toEqual([]);
     expect(readFileSync(setup.path)).toEqual(before);
@@ -1691,12 +1249,7 @@ describe("auth device sign-in as JSON lines", () => {
     await seedLogin(setup.path, { provider: "anthropic", key: "private-key", model: "claude-test" });
     const result = await runDevice(setup, { model: "gpt-other" });
     expect(result.code).toBe(0);
-    expect(result.lines.at(-1)).toEqual({
-      format: "yian.cli.v1",
-      event: "done",
-      models: ["gpt-test", "gpt-other"],
-      model: "gpt-other",
-    });
+    expect(result.lines.at(-1)).toMatchObject({ event: "done", models: ["gpt-test", "gpt-other"], model: "gpt-other" });
     expect(setup.store.read().default).toBe("anthropic");
     expect(setup.store.get("openai")?.model).toBe("gpt-other");
   });
@@ -1747,40 +1300,42 @@ function fakeTerminal(answers: (string | null | typeof WAIT)[]) {
   return { terminal, asked, signals, closed: () => closed };
 }
 
-describe("auth OpenAI setup", () => {
-  /** Run `yian auth openai options` on `setup`'s store, with `env` added and `deps` overriding. */
+describe("connection add: openai", () => {
+  /** Run `yian connection add openai options` on `setup`'s store, with `env` added and `deps` overriding. */
   async function runSetup(
     setup: ReturnType<typeof setupAuth>,
     options: Record<string, OptionValue> = {},
     { env = {}, deps = {}, isTTY }: { env?: Record<string, string>; deps?: AuthDeps; isTTY?: boolean } = {},
   ) {
     const io = fakeIo({ env: { ...setup.env, ...env }, isTTY });
-    const result = await run(auth, authArgs("openai", options), io, { ...setup.deps, ...deps });
+    const result = await connection(addWords("openai", options), io, { ...setup.deps, ...deps });
     return { ...result, output: result.out + result.err };
   }
 
-  const METHOD = { kind: "choice", label: "OpenAI authentication method:", choices: ["subscription", "api-key"] };
+  const METHOD = { kind: "choice", label: "OpenAI authentication method:", choices: ["subscription", "api_key"] };
   const LOGIN = { kind: "choice", label: "Subscription sign-in:", choices: ["browser", "device"] };
 
   // Explicit setup saves method and model without echoing secrets.
   test.each<[string, string | undefined, string]>([
     ["subscription", "device", "Open https://example.invalid/device and enter code: TEST-CODE\n"],
     ["subscription", "browser", ""],
-    ["api-key", undefined, ""],
+    ["api_key", undefined, "Using the openai key in OPENAI_API_KEY\n"],
   ])("explicit setup: --method %p --login %p", async (method, login, shown) => {
     const setup = setupAuth();
     const options: Record<string, OptionValue> = { method, model: "gpt-test" };
     if (login) options["login"] = login;
     const result = await runSetup(setup, options);
-    expect(result).toEqual({
+    const endpoint = login ? "https://chatgpt.com/backend-api/codex" : "https://api.openai.com/v1";
+    expect(result).toMatchObject({
       code: 0,
-      out: `${shown}Saved OpenAI ${method} authentication with model gpt-test\nDefault connection: openai\n`,
+      out:
+        `${shown}Saved connection openai: openai, ${method}, model gpt-test, endpoint ${endpoint}\n` +
+        "Default connection: openai\n",
       err: "",
-      output: expect.any(String),
     });
     const selected = defaultOf(setup.store)!;
     expect([selected.provider, selected.model]).toEqual(["openai", "gpt-test"]);
-    expect(selected.method).toBe(method === "api-key" ? "api_key" : "subscription");
+    expect(selected.method).toBe(method as "api_key" | "subscription");
     expect(result.output).not.toContain("private-");
     expect(setup.service.calls).toEqual(login ? [login, "subscription_models"] : ["api_models"]);
     expect(setup.opened).toEqual(login === "browser" ? ["https://example.invalid/authorize"] : []);
@@ -1795,7 +1350,7 @@ describe("auth OpenAI setup", () => {
     setup.service.service.deviceLogin = (display) =>
       deviceLogin((url, code) => display(url, code.replace("-", "\x1b]52;c;aGk=\x07-")));
     const io = fakeIo({ env: setup.env, outTty });
-    const result = await run(auth, authArgs("openai", { method: "subscription", login: "device", model: "gpt-test" }), io, setup.deps);
+    const result = await connection(addWords("openai", { login: "device", model: "gpt-test" }), io, setup.deps);
     expect(result.code).toBe(0);
     expect(result.out).toStartWith(shown);
   });
@@ -1894,7 +1449,7 @@ describe("auth OpenAI setup", () => {
   // Setup keeps existing default.
   test("setup keeps an existing default", async () => {
     const setup = setupAuth();
-    const options = { method: "api-key", model: "gpt-test" };
+    const options = { method: "api_key", model: "gpt-test" };
     let result = await runSetup(setup, options);
     expect(result.code).toBe(0);
     expect(setup.store.read().default).toBe("openai");
@@ -1910,24 +1465,24 @@ describe("auth OpenAI setup", () => {
     expect(result.code).toBe(0);
     expect(setup.store.read().default).toBe("anthropic");
     expect(setup.store.get("openai")?.model).toBe("gpt-test");
-    expect(result.out).toEndWith("Default connection: anthropic (switch with 'yian auth openai --default')\n");
+    expect(result.out).toEndWith("Default connection: anthropic (switch with `yian connection default openai`)\n");
   });
 
   test("a new key or header value for the same login is said, with how to save another account's", async () => {
     const setup = setupAuth();
     const CHANGED =
       "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
-      "another account's, run 'yian auth openai --remove', then sign in again\n";
+      "another account's, run `yian connection remove openai`, then sign in again\n";
     const save = async (env: Record<string, string>, options: Record<string, OptionValue> = {}) => {
-      const result = await runSetup(setup, { method: "api-key", model: "gpt-test", ...options }, { env });
+      const result = await runSetup(setup, { method: "api_key", model: "gpt-test", ...options }, { env });
       expect(result.code).toBe(0);
       expect(result.output).not.toContain("private-");
       return result.out;
     };
     expect(await save({})).not.toContain("changed");
     expect(await save({}, { model: "gpt-other" })).not.toContain("changed");
-    expect(await save({ OPENAI_API_KEY: "private-b" })).toBe(
-      `Saved OpenAI api-key authentication with model gpt-test\n${CHANGED}Default connection: openai\n`,
+    expect(await save({ OPENAI_API_KEY: "private-b" })).toEndWith(
+      `\nIt replaces the one saved before and keeps its id\n${CHANGED}Default connection: openai\n`,
     );
     // Another header or endpoint makes another login, which no unfinished run uses.
     const header = { header: ["X-G=GW_TOKEN"] };
@@ -1940,7 +1495,7 @@ describe("auth OpenAI setup", () => {
     const setup = setupAuth();
     const result = await runSetup(
       setup,
-      { method: "api-key", model: "gpt-test", organization: "org-1", project: "proj-1", header: ["X-G=GW_TOKEN"] },
+      { method: "api_key", model: "gpt-test", organization: "org-1", project: "proj-1", header: ["X-G=GW_TOKEN"] },
       { env: { GW_TOKEN: "private-gw" } },
     );
     expect(result.code).toBe(0);
@@ -1965,7 +1520,7 @@ describe("auth OpenAI setup", () => {
     const { OPENAI_API_KEY: _, ...env } = setup.env;
     setup.env = env;
     const fake = fakeTerminal(["  typed-key  ", "typed-gw"]);
-    const options = { method: "api-key", model: "gpt-test", header: ["X-G"] };
+    const options = { method: "api_key", model: "gpt-test", header: ["X-G"] };
     const result = await runSetup(setup, options, { deps: { terminal: fake.terminal } });
     expect(result.code).toBe(0);
     expect(fake.asked).toEqual([
@@ -1992,7 +1547,7 @@ describe("auth OpenAI setup", () => {
     const recorded = recordedService(["gateway-model"]);
     const result = await runSetup(
       setup,
-      { method: "api-key", model: "gateway-model", header: ["X-G=GW_TOKEN"] },
+      { method: "api_key", model: "gateway-model", header: ["X-G=GW_TOKEN"] },
       {
         env: { OPENAI_BASE_URL: "https://gateway.example.com/v1/", GW_TOKEN: "private-gw" },
         deps: { openAIAuth: recorded.openAIAuth },
@@ -2013,7 +1568,7 @@ describe("auth OpenAI setup", () => {
     const recorded = recordedService(["gpt-test"]);
     const result = await runSetup(
       setup,
-      { method: "api-key", model: "gpt-test" },
+      { method: "api_key", model: "gpt-test" },
       {
         env: { OPENAI_BASE_URL: "https://user:private-pw@gateway.example.com/v1" },
         deps: { openAIAuth: recorded.openAIAuth },
@@ -2031,7 +1586,7 @@ describe("auth OpenAI setup", () => {
     const recorded = recordedService(["gpt-test"]);
     const result = await runSetup(
       setup,
-      { method: "api-key", model: "gpt-test" },
+      { method: "api_key", model: "gpt-test" },
       { env: { OPENAI_BASE_URL: "" }, deps: { openAIAuth: recorded.openAIAuth } },
     );
     expect(result.code).toBe(0);
@@ -2054,7 +1609,7 @@ describe("auth OpenAI setup", () => {
     const { OPENAI_API_KEY: __, ...env } = setup.env;
     setup.env = env;
     const fake = fakeTerminal(answers);
-    const options = { method: "api-key", model: "gpt-test", header: ["X-G"] };
+    const options = { method: "api_key", model: "gpt-test", header: ["X-G"] };
     const result = await runSetup(setup, options, { deps: { terminal: fake.terminal } });
     expect(result).toMatchObject({ code: 1, err: `${message}\n` });
     expect(setup.service.calls).toEqual([]);
@@ -2063,21 +1618,8 @@ describe("auth OpenAI setup", () => {
 
   test("API-key setup without the key or a terminal names the variable", async () => {
     const setup = setupAuth();
-    const result = await runSetup(setup, { method: "api-key", model: "gpt-test", "api-key-env": "MY_KEY" });
-    expect(result).toMatchObject({ code: 1, err: "Set MY_KEY before API-key setup, or run in an interactive terminal\n" });
-    expect(existsSync(setup.path)).toBe(false);
-  });
-
-  // Subscription chosen at the prompt refuses settings.
-  test("a subscription chosen at the prompt refuses settings", async () => {
-    const setup = setupAuth();
-    const fake = fakeTerminal(["subscription"]);
-    const result = await runSetup(setup, { organization: "org-1" }, { deps: { terminal: fake.terminal } });
-    expect(result).toMatchObject({
-      code: 1,
-      err: "--organization, --project and --header apply to API-key authentication\n",
-    });
-    expect(setup.service.calls).toEqual([]);
+    const result = await runSetup(setup, { method: "api_key", model: "gpt-test" }, { env: { OPENAI_API_KEY: "" } });
+    expect(result).toMatchObject({ code: 1, err: "Set OPENAI_API_KEY before API-key setup, or run in an interactive terminal\n" });
     expect(existsSync(setup.path)).toBe(false);
   });
 
@@ -2089,7 +1631,7 @@ describe("auth OpenAI setup", () => {
     };
     const result = await runSetup(
       setup,
-      { method: "api-key", model: "gpt-test", header: ["X-G=GW_TOKEN"] },
+      { method: "api_key", model: "gpt-test", header: ["X-G=GW_TOKEN"] },
       { env: { GW_TOKEN: "gwvalue7" } },
     );
     expect(result).toMatchObject({ code: 1, err: "rejected [REDACTED] with [REDACTED]\n" });
@@ -2100,7 +1642,7 @@ describe("auth OpenAI setup", () => {
     const setup = setupAuth();
     setup.service.service.apiModels = async () => ["embedding-test", "gpt-realtime-test"];
     const fake = fakeTerminal([]);
-    const result = await runSetup(setup, { method: "api-key" }, { deps: { terminal: fake.terminal } });
+    const result = await runSetup(setup, { method: "api_key" }, { deps: { terminal: fake.terminal } });
     expect(result).toMatchObject({
       code: 1,
       err: "No general text models were returned; use --model with an available text model\n",
@@ -2112,12 +1654,12 @@ describe("auth OpenAI setup", () => {
     const signals = new EventEmitter();
     const fake = fakeTerminal([WAIT]);
     const io = fakeIo({ env: setup.env });
-    const running = auth(authArgs("openai"), io.io, { ...setup.deps, terminal: fake.terminal, signals });
+    const running = connection(addWords("openai"), io, { ...setup.deps, terminal: fake.terminal, signals });
     while (fake.asked.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     signals.emit("SIGINT");
-    expect({ code: await running, out: io.out(), err: io.err() }).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+    expect(await running).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
     expect(fake.closed()).toBe(1);
-    expect(signals.listenerCount("SIGINT")).toBe(0);
+    expect(signals.eventNames()).toEqual([]);
     expect(setup.service.calls).toEqual([]);
     expect(existsSync(setup.path)).toBe(false);
   });
@@ -2492,21 +2034,22 @@ function checks() {
   return { ...setup, deps, fake, chat, answers, answerHeaders };
 }
 
-describe("auth provider setup", () => {
-  /** Run `yian auth provider options` on `c`'s store and environment, `deps` overriding. */
-  async function runAuth(
+describe("connection add: other providers", () => {
+  /** Run `yian connection add provider options` on `c`'s store and environment, `deps` overriding. */
+  async function runAdd(
     c: ReturnType<typeof checks>,
     provider: string,
     options: Record<string, OptionValue> = {},
     deps: AuthDeps = {},
   ) {
     const io = fakeIo({ env: c.env });
-    const result = await run(auth, authArgs(provider, options), io, { ...c.deps, ...deps });
+    const result = await connection(addWords(provider, options), io, { ...c.deps, ...deps });
     return { ...result, output: result.out + result.err };
   }
 
   const MODEL = { kind: "text", label: "Model:", secret: false };
   const ANTHROPIC = "https://api.anthropic.com";
+  const USING = "Using the anthropic key in ANTHROPIC_API_KEY\n";
 
   // Api key provider setup saves key and model.
   test.each(
@@ -2515,14 +2058,17 @@ describe("auth provider setup", () => {
       .sort(),
   )("%s setup saves the key and model", async (provider) => {
     const c = checks();
-    c.env[PROVIDER_API_KEY_ENV[provider]!] = "private-key";
-    const result = await runAuth(c, provider, { model: "m1" });
+    const variable = PROVIDER_API_KEY_ENV[provider]!;
+    const endpoint = defaultEndpoint(provider, "api_key")!;
+    c.env[variable] = "private-key";
+    const result = await runAdd(c, provider, { model: "m1" });
     expect(result).toMatchObject({
       code: 0,
-      out: `Saved ${provider} login (api-key) with model m1\nDefault connection: ${provider}\n`,
+      out:
+        `Using the ${provider} key in ${variable}\n` +
+        `Saved connection ${provider}: ${provider}, api_key, model m1, endpoint ${endpoint}\nDefault connection: ${provider}\n`,
       err: "",
     });
-    const endpoint = defaultEndpoint(provider, "api_key")!;
     const saved = JSON.parse(readFileSync(c.path, "utf8"));
     expect(saved).toEqual({
       version: 2,
@@ -2549,17 +2095,17 @@ describe("auth provider setup", () => {
     const c = checks();
     await seedLogin(c.path, { provider: "openai", key: "private-other", model: "gpt-test" });
     c.env["ANTHROPIC_API_KEY"] = "private-key";
-    const result = await runAuth(c, "anthropic", { model: "m2" });
+    const result = await runAdd(c, "anthropic", { model: "m2" });
     expect(result.code).toBe(0);
     expect(c.store.get("anthropic")?.model).toBe("m2");
     expect(c.store.read().default).toBe("openai");
-    expect(result.out).toContain("Default connection: openai (switch with 'yian auth anthropic --default')\n");
+    expect(result.out).toContain("Default connection: openai (switch with `yian connection default anthropic`)\n");
   });
 
   // Api key env option names the variable.
   test("--api-key-env names the key variable", async () => {
     const c = checks();
-    let result = await runAuth(c, "anthropic", { model: "m1" });
+    let result = await runAdd(c, "anthropic", { model: "m1" });
     expect(result).toMatchObject({
       code: 1,
       err: "Set ANTHROPIC_API_KEY before API-key setup, or run in an interactive terminal\n",
@@ -2568,7 +2114,7 @@ describe("auth provider setup", () => {
     expect(existsSync(c.path)).toBe(false);
 
     c.env["MY_KEY"] = "private-key";
-    result = await runAuth(c, "anthropic", { model: "m1", "api-key-env": "MY_KEY" });
+    result = await runAdd(c, "anthropic", { model: "m1", "api-key-env": "MY_KEY" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([["anthropic", "private-key", ANTHROPIC]]);
   });
@@ -2578,14 +2124,14 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.fake.models = ["claude-x-20250101"];
-    let result = await runAuth(c, "anthropic", { model: "claude-x" });
+    let result = await runAdd(c, "anthropic", { model: "claude-x" });
     expect(result.code).toBe(0);
     expect(c.answers()).toEqual([["anthropic", "claude-x", "private-key", ANTHROPIC]]);
     expect(c.store.get("anthropic")?.model).toBe("claude-x");
 
     const before = readFileSync(c.path);
     c.chat.failure = named("NotFoundError", "model not found");
-    result = await runAuth(c, "anthropic", { model: "claude-y" });
+    result = await runAdd(c, "anthropic", { model: "claude-y" });
     expect(result).toMatchObject({
       code: 1,
       err: "The model didn't answer: NotFoundError: model not found; the previous login is unchanged\n",
@@ -2603,7 +2149,7 @@ describe("auth provider setup", () => {
     c.fake.models = [];
     c.chat.failure = named("NotFoundError", raw);
     const io = fakeIo({ env: c.env, outTty });
-    const result = await run(auth, authArgs("anthropic", { model: "claude-y" }), io, c.deps);
+    const result = await connection(addWords("anthropic", { model: "claude-y" }), io, c.deps);
     expect(result.err).toBe(`The model didn't answer: NotFoundError: ${shown}; the previous login is unchanged\n`);
   });
 
@@ -2616,7 +2162,7 @@ describe("auth provider setup", () => {
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.fake.models = new ModelListError("HTTP 401");
     c.chat.failure = named("AuthenticationError", "invalid key");
-    const result = await runAuth(c, "anthropic", { model: "claude-x" });
+    const result = await runAdd(c, "anthropic", { model: "claude-x" });
     expect(result.code).toBe(1);
     expect(c.answers()).toEqual([["anthropic", "claude-x", "private-key", ANTHROPIC]]);
     expect(readFileSync(c.path)).toEqual(before);
@@ -2632,9 +2178,9 @@ describe("auth provider setup", () => {
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.fake.models = new ModelListError("can't reach host");
     const fake = fakeTerminal(["claude-x"]);
-    const result = await runAuth(c, "anthropic", {}, { terminal: fake.terminal });
+    const result = await runAdd(c, "anthropic", {}, { terminal: fake.terminal });
     expect(result.code).toBe(0);
-    expect(result.out).toStartWith("Couldn't list the anthropic models (can't reach host); type a model name\n");
+    expect(result.out).toStartWith(USING + "Couldn't list the anthropic models (can't reach host); type a model name\n");
     expect(fake.asked).toEqual([MODEL]);
     expect(c.answers()).toEqual([["anthropic", "claude-x", "private-key", ANTHROPIC]]);
     expect(c.store.get("anthropic")?.model).toBe("claude-x");
@@ -2645,16 +2191,16 @@ describe("auth provider setup", () => {
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.fake.models = [];
     const fake = fakeTerminal(["claude-x"]);
-    const result = await runAuth(c, "anthropic", {}, { terminal: fake.terminal });
+    const result = await runAdd(c, "anthropic", {}, { terminal: fake.terminal });
     expect(result.code).toBe(0);
-    expect(result.out).toStartWith("Couldn't list the anthropic models (none were returned); type a model name\n");
+    expect(result.out).toStartWith(USING + "Couldn't list the anthropic models (none were returned); type a model name\n");
   });
 
   test("a listed model is chosen on a terminal, starting at the first", async () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     const fake = fakeTerminal(["m2"]);
-    const result = await runAuth(c, "anthropic", {}, { terminal: fake.terminal });
+    const result = await runAdd(c, "anthropic", {}, { terminal: fake.terminal });
     expect(result.code).toBe(0);
     expect(fake.asked).toEqual([{ kind: "choice", label: "Model:", choices: ["m1", "m2"], initial: "m1" }]);
     expect(c.answers()).toEqual([]);
@@ -2668,7 +2214,7 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.fake.models = [];
-    const result = await runAuth(c, "anthropic", {}, { terminal: fakeTerminal([answer]).terminal });
+    const result = await runAdd(c, "anthropic", {}, { terminal: fakeTerminal([answer]).terminal });
     expect(result).toMatchObject({ code: 1, err: `${CANCELLED}\n` });
     expect(c.answers()).toEqual([]);
     expect(existsSync(c.path)).toBe(false);
@@ -2682,7 +2228,7 @@ describe("auth provider setup", () => {
     const gateway = "https://gateway.example.com";
     c.env[PROVIDER_API_KEY_ENV[provider]!] = "private-key";
     c.env[variable] = gateway;
-    const result = await runAuth(c, provider, { model: "m3" });
+    const result = await runAdd(c, provider, { model: "m3" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([[provider, "private-key", gateway]]);
     expect(c.answers()).toEqual([[provider, "m3", "private-key", gateway]]);
@@ -2702,7 +2248,7 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env[variable] = url;
     c.env[PROVIDER_API_KEY_ENV[provider] ?? "UNUSED"] = "private-key";
-    const result = await runAuth(c, provider, { model: "m1" });
+    const result = await runAdd(c, provider, { model: "m1" });
     expect(result.code).toBe(1);
     expect(result.err).toStartWith(`${variable} `);
     expect(result.err).toContain(problem);
@@ -2716,7 +2262,7 @@ describe("auth provider setup", () => {
     for (const [key, url] of [["private-a", ""], ["private-b", ""], ["private-b", "https://gateway.example.com"]] as const) {
       c.env["ANTHROPIC_API_KEY"] = key;
       c.env["ANTHROPIC_BASE_URL"] = url;
-      expect((await runAuth(c, "anthropic", { model: "m1" })).code).toBe(0);
+      expect((await runAdd(c, "anthropic", { model: "m1" })).code).toBe(0);
       expect(((await savedSecret(c.store, "anthropic")) as ApiKeyCredentials).apiKey).toBe(key);
       ids.push(c.store.get("anthropic")!.id);
     }
@@ -2729,14 +2275,15 @@ describe("auth provider setup", () => {
     const outputs: string[] = [];
     for (const key of ["private-a", "private-a", "private-b"]) {
       c.env["ANTHROPIC_API_KEY"] = key;
-      outputs.push((await runAuth(c, "anthropic", { model: "m1" })).output);
+      outputs.push((await runAdd(c, "anthropic", { model: "m1" })).output);
     }
-    const saved = "Saved anthropic login (api-key) with model m1\n";
+    const saved = `${USING}Saved connection anthropic: anthropic, api_key, model m1, endpoint ${ANTHROPIC}\n`;
+    const replaced = `${saved}It replaces the one saved before and keeps its id\n`;
     const changed =
       "The key or a header value changed, and unfinished runs on this login go on with the new one; if it is " +
-      "another account's, run 'yian auth anthropic --remove', then sign in again\n";
+      "another account's, run `yian connection remove anthropic`, then sign in again\n";
     const shown = "Default connection: anthropic\n";
-    expect(outputs).toEqual([saved + shown, saved + shown, saved + changed + shown]);
+    expect(outputs).toEqual([saved + shown, replaced + shown, replaced + changed + shown]);
   });
 
   test.each<[string, (path: string) => Promise<unknown>, string, string]>([
@@ -2744,7 +2291,7 @@ describe("auth provider setup", () => {
       "another login saved meanwhile stays the default",
       (path) => seedLogin(path, { provider: "openai", key: "private-other", model: "gpt-test" }),
       "openai",
-      "Default connection: openai (switch with 'yian auth anthropic --default')\n",
+      "Default connection: openai (switch with `yian connection default anthropic`)\n",
     ],
     [
       "it becomes the default when the one there was is removed meanwhile",
@@ -2760,7 +2307,7 @@ describe("auth provider setup", () => {
       await change(c.path);
       return ["m1"];
     }) as NonNullable<AuthDeps["listModels"]>;
-    const result = await runAuth(c, "anthropic", { model: "m1" }, { listModels });
+    const result = await runAdd(c, "anthropic", { model: "m1" }, { listModels });
     expect(result.code).toBe(0);
     expect(c.store.read().default).toBe(name);
     expect(result.out).toEndWith(shown);
@@ -2771,7 +2318,7 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["GOOGLE_API_KEY"] = "private-key";
     c.env["GOOGLE_GENAI_USE_VERTEXAI"] = "true";
-    const result = await runAuth(c, "google", { model: "m1" });
+    const result = await runAdd(c, "google", { model: "m1" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([["google", "private-key", defaultEndpoint("google", "api_key")]]);
     expect(c.answers()).toEqual([]);
@@ -2780,13 +2327,13 @@ describe("auth provider setup", () => {
 
   test("Google setup reads GEMINI_API_KEY when GOOGLE_API_KEY is unset", async () => {
     const c = checks();
-    let result = await runAuth(c, "google", { model: "m1" });
+    let result = await runAdd(c, "google", { model: "m1" });
     expect(result).toMatchObject({
       code: 1,
       err: "Set GOOGLE_API_KEY or GEMINI_API_KEY before API-key setup, or run in an interactive terminal\n",
     });
     c.env["GEMINI_API_KEY"] = "private-gemini";
-    result = await runAuth(c, "google", { model: "m1" });
+    result = await runAdd(c, "google", { model: "m1" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([["google", "private-gemini", defaultEndpoint("google", "api_key")]]);
   });
@@ -2796,13 +2343,13 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["OLLAMA_BASE_URL"] = "http://localhost:9999";
     c.fake.models = ["llama3"];
-    const result = await runAuth(c, "ollama", { model: "llama3" });
+    const result = await runAdd(c, "ollama", { model: "llama3" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([["ollama", null, "http://localhost:9999"]]);
     expect(c.answers()).toEqual([]);
     const selected = c.store.get("ollama")!;
     expect([selected.method, selected.model, selected.endpoint]).toEqual(["none", "llama3", "http://localhost:9999"]);
-    expect(result.out).toContain("Saved ollama login (none) with model llama3\n");
+    expect(result.out).toStartWith("Saved connection ollama: ollama, none, model llama3, endpoint http://localhost:9999\n");
   });
 
   test.each([
@@ -2811,7 +2358,7 @@ describe("auth provider setup", () => {
   ])("a keyless %s login may go to a host with an underscore, as container names have", async (provider, variable, url) => {
     const c = checks();
     c.env[variable] = url;
-    expect(await runAuth(c, provider, { model: "m1" })).toMatchObject({ code: 0, err: "" });
+    expect(await runAdd(c, provider, { model: "m1" })).toMatchObject({ code: 0, err: "" });
     expect(c.fake.listings).toEqual([[provider, null, url]]);
     expect(c.store.get(provider)?.endpoint).toBe(url);
   });
@@ -2819,41 +2366,32 @@ describe("auth provider setup", () => {
   // Vllm key is optional.
   test("vllm's key is optional", async () => {
     const c = checks();
-    let result = await runAuth(c, "vllm", { model: "m1" });
+    let result = await runAdd(c, "vllm", { model: "m1" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([["vllm", null, "http://localhost:8000/v1"]]);
     expect(c.store.get("vllm")?.method).toBe("none");
 
     c.env["VLLM_API_KEY"] = "private-key";
     c.env["VLLM_BASE_URL"] = "https://vllm.example.com/v1";
-    result = await runAuth(c, "vllm", { model: "m1" });
+    result = await runAdd(c, "vllm", { model: "m1" });
     expect(result.code).toBe(0);
     expect(c.fake.listings.at(-1)).toEqual(["vllm", "private-key", "https://vllm.example.com/v1"]);
     expect(c.store.get("vllm")?.method).toBe("api_key");
     expect(result.output).not.toContain("private-");
   });
 
-  // Vllm named key variable is required.
-  test("a vllm key variable named by --api-key-env is required", async () => {
-    const c = checks();
-    const result = await runAuth(c, "vllm", { model: "m1", "api-key-env": "MY_KEY" });
-    expect(result).toMatchObject({ code: 1, err: "Set MY_KEY before API-key setup, or run in an interactive terminal\n" });
-    expect(c.fake.listings).toEqual([]);
-    expect(existsSync(c.path)).toBe(false);
-  });
-
   // Hidden prompt reads the key.
   test("a hidden prompt reads the key", async () => {
     const c = checks();
     let fake = fakeTerminal(["private-key"]);
-    let result = await runAuth(c, "anthropic", { model: "m1" }, { terminal: fake.terminal });
+    let result = await runAdd(c, "anthropic", { model: "m1" }, { terminal: fake.terminal });
     expect(result.code).toBe(0);
     expect(fake.asked).toEqual([{ kind: "text", label: "anthropic API key:", secret: true }]);
     expect(c.fake.listings).toEqual([["anthropic", "private-key", ANTHROPIC]]);
     expect(c.store.get("anthropic")?.method).toBe("api_key");
 
     fake = fakeTerminal([null]);
-    result = await runAuth(c, "anthropic", { model: "m2" }, { terminal: fake.terminal });
+    result = await runAdd(c, "anthropic", { model: "m2" }, { terminal: fake.terminal });
     expect(result).toMatchObject({ code: 1, err: `${CANCELLED}\n` });
     expect(c.store.get("anthropic")?.model).toBe("m1");
   });
@@ -2862,13 +2400,13 @@ describe("auth provider setup", () => {
   test("an empty hidden-prompt answer means no vllm key", async () => {
     const c = checks();
     let fake = fakeTerminal([""]);
-    let result = await runAuth(c, "vllm", { model: "m1" }, { terminal: fake.terminal });
+    let result = await runAdd(c, "vllm", { model: "m1" }, { terminal: fake.terminal });
     expect(result.code).toBe(0);
     expect(fake.asked).toEqual([{ kind: "text", label: "vllm API key (leave empty for none):", secret: true }]);
     expect(c.store.get("vllm")?.method).toBe("none");
 
     fake = fakeTerminal([""]);
-    result = await runAuth(c, "vllm", { model: "m2", "api-key-env": "MY_KEY" }, { terminal: fake.terminal });
+    result = await runAdd(c, "vllm", { model: "m2", method: "api_key" }, { terminal: fake.terminal });
     expect(result).toMatchObject({ code: 1, err: "Authentication cancelled; no API key was supplied\n" });
     expect(fake.asked).toEqual([{ kind: "text", label: "vllm API key:", secret: true }]);
     expect(c.store.get("vllm")?.model).toBe("m1");
@@ -2879,7 +2417,7 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     for (const provider of ["anthropic", "ollama"]) {
-      const result = await runAuth(c, provider);
+      const result = await runAdd(c, provider);
       expect(result).toMatchObject({
         code: 1,
         err: "Authentication needs --model when no interactive terminal is available\n",
@@ -2895,7 +2433,7 @@ describe("auth provider setup", () => {
     c.env["AZURE_OPENAI_API_KEY"] = "private-key";
     c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
     const endpoint = "https://r.openai.azure.com/";
-    let result = await runAuth(c, "azure", { endpoint, model: "dep" });
+    let result = await runAdd(c, "azure", { endpoint, model: "dep" });
     expect(result.code).toBe(0);
     expect(c.fake.listings).toEqual([]);
     expect(c.answers()).toEqual([["azure", "dep", "private-key", endpoint]]);
@@ -2904,13 +2442,13 @@ describe("auth provider setup", () => {
     expect(result.output).not.toContain("private-");
 
     const before = readFileSync(c.path);
-    result = await runAuth(c, "azure", { model: "dep" });
+    result = await runAdd(c, "azure", { model: "dep" });
     expect(result).toMatchObject({ code: 1, err: "Authentication needs --endpoint when no interactive terminal is available\n" });
-    result = await runAuth(c, "azure", { endpoint });
+    result = await runAdd(c, "azure", { endpoint });
     expect(result).toMatchObject({ code: 1, err: "Authentication needs --model when no interactive terminal is available\n" });
-    result = await runAuth(c, "azure", { endpoint: "http://r.example.com", model: "dep" });
+    result = await runAdd(c, "azure", { endpoint: "http://r.example.com", model: "dep" });
     expect(result.code).toBe(1);
-    expect(result.err).toStartWith("Invalid Azure endpoint: ");
+    expect(result.err).toStartWith("--endpoint must use https");
     expect(c.answers()).toHaveLength(1);
     expect(c.fake.listings).toEqual([]);
     expect(readFileSync(c.path)).toEqual(before);
@@ -2922,7 +2460,7 @@ describe("auth provider setup", () => {
     c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
     const endpoint = "https://r.openai.azure.com/";
     const fake = fakeTerminal([` ${endpoint} `, "dep"]);
-    const result = await runAuth(c, "azure", {}, { terminal: fake.terminal });
+    const result = await runAdd(c, "azure", {}, { terminal: fake.terminal });
     expect(result.code).toBe(0);
     expect(fake.asked).toEqual([
       { kind: "text", label: "Azure OpenAI endpoint (https://<resource>.openai.azure.com/):", secret: false },
@@ -2938,7 +2476,7 @@ describe("auth provider setup", () => {
     c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
     const endpoint = "https://r.openai.azure.com/";
     const azure = recorder(azureServing("responses"));
-    const result = await runAuth(c, "azure", { endpoint, model: "dep" }, { chatModel: realChatModel(azure.send) });
+    const result = await runAdd(c, "azure", { endpoint, model: "dep" }, { chatModel: realChatModel(azure.send) });
     expect(result.err).toBe("");
     expect(result.code).toBe(0);
     expect(azure.requests.map((sent) => new URL(sent.url).pathname)).toEqual([
@@ -2947,8 +2485,10 @@ describe("auth provider setup", () => {
     ]);
     expect(azure.requests[1]!.body["model"]).toBe("dep");
     expect(result.out).toBe(
-      "Deployment dep answered through the Responses API, not Chat Completions; set api: responses in the " +
-        "llm_config of runs that use it\nSaved azure login (api-key) with model dep\nDefault connection: azure\n",
+      "Using the azure key in AZURE_OPENAI_API_KEY\n" +
+        "Deployment dep answered through the Responses API, not Chat Completions; set api: responses in the " +
+        `llm_config of runs that use it\nSaved connection azure: azure, api_key, model dep, endpoint ${endpoint}\n` +
+        "Default connection: azure\n",
     );
     expect(c.store.get("azure")!.model).toBe("dep");
   });
@@ -2959,9 +2499,9 @@ describe("auth provider setup", () => {
     c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
     const azure = recorder(azureServing("chat"));
     const chatModel = realChatModel(azure.send);
-    const result = await runAuth(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" }, { chatModel });
-    const out = "Saved azure login (api-key) with model dep\nDefault connection: azure\n";
-    expect(result).toMatchObject({ code: 0, out });
+    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" }, { chatModel });
+    expect(result.code).toBe(0);
+    expect(result.out).not.toContain("Responses");
     const paths = azure.requests.map((sent) => new URL(sent.url).pathname);
     expect(paths).toEqual(["/openai/deployments/dep/chat/completions"]);
   });
@@ -2972,7 +2512,7 @@ describe("auth provider setup", () => {
     c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
     const azure = recorder(azureServing("neither"));
     const chatModel = realChatModel(azure.send);
-    const result = await runAuth(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" }, { chatModel });
+    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" }, { chatModel });
     expect(result.code).toBe(1);
     expect(result.err).toBe(
       "The model didn't answer: ProviderError: azure returned HTTP 400 (bad_request): The chatCompletion operation " +
@@ -2992,7 +2532,7 @@ describe("auth provider setup", () => {
     c.env["OPENAI_API_VERSION"] = "2025-03-01-preview";
     const azure = recorder(() => refusal(status, "refused"));
     const chatModel = realChatModel(azure.send);
-    const result = await runAuth(c, "azure", { endpoint: "https://r.openai.azure.com/", model }, { chatModel });
+    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", model }, { chatModel });
     expect(result.code).toBe(1);
     expect(azure.requests).toHaveLength(1);
   });
@@ -3000,7 +2540,7 @@ describe("auth provider setup", () => {
   // Azure setup requires the api version.
   test("azure setup requires the API version", async () => {
     const c = checks();
-    const result = await runAuth(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" });
+    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" });
     expect(result).toMatchObject({ code: 1, err: "Azure needs OPENAI_API_VERSION set to its API version (runs read it too)\n" });
     expect(result.output).not.toContain("AZURE_OPENAI_API_KEY");
     expect(c.answers()).toEqual([]);
@@ -3013,7 +2553,7 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.env["GW_TOKEN"] = "private-gw";
-    const result = await runAuth(c, "anthropic", { header: ["X-G=GW_TOKEN"], model: "m" });
+    const result = await runAdd(c, "anthropic", { header: ["X-G=GW_TOKEN"], model: "m" });
     expect(result.code).toBe(0);
     expect(c.fake.listingHeaders).toEqual([{ "X-G": "private-gw" }]);
     expect(c.answerHeaders()).toEqual([{ "X-G": "private-gw" }]);
@@ -3029,8 +2569,8 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     c.env["GW_TOKEN"] = "private-gw";
-    expect((await runAuth(c, "anthropic", { header: ["X-G=GW_TOKEN"], model: "m1" })).code).toBe(0);
-    expect((await runAuth(c, "anthropic", { model: "m1" })).code).toBe(0);
+    expect((await runAdd(c, "anthropic", { header: ["X-G=GW_TOKEN"], model: "m1" })).code).toBe(0);
+    expect((await runAdd(c, "anthropic", { model: "m1" })).code).toBe(0);
     expect(c.store.get("anthropic")!.headerNames).toEqual([]);
     expect(((await savedSecret(c.store, "anthropic")) as ApiKeyCredentials).headers).toEqual([]);
     expect(c.fake.listingHeaders.at(-1)).toEqual({});
@@ -3041,7 +2581,7 @@ describe("auth provider setup", () => {
     const c = checks();
     c.env["ANTHROPIC_API_KEY"] = "private-key";
     let fake = fakeTerminal(["private-gw"]);
-    let result = await runAuth(c, "anthropic", { header: ["X-G"], model: "m1" }, { terminal: fake.terminal });
+    let result = await runAdd(c, "anthropic", { header: ["X-G"], model: "m1" }, { terminal: fake.terminal });
     expect(result.code).toBe(0);
     expect(fake.asked).toEqual([{ kind: "text", label: "X-G header value:", secret: true }]);
     expect(c.fake.listingHeaders).toEqual([{ "X-G": "private-gw" }]);
@@ -3049,7 +2589,7 @@ describe("auth provider setup", () => {
     expect(result.output).not.toContain("private-");
 
     fake = fakeTerminal(["private bad "]);
-    result = await runAuth(c, "anthropic", { header: ["X-G"], model: "m2" }, { terminal: fake.terminal });
+    result = await runAdd(c, "anthropic", { header: ["X-G"], model: "m2" }, { terminal: fake.terminal });
     expect(result.code).toBe(1);
     expect(result.err).toStartWith("Invalid --header: the value must be ");
     expect(result.output).not.toContain("private");
@@ -3060,7 +2600,7 @@ describe("auth provider setup", () => {
   test("headers need a vllm key", async () => {
     const c = checks();
     c.env["GW_TOKEN"] = "private-gw";
-    let result = await runAuth(c, "vllm", { header: ["X-G=GW_TOKEN"], model: "m1" });
+    let result = await runAdd(c, "vllm", { header: ["X-G=GW_TOKEN"], model: "m1" });
     expect(result).toMatchObject({
       code: 1,
       err: "Set VLLM_API_KEY before API-key setup, or run in an interactive terminal\n",
@@ -3070,7 +2610,7 @@ describe("auth provider setup", () => {
 
     c.env["VLLM_API_KEY"] = "private-key";
     c.env["VLLM_BASE_URL"] = "https://vllm.example.com/v1";
-    result = await runAuth(c, "vllm", { header: ["X-G=GW_TOKEN"], model: "m1" });
+    result = await runAdd(c, "vllm", { header: ["X-G=GW_TOKEN"], model: "m1" });
     expect(result.code).toBe(0);
     expect(c.store.get("vllm")?.headerNames).toEqual(["X-G"]);
   });
@@ -3078,11 +2618,11 @@ describe("auth provider setup", () => {
   test("the key itself in the endpoint or a header's name is refused, and never shown", async () => {
     const c = checks();
     Object.assign(c.env, { ANTHROPIC_API_KEY: "sk-pasted-key", GW_TOKEN: "g" });
-    const header = await runAuth(c, "anthropic", { header: ["sk-pasted-key=GW_TOKEN"], model: "m1" });
-    expect(header).toMatchObject({ code: 1, out: "", err: expect.stringMatching(/^A --header contains the API key/) });
+    const header = await runAdd(c, "anthropic", { header: ["sk-pasted-key=GW_TOKEN"], model: "m1" });
+    expect(header).toMatchObject({ code: 1, out: USING, err: expect.stringMatching(/^A --header contains the API key/) });
     c.env["ANTHROPIC_BASE_URL"] = "https://gw.example/sk-pasted-key";
-    const endpoint = await runAuth(c, "anthropic", { model: "m1" });
-    expect(endpoint).toMatchObject({ code: 1, out: "", err: expect.stringMatching(/^The endpoint contains the API key/) });
+    const endpoint = await runAdd(c, "anthropic", { model: "m1" });
+    expect(endpoint).toMatchObject({ code: 1, out: USING, err: expect.stringMatching(/^The endpoint contains the API key/) });
     expect(header.output + endpoint.output).not.toContain("sk-pasted-key");
     expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
   });
@@ -3090,10 +2630,10 @@ describe("auth provider setup", () => {
   test.each(["organization", "project"])("the key itself as --%s is refused, and never shown", async (option) => {
     const c = checks();
     c.env["OPENAI_API_KEY"] = "sk-proj-pasted";
-    const result = await runAuth(c, "openai", { method: "api-key", [option]: "sk-proj-pasted", model: "m1" });
+    const result = await runAdd(c, "openai", { method: "api_key", [option]: "sk-proj-pasted", model: "m1" });
     expect(result).toMatchObject({
       code: 1,
-      out: "",
+      out: "Using the openai key in OPENAI_API_KEY\n",
       err: `--${option} contains the API key, which run logs would show; give the id\n`,
     });
     expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
@@ -3102,9 +2642,9 @@ describe("auth provider setup", () => {
   test("a key too short for a secret may be part of the endpoint or a header's name", async () => {
     const c = checks();
     Object.assign(c.env, { VLLM_API_KEY: "local", VLLM_BASE_URL: "http://localhost:8000/v1", GW_TOKEN: "g" });
-    expect(await runAuth(c, "vllm", { header: ["X-Local-local=GW_TOKEN"], model: "m1" })).toMatchObject({ code: 0 });
+    expect(await runAdd(c, "vllm", { header: ["X-Local-local=GW_TOKEN"], model: "m1" })).toMatchObject({ code: 0 });
     Object.assign(c.env, { VLLM_API_KEY: "localhos" });
-    const eight = await runAuth(c, "vllm", { header: [], model: "m1" });
+    const eight = await runAdd(c, "vllm", { header: [], model: "m1" });
     expect(eight).toMatchObject({ code: 1, err: expect.stringMatching(/^The endpoint contains the API key/) });
   });
 
@@ -3115,7 +2655,7 @@ describe("auth provider setup", () => {
     c.env["GW_TOKEN"] = "gwvalue7";
     c.fake.models = new ModelListError("rejected gwvalue7");
     const fake = fakeTerminal(["claude-x"]);
-    const result = await runAuth(c, "anthropic", { header: ["X-G=GW_TOKEN"] }, { terminal: fake.terminal });
+    const result = await runAdd(c, "anthropic", { header: ["X-G=GW_TOKEN"] }, { terminal: fake.terminal });
     expect(result.code).toBe(0);
     expect(result.out).toContain("(rejected [REDACTED])");
     expect(result.output).not.toContain("gwvalue7");
@@ -3127,10 +2667,10 @@ describe("auth provider setup", () => {
     c.chat.hang = true;
     const signals = new EventEmitter();
     const io = fakeIo({ env: c.env });
-    const running = auth(authArgs("anthropic", { model: "claude-x" }), io.io, { ...c.deps, signals });
+    const running = connection(addWords("anthropic", { model: "claude-x" }), io, { ...c.deps, signals });
     while (c.chat.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     signals.emit("SIGINT");
-    expect({ code: await running, out: io.out(), err: io.err() }).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+    expect(await running).toEqual({ code: 1, out: USING, err: `${CANCELLED}\n` });
     expect(signals.listenerCount("SIGINT")).toBe(0);
     expect(existsSync(c.path)).toBe(false);
   });
@@ -3142,10 +2682,10 @@ describe("auth provider setup", () => {
     const signals = new EventEmitter();
     const fake = fakeTerminal([]);
     const io = fakeIo({ env: c.env });
-    const running = auth(authArgs("anthropic"), io.io, { ...c.deps, terminal: fake.terminal, signals });
+    const running = connection(addWords("anthropic"), io, { ...c.deps, terminal: fake.terminal, signals });
     while (c.fake.listings.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     signals.emit("SIGINT");
-    expect({ code: await running, out: io.out(), err: io.err() }).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+    expect(await running).toEqual({ code: 1, out: USING, err: `${CANCELLED}\n` });
     expect(c.fake.listingSignals[0]?.aborted).toBe(true);
     expect(fake.asked).toEqual([]);
     expect(c.answers()).toEqual([]);
@@ -3154,6 +2694,9 @@ describe("auth provider setup", () => {
 });
 
 describe("a login checked before it is saved", () => {
+  const USING = "Using the anthropic key in ANTHROPIC_API_KEY\n";
+  const SAVED = `${USING}Saved connection anthropic: anthropic, api_key, model unlisted, endpoint https://api.anthropic.com\n`;
+
   /** `checks` with a key, a `TMPDIR` that isn't there, and a signal source. */
   function staged() {
     const setup = checks();
@@ -3161,7 +2704,7 @@ describe("a login checked before it is saved", () => {
     Object.assign(setup.env, { TMPDIR: join(tmp, "missing"), ANTHROPIC_API_KEY: "private-key" });
     /** Sign in to anthropic with a model it doesn't list, so the model must answer. */
     const signIn = (io = fakeIo({ env: setup.env })) =>
-      run(auth, authArgs("anthropic", { model: "unlisted" }), io, { ...setup.deps, signals });
+      connection(addWords("anthropic", { model: "unlisted" }), io, { ...setup.deps, signals });
     return { ...setup, signals, signIn };
   }
 
@@ -3196,7 +2739,7 @@ describe("a login checked before it is saved", () => {
     setup.chat.failure = named("ProviderError", "refused");
     expect(await setup.signIn()).toEqual({
       code: 1,
-      out: "",
+      out: USING,
       err: "The model didn't answer: ProviderError: refused; the previous login is unchanged\n",
     });
     expect(readFileSync(setup.path)).toEqual(before);
@@ -3212,7 +2755,7 @@ describe("a login checked before it is saved", () => {
     while (setup.chat.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     expect(loginFolders(setup.path)).toHaveLength(1);
     setup.signals.emit(name);
-    expect(await running).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+    expect(await running).toEqual({ code: 1, out: USING, err: `${CANCELLED}\n` });
     expect(readFileSync(setup.path)).toEqual(before);
     expect(loginFolders(setup.path)).toEqual([]);
     expect(setup.signals.eventNames()).toEqual([]);
@@ -3291,7 +2834,7 @@ describe("a login checked before it is saved", () => {
       spyOn(fs, "rmSync").mockImplementation((path) => void written.push(...readdirSync(path as string))),
     ];
     try {
-      expect(await setup.signIn()).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
+      expect(await setup.signIn()).toEqual({ code: 1, out: USING, err: `${CANCELLED}\n` });
       expect(spies.map((spy) => spy.mock.calls.length)).toEqual([1, 1]);
     } finally {
       for (const spy of spies) spy.mockRestore();
@@ -3308,7 +2851,7 @@ describe("a login checked before it is saved", () => {
       if (args[1] === setup.path) setup.signals.emit("SIGINT");
     });
     try {
-      const out = "Saved anthropic login (api-key) with model unlisted\nDefault connection: anthropic\n";
+      const out = `${SAVED}Default connection: anthropic\n`;
       expect(await setup.signIn()).toEqual({ code: 0, out, err: "" });
     } finally {
       spy.mockRestore();
@@ -3321,13 +2864,13 @@ describe("a login checked before it is saved", () => {
     const spy = spyOn(fs, "mkdtempSync").mockImplementation(() => {
       throw Object.assign(new Error("ENOSPC: no space left on device, mkdtemp"), { code: "ENOSPC" });
     });
-    const device = { method: "subscription", login: "device" };
+    const device = ["add", "openai", "--login", "device"];
     const err = "Could not access private credential storage\n";
     try {
       expect(await setup.signIn()).toEqual({ code: 1, out: "", err });
       const io = fakeIo({ env: setup.env });
-      expect(await run(auth, authArgs("openai", device), io, setup.deps)).toEqual({ code: 1, out: "", err });
-      const lines = await run(auth, authArgs("openai", { ...device, json: true }), fakeIo({ env: setup.env }), setup.deps);
+      expect(await connection(device, io, setup.deps)).toEqual({ code: 1, out: "", err });
+      const lines = await connection([...device, "--json"], fakeIo({ env: setup.env }), setup.deps);
       expect(lines.code).toBe(1);
       expect(JSON.parse(lines.out)).toMatchObject({ event: "error", error: { message: err.trimEnd() } });
     } finally {
@@ -3370,9 +2913,6 @@ describe("a login checked before it is saved", () => {
       () => connection(["remove", "--all"], io()),
       // With no store there.
       () => connection(["remove", "--all"], io()),
-      () => run(auth, authArgs(undefined, { remove: true, "auth-file": setup.path }), io()),
-      () => setup.signIn(),
-      () => run(auth, authArgs(undefined, { remove: true, "auth-file": setup.path }), io()),
     ];
     for (const command of commands) {
       mine();
@@ -3381,17 +2921,13 @@ describe("a login checked before it is saved", () => {
     }
   });
 
-  test.each(["connection remove --all", "auth --remove"])("%s of another store leaves a sign-in in progress to save", async (command) => {
+  test("remove --all of another store leaves a sign-in in progress to save", async () => {
     const setup = staged();
     const other = join(dirname(setup.path), "other.json");
     await new ConnectionStore(other).add("work", { provider: "xai", credentials: new ApiKeyCredentials("k"), model: "m" });
     mkdirSync(loginFolder(other, "aB3xY9"), { mode: 0o700 });
     setup.chat.build = async () => {
-      const io = fakeIo({ env: setup.env });
-      const { code } =
-        command === "auth --remove"
-          ? await run(auth, authArgs(undefined, { remove: true, "auth-file": other }), io)
-          : await connection(["remove", "--all", "--auth-file", other], io);
+      const { code } = await connection(["remove", "--all", "--auth-file", other], fakeIo({ env: setup.env }));
       expect([code, existsSync(other), loginFolders(other), loginFolders(setup.path).length]).toEqual([0, false, [], 1]);
     };
     expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
@@ -3408,7 +2944,7 @@ describe("a login checked before it is saved", () => {
     };
     expect(await setup.signIn()).toEqual({
       code: 1,
-      out: "",
+      out: USING,
       err: "Another command deleted this login while it was checked, so it isn't saved; sign in again\n",
     });
     expect([existsSync(setup.path), loginFolders(setup.path)]).toEqual([false, []]);
@@ -3464,7 +3000,7 @@ describe("a login checked before it is saved", () => {
     setup.chat.build = async () => {
       await setup.store.add("anthropic", { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "gpt" });
     };
-    expect(await setup.signIn()).toEqual({ code: 1, out: "", err: TAKEN });
+    expect(await setup.signIn()).toEqual({ code: 1, out: USING, err: TAKEN });
     expect(setup.store.get("anthropic")?.provider).toBe("openai");
     expect(loginFolders(setup.path)).toEqual([]);
   });
@@ -3473,12 +3009,12 @@ describe("a login checked before it is saved", () => {
     const setup = staged();
     const claude = { provider: "anthropic", credentials: new ApiKeyCredentials("k"), model: "claude-test" };
     await setup.store.add("work", claude);
-    const saved = "Saved anthropic login (api-key) with model unlisted\nRuns on anthropic use its default connection 'work', not 'anthropic'; ";
-    expect((await setup.signIn()).out).toBe(`${saved}switch with 'yian auth anthropic --default'\n`);
+    const uses = "Runs on anthropic use its default connection 'work', not 'anthropic'; ";
+    expect((await setup.signIn()).out).toBe(`${SAVED}${uses}switch with \`yian connection default anthropic\`\n`);
     // The default is another provider's, which the switch must not change.
     await setup.store.add("gpt", { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "gpt" }, { makeDefault: true });
     expect((await setup.signIn()).out).toBe(
-      `${saved}switch with \`yian connection default anthropic --provider-only\`\n`,
+      `${SAVED}It replaces the one saved before and keeps its id\n${uses}switch with \`yian connection default anthropic --provider-only\`\n`,
     );
   });
 });
@@ -3648,7 +3184,7 @@ describe("connection add", () => {
     ["a bad name", [PASTED], NAMES],
     ["an unknown provider", ["work", "--provider", PASTED], `--provider is one of: ${PROVIDERS}`],
     ["an unknown method", ["openai", "--method", PASTED], "--method is one of: api_key, subscription, none"],
-    ["auth's spelling of a method", ["openai", "--method", "api-key"], "--method is one of: api_key, subscription, none"],
+    ["a hyphen in a method", ["openai", "--method", "api-key"], "--method is one of: api_key, subscription, none"],
     ["a method the provider lacks", ["anthropic", "--method", "subscription"], "anthropic has no subscription login; it takes api_key"],
     ["no method for openai", ["openai", "--method", "none"], "openai has no none login; it takes api_key or subscription"],
     ["a key for ollama", ["ollama", "--api-key-env", "SET"], "ollama has no api_key login; it takes none"],
@@ -4094,8 +3630,6 @@ test("a command cleans an --auth-file path it repeats on a terminal, and leaves 
       expect([argv[0], code, out.includes(path), /[\x1b\u202e]/.test(out)]).toEqual([argv[0], 0, !outTty, !outTty]);
       expect(out).toContain(join(tmp, "auth"));
     }
-    const { out } = await run(auth, authArgs(undefined, { remove: true, "auth-file": path }), fakeIo({ outTty }));
-    expect([out.includes(path), /[\x1b\u202e]/.test(out)]).toEqual([!outTty, !outTty]);
   }
 });
 
@@ -4168,6 +3702,31 @@ describe("connection list", () => {
     const { code, out } = await connection(["list", "--auth-file", path], fakeIo());
     expect([code, out]).toEqual([0, `No connection is saved; add one with \`yian connection add NAME --auth-file ${path}\`\nFrom the environment:\n${KEYLESS}`]);
     expect(existsSync(join(tmp, "none"))).toBe(false);
+  });
+
+  test("names each variable that overrides the saved choice", async () => {
+    const { env, call } = await threeConnections({ YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-x" });
+    expect((await call("list")).out).toContain(
+      "\nYIAN_DEFAULT_PROVIDER and YIAN_DEFAULT_MODEL are set in the environment and override the saved choice\n",
+    );
+    delete env["YIAN_DEFAULT_MODEL"];
+    expect((await call("list")).out).toContain(
+      "\nYIAN_DEFAULT_PROVIDER is set in the environment and overrides the saved choice\n",
+    );
+  });
+
+  test("shows a connection of a provider this yian doesn't know, which can be renamed and removed", async () => {
+    const { path, call } = await threeConnections();
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    const endpoint = "https://legacy.example";
+    saved.connections["legacy-x"] = { ...saved.connections.claude, id: `c_${"9".repeat(32)}`, provider: "legacy", endpoint };
+    writeFileSync(path, JSON.stringify(saved));
+    const line = "legacy, api_key, model claude-a, endpoint https://legacy.example, headers X-Team\n";
+    expect((await call("list")).out).toContain(`  legacy-x: ${line}`);
+    expect((await call("rename", "legacy-x", "old")).code).toBe(0);
+    expect((await call("list")).out).toContain(`  old: ${line}`);
+    expect((await call("remove", "old")).out).toStartWith("Removed connection old\n");
+    expect((await call("list")).out).not.toContain("legacy");
   });
 
   test("with no default it says how to choose one, and a store it can't read fails", async () => {
@@ -4312,7 +3871,7 @@ describe("connection remove", () => {
   });
 
   test("--all says when it removed what unfinished sign-ins left, with a file or none", async () => {
-    const { path, env, call } = await threeConnections();
+    const { path, call } = await threeConnections();
     const killed = (...suffixes: string[]) => {
       for (const suffix of suffixes) mkdirSync(loginFolder(path, suffix), { mode: 0o700 });
     };
@@ -4327,10 +3886,15 @@ describe("connection remove", () => {
     );
     killed("aB3xY9");
     expect(JSON.parse((await call("remove", "--all", "--json")).out)).toMatchObject({ removed: null, unfinished_sign_ins: 1 });
-    killed("aB3xY9");
-    const removed = await run(auth, authArgs(undefined, { remove: true, "auth-file": path }), fakeIo({ env }));
-    expect(removed).toEqual({ code: 0, out: `There was no file ${path} to remove\n${one}`, err: "" });
     expect(loginFolders(path)).toEqual([]);
+  });
+
+  test("--all says when the store's default embedding model went too", async () => {
+    const { path, store, call } = await threeConnections();
+    await store.setDefaultEmbedding("openai/text-embedding-3-small");
+    expect((await call("remove", "--all")).out).toBe(
+      `Removed the saved connections in ${path}, and its default embedding model openai/text-embedding-3-small\n`,
+    );
   });
 
   test("--all removes the file --auth-file names, and says that runs go to the environment's keys", async () => {
@@ -4518,20 +4082,6 @@ describe("connection rename", () => {
     const result = await call("rename", "work", "old", PASTED);
     expect(result).toMatchObject({ code: 2, out: "" });
     expect(result.err).not.toContain(PASTED);
-  });
-
-  test("a stop while another command holds the store changes nothing", async () => {
-    const { path, env } = await threeConnections();
-    const before = readFileSync(path, "utf8");
-    const lock = lockFile(`${path}.lock`, { private: true });
-    const signals = new EventEmitter();
-    const renaming = connection(["rename", "me", "home"], fakeIo({ env }), { signals });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    signals.emit("SIGTERM");
-    expect(await renaming).toEqual({ code: 1, out: "", err: "Cancelled; nothing was changed\n" });
-    lock.release();
-    expect(readFileSync(path, "utf8")).toBe(before);
-    expect(signals.eventNames()).toEqual([]);
   });
 
   test("a token refreshed while its connection is renamed is saved under the new name", async () => {
@@ -4768,6 +4318,86 @@ describe("connection check", () => {
     expect(await error("work", "--model", "")).toBe("--model needs a model name");
     expect((await c.call(["work", PASTED])).err).not.toContain(PASTED);
     expect([c.fake.listings, c.chat.built, c.service.calls]).toEqual([[], [], []]);
+  });
+});
+
+describe("a store yian connection can't change or read", () => {
+  test.each(
+    ["remove me", "remove me --json", "remove --all", "remove --all --json", "default work", "rename me home"],
+  )("a stop while another command holds it ends `%s`, and changes nothing", async (words) => {
+    const argv = words.split(" ");
+    const { path, env } = await threeConnections();
+    const before = readFileSync(path, "utf8");
+    const lock = lockFile(`${path}.lock`, { private: true });
+    try {
+      for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+        const signals = new EventEmitter();
+        const editing = connection(argv, fakeIo({ env }), { signals });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        signals.emit(name);
+        const stopped = argv.includes("--json") ? { code: 130, err: "" } : { code: 1, err: "Cancelled; nothing was changed\n" };
+        expect(await editing).toEqual({ out: "", ...stopped });
+        expect(signals.eventNames()).toEqual([]);
+      }
+    } finally {
+      lock.release();
+    }
+    expect(readFileSync(path, "utf8")).toBe(before);
+  });
+
+  const COMMANDS_ON_ME: string[][] = [
+    ["list"],
+    ["add", "anthropic", "--model", "m1"],
+    ["add", "openai", "--login", "device"],
+    ["check", "me"],
+    ["default", "me"],
+    ["rename", "me", "home"],
+    ["remove", "me"],
+  ];
+
+  test("a folder others can read is named, with the chmod that fixes it", async () => {
+    const c = adding({ ANTHROPIC_API_KEY: "private-key" });
+    const folder = dirname(c.path);
+    chmodSync(folder, 0o755);
+    const err = `Credential storage folder ${folder} must be private to its owner; fix it with: chmod 700 ${folder}\n`;
+    for (const argv of [...COMMANDS_ON_ME, ["remove", "--all"]]) {
+      expect([argv, await connection(argv, fakeIo({ env: c.env }), c.deps)]).toEqual([argv, { code: 1, out: "", err }]);
+    }
+    chmodSync(folder, 0o700);
+    expect((await connection(["list"], fakeIo({ env: c.env }))).code).toBe(0);
+  });
+
+  test.each([
+    ["a damaged store", '{"version": 2, "conne', "is malformed; restore it, or remove it with"],
+    [
+      "a version 1 store",
+      JSON.stringify({
+        version: 1,
+        default_provider: "anthropic",
+        providers: {
+          anthropic: { method: "api_key", model: "m", credential_id: "abcd", credentials: { api_key: "private-v1" } },
+        },
+      }),
+      "holds version 1 logins, which this yian can't read; remove it with",
+    ],
+  ])("%s is refused and left as it is, naming the commands that start again", async (_, text, problem) => {
+    const c = adding({ ANTHROPIC_API_KEY: "private-key" });
+    writeFileSync(c.path, text, { mode: 0o600 });
+    const [remove, add] = [`remove --all --auth-file ${c.path}`, `add NAME --auth-file ${c.path}`];
+    const message = `Credential storage at ${c.path} ${problem} \`yian connection ${remove}\` and sign in again with \`yian connection ${add}\``;
+    for (const argv of COMMANDS_ON_ME) {
+      const result = await connection(argv, fakeIo({ env: c.env }), c.deps);
+      expect([argv, result]).toEqual([argv, { code: 1, out: "", err: `${message}\n` }]);
+    }
+    const listed = await run(models, modelsArgs({ connection: "me" }), fakeIo({ env: c.env }), c.deps);
+    expect(listed).toEqual({ code: 1, out: "", err: `Couldn't list the connection's models: ${message}\n` });
+    expect(readFileSync(c.path, "utf8")).toBe(text);
+    expect([c.service.calls, c.fake.listings]).toEqual([[], []]);
+    // As printed.
+    expect((await connection(remove.split(" "), fakeIo({ env: c.env }), c.deps)).code).toBe(0);
+    c.fake.models = ["m1"];
+    const again = [...add.replace("NAME", "anthropic").split(" "), "--model", "m1"];
+    expect((await connection(again, fakeIo({ env: c.env }), c.deps)).code).toBe(0);
   });
 });
 

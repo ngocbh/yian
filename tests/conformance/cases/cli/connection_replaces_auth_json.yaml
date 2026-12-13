@@ -1,0 +1,8 @@
+# The one usage error with a document: a host that still runs the old command reads where to go.
+kind: cli
+args: [auth, openai, --method, subscription, --login, device, --json]
+expect:
+  exit: 2
+  json:
+    format: yian.cli.v1
+    error: {code: connection.failed, message: "`yian auth` was replaced by `yian connection add`"}

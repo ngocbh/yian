@@ -1,5 +1,5 @@
 kind: cli
-args: [auth, openai, --method, subscription, --login, device, --auth-file, auth.json, --json, --model, gpt-b]
+args: [connection, add, openai, --login, device, --auth-file, auth.json, --json, --model, gpt-x]
 http:
   - request: {method: POST, url: "https://auth.openai.com/api/accounts/deviceauth/usercode",
               json: {client_id: app_EMoamEEZ73f0CkXaXp7hrann}}
@@ -34,12 +34,12 @@ http:
           - {slug: gpt-hidden, visibility: hide, priority: 0}
           - {slug: gpt-a, visibility: list, priority: 1}
 expect:
-  exit: 0
+  exit: 1
   json_lines:
     - format: yian.cli.v1
       event: code
       user_code: ABCD-1234
       verification_uri: "https://auth.openai.com/codex/device"
     - {format: yian.cli.v1, event: waiting}
-    - {format: yian.cli.v1, event: done, models: [gpt-a, gpt-b], model: gpt-b}
-  exists: {auth.json: true}
+    - {format: yian.cli.v1, event: error, error: {code: connection.failed}}
+  exists: {auth.json: false}

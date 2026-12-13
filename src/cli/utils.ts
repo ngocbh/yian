@@ -216,8 +216,8 @@ export function abortOnSignal(
 const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 /**
- * Abort `controller` with a `HostStop` naming the signal on the first of `names` (SIGINT, SIGTERM
- * and SIGHUP unless given) that `target` emits, and return a disposer that removes the listeners.
+ * Abort `controller` with a `HostStop` naming the signal on the first SIGINT, SIGTERM or SIGHUP that
+ * `target` emits, and return a disposer that removes the listeners.
  *
  * The first signal then removes every listener, so a second one gets the default action and ends the
  * process. An already aborted controller keeps its reason.
@@ -225,9 +225,8 @@ const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 export function stopOnSignals(
   controller: AbortController,
   target: Pick<NodeJS.EventEmitter, "on" | "off"> = process,
-  names: readonly NodeJS.Signals[] = STOP_SIGNALS,
 ): () => void {
-  const listeners = names.map((signal) => {
+  const listeners = STOP_SIGNALS.map((signal) => {
     const listener = () => {
       // Aborted first, so what must not outlive a stop is undone before a second signal can end the process.
       controller.abort(new HostStop(signal));

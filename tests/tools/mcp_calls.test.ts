@@ -97,8 +97,8 @@ describe("calls to the fake server", () => {
 
   test("media blocks become one line markers", async () => {
     const size = Buffer.from(PNG_BASE64, "base64").length;
-    expect(await tools().invoke("picture", {})).toBe(`[image image/png, ${size} B]\n\ncaption`);
-    expect(await tools().invoke("resource", {})).toBe("note body\n\n[resource file:///a.png image/png]");
+    expect(await tools().invoke("picture", {})).toBe(`[image "image/png", ${size} B]\n\ncaption`);
+    expect(await tools().invoke("resource", {})).toBe('note body\n\n[resource "file:///a.png" "image/png"]');
   });
 
   test("bad arguments fail before the server is called", async () => {
@@ -194,8 +194,8 @@ for (const mode of ["auto", "legacy"] as const) {
 
     test("media blocks become one line markers", async () => {
       const size = Buffer.from(PNG_BASE64, "base64").length;
-      expect(await tools().invoke("picture", {})).toBe(`[image image/png, ${size} B]\n\ncaption`);
-      expect(await tools().invoke("resource", {})).toBe("note body\n\n[resource file:///a.png image/png]");
+      expect(await tools().invoke("picture", {})).toBe(`[image "image/png", ${size} B]\n\ncaption`);
+      expect(await tools().invoke("resource", {})).toBe('note body\n\n[resource "file:///a.png" "image/png"]');
     }, SLOW);
 
     test("concurrent calls run at once", async () => {
@@ -343,12 +343,12 @@ describe("resultValue", () => {
     expect(resultValue(result)).toBe(
       [
         "one",
-        "[audio audio/wav, 1023 B]",
-        "[image image/png, 2.0 KB]",
-        "[resource file:///b.bin application/octet-stream, 1.5 MB]",
-        "[resource file:///c.bin, 10 B]",
+        '[audio "audio/wav", 1023 B]',
+        '[image "image/png", 2.0 KB]',
+        '[resource "file:///b.bin" "application/octet-stream", 1.5 MB]',
+        '[resource "file:///c.bin", 10 B]',
         "two",
-        "[resource file:///d]",
+        '[resource "file:///d"]',
       ].join("\n\n"),
     );
   });
@@ -363,6 +363,7 @@ describe("resultValue", () => {
     const cut = "Hi \ud83d";
     expect(resultValue({ content: [{ type: "text", text: cut }] })).toBe("Hi \ufffd");
     expect(resultValue({ content: [{ type: "resource", resource: { uri: "text://t", text: cut } }] })).toBe("Hi \ufffd");
+    expect(resultValue({ content: [{ type: "resource_link", uri: cut }] })).toBe('[resource "Hi \ufffd"]');
     expect(resultValue({ content: [], structuredContent: { k: cut } })).toEqual({ k: cut });
   });
 
@@ -382,14 +383,14 @@ describe("resultValue", () => {
   test("sizes decode base64 leniently, and round to one decimal half to even", () => {
     const sizeOf = (data: string) => resultValue({ content: [{ type: "image", data, mimeType: "m" }] });
     // Characters outside the alphabet are skipped, and decoding stops where padding ends a quad.
-    expect(sizeOf("aGk=\n")).toBe("[image m, 2 B]");
-    expect(sizeOf("aGk=aGk=")).toBe("[image m, 2 B]");
+    expect(sizeOf("aGk=\n")).toBe('[image "m", 2 B]');
+    expect(sizeOf("aGk=aGk=")).toBe('[image "m", 2 B]');
     // Malformed input is estimated from its length.
-    expect(sizeOf("aGk")).toBe("[image m, 2 B]");
-    expect(sizeOf("aGkhaGkha")).toBe("[image m, 6 B]");
+    expect(sizeOf("aGk")).toBe('[image "m", 2 B]');
+    expect(sizeOf("aGkhaGkha")).toBe('[image "m", 6 B]');
     // 1280 bytes are 1.25 KB, which rounds half to even.
-    expect(sizeOf(b64(1280))).toBe("[image m, 1.2 KB]");
-    expect(sizeOf(b64(1331))).toBe("[image m, 1.3 KB]");
+    expect(sizeOf(b64(1280))).toBe('[image "m", 1.2 KB]');
+    expect(sizeOf(b64(1331))).toBe('[image "m", 1.3 KB]');
   });
 });
 

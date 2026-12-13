@@ -192,8 +192,8 @@ export function escapeAuthorTags(text: string): string {
 }
 
 /**
- * Return `value` escaped for an XML attribute: `&`, `<`, `>`, `"` and line breaks, U+0085, U+2028 and
- * U+2029 included.
+ * Return `value` escaped for an XML attribute: `&`, `<`, `>`, `"` and every line break, U+0085, U+2028
+ * and U+2029 included.
  */
 function attr(value: string): string {
   return value
@@ -201,7 +201,7 @@ function attr(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
-    .replace(/[\n\r\u0085\u2028\u2029]/g, (c) => `&#${c.charCodeAt(0)};`);
+    .replace(/[\n\v\f\r\u0085\u2028\u2029]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 /** Return the wrapper's opening tag naming `author`. */

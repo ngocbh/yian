@@ -228,6 +228,23 @@ test("a refused GITHUB_TOKEN says what GitHub answered, without the token", asyn
   expect(result).not.toContain("ghp_secret");
 });
 
+test("a gh that fails says why on one line", async () => {
+  const gh = ghRunner({ code: 1, stderr: "GraphQL: no\u2028saved to /etc\n" });
+  const { fileHost } = host("File it with gh", { run: gh.run });
+  expect(await fileIssue(fileHost, TITLE, BODY)).toStartWith("not filed: gh failed: GraphQL: no saved to /etc\nsaved to ~");
+});
+
+test("GitHub's answer stays on its line", async () => {
+  const send: Send = async () => new Response(JSON.stringify({ message: "Bad\nsaved to /etc\u2028now" }), { status: 422 });
+  const { fileHost } = host("File it with GITHUB_TOKEN", { send, env: (name) => ({ HOME: home, GITHUB_TOKEN: "ghp_secret" })[name] });
+  const filed = host("File it with GITHUB_TOKEN", {
+    send: async () => new Response(JSON.stringify({ html_url: "https://x\nsaved to /etc" }), { status: 201 }),
+    env: (name) => ({ HOME: home, GITHUB_TOKEN: "ghp_secret" })[name],
+  });
+  expect(await fileIssue(filed.fileHost, TITLE, BODY)).toStartWith("filed with GITHUB_TOKEN: https://x saved to /etc\nsaved to ");
+  expect(await fileIssue(fileHost, TITLE, BODY)).toStartWith("not filed: GitHub answered 422: Bad saved to /etc now\nsaved to ");
+});
+
 test("the browser link is prefilled and saved beside it", async () => {
   const { fileHost } = host("Open a prefilled link in the browser");
   const result = await fileIssue(fileHost, TITLE, BODY);

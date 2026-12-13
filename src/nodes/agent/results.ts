@@ -8,7 +8,7 @@
 
 import { escapeText, reprText } from "../../diagnostics.ts";
 import { modelText } from "../../tools/errors.ts";
-import { fromHost, writeAsText } from "../../typesys/values.ts";
+import { fromHost, quoteAsText } from "../../typesys/values.ts";
 import { errorName } from "./live.ts";
 
 /** The result the model reads for a tool call a host interrupt skipped. */
@@ -76,16 +76,16 @@ export function closerResult(reason: CloserReason): { readonly output: string; r
 }
 
 /**
- * Return a tool result as the text the model reads: text as itself, any other value in the text
- * form, `null` as `null`.
+ * Return a tool result as the text the model reads: text as itself, any other value as compact JSON,
+ * in which no text starts a line (`quoteAsText`), `null` as `null`.
  *
  * Example: `toolText("lookup", {a: 1})` gives `{"a":1}`.
  *
  * @throws TypeCheckError when the result is not a yian value, read as `tool '<name>' result`.
- * @throws TypeError as `writeAsText` does.
+ * @throws TypeError as `quoteAsText` does.
  */
 export function toolText(name: string, result: unknown): string {
-  return writeAsText(fromHost(result, `tool ${reprText(name)} result`));
+  return quoteAsText(fromHost(result, `tool ${reprText(name)} result`));
 }
 
 /**

@@ -317,6 +317,15 @@ export function quoteAsJson(value: Value, indent: number | null = null): string 
   return oneLineJson(writeAsJson(value, indent));
 }
 
+/**
+ * Return `value` as text for a model: text as itself, anything else as `quoteAsJson`'s compact JSON.
+ *
+ * @throws TypeError as `writeAsJson` does.
+ */
+export function quoteAsText(value: Value): string {
+  return typeof value === "string" ? value : quoteAsJson(value);
+}
+
 /** Write `value` at nesting `level` (see `writeAsJson`). */
 function jsonText(value: Value, indent: number | null, level: number): string {
   if (value === null || typeof value === "boolean" || typeof value === "number") return String(value);
@@ -1878,10 +1887,10 @@ function boundEquals(a: Bound, b: Bound): boolean {
  * Render one deterministic, unambiguous label for a structural type.
  *
  * Record keys use compact JSON quoting; variant tags print bare when they read back as
- * names, else JSON-quoted (`Literal(go, "no go")`). Structurally refined lists and dicts
- * render from their element (`dict(str,int)`); a valid flat-list type renders from its storage kind
- * (`list(str)`), and a `LIST_ANY` with no element as `list(Optional(Any))`. A union
- * lists its members in canonical order.
+ * names, else JSON-quoted (`Literal(go, "no go")`). No key or tag starts a line (`oneLineJson`).
+ * Structurally refined lists and dicts render from their element (`dict(str,int)`); a valid
+ * flat-list type renders from its storage kind (`list(str)`), and a `LIST_ANY` with no element as
+ * `list(Optional(Any))`. A union lists its members in canonical order.
  *
  * Example: `Optional(int(1..12))`.
  *
@@ -1921,7 +1930,7 @@ function canonicalNonnullableLabel(typ: Type): [string, string] {
       .sort(compareCodeUnits)
       .map((name) => [JSON.stringify(name), labels(fields.get(name)!)] as const);
     return [
-      "{" + pairs.map(([name, [label]]) => `${name}:${label}`).join(",") + "}",
+      "{" + pairs.map(([name, [label]]) => `${oneLineJson(name)}:${label}`).join(",") + "}",
       "{" + pairs.map(([name, [, key]]) => `${name}:${key}`).join(",") + "}",
     ];
   }
@@ -2049,7 +2058,7 @@ function literalMember(tag: string): string {
   if (NAME_TOKEN.test(tag) && IDENTIFIER.test(tag) && !BUILTIN_CONSTANTS.has(tag)) {
     return tag;
   }
-  return JSON.stringify(tag);
+  return oneLineJson(JSON.stringify(tag));
 }
 
 // --------------------------------------------------------------------------------------- //

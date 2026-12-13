@@ -1598,7 +1598,7 @@ function standardResult(
 /**
  * @internal Return the message for a validator's issues: `head` (for example `tool 'x' arguments
  * failed its validator`), then each issue as `<path>: <message>`, or `<message>` when it has no
- * path, joined by `"; "`.
+ * path, the message on one line, joined by `"; "`.
  */
 export function validatorFailure(head: string, issues: ReadonlyArray<StandardIssue>): string {
   const shown = issues.map((issue) => {
@@ -1609,7 +1609,8 @@ export function validatorFailure(head: string, issues: ReadonlyArray<StandardIss
       const key = typeof segment === "object" && segment !== null ? segment.key : segment;
       return typeof key === "symbol" ? String(key) : key;
     });
-    return path.length > 0 ? `${renderValuePath(path)}: ${issue.message}` : issue.message;
+    const message = onOneLine(String(issue.message));
+    return path.length > 0 ? `${renderValuePath(path)}: ${message}` : message;
   });
   return shown.length > 0 ? `${head}: ${shown.join("; ")}` : head;
 }

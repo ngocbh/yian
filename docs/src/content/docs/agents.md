@@ -741,10 +741,10 @@ background**:
   across the run (`build 1`, `build 2`), skipping a number whose label reads as another call's
   (`build 2` beside `Build 1`) or as one of the host's [`signers`](/embedding/#runflow-options),
   such as a child run's. A kept label in use, or one that reads as another call's (`Build 1`
-  beside `build 1`) or a signer's, and a label that reads as one of the host's people or a stem it
-  keeps for other tools, is signed `<tool> <k>` instead, with a warning. So is the call of a hook that throws,
-  answers past `YIAN_BACKGROUND_YIELD_GRACE_SECONDS` (2 s) or gives anything but `{label?,
-  text?}`. Nothing fails.
+  beside `build 1`) or a signer's, and a label that holds a backtick or a line break, or reads as one
+  of the host's people or a stem it keeps for other tools, is signed `<tool> <k>` instead, with a
+  warning. So is the call of a hook that throws, answers past
+  `YIAN_BACKGROUND_YIELD_GRACE_SECONDS` (2 s) or gives anything but `{label?, text?}`. Nothing fails.
 - A call that ends while its hook is asked ends in its window after all: its value is its result,
   and what it throws fails the node, as in the foreground. Without a hook the same throw comes
   after the move, and the end note says the call `failed`.

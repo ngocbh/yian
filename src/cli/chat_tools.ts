@@ -119,7 +119,7 @@ export function resolveRoot(root: string): string {
     return realpathSync(root);
   } catch (error) {
     if (!isSystemError(error)) throw error;
-    throw new ReportedToolError(`the chat's folder ${root} can't be used: ${osReason(error)}`);
+    throw new ReportedToolError(`the chat's folder ${shownPath(root)} can't be used: ${osReason(error)}`);
   }
 }
 
@@ -188,7 +188,7 @@ function isFlowFile(path: string): boolean {
 }
 
 /** Return `path`, found on disk, as a line the model reads shows it: quoted when `confine` would refuse its characters. */
-const shownPath = (path: string): string => (CONTROL.test(path) ? reprText(path) : path);
+export const shownPath = (path: string): string => (CONTROL.test(path) ? reprText(path) : path);
 
 /**
  * @internal The flow files under `dir`, relative to `root` and sorted, skipping `node_modules`

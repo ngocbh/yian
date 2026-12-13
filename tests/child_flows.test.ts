@@ -112,7 +112,7 @@ afterEach(async () => {
 });
 
 /** The options a test gives its `ChildFlows`. */
-type Given = Partial<ChildFlowsSettings & { connections: Connections; models: ModelAccess }>;
+type Given = Partial<ChildFlowsSettings & { connections: Connections; allowConnections: readonly string[] | null; models: ModelAccess }>;
 
 /**
  * `ChildFlows` over the temporary root, its logs under `<root>/runs`, on a held clock: its preflight
@@ -128,7 +128,7 @@ function childRuns(options: Given = {}): ChildFlows {
     skillsFor: () => null,
     preflight: () => {},
     memories: { bind: () => ({}), drift: (drift) => `drift ${drift.input}`, scrub: (error) => error },
-    ...(options.models === undefined ? { connections: false } : {}),
+    ...(options.models === undefined ? { connections: false, allowConnections: null } : {}),
     ...options,
   } as ChildFlowsOptions);
   return runs;
@@ -245,6 +245,7 @@ test(
       },
       onConsole: ({ text }) => void calls.push(`console ${text}`),
       connections: false,
+      allowConnections: null,
     });
     runs = children;
     await chat(children).start(await flow(CHATTY), {}, { project: "p" });
@@ -360,7 +361,36 @@ test("a child given connections isn't started with a memory that embeds on the e
   );
 });
 
-test("the driver needs connections or models, and refuses both", () => {
+test(
+  "a child is held to the list its driver was given, and can't widen it",
+  async () => {
+    const own = join(root, "auth.json");
+    await seedLogin(own, { provider: "openai", key: "sk-own", model: "gpt-5.5" });
+    await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
+    const asks = (connection: string) =>
+      flow(
+        `id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: "return '${connection}'"}\n` +
+          '  a: {kind: agent, prompt: hi, llm_config: {connection: "${pick.output}"}}\noutput: ${a.output}\n',
+      );
+    const requests = await besideDecoys({}, (env) =>
+      withFetch(responsesText("ok"), async (sent) => {
+        const allowConnections = ["openai"];
+        const children = childRuns({ env, connections: own, allowConnections });
+        allowConnections.push("anthropic");
+        const owner = chat(children);
+        expect(await settled(children, (await owner.start(await asks("openai"), {})).id)).toMatchObject({ output: "ok" });
+        const held = await owner.start(await asks("anthropic"), {});
+        expect((await settled(children, held.id)).status).not.toBe("succeeded");
+        expect(inspectRun(held.log).stop).toMatchObject({ connection: "anthropic", code: "provider.connection_missing" });
+        return sent;
+      }),
+    );
+    expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer sk-own"]);
+  },
+  TIMEOUT,
+);
+
+test("the driver needs connections and what it may use of them, or models, and refuses both", () => {
   const options = {
     codeRoot: root,
     logDir: join(root, "runs"),
@@ -376,23 +406,35 @@ test("the driver needs connections or models, and refuses both", () => {
     "pass new ConnectionStore(null, { env }) for the environment's store";
   // @ts-expect-error: the type asks for one of them too.
   expect(() => new ChildFlows(options)).toThrow(new TypeError(needed));
+  const all = { allowConnections: null };
   for (const none of [null, undefined]) {
     const connections = none as unknown as false;
-    expect(() => new ChildFlows({ ...options, connections })).toThrow(new TypeError(needed));
+    expect(() => new ChildFlows({ ...options, ...all, connections })).toThrow(new TypeError(needed));
     // @ts-expect-error: no model access is neither.
     expect(() => new ChildFlows({ ...options, models: none })).toThrow(new TypeError(needed));
   }
-  expect(() => new ChildFlows({ ...options, connections: "" })).toThrow("connections must be a store's path");
+  expect(() => new ChildFlows({ ...options, ...all, connections: "" })).toThrow("connections must be a store's path");
+  // @ts-expect-error: the type asks for the list too.
+  expect(() => new ChildFlows({ ...options, connections: false })).toThrow(
+    new TypeError("ChildFlows needs `allowConnections` beside `connections`: the list its parent's run got, or null for all"),
+  );
+  const allowConnections = undefined as unknown as null;
+  expect(() => new ChildFlows({ ...options, connections: false, allowConnections })).toThrow("allowConnections must be a list");
   const models = serving(new ScriptedModel([]));
   // @ts-expect-error: one of them, not both.
-  expect(() => new ChildFlows({ ...options, connections: false, models })).toThrow(
+  expect(() => new ChildFlows({ ...options, ...all, connections: false, models })).toThrow(
     "models and connections can't be given together",
   );
   for (const none of [null, undefined]) {
     const connections = none as undefined;
     expect(() => new ChildFlows({ ...options, models, connections })).toThrow("connections must be a store's path");
   }
-  for (const given of [{ models }, { connections: false }, { connections: join(root, "auth.json") }] as const) {
+  // @ts-expect-error: a model access has its own list.
+  expect(() => new ChildFlows({ ...options, models, allowConnections: ["work"] })).toThrow(
+    "models and allowConnections can't be given together",
+  );
+  const own = join(root, "auth.json");
+  for (const given of [{ models }, { connections: false, ...all }, { connections: own, allowConnections: ["work"] }] as const) {
     expect(new ChildFlows({ ...options, ...given })).toBeInstanceOf(ChildFlows);
   }
 });

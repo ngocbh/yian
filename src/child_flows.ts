@@ -76,7 +76,7 @@ import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.
 import type { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
-import { givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
+import { givenAllow, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
 import { checkInputNames } from "./nodes/binding.ts";
@@ -309,8 +309,9 @@ export interface MemoryHooks {
 export type ChildFlowsOptions = ChildFlowsSettings & ChildFlowsModels;
 
 /**
- * The connections the children's models use: one of the two, never both. Leave the other out:
- * `connections: undefined` is refused, and doesn't compile under `exactOptionalPropertyTypes`.
+ * The connections the children's models use: `connections` with `allowConnections`, or `models`, never both.
+ * Leave the other out: `connections: undefined` is refused, and doesn't compile under
+ * `exactOptionalPropertyTypes`.
  */
 export type ChildFlowsModels =
   | {
@@ -321,12 +322,19 @@ export type ChildFlowsModels =
        * `env` names, pass `new ConnectionStore(null, { env })`.
        */
       connections: Connections;
+      /**
+       * The names of the only ones of them every child may use, as `runFlow`'s; `null` for all. There is no
+       * default, as this driver can't see what its parent's run got: a flow held to a list could else have a
+       * child that isn't.
+       */
+      allowConnections: readonly string[] | null;
       models?: never;
     }
   | {
-      /** For tests: the model builder AGENT nodes use, which has its own connections. */
+      /** For tests: the model builder AGENT nodes use, which has its own connections and allow-list. */
       models: ModelAccess;
       connections?: never;
+      allowConnections?: null;
     };
 
 /** What a `ChildFlows` needs beside its connections. */
@@ -1147,6 +1155,8 @@ export class ChildFlows {
   readonly #options: ChildFlowsOptions;
   /** `ChildFlowsOptions.connections`, a path resolved once; `undefined` with `models`. */
   readonly #connections: ConnectionStore | false | undefined;
+  /** `ChildFlowsOptions.allowConnections`, a copy taken once. */
+  readonly #allow: readonly string[] | null;
   /** The provider and model layer the children started from now on get. */
   #llmConfig: Readonly<Record<string, string>> = {};
   readonly #children = new Map<string, Child>();
@@ -1172,9 +1182,10 @@ export class ChildFlows {
   readonly #halting = new AbortController();
 
   /**
-   * @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does, or
-   *   both `models` and `connections` are given.
-   * @throws {TypeError} When neither is given, or `options.connections` is a value `runFlow` refuses.
+   * @throws {RangeError} When `options.llmConfig` holds a credential field, as `setLlmConfig` does,
+   *   `models` is given with `connections` or a list of `allowConnections`, or `runFlow` refuses a name of it.
+   * @throws {TypeError} When neither is given, or `connections` without `allowConnections`, or either is a
+   *   value `runFlow` refuses.
    */
   constructor(options: ChildFlowsOptions) {
     if ((options.connections ?? options.models ?? null) === null) {
@@ -1185,6 +1196,12 @@ export class ChildFlows {
     }
     this.#options = options;
     this.#connections = givenConnections(options, options.env);
+    if (this.#connections !== undefined && !("allowConnections" in options)) {
+      throw new YianTypeError(
+        "ChildFlows needs `allowConnections` beside `connections`: the list its parent's run got, or null for all",
+      );
+    }
+    this.#allow = givenAllow(options);
     this.setLlmConfig(options.llmConfig);
   }
 
@@ -2036,6 +2053,7 @@ export class ChildFlows {
       env,
       scheduler,
       ...connectionsOption(this.#connections),
+      allowConnections: this.#allow,
       models,
       beforeToolCall,
       background,

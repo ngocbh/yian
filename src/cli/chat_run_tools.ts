@@ -23,7 +23,6 @@ import {
   ChildFlows,
   childFlows,
   type ChildFlowStart,
-  type ChildFlowsModels,
   type ChildFlowsSettings,
   type ChildFlowTarget,
   type ChildStatus,
@@ -37,8 +36,8 @@ import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
 import type { ConnectionStore } from "../llm_clients/auth/index.ts";
-import { connectionsOption, defaultEmbedding } from "../llm_clients/connection.ts";
-import { defaultEmbed, givenConnections } from "../llm_clients/factory.ts";
+import { type Connections, connectionsOption, defaultEmbedding } from "../llm_clients/connection.ts";
+import { defaultEmbed, givenConnections, type ModelAccess } from "../llm_clients/factory.ts";
 import { splitReference } from "../nodes/code/worker.ts";
 import { isSystemError } from "../platform.ts";
 import { type ConsoleHook, skillGrants, staticNodes } from "../run.ts";
@@ -123,7 +122,10 @@ export interface ChatRunToolsOptions {
 }
 
 /** What the chat's child runs need from the chat (`ChatRuns`). */
-export type ChatRunsOptions = ChatRunsSettings & ChildFlowsModels;
+export type ChatRunsOptions = ChatRunsSettings & ChatRunsModels;
+
+/** The connections the chat's child runs use, all of which it may ask for (`ChildFlowsModels`). */
+type ChatRunsModels = { connections: Connections; models?: never } | { models: ModelAccess; connections?: never };
 
 /** What the chat's child runs need beside their connections. */
 interface ChatRunsSettings extends Omit<ChildFlowsSettings, "codeRoot" | "memories" | "preflight" | "onConsole" | "tools"> {
@@ -175,6 +177,7 @@ export class ChatRuns extends ChildFlows {
     const store = givenConnections(options, env);
     super({
       ...options,
+      allowConnections: null,
       codeRoot: root,
       preflight: (flow, llmConfig, inputs, signal) =>
         ensureProviderKeys(flow, llmConfig, inputs, {

@@ -285,6 +285,8 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
   one you rename, or [rebind](#rebind-a-connection) an agent to, must be on the list you pass next.
 - Give it to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was made
   without one.
+- [`ChildFlows`](#child-flows) requires the list beside `connections`, for every child: it can't see the one
+  its owner's run got. Pass `null` for all.
 - `[]` allows none. `undefined` is a `TypeError`, so a host whose lookup of its list finds nothing doesn't
   allow all.
 
@@ -1061,7 +1063,7 @@ import { ChildFlows, childFlows } from "@ngocbh/yian/run";
 
 const driver = new ChildFlows({
   codeRoot, logDir, env, scheduler, llmConfig: {}, skillsFor: () => null,
-  connections,                               // the ones the owner's run got
+  connections, allowConnections: null,       // what the owner's run got
   preflight: (flow, llmConfig, inputs, signal) => {},   // throws to refuse a start
   memories: { bind: () => ({}), drift: (d) => `${d.input} changed`, scrub: (error) => error },
 });

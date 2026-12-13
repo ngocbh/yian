@@ -334,6 +334,11 @@ and decides when to call it. On OpenAI's Responses API, a tool whose schema has
 strict mode can't take it. A flow's `object`, `Any` and dict inputs give these shapes. Any other
 tool goes with `strict` unset.
 
+OpenAI's and Azure's APIs refuse a request when a tool's schema has no `properties` at its root, or
+has an array without `items`. yian sends them, and OpenRouter for an OpenAI model, such a schema with
+`properties: {}` and `items: {}` added, which rule no argument out. The run log keeps the schema as
+the tool gives it.
+
 ```yaml check=fragment
 researcher:
   kind: agent

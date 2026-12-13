@@ -19,6 +19,7 @@
 import { YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject, JsonValue } from "../../typesys/json.ts";
 import { encodeBody, mergeRequestBody, withAuthorWrapper } from "../body.ts";
+import { asksFullToolSchemas } from "../capabilities.ts";
 import { ProviderError } from "../errors.ts";
 import {
   type Event,
@@ -32,7 +33,7 @@ import {
 } from "../events.ts";
 import type { SseProtocol } from "../executor.ts";
 import type { SSEEvent } from "../framing.ts";
-import { hasOpenSchema } from "../json_schema.ts";
+import { hasOpenSchema, openAIToolSchema } from "../json_schema.ts";
 import {
   checkJsonValue,
   copyJson,
@@ -137,6 +138,8 @@ export class OpenAIResponses implements SseProtocol {
   // the missing one. OpenRouter's and Azure's published schemas ask for an id, and nobody has tried
   // them, nor the other vendors, without it.
   readonly #idsOptional: boolean;
+  // Whether a tool's schema goes with the empty keywords OpenAI asks for (`openAIToolSchema`).
+  readonly #fillToolSchemas: boolean;
   readonly #key: ReplayKey;
   readonly #onReplayDegraded: OnReplayDegraded | null;
 
@@ -148,6 +151,7 @@ export class OpenAIResponses implements SseProtocol {
     this.subscription = options.subscription ?? false;
     this.#stateless = this.subscription || this.#block?.["store"] === false;
     this.#idsOptional = this.provider === "openai" || this.provider === "vllm";
+    this.#fillToolSchemas = asksFullToolSchemas(this.provider, this.model);
     this.#key = { protocol: PROTOCOL, provider: this.provider, model: this.model, account: this.account };
     this.#onReplayDegraded = options.onReplayDegraded ?? null;
   }
@@ -175,7 +179,7 @@ export class OpenAIResponses implements SseProtocol {
   buildBody(request: Request): JsonObject {
     const [items, instructions] = this.#input(request.messages);
     const body: JsonObject = { model: this.model, input: items, stream: true };
-    if (request.tools.length > 0) body["tools"] = request.tools.map(tool);
+    if (request.tools.length > 0) body["tools"] = request.tools.map((spec) => tool(spec, this.#fillToolSchemas));
     const choice = request.toolChoice;
     if (choice instanceof NamedTool) body["tool_choice"] = { type: "function", name: choice.name };
     else if (choice !== null) body["tool_choice"] = choice;
@@ -910,19 +914,20 @@ function instructionText(message: Message, subscription: boolean): string {
 }
 
 /**
- * Render a tool as a Responses function tool, with `strict` when set. An unset `strict` is sent as
- * `false` for an open schema (`hasOpenSchema`): Responses would otherwise try strict mode, which
- * can't hold one.
+ * Render a tool as a Responses function tool, its schema filled or as given, with `strict` when set.
+ * An unset `strict` is sent as `false` when the schema sent is open (`hasOpenSchema`): Responses would
+ * otherwise try strict mode, which can't hold one.
  */
-function tool(spec: ToolSpec): JsonObject {
+function tool(spec: ToolSpec, fill: boolean): JsonObject {
+  // Copied so changing a body cannot change the spec it came from.
+  const parameters = fill ? openAIToolSchema(spec.parameters) : copyJson(spec.parameters);
   const rendered: JsonObject = {
     type: "function",
     name: spec.name,
     description: spec.description,
-    // Copied so changing a body cannot change the spec it came from.
-    parameters: copyJson(spec.parameters),
+    parameters,
   };
-  const strict = spec.strict ?? (hasOpenSchema(spec.parameters) ? false : null);
+  const strict = spec.strict ?? (hasOpenSchema(parameters) ? false : null);
   if (strict !== null) rendered["strict"] = strict;
   return rendered;
 }

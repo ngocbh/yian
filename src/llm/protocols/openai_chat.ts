@@ -25,7 +25,7 @@
 import { YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject, JsonValue } from "../../typesys/json.ts";
 import { encodeBody, mergeRequestBody, withAuthorWrapper } from "../body.ts";
-import { modelProfile } from "../capabilities.ts";
+import { asksFullToolSchemas, modelProfile } from "../capabilities.ts";
 import { type ErrorKind, ProviderError } from "../errors.ts";
 import {
   type Event,
@@ -39,6 +39,7 @@ import {
 } from "../events.ts";
 import type { SseProtocol } from "../executor.ts";
 import type { SSEEvent } from "../framing.ts";
+import { openAIToolSchema } from "../json_schema.ts";
 import {
   copyJson,
   isPlainObject,
@@ -144,6 +145,8 @@ export interface ChatOptions {
   readonly sendParallelToolCalls: boolean;
   /** Send user messages in a row as one (`joinUserMessages`). */
   readonly joinUserMessages: boolean;
+  /** Send a tool's schema with the empty keywords OpenAI asks for (`openAIToolSchema`). */
+  readonly fillToolSchemas: boolean;
 }
 
 /**
@@ -152,7 +155,8 @@ export interface ChatOptions {
  * Only DeepSeek echoes reasoning, for any model. MiniMax's reasoning models get
  * `reasoning_split`. A named tool choice is sent unless the model's profile (`modelProfile`),
  * read by model name only, refuses it; Azure always sends it. Azure sends `parallel_tool_calls` only for a
- * deployment named `gpt-4o`. Only vLLM gets user messages in a row as one.
+ * deployment named `gpt-4o`. Only vLLM gets user messages in a row as one. A route that
+ * asks for it (`asksFullToolSchemas`) gets a tool's schema filled.
  *
  * @param provider The route's provider name.
  * @param model The model name (the deployment name on Azure).
@@ -170,6 +174,7 @@ export function chatOptions(provider: string, model: string): ChatOptions {
     // Joining them elsewhere could make a cache that counts whole messages miss the first one, and
     // no other provider is known to refuse two in a row.
     joinUserMessages: provider === "vllm",
+    fillToolSchemas: asksFullToolSchemas(provider, model),
   });
 }
 
@@ -247,7 +252,7 @@ export class OpenAIChat implements SseProtocol {
       // So the stream reports usage.
       stream_options: { include_usage: true },
     };
-    if (request.tools.length > 0) body["tools"] = request.tools.map(tool);
+    if (request.tools.length > 0) body["tools"] = request.tools.map((spec) => tool(spec, this.options.fillToolSchemas));
     const choice = request.toolChoice;
     if (choice instanceof NamedTool) {
       if (this.options.namedToolChoice) body["tool_choice"] = { type: "function", function: { name: choice.name } };
@@ -770,13 +775,13 @@ function inputMessage(message: Message): JsonObject | null {
   return { role: message.role, content };
 }
 
-/** Render a tool as a Chat Completions function tool; `strict` only when set. */
-function tool(spec: ToolSpec): JsonObject {
+/** Render a tool as a Chat Completions function tool, its schema filled or as given; `strict` only when set. */
+function tool(spec: ToolSpec, fill: boolean): JsonObject {
   const fn: JsonObject = {
     name: spec.name,
     description: spec.description,
     // Copied so changing a body cannot change the spec it came from.
-    parameters: copyJson(spec.parameters),
+    parameters: fill ? openAIToolSchema(spec.parameters) : copyJson(spec.parameters),
   };
   if (spec.strict !== null) fn["strict"] = spec.strict;
   return { type: "function", function: fn };

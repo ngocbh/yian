@@ -1,11 +1,11 @@
 /**
- * Pure JSON Schema transforms for structured output, and the check of a schema another program
- * wrote for a tool (`toolSchemaFault`).
+ * Pure JSON Schema transforms for structured output and tools, and the check of a schema another
+ * program wrote for a tool (`toolSchemaFault`).
  *
  * Each function reads a schema as `typeToSchema` emits it (or one written by hand) and returns
  * what a route sends: whether the schema has an open part or stays within Anthropic's grammar
- * limits, the forced tool LangChain builds from it, or the schema rewritten for a provider's
- * subset. `planStructured` reads the open part and the limits to pick a structured call's route,
+ * limits, the forced tool LangChain builds from it, or the schema rewritten for what a provider
+ * takes. `planStructured` reads the open part and the limits to pick a structured call's route,
  * and the Responses adapter reads the open part to send a tool whose `strict` is unset with
  * `strict: false`. None changes its input. Ints in a schema are `bigint`s and floats numbers, so
  * numbers are compared as JSON values, never across kinds.
@@ -570,6 +570,44 @@ const KEYWORDS: ReadonlyMap<string, KeywordForm> = new Map(
     count: ["maxContains", "maxItems", "maxLength", "maxProperties", "minContains", "minItems", "minLength", "minProperties"],
   } satisfies Record<KeywordForm, readonly string[]>).flatMap(([form, keys]) => keys.map((key) => [key, form as KeywordForm] as const)),
 );
+
+/** The forms that hold many subschemas, in a list or by name. */
+const MANY_SCHEMAS: ReadonlySet<KeywordForm | undefined> = new Set(["schemas", "named schemas", "named schemas or names"]);
+
+/**
+ * Return a copy of a tool's schema with the keywords OpenAI and Azure ask for, left empty:
+ * `properties: {}` for a root object without `properties`, and `items: {}` for an array without
+ * `items`, wherever a schema holds one.
+ *
+ * Both APIs refuse the whole request otherwise: `object schema missing properties` and `array schema
+ * missing items`. Neither keyword rules anything out. Beside `unevaluatedItems`, `items: {}` lets in
+ * what that one would refuse, and the APIs take no such array without `items`. An object below the
+ * root is left as it is, since the APIs take it without `properties`. `typeToSchema` writes both
+ * keywords itself, so this is for a schema a host or an MCP server wrote.
+ *
+ * @param schema The tool's JSON schema; it is not changed.
+ * @returns The filled copy.
+ */
+export function openAIToolSchema(schema: JsonObject): JsonObject {
+  const result = copyJson(schema);
+  if (result["type"] === "object" && !Object.hasOwn(result, "properties")) result["properties"] = {};
+  const stack: JsonValue[] = [result];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (!isPlainObject(node)) continue;
+    const type = node["type"];
+    const isArray = type === "array" || (Array.isArray(type) && type.includes("array"));
+    if (isArray && !Object.hasOwn(node, "items")) node["items"] = {};
+    for (const [key, value] of Object.entries(node)) {
+      const form = KEYWORDS.get(key);
+      if (form === "schema") stack.push(value);
+      if (!MANY_SCHEMAS.has(form)) continue;
+      // Not spread: a call with 150,000 arguments overflows Node's stack.
+      for (const child of Object.values(value ?? {})) stack.push(child);
+    }
+  }
+  return result;
+}
 
 const TYPE_NAMES: ReadonlySet<unknown> = new Set(["array", "boolean", "integer", "null", "number", "object", "string"]);
 

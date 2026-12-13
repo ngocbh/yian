@@ -328,7 +328,7 @@ server. Each entry grants one of these:
 | `ask_user` | One tool | `ask_user` |
 | `github` | A whole group | `github_search`, `github_create_issue`, ... |
 | `{github: [search]}` | Some tools of a group | `github_search` |
-| `mcp` | Every group in a program's [tool set](/embedding/#tool-sets) | `github_search`, `notes_read`, ... |
+| `mcp` | Every MCP server `yian run` is configured with, or every group in a program's [tool set](/embedding/#tool-sets) | `github_search`, `notes_read`, ... |
 
 - A group's tools show as `<group>_<tool>`, so two groups may each have a `search`.
 - A bare tool name, such as `search`, finds a group's tool when only one group has it, and keeps
@@ -347,7 +347,7 @@ server. Each entry grants one of these:
 | Where tools come from | How |
 |---|---|
 | `ask_user` | Built in. The model asks the person running the flow a question, with optional answer choices. `yian run` asks in the terminal; a host must pass an `ask` handler in its tools |
-| MCP servers | `yian run` reads them from config files (below). Each server is a tool group named after it |
+| MCP servers | `yian run` reads them from config files (below). Each server is a tool group named after it, and `mcp` is all of them |
 | Host tools | A program passes them to the run (below) |
 | Flows | A `defs:` entry or `uses:` alias of the agent's file, granted by its name, or a library's defs (below) |
 | [Tool modules](/code-and-tools/#tool-modules) | A `uses:` alias of a `.ts`, `.js` or `.mjs` file: `crm: ./crm.ts` grants its tools as a group (`crm_lookup`, ...), and `quote: ./tools.ts:quote` one export as the tool `quote` |
@@ -428,8 +428,9 @@ The file uses the `mcpServers` format other MCP clients use:
 - A `url` must use `https`. Plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`,
   as for a provider's `base_url`, so headers and tokens never cross the network in cleartext.
 - A key set to `null` counts as absent.
-- A server can't share a name with a registered tool or a built-in: `take`, `sleep`, `ask`,
-  `ask_user`, `load_skill`, `background_list`, `background_wait`, `background_cancel`.
+- A server can't share a name with a registered tool, the tool set `mcp` (below) or a built-in:
+  `take`, `sleep`, `ask`, `ask_user`, `load_skill`, `background_list`, `background_wait`,
+  `background_cancel`. A run an earlier yian started with a server named `mcp` can't be resumed.
 - A server may share its name with one of its own tools, as a server keyed `fetch` that lists
   `fetch` does. `tools: [fetch]` then grants the whole server, `{fetch: [fetch]}` just the tool,
   and a TOOL node's `call: fetch` calls the tool, or fails if the server doesn't offer it.
@@ -448,17 +449,16 @@ The file uses the `mcpServers` format other MCP clients use:
   group isn't watched.
 - A result's text that holds half a character, as text cut inside an emoji does, reaches the model
   with `�` in its place. Structured content that isn't a yian value is reported as a failed call.
-- A server the flow names (a grant of `github` or `{github: [search]}`, or a TOOL node's
-  `call: {github: search}`) starts on first use: when an agent that grants it starts, or when a
-  TOOL node calls it. A server nothing reaches never starts. The run lists each server's tools
-  once, records them in its log and keeps that list.
-- A host program may pass servers in a [tool set](/embedding/#tool-sets). Grant them all by the set's
-  key, or name one by its own, as here.
-- A bare tool name, as `call: search` or a grant of `search`, starts the servers before the run,
-  in file order, until one lists it, then stops those the flow doesn't use. So name the server
-  when one is slow to start or does something when it starts.
-- Every server stops when the run ends. The config files are read only when the flow names a tool
-  yian doesn't already have.
+- `yian run` passes every enabled server in one [tool set](/embedding/#tool-sets), `mcp`. Grant them
+  all with `tools: [mcp]`, or name one: a grant of `github` or `{github: [search]}`, or a TOOL
+  node's `call: {github: search}`. With no server configured, `mcp` grants nothing.
+- A bare tool name, as `call: search`, never reaches a server's tool: name the server.
+- `mcp` is taken in `yian run`. A flow that grants its own def, alias or library named `mcp` is
+  refused, and so is every run while a registered tool has that name.
+- A server starts on first use: when an agent that grants it starts, or when a TOOL node calls it.
+  A server nothing reaches never starts, and every one stops when the run ends. The run lists each
+  server's tools once, records them in its log and keeps that list.
+- The config files are read only when the flow names a tool yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
   tools, and its system prompt says the server didn't start. A call to it is a failed call, which
   the model reads. A later agent, or call, in the same run reads that failure without starting the

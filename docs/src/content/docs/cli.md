@@ -165,8 +165,9 @@ matches the run's flow id.
   recorded. A missing memory, or another one, stops the resume. A crash resume that finds a memory
   changed since the run started says so, and the run keeps the recall it started with.
 - Give the same `--mcp-config` flags again, or keep the servers in `~/.yian/mcp.json`. When a run
-  with work left was started with an MCP server that no config enables now, the resume names it,
-  stops with exit 1 and leaves the log as it was.
+  with work left was started with an MCP server its flow names, and no config enables it now, the
+  resume names it, stops with exit 1 and leaves the log as it was. Servers the flow reaches only
+  through `mcp` may come and go: an agent that starts after the resume is offered those read then.
 - A run a host gated with [`beforeToolCall`](/embedding/#gate-tool-calls) resumes only with that
   hook, which `yian run` doesn't have: `--resume` stops with exit 1, also when it resumes as a
   terminal chat, and leaves the log as it was.
@@ -255,9 +256,9 @@ has fails before it starts.
 
 When a flow names a tool that isn't built in, `yian run` reads MCP servers from
 `~/.yian/mcp.json`, when it exists, then from each `--mcp-config` file; a later entry with the same
-name replaces an earlier one. It starts the servers the flow names, and for a bare tool name the
-servers in file order until one lists it, and stops them when the run ends. See
-[Agents](/agents/#mcp-servers) for the file format and which servers start.
+name replaces an earlier one. An agent grants every server with `tools: [mcp]`, or one by its name.
+A server starts when an agent or a TOOL node first uses it, and stops when the run ends. See
+[Agents](/agents/#mcp-servers) for the file format.
 
 ### Output and progress
 

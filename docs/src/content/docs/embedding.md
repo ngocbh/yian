@@ -1591,8 +1591,9 @@ leave out a server the run opens on first use, such as one a person turned off, 
   the log stays as it was.
 - For a TOOL node that calls a bare name, a static tool passed at a resume answers before a server
   of the same name, unless the run started with that server.
-- `yian run --resume` leaves no server out: it [stops](/cli/#run-logs-and-resuming) when no MCP
-  config has one the run started with. It passes no tool set, so it can't resume a run that grants one.
+- `yian run --resume` leaves out no server the flow names: it [stops](/cli/#run-logs-and-resuming)
+  when no MCP config has one the run started with. It passes one tool set, `mcp`, so it can't resume
+  a run that grants another.
 - When the tools differ from an earlier start's, some Claude models get the history
   [without its thinking](/agents/#a-list-prompt).
 

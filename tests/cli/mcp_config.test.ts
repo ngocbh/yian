@@ -43,6 +43,9 @@ function spec(server: McpServer | undefined): McpServerSpec {
   return (server as unknown as { spec: McpServerSpec }).spec;
 }
 
+/** The servers `loadMcpConfig` builds, once. */
+const load = (...args: Parameters<typeof loadMcpConfig>) => loadMcpConfig(...args)();
+
 /** Return the `McpConfigError` `loadMcpConfig` throws. */
 function loadError(
   paths: readonly string[],
@@ -79,7 +82,7 @@ describe.skipIf(process.platform === "win32")("the user config's owner and mode"
     }
     for (const mode of [0o600, 0o644, 0o444, 0o755]) {
       chmodSync(path, mode);
-      expect(Object.keys(loadMcpConfig([path], envOf({}), { userConfig: path }))).toEqual(["files"]);
+      expect(Object.keys(load([path], envOf({}), { userConfig: path }))).toEqual(["files"]);
     }
   });
 
@@ -99,7 +102,7 @@ describe.skipIf(process.platform === "win32")("the user config's owner and mode"
     const target = write("dotfiles.json", servers);
     const path = join(tmp, "mcp.json");
     symlinkSync(target, path);
-    expect(Object.keys(loadMcpConfig([path], envOf({}), { userConfig: path }))).toEqual(["files"]);
+    expect(Object.keys(load([path], envOf({}), { userConfig: path }))).toEqual(["files"]);
     chmodSync(target, 0o666);
     expect(loadError([path], {}, { userConfig: path }).message).toStartWith(`${path}: the MCP config can be changed by other users`);
   });
@@ -108,7 +111,7 @@ describe.skipIf(process.platform === "win32")("the user config's owner and mode"
     const user = write("mcp.json", servers);
     const flag = write("flag.json", { other: { command: "npx" } });
     chmodSync(flag, 0o666);
-    expect(Object.keys(loadMcpConfig([user, flag], envOf({}), { userConfig: user }))).toEqual(["files", "other"]);
+    expect(Object.keys(load([user, flag], envOf({}), { userConfig: user }))).toEqual(["files", "other"]);
   });
 });
 
@@ -117,7 +120,7 @@ test("stdio entry expands env and keeps args", () => {
     files: { type: "stdio", command: "npx", args: ["-y", "server-files", "."], env: { T: "${TOK}" }, cwd: "/srv" },
   });
 
-  const servers = loadMcpConfig([path], envOf({ TOK: "abc" }));
+  const servers = load([path], envOf({ TOK: "abc" }));
 
   expect(Object.keys(servers)).toEqual(["files"]);
   const server = servers.files;
@@ -136,7 +139,7 @@ test.each(["http", "streamable-http"])("test_http_entry_expands_headers (%s)", (
     remote: { type: kind, url: "https://tools.example.com/mcp", headers: { Authorization: "Bearer ${TOKEN}" } },
   });
 
-  const server = loadMcpConfig([path], envOf({ TOKEN: "s3cret" })).remote;
+  const server = load([path], envOf({ TOKEN: "s3cret" })).remote;
 
   expect(spec(server).url).toBe("https://tools.example.com/mcp");
   expect(spec(server).headers).toEqual({ Authorization: "Bearer s3cret" });
@@ -189,7 +192,7 @@ test.each([
 ])("test_expansion_forms (%s)", (text, expected) => {
   const path = write("mcp.json", { s: { command: "srv", args: [text] } });
 
-  const server = loadMcpConfig([path], envOf({ SET: "v" })).s;
+  const server = load([path], envOf({ SET: "v" })).s;
 
   expect(spec(server).args).toEqual([expected]);
 });
@@ -201,7 +204,7 @@ test("expansion covers command cwd url and header values", () => {
   });
   const vars = { BIN: "/opt/bin", HOME_DIR: "/home/me", HOST: "tools.example.com", KEY: "k" };
 
-  const servers = loadMcpConfig([path], envOf(vars));
+  const servers = load([path], envOf(vars));
 
   expect(spec(servers.local).command).toBe("/opt/bin/srv");
   expect(spec(servers.local).cwd).toBe("/home/me");
@@ -224,15 +227,16 @@ test("a reference inside a default is an error", () => {
   expect(loadError([path], { B: "b" }).message).toContain("args[0]: '${' must start");
 });
 
-test("a reserved server name is an error naming the file", () => {
+// Each row: a name yian reserves, or one the caller does.
+test.each(["ask_user", "background_list", "mcp", "shadowed"])("the reserved server name %s is an error naming the file", (name) => {
   const first = write("first.json", { ok: { command: "srv" } });
-  const second = write("second.json", { ask_user: { command: "srv" } });
+  const second = write("second.json", { [name]: { command: "srv" } });
 
-  const error = loadError([first, second], {}, { reserved: new Set(["ask_user", "load_skill"]) });
+  const error = loadError([first, second], {}, { reserved: new Set(["shadowed"]) });
 
   expect(error.message).toBe(
-    `${second}: server 'ask_user': the name is reserved (a registered tool or a yian built-in: take,` +
-      " sleep, ask, ask_user, load_skill, background_list, background_wait, background_cancel); rename the server",
+    `${second}: server '${name}': the name is reserved (a registered tool or a yian built-in: take,` +
+      " sleep, ask, ask_user, load_skill, background_list, background_wait, background_cancel, mcp); rename the server",
   );
 });
 
@@ -240,14 +244,26 @@ test("a reserved name a later file disables is no error", () => {
   const first = write("first.json", { ask_user: { command: "srv" } });
   const second = write("second.json", { ask_user: { disabled: true } });
 
-  expect(Object.keys(loadMcpConfig([first, second], envOf({}), { reserved: ["ask_user"] }))).toEqual([]);
+  expect(Object.keys(load([first, second], envOf({}), { reserved: ["ask_user"] }))).toEqual([]);
+});
+
+test("each call builds the servers anew, from what was read", () => {
+  const path = write("mcp.json", { s: { command: "srv", args: ["${A}"], tools: { deny: ["push"] } } });
+  const build = loadMcpConfig([path], envOf({ A: "1" }));
+  rmSync(path);
+
+  const [first, second] = [build(), build()];
+
+  expect(second.s).not.toBe(first.s);
+  expect(spec(second.s)).toEqual(spec(first.s));
+  expect(spec(second.s)).toMatchObject({ command: "srv", args: ["1"], tools: { allow: null, deny: ["push"] } });
 });
 
 test("later file replaces same named server", () => {
   const first = write("a.json", { s: { command: "old", args: ["1"] }, keep: { command: "k" } });
   const second = write("b.json", { s: { url: "https://new.example.com/mcp" } });
 
-  const servers = loadMcpConfig([first, second], envOf({}));
+  const servers = load([first, second], envOf({}));
 
   expect(Object.keys(servers).sort()).toEqual(["keep", "s"]);
   expect(spec(servers.s).url).toBe("https://new.example.com/mcp");
@@ -259,7 +275,7 @@ test("later disabled entry removes server", () => {
   const first = write("a.json", { s: { command: "srv" }, keep: { command: "k" } });
   const second = write("b.json", { s: { disabled: true } });
 
-  expect(Object.keys(loadMcpConfig([first, second], envOf({})))).toEqual(["keep"]);
+  expect(Object.keys(load([first, second], envOf({})))).toEqual(["keep"]);
 });
 
 test("disabled entry with command is skipped", () => {
@@ -268,14 +284,14 @@ test("disabled entry with command is skipped", () => {
     on: { command: "srv", disabled: false },
   });
 
-  expect(Object.keys(loadMcpConfig([path], envOf({})))).toEqual(["on"]);
+  expect(Object.keys(load([path], envOf({})))).toEqual(["on"]);
 });
 
 test("unknown keys warn once each and server loads", () => {
   const path = write("mcp.json", { s: { command: "srv", timeout: 30, autoApprove: [], description: "x" } });
   const messages: string[] = [];
 
-  const servers = loadMcpConfig([path], envOf({}), { warn: (message) => messages.push(message) });
+  const servers = load([path], envOf({}), { warn: (message) => messages.push(message) });
 
   expect(messages).toEqual([
     `${path}: server 's': ignoring unknown key 'timeout'`,
@@ -289,7 +305,7 @@ test("unknown key warning is a user warning", () => {
   const path = write("mcp.json", { s: { command: "srv", alwaysAllow: [] } });
   const messages: string[] = [];
 
-  loadMcpConfig([path], envOf({}), { warn: (message) => messages.push(message) });
+  load([path], envOf({}), { warn: (message) => messages.push(message) });
 
   expect(messages).toEqual([`${path}: server 's': ignoring unknown key 'alwaysAllow'`]);
 });
@@ -396,7 +412,7 @@ test("missing file names it", () => {
 });
 
 test("no files gives no servers", () => {
-  expect(Object.keys(loadMcpConfig([], envOf({})))).toEqual([]);
+  expect(Object.keys(load([], envOf({})))).toEqual([]);
 });
 
 test("concurrencySafe marks all or some of a server's tools, without a warning", () => {
@@ -408,7 +424,7 @@ test("concurrencySafe marks all or some of a server's tools, without a warning",
   });
   const messages: string[] = [];
 
-  const servers = loadMcpConfig([path], envOf({}), { warn: (message) => messages.push(message) });
+  const servers = load([path], envOf({}), { warn: (message) => messages.push(message) });
 
   expect(messages).toEqual([]);
   expect(spec(servers["all"]).concurrencySafe).toBe(true);
@@ -436,7 +452,7 @@ test("tools narrows a server's tools by exact name, without a warning, and ${VAR
   });
   const messages: string[] = [];
 
-  const servers = loadMcpConfig([path], envOf({ TOOL: "push" }), { warn: (message) => messages.push(message) });
+  const servers = load([path], envOf({ TOOL: "push" }), { warn: (message) => messages.push(message) });
 
   expect(messages).toEqual([]);
   expect(servers["github"]!.toolFilter).toEqual({
@@ -464,7 +480,7 @@ test("null counts as absent for every key", () => {
     remote: { url: "https://x.example.com/mcp", headers: null, command: null },
   });
 
-  const servers = loadMcpConfig([path], envOf({}));
+  const servers = load([path], envOf({}));
 
   expect(spec(servers["local"])).toMatchObject({
     command: "srv",
@@ -482,7 +498,7 @@ test("a __proto__ server name and a __proto__ env key stay data", () => {
   const path = join(tmp, "mcp.json");
   writeFileSync(path, '{"mcpServers": {"__proto__": {"command": "srv", "env": {"__proto__": "x"}}}}');
 
-  const servers = loadMcpConfig([path], envOf({}));
+  const servers = load([path], envOf({}));
 
   expect(Object.getPrototypeOf(servers)).toBeNull();
   expect(Object.keys(servers)).toEqual(["__proto__"]);
@@ -514,7 +530,7 @@ describe.skipIf(!NODE)("the built module on Node", () => {
     const script = `
 const { loadMcpConfig } = await import(${JSON.stringify(pathToFileURL(BUILT).href)});
 const vars = ${JSON.stringify(vars)};
-const servers = loadMcpConfig([${JSON.stringify(path)}], (name) => vars[name]);
+const servers = loadMcpConfig([${JSON.stringify(path)}], (name) => vars[name])();
 console.log(JSON.stringify(Object.entries(servers).map(([name, server]) => [name, server.label, server.spec])));
 `;
     const result = spawnSync(NODE!, ["--input-type=module", "-e", script], {
@@ -524,6 +540,6 @@ console.log(JSON.stringify(Object.entries(servers).map(([name, server]) => [name
     });
     expect(result.stderr).toBe("");
     expect(result.status).toBe(0);
-    expect(result.stdout).toBe(`${specs(loadMcpConfig([path], envOf(vars)))}\n`);
+    expect(result.stdout).toBe(`${specs(load([path], envOf(vars)))}\n`);
   });
 });

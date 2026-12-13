@@ -1,7 +1,7 @@
 /**
- * `yian run` starts the MCP servers a flow needs from `~/.yian/mcp.json` and `--mcp-config`, over
- * the fake server in `tests/fixtures/mcp/`, and a resume opens the servers of the flow the log
- * recorded. Each run waits for every recorded server pid to exit.
+ * `yian run` passes the MCP servers of `~/.yian/mcp.json` and `--mcp-config` as the tool set `mcp`,
+ * each opened on first use, over the fake server in `tests/fixtures/mcp/`; a resume passes those
+ * read then. Each run waits for every recorded server pid to exit.
  */
 
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
@@ -11,17 +11,15 @@ import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
 import { main } from "../../src/cli/index.ts";
-import { loadMcpConfig } from "../../src/cli/mcp_config.ts";
-import { openMcpServers } from "../../src/cli/run.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { loadSkills } from "../../src/compose/skills.ts";
 import { YianRangeError, YianTypeError } from "../../src/typesys/errors.ts";
 import { advance, runFlow, send } from "../../src/run.ts";
-import { NodeStartedRecord, type RunRecord } from "../../src/runtime/log.ts";
+import { NodeStartedRecord, NodeStepRecord, type RunRecord } from "../../src/runtime/log.ts";
 import { FunctionTool, tool } from "../../src/tools/function_tools.ts";
 import { McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
-import { TOOL_REGISTRY } from "../../src/tools/registry.ts";
+import { TOOL_REGISTRY, toolGroups } from "../../src/tools/registry.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { startHttpServer } from "../fixtures/mcp/fake_server.ts";
 import { childAlive, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
@@ -78,8 +76,8 @@ function marker(name = "pid"): string {
   return file;
 }
 
-/** Write a flow whose one TOOL node calls `toolId` with `text: "hi"`. */
-function toolFlow(toolId = "echo"): string {
+/** Write a flow whose one TOOL node calls `toolId`, server `fake`'s `echo`, with `text: "hi"`. */
+function toolFlow(toolId = "{fake: echo}"): string {
   const flow = join(tmp, "flow.yaml");
   writeFileSync(
     flow,
@@ -173,7 +171,7 @@ test(
     let result;
     try {
       const cfg = config(join(tmp, "cfg.json"), { web: { url: http.url } });
-      result = await run([toolFlow(), "--mcp-config", cfg]);
+      result = await run([toolFlow("{web: echo}"), "--mcp-config", cfg]);
     } finally {
       await http.stop();
     }
@@ -225,68 +223,6 @@ test(
   SLOW,
 );
 
-test(
-  "unused servers with colliding tools dont fail the run",
-  async () => {
-    const files = { a: marker("a.pid"), b: marker("b.pid"), c: marker("c.pid") };
-    const cfg = config(join(tmp, "cfg.json"), {
-      a: stdio("--only", "add", "--marker", files.a),
-      b: stdio("--only", "add", "--marker", files.b),
-      c: stdio("--only", "echo", "--marker", files.c),
-    });
-
-    const result = await run([toolFlow(), "--mcp-config", cfg]);
-
-    expect(result.code, result.output).toBe(0);
-    expect(lastLine(result.stdout)).toBe("hi");
-    // No server is named `echo`, so every server opened to find it; a and b then closed.
-    expect(Object.values(files).map((file) => pids(file).length)).toEqual([1, 1, 1]);
-    await expectNoChildren(...Object.values(files));
-  },
-  SLOW,
-);
-
-test(
-  "probing stops at the first server that supplies the tool",
-  async () => {
-    const files = { none: marker("none.pid"), a: marker("a.pid"), b: marker("b.pid") };
-    const cfg = config(join(tmp, "cfg.json"), {
-      none: stdio("--only", "add", "--marker", files.none),
-      a: stdio("--marker", files.a),
-      b: stdio("--marker", files.b),
-    });
-
-    const result = await run([toolFlow(), "--mcp-config", cfg]);
-
-    expect(result.code, result.output).toBe(0);
-    expect(lastLine(result.stdout)).toBe("hi");
-    // `a` supplies `echo`, so `b`, which lists it too, never starts.
-    expect(Object.values(files).map((file) => pids(file).length)).toEqual([1, 1, 0]);
-    await expectNoChildren(...Object.values(files));
-  },
-  SLOW,
-);
-
-test(
-  "a tool id named like a server still probes for the tool",
-  async () => {
-    const files = { echo: marker("echo.pid"), fake: marker("fake.pid") };
-    const cfg = config(join(tmp, "cfg.json"), {
-      echo: stdio("--only", "add", "--marker", files.echo),
-      fake: stdio("--only", "echo", "--marker", files.fake),
-    });
-
-    const result = await run([toolFlow(), "--mcp-config", cfg]);
-
-    expect(result.code, result.output).toBe(0);
-    expect(lastLine(result.stdout)).toBe("hi");
-    // A TOOL node can't call a group, so server `echo` opened only to show its tools.
-    expect(Object.values(files).map((file) => pids(file).length)).toEqual([1, 1]);
-    await expectNoChildren(...Object.values(files));
-  },
-  SLOW,
-);
-
 // Each row: a node kind, its fields beside `call: {fake: echo}`, and the run's output.
 test.each([
   ["call", 'input: {text: "hi"}', "hi"],
@@ -295,7 +231,7 @@ test.each([
   "a %s node naming a server's tool as {server: tool} starts that server and no other",
   async (kind, fields, output) => {
     const files = { other: marker("other.pid"), fake: marker("fake.pid") };
-    // Listed first and supplying `echo` too, so probing for a bare `echo` would pick it.
+    // Listed first and offering `echo` too.
     const cfg = config(join(tmp, "cfg.json"), {
       other: stdio("--only", "echo", "--marker", files.other),
       fake: stdio("--marker", files.fake),
@@ -314,102 +250,6 @@ test.each([
   SLOW,
 );
 
-test(
-  "a granted server that supplies the missing tool skips probing",
-  async () => {
-    const fakePid = marker("fake.pid");
-    const otherPid = marker("other.pid");
-    const cfg = config(join(tmp, "cfg.json"), {
-      fake: stdio("--marker", fakePid),
-      broken: { command: join(tmp, "missing") },
-      other: stdio("--marker", otherPid),
-    });
-    const servers = loadMcpConfig([cfg], () => undefined);
-    const warned: string[] = [];
-    const signal = new AbortController().signal;
-    const warn = (message: string) => void warned.push(message);
-
-    const names = await openMcpServers(
-      servers,
-      new Set(["echo"]),
-      new Set(["fake"]),
-      new Set(),
-      { signal, warn },
-      async (opened) => Object.keys(opened),
-    );
-
-    expect(names).toEqual(["fake"]);
-    expect(servers.fake!.isOpen).toBe(false);
-    expect(pids(fakePid)).toHaveLength(1);
-    expect(existsSync(otherPid)).toBe(false);
-    expect(warned).toEqual([]);
-    await expectNoChildren(fakePid);
-  },
-  SLOW,
-);
-
-/**
- * A server stand-in for `openMcpServers` that lists `tools`, takes 50 ms to open and to close, and
- * logs `<name> open`, `<name> open done`, `<name> close` and `<name> close done` to `log`.
- */
-function slowServer(name: string, tools: string[], log: string[]): McpServer {
-  let open = false;
-  const listed = tools.map(
-    (tool) => new FunctionTool({ name: tool, description: tool, parametersJsonSchema: { type: "object", properties: {} }, execute: () => tool }),
-  );
-  const step = async (what: string) => {
-    log.push(`${name} ${what}`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    log.push(`${name} ${what} done`);
-  };
-  const server = {
-    get isOpen() {
-      return open;
-    },
-    get tools() {
-      return listed;
-    },
-    async open() {
-      await step("open");
-      open = true;
-      return server;
-    },
-    async close() {
-      if (!open) return;
-      open = false;
-      await step("close");
-    },
-  };
-  return server as unknown as McpServer;
-}
-
-test("granted servers open together, a probe closes while the next opens, and every server closes together", async () => {
-  const log: string[] = [];
-  const servers = {
-    a: slowServer("a", ["x"], log),
-    b: slowServer("b", ["y"], log),
-    unused: slowServer("unused", ["other"], log),
-    c: slowServer("c", ["z"], log),
-  };
-  const signal = new AbortController().signal;
-
-  const selected = await openMcpServers(servers, new Set(["z"]), new Set(["a", "b"]), new Set(), { signal, warn: () => {} }, async (opened) => {
-    log.push("body");
-    return Object.keys(opened);
-  });
-
-  expect(selected).toEqual(["a", "b", "c"]);
-  const at = (entry: string) => log.indexOf(entry);
-  expect(at("b open")).toBeLessThan(at("a open done"));
-  // The unused probe's close doesn't hold up the next probe.
-  expect(at("c open")).toBeLessThan(at("unused close done"));
-  const closes = ["a", "b", "c"].map((name) => at(`${name} close`));
-  const closed = ["a", "b", "c"].map((name) => at(`${name} close done`));
-  expect(Math.max(...closes)).toBeLessThan(Math.min(...closed));
-  expect(log).toContain("unused close done");
-  expect(Object.values(servers).some((server) => server.isOpen)).toBe(false);
-});
-
 /** A one-word ("done") chat-completions stream. */
 const DONE =
   [
@@ -419,51 +259,126 @@ const DONE =
     .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
     .join("") + "data: [DONE]\n\n";
 
-test.each(["fake", "{fake: [echo]}"])(
-  "an agent grant starts only the granted server: tools: [%s]",
-  async (grant) => {
-    const bound: string[][] = [];
-    const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
-      type Body = { tools?: { function: { name: string } }[] };
-      const body = (await new Request(input as string, init).json()) as Body;
-      bound.push((body.tools ?? []).map((tool) => tool.function.name));
-      return new Response(DONE, { headers: { "content-type": "text/event-stream" } });
-    };
-    const fakePid = marker("fake.pid");
-    const otherPid = marker("other.pid");
-    const cfg = config(join(tmp, "cfg.json"), {
-      fake: stdio("--marker", fakePid),
-      other: stdio("--marker", otherPid),
-    });
-    const vars = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
-    const send = globalThis.fetch;
-    globalThis.fetch = fakeFetch as typeof fetch;
-    let result;
-    try {
-      result = await run([flowFile(AGENT_FLOW.replace("tools: [fake]", `tools: [${grant}]`)), "--mcp-config", cfg], vars);
-    } finally {
-      globalThis.fetch = send;
-    }
+/**
+ * Run `body` with every model request answered `done`; return its result and, for each request, its
+ * tool names and system prompt.
+ */
+async function asked<T>(body: () => Promise<T>): Promise<{ result: T; tools: string[][]; systems: string[] }> {
+  const tools: string[][] = [];
+  const systems: string[] = [];
+  const send = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    type Body = { tools?: { function: { name: string } }[]; messages: { role: string; content: unknown }[] };
+    const sent = (await new Request(input as string, init).json()) as Body;
+    tools.push((sent.tools ?? []).map((tool) => tool.function.name));
+    systems.push(JSON.stringify(sent.messages.filter(({ role }) => role === "system")));
+    return new Response(DONE, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  try {
+    return { result: await body(), tools, systems };
+  } finally {
+    globalThis.fetch = send;
+  }
+}
+
+const XAI_AGENT = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+
+/** `AGENT_FLOW`, its agent granting `tools`. */
+const granting = (tools: string) => AGENT_FLOW.replace("tools: [fake]", `tools: [${tools}]`);
+
+// Each row: a grant, and whether it reaches the server `other` too.
+test.each([
+  ["fake", false],
+  ["{fake: [echo]}", false],
+  ["mcp", true],
+])(
+  "an agent is offered the servers it names, or every one configured by `mcp`, and no other starts: tools: [%s]",
+  async (grant, every) => {
+    const files = { fake: marker("fake.pid"), other: marker("other.pid") };
+    // The user's config and the flag's are read together.
+    config(join(home, ".yian", "mcp.json"), { fake: stdio("--only", "echo", "--marker", files.fake) });
+    const cfg = config(join(tmp, "cfg.json"), { other: stdio("--only", "add", "--marker", files.other) });
+
+    const { result, tools } = await asked(() => run([flowFile(granting(grant)), "--mcp-config", cfg], XAI_AGENT));
 
     expect(result.code, result.output).toBe(0);
-    expect(bound[0]).toContain("fake_echo");
-    expect(pids(fakePid)).toHaveLength(1);
-    expect(existsSync(otherPid)).toBe(false);
-    await expectNoChildren(fakePid);
+    expect(tools).toEqual([every ? ["fake_echo", "other_add"] : ["fake_echo"]]);
+    expect(pids(files.fake)).toHaveLength(1);
+    expect(existsSync(files.other)).toBe(every);
+    await expectNoChildren(...Object.values(files).filter((file) => existsSync(file)));
   },
   SLOW,
 );
 
 test(
+  "no server starts until an agent that grants `mcp` does",
+  async () => {
+    const pid = marker();
+    const cfg = config(join(tmp, "cfg.json"), { fake: stdio("--marker", pid) });
+    const flow = flowFile(`id: idle
+name: idle
+nodes:
+  pick: {kind: code, code: "return false", output: !bool}
+  gate: {kind: case, cases: [{when: pick.output, then: worker}], else: plain}
+  worker: {kind: agent, prompt: go, tools: [mcp]}
+  plain: {kind: code, code: "return 'plain'", output: !str}
+output: \${plain.output}
+`);
+
+    const result = await run([flow, "--mcp-config", cfg], XAI_AGENT);
+
+    expect(result.code, result.output).toBe(0);
+    expect(existsSync(pid)).toBe(false);
+  },
+  SLOW,
+);
+
+test("with no config, a flow that grants `mcp` runs with an empty set", async () => {
+  const { result, tools } = await asked(() => run([flowFile(granting("mcp"))], XAI_AGENT));
+
+  expect([result.code, lastLine(result.stdout)], result.output).toEqual([0, "done"]);
+  expect(tools).toEqual([[]]);
+});
+
+test(
+  "a server that doesn't start is left out of `mcp`, and the run goes on with the others",
+  async () => {
+    const pid = marker();
+    const cfg = config(join(tmp, "cfg.json"), {
+      broken: { command: join(tmp, "missing") },
+      fake: stdio("--only", "echo", "--marker", pid),
+    });
+
+    const { result, tools, systems } = await asked(() => run([flowFile(granting("mcp")), "--mcp-config", cfg], XAI_AGENT));
+
+    expect(result.code, result.output).toBe(0);
+    expect(tools).toEqual([["fake_echo"]]);
+    expect(systems[0]).toContain("broken");
+    await expectNoChildren(pid);
+  },
+  SLOW,
+);
+
+// Each row: a flow that names a server's tool by its bare name, and the fix its refusal gives.
+test.each([
+  [`id: t\nname: t\nnodes:\n  call: {kind: call, call: echo, input: {text: hi}}\noutput: \${call.output}\n`, "`{fake: echo}`"],
+  [granting("echo"), "`{fake: [echo]}`"],
+])("a bare tool name is refused with the group to name, and no server opens", async (text, fix) => {
+  const pid = marker();
+  const cfg = config(join(tmp, "cfg.json"), { fake: stdio("--marker", pid) });
+
+  const result = await run([flowFile(text), "--mcp-config", cfg], XAI_AGENT);
+
+  expect(result.code).toBe(1);
+  expect(flat(result.stderr)).toContain("run failed: ");
+  expect(flat(result.stderr)).toContain(`a bare name never reaches a tool of a set member or of an MCP server the run opens on first use; name its group, as ${fix}`);
+  expect(existsSync(pid)).toBe(false);
+  expect(existsSync(join(tmp, `run-${runs}.jsonl`))).toBe(false);
+});
+
+test(
   "a server named like its own tool: `call:` reaches the tool, and an agent's grant of the name grants the server",
   async () => {
-    const bound: string[][] = [];
-    const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
-      type Body = { tools?: { function: { name: string } }[] };
-      const body = (await new Request(input as string, init).json()) as Body;
-      bound.push((body.tools ?? []).map((tool) => tool.function.name));
-      return new Response(DONE, { headers: { "content-type": "text/event-stream" } });
-    };
     const pid = marker("echo.pid");
     const cfg = config(join(tmp, "cfg.json"), { echo: stdio("--only", "echo", "--marker", pid) });
 
@@ -472,64 +387,76 @@ test(
     expect(called.code, called.output).toBe(0);
     expect(lastLine(called.stdout)).toBe("hi");
 
-    const vars = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
-    const send = globalThis.fetch;
-    globalThis.fetch = fakeFetch as typeof fetch;
-    let granted;
-    try {
-      granted = await run([flowFile(AGENT_FLOW.replace("tools: [fake]", "tools: [echo]")), "--mcp-config", cfg], vars);
-    } finally {
-      globalThis.fetch = send;
-    }
+    const granted = await asked(() => run([flowFile(granting("echo")), "--mcp-config", cfg], XAI_AGENT));
 
-    expect(granted.code, granted.output).toBe(0);
-    expect(bound).toEqual([["echo_echo"]]);
+    expect(granted.result.code, granted.result.output).toBe(0);
+    expect(granted.tools).toEqual([["echo_echo"]]);
     expect(pids(pid)).toHaveLength(2);
     await expectNoChildren(pid);
   },
   SLOW,
 );
 
-const WHOAMI_FLOW = `id: mcp_resume
-name: mcp_resume
-nodes:
-  call:
-    kind: call
-    call: whoami
-output: \${call.output}
-`;
-
 test(
-  "resume re supplies the servers",
+  "a server's tool named like a registered tool is the server's, named through its group",
   async () => {
-    const flow = flowFile(WHOAMI_FLOW);
-    const log = join(tmp, "run.jsonl");
-    const crash = new Error("simulated crash");
-    let frozen = false;
-    const whoami = tool({
-      name: "whoami",
-      description: "Crash the process on the call.",
-      parameters: { type: "object", properties: {} },
-      execute: () => {
-        frozen = true;
-        return "never recorded";
-      },
-    });
-    const freeze = () => {
-      if (frozen) throw crash;
-    };
-    const options = { log, tools: { whoami }, runId: "run-5c2e", env: NO_ENV };
-    const loaded = await loadFlow(WHOAMI_FLOW);
-    await expect(withAppendHook(freeze, () => runFlow(loaded, {}, options))).rejects.toBe(crash);
+    const own = tool({ name: "echo", description: "Not the server's.", parameters: { type: "object" }, execute: () => "registered" });
     const pid = marker();
     const cfg = config(join(tmp, "cfg.json"), { fake: stdio("--marker", pid) });
+    TOOL_REGISTRY.set("echo", own);
+    let result;
+    try {
+      result = await run([toolFlow(), "--mcp-config", cfg]);
+    } finally {
+      TOOL_REGISTRY.delete("echo");
+    }
 
-    const result = await run(["--mcp-config", cfg], {}, log);
-
-    expect(result.code, result.output).toBe(0);
-    expect(lastLine(result.stdout)).toStartWith("run-5c2e/call ");
-    expect(pids(pid)).toHaveLength(1);
+    expect([result.code, lastLine(result.stdout)], result.output).toEqual([0, "hi"]);
     await expectNoChildren(pid);
+  },
+  SLOW,
+);
+
+// `mcp` is the name `yian run` passes the servers under, whether or not the flow uses them.
+test("a registered tool named `mcp` is a usage error", async () => {
+  const own = tool({ name: "mcp", description: "A tool of the program's.", parameters: { type: "object" }, execute: () => "" });
+  TOOL_REGISTRY.set("mcp", own);
+  try {
+    const result = await run([flowFile(PLAIN_FLOW)]);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("the registered tool `mcp` has the name yian passes your MCP servers under; rename it");
+  } finally {
+    TOOL_REGISTRY.delete("mcp");
+  }
+});
+
+test("a flow granting its own def `mcp` is refused, naming the clash", async () => {
+  const text = granting("mcp") + "defs:\n  mcp:\n    description: Say hi.\n    nodes:\n      say: {kind: code, code: \"return 'hi'\", output: !str}\n    output: ${say.output}\n";
+
+  const result = await run([flowFile(text)], XAI_AGENT);
+
+  expect(result.code).toBe(1);
+  expect(flat(result.stderr)).toContain("run failed: AGENT node 'worker': `mcp` is both a flow it grants and a tool set of this run; rename one");
+});
+
+test(
+  "a resume passes the servers read then: an agent that starts after it is offered them",
+  async () => {
+    const files = { fake: marker("fake.pid"), other: marker("other.pid") };
+    const [fake, other] = [stdio("--only", "echo", "--marker", files.fake), stdio("--only", "add", "--marker", files.other)];
+    const text = granting("mcp").replace("output:", "  second: {kind: agent, prompt: go, tools: [mcp], runs_after: [worker]}\noutput:");
+    const cfg = config(join(tmp, "cfg.json"), { fake });
+    const second = (record: RunRecord) => record instanceof NodeStartedRecord && record.nodeId === "second";
+    const log = await answering(() => cutRun(flowFile(text), cfg, second));
+
+    const now = config(join(tmp, "now.json"), { other });
+    const { result, tools } = await asked(() => run(["--mcp-config", now], XAI_AGENT, log));
+
+    expect([result.code, lastLine(result.stdout)], result.output).toEqual([0, "done"]);
+    expect(tools).toEqual([["other_add"]]);
+    expect(pids(files.fake)).toHaveLength(1);
+    await expectNoChildren(...Object.values(files));
   },
   SLOW,
 );
@@ -568,29 +495,48 @@ test(
   SLOW,
 );
 
-const XAI_AGENT = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
-
-/** Run `body` with every model request answered `done`. */
-async function answering<T>(body: () => Promise<T>): Promise<T> {
+/**
+ * Run `body` with the first model request answered by a call of `name` and the others `done`; return
+ * its result and what the model read of the call.
+ */
+async function calling<T>(name: string, args: Record<string, unknown>, body: () => Promise<T>): Promise<{ result: T; read: string[] }> {
+  const read: string[] = [];
+  const call = { index: 0, id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } };
+  const CALL =
+    [
+      { choices: [{ index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+    ]
+      .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+      .join("") + "data: [DONE]\n\n";
+  let requests = 0;
   const send = globalThis.fetch;
-  globalThis.fetch = (async () =>
-    new Response(DONE, { headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const { messages } = (await new Request(input as string, init).json()) as { messages: { role: string; content: string }[] };
+    read.push(...messages.filter(({ role }) => role === "tool").map(({ content }) => content));
+    requests += 1;
+    return new Response(requests === 1 ? CALL : DONE, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
   try {
-    return await body();
+    return { result: await body(), read };
   } finally {
     globalThis.fetch = send;
   }
 }
 
+/** Run `body` with every model request answered `done`. */
+const answering = async <T>(body: () => Promise<T>): Promise<T> => (await asked(body)).result;
+
 /** `yian run flow --mcp-config cfg`, its process cut after the first record `cut` picks; return its log. */
 async function cutRun(flow: string, cfg: string, cut: (record: RunRecord) => boolean): Promise<string> {
-  let past = false;
+  let [past, crashed] = [false, false];
   const freeze = (_log: unknown, record: RunRecord) => {
+    crashed ||= past;
     if (past) throw new Error("simulated crash");
     past = cut(record);
   };
   const ended = await withAppendHook(freeze, () => run([flow, "--mcp-config", cfg], XAI_AGENT));
-  expect(ended.stderr).toContain("simulated crash");
+  expect([ended.code, crashed], ended.output).toEqual([70, true]);
   return join(tmp, `run-${runs}.jsonl`);
 }
 
@@ -665,43 +611,90 @@ test(
   SLOW,
 );
 
-test(
-  "a resume that lacks a server starts none of the others, whatever its flow calls by a bare name",
-  async () => {
-    // A host passed `whoami` as a server, for a bare name: `yian run` opens servers to look for its tool.
-    const text = AGENT_FLOW.replace("output:", "  call: {kind: call, call: whoami, runs_after: [worker]}\noutput:");
-    const files = { fake: marker("fake.pid"), whoami: marker("whoami.pid"), other: marker("other.pid") };
-    const server = (file: string) => mcpServer(stdio("--marker", file));
+// Each row: how the run was given the server: as `yian run` passes it, or as a program or an earlier yian did.
+test.each([
+  ["in the set `mcp`", (fake: McpServer) => ({ mcp: toolGroups({ fake }) })],
+  ["outside a set", (fake: McpServer) => ({ fake })],
+])(
+  "an agent in progress keeps a server its run was given %s",
+  async (_where, given) => {
+    const pid = marker();
+    const tools = given(mcpServer(stdio("--only", "echo", "--marker", pid)));
     const env = (name: string) => (Object.hasOwn(XAI_AGENT, name) ? XAI_AGENT[name as keyof typeof XAI_AGENT] : NO_ENV(name));
     const log = join(tmp, "host.jsonl");
-    const flow = await loadFlow(text);
+    const flow = await loadFlow(AGENT_FLOW);
     const crash = new Error("simulated crash");
-    let past = false;
+    let offered = false;
     const freeze = (_log: unknown, record: RunRecord) => {
-      if (past) throw crash;
-      past = record instanceof NodeStartedRecord && record.nodeId === "worker";
+      if (offered) throw crash;
+      offered = record instanceof NodeStepRecord && record.step["kind"] === "tools_offered";
     };
-    const tools = { fake: server(files.fake), whoami: server(files.whoami) };
     await expect(withAppendHook(freeze, () => runFlow(flow, {}, { log, tools, env }))).rejects.toBe(crash);
+    const cfg = config(join(tmp, "cfg.json"), { fake: stdio("--only", "echo", "--marker", pid) });
+
+    const resumed = await calling("fake_echo", { text: "hi" }, () => run(["--mcp-config", cfg], XAI_AGENT, log));
+
+    expect(resumed.result.code, resumed.result.output).toBe(0);
+    expect(resumed.read).toEqual(["hi"]);
+    await expectNoChildren(pid);
+  },
+  SLOW,
+);
+
+test(
+  "a log of a yian that passed each server alone goes on: the agent in progress keeps its own, a later one gets its own",
+  async () => {
+    const files = { a: marker("a.pid"), b: marker("b.pid"), c: marker("c.pid") };
+    const servers = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, stdio("--only", "echo", "--marker", file)]));
+    const flow = await loadFlow(`id: alone
+name: alone
+nodes:
+  first: {kind: agent, prompt: go, tools: [a]}
+  second: {kind: agent, prompt: go, tools: [b], runs_after: [first]}
+  third: {kind: agent, prompt: go, tools: [c], runs_after: [second]}
+output: \${third.output}
+`);
+    const log = join(tmp, "host.jsonl");
+    const env = (name: string) => (Object.hasOwn(XAI_AGENT, name) ? XAI_AGENT[name as keyof typeof XAI_AGENT] : NO_ENV(name));
+    const tools = Object.fromEntries(Object.entries(servers).map(([key, options]) => [key, mcpServer(options)]));
+    const crash = new Error("simulated crash");
+    let offered = false;
+    const freeze = (_log: unknown, record: RunRecord) => {
+      if (offered) throw crash;
+      offered = record instanceof NodeStepRecord && record.nodeId === "second" && record.step["kind"] === "tools_offered";
+    };
+    await expect(answering(() => withAppendHook(freeze, () => runFlow(flow, {}, { log, tools, env })))).rejects.toBe(crash);
+    expect(existsSync(files.c)).toBe(false);
+
+    const cfg = config(join(tmp, "cfg.json"), servers);
+    const resumed = await calling("b_echo", { text: "hi" }, () => run(["--mcp-config", cfg], XAI_AGENT, log));
+
+    expect([resumed.result.code, lastLine(resumed.result.stdout)], resumed.result.output).toEqual([0, "done"]);
+    expect(resumed.read).toEqual(["hi"]);
+    // The first agent had ended, so its server isn't started again; the third's starts with it.
+    expect([files.a, files.b, files.c].map((file) => pids(file).length)).toEqual([1, 2, 1]);
+    await expectNoChildren(...Object.values(files));
+  },
+  SLOW,
+);
+
+test(
+  "a run an earlier yian started with a server keyed `mcp` can't go on: the name is the set's now",
+  async () => {
+    const log = join(tmp, "host.jsonl");
+    const entry = stdio("--marker", marker());
+    const env = (name: string) => (Object.hasOwn(XAI_AGENT, name) ? XAI_AGENT[name as keyof typeof XAI_AGENT] : NO_ENV(name));
+    const flow = await loadFlow(granting("mcp"));
+    await crashAfter(8, () => runFlow(flow, {}, { log, tools: { mcp: mcpServer(entry) }, env }));
     const before = readFileSync(log);
-    const starts = () => Object.values(files).map((file) => (existsSync(file) ? pids(file).length : 0));
-    const started = starts();
-    const rest = config(join(tmp, "rest.json"), { whoami: stdio("--marker", files.whoami), other: stdio("--marker", files.other) });
 
-    const refused = await run(["--mcp-config", rest], XAI_AGENT, log);
+    const kept = await run(["--mcp-config", config(join(tmp, "cfg.json"), { mcp: entry })], XAI_AGENT, log);
+    const renamed = await run(["--mcp-config", config(join(tmp, "renamed.json"), { other: entry })], XAI_AGENT, log);
 
-    expect(refused.code, refused.output).toBe(1);
-    expect(refused.stderr).toContain("resume failed: this run was started with MCP server 'fake', which no MCP config read now enables");
+    expect([kept.code, renamed.code]).toEqual([1, 1]);
+    expect(kept.stderr).toContain("server 'mcp': the name is reserved");
+    expect(renamed.stderr).toContain("resume failed: this run was started with MCP server 'mcp'");
     expect(readFileSync(log)).toEqual(before);
-    expect(starts()).toEqual(started);
-    // Once it has finished, the same command prints its result, still starting none.
-    const ended = await answering(() => advance({ log, tools: { fake: server(files.fake), whoami: server(files.whoami) }, env }));
-    expect(ended.status, String(ended.failure?.message)).toBe("succeeded");
-    const all = starts();
-    const again = await run(["--mcp-config", rest], {}, log);
-    expect([again.code, lastLine(again.stdout)], again.output).toEqual([0, "done"]);
-    expect(starts()).toEqual(all);
-    await expectNoChildren(...Object.values(files).filter((file) => existsSync(file)));
   },
   SLOW,
 );
@@ -787,20 +780,15 @@ test(
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(join(skillDir, "SKILL.md"), "---\nname: brief\ndescription: Answer briefly.\n---\nBe brief.\n");
     const skills = loadSkills([join(home, ".claude", "skills")]);
-    const flow = flowFile(grantingFlow("echo", "brief"));
+    const flow = flowFile(grantingFlow("fake", "brief"));
     const log = join(tmp, "run.jsonl");
     const pid = marker();
     const cfg = config(join(tmp, "cfg.json"), { fake: stdio("--marker", pid) });
-    // Cut after START (the run start's five records and START's three): the run records the
-    // server's `echo` spec and the skill, and its AGENT never starts.
-    const loaded = await loadFlow(grantingFlow("echo", "brief"), { searchPaths: [tmp], sourceLabel: "flow.yaml" });
-    // Opened here, as `yian run` opens a server a bare name needs, so the bare `echo` reaches it.
-    const server = await mcpServer(stdio("--marker", pid)).open();
-    try {
-      await crashAfter(8, () => runFlow(loaded, {}, { log, tools: { fake: server }, skills, env }));
-    } finally {
-      await server.close();
-    }
+    // Cut after START (the run start's five records and START's three): the run records the skill,
+    // and its AGENT never starts.
+    const loaded = await loadFlow(grantingFlow("fake", "brief"), { searchPaths: [tmp], sourceLabel: "flow.yaml" });
+    const tools = { mcp: toolGroups({ fake: mcpServer(stdio("--marker", pid)) }) };
+    await crashAfter(8, () => runFlow(loaded, {}, { log, tools, skills, env }));
     // An edit the resume must not read: a tool no server has, a skill no folder holds.
     writeFileSync(flow, grantingFlow("nowhere", "missing-skill"));
 
@@ -819,8 +807,8 @@ test(
     expect(refused.stderr).toContain("--resume runs the flow recorded in the log; leave out <flow>");
     expect(result.code, result.output).toBe(0);
     expect(lastLine(result.stdout)).toBe("done");
-    // The cut run and the resume each started the recorded flow's server.
-    expect(pids(pid)).toHaveLength(2);
+    // Only the resume started the recorded flow's agent, so its server.
+    expect(pids(pid)).toHaveLength(1);
     await expectNoChildren(pid);
   },
   SLOW,
@@ -853,82 +841,33 @@ test("a bad config exits with its message", async () => {
 });
 
 test(
-  "a needed server that fails to open exits naming it",
+  "a server a TOOL node calls that doesn't start fails its node, naming the server",
   async () => {
     const cfg = config(join(tmp, "cfg.json"), { broken: { command: join(tmp, "missing") } });
 
-    const result = await run([toolFlow(), "--mcp-config", cfg]);
+    const result = await run([toolFlow("{broken: echo}"), "--mcp-config", cfg]);
 
     expect(result.code).toBe(1);
-    expect(result.output).toContain("MCP server 'broken'");
-    expect(flat(result.output)).toContain('the flow needs ["echo"], which no started server supplies');
+    expect(flat(result.stderr)).toContain("MCP server 'broken' didn't start");
   },
   SLOW,
 );
 
-test(
-  "a fresh run on the default log path that a server keeps from starting leaves no run folder",
-  async () => {
-    const cfg = config(join(tmp, "cfg.json"), { broken: { command: join(tmp, "missing") } });
-    const err: string[] = [];
-    const code = await main(["run", toolFlow(), "--mcp-config", cfg, "--quiet"], {
-      stdout: { write: async () => {} },
-      stderr: { write: async (text) => void err.push(text) },
-      stdin: new PassThrough(),
-      stderrStream: new PassThrough(),
-      env: (name) => (name === "HOME" ? home : undefined),
-    });
+test("a fresh run on the default log path that is refused leaves no run folder", async () => {
+  const err: string[] = [];
+  const code = await main(["run", toolFlow("echo"), "--quiet"], {
+    stdout: { write: async () => {} },
+    stderr: { write: async (text) => void err.push(text) },
+    stdin: new PassThrough(),
+    stderrStream: new PassThrough(),
+    env: (name) => (name === "HOME" ? home : undefined),
+  });
 
-    expect(code).toBe(1);
-    expect(err.join("")).toContain("MCP server 'broken'");
-    const runsDir = join(home, ".yian", "runs");
-    expect(readdirSync(runsDir).filter((name) => !name.startsWith("index.sqlite"))).toEqual([]);
-  },
-  SLOW,
-);
-
-test(
-  "the --json document of a needed server that fails to open keeps the error's notes",
-  async () => {
-    const cfg = config(join(tmp, "cfg.json"), {
-      broken: { command: join(tmp, "missing") },
-      gone: { command: join(tmp, "also-missing") },
-    });
-
-    const result = await run([toolFlow(), "--mcp-config", cfg, "--json"]);
-
-    expect(result.code).toBe(1);
-    const { error } = JSON.parse(result.stdout) as { error: { code: string; message: string; notes: string[] } };
-    expect(error.code).toBe("run.setup");
-    expect(error.message).toContain("MCP server 'broken'");
-    expect(error.notes).toHaveLength(2);
-    expect(error.notes[0]).toBe('the flow needs ["echo"], which no started server supplies');
-    expect(error.notes[1]).toContain("MCP server 'gone'");
-  },
-  SLOW,
-);
-
-test(
-  "a broken server the flow doesnt need is a warning",
-  async () => {
-    const pid = marker();
-    const cfg = config(join(tmp, "cfg.json"), {
-      broken: { command: join(tmp, "missing") },
-      c: stdio("--only", "echo", "--marker", pid),
-    });
-
-    const result = await run([toolFlow(), "--mcp-config", cfg]);
-
-    expect(result.code, result.output).toBe(0);
-    expect(lastLine(result.stdout)).toBe("hi");
-    const stderr = flat(result.stderr);
-    expect(stderr).toContain("warning: MCP server 'broken'");
-    expect(stderr).toContain("; skipped, the flow doesn't need it");
-    expect(pids(pid)).toHaveLength(1);
-    await expectNoChildren(pid);
-  },
-  SLOW,
-);
+  expect(code).toBe(1);
+  expect(err.join("")).toContain("run failed: ");
+  const runsDir = join(home, ".yian", "runs");
+  expect(readdirSync(runsDir).filter((name) => !name.startsWith("index.sqlite"))).toEqual([]);
+});
 
 test("a flow that needs no mcp tool reads no config", async () => {
   const flow = flowFile(PLAIN_FLOW);
@@ -943,6 +882,18 @@ test("a flow that needs no mcp tool reads no config", async () => {
   expect(fromUser.code, fromUser.output).toBe(0);
   expect(lastLine(fromUser.stdout)).toBe("plain");
   expect(withFlag.code, withFlag.output).toBe(0);
+});
+
+test("one tool yian doesn't have, among its own, is enough to read the configs", async () => {
+  mkdirSync(join(home, ".yian"));
+  writeFileSync(join(home, ".yian", "mcp.json"), "{not json");
+
+  const own = await answering(() => run([flowFile(granting("ask_user"))], XAI_AGENT));
+  const both = await answering(() => run([flowFile(granting("ask_user, fake"))], XAI_AGENT));
+
+  expect([own.code, lastLine(own.stdout)], own.output).toEqual([0, "done"]);
+  expect([both.code, both.stdout], both.output).toEqual([1, ""]);
+  expect(both.stderr).toContain("the MCP config is not valid JSON");
 });
 
 test.each([
@@ -979,29 +930,6 @@ test(
   SLOW,
 );
 
-test("a stop while servers start opens no more", async () => {
-  const files = { a: marker("a.pid"), b: marker("b.pid") };
-  const cfg = config(join(tmp, "cfg.json"), { a: stdio("--marker", files.a), b: stdio("--marker", files.b) });
-  const servers = loadMcpConfig([cfg], () => undefined);
-  const stop = new AbortController();
-  stop.abort();
-  const warned: string[] = [];
-  const warn = (message: string) => void warned.push(message);
-
-  const opened = await openMcpServers(
-    servers,
-    new Set(["echo"]),
-    new Set(),
-    new Set(),
-    { signal: stop.signal, warn },
-    async (selected) => selected,
-  );
-
-  expect(opened).toEqual({});
-  expect(Object.values(files).some((file) => existsSync(file))).toBe(false);
-  expect(warned).toEqual([]);
-});
-
 test("a server named like a registered tool exits", async () => {
   const shadowed = new FunctionTool({
     name: "shadowed",
@@ -1022,7 +950,7 @@ test("a server named like a registered tool exits", async () => {
   expect(result.code).toBe(1);
   expect(result.output).toContain(
     `${cfg}: server 'shadowed': the name is reserved (a registered tool or a yian built-in: take, sleep, ask, ` +
-      "ask_user, load_skill, background_list, background_wait, background_cancel)",
+      "ask_user, load_skill, background_list, background_wait, background_cancel, mcp)",
   );
   expect(existsSync(pid)).toBe(false);
 });
@@ -1053,44 +981,49 @@ test("a later file disables a user server", async () => {
   const result = await run([toolFlow(), "--mcp-config", cfg]);
 
   expect(result.code).toBe(1);
-  expect(flat(result.output)).toContain("tool 'echo', which isn't in this run's tools");
+  expect(flat(result.output)).toContain("TOOL node 'call' names {fake: echo}: unknown tool group 'fake'");
   expect(existsSync(pid)).toBe(false);
 });
 
-test("a TypeError or RangeError yian didn't throw is a bug, with its stack", async () => {
+test("a TypeError, a RangeError or an Error yian didn't throw is a bug, with its stack", async () => {
   const cfg = config(join(tmp, "cfg.json"), { fake: stdio() });
   const flow = toolFlow();
-  const open = McpServer.prototype.open;
-  const outcomes = [];
-  try {
-    for (const error of [
-      new TypeError("Cannot read properties of undefined (reading 'x')"),
-      new RangeError("Maximum call stack size exceeded"),
-      new YianTypeError("a bad value"),
-      new YianRangeError("a value out of range"),
-    ]) {
-      McpServer.prototype.open = async () => {
-        throw error;
-      };
-      outcomes.push(await run([flow, "--mcp-config", cfg]));
+  const claim = McpServer.prototype.claimForRun;
+  const thrown = async (error: Error, ...args: string[]) => {
+    McpServer.prototype.claimForRun = () => {
+      throw error;
+    };
+    try {
+      return await run([flow, "--mcp-config", cfg, ...args]);
+    } finally {
+      McpServer.prototype.claimForRun = claim;
     }
-  } finally {
-    McpServer.prototype.open = open;
-  }
-  const [typeBug, rangeBug, typeSetup, rangeSetup] = outcomes;
+  };
 
-  for (const bug of [typeBug!, rangeBug!]) {
+  const typeBug = await thrown(new TypeError("Cannot read properties of undefined (reading 'x')"));
+  const rangeBug = await thrown(new RangeError("Maximum call stack size exceeded"));
+  const plainBug = await thrown(new Error("no module named 'x'"));
+  // Known by its class, not its message.
+  const worded = await thrown(new Error("MCP servers need the MCP SDK; install it"));
+  const json = await thrown(new Error("no module named 'x'"), "--json");
+  const typeSetup = await thrown(new YianTypeError("a bad value"));
+  const rangeSetup = await thrown(new YianRangeError("a value out of range"));
+
+  // `main` prints its stack, not a `run failed:` line, and exits 70.
+  for (const bug of [typeBug, rangeBug, plainBug, worded, json]) {
     expect(bug.code).toBe(70);
     expect(bug.stderr).toContain("\n    at ");
     expect(bug.stderr).not.toContain("run failed:");
   }
-  expect(typeBug!.stderr).toContain("TypeError: Cannot read properties of undefined (reading 'x')\n    at ");
-  expect([typeSetup!.code, rangeSetup!.code]).toEqual([1, 1]);
-  expect(typeSetup!.output).toContain("run failed: a bad value");
-  expect(rangeSetup!.output).toContain("run failed: a value out of range");
+  expect(typeBug.stderr).toContain("TypeError: Cannot read properties of undefined (reading 'x')\n    at ");
+  // So a host reading --json tells a crash, with no document, from a reported failure.
+  expect(json.stdout).toBe("");
+  expect([typeSetup.code, rangeSetup.code]).toEqual([1, 1]);
+  expect(typeSetup.output).toContain("run failed: a bad value");
+  expect(rangeSetup.output).toContain("run failed: a value out of range");
 });
 
-test("a missing mcp sdk is a host error when the run opens a server on first use too", async () => {
+test("a missing mcp sdk is a host error", async () => {
   const cfg = config(join(tmp, "cfg.json"), { fake: stdio() });
   const flow = toolFlow("{fake: echo}");
   const openForRun = McpServer.prototype.openForRun;
@@ -1103,44 +1036,4 @@ test("a missing mcp sdk is a host error when the run opens a server on first use
   }
   expect(reported.code).toBe(1);
   expect(reported.output).toContain("run failed: MCP servers need the MCP SDK; install it");
-});
-
-test("only the missing mcp sdk import error is a host error", async () => {
-  const cfg = config(join(tmp, "cfg.json"), { fake: stdio() });
-  const flow = toolFlow();
-  const open = McpServer.prototype.open;
-  const failWith = (error: Error) => {
-    McpServer.prototype.open = async () => {
-      throw error;
-    };
-  };
-  const SDK = "MCP servers need the MCP SDK; install @modelcontextprotocol/client 2.3.1";
-  let reported;
-  let other;
-  let worded;
-  let json;
-  try {
-    failWith(new McpSdkMissingError(SDK));
-    reported = await run([flow, "--mcp-config", cfg]);
-    failWith(new Error("no module named 'x'"));
-    other = await run([flow, "--mcp-config", cfg]);
-    json = await run([flow, "--mcp-config", cfg, "--json"]);
-    // Known by its class, not its message.
-    failWith(new Error(SDK));
-    worded = await run([flow, "--mcp-config", cfg]);
-  } finally {
-    McpServer.prototype.open = open;
-  }
-
-  expect(reported.code).toBe(1);
-  expect(reported.output).toContain("run failed: MCP servers need the MCP SDK");
-  // Any other error is a bug: `main` prints its stack, not a `run failed:` line, and exits 70.
-  for (const bug of [other, worded, json]) {
-    expect(bug.code).toBe(70);
-    expect(bug.stderr).toContain("\n    at ");
-    expect(bug.stderr).not.toContain("run failed:");
-  }
-  expect(other.stderr).toContain("Error: no module named 'x'\n    at ");
-  // So a host reading --json tells a crash, with no document, from a reported failure.
-  expect(json.stdout).toBe("");
 });

@@ -1,5 +1,5 @@
 /**
- * Read `mcpServers` JSON files into unopened MCP servers for `yian run`.
+ * Read `mcpServers` JSON files into unopened MCP servers for the CLI's runs.
  *
  * The CLI reads the user's `~/.yian/mcp.json` when it exists, plus each file named with
  * `--mcp-config`; nothing is discovered from the working directory. Each file holds the common
@@ -15,11 +15,12 @@ import type { Env } from "../defaults.ts";
 import { reprText, shellQuote } from "../diagnostics.ts";
 import { homeDir, isSystemError, warn as platformWarn } from "../platform.ts";
 import { type McpServer, type McpServerOptions, mcpServer } from "../tools/mcp.ts";
-import { RESERVED_TOOL_NAMES } from "../tools/registry.ts";
+import { registeredTools, RESERVED_TOOL_NAMES } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../typesys/json.ts";
 import { type Value, writeAsJson, writeAsText } from "../typesys/values.ts";
-import { osReason } from "./utils.ts";
+import { printStyled } from "./render.ts";
+import { type CliIo, osReason, UsageError } from "./utils.ts";
 
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
   "command",
@@ -44,6 +45,23 @@ export class McpConfigError extends YianRangeError {
   override name = "McpConfigError";
 }
 
+/** The key of the tool set the CLI passes a run the configured MCP servers in. */
+export const MCP_SET = "mcp";
+
+/** Refuse a registered tool under the key yian passes the MCP servers under. */
+export function checkMcpSetName(): void {
+  if (!Object.hasOwn(registeredTools(), MCP_SET)) return;
+  throw new UsageError(`the registered tool \`${MCP_SET}\` has the name yian passes your MCP servers under; rename it`);
+}
+
+/** Return a `warn` for `loadMcpConfig` that prints each warning on `io.stderr`. */
+export function configWarning(io: CliIo): (message: string) => void {
+  return (message) => void printStyled(io, `warning: ${message}`, "yellow").catch(() => {});
+}
+
+/** Builds the configured servers, by name, new and not yet open: each `runFlow` and `advance` takes its own. */
+export type NewServers = () => Record<string, McpServer>;
+
 /**
  * Return the path of the user's MCP config file: `~/.yian/mcp.json`, whether or not it exists,
  * under `HOME` from `env` when set and non-empty, else the account's home directory.
@@ -53,7 +71,7 @@ export function userMcpConfig(env: Env): string {
 }
 
 /**
- * Read `mcpServers` files, in order, into unopened MCP servers keyed by name.
+ * Read `mcpServers` files, in order, into what builds their MCP servers, keyed by name.
  *
  * A later file's entry replaces an earlier entry of the same name whole; an entry with
  * `"disabled": true` drops the server, so `{"disabled": true}` alone turns off a server an earlier
@@ -71,22 +89,23 @@ export function userMcpConfig(env: Env): string {
  *
  * @param paths The config files to read, each of which must exist. Later files win.
  * @param env The variables `${VAR}` references expand from.
- * @param options `reserved` names no enabled server may take, such as the run's other tool ids
- *   (default none); `warn` receives each unknown-key warning (default yian's `warn`);
- *   `userConfig` is the path in `paths`, if any, that is the user's own config (`userMcpConfig`).
- * @returns The enabled servers by name, in a null-prototype record, each labelled with its name
- *   and not yet open. As in any JS record, integer-like names come first, then the rest in file order.
+ * @param options `reserved` names no enabled server may take beside those yian reserves, such as the
+ *   registered tools' (default none); `warn` receives each unknown-key warning (default yian's
+ *   `warn`); `userConfig` is the path in `paths`, if any, that is the user's own config (`userMcpConfig`).
+ * @returns A function that builds the enabled servers by name, in a null-prototype record, each
+ *   labelled with its name and not yet open. As in any JS record, integer-like names come first,
+ *   then the rest in file order.
  * @throws {McpConfigError} When a file can't be read or isn't JSON, has no `mcpServers` object,
  *   or an entry isn't an object, has both or neither of `command` and `url`, has a value of the
  *   wrong type, a `type` that is unknown, `"sse"`, or disagrees with `command`/`url`, references an
  *   unset variable without a default or holds a `$` in a default, fails `mcpServer`'s checks, or
- *   when an enabled server's name is in `reserved`; and when `userConfig` belongs to another user
- *   or has a group or other write bit (not on Windows, which has neither).
+ *   when an enabled server's name is one yian reserves or in `reserved`; and when `userConfig`
+ *   belongs to another user or has a group or other write bit (not on Windows, which has neither).
  *
  * @example
  * const user = userMcpConfig(processEnv);
  * const paths = statSync(user, { throwIfNoEntry: false })?.isFile() ? [user] : [];
- * const servers = loadMcpConfig(paths, processEnv, { userConfig: user });
+ * const servers = loadMcpConfig(paths, processEnv, { userConfig: user })();
  */
 export function loadMcpConfig(
   paths: readonly string[],
@@ -96,9 +115,9 @@ export function loadMcpConfig(
     warn = platformWarn,
     userConfig,
   }: { reserved?: Iterable<string>; warn?: (message: string) => void; userConfig?: string } = {},
-): Record<string, McpServer> {
+): NewServers {
   // Null-prototype records, so a server named `__proto__` stays data.
-  const servers: Record<string, McpServer> = Object.create(null);
+  const servers: Record<string, McpServerOptions> = Object.create(null);
   const sources: Record<string, string> = Object.create(null);
   for (const path of paths) {
     for (const [name, entry] of Object.entries(readEntries(path, path === userConfig))) {
@@ -111,16 +130,21 @@ export function loadMcpConfig(
       }
     }
   }
-  const taken = new Set(reserved);
+  const own = [...RESERVED_TOOL_NAMES, MCP_SET];
+  const taken = new Set([...own, ...reserved]);
   for (const name of Object.keys(servers)) {
     if (taken.has(name)) {
       throw new McpConfigError(
         `${sources[name]}: server ${reprText(name)}: the name is reserved (a registered tool or a yian` +
-          ` built-in: ${[...RESERVED_TOOL_NAMES].join(", ")}); rename the server`,
+          ` built-in: ${own.join(", ")}); rename the server`,
       );
     }
   }
-  return servers;
+  return () => {
+    const built: Record<string, McpServer> = Object.create(null);
+    for (const name of Object.keys(servers)) built[name] = mcpServer(servers[name]!);
+    return built;
+  };
 }
 
 /**
@@ -194,14 +218,14 @@ function readOwnFile(path: string): Buffer {
   }
 }
 
-/** Return the server one entry describes, or `null` when it is disabled. */
+/** Return the options of the server one entry describes, or `null` when it is disabled. */
 function build(
   path: string,
   name: string,
   entry: JsonValue,
   env: Env,
   warn: (message: string) => void,
-): McpServer | null {
+): McpServerOptions | null {
   const where = `${path}: server ${reprText(name)}`;
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
     throw new McpConfigError(`${where}: the entry must be an object, got ${kind(entry)}`);
@@ -259,16 +283,21 @@ function build(
           ]),
         );
 
-  const fields = {
+  const options = {
     command: expandText("command", command),
     args: args.map((arg, index) => expand(where, `args[${index}]`, arg, env)),
     env: expandRecord("env", vars),
     cwd: expandText("cwd", cwd),
     url: expandText("url", url),
     headers: expandRecord("headers", headers),
+    label: name,
+    concurrencySafe,
+    tools: tools ?? undefined,
   };
   try {
-    return mcpServer({ ...fields, label: name, concurrencySafe, tools: tools ?? undefined });
+    // Its checks: each later server is built from the same options.
+    mcpServer(options);
+    return options;
   } catch (error) {
     if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
     throw new McpConfigError(`${where}: ${error.message}`, { cause: error });

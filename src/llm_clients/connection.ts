@@ -36,7 +36,7 @@ import { BasicAuth } from "../llm/auth.ts";
 import type { EmbeddingModel } from "../llm/embeddings.ts";
 import { scrubError } from "../llm/errors.ts";
 import { LOOPBACK_HOSTS, type Scheduler } from "../platform.ts";
-import { YianRangeError } from "../typesys/errors.ts";
+import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isList, isRecord, valueRepr } from "../typesys/values.ts";
 import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES, PROVIDER_BASE_URL_ENV } from "./api_key_env.ts";
 import {
@@ -136,6 +136,31 @@ export type AgentConfig = Record<string, unknown>;
 
 /** A selection's default provider and its model, either of which may be absent. */
 export type Defaults = { provider?: string; model?: string };
+
+/**
+ * The saved connections a host gives its calls: a store, the path of one, or `false` for none, which
+ * leaves the environment's connections alone.
+ */
+export type Connections = string | ConnectionStore | false;
+
+/**
+ * Return the store `connections` gives, or `false`. Absent, it gives `undefined`: each call then uses
+ * the store its `env` names.
+ *
+ * @throws {TypeError} It is anything else. `null` isn't absent, so a host that finds no store of its
+ *   own never uses the one in the user's home by accident.
+ */
+export function connectionStore(
+  connections: Connections | undefined,
+  env: Env = processEnv,
+): ConnectionStore | false | undefined {
+  if (connections === undefined || connections === false || connections instanceof ConnectionStore) return connections;
+  if (typeof connections === "string" && connections !== "") return new ConnectionStore(connections, { env });
+  throw new YianTypeError(
+    "connections must be a store's path, a ConnectionStore or false: omit `connections` for the environment's " +
+      "store, or pass `false` for none",
+  );
+}
 
 /**
  * Say which agent has no model and the three ways to set one.
@@ -416,16 +441,20 @@ export function embeddingModel(text: string): EmbeddingModel {
 
 /**
  * Return the model a new VectorDB memory is made with when none is given: `YIAN_DEFAULT_EMBEDDING`,
- * else the saved default (`yian config embedding`), else `null`. `store` defaults to the store
- * `env` names.
+ * else `store`'s saved default (`yian config embedding`), else `null`. `store` defaults to the store
+ * `env` names; `false` is none.
  *
  * @throws {RangeError} The one in effect isn't `provider/model` on a provider with embeddings.
  * @throws AuthError The store can't be read.
  */
-export function defaultEmbedding(options: { env?: Env; store?: ConnectionStore } = {}): EmbeddingModel | null {
+export function defaultEmbedding(options: { env?: Env; store?: ConnectionStore | false } = {}): EmbeddingModel | null {
   const { env = processEnv } = options;
   const set = env("YIAN_DEFAULT_EMBEDDING") || null;
-  const text = set ?? (options.store ?? new ConnectionStore(null, { env })).read().defaultEmbedding;
+  const saved = () => {
+    const store = options.store ?? new ConnectionStore(null, { env });
+    return store === false ? null : store.read().defaultEmbedding;
+  };
+  const text = set ?? saved();
   if (text === null) return null;
   try {
     return embeddingModel(text);
@@ -469,13 +498,13 @@ function openaiEndpoint(env: Env = processEnv): string {
  * environment variable. The default provider is `YIAN_DEFAULT_PROVIDER`, else that of the overall
  * default connection (`defaultProvider`), else none; `YIAN_DEFAULT_MODEL` overrides its model. An
  * overall default that can't be used is the snapshot's `defaultError`: only an agent that sets no
- * provider needs it. `store` defaults to the store `env` names.
+ * provider needs it. `store` defaults to the store `env` names; `false` is none.
  *
  * Throws `RangeError` if `YIAN_DEFAULT_PROVIDER` names an unsupported provider, or a provider's
  * default connection is missing, another provider's or one this yian can't use, since a run must not
  * fall back to another account. Throws `AuthError` if the store cannot be read.
  */
-export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore } = {}): ConnectionSnapshot {
+export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore | false } = {}): ConnectionSnapshot {
   const { env = processEnv } = options;
   const store = options.store ?? new ConnectionStore(null, { env });
   const view = connectionView(store, env);
@@ -509,7 +538,8 @@ export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore
         );
       }
       models[each] = connection.model;
-      connections[each] = connectionRecord(connection, store.path);
+      // Only a store has saved connections.
+      connections[each] = connectionRecord(connection, (store as ConnectionStore).path);
     } else if (each === "openai") {
       const key = env("OPENAI_API_KEY");
       connections[each] = {
@@ -588,7 +618,8 @@ function defaultProvider(view: ConnectionView, env: Env): string | null {
 /**
  * Return what a run records of `connection`, saved in the store at `storePath`: its method, id and
  * settings, and an OpenAI or Azure one's endpoint. Another provider's endpoint is read with the
- * credential at the call. Never a secret or a header value.
+ * credential at the call. Never a secret or a header value. The path is for information: a call
+ * reads the store its host gives it, whatever path the record names.
  */
 export function connectionRecord(connection: SavedConnection, storePath: string): Connection {
   const { id, provider, method, endpoint, organization, project, headerNames } = connection;
@@ -875,7 +906,8 @@ function blockErrorText(provider: string, issue: Issue): string {
  * entry points. An unset provider or model comes from the snapshot's defaults and saved models. A
  * config with a model and a pinned connection returns without reading the snapshot. Any other gets
  * its provider's connection as `ConnectionSnapshot.bind` attaches it, including an Azure login's
- * endpoint as `base_url`. The snapshot is `snapshot`, else one read from `env` then.
+ * endpoint as `base_url`. The snapshot is `snapshot`, else one of `store` (default the store `env`
+ * names) and `env`, read then.
  *
  * With `recorded`, `config` is one a run bound: an Ollama one without a connection was bound to
  * `OLLAMA_BASE_URL`, so it stays so, whatever was saved since, and nothing is read.
@@ -885,7 +917,7 @@ function blockErrorText(provider: string, issue: Issue): string {
  */
 export function resolveModelConfig(
   config: Readonly<AgentConfig> | LLMConfig,
-  options: { snapshot?: ConnectionSnapshot; env?: Env; recorded?: boolean } = {},
+  options: { snapshot?: ConnectionSnapshot; env?: Env; store?: ConnectionStore | false; recorded?: boolean } = {},
 ): AgentConfig {
   const [validated, metadata] = splitModelConfig(config);
   const raw = setFields(validated);
@@ -894,7 +926,7 @@ export function resolveModelConfig(
     return raw;
   }
   if (options.recorded && validated.provider && validated.model && !KEYED.has(validated.provider)) return raw;
-  const snapshot = options.snapshot ?? connectionSnapshot({ env: options.env });
+  const snapshot = options.snapshot ?? connectionSnapshot({ env: options.env, store: options.store });
   const provider = validated.provider || snapshot.defaults.provider || null;
   const saved = provider !== null && Object.hasOwn(snapshot.providerModels, provider) ? snapshot.providerModels[provider] : null;
   const model = validated.model || saved || null;
@@ -975,7 +1007,8 @@ export interface ConnectionAccess {
  * Resolve what a call on the recorded `connection` sends, and where, while enforcing the recorded
  * identity.
  *
- * A `store` connection resolves the saved connection with its id, whose secret, header values and
+ * A `store` connection resolves the saved connection with its id in `store` (default the store `env`
+ * names; `false` has none), never in the file the record names. Its secret, header values and
  * endpoint come from one read. What it records must still be what the store says, so one removed or
  * replaced since fails instead of switching accounts, while a rotated key is used. `refresh` renews
  * an expiring OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. OpenAI
@@ -993,6 +1026,7 @@ export async function connectionCredentials(
   provider = "openai",
   options: {
     env?: Env;
+    store?: ConnectionStore | false;
     refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials>;
     signal?: AbortSignal;
     scheduler?: Scheduler;
@@ -1007,20 +1041,21 @@ export async function connectionCredentials(
           `run 'yian auth ${provider}' and start a new run`,
         { cause },
       );
+    const store = options.store ?? new ConnectionStore(null, { env });
+    if (store === false) throw changed(true);
     let stored: StoredConnection;
     try {
-      // `validateConnection` requires a saved connection's id and absolute store path.
-      stored = await new ConnectionStore(checked.store_path, { env, signal, scheduler }).credentials(
-        checked.credential_id!,
-        {
-          // `yian auth` saves a provider's connection under its name.
-          name: provider,
-          refresh:
-            provider === "openai"
-              ? (refresh ?? ((current) => new OpenAIAuth({ signal, scheduler }).refresh(current)))
-              : undefined,
-        },
-      );
+      // `validateConnection` requires a saved connection's id.
+      stored = await store.credentials(checked.credential_id!, {
+        // `yian auth` saves a provider's connection under its name.
+        name: provider,
+        refresh:
+          provider === "openai"
+            ? (refresh ?? ((current) => new OpenAIAuth({ signal, scheduler }).refresh(current)))
+            : undefined,
+        signal,
+        scheduler,
+      });
     } catch (error) {
       if (error instanceof ConnectionFault) throw changed(error.code === "provider.connection_missing", error);
       // A storage error names the file and its fix; logging in again would read the same file.
@@ -1033,7 +1068,8 @@ export async function connectionCredentials(
       throw error;
     }
     const { connection: current, credentials } = stored;
-    // An id keeps one identity, so only a record or a file changed by hand differs.
+    // An id keeps one identity, so only a record or a file changed by hand differs. The recorded
+    // path isn't part of it: the store may have moved.
     if (
       current.provider !== provider ||
       !isDeepStrictEqual(connectionRecord(current, checked.store_path!), checked)
@@ -1064,8 +1100,9 @@ export async function connectionCredentials(
  * credentials in first-seen order, possibly none.
  *
  * `config` is an `LLMConfig` or a record of yian values; `null` and `undefined` resolve like `{}`.
- * A `store` connection sends its saved secret, read as stored now, without refresh: its key and
- * header values, or its subscription tokens and account id, expired ones too. Otherwise (an
+ * A `store` connection sends its saved secret, read from `store` (as `connectionStore` takes it,
+ * default the store `env` names) as stored now, without refresh: its key and header values, or its
+ * subscription tokens and account id, expired ones too. Otherwise (an
  * `environment` or `legacy_environment` connection, or none) the client reads the first set
  * variable of `apiKeyEnvNames` (for Google, `GOOGLE_API_KEY` then `GEMINI_API_KEY`).
  * `AZURE_OPENAI_AD_TOKEN` is listed for `azure` whenever set. For `ollama`, a non-empty
@@ -1078,11 +1115,16 @@ export async function connectionCredentials(
  *
  * Throws `RangeError` only for a config that sets a credential field, such as `api_key`
  * (`credentialFieldError`): no call takes it, so leaving its value off the list would let it show.
+ * Throws `TypeError` for a `store` that `connectionStore` refuses.
  */
-export function callCredentials(config: unknown, options: { env?: Env } = {}): readonly string[] {
+export function callCredentials(
+  config: unknown,
+  options: { env?: Env; store?: Connections } = {},
+): readonly string[] {
   const refused = credentialFieldError(config);
   if (refused !== null) throw new YianRangeError(refused[1]);
-  return listedCredentials(config, options.env ?? processEnv);
+  const { env = processEnv } = options;
+  return listedCredentials(config, env, connectionStore(options.store, env));
 }
 
 /**
@@ -1092,14 +1134,14 @@ export function callCredentials(config: unknown, options: { env?: Env } = {}): r
  * provider alone, whatever its case. What was sent for it isn't known, so each of that provider's
  * key variables is listed beside its saved login.
  */
-function listedCredentials(config: unknown, env: Env): readonly string[] {
+function listedCredentials(config: unknown, env: Env, store: ConnectionStore | false | undefined): readonly string[] {
   const found: string[] = [];
   const value = config ?? {};
   let provider: unknown = null;
   let connection: unknown = null;
   let unresolved = false;
   const resolve = (from: LLMConfig | AgentConfig) => {
-    const resolved = resolveModelConfig(from, { env });
+    const resolved = resolveModelConfig(from, { env, store });
     [provider, connection] = [resolved["provider"] ?? null, resolved["_connection"] ?? null];
   };
   try {
@@ -1130,14 +1172,9 @@ function listedCredentials(config: unknown, env: Env): readonly string[] {
       found.push(...(unresolved ? keys : keys.slice(0, 1)));
     }
     // Last, since a store that can't be read throws.
-    if (source === "store" && isRecord(connection)) {
-      // A store connection without `store_path` adds nothing, and `ConnectionStore` takes only a
-      // string or null path.
-      const path = Object.hasOwn(connection, "store_path") ? connection["store_path"] : undefined;
+    if (source === "store" && isRecord(connection) && store !== false) {
       const id = connection["credential_id"];
-      if ((typeof path === "string" || path === null) && typeof id === "string") {
-        found.push(...new ConnectionStore(path, { env }).secrets(id));
-      }
+      if (typeof id === "string") found.push(...(store ?? new ConnectionStore(null, { env })).secrets(id));
     }
   } catch {}
   try {
@@ -1163,15 +1200,21 @@ function listedCredentials(config: unknown, env: Env): readonly string[] {
  * credential field has that field's value redacted too.
  *
  * `sent` is what the route's auth reported sending, which may no longer be what is stored: a key
- * rotated during the call is another one there. `env` is read only through `callCredentials`.
+ * rotated during the call is another one there. `env` and `store` are read only as `callCredentials`
+ * reads them; a `store` it would refuse counts as none.
  */
 export function scrubCallCredentials<T>(
   error: T,
   config: unknown,
-  options: { env?: Env; sent?: Iterable<string> } = {},
+  options: { env?: Env; store?: Connections; sent?: Iterable<string> } = {},
 ): T {
   try {
-    const keys = [...listedCredentials(config, options.env ?? processEnv), ...credentialFieldValues(config)];
+    const { env = processEnv } = options;
+    let store: ConnectionStore | false | undefined = false;
+    try {
+      store = connectionStore(options.store, env);
+    } catch {}
+    const keys = [...listedCredentials(config, env, store), ...credentialFieldValues(config)];
     // A throwing `sent` must not drop the config's credentials from the scrub.
     try {
       keys.push(...(options.sent ?? []));

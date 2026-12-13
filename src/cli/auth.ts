@@ -55,7 +55,7 @@ import {
   keylessEndpoint,
 } from "../llm_clients/connection.ts";
 import { defaultEndpoint, prefersResponses } from "../llm_clients/endpoints.ts";
-import { chatModelFromConfig, savedKeyId, type SavedKeys, warnOnce } from "../llm_clients/factory.ts";
+import { chatModelFromConfig, type SavedKeys, warnOnce } from "../llm_clients/factory.ts";
 import { listModels, ModelListError, timeoutMilliseconds } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
 import { redactKeys } from "../llm_clients/redact.ts";
@@ -695,16 +695,17 @@ export async function modelAnswers(
   const credentials = key === null ? null : new ApiKeyCredentials(key, headers);
   const names = credentials?.headers.map(([name]) => name) ?? [];
   // The login as a run records it once saved. `savedKeys` has its key already, so no store is read.
+  const id = "unsaved";
   const login: Connection = {
     method: key === null ? "none" : "api_key",
     source: "store",
-    credential_id: "unsaved",
+    credential_id: id,
     endpoint: provider === "azure" ? endpoint : null,
     store_path: "/",
     ...(names.length > 0 ? { header_names: names } : {}),
   };
   const snapshot = new ConnectionSnapshot({ defaults: {}, providerModels: {}, connections: { [provider]: login } });
-  const savedKeys: SavedKeys = new Map([[savedKeyId(login), { credentials, endpoint }]]);
+  const savedKeys: SavedKeys = new Map([[id, { credentials, endpoint }]]);
   const seconds = current().modelCheckTimeoutSeconds;
   const timedOut = new TimeoutError(`The model didn't reply within ${seconds} seconds`);
   let responsesOnly = false;
@@ -716,6 +717,7 @@ export async function modelAnswers(
           const chat = await (deps.chatModel ?? chatModelFromConfig)(sent, {
             env: io.env,
             snapshot,
+            connections: false,
             savedKeys,
             signal,
             onWarning: (message) => {

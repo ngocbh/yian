@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -891,6 +891,49 @@ test("a recorded connection that isn't what the store says is refused, so no fie
   expect(error.message).toStartWith("The saved anthropic connection this run uses changed");
 });
 
+test("a pinned connection is read from the store given, never from the file its record names", async () => {
+  const login = { provider: "anthropic", model: "m" };
+  const id = await seedLogin(env, { ...login, key: "sk-recorded" });
+  const recorded = connectionSnapshot({ env }).connections["anthropic"]!;
+  expect(recorded).toEqual(storeConnection(id));
+  const gone = "The saved anthropic connection this run uses is gone; run 'yian auth anthropic' and start a new run";
+
+  // The same store at another path: the id finds its connection, whatever path was recorded.
+  mkdirSync(join(home, "moved"), { mode: 0o700 });
+  const moved = new ConnectionStore(join(home, "moved", "auth.json"));
+  copyFileSync(authStore().path, moved.path);
+  const { credentials } = await connectionCredentials(recorded, "anthropic", { env, store: moved });
+  expect((credentials as ApiKeyCredentials).apiKey).toBe("sk-recorded");
+
+  // Another store doesn't have it, so nothing opens the recorded file.
+  const empty = new ConnectionStore(join(home, "moved", "other.json"));
+  for (const store of [empty, false] as const) {
+    const error = await rejected(connectionCredentials(recorded, "anthropic", { env, store }));
+    expect([error instanceof AuthError, error.message]).toEqual([true, gone]);
+  }
+  vars.set("YIAN_AUTH_FILE", empty.path);
+  expect((await rejected(connectionCredentials(recorded, "anthropic", { env }))).message).toBe(gone);
+});
+
+test("a snapshot without a store gives the environment's connections alone", async () => {
+  await seedLogin(env, { provider: "anthropic", key: "sk-saved", model: "saved-model" });
+  vars.delete("YIAN_DEFAULT_PROVIDER");
+  vars.delete("YIAN_DEFAULT_MODEL");
+  vars.set("OPENAI_API_KEY", "sk-environment");
+  const saved = connectionSnapshot({ env });
+  expect([saved.defaults, saved.connections["anthropic"]!.source]).toEqual([
+    { provider: "anthropic", model: "saved-model" },
+    "store",
+  ]);
+  const none = connectionSnapshot({ env, store: false });
+  expect([none.defaults, none.providerModels, none.connections["anthropic"]]).toEqual([{}, {}, ENVIRONMENT]);
+  expect(none.connections["openai"]!.source).toBe("environment");
+
+  await authStore().setDefaultEmbedding("openai/saved-embedding");
+  expect(defaultEmbedding({ env })).toEqual({ provider: "openai", model: "saved-embedding" });
+  expect(defaultEmbedding({ env, store: false })).toBeNull();
+});
+
 test("snapshot records saved settings without values", async () => {
   const savedHeader = "saved-gw-7c2e91";
   const openai = await seedLogin(env, {
@@ -1042,7 +1085,13 @@ describe("a saved connection's calls go to its endpoint with its credential, nev
         read.add(name);
         return env(name);
       };
-      const model = await chatModelFromConfig(bound, { env: recording, recorded: true, onWarning: () => {} });
+      const connections = authStore();
+      const model = await chatModelFromConfig(bound, {
+        env: recording,
+        connections,
+        recorded: true,
+        onWarning: () => {},
+      });
       expect(model).toBeDefined();
       const limits = new Set<string>(ENTRIES.map((entry) => entry.variable));
       expect([...read].filter((name) => !limits.has(name) && name !== "HOME")).toEqual(

@@ -8,12 +8,12 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import type { Env } from "../../src/defaults.ts";
 import { collect } from "../../src/llm/events.ts";
@@ -54,6 +54,7 @@ import { getKnownModels, getModelOptions, isKnownModel, MODEL_OPTIONS } from "..
 import { listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
 import { type Send, virtualScheduler } from "../../src/platform.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 import { testNode } from "../helpers/test_node.ts";
 
 // Each test's environment: a private, empty store and only the variables the test sets.
@@ -320,6 +321,41 @@ test("a host can tell whether the model a config builds takes an image, without 
   expect(chatModelTakesImages({ provider: "google", model: "models/gemini-2.5-flash" }, { env })).toBe(true);
   expect(chatModelTakesImages({ provider: "anthropic", model: "my-proxy-model" }, { env })).toBe(false);
   expect(() => chatModelTakesImages({}, { env })).toThrow(RangeError);
+});
+
+test("what a config's model is comes from the `connections` given, with no credential read", async () => {
+  // A subscription token that has expired: reading the credential would refresh it.
+  const own = join(home, "own", "auth.json");
+  mkdirSync(join(home, "own"), { mode: 0o700 });
+  const tokens = { accessToken: "access", refreshToken: "refresh", expiresAt: 1, accountId: "account" };
+  await seedLogin(own, { provider: "openai", tokens, model: "gpt-5.5" });
+  // Reading the environment's store would throw.
+  writeFileSync(vars.get("YIAN_AUTH_FILE")!, "not json", { mode: 0o600 });
+  vars.set("OPENAI_API_KEY", "sk-environment");
+  const credentials = spyOn(ConnectionStore.prototype, "credentials");
+  const secrets = spyOn(ConnectionStore.prototype, "secrets");
+  try {
+    const config = { provider: "openai", model: "gpt-5.5" };
+    for (const connections of [own, new ConnectionStore(own)]) {
+      expect(chatModelTarget(config, { env, connections }).subscription).toBe(true);
+      // The store's default login gives both.
+      expect(chatModelTakesImages({}, { env, connections })).toBe(true);
+      // A subscription refuses a setting only the API-key route takes.
+      const tuned = { ...config, openai: { temperature: 0.5 } };
+      expect(() => chatModelTakesImages(tuned, { env, connections })).toThrow("temperature");
+      expect(chatModelTakesImages(tuned, { env, connections: false })).toBe(true);
+    }
+    expect(chatModelTarget(config, { env, connections: false }).subscription).toBe(false);
+    expect(() => chatModelTakesImages({}, { env, connections: false })).toThrow("No model is set");
+    expect(() => chatModelTakesImages(config, { env })).toThrow("is malformed");
+    expect(() => chatModelTakesImages(config, { env, connections: null as unknown as false })).toThrow(
+      "omit `connections` for the environment's store, or pass `false` for none",
+    );
+    expect([credentials.mock.calls, secrets.mock.calls]).toEqual([[], []]);
+  } finally {
+    credentials.mockRestore();
+    secrets.mockRestore();
+  }
 });
 
 test("structured_output takes only native or prompt, and dumps when set", () => {

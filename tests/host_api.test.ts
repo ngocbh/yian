@@ -1521,10 +1521,10 @@ output: \${b.output}
     expect(requests.map(keyOf)).toEqual(["sk-environment"]);
   });
 
-  test("`false` fails an agent whose key the environment doesn't have, and resumes no saved connection", async () => {
+  test("`false` fails an agent whose key the environment doesn't have, and a resume with it stops until the store is given", async () => {
     const own = ownPath();
     await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
-    const [fresh, resumed, requests] = await besideDecoys({}, (runEnv) =>
+    const [fresh, requests] = await besideDecoys({}, (runEnv) =>
       withFetch(answer, async (sent) => {
         const flow = await loadFlow(PLAIN, { env: runEnv });
         const fresh = await runFlow(flow, {}, { env: runEnv, connections: false });
@@ -1533,18 +1533,19 @@ output: \${b.output}
           if (event instanceof NodeStarted && event.nodeId === "a") throw new Error("host stopped");
         };
         await rejected(runFlow(flow, {}, { log, env: runEnv, connections: own, onEvent: stop }));
-        return [fresh, await advance({ log, env: runEnv, connections: false }), sent];
+        const error = (await rejected(advance({ log, env: runEnv, connections: false }))) as Error;
+        expect(error.message).toContain("This run started with another auth file");
+        expect(sent).toEqual([]);
+        const resumed = await advance({ log, env: runEnv, connections: own });
+        expect(resumed.status, resumed.failure?.message).toBe("succeeded");
+        return [fresh, sent];
       }),
     );
     expect([fresh.status, fresh.failure!.message]).toEqual([
       "failed",
       expect.stringContaining("No OpenAI connection was selected"),
     ]);
-    expect([resumed.status, resumed.failure!.message]).toEqual([
-      "failed",
-      expect.stringContaining("This run started with another auth file"),
-    ]);
-    expect(requests).toEqual([]);
+    expect(requests.map(keyOf)).toEqual([OWN_KEY]);
   });
 
   test("a resume reads the store it is given, whatever path the run recorded", async () => {

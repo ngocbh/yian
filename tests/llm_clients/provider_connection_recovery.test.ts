@@ -1,29 +1,36 @@
-/** A resumed run keeps each provider's recorded connection. */
+/**
+ * A run keeps the connections it started with: a resume uses the recorded ones, and one that is gone
+ * or changed, or a store that can't be read, stops it unrecorded until the host puts that right.
+ */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { NodeStarted, type RunEvent } from "../../src/events.ts";
-import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { ModelCallFinished, NodeFailed, NodeStarted, type RunEvent } from "../../src/events.ts";
+import { ConnectionFault, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { Send } from "../../src/platform.ts";
-import { advance, runFlow, type RunFlowOptions } from "../../src/run.ts";
+import { advance, inspectRun, runFlow, type RunFlowOptions } from "../../src/run.ts";
+import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
   anthropicText,
   chatText,
+  inOrder,
   ollamaText,
   type Replier,
   recording,
   rejected,
   responsesText,
   type Sent,
+  toolReply,
 } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
@@ -89,6 +96,17 @@ function recorded(path: string): Record<string, any> {
   return JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload["effective_llm_by_static_path"]["agent"];
 }
 
+/** The records in the log at `path`. */
+const records = (path: string): { kind: string; payload: Record<string, any> }[] =>
+  readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+
+/** The kinds of the records in the log at `path`. */
+const kindsOf = (path: string): string[] => records(path).map((record) => record.kind);
+
+/** The kinds of the steps in the log at `path`. */
+const stepsOf = (path: string): string[] =>
+  records(path).flatMap(({ kind, payload }) => (kind === "node_step" ? [payload.step.kind] : []));
+
 test("a run records its connection's id, and resumes on it after its key was rotated", async () => {
   const { env, auth, path } = fresh();
   const login = { provider: "anthropic", model: "claude-x", endpoint: "https://gw.example" };
@@ -138,19 +156,20 @@ test.each([
 test("a run never resumes on another connection: one saved since for another endpoint, or an older yian's login", async () => {
   const login = { provider: "anthropic", key: "new-key", model: "claude-x" };
   const changed = "The saved anthropic connection this run uses changed; restore it to resume this run, or start a new run";
-  /** Start a run, change what it finds on resume, and return how the resume failed. */
+  /** Start a run, change what it finds on resume, and return what stopped the resume. */
   const resumed = async (change: (at: { env: Env; auth: string; path: string }) => unknown) => {
     const at = fresh();
     await seedLogin(at.env, { ...login, key: "old-key" });
     await interrupt(await flowOf(at.env, "anthropic", "claude-x"), at.path, { env: at.env });
     await change(at);
     const models = recording(at.env, answers("ok"));
-    const result = await advance({ log: at.path, models, env: at.env });
-    expect([result.status, models.requests]).toEqual(["failed", []]);
+    const error = (await rejected(advance({ log: at.path, models, env: at.env }))) as Error;
+    expect(models.requests).toEqual([]);
+    expect(kindsOf(at.path)).not.toContain("node_failed");
     expect(readFileSync(at.path, "utf8")).not.toContain("-key");
-    return result.failure!.message;
+    return error.message;
   };
-  expect(await resumed(({ env }) => seedLogin(env, { ...login, endpoint: "https://gw.example" }))).toContain(changed);
+  expect(await resumed(({ env }) => seedLogin(env, { ...login, endpoint: "https://gw.example" }))).toBe(changed);
 
   // An older yian recorded its login's id, which no connection has.
   const older = ({ path }: { path: string }) => {
@@ -158,7 +177,7 @@ test("a run never resumes on another connection: one saved since for another end
     expect(text).toMatch(/c_[0-9a-f]{32}/);
     writeFileSync(path, text.replaceAll(/c_[0-9a-f]{32}/g, "a".repeat(32)));
   };
-  expect(await resumed(older)).toContain(changed);
+  expect(await resumed(older)).toBe(changed);
   // Its store, if still there, is refused as version 1.
   const versionOne = { version: 1, default_provider: null, providers: {} };
   const message = await resumed((at) => {
@@ -183,19 +202,132 @@ test("environment connection never switches to a later login", async () => {
   expect(models.requests.map(keyOf)).toEqual(models.requests.map(() => "env-key"));
 });
 
-test("removed login fails cleanly", async () => {
-  const { env, path } = fresh();
-  await seedLogin(env, { provider: "anthropic", key: "old-key", model: "claude-x" });
-  const flow = await flowOf(env, "anthropic", "claude-x");
-  await interrupt(flow, path, { env });
+describe("a run whose connection goes stops unrecorded, and goes on once it is back", () => {
+  const TWO_AGENTS = `id: two
+name: two
+nodes:
+  first: {kind: agent, prompt: hi, llm_config: {provider: anthropic, model: claude-x}}
+  second:
+    kind: agent
+    prompt: \${said}
+    input: {said: "\${first.output}"}
+    llm_config: {provider: anthropic, model: claude-x}
+output: \${second.output}
+`;
+  /** Give the connection in the store at `auth` another id, as saving another login under its name does. */
+  const replace = (auth: string) => {
+    const text = readFileSync(auth, "utf8");
+    expect(text).toMatch(/c_[0-9a-f]{32}/);
+    writeFileSync(auth, text.replaceAll(/c_[0-9a-f]{32}/g, `c_${"0".repeat(32)}`), { mode: 0o600 });
+  };
+  const GONE =
+    "The saved anthropic connection this run uses is gone; restore it to resume this run, or run `yian connection add anthropic` " +
+    "and start a new run";
 
-  await new ConnectionStore(null, { env }).remove("anthropic");
-  const models = recording(env, answers("ok"));
-  const result = await advance({ log: path, models, env });
+  test.each<[string, (auth: string) => void, string | null]>([
+    ["is gone", (auth) => rmSync(auth), "provider.connection_missing"],
+    ["is another one", replace, "provider.connection_changed"],
+    ["can't be read", (auth) => writeFileSync(auth, "not json", { mode: 0o600 }), null],
+  ])("the one a later agent needs %s", async (_, change, code) => {
+    const { env, auth, path } = fresh();
+    await seedLogin(env, { provider: "anthropic", key: "saved-key", model: "claude-x" });
+    const saved = readFileSync(auth);
+    const models = recording(env, (sent, count) => {
+      if (count === 1) change(auth);
+      return answers("one", "two")(sent, count);
+    });
+    const events: RunEvent[] = [];
+    const onEvent = (event: RunEvent) => void events.push(event);
+    const flow = await loadFlow(TWO_AGENTS, { env });
+    const error = (await rejected(runFlow(flow, {}, { log: path, models, env, onEvent }))) as Error;
+    if (code === null) {
+      expect(error).toBeInstanceOf(StorageError);
+      expect(error.message).toContain(auth);
+    } else {
+      expect(error).toBeInstanceOf(ConnectionFault);
+      expect(error).toMatchObject({ code, provider: "anthropic" });
+      if (code === "provider.connection_missing") expect(error.message).toBe(GONE);
+    }
+    expect(events.filter((event) => event instanceof NodeFailed)).toEqual([]);
+    expect(models.requests).toHaveLength(1);
 
-  expect(result.status).toBe("failed");
-  expect(result.failure!.message).toContain("run `yian connection add anthropic` and start a new run");
-  expect(models.requests).toEqual([]);
+    // The log says the start was cut short, and nothing of why or of where the store is.
+    const log = readFileSync(path, "utf8");
+    expect(kindsOf(path)).not.toContain("node_failed");
+    expect(log.slice(log.indexOf("\n"))).not.toContain(auth);
+    expect(log).not.toContain("this run uses");
+    expect(inspectRun(path).status).toBe("crashed");
+
+    // Resumed too early it stops the same way, however often.
+    for (let i = 0; i < 4; i++) {
+      expect(((await rejected(advance({ log: path, models, env }))) as Error).message).toBe(error.message);
+    }
+    writeFileSync(auth, saved, { mode: 0o600 });
+    const result = await advance({ log: path, models, env });
+    expect([result.status, result.output]).toEqual(["succeeded", "two"]);
+    expect(models.requests.map(keyOf)).toEqual(["saved-key", "saved-key"]);
+  });
+
+  const LOOP = `id: loop
+name: loop
+nodes:
+  agent: {kind: agent, prompt: hi, tools: [act], llm_config: {provider: openai, model: gpt-x}}
+output: \${agent.output}
+`;
+  /** The `act` tool, which runs `act` and counts its calls. */
+  const acting = (act: () => unknown) => {
+    const calls = { count: 0 };
+    const tool = new FunctionTool({
+      name: "act",
+      description: "Act.",
+      parametersJsonSchema: { type: "object", properties: {} },
+      execute: async () => {
+        calls.count++;
+        await act();
+        return "acted";
+      },
+    });
+    return { tools: { act: tool }, calls };
+  };
+
+  test.each<[string, (auth: string) => void, typeof ConnectionFault | typeof StorageError]>([
+    ["is gone", (auth) => rmSync(auth), ConnectionFault],
+    ["can't be read", (auth) => writeFileSync(auth, "not json", { mode: 0o600 }), StorageError],
+  ])("a subscription that %s at a later request of the loop", async (_, change, fault) => {
+    const { env, auth, path } = fresh();
+    const tokens = { accessToken: "at-1", refreshToken: "rt-1", expiresAt: 4102444800, accountId: "acct" };
+    await seedLogin(env, { provider: "openai", tokens, model: "gpt-x" });
+    const saved = readFileSync(auth);
+    const { tools, calls } = acting(() => change(auth));
+    const models = recording(env, inOrder(toolReply("act", "{}"), responsesText("done")));
+    const flow = await loadFlow(LOOP, { env });
+    const events: RunEvent[] = [];
+    const onEvent = (event: RunEvent) => void events.push(event);
+    expect(await rejected(runFlow(flow, {}, { log: path, tools, models, env, onEvent }))).toBeInstanceOf(fault);
+    expect(models.requests).toHaveLength(1);
+    expect(stepsOf(path)).toEqual(["model_call", "tool_result"]);
+    expect(events.filter((event) => event instanceof ModelCallFinished && event.error !== null)).toEqual([]);
+
+    expect(await rejected(advance({ log: path, tools, models, env }))).toBeInstanceOf(fault);
+    writeFileSync(auth, saved, { mode: 0o600 });
+    const result = await advance({ log: path, tools, models, env });
+    expect([result.status, result.output]).toEqual(["succeeded", "done"]);
+    // What was recorded is replayed: neither the first request nor the tool runs again.
+    expect([models.requests.length, calls.count]).toEqual([2, 1]);
+    expect(stepsOf(path)).toEqual(["model_call", "tool_result", "model_call"]);
+  });
+
+  test.each(["rotated", "removed"])("but an API key %s while a tool runs stops nothing: the start keeps the key it read", async (how) => {
+    const { env, path } = fresh();
+    const login = { provider: "openai", model: "gpt-x" };
+    await seedLogin(env, { ...login, key: "old-key" });
+    const store = new ConnectionStore(null, { env });
+    const { tools } = acting(() => (how === "rotated" ? seedLogin(env, { ...login, key: "new-key" }) : store.remove("openai")));
+    const models = recording(env, inOrder(toolReply("act", "{}"), responsesText("done")));
+    const result = await runFlow(await loadFlow(LOOP, { env }), {}, { log: path, tools, models, env });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map(keyOf)).toEqual(["old-key", "old-key"]);
+  });
 });
 
 test("ollama resume never reads the snapshot", async () => {

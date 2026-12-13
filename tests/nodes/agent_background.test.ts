@@ -15,7 +15,8 @@ import { ModelCallStarted, ToolCallFinished } from "../../src/events.ts";
 import { BUILTIN, install } from "../../src/defaults.ts";
 import { ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
-import { capRefusal, windowed } from "../../src/nodes/agent/background.ts";
+import { StorageError } from "../../src/llm_clients/auth/store.ts";
+import { callEnd, capRefusal, windowed } from "../../src/nodes/agent/background.ts";
 import { Interrupted } from "../../src/nodes/agent/interrupts.ts";
 import { TOOL_INTERRUPTED_OUTCOME } from "../../src/nodes/agent/results.ts";
 import { CapabilityFault, Output } from "../../src/nodes/base.ts";
@@ -210,6 +211,9 @@ test("the adopted call's end is the agent's rendering: a value, an error, a back
     { outcome: "done", text: "n", result: "n" },
     { outcome: "failed", text: "a call in the background can't pend", result: "a call in the background can't pend" },
   ]);
+  // The model reads a call's end, so it isn't told where a store that can't be read is.
+  const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+  expect(callEnd("a", { error: store }).text).toBe("The host's saved connections can't be read; only the host can fix that");
   background.adopted[0]!.abort(new Error("stop it"));
   expect(a!.calls[0]!.ctx.signal.reason).toEqual(new Error("stop it"));
 

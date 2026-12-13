@@ -81,9 +81,11 @@ test("saved identity is recorded and resume refuses reconnect", async () => {
   expect(config["_connection"]["credential_id"]).toBe(credentialId);
   expect(readFileSync(path, "utf8")).not.toContain("secret");
   await seedLogin(env, { provider: "openai", key: "new-key", model: "different-model" });
-  const result = await advance({ log: path, models, env });
-  expect(result.status).toBe("failed");
-  expect(result.failure!.message).toContain("changed");
+  const error = (await rejected(advance({ log: path, models, env }))) as Error;
+  expect(error.message).toBe(
+    "The saved openai connection this run uses changed; restore it to resume this run, or start a new run",
+  );
+  expect(models.requests).toEqual([]);
 });
 
 test("old api record resumes via api despite saved subscription", async () => {

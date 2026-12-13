@@ -297,9 +297,7 @@ test("a pinned record whose endpoint isn't its connection's is refused, as on a 
   expect((await rejected(build(config, send))).message).toBe(CHANGED);
   const flow = await loadFlow(SLOW_THEN_AGENT.replace("{extra}", ""));
   const models = { env, createModel: () => build(config, send) };
-  const result = await runFlow(flow, { topic: "x" }, { env, models });
-  expect(result.status).toBe("failed");
-  expect(result.failure?.message).toContain(CHANGED);
+  expect((await rejected(runFlow(flow, { topic: "x" }, { env, models }))).message).toBe(CHANGED);
   expect(requests).toEqual([]);
   const { credentials, endpoint } = await connectionCredentials({ ...pinned, endpoint: GATEWAY }, "openai", { env });
   expect([(credentials as ApiKeyCredentials).apiKey, endpoint]).toEqual(["gateway-key", GATEWAY]);

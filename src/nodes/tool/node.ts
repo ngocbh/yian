@@ -75,6 +75,7 @@ import {
   type CompleteResult,
   Output,
   Pending,
+  storageFault,
 } from "../base.ts";
 import { BindingError, type ReservedReads } from "../binding.ts";
 import { acceptsNull, type CallableHint, type CallView, HostToolCall, outputContractType } from "../contracts.ts";
@@ -907,7 +908,8 @@ export class ToolNode extends Node {
         break;
       } catch (thrown) {
         // A stop or a host fault is neither retried nor recorded.
-        if (signal?.aborted || thrown instanceof CapabilityFault) throw thrown;
+        const fault = storageFault(thrown);
+        if (signal?.aborted || fault instanceof CapabilityFault) throw fault;
         // The server's errors name it by its label; the steps, the failure and the text a flow
         // tool's caller reads name it by its key.
         const named = server === null ? thrown : tools.servers!.keyed(server, thrown);

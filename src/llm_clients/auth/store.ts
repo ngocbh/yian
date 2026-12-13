@@ -18,6 +18,7 @@ import {
   sqliteErrorCode,
   waitForLock,
 } from "../../platform.ts";
+import { MODEL_TEXT } from "../../tools/errors.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
@@ -120,11 +121,12 @@ function hasKeys(value: Record<string, unknown>, keys: readonly string[]): boole
  * restoring the file keeps them. `retryable` is set only when a wait for a lock timed out, so
  * trying again later may succeed; anything else needs the file or folder fixed.
  *
- * Its name stays "AuthError", as a run failure's `cause_type` shows it; a failed model call
- * records it as `StorageError` (`isStorageError`), so a replay rebuilds it. Its message may name
- * the auth file, so a host relaying errors to others checks `isStorageError` first.
+ * Its name stays "AuthError". A run it stops records nothing of it and can be resumed; a failed model call
+ * an older yian recorded is rebuilt as one. Its message may name the auth file, so a host relaying errors to
+ * others checks `isStorageError` first, and a model reads `MODEL_TEXT`'s text instead.
  */
 export class StorageError extends AuthError {
+  readonly [MODEL_TEXT] = "The host's saved connections can't be read; only the host can fix that";
   readonly damaged: boolean;
   readonly retryable: boolean;
 

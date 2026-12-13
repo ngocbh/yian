@@ -73,7 +73,7 @@ import {
   type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
-import type { ConnectionStore } from "./llm_clients/auth/store.ts";
+import { type ConnectionStore, isStorageError } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
 import { givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
@@ -130,7 +130,7 @@ import { seqList, wakeAt } from "./runtime/waits.ts";
 import type { Skill } from "./skills/catalog.ts";
 import { DEFAULT_PEOPLE } from "./tools/background.ts";
 import { pending, TAKE, type ToolContext } from "./tools/context.ts";
-import { ReportedToolError } from "./tools/errors.ts";
+import { modelText, ReportedToolError } from "./tools/errors.ts";
 import { checkGateText } from "./tools/gate.ts";
 import {
   type FunctionTool,
@@ -832,6 +832,14 @@ interface Owned {
 
 /** The refusals of a delivery made again that say it landed before, or that the run moved past it. */
 const LANDED: ReadonlySet<DeliveryRefusal> = new Set(["ended", "unknown_call", "call_settled"]);
+
+/**
+ * Return what an owner's model may read of `error`, why a child didn't start or move: its message, but not
+ * an auth store's (`isStorageError`), which may name the store's file.
+ */
+function readableText(error: unknown): string {
+  return isStorageError(error) ? modelText(error) : ((error as Error | null)?.message ?? String(error));
+}
 
 /** The terminal statuses: no pass follows them. */
 const ENDED: ReadonlySet<ChildStatus["status"]> = new Set(["succeeded", "failed", "cancelled"]);
@@ -2032,10 +2040,12 @@ export class ChildFlows {
       started.reject(error);
       // A halted driver leaves the run as it is, and a child that never started has no status.
       if (child.halt.signal.aborted || !child.started) return;
+      // Its note leaves out where the store is, which only the host may read.
+      if (isStorageError(error)) warn(`run ${child.id} stopped: ${error.message}`);
       this.#publish(child, {
         run: child.id,
         status: "failed",
-        note: `couldn't move the run: ${(error as Error | null)?.message ?? String(error)}`,
+        note: `couldn't move the run: ${readableText(error)}`,
         log: child.log,
       });
       this.#settled(child);
@@ -3394,7 +3404,7 @@ export function childFlows<T extends ChildFlowTarget>(
         try {
           ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, name, project }));
         } catch (error) {
-          if (error instanceof Error) return `not started: ${error.message}`;
+          if (error instanceof Error) return `not started: ${readableText(error)}`;
           throw error;
         }
         return show(owner.status(id), ctx);

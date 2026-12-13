@@ -16,6 +16,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { NodeStarted, type RunEvent } from "../../src/events.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionFault } from "../../src/llm_clients/auth/index.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import type { CallNode } from "../../src/nodes/call/node.ts";
 import { advance, runFlow } from "../../src/run.ts";
@@ -29,6 +30,7 @@ import {
   type Sent,
   serving,
   textReply,
+  withFetch,
 } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-run-base-url-"));
@@ -212,6 +214,44 @@ describe("an environment key never goes to another resource than AZURE_OPENAI_EN
     expect(error).toBeInstanceOf(RangeError);
     expect(error.message).toStartWith(`Agent 'agent': ${message}`);
     expect(existsSync(path)).toBe(false);
+  });
+});
+
+test.each([
+  ["a config only its call knows", true],
+  ["a resume since the variable moved", false],
+])("what a run start can't see, its call refuses unrecorded: %s", async (_, atCall) => {
+  // The model comes from an earlier node, so the run starts without the agent's whole config.
+  const picked = `id: az
+name: az
+nodes:
+  pick: {kind: code, output: !str, code: "return 'deploy-a'"}
+  agent:
+    kind: agent
+    prompt: hi
+    llm_config: {provider: azure, model: '\${pick.output}', base_url: "${AZURE_RESOURCE}"}
+output: \${agent.output}
+`;
+  const path = join(fresh(), "run.jsonl");
+  const elsewhere = azureAt("https://other.openai.azure.com");
+  const flow = await loadFlow(atCall ? picked : AZURE_FLOW, { env: azureEnv });
+  if (!atCall) {
+    const stopped = await rejected(runFlow(flow, {}, { log: path, onEvent: stopBeforeModel, env: azureEnv }));
+    expect((stopped as Error).message).toContain("host stopped");
+  }
+  await withFetch(answers("ok"), async (requests) => {
+    const error = await rejected(
+      atCall ? runFlow(flow, {}, { log: path, env: elsewhere }) : advance({ log: path, env: elsewhere }),
+    );
+    expect(error).toBeInstanceOf(ConnectionFault);
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "env:AZURE_OPENAI_API_KEY" });
+    expect((error as Error).message).toStartWith("llm_config.base_url names another Azure resource than AZURE_OPENAI_ENDPOINT");
+    expect(requests).toEqual([]);
+    expect(readFileSync(path, "utf8")).not.toContain("another Azure resource");
+
+    const result = await advance({ log: path, env: azureEnv });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(sentTo(requests)).toEqual([[azureUrl(AZURE_RESOURCE, "deploy-a"), "sk-azure-environment"]]);
   });
 });
 

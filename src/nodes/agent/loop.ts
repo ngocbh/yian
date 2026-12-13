@@ -101,7 +101,17 @@ import { YianRangeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import { formatRecordTime, parseDuration } from "../../typesys/temporal.ts";
 import { rejectDeepNesting, type Type, TypeCheckError, type ValueRecord } from "../../typesys/values.ts";
-import { CapabilityFault, Output, Pending, type RebuiltRequest, type RebuiltRequests, type ShownEnd, type SteerInbox } from "../base.ts";
+import {
+  CapabilityFault,
+  credentialFault,
+  Output,
+  Pending,
+  type RebuiltRequest,
+  type RebuiltRequests,
+  type ShownEnd,
+  type SteerInbox,
+  storageFault,
+} from "../base.ts";
 import type { CallView } from "../contracts.ts";
 import {
   AgentLoopError,
@@ -192,7 +202,8 @@ import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, ty
  * @throws OutputTruncatedError when a reply was cut off at the token limit with no runnable call.
  * @throws CapabilityFault when a recorded call doesn't match the rebuilt request
  *   (`AgentSteps.takeRecorded`), or the loop was cut with no pending interrupt.
- * @throws Whatever building or calling the model throws (marked by `markModelFailure`), a stop's
+ * @throws Whatever building or calling the model throws (marked by `markModelFailure`), as a
+ *   `CapabilityFault` when only the host can put its credentials right (`credentialFault`), a stop's
  *   reason, a tool's own error other than a reported one, what a parameters validator throws
  *   other than its issues, a result `toolText` refuses, or `generateStructured`'s
  *   `OutputInvalidError`. The host inbox's faults pass through.
@@ -217,8 +228,9 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     });
   } catch (error) {
     // Building the model resolves its credentials, which can fail as refused ones.
-    markModelFailure(error);
-    throw error;
+    const fault = credentialFault(error);
+    markModelFailure(fault);
+    throw fault;
   }
   ctx.sent = () => (model instanceof RouteModel ? model.route.auth.credentials() : []);
   checkStopped(ctx);
@@ -1742,6 +1754,8 @@ async function runGroup(
           try {
             if (planned.window === null) return await planned.invoke(controller.signal);
             return await runInWindow(turn, planned, startedAt!, controller.signal);
+          } catch (error) {
+            throw storageFault(error);
           } finally {
             // A call that returned never learns of a later interrupt or steer.
             unlinks.get(planned)!();

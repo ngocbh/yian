@@ -10,6 +10,8 @@ import { END_ID, FlowOutput, START_ID } from "../../src/compile/model.ts";
 import { current, forget, install } from "../../src/defaults.ts";
 import type { Failure } from "../../src/diagnostics.ts";
 import { NodeFailed, type RunEvent, RunFailed, RunSucceeded } from "../../src/events.ts";
+import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
+import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { CapabilityFault, HostOutputError, NodeKind, Output } from "../../src/nodes/base.ts";
 import { NodeSteps, Parameter, ValueContract } from "../../src/nodes/contracts.ts";
 import { backoff, ToolAttemptsFailed, ToolNode } from "../../src/nodes/tool/node.ts";
@@ -532,6 +534,19 @@ test("a capability fault from the tool is neither retried nor recorded", async (
   expect(flaky.seen).toHaveLength(1);
   expect(sleeps).toEqual([]);
   expect(recorded).toEqual([]);
+});
+
+test("a store the tool can't read is the host's fault, neither retried nor recorded, but a connection the tool lacks is its own", async () => {
+  const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+  const down = await runDirect(new FlakyTool([store]).tool, { retries: 2 });
+  expect(down.error).toBeInstanceOf(CapabilityFault);
+  expect((down.error as CapabilityFault).original).toBe(store);
+  expect([down.sleeps, down.recorded]).toEqual([[], []]);
+
+  const missing = () => new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+  const gone = await runDirect(new FlakyTool([missing(), missing()]).tool, { retries: 1 });
+  expect(gone.error).toBeInstanceOf(ToolAttemptsFailed);
+  expect(gone.recorded.length).toBeGreaterThan(0);
 });
 
 test("an execute returning a rejected promise is retried like any error", async () => {

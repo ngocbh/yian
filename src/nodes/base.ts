@@ -33,6 +33,8 @@ import type {
 } from "../events.ts";
 import { ExpressionError, parseCondition, promptRefs, Verbatim } from "../expr/index.ts";
 import { type DeclaredTypes, evaluateWhenRecord, localDeclared } from "../expr/expressions.ts";
+import { ConnectionFault } from "../llm_clients/auth/common.ts";
+import { isStorageError } from "../llm_clients/auth/store.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import type { Request, ToolSpec } from "../llm/messages.ts";
 import type { MemorySession } from "../memory/base.ts";
@@ -588,6 +590,25 @@ export class CapabilityFault extends Error {
     super(markerMessage(original), { cause: original });
     this.original = original;
   }
+}
+
+/**
+ * Return `error`, what a model's credentials threw, as the `CapabilityFault` of one only the host can put
+ * right: its connection is gone or changed (`ConnectionFault`), or the auth store can't be read
+ * (`storageFault`). The run then stops with no record of it, so it resumes once it is put right. Any other
+ * error comes back as it is.
+ */
+export function credentialFault(error: unknown): unknown {
+  return error instanceof ConnectionFault ? new CapabilityFault(error) : storageFault(error);
+}
+
+/**
+ * Return `error` as a `CapabilityFault` if the auth store can't be read (`isStorageError`), whose message may
+ * name its file, so no record, model or flow reads it. What a tool throws goes through this alone: a
+ * connection a tool's own model lacks is that tool's failure.
+ */
+export function storageFault(error: unknown): unknown {
+  return isStorageError(error) ? new CapabilityFault(error) : error;
 }
 
 /** One read of a node's steer inbox: the `steer` step's `n`, the sends it consumed (their seqs) and their values, oldest first. */

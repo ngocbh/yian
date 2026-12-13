@@ -50,7 +50,7 @@ import { realScheduler, type Scheduler } from "../../platform.ts";
 import { isPending } from "../../tools/context.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import type { Value } from "../../typesys/values.ts";
-import { CapabilityFault, type NodeCaps } from "../base.ts";
+import { CapabilityFault, credentialFault, type NodeCaps } from "../base.ts";
 import { copyValue } from "../binding.ts";
 import {
   type AgentRunContext,
@@ -61,7 +61,6 @@ import {
   noteUnreadImages,
   type PriorAttempts,
   type RetrySettings,
-  STORAGE_ERROR_KIND,
 } from "./context.ts";
 import { isFlowCall } from "./flow_tools.ts";
 import { ReplyInterrupted } from "./interrupts.ts";
@@ -116,6 +115,12 @@ class RecordedCallError extends Error {
     this.name = name;
   }
 }
+
+/**
+ * The kind an older yian recorded for an auth-store fault, whose name is `AuthError`; one now stops the run
+ * with no record (`credentialFault`).
+ */
+const STORAGE_ERROR_KIND = "StorageError";
 
 /**
  * Return the error a failed `model_call` step recorded as `{kind, message}`: a `ProviderError` of
@@ -199,8 +204,9 @@ interface Called<N extends number | null> {
  * empty `final` chunk (the next `index`) when streaming, then `ModelCallFinished` with its usage.
  * A failure is marked with `markModelFailure` and reported by name on the last attempt's
  * `ModelCallFinished`, with or without sinks; a `CapabilityFault`,
- * or any error once `signal` aborted, passes through untouched with nothing more emitted. Sinks
- * throw `CapabilityFault` (the evaluator wraps them); any other sink error counts as a model failure.
+ * or any error once `signal` aborted, passes through untouched with nothing more emitted or written.
+ * Sinks throw `CapabilityFault` (the evaluator wraps them), as does a request whose credentials only
+ * the host can put right (`credentialFault`); any other sink error counts as a model failure.
  *
  * With `record`, a reply an earlier start recorded for this call is returned first, as recorded,
  * with nothing emitted or written (`AgentSteps.takeRecorded`); a recorded reply a host interrupt
@@ -242,7 +248,8 @@ interface Called<N extends number | null> {
  * @throws ReplyInterrupted carrying the text shown before the cut and its usage (an empty reply
  *   for an attempt cut before its reply started), or an empty reply and `null` usage for a cut
  *   wait; it is never marked.
- * @throws CapabilityFault when a recorded call's purpose or digest differs from this one's.
+ * @throws CapabilityFault when a recorded call's purpose or digest differs from this one's, or as
+ *   `credentialFault` gives it.
  */
 export async function callModel(
   live: LiveSinks | null,
@@ -404,6 +411,8 @@ export async function callModel(
       }
       throw error;
     }
+    const fault = credentialFault(error);
+    if (fault instanceof CapabilityFault) throw fault;
     record?.steps.failedModelCall({ ...call(), output: arrived.partial(), usage, retryIn: null }, error);
     markModelFailure(error);
     emitEvent?.(new ModelCallFinished({ ...identity, n, error: errorName(error) }));

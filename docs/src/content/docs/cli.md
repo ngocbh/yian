@@ -713,9 +713,10 @@ no provider fails until one connection is both.
 
 ### List and remove
 
-`yian connection list` shows the saved connections and the ones your environment's keys make, named
-`env:` and the variable. It never prints a secret. `--json` adds each connection's id. An `env:`
-connection's id is derived from its key, so use a long random key, not a password you chose.
+`yian connection list` shows the saved connections, then the environment's: one for each provider key
+that is set, and the local `ollama` and `vllm` servers. Each is named `env:` and its variable. No
+secret is printed. `--json` adds each connection's id. An `env:` connection's id is derived from its
+key, so use a long random key, not a password you chose.
 
 `yian connection remove NAME` says which defaults it cleared; no other connection takes their place.
 `yian connection remove --all` deletes the whole file, its default embedding model included, and

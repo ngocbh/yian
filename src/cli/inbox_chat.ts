@@ -82,7 +82,6 @@ import {
   indexRun,
   isSetupError,
   mergeInputs,
-  needsMcp,
   readGrantedSkills,
   renderRunError,
   reportRunLog,
@@ -91,6 +90,7 @@ import {
   resumeKeyCheck,
   run,
   type RunOptions,
+  runServers,
   validateRunLogOptions,
   waitingText,
 } from "./run.ts";
@@ -125,7 +125,7 @@ export interface InboxChatOptions {
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
-  /** The `--mcp-config` files, which only the command to go on with names: the chat opens no server. */
+  /** The `--mcp-config` files, read as `yian run` reads them unless the host gives `callTools`. */
   mcpConfig?: readonly string[] | undefined;
   /** The `--memory NAME=PATH` flags; absent binds no input by flag. */
   memory?: readonly string[] | undefined;
@@ -180,6 +180,11 @@ export interface InboxChatHost {
   connections?: ConnectionStore;
   /** Host tools added to the registered ones; a function gets the chat's terminal, to ask through. */
   tools?: Readonly<Record<string, ToolEntry>> | ((terminal: Terminal) => Readonly<Record<string, ToolEntry>>);
+  /**
+   * Host tools the chat asks for again before each `runFlow` and `advance`, over `tools`: a tool set
+   * of unopened MCP servers, which belong to one call. Absent, the servers `yian run` would pass.
+   */
+  callTools?: () => Readonly<Record<string, ToolEntry>>;
   /**
    * The sends the host makes to the inbox itself, such as its child runs' reports. `subscribe`
    * calls its listener with each once it is in the log, or once it is held, and returns what ends
@@ -313,11 +318,6 @@ interface LineInbox {
   name: string;
   message: boolean;
   several: boolean;
-}
-
-/** Whether the chat provides all `flow` needs: it needs no MCP tools. */
-function chattable(flow: ComposedFlow): boolean {
-  return !needsMcp(flow);
 }
 
 /** Return `flow`'s `Inbox(str)` and `Inbox(Message)` inputs, in declaration order. */
@@ -547,8 +547,10 @@ function inboxClosed(log: string, inbox: string): boolean {
  * The flow loads, inputs, provider keys, log path and run index are handled as `yian run`'s
  * (`--engine-trace` included), except that the inbox input is never asked for or supplied and
  * `host.inputs` are supplied beside the given ones. Skills are `host.skills`, or else read as
- * `yian run` reads them, once per chat, before any input prompt. The chat opens no MCP servers. A
- * host failure prints `chat failed: <message>`, its stack below under `engineTrace`, and exits 1.
+ * `yian run` reads them, once per chat, before any input prompt. So are the MCP configs without
+ * `host.callTools`, and a resume that lacks a server its flow names, which the run was started with,
+ * is refused then, its log as it was. A host failure prints `chat failed: <message>`, its stack below
+ * under `engineTrace`, and exits 1.
  *
  * With `options.resume` there is no `flowPath`: the chat picks up the run recorded in that log,
  * with the flow it recorded (`loadRecordedFlow`), as `yian run --resume` does. Its first move is an
@@ -956,6 +958,15 @@ export async function inboxChat(
     }
     // Read once: every `advance` must pass the skills the run recorded at its start.
     const skills = host.skills !== undefined ? host.skills : await readGrantedSkills(flow, env.read, io);
+    const hostTools = typeof host.tools === "function" ? host.tools(terminal) : (host.tools ?? {});
+    let { callTools } = host;
+    if (callTools === undefined) {
+      const servers = runServers(flow, options.mcpConfig ?? [], env.read, io, options.resume);
+      // Now, not at the next move: the line the user types would be in the log before it.
+      servers.check();
+      callTools = servers.entries;
+    }
+    const perCall = callTools;
     const prompter = io.stdin.isTTY === true ? terminal : null;
     const cliCfg = cliLayer(options);
     let path: string;
@@ -1013,10 +1024,9 @@ export async function inboxChat(
     const shared = {
       onEvent,
       onStream: view === null ? null : (chunk: StreamChunk) => view.onStream(chunk),
-      tools: {
-        ...registeredTools(),
-        ...(typeof host.tools === "function" ? host.tools(terminal) : host.tools),
-        ask: terminal.askUser,
+      // Read at each `...shared`, so each call gets servers of its own.
+      get tools() {
+        return { ...registeredTools(), ...hostTools, ...perCall(), ask: terminal.askUser };
       },
       // A test's models have their own connections.
       ...(deps.models ? { models: deps.models } : { connections }),
@@ -1529,10 +1539,10 @@ export async function inboxChat(
 
 /**
  * `yian run`: chat with the flow at `flowPath` (`inboxChat`, given `deps`) when stdin and stderr
- * are a TTY, the run is fresh (no `resume` or `json`), and the flow loads, needs no MCP tools, and
- * has an `Inbox(str)` or `Inbox(Message)` input to type into: its only one, or `inbox`. Otherwise
- * hand the command to `run`, which reads the flow again and reports what is wrong with it; checking
- * writes nothing. Returns the exit code.
+ * are a TTY, the run is fresh (no `resume` or `json`), and the flow loads and has an `Inbox(str)` or
+ * `Inbox(Message)` input to type into: its only one, or `inbox`. Otherwise hand the command to
+ * `run`, which reads the flow again and reports what is wrong with it; checking writes nothing.
+ * Returns the exit code.
  *
  * With `resume`, the chat a stop left in that log goes on (`inboxChat` with `resume`) under the
  * same conditions, judged on the flow the log recorded, and when no fresh-run flag is given;
@@ -1585,7 +1595,7 @@ async function chatsOnResume(flowPath: string | undefined, options: RunOrChatOpt
   } catch {
     return false;
   }
-  if (flow === null || !chattable(flow)) return false;
+  if (flow === null) return false;
   const count = lineInboxes(flow).length;
   return options.inbox !== undefined ? count > 0 : count === 1;
 }
@@ -1608,7 +1618,7 @@ async function chatFlow(
   } catch {
     return null;
   }
-  if (flow instanceof Diagnostic || !chattable(flow)) return null;
+  if (flow instanceof Diagnostic) return null;
   const count = lineInboxes(flow).length;
   return (options.inbox !== undefined ? count > 0 : count === 1) ? flow : null;
 }

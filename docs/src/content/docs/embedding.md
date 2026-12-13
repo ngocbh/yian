@@ -1413,8 +1413,9 @@ leave out a server the run opens on first use, such as one a person turned off, 
   `MCP server 'github' doesn't offer the tool 'x' now`.
 - In both cases the call is refused before its arguments are checked and before `beforeToolCall`
   is asked, and no server starts for it.
-- A call that a crash cut off may have run: the model reads that its outcome is unknown, and a TOOL
-  node's failure says the same, with why the call can't run again.
+- A call that a crash cut off may have run. The model reads that its outcome is unknown. A TOOL
+  node's failure says the same when the call can't run again, with why. When the node tries again
+  and the server doesn't start or the tool fails, it lists the cut attempt as `unfinished`.
 - Pass a server an agent grants unopened each time. An `advance` that has work to do refuses an open
   server, a tool or an array under its key with a `RangeError`, and the log stays as it was.
 - For a TOOL node that calls a bare name, a static tool passed at a resume answers before a server

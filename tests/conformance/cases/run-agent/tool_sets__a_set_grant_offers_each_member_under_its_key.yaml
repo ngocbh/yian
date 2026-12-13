@@ -1,0 +1,267 @@
+# An agent granted the tool set `mcp` is offered every member's tools under the member's own key,
+# in the set's order. The run records each member's listing and the offer before its first model
+# call; a call is listed, and the host asked of it, by the member's key.
+kind: run
+flow: |
+  id: tool-sets-offer
+  name: tool_sets_offer
+  llm_config: {provider: anthropic, model: claude-test}
+  nodes:
+    writer:
+      kind: agent
+      tools: [mcp]
+      system_prompt: Help.
+      prompt: hi
+      output: !str
+  output: ${writer.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  tools:
+    mcp:
+      set:
+        notes:
+          group:
+            read:
+              description: Read a note.
+              parameters: {type: object, properties: {name: {type: string}}, required: [name]}
+              results: [{return: "note:a"}]
+            write:
+              description: Write a note.
+              parameters: {type: object, properties: {name: {type: string}}, required: [name]}
+              results: []
+        files:
+          group:
+            read:
+              description: Read a file.
+              parameters: {type: object, properties: {name: {type: string}}, required: [name]}
+              results: [{return: "file:b"}]
+  gate:
+    notes_read: [{run: true}]
+    files_read: [{run: true}]
+  models:
+    writer:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: tool_call, id: c1, name: notes_read, arguments: {name: a}}
+          - {type: tool_call, id: c2, name: files_read, arguments: {name: b}}
+        request:
+          messages:
+          - {format: yian.message.v1, role: system, parts: [{type: text, text: Help.}]}
+          - {format: yian.message.v1, role: user, parts: [{type: text, text: hi}]}
+          tools:
+          - {name: notes_read, description: Read a note., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+          - {name: notes_write, description: Write a note., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+          - {name: files_read, description: Read a file., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: text, text: done}
+        request:
+          messages:
+          - {format: yian.message.v1, role: system, parts: [{type: text, text: Help.}]}
+          - {format: yian.message.v1, role: user, parts: [{type: text, text: hi}]}
+          - format: yian.message.v1
+            role: assistant
+            parts:
+            - {type: tool_call, id: c1, name: notes_read, arguments: {name: a}}
+            - {type: tool_call, id: c2, name: files_read, arguments: {name: b}}
+          - {format: yian.message.v1, role: tool, parts: [{type: tool_result, call_id: c1, name: notes_read, content: "note:a"}]}
+          - {format: yian.message.v1, role: tool, parts: [{type: tool_result, call_id: c2, name: files_read, content: "file:b"}]}
+          tools:
+          - {name: notes_read, description: Read a note., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+          - {name: notes_write, description: Write a note., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+          - {name: files_read, description: Read a file., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+expect:
+  output: {status: succeeded, output: done}
+  tool_calls:
+    notes_read:
+      - args: {name: a}
+        call_id: r1/writer/4/0
+        attempt: 1
+        node: writer
+    files_read:
+      - args: {name: b}
+        call_id: r1/writer/4/1
+        attempt: 1
+        node: writer
+  gate_calls:
+    - tool: notes_read
+      call_id: r1/writer/4/0
+      node: writer
+      source: {kind: host, group: notes, tool: read}
+      arguments: {name: a}
+      attempt: 1
+      scopes: []
+    - tool: files_read
+      call_id: r1/writer/4/1
+      node: writer
+      source: {kind: host, group: files, tool: read}
+      arguments: {name: b}
+      attempt: 1
+      scopes: []
+  trace:
+    - - run_started
+      - null
+      - effective_llm_by_static_path:
+          writer:
+            model: claude-test
+            provider: anthropic
+            _connection: {method: api_key, source: environment, endpoint: null}
+        gated: true
+        num_workers: 0
+    - - pool_commit
+      - __start__
+      - {key: system.now}
+    - - pool_commit
+      - __start__
+      - {key: system.run_id, value: r1}
+    - - pool_commit
+      - __start__
+      - {key: system.today}
+    - - pool_commit
+      - __start__
+      - value: {}
+    - [node_started, __start__]
+    - - pool_commit
+      - __start__
+      - value: {}
+    - - node_succeeded
+      - __start__
+      - {commit: 6}
+    - [node_started, writer]
+    - - node_step
+      - writer
+      - n: 1
+        step:
+          allow: null
+          deny: null
+          digest: cefe98c7c45b9981c566aed6c0915f520fde2daaf2bc8536a0ac7ea6a3f0483d
+          group: notes
+          kind: tools_listed
+          source: host
+          tools:
+            - background: null
+              description: Read a note.
+              name: read
+              parameters:
+                properties:
+                  name: {type: string}
+                required: [name]
+                type: object
+              resumable: false
+            - background: null
+              description: Write a note.
+              name: write
+              parameters:
+                properties:
+                  name: {type: string}
+                required: [name]
+                type: object
+              resumable: false
+          version: null
+    - - node_step
+      - writer
+      - n: 2
+        step:
+          allow: null
+          deny: null
+          digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
+          group: files
+          kind: tools_listed
+          source: host
+          tools:
+            - background: null
+              description: Read a file.
+              name: read
+              parameters:
+                properties:
+                  name: {type: string}
+                required: [name]
+                type: object
+              resumable: false
+          version: null
+    - - node_step
+      - writer
+      - n: 3
+        step:
+          groups:
+            - digest: cefe98c7c45b9981c566aed6c0915f520fde2daaf2bc8536a0ac7ea6a3f0483d
+              group: notes
+              place: mcp
+              source: host
+            - digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
+              group: files
+              place: mcp
+              source: host
+          kind: tools_offered
+          left_out: []
+          sets:
+            mcp: [notes, files]
+    - - node_step
+      - writer
+      - n: 4
+        step:
+          finish: null
+          kind: model_call
+          model: claude-test
+          output:
+            format: yian.message.v1
+            parts:
+              - arguments: {name: a}
+                id: c1
+                name: notes_read
+                type: tool_call
+              - arguments: {name: b}
+                id: c2
+                name: files_read
+                type: tool_call
+            role: assistant
+          purpose: chat
+          request_sha256: ad5d2958aa5899da31263148210c6371f5da3645e7cabf082283349a6227b3b0
+          response_id: null
+          usage: null
+    - - node_step
+      - writer
+      - n: 5
+        step: {call_id: c1, is_error: false, kind: tool_result, output: note:a}
+    - - node_step
+      - writer
+      - n: 6
+        step: {call_id: c2, is_error: false, kind: tool_result, output: file:b}
+    - - node_step
+      - writer
+      - n: 7
+        step:
+          finish: null
+          kind: model_call
+          model: claude-test
+          output:
+            format: yian.message.v1
+            parts:
+              - {text: done, type: text}
+            role: assistant
+          purpose: chat
+          request_sha256: 1b5571851a4d01532c7023527f09cf123e564a9479b09e187ce17a2abf6f3e09
+          response_id: null
+          usage: null
+    - - pool_commit
+      - writer
+      - {value: done}
+    - - pool_commit
+      - writer
+      - key: writer.new_messages
+        steps: [12, 13, 14, 15]
+    - - node_succeeded
+      - writer
+      - {commit: 16, messages: 17}
+    - [node_started, __end__]
+    - - pool_commit
+      - __end__
+      - {value: done}
+    - - node_succeeded
+      - __end__
+      - {commit: 20}

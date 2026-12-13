@@ -145,9 +145,12 @@ abandoned, and the runner checks that the cut happened. The cut still runs the r
 first run run to its end (a first run that raises fails the case), so the resume is a finished
 run's, read-only. With `host.stop`, the first run must reject with the stop, and the resume
 continues the stopped run. Then the flow is resumed from the log with the `resume` arguments
-`num_workers` (absent: the recorded value), `context` (as in `run`), `memory` (below) and `gate`:
+`num_workers` (absent: the recorded value), `context` (as in `run`), `memory` (below), `gate` and `sets`:
 `gate: null` resumes without the hook `host.gate` gave the first run, and scripts as `host.gate`'s
-(labelled `resume.gate.<tool>`) give the resume a hook of its own. The expectations are for the resumed run: its output, the trace of
+(labelled `resume.gate.<tool>`) give the resume a hook of its own. `sets: {<set>: {<member>: {group:
+{...}}, ...}}` gives the resume other members, all new stubs, in place of those of each tool set of
+`host.tools` it names (their scripts at `resume.sets.<set>.<member>.group.<tool>.results`); a set it
+doesn't name is passed again as it is. The expectations are for the resumed run: its output, the trace of
 the whole log, the events and stream of the resume call, `tool_calls` and `gate_calls` over both
 runs, the memory folders after the resume, and `memory_drift`, the inputs, in order, whose memory
 the resume call reports moved while the run was down (`RunResult.memoryDrift`).
@@ -314,6 +317,10 @@ A case can't hold code, so its host is declared under `host`.
   <group>.<tool>}`, which puts an earlier group's stub tool, the same object, in this group too.
   `tool_calls` lists a group tool's calls under its record name `<group>_<tool>`, a `same_as`
   member's under the tool it names.
+  An entry `{set: {<member>: {group: {<tool>: <stub>, ...}}, ...}}` is a tool set, which
+  `toolGroups` builds: each member is an array of stub tools, without `same_as`, its scripts at
+  `host.tools.<set>.set.<member>.group.<tool>.results` and its calls listed under
+  `<member>_<tool>`.
 - **`human`**: `{<node id>: [<answer>, ...]}`, the answers the run's ask handler gives to the
   calling node, in order; the same rules when they run out or are left over. The one handler
   answers a TOOL `ask` and an agent's `ask_user` tool. It declares, as extra inputs,

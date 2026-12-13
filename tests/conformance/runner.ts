@@ -151,7 +151,7 @@ import {
 import { BACKGROUND_TOOL_NAMES, type BackgroundOptions } from "../../src/tools/background.ts";
 import { type FunctionTool, tool } from "../../src/tools/function_tools.ts";
 import { visibleToolName } from "../../src/tools/grants.ts";
-import type { AskRequest, AskTool, ToolEntry } from "../../src/tools/registry.ts";
+import { type AskRequest, type AskTool, type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
 import { canonicalJson, logJson, parseJson } from "../../src/typesys/json.ts";
 import type { JsonMode, JsonObject } from "../../src/typesys/json.ts";
 import { readTypedefs, typeFor } from "../../src/typesys/types.ts";
@@ -245,7 +245,7 @@ const ALL_EXPECT_KEYS: ReadonlySet<string> = new Set(
 const RUN_KEYS: ReadonlySet<string> = new Set([
   "run_id", "num_workers", "llm_config", "context",
 ]);
-const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate", "connections"]);
+const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate", "connections", "sets"]);
 // Host keys the format reserves and this runner doesn't support yet.
 const RESERVED_HOST_KEYS: readonly string[] = ["skills"];
 const HOST_KEYS: ReadonlySet<string> = new Set([
@@ -872,6 +872,15 @@ function checkVectorEntry(where: string, memory: Case): void {
   }
 }
 
+/** Throw unless `members`, a tool set's at `where`, are groups of stub tools by key, each `{group}`. */
+function checkSet(where: string, members: Value | undefined): void {
+  for (const [key, entry] of Object.entries(mapping(where, members))) {
+    const at = `${where}.${key}`;
+    const { group } = keys(at, entry, new Set(["group"]), { required: ["group"] });
+    for (const [tool, stub] of Object.entries(mapping(`${at}.group`, group))) checkStub(`${at}.group.${tool}`, stub);
+  }
+}
+
 /**
  * Throw unless `value`, the host, its tools, models and their scripts use only the format's keys.
  */
@@ -883,6 +892,10 @@ function checkHost(value: Value | undefined, kind: Kind): void {
   const stubs = new Set<string>();
   for (const [name, entry] of Object.entries(tools)) {
     const where = `host.tools.${name}`;
+    if (isMapping(entry) && Object.hasOwn(entry, "set")) {
+      checkSet(`${where}.set`, keys(where, entry, new Set(["set"]))["set"]);
+      continue;
+    }
     if (!isMapping(entry) || !Object.hasOwn(entry, "group")) {
       checkStub(where, entry);
       continue;
@@ -1163,6 +1176,13 @@ export function checkCase(case_: Case): Case {
       throw new Error(
         "a `resume` case needs `host.crash_after_record`, a record number or `end`, or `host.stop`",
       );
+    }
+    const tools = get(host, "tools", {}) as Case;
+    for (const [name, members] of Object.entries(mapping("resume.sets", get(get(case_, "resume", {}) as Case, "sets", {})))) {
+      if (!Object.hasOwn(tools, name) || !Object.hasOwn(tools[name] as Case, "set")) {
+        throw new Error(`\`resume.sets.${name}\` names no tool set of \`host.tools\``);
+      }
+      checkSet(`resume.sets.${name}`, members);
     }
     if (!isZero(get(run, "num_workers"))) {
       throw new Error(`\`host.${stops ? "stop" : "crash_after_record"}\` needs \`run.num_workers: 0\``);
@@ -2389,6 +2409,8 @@ function checkNoRoots(roots: Iterable<readonly [string, string]>, texts: Record<
 interface Host {
   /** A stub per `host.tools` entry, and the ask slot for `host.human`. */
   tools: Record<string, ToolEntry>;
+  /** What the resume is given: `tools`, with each set of `resume.sets` in place of its own. */
+  resumeTools: Record<string, ToolEntry>;
   /** The draws retry backoffs take, from `host.jitter`; `null` for the implementation's own. */
   random: (() => number) | null;
   /** Builds every model the run calls; no call reaches a provider. */
@@ -2669,10 +2691,22 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     const background = stubBackground(stub["background"]);
     return tool({ name, description, parameters, execute, isConcurrencySafe, resumable, background });
   };
+  /** Build the tool set of the groups `members`, declared at `where`; a member's tool is called by `<member>_<tool>`. */
+  const stubSet = (where: string, members: Case): ToolEntry => {
+    const group = ([key, entry]: [string, Value]): [string, FunctionTool[]] => {
+      const stubs = Object.entries((entry as Case)["group"] as Case);
+      return [key, stubs.map(([name, stub]) => stubTool(`${where}.${key}.group.${name}`, name, visibleToolName(key, name), stub as Case))];
+    };
+    return toolGroups(Object.fromEntries(Object.entries(members).map(group)));
+  };
   const tools: [string, ToolEntry][] = [];
   // Each group's stub tools by `<group>.<tool>`, which a later `same_as` reuses.
   const groupStubs = new Map<string, FunctionTool>();
   for (const [name, entry] of Object.entries(get(spec, "tools", {}) as Case)) {
+    if (Object.hasOwn(entry as Case, "set")) {
+      tools.push([name, stubSet(`host.tools.${name}.set`, (entry as Case)["set"] as Case)]);
+      continue;
+    }
     if (!Object.hasOwn(entry as Case, "group")) {
       tools.push([name, stubTool(`host.tools.${name}`, name, name, entry as Case)]);
       continue;
@@ -2703,6 +2737,8 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     };
     tools.push([ASK, ask]);
   }
+  const sets = get(get(case_, "resume", {}) as Case, "sets", {}) as Case;
+  const resumed = Object.entries(sets).map(([name, members]): [string, ToolEntry] => [name, stubSet(`resume.sets.${name}`, members as Case)]);
   let random: (() => number) | null = null;
   if (Object.hasOwn(spec, "jitter")) {
     scripts.set("host.jitter", [...(spec["jitter"] as Value[])]);
@@ -2834,7 +2870,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     return running ? until(() => landings > before, () => "the note after a touch") : Promise.resolve();
   };
   return {
-    tools: Object.fromEntries(tools), random, models, inbox, stop, calls, runs, gate, resumeGate, gateCalls, taken, putBack, crashed,
+    tools: Object.fromEntries(tools), resumeTools: Object.fromEntries([...tools, ...resumed]), random, models, inbox, stop, calls, runs, gate, resumeGate, gateCalls, taken, putBack, crashed,
     check, sent, release: releaseLocks, background, endWaiting, abandon: () => (ended.clear(), timing.clear(), (cutWith = null)), notes, nextNote, clock,
     cut: (error) => {
       cutWith ??= { error };
@@ -3438,7 +3474,7 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
   const runArguments = runOptions<RunFlowOptions>(run, RUN_OPTIONS);
   let start = () => runFlow(flow, { ...inputs, ...memories.bind() }, { ...runArguments, ...hooks, ...signal });
   // Each `advance` binds the memories again, as a host does; a case without them passes none.
-  const { memory: resumeMemory, gate: _gate, connections: resumeConnections, ...resumeArgs } = resume;
+  const { memory: resumeMemory, gate: _gate, connections: resumeConnections, sets: _sets, ...resumeArgs } = resume;
   const binds = Object.hasOwn(spec, "memory") || resumeMemory !== undefined;
   let bound = () => (binds ? { memory: memories.bind() } : {});
   const roots: [string, string][] = [...memories.roots];
@@ -3478,6 +3514,7 @@ async function actualRun(case_: Case, ctx: CaseContext): Promise<Record<string, 
       if (binds) bound = () => ({ memory: resumed.bind() });
       const resumeArguments = runOptions<AdvanceOptions>(resumeArgs, RESUME_OPTIONS);
       if (Object.hasOwn(resume, "gate")) hooks = { ...hooks, beforeToolCall: scripted.resumeGate };
+      hooks = { ...hooks, tools: scripted.resumeTools };
       advanceArguments = resumeArguments;
       start = () => advance({ ...resumeArguments, ...hooks, ...bound() });
     }
@@ -4047,8 +4084,9 @@ function callNames(calls: readonly (readonly [string, string])[]): string {
 
 /**
  * @internal Return the label of the script a call to tool `name` from AGENT `node` takes from:
- * its `host.tools` results, else `host.human`. A group's tool is called `<group>_<tool>`, or by
- * its own name when an agent granted it by its bare name; a `same_as` reads as the tool it names.
+ * its `host.tools` results, else `host.human`. A group's tool, a tool set's too, is called
+ * `<group>_<tool>`, or by its own name when an agent granted it by its bare name; a `same_as` reads
+ * as the tool it names.
  */
 export function scriptLabel(spec: Case, node: string, name: string): string {
   const found = stubCalled(spec, name);
@@ -4078,18 +4116,29 @@ interface StubTool {
   readonly stub: Case;
   /** A top-level stub's name, or a group's tool's `<group>_<tool>`. */
   readonly shown: string;
-  /** The tool's own name, which a bare grant of a group's tool shows. */
-  readonly own: string;
+  /** The tool's own name, which a bare grant of a group's tool shows; `null` in a tool set, which no bare grant reaches. */
+  readonly own: string | null;
 }
 
 /**
- * Return each stub tool `host.tools` declares. A `same_as` member gives the stub it names, under
- * the member's own `<group>_<tool>`.
+ * Return each stub tool `host.tools` declares, those of its tool sets last, as a top-level entry
+ * comes before a set's member of its name. A `same_as` member gives the stub it names, under the
+ * member's own `<group>_<tool>`.
  */
 function stubTools(spec: Case): StubTool[] {
   const found: StubTool[] = [];
+  const inSets: StubTool[] = [];
   const named = new Map<string, [string, Case]>();
   for (const [name, entry] of Object.entries(get(spec, "tools", {}) as Case)) {
+    if (Object.hasOwn(entry as Case, "set")) {
+      for (const [key, member] of Object.entries((entry as Case)["set"] as Case)) {
+        for (const [tool, stub] of Object.entries((member as Case)["group"] as Case)) {
+          const where = `host.tools.${name}.set.${key}.group.${tool}`;
+          inSets.push({ where, stub: stub as Case, shown: visibleToolName(key, tool), own: null });
+        }
+      }
+      continue;
+    }
     if (!Object.hasOwn(entry as Case, "group")) {
       found.push({ where: `host.tools.${name}`, stub: entry as Case, shown: name, own: name });
       continue;
@@ -4102,7 +4151,7 @@ function stubTools(spec: Case): StubTool[] {
       found.push({ where, stub: declared, shown: visibleToolName(name, member), own: member });
     }
   }
-  return found;
+  return [...found, ...inSets];
 }
 
 /**

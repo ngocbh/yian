@@ -39,6 +39,7 @@ import {
   masked,
   pooled,
   scriptLabel,
+  sweepable,
   setUp,
   trace,
 } from "./runner.ts";
@@ -150,6 +151,8 @@ const RUN = "kind: run\nflow: x\nexpect: {output: 1}\n";
 const EMBEDDING = "{provider: openai, model: small}";
 const BARE_RESUME = "kind: resume\nflow: x\nexpect: {output: 1}\n";
 const RESUME = `${BARE_RESUME}run: {num_workers: 0}\nhost: {crash_after_record: 2}\n`;
+/** A `resume` case whose host has the empty tool set `mcp`. */
+const SET_RESUME = `${BARE_RESUME}run: {num_workers: 0}\nhost: {crash_after_record: 2, tools: {mcp: {set: {}}}}\n`;
 const EXPR = "kind: expr\nexpect: {value: 1}\n";
 const CLI = "kind: cli\nexpect: {exit: 0}\n";
 const EXCHANGE = "request: {method: POST, url: u}, response: {status: 200}";
@@ -330,6 +333,15 @@ describe("checkCase", () => {
       TOOLS(`{web: {group: {search: ${STUB}}}, docs: {group: {search: {same_as: web.search, x: 1}}}}`),
       "unknown key `host.tools.docs.group.search.x`",
     ],
+    [TOOLS("{mcp: {set: 1}}"), "`host.tools.mcp.set` must be a mapping"],
+    [TOOLS("{mcp: {set: {}, x: 1}}"), "unknown key `host.tools.mcp.x`"],
+    [TOOLS("{mcp: {set: {docs: {}}}}"), "`host.tools.mcp.set.docs.group` is required"],
+    [TOOLS(`{mcp: {set: {docs: {set: {}}}}}`), "unknown key `host.tools.mcp.set.docs.set`"],
+    [TOOLS("{mcp: {set: {docs: {group: {search: {results: []}}}}}}"), "`host.tools.mcp.set.docs.group.search.parameters` is required"],
+    [
+      TOOLS(`{web: {group: {search: ${STUB}}}, mcp: {set: {docs: {group: {search: {same_as: web.search}}}}}}`),
+      "unknown key `host.tools.mcp.set.docs.group.search.same_as`",
+    ],
     [`${RUN}host: {tools: {t: {results: []}}}`, "`host.tools.t.parameters` is required"],
     ...["{parameters: {}}", "{parameters: {}, results: [], pending: true}", "{parameters: {}, pending: false}"].map(
       (stub) => [`${RUN}host: {tools: {t: ${stub}}}`, "`host.tools.t` takes `results` or `pending: true`"],
@@ -475,6 +487,10 @@ describe("checkCase", () => {
       "1",
     ].map((entry) => [`${RUN}host: {gate: {t: [${entry}]}}`, GATE_ENTRY("host.gate.t[0]")]),
     [`${RUN}host: {gate: {t: {n: [{x: 1}]}}}`, GATE_ENTRY("host.gate.t.n[0]")],
+    [`${RESUME}resume: {sets: 1}`, "`resume.sets` must be a mapping"],
+    [`${RESUME}resume: {sets: {mcp: {}}}`, "`resume.sets.mcp` names no tool set of `host.tools`"],
+    [`${SET_RESUME}resume: {sets: {mcp: {docs: 1}}}`, "`resume.sets.mcp.docs` must be a mapping"],
+    [`${SET_RESUME}resume: {sets: {mcp: {docs: {group: {t: 1}}}}}`, "`resume.sets.mcp.docs.group.t` must be a mapping"],
     [`${RESUME}resume: {gate: 1}`, "`resume.gate` must be a mapping"],
     [`${RESUME}resume: {gate: {t: [{x: 1}]}}`, GATE_ENTRY("resume.gate.t[0]")],
     [`${RUN}host: {resumable_tools: quote}`, "`host.resumable_tools` must be a list of tool names"],
@@ -700,6 +716,9 @@ describe("checkCase", () => {
     TOOL("[{raise: {class: TransientToolError, message: m, retry_after: 0.5}}]"),
     TOOLS(`{docs: {group: {search: {parameters: {type: object}, results: [{return: a}]}}}}`),
     TOOLS(`{web: {group: {search: ${STUB}, a: ${STUB}}}, docs: {group: {search: {same_as: web.search}}}}`),
+    TOOLS(`{mcp: {set: {docs: {group: {search: ${STUB}}}, web: {group: {}}}}, none: {set: {}}}`),
+    `${SET_RESUME}resume: {sets: {mcp: {}}}`,
+    `${SET_RESUME}resume: {sets: {mcp: {docs: {group: {search: ${STUB}}}}}}`,
     RESUME,
     `${BARE_RESUME}run: {num_workers: 0.0}\nhost: {crash_after_record: 1}`,
     `${BARE_RESUME}run: {num_workers: false}\nhost: {crash_after_record: 1}`,
@@ -2522,6 +2541,9 @@ test.each([
   ["docs_search", "host.tools.docs.group.search.results.chat"],
   ["web_fetch", "host.tools.docs.group.fetch.results"],
   ["fetch", "host.tools.docs.group.fetch.results"],
+  ["notes_read", "host.tools.notes.group.read.results"],
+  ["files_read", "host.tools.mcp.set.files.group.read.results"],
+  ["ls", "host.human.chat"],
   ["ask_user", "host.human.chat"],
 ])("a call to %s takes from %s", (name, label) => {
   const spec = readCase(`
@@ -2530,6 +2552,11 @@ flow: x
 expect: {output: 1}
 host:
   tools:
+    mcp:
+      set:
+        notes: {group: {read: {parameters: {}, results: []}}}
+        files: {group: {read: {parameters: {}, results: []}, ls: {parameters: {}, results: []}}}
+    notes: {group: {read: {parameters: {}, results: []}}}
     lookup: {parameters: {}, results: []}
     docs:
       group:
@@ -2541,6 +2568,14 @@ host:
 `)["host"] as Case;
   expect(scriptLabel(spec, "chat", name)).toBe(label);
 });
+
+test.each(["a_set_grant_offers_each_member_under_its_key", "a_clashing_member_is_left_out_with_a_note"])(
+  "the crash sweep takes run-agent/tool_sets__%s",
+  (name) => {
+    const text = readFileSync(join(CASES, "run-agent", `tool_sets__${name}.yaml`), "utf8");
+    expect(sweepable(checkCase(readCase(text)))).toBe(true);
+  },
+);
 
 describe("background calls in golden logs and the trace", () => {
   const AT_TIME = "2026-10-20T14:00:00.000Z";

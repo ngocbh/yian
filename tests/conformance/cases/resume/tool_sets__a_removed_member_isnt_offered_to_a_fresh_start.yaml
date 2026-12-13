@@ -1,0 +1,333 @@
+# The resume passes the tool set `mcp` without its member `notes`. The agent `later`, which starts
+# then, is offered the set as it is now: `notes` isn't in its request's tools, and a call of
+# `notes_read` reads that there is no such tool. No note says it is gone, since no grant names it.
+# The cut comes as `later` starts, before its first step.
+kind: resume
+flow: |
+  id: tool-sets-removed
+  name: tool_sets_removed
+  llm_config: {provider: anthropic, model: claude-test}
+  nodes:
+    writer:
+      kind: agent
+      tools: [mcp]
+      system_prompt: Help.
+      prompt: hi
+      output: !str
+    later:
+      kind: agent
+      runs_after: [writer]
+      tools: [mcp]
+      system_prompt: Help.
+      prompt: hi
+      output: !str
+  output: ${later.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  tools:
+    mcp:
+      set:
+        notes:
+          group:
+            read:
+              description: Read a note.
+              parameters: {type: object, properties: {name: {type: string}}, required: [name]}
+              results: [{return: "note:a"}]
+        files:
+          group:
+            read:
+              description: Read a file.
+              parameters: {type: object, properties: {name: {type: string}}, required: [name]}
+              results: []
+  models:
+    writer:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: tool_call, id: c1, name: notes_read, arguments: {name: a}}
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: text, text: written}
+    later:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: tool_call, id: c1, name: notes_read, arguments: {name: b}}
+          - {type: tool_call, id: c2, name: files_read, arguments: {name: b}}
+        request:
+          messages:
+          - {format: yian.message.v1, role: system, parts: [{type: text, text: Help.}]}
+          - {format: yian.message.v1, role: user, parts: [{type: text, text: hi}]}
+          tools:
+          - {name: files_read, description: Read a file., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - {type: text, text: done}
+        request:
+          messages:
+          - {format: yian.message.v1, role: system, parts: [{type: text, text: Help.}]}
+          - {format: yian.message.v1, role: user, parts: [{type: text, text: hi}]}
+          - format: yian.message.v1
+            role: assistant
+            parts:
+            - {type: tool_call, id: c1, name: notes_read, arguments: {name: b}}
+            - {type: tool_call, id: c2, name: files_read, arguments: {name: b}}
+          - {format: yian.message.v1, role: tool, parts: [{type: tool_result, call_id: c1, name: notes_read, content: "Unavailable tool: notes_read", is_error: true}]}
+          - {format: yian.message.v1, role: tool, parts: [{type: tool_result, call_id: c2, name: files_read, content: "file:b"}]}
+          tools:
+          - {name: files_read, description: Read a file., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
+  crash_after_record: 18
+resume:
+  sets:
+    mcp:
+      files:
+        group:
+          read:
+            description: Read a file.
+            parameters: {type: object, properties: {name: {type: string}}, required: [name]}
+            results: [{return: "file:b"}]
+expect:
+  output: {status: succeeded, output: done}
+  tool_calls:
+    notes_read:
+      - args: {name: a}
+        call_id: r1/writer/4/0
+        attempt: 1
+        node: writer
+    files_read:
+      - args: {name: b}
+        call_id: r1/later/2/1
+        attempt: 1
+        node: later
+  trace:
+    - - run_started
+      - null
+      - effective_llm_by_static_path:
+          later:
+            model: claude-test
+            provider: anthropic
+            _connection: {method: api_key, source: environment, endpoint: null}
+          writer:
+            model: claude-test
+            provider: anthropic
+            _connection: {method: api_key, source: environment, endpoint: null}
+        num_workers: 0
+    - - pool_commit
+      - __start__
+      - {key: system.now}
+    - - pool_commit
+      - __start__
+      - {key: system.run_id, value: r1}
+    - - pool_commit
+      - __start__
+      - {key: system.today}
+    - - pool_commit
+      - __start__
+      - value: {}
+    - [node_started, __start__]
+    - - pool_commit
+      - __start__
+      - value: {}
+    - - node_succeeded
+      - __start__
+      - {commit: 6}
+    - [node_started, writer]
+    - - node_step
+      - writer
+      - n: 1
+        step:
+          allow: null
+          deny: null
+          digest: 92838a7272e0b41a2eb590aed8ed6e4622a62263d09137a1f1e1956b24cb775f
+          group: notes
+          kind: tools_listed
+          source: host
+          tools:
+            - background: null
+              description: Read a note.
+              name: read
+              parameters:
+                properties:
+                  name: {type: string}
+                required: [name]
+                type: object
+              resumable: false
+          version: null
+    - - node_step
+      - writer
+      - n: 2
+        step:
+          allow: null
+          deny: null
+          digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
+          group: files
+          kind: tools_listed
+          source: host
+          tools:
+            - background: null
+              description: Read a file.
+              name: read
+              parameters:
+                properties:
+                  name: {type: string}
+                required: [name]
+                type: object
+              resumable: false
+          version: null
+    - - node_step
+      - writer
+      - n: 3
+        step:
+          groups:
+            - digest: 92838a7272e0b41a2eb590aed8ed6e4622a62263d09137a1f1e1956b24cb775f
+              group: notes
+              place: mcp
+              source: host
+            - digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
+              group: files
+              place: mcp
+              source: host
+          kind: tools_offered
+          left_out: []
+          sets:
+            mcp: [notes, files]
+    - - node_step
+      - writer
+      - n: 4
+        step:
+          finish: null
+          kind: model_call
+          model: claude-test
+          output:
+            format: yian.message.v1
+            parts:
+              - arguments: {name: a}
+                id: c1
+                name: notes_read
+                type: tool_call
+            role: assistant
+          purpose: chat
+          request_sha256: 212740676a82d9eb05bf449ff2de27a873a677aaaebe677017e95b48d4696da4
+          response_id: null
+          usage: null
+    - - node_step
+      - writer
+      - n: 5
+        step: {call_id: c1, is_error: false, kind: tool_result, output: note:a}
+    - - node_step
+      - writer
+      - n: 6
+        step:
+          finish: null
+          kind: model_call
+          model: claude-test
+          output:
+            format: yian.message.v1
+            parts:
+              - {text: written, type: text}
+            role: assistant
+          purpose: chat
+          request_sha256: 30ea5495abdbb5f087963ca28a7ec95ee2335395fdf4956478c23cdde3876fee
+          response_id: null
+          usage: null
+    - - pool_commit
+      - writer
+      - {value: written}
+    - - pool_commit
+      - writer
+      - key: writer.new_messages
+        steps: [12, 13, 14]
+    - - node_succeeded
+      - writer
+      - {commit: 15, messages: 16}
+    - [node_started, later]
+    - - run_resumed
+      - null
+      - num_workers: 0
+        retry_node_ids: [later]
+    - [node_started, later]
+    - - node_step
+      - later
+      - n: 1
+        step:
+          groups:
+            - digest: 12eb1b0ccdfe2c62dad4e384ac58a0a12db398e7c663d9e633c992edecb27681
+              group: files
+              place: mcp
+              source: host
+          kind: tools_offered
+          left_out: []
+          sets:
+            mcp: [files]
+    - - node_step
+      - later
+      - n: 2
+        step:
+          finish: null
+          kind: model_call
+          model: claude-test
+          output:
+            format: yian.message.v1
+            parts:
+              - arguments: {name: b}
+                id: c1
+                name: notes_read
+                type: tool_call
+              - arguments: {name: b}
+                id: c2
+                name: files_read
+                type: tool_call
+            role: assistant
+          purpose: chat
+          request_sha256: 5aed1378f7f6681828a511d54a3c189f7ac3e477b47f1217d4f931e093f66e26
+          response_id: null
+          usage: null
+    - - node_step
+      - later
+      - n: 3
+        step: {call_id: c1, is_error: true, kind: tool_result, output: 'Unavailable tool: notes_read'}
+    - - node_step
+      - later
+      - n: 4
+        step: {call_id: c2, is_error: false, kind: tool_result, output: file:b}
+    - - node_step
+      - later
+      - n: 5
+        step:
+          finish: null
+          kind: model_call
+          model: claude-test
+          output:
+            format: yian.message.v1
+            parts:
+              - {text: done, type: text}
+            role: assistant
+          purpose: chat
+          request_sha256: c536c5ea07cd1b61e5c66234316fe138c027a514671353ecb3eba31b710a44e5
+          response_id: null
+          usage: null
+    - - pool_commit
+      - later
+      - {value: done}
+    - - pool_commit
+      - later
+      - key: later.new_messages
+        steps: [22, 23, 24, 25]
+    - - node_succeeded
+      - later
+      - {commit: 26, messages: 27}
+    - [node_started, __end__]
+    - - pool_commit
+      - __end__
+      - {value: done}
+    - - node_succeeded
+      - __end__
+      - {commit: 30}

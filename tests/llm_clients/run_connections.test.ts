@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleepMs } from "node:timers/promises";
 
 import { afterAll, describe, expect, test } from "bun:test";
 
@@ -19,7 +20,7 @@ import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import type { CallNode } from "../../src/nodes/call/node.ts";
-import { advance, agentCall, backgroundCalls, cancel, complete, inspectRun, interrupt, release, replayRunLog, runFlow, type RunFlowOptions, send } from "../../src/run.ts";
+import { advance, agentCall, backgroundCalls, cancel, complete, inspectRun, interrupt, pendingCalls, release, replayRunLog, runFlow, type RunFlowOptions, send } from "../../src/run.ts";
 import { MemoryRunLog, NodeStepRecord, NodeWokenRecord, readRunLog, RunResumedRecord, type RunLog, type RunRecord } from "../../src/runtime/log.ts";
 import { pending } from "../../src/tools/context.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
@@ -803,6 +804,102 @@ test("an approved call cut by another agent's lost connection may have run, so i
   expect((await advance({ ...options, beforeToolCall })).output).toEqual({ a: "done", b: "done" });
   expect(ran).toEqual(["act"]);
   expect(rig.steps("tool_result").at(-1)).toMatchObject({ is_error: true, closed: "crashed" });
+});
+
+describe("an approved call is made once, though another agent's connection stops the advance that would make it", () => {
+  const AGENT = (id: string, more = "") => `${id}: {kind: agent, prompt: ${id}, ${more}llm_config: {connection: gone}}`;
+  const SUB = `defs:\n  sub:\n    nodes:\n      ${AGENT("x")}\n    output: \${x.output}\n`;
+
+  /**
+   * A run whose agent `p`, on the connection `work`, waits for approval of its call of `act`, and that has
+   * the connection `gone`. Each model is set up slowly once `slow.on`, so the stop for `gone` comes before
+   * `p`'s calls start.
+   */
+  async function payments(text: string, numWorkers: number) {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    await rig.save("gone", "sk-b");
+    const ran: string[] = [];
+    const slow = { on: false };
+    // `p` calls its tool first; every other request is answered.
+    const models = recording(rig.env, (sent, count) => {
+      const pays = JSON.stringify(sent.body).includes('"p"') && !JSON.stringify(sent.body).includes("function_call_output");
+      return (pays ? inOrder(toolReply("act", "{}")) : answers("done"))(sent, count);
+    });
+    const createModel: typeof models.createModel = async (...args) => {
+      if (slow.on) await sleepMs(10);
+      return models.createModel(...args);
+    };
+    const options = { log: rig.log, env: rig.env, models: { ...models, createModel }, tools: acting(ran), beforeToolCall: () => pending(), numWorkers };
+    expect((await runFlow(await loadFlow(text), {}, options)).status).toBe("waiting");
+    return { rig, options, ran, slow };
+  }
+
+  // The check of an advance reads the agents that are ready, in flight or woken, not what runs after them.
+  test.each<[string, string, string, string]>([
+    ["a call", SUB, "  x: {kind: call, call: sub, depends_on: [pick]}", "x.output"],
+    ["a map", "", `  x: {kind: map, over: "\${[1, 2]}", depends_on: [pick], nodes: {${AGENT("x")}}, output: "\${x.output}"}`, "x.output[0]"],
+    ["a loop", "", `  x: {kind: loop, times: 2, depends_on: [pick], input: {s: !str s}, nodes: {${AGENT("x")}}, output: {s: "\${x.output}"}}`, "x.output.s"],
+    ["a case", "", `  c: {kind: case, depends_on: [pick], cases: [{when: "1 == 1", then: x}]}\n  ${AGENT("x")}`, "x.output"],
+    ["a take a message wakes", "", `  t: {kind: call, call: take, depends_on: [pick], input: {from: "\${input.notes}", take: all}}\n  ${AGENT("x", "depends_on: [t], ")}`, "x.output"],
+  ])("an agent behind %s, which the advance's check can't see", async (behind, defs, nodes, output) => {
+    for (const numWorkers of [0, 2]) {
+      const text = `id: f\nname: f\ninput: {notes: !Inbox(str) }\n${defs}nodes:
+  p: {kind: agent, prompt: p, tools: [act], llm_config: {connection: work}}
+  go: {kind: call, call: take, input: {from: "\${input.notes}", take: all}}
+  pick: {kind: code, depends_on: [go], output: !str , code: "return 'x'"}
+${nodes}
+output: {p: "\${p.output}", x: "\${${output}}"}\n`;
+      const { rig, options, ran, slow } = await payments(text, numWorkers);
+      // Stopped right after `pick`, or waiting at the second take.
+      await send(rig.log, "notes", "go", { env: rig.env });
+      const onEvent = (event: RunEvent) => {
+        if (behind !== "a take a message wakes" && event instanceof NodeSucceeded && event.nodeId === "pick") throw new Error("host stopped");
+      };
+      await advance({ ...options, onEvent }).catch(() => {});
+      await release(rig.log, pendingCalls(rig.log)[0]!.callId, { env: rig.env });
+      if (behind === "a take a message wakes") await send(rig.log, "notes", "more", { env: rig.env });
+      const saved = readFileSync(rig.auth);
+      await rig.store.remove("gone");
+      slow.on = true;
+      expect(await rejected(advance(options)), `${numWorkers} workers`).toMatchObject({ code: "provider.connection_missing", connection: "gone" });
+      writeFileSync(rig.auth, saved, { mode: 0o600 });
+      const done = await advance(options);
+      expect([done.status, done.output], done.failure?.message).toEqual(["succeeded", { p: "done", x: "done" }]);
+      expect(ran, `${numWorkers} workers`).toEqual(["act"]);
+      expect(rig.steps("tool_result")).toMatchObject([{ output: "acted", is_error: false }]);
+    }
+  });
+
+  test("a connection removed between the advance's check and an agent's start, at any record", async () => {
+    const pays = (id: string, connection: string) => `  ${id}: {kind: agent, prompt: p, tools: [act], llm_config: {connection: ${connection}}}\n`;
+    const text = `id: f\nname: f\nnodes:\n${pays("p", "work")}${pays("q", "gone")}output: \${p.output}\${q.output}\n`;
+    let stops = 0;
+    for (const numWorkers of [0, 2]) {
+      for (let at = 0; at < 8; at++) {
+        const { rig, options, ran, slow } = await payments(text, numWorkers);
+        for (const { callId } of pendingCalls(rig.log)) await release(rig.log, callId, { env: rig.env });
+        const saved = readFileSync(rig.auth);
+        await rig.store.remove("gone");
+        const lost = readFileSync(rig.auth);
+        writeFileSync(rig.auth, saved, { mode: 0o600 });
+        slow.on = true;
+        let seen = 0;
+        const lose = () => void (seen++ === at && writeFileSync(rig.auth, lost, { mode: 0o600 }));
+        const ended = await withAppendHook(lose, () => advance(options)).then(() => null, (error: unknown) => error);
+        if (ended !== null) {
+          expect(ended).toBeInstanceOf(ConnectionFault);
+          stops++;
+        }
+        writeFileSync(rig.auth, saved, { mode: 0o600 });
+        const done = await advance(options);
+        expect([done.status, done.output], `removed at record ${at}, ${numWorkers} workers`).toEqual(["succeeded", "donedone"]);
+        expect(ran, `removed at record ${at}, ${numWorkers} workers`).toEqual(["act", "act"]);
+        expect(rig.steps("tool_result").map((step) => step["output"])).toEqual(["acted", "acted"]);
+      }
+    }
+    expect(stops).toBeGreaterThan(0);
+  });
 });
 
 // --- before an advance appends anything ------------------------------------- //

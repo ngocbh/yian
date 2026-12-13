@@ -417,7 +417,8 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
   );
 
   test("can't be passed while a registered tool is named `mcp`, a usage error", async () => {
-    const { io, stderr } = chatIo();
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("/exit\n");
     const own = tool({ name: "mcp", description: "Mine.", parameters: { type: "object" }, execute: () => "" });
     TOOL_REGISTRY.set("mcp", own);
     try {

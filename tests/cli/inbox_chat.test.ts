@@ -50,6 +50,7 @@ import {
   PoolCommitRecord,
   readRunLog,
   RunCancelledRecord,
+  type RunRecord,
   RunStoppedRecord,
   RunWaitingRecord,
 } from "../../src/runtime/log.ts";
@@ -58,6 +59,7 @@ import { defaultIdentity, defaultLocation } from "../../src/cli/memory_bind.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { mcpServer } from "../../src/tools/mcp.ts";
+import { toolGroups } from "../../src/tools/registry.ts";
 import { ToolModuleThread } from "../../src/tools/module_thread.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { backgroundModule } from "../helpers/background_module.ts";
@@ -72,6 +74,7 @@ import {
   writeSmallBudgetChat,
 } from "../helpers/run_state_fixtures.ts";
 import { toHost } from "../../src/typesys/values.ts";
+import { withAppendHook } from "../helpers/append_hook.ts";
 import { childAlive, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
@@ -163,13 +166,13 @@ async function runChat(
   extra: InboxChatDeps & InboxChatHost = {},
 ): Promise<{ code: number; log: string }> {
   const log = join(tmp, "run.jsonl");
-  const { tools, news, onInterrupt, by, inputs, skills, runId, flow: loaded, queue, ...deps } = extra;
+  const { tools, callTools, news, onInterrupt, by, inputs, skills, runId, flow: loaded, queue, ...deps } = extra;
   const code = await inboxChat(
     flow,
     { inputValues: [], engineTrace: false, log, ...options },
     io,
     { scheduler: virtualScheduler(Date.parse("2026-01-01T00:00:00Z")), signals, ...deps },
-    { tools, news, onInterrupt, by, inputs, skills, runId, flow: loaded, queue },
+    { tools, ...(callTools ? { callTools } : {}), news, onInterrupt, by, inputs, skills, runId, flow: loaded, queue },
   );
   return { code, log };
 }
@@ -1302,14 +1305,16 @@ describe("runOrChat", () => {
       for (const each of pids(pid)) expect(await waitFor(() => !childAlive(each), 5_000)).toBe(true);
     };
 
-    /** A chat whose replies are an agent's, given the servers. */
-    const AGENT_CHAT = turnFlow(`      reply:
+    /** A chat whose replies are an agent's, granted `tools`. */
+    const agentChat = (tools: string) =>
+      turnFlow(`      reply:
         kind: agent
         input:
           events: \${heard.output.events}
         prompt: "heard \${events}"
-        tools: [mcp]
+        tools: ${tools}
 `);
+    const AGENT_CHAT = agentChat("[mcp]");
 
     /** A run that, once something is sent to its inbox `m`, calls `fake`'s `echo`. */
     const CALLS_ONCE =
@@ -1361,6 +1366,75 @@ describe("runOrChat", () => {
         await closed();
       },
       3 * TIMEOUT,
+    );
+
+    // A run of an earlier yian had its servers outside a set, so a resume gives each in both places.
+    test.each(["[fake]", "[mcp, {fake: [echo]}]"])(
+      "--resume of a chat that stopped in an agent given its server outside a set goes on there, and a turn starts the server once: tools: %s",
+      async (grants) => {
+        const log = join(tmp, "earlier.jsonl");
+        const env = (name: string) => (Object.hasOwn(XAI, name) ? XAI[name as keyof typeof XAI] : NO_ENV(name));
+        const given = () => ({ fake: mcpServer({ ...fake().fake, label: "fake" }), mcp: toolGroups({}) });
+        const grok = { provider: "xai", model: "grok-4.3" };
+        // Its reply comes after the cut, so the log doesn't hold it.
+        const earlier = () => ({ log, tools: given(), env, models: serving(new ScriptedModel([textReply("lost")], grok)) });
+        await runFlow(await loadFlow(agentChat(grants)), {}, earlier());
+        await send(log, "messages", "hi", { env });
+        let offered = false;
+        const cut = (_log: unknown, record: RunRecord) => {
+          if (offered) throw new Error("simulated crash");
+          offered = record instanceof NodeStepRecord && record.step["kind"] === "tools_offered";
+        };
+        await expect(withAppendHook(cut, () => advance(earlier()))).rejects.toThrow("simulated crash");
+        expect(pids(pid).length).toBe(1);
+        const replies = [
+          callReply(["fake_echo", { text: "one" }, "c1"]),
+          textReply("first"),
+          callReply(["fake_echo", { text: "two" }, "c2"]),
+          textReply("second"),
+          textReply("bye"),
+        ];
+        const model = new ScriptedModel(replies, grok);
+
+        const chatting = runOn(undefined, { resume: log, env: XAI, models: serving(model), mcpConfig: [config(fake())] });
+        for (const [asked, line] of [[2, "again"], [4, "/exit"]] as const) {
+          await until(() => model.requests.length === asked && records(log).at(-1) instanceof RunWaitingRecord);
+          // This turn's server, beside those before it.
+          expect(pids(pid).length).toBe(1 + asked / 2);
+          stdin!.write(`${line}${ENTER}`);
+        }
+        const result = await chatting;
+
+        expect([result.code, result.stdout], result.stderr).toEqual([0, "first\nsecond\nbye\n"]);
+        expect(model.requests.map((request) => request.tools.map((each) => each.name))).toEqual(Array(5).fill(["fake_echo"]));
+        const read = model.requests.map((request) => request.messages.at(-1)!.parts.filter((part) => part instanceof ToolResultPart));
+        expect(read.map((parts) => parts.map((part) => part.content))).toEqual([[], ["one"], [], ["two"], []]);
+        expect(pids(pid).length).toBe(3);
+        await closed();
+      },
+      3 * TIMEOUT,
+    );
+
+    test(
+      "a host's own servers are asked for before each move, so one turned on between turns is offered in the next",
+      async () => {
+        const model = new ScriptedModel(["first", "second", "bye"].map((text) => textReply(text)), { provider: "xai", model: "grok-4.3" });
+        const { io, stdin, stdout } = chatIo({ env: XAI });
+        const log = join(tmp, "run.jsonl");
+        let on = false;
+        const callTools = () => ({ mcp: toolGroups(on ? { fake: mcpServer({ ...fake().fake, label: "fake" }) } : {}) });
+
+        const chatting = runChat(flowFile(AGENT_CHAT), io, {}, { models: serving(model), callTools });
+        stdin.write("hi\n");
+        await until(() => stdout() === "first\n" && records(log).at(-1) instanceof RunWaitingRecord);
+        on = true;
+        stdin.write("again\n/exit\n");
+
+        expect((await chatting).code).toBe(0);
+        expect(model.requests.slice(0, 2).map((request) => request.tools.map((each) => each.name))).toEqual([[], ["fake_echo"]]);
+        await closed();
+      },
+      2 * TIMEOUT,
     );
 
     test(

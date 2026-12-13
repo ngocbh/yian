@@ -49,6 +49,7 @@ import { type McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import type { ToolEntry } from "../../src/tools/registry.ts";
 import { ASKED, FORGED } from "../helpers/forged_messages.ts";
 import { besideDecoys } from "../helpers/decoy_store.ts";
+import { backgroundModule } from "../helpers/background_module.ts";
 import { namedOptions } from "../helpers/mcp_helpers.ts";
 import { callReply, NO_ENV, responsesText, serving, textReply, withFetch } from "../helpers/run_state_fixtures.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
@@ -345,17 +346,19 @@ output: done
     TIMEOUT,
   );
 
-  // Each row: the nodes of a flow, and the servers its card names.
+  // Each row: a flow's node, the servers its card names, and what the flow uses.
   test.each([
-    ["an agent granted the set `mcp`", "work: {kind: agent, prompt: go, tools: [sleep, mcp]}", "github, linear"],
-    ["an agent granted one server's tool", "work: {kind: agent, prompt: go, tools: [{github: [search]}]}", "github"],
-    ["a TOOL node calling a server", "work: {kind: call, call: {linear: search}}", "linear"],
-    ["an agent granted neither", "work: {kind: agent, prompt: go, tools: [sleep]}", null],
+    ["an agent granted the set `mcp`", "work: {kind: agent, prompt: go, tools: [sleep, mcp]}", "github, linear", "{}"],
+    ["an agent granted one server's tool", "work: {kind: agent, prompt: go, tools: [{github: [search]}]}", "github", "{}"],
+    ["a TOOL node calling a server", "work: {kind: call, call: {linear: search}}", "linear", "{}"],
+    ["an agent granted neither", "work: {kind: agent, prompt: go, tools: [sleep]}", null, "{}"],
+    ["a TOOL node calling a tool module named like one", "work: {kind: call, call: {github: build}}", null, "{github: ./module.ts}"],
   ])(
     "the approval names the MCP servers the flow reaches: %s",
-    async (_, node, reached) => {
-      const text = `id: go\nname: go\nllm_config: {provider: openai, model: test-model}\nnodes:\n  ${node}\noutput: \${work.output}\n`;
-      writeFileSync(join(root, "go.yaml"), text);
+    async (_, node, reached, uses) => {
+      writeFileSync(join(root, "module.ts"), backgroundModule(join(tmp, "flag")));
+      const head = `id: go\nname: go\nllm_config: {provider: openai, model: test-model}\nuses: ${uses}\n`;
+      writeFileSync(join(root, "go.yaml"), `${head}nodes:\n  ${node}\noutput: \${work.output}\n`);
       const server = () => mcpServer({ command: join(tmp, "missing") });
       const { requests, invoke } = runTools("Reject", heldScheduler().scheduler, {
         servers: () => ({ linear: server(), github: server() }),
@@ -402,6 +405,27 @@ output: done
       // One approval, for the start: none for a call.
       expect(requests).toHaveLength(1);
       expect(built.filter((server) => server.isOpen)).toEqual([]);
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
+    "two flows that run at once reach servers of their own",
+    async () => {
+      // Each waits for the other, inside its run, before it calls the server.
+      const call = "echoed: {kind: call, runs_after: [met], call: {notes: read}}";
+      const meet = (own: string, other: string) =>
+        `const fs = await import("node:fs"); fs.writeFileSync(${JSON.stringify(join(tmp, own))}, ""); ` +
+        `for (let i = 0; i < 1000 && !fs.existsSync(${JSON.stringify(join(tmp, other))}); i++) await new Promise((wake) => setTimeout(wake, 5)); return "met";`;
+      for (const [own, other] of [["a", "b"], ["b", "a"]] as const) {
+        const met = `met:\n    kind: code\n    output: !str\n    code: |\n      ${meet(own, other)}`;
+        writeFileSync(join(root, `${own}.yaml`), `id: ${own}\nname: ${own}\nnodes:\n  ${met}\n  ${call}\noutput: \${echoed.output}\n`);
+      }
+      const { json } = runTools("Approve", realScheduler, { servers: () => ({ notes: mcpServer(namedOptions("read")) }) });
+
+      for (const flow of ["a.yaml", "b.yaml"]) await json("flows_start", { flow, inputs: {} });
+
+      for (const run of ["r1", "r2"]) expect(await settledJson(json, run)).toMatchObject({ status: "succeeded", output: "read ran" });
     },
     2 * TIMEOUT,
   );

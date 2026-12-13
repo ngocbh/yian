@@ -17,6 +17,8 @@ import { openSqlite, withWarnings } from "../src/platform.ts";
 import * as runModule from "../src/run.ts";
 import { hostInputs, inspectRun, type RunFlowOptions, runFlow } from "../src/run.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
+import { mcpServer } from "../src/tools/mcp.ts";
+import { toolGroups } from "../src/tools/registry.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
 import { FakeMemory, fileInfo, RecordingSession, wordEmbed } from "./helpers/memory_fakes.ts";
 import { callReply, NO_ENV, serving, textReply } from "./helpers/run_state_fixtures.ts";
@@ -50,6 +52,11 @@ function runLog(): string {
 /** A scripted model answering `done` once. */
 function model(): ScriptedModel {
   return new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
+}
+
+/** An MCP server that isn't open and would fail to start. */
+function unstarted() {
+  return mcpServer({ command: join(tmp, "no-such-server") });
 }
 
 /** Run `text` with `inputs` over a fresh log. */
@@ -161,7 +168,20 @@ test("a memory input named like a host tool group fails at run start", async () 
   await expect(run(text, { question: "q", lessons: memory }, { tools: { lessons: named } })).rejects.toThrow(
     "AGENT node 'answer': `lessons` is both a memory input and a tool of this run; rename one",
   );
+  // Also one the run would open on first use.
+  await expect(run(text, { question: "q", lessons: memory }, { tools: { lessons: unstarted() } })).rejects.toThrow(
+    "AGENT node 'answer': `lessons` is both a memory input and a tool group of this run; rename one",
+  );
   expect(memory.opens).toBe(0);
+});
+
+test("a memory input's name comes before the key of a server in a tool set", async () => {
+  const text = FLOW.replace("    prompt: ", "    tools: [lessons]\n    prompt: ");
+  const lessons = new FileMemory({ root: mkdtempSync(join(tmp, "m-")), id: "t/lessons" });
+  const { result, log } = await run(text, { question: "q", lessons }, { tools: { mcp: toolGroups({ lessons: unstarted() }) } });
+  expect([result.status, result.output]).toEqual(["succeeded", "done"]);
+  // The server was neither opened nor left out: no grant names it.
+  expect(readFileSync(log, "utf8")).not.toContain("tools_offered");
 });
 
 test("a TOOL node calls its memory's tool, though a host tool or group has the memory's name", async () => {

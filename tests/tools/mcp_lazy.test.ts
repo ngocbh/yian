@@ -1572,6 +1572,12 @@ output: \${worker.output}
       expect(result.failure).toBeNull();
       expect(toolResults(model, 1)).toEqual([["static", false]]);
       expect(pids(file)).toEqual([]);
+      // A top-level server of that name is refused, as a tool or an array there is.
+      const refused = (await rejected(run(await flowToolFlow("echo", "{}"), { echo: hostTool("echo"), probe_flow: fake("probe", file) }))) as Error;
+      expect([refused instanceof RangeError, refused.message]).toEqual([
+        true,
+        "AGENT node 'worker': `probe_flow` is both a flow it grants and a tool group of this run; rename one",
+      ]);
     },
     SLOW,
   );
@@ -1612,6 +1618,26 @@ output: \${worker.output}
     });
   }
 
+  test("a name that means something of its own in another flow file is no second meaning", async () => {
+    writeFileSync(
+      join(dir, "search.ts"),
+      'export const lookup = { name: "lookup", description: "Look up.", parameters: { type: "object" }, execute: () => "module" };\n',
+    );
+    writeFileSync(
+      join(dir, "child.yaml"),
+      "id: child\nname: child\nuses: {search: ./search.ts}\nnodes:\n  n: {kind: call, call: {search: lookup}}\noutput: ${n.output}\n",
+    );
+    const flow = await loadFlow(
+      "id: root\nname: root\nllm_config: {provider: openai, model: test-model}\nuses: {child: ./child}\nnodes:\n" +
+        "  a: {kind: agent, prompt: go, tools: [search]}\n  c: {kind: call, call: child, runs_after: [a]}\noutput: ${c.output}\n",
+      { searchPaths: [dir] },
+    );
+    const tools = { toolbox: [hostTool("search")], mcp: toolGroups({ search: named("query") }) };
+    const model = new ScriptedModel([answer()]);
+    const result = await run(flow, tools, { models: serving(model) });
+    expect([result.failure, result.output, sent(model, 0).tools]).toEqual([null, "module", ["search"]]);
+  });
+
   test(
     "each form names its own when both are written as groups, and a bare name alone reaches the static group's tool",
     async () => {
@@ -1642,6 +1668,11 @@ output: \${worker.output}
       expect((await run(await agentFlow("search"), tools, { models: serving(model) })).failure).toBeNull();
       expect(sent(model, 0).tools).toEqual(["search_query"]);
       await expectClosed(server);
+      // So both forms name the server, in one flow too.
+      const both = new ScriptedModel([answer(), answer()]);
+      const again = { toolbox: [hostTool("search")], search: named("query") };
+      expect((await run(await splitFlow({ a: "search", b: "{search: [query]}" }), again, { models: serving(both) })).failure).toBeNull();
+      expect([sent(both, 0).tools, sent(both, 1).tools]).toEqual([["search_query"], ["search_query"]]);
     },
     SLOW,
   );

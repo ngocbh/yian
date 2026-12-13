@@ -1143,6 +1143,16 @@ describe("toolGroups", () => {
     expect(Object.keys(toolGroups({}).members)).toEqual([]);
   });
 
+  test("a set from another copy of yian is read by its brand", () => {
+    class Foreign {
+      readonly members = { github: server("github") };
+    }
+    Object.defineProperty(Foreign.prototype, Symbol.for("yian.tool_groups"), { value: true });
+    const set = new Foreign();
+    expect(isToolGroups(set)).toBe(true);
+    expect(new ToolSet({ mcp: set }).isSet("mcp")).toBe(true);
+  });
+
   test("a member keyed __proto__ is a member", () => {
     // As a host's parsed `mcp.json` holds one: an own property, not the object's prototype.
     const given = JSON.parse('{"__proto__": null, "b": null}') as Record<string, McpServer>;

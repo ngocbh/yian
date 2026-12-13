@@ -341,7 +341,8 @@ server. Each entry grants one of these:
   `{toolbox: [search]}`.
 - One key names one group. A group of a granted tool set is left out, with a line in the system
   prompt, when its key names another entry of the run's tools, or when the agent's own list uses its
-  key or a name one of its tools would show under ([the details](/embedding/#tool-sets)).
+  key or a name one of its tools would show under. A longer key in the set keeps the names under it
+  ([the details](/embedding/#tool-sets)).
 
 | Where tools come from | How |
 |---|---|

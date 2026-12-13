@@ -1511,6 +1511,33 @@ output: \${worker.output}
 );
 
 test(
+  "a server an agent names that the advance doesn't pass still has the names under its key, which a set's shorter key doesn't take",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_resume_longer
+name: mcp_resume_longer
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [ask_user]}
+  after: {kind: agent, prompt: go, runs_after: [worker], tools: [git_hub, mcp]}
+output: \${worker.output}
+`);
+    const ask_user = () => pending();
+    const set = () => toolGroups({ git: server("hub_search"), ok: server("echo") });
+    const first = new ScriptedModel([calling(["ask_user", { question: "Go on?" }])]);
+    expect((await run(flow, {}, { log, tools: { ask_user, git_hub: server("search"), mcp: set() }, models: serving(first) })).status).toBe("waiting");
+    await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
+
+    const model = new ScriptedModel([answer(), answer("later")]);
+    const result = await resume(flow, { log, tools: { ask_user, mcp: set() }, models: serving(model) });
+    expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+    expect([toolsOf(model), offersOf(log)]).toEqual([[["ask_user"], ["ok_echo"]], [[["mcp/ok"], ["null/git_hub", "mcp/git"]]]]);
+  },
+  SLOW,
+);
+
+test(
   "a member added at advance is no part of the invocation in progress, and is offered to the next start; a member moved to another set, or now an array, is unavailable to it, the host unasked",
   async () => {
     const log = join(dir, "run.jsonl");

@@ -1987,6 +1987,14 @@ output: \${worker.output}
       }
     }
 
+    for (const order of [["a", "a_b", "a_b_c"], ["a_b_c", "a_b", "a"]]) {
+      test(`any of several longer keys, in the order ${order.join(", ")}`, async () => {
+        const set = Object.fromEntries(order.map((key) => [key, key === "a" ? named("b_x", "y") : named("y")]));
+        const { tools, left } = await start(await agentFlow("mcp"), { mcp: toolGroups(set) });
+        expect([tools.toSorted(), left]).toEqual([["a_b_c_y", "a_b_y"], [clash("a")]]);
+      }, SLOW);
+    }
+
     test("a server or a static group it names, and a set's member left out for its key", async () => {
       const flow = await agentFlow("{b_top: [echo]}, {c_box: [find]}, mcp");
       const tools = {
@@ -2017,7 +2025,7 @@ output: \${worker.output}
       expect(shown.filter((name) => !name.startsWith("b_log_"))).toEqual(["c_lib_hello", "d_mod_lookup", "e_flow", "f_one", "g_box_find", "e_flow_x", "f_one_x"]);
     }, SLOW);
 
-    test("but not for a server or group it doesn't reach, a tool's whole name or a shorter key, and a server it names keeps its tools", async () => {
+    test("but not for a server or group it doesn't reach, a tool's whole name, a set's key or a shorter key, and a server it names keeps its tools", async () => {
       const tools = {
         a_far: named("echo"),
         b_tool: hostTool("b_tool"),
@@ -2025,9 +2033,11 @@ output: \${worker.output}
         d_box: [hostTool("find")],
         mcp: toolGroups({ a: named("far_x"), b: named("tool_x"), c: named("find_x"), d: named("early", "box_x"), d_e: named("x") }),
         named: toolGroups({ e: named("f_x"), e_f: named("y") }),
+        f_set: toolGroups({ f: named("set_x") }),
       };
-      const { tools: shown, left } = await start(await agentFlow("b_tool, c_find, e, mcp, named"), tools);
-      expect([shown, left]).toEqual([["b_tool", "c_find", "e_f_x", "a_far_x", "b_tool_x", "c_find_x", "d_early", "d_box_x", "d_e_x", "e_f_y"], []]);
+      const { tools: shown, left } = await start(await agentFlow("b_tool, c_find, e, mcp, named, f_set"), tools);
+      const ofSets = ["a_far_x", "b_tool_x", "c_find_x", "d_early", "d_box_x", "d_e_x", "e_f_y", "f_set_x"];
+      expect([shown, left]).toEqual([["b_tool", "c_find", "e_f_x", ...ofSets], []]);
     }, SLOW);
   });
 
@@ -2043,6 +2053,18 @@ output: \${worker.output}
     ]);
     const [call] = agentCalls(log);
     expect((await agentCall(log, call!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+  }, SLOW);
+
+  test("each member left out under a key the agent isn't offered gets a note of its own", async () => {
+    const log = join(dir, "run.jsonl");
+    const tools = { org: toolGroups({ gh: broken("gh") }), me: toolGroups({ gh: named("q") }) };
+    const model = new ScriptedModel([answer()]);
+    expect((await run(await agentFlow("org, me"), tools, { log, models: serving(model) })).failure).toBeNull();
+    expect(offerOf(log).left).toEqual([["org/gh", "mcp", "didnt_start", false], ["me/gh", "mcp", "name_clash", true]]);
+    expect([sent(model, 0).tools, sent(model, 0).system.split("\n\n").slice(1)]).toEqual([
+      [],
+      ["it didn't start", "their names can't be used here"].map((why) => `The tools of MCP server 'gh' aren't offered: ${why}.`),
+    ]);
   }, SLOW);
 
   test(

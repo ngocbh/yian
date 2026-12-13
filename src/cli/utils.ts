@@ -8,7 +8,8 @@
  * - `printJson` writes the one `yian.cli.v1` document a `--json` command prints.
  * - `relay` copies the `run --json` child's document to the entry's stdout; `abortOnSignal` turns
  *   the stop the entry forwards to the child into its `CliIo.stop`, aborted with a `HostStop`.
- * - `stopOnSignals` stops a command's controller with a `HostStop` on the first stop signal.
+ * - `stopOnSignals` stops a command's controller with a `HostStop` on the first stop signal, and
+ *   `holdForRefresh` keeps a second one from losing a token that is being refreshed.
  * - `forTerminal` takes the escape sequences and control characters out of model, tool and
  *   provider text written to a TTY (`stripControls`); piped output stays exact.
  * - `ensureEnvKey` is the interactive key prompt `llm_clients/api_key_env.ts` points at; `yian run`
@@ -26,6 +27,8 @@ import { current, type Env, processEnv } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
 import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
+import { onRefreshes, refreshSaved } from "../llm_clients/auth/refreshes.ts";
+import { realScheduler, type Scheduler } from "../platform.ts";
 import { logJson } from "../typesys/json.ts";
 import { SEQUENCE_SOURCE } from "./sanitize.ts";
 import type { Terminal } from "./terminal.ts";
@@ -68,6 +71,12 @@ export interface CliIo {
    * `HOME`'s; `accountHome` when absent. For tests.
    */
   accountHome?: () => string | null;
+  /**
+   * Have `say` print, from now on, the line that says the process waits for a token's refresh
+   * (`holdForRefresh`): for a command that draws on the terminal. Returns what to call once the command is
+   * ending, which a signal doesn't always tell: a chat reads Ctrl-C as a key.
+   */
+  refreshWait?: (say: (line: string) => void) => () => void;
 }
 
 // An escape sequence, matched whole: the CSI, OSC and DCS (SOS, PM, APC) sequences `sanitize`
@@ -213,15 +222,17 @@ export function abortOnSignal(
   return controller.signal;
 }
 
-const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+/** The signals that stop a command. */
+export const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 /**
  * Abort `controller` with a `HostStop` naming the signal on the first SIGINT, SIGTERM or SIGHUP that
  * `target` emits, and return a disposer that removes the listeners.
  *
  * The first signal then removes every listener, so a second one gets the default action and ends the
- * process. With `finishes` they stay until the disposer runs: for a command that after a stop only
- * finishes what must not be cut short. An already aborted controller keeps its reason.
+ * process, once a token's refresh that is out is saved (`holdForRefresh`). With `finishes` they stay
+ * until the disposer runs: for a command that after a stop only finishes what must not be cut short.
+ * An already aborted controller keeps its reason.
  */
 export function stopOnSignals(
   controller: AbortController,
@@ -241,6 +252,94 @@ export function stopOnSignals(
   };
   for (const [signal, listener] of listeners) target.on(signal, listener);
   return dispose;
+}
+
+/**
+ * Hold the process's end while a token's refresh it sent isn't saved yet (`refreshSaved`), which would lose the
+ * sign-in: the server may have replaced the old token already. For the entry, once, whatever its command.
+ *
+ * A stop signal still goes to the command that listens for it. One that nobody takes, as the second that ends
+ * a run at once, waits for the save, then ends the process as it would have (`end`). When a refresh isn't over a
+ * second after a signal of `signals`, or while the command is ending (`refreshWait`, `saved`), a line (`say`) says
+ * what the process waits for. If the new token then isn't saved, another says why, as a stopped command may not.
+ *
+ * @returns `saved`, to await before the process exits by itself; `refreshWait`, the command's `CliIo.refreshWait`,
+ *   which holds until `saved` is called or it is called again; and `off`, which ends the holding.
+ */
+export function holdForRefresh({
+  target = process,
+  signals = STOP_SIGNALS,
+  end = (signal) => process.kill(process.pid, signal),
+  // Not through `io`: a run's spinner, which owns the cursor's line, makes way for the console.
+  say = (line) => console.error(line),
+  scheduler = realScheduler,
+}: {
+  target?: Pick<NodeJS.EventEmitter, "prependListener" | "off" | "listenerCount">;
+  signals?: readonly NodeJS.Signals[];
+  end?: (signal: NodeJS.Signals) => void;
+  say?: (line: string) => void;
+  scheduler?: Scheduler;
+} = {}): { saved(): Promise<void>; refreshWait: NonNullable<CliIo["refreshWait"]>; off(): void } {
+  let held: NodeJS.Signals | null = null;
+  let print = say;
+  let ending = false;
+  let waiting: AbortController | null = null;
+  const wait = () => {
+    if (waiting !== null) return;
+    waiting = new AbortController();
+    const line = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute";
+    void scheduler.sleep(1_000, waiting.signal).then(() => print(line), () => {});
+  };
+  const listeners = signals.map((signal) => {
+    const listener = () => {
+      // Ahead of the command's own listener, which may take itself off.
+      if (target.listenerCount(signal) === 1) held ??= signal;
+      wait();
+    };
+    return [signal, listener] as const;
+  });
+  const release = () => {
+    for (const [signal, listener] of listeners) target.off(signal, listener);
+    waiting?.abort();
+    waiting = null;
+  };
+  const unwatch = onRefreshes((out, failure) => {
+    if (out) {
+      for (const [signal, listener] of listeners) target.prependListener(signal, listener);
+      if (ending) wait();
+      return;
+    }
+    if (waiting !== null && failure !== undefined) {
+      const why = stripControls(failure instanceof Error ? failure.message : String(failure));
+      print(`The new token couldn't be saved (${why}); you may need to sign in again`);
+    }
+    release();
+    const signal = held;
+    held = null;
+    if (signal !== null) end(signal);
+  });
+  return {
+    saved: async () => {
+      // The command is over, and what it drew.
+      print = say;
+      const saved = refreshSaved();
+      if (saved === null) return;
+      wait();
+      await saved;
+    },
+    refreshWait: (by) => {
+      print = by;
+      ending = false;
+      return () => {
+        ending = true;
+        if (refreshSaved() !== null) wait();
+      };
+    },
+    off: () => {
+      unwatch();
+      release();
+    },
+  };
 }
 
 /** A command's view of the environment: the values it `set`, over the base environment. */

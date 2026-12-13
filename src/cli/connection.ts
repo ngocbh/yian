@@ -47,7 +47,7 @@ import {
   type SavedConnection,
   type StoreState,
 } from "../llm_clients/auth/index.ts";
-import { checkReplaces, makeLoginFolder, refreshing } from "../llm_clients/auth/store.ts";
+import { checkReplaces, makeLoginFolder } from "../llm_clients/auth/store.ts";
 import {
   isProvider,
   LLM_CONFIG_KEYS,
@@ -1293,31 +1293,9 @@ function commandStore(o: ParsedArgs["options"], { io, signal }: SetupContext): C
 }
 
 /**
- * Abort `stop` on a SIGINT, SIGTERM or SIGHUP as `stopOnSignals` does, for a command that may refresh a
- * token: a later signal doesn't end the process, which would lose the new token, and when the refresh isn't
- * over a second after the stop, a line on stderr says what the command waits for. Returns the disposer.
- */
-function stopAfterRefresh(stop: AbortController, io: CliIo, deps: AuthDeps): () => void {
-  const off = stopOnSignals(stop, deps.signals, { finishes: true });
-  const ended = new AbortController();
-  const say = async () => {
-    await (deps.scheduler ?? realScheduler).sleep(1_000, ended.signal);
-    if (refreshing()) {
-      await io.stderr.write("Waiting for a token's refresh, so the new token is saved; it can take up to 30 s\n");
-    }
-  };
-  // Rejects once the command ends, or when stderr is gone, which its own last line meets too.
-  stop.signal.addEventListener("abort", () => void say().catch(() => {}), { once: true });
-  return () => {
-    ended.abort();
-    off();
-  };
-}
-
-/**
  * Run a command's `work` until it ends or a SIGINT, SIGTERM or SIGHUP stops it, and return its exit code.
- * `work` gets the terminal its prompts ask on and the command's stop; with `refreshes`, it may refresh a
- * token (`stopAfterRefresh`).
+ * `work` gets the terminal its prompts ask on and the command's stop; with `finishes`, a second signal
+ * doesn't end the process: after a stop it only saves a token's refresh.
  *
  * An `AuthError` is printed on stderr, or with `json` on stdout as a document whose error code is
  * `code`, an `error` event line with `events`.
@@ -1328,12 +1306,12 @@ function stopAfterRefresh(stop: AbortController, io: CliIo, deps: AuthDeps): () 
 async function guarded(
   io: CliIo,
   deps: AuthDeps,
-  { json, code, events = false, cancelled = CANCELLED, refreshes = false }: {
+  { json, code, events = false, cancelled = CANCELLED, finishes = false }: {
     json: boolean;
     code: string;
     events?: boolean;
     cancelled?: string;
-    refreshes?: boolean;
+    finishes?: boolean;
   },
   work: (ctx: SetupContext) => Promise<void>,
 ): Promise<number> {
@@ -1341,7 +1319,7 @@ async function guarded(
   const terminal =
     deps.terminal !== undefined ? deps.terminal : io.stdin.isTTY === true ? new Terminal({ input: io.stdin }) : null;
   // Installed right before the `try` whose `finally` removes them.
-  const off = refreshes ? stopAfterRefresh(stop, io, deps) : stopOnSignals(stop, deps.signals);
+  const off = stopOnSignals(stop, deps.signals, { finishes });
   try {
     await work({ io, deps, terminal, signal: stop.signal });
     return 0;
@@ -1651,7 +1629,7 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
   const o = command.options;
   const json = o["json"] === true;
   const name = command.args["name"] as string;
-  const guard = { json, code: "connection.failed", cancelled: CHECK_CANCELLED, refreshes: true };
+  const guard = { json, code: "connection.failed", cancelled: CHECK_CANCELLED, finishes: true };
   return guarded(io, deps, guard, async ({ signal, ...ctx }) => {
     const store = commandStore(o, { signal, ...ctx });
     const connection = store.require(name);
@@ -1957,7 +1935,7 @@ export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}
     }
   } else {
     const stop = new AbortController();
-    const off = stopAfterRefresh(stop, io, deps);
+    const off = stopOnSignals(stop, deps.signals, { finishes: true });
     try {
       const store = new ConnectionStore(null, { env: io.env });
       listed = await listConnectionModels(store, connection!, { ...deps, timeout, signal: stop.signal });

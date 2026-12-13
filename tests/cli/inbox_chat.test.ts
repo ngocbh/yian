@@ -23,9 +23,10 @@ import {
 } from "../../src/cli/inbox_chat.ts";
 import { ChatView } from "../../src/cli/chat_view.ts";
 import { main } from "../../src/cli/index.ts";
-import { type CliIo, HostStop, UsageError, type Writer } from "../../src/cli/utils.ts";
+import { type CliIo, holdForRefresh, HostStop, UsageError, type Writer } from "../../src/cli/utils.ts";
 import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, type Request as ModelRequest, TextPart } from "../../src/llm/messages.ts";
+import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { FileLockError, lockFile, virtualScheduler } from "../../src/platform.ts";
 import {
@@ -76,6 +77,7 @@ import { seedLogin } from "../helpers/seed_login.ts";
 import { EXPIRED } from "../helpers/slow_refresh.ts";
 import {
   CTRL_C,
+  CTRL_D,
   CTRL_U,
   ENTER,
   ESCAPE,
@@ -3644,6 +3646,170 @@ output: done
       expect(c.counts.holds).toBe(1);
       expect(c.stderr()).toContain("(not sent: run r1 was cancelled)\n");
       expect(c.stdout()).toBe("echo: \n");
+    },
+    TIMEOUT,
+  );
+});
+
+describe("a chat that closes while a token is refreshed", () => {
+  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
+  /** Once a line comes, an agent answers it while the flow asks the user a question. */
+  const ASK_BESIDE_REPLY = `id: beside
+name: beside
+input:
+  messages: !Inbox(str)
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.messages}"}}
+  sure: {kind: call, call: ask, depends_on: [heard], input: {prompt: "Sure?"}, output: !str}
+  reply: {kind: agent, depends_on: [heard], prompt: hi, output: !str}
+output: \${sure.output}
+`;
+
+  /**
+   * A chat on a terminal as the command's entry runs it, over a held refresh guard: `second` passes a second of the
+   * guard's, `answer` ends the refresh that the chat's first model call sends and waits for, whatever stops the call.
+   * `byEntry` is what the guard printed itself.
+   */
+  function refreshingChat(framed = false, flow = QUEUE_CHAT) {
+    const { io, stdin, stderr } = chatIo({ tty: true, env: XAI });
+    const sleeps: (() => void)[] = [];
+    const sleep = (_ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+        sleeps.push(resolve);
+      });
+    const byEntry: string[] = [];
+    const entry = holdForRefresh({
+      target: signals,
+      end: () => {},
+      say: (line) => void byEntry.push(line),
+      scheduler: { now: () => 0, sleep },
+    });
+    const [asked, answered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const replies = new ScriptedModel([textReply("hello"), textReply("bye")], { provider: "xai", model: "grok-4.3" });
+    const model: ChatModel = {
+      provider: "xai",
+      model: "grok-4.3",
+      stream(request, options) {
+        async function* events() {
+          if (replies.requests.length === 0) {
+            const saved = refreshSent();
+            asked.resolve();
+            await answered.promise;
+            saved();
+          }
+          yield* replies.stream(request, options);
+        }
+        return new EventStream(events());
+      },
+    };
+    const view = framed ? new ChatView(io.stderrStream as FakeOutput, io.env, virtualScheduler(0)) : null;
+    const drawn = view === null ? io : { ...io, stdout: view.writer, stderr: view.writer };
+    const log = join(tmp, "run.jsonl");
+    const chatting = inboxChat(
+      flowFile(flow),
+      { inputValues: [], engineTrace: false, log, inbox: "messages" },
+      { ...drawn, refreshWait: entry.refreshWait },
+      { scheduler: virtualScheduler(Date.parse("2026-01-01T00:00:00Z")), signals, models: serving(model) },
+      { view, queue: flow === QUEUE_CHAT ? "queued" : null },
+    ).finally(entry.off);
+    const shown = () => screen((io.stderrStream as FakeOutput).text).rows.join("\n");
+    const seen = () => (framed ? shown() : stderr());
+    const turn = async () => {
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+    const second = async () => {
+      await turn();
+      for (const resolve of sleeps.splice(0)) resolve();
+      await turn();
+    };
+    return { stdin, chatting, seen, shown, second, turn, asked: asked.promise, answer: answered.resolve, byEntry };
+  }
+  type Chat = ReturnType<typeof refreshingChat>;
+  const twoPresses = async ({ stdin, turn }: Chat) => {
+    stdin.write(CTRL_C);
+    await turn();
+    stdin.write(CTRL_C);
+  };
+
+  test.each<[string, boolean, (chat: Chat) => unknown, number]>([
+    ["two Ctrl-C in yian run's chat", false, twoPresses, 130],
+    ["SIGTERM in yian run's chat", false, () => signals.emit("SIGTERM"), 130],
+    ["two Ctrl-C in yian chat", true, twoPresses, 130],
+    ["/exit in yian chat's box", true, ({ stdin }) => stdin.write("/exit" + ENTER), 0],
+    ["SIGHUP in yian chat", true, () => signals.emit("SIGHUP"), 130],
+  ])(
+    "%s during a turn: a second later it says what it waits for, once, among its own notes",
+    async (_, framed, leave, code) => {
+      const chat = refreshingChat(framed);
+      const { stdin, chatting, seen, second, asked, answer, byEntry } = chat;
+      stdin.write("hi" + ENTER);
+      await asked;
+      await leave(chat);
+      await chat.turn();
+      expect(seen()).not.toContain("Waiting for");
+      await second();
+      await second();
+      expect(seen().split("Waiting for a token's refresh")).toHaveLength(2);
+      answer();
+      expect(await chatting, seen()).toBe(code);
+      expect(byEntry).toEqual([]);
+      if (!framed) expect(seen()).toContain(WAITING);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl-C at a flow's question, while an agent beside it refreshes the token: it says what it waits for",
+    async () => {
+      const { stdin, chatting, seen, shown, second, asked, answer } = refreshingChat(false, ASK_BESIDE_REPLY);
+      stdin.write("hi" + ENTER);
+      await asked;
+      await until(() => shown().includes("Sure?"));
+      stdin.write(CTRL_C);
+      await second();
+      expect(seen().split(WAITING)).toHaveLength(2);
+      answer();
+      expect(await chatting).toBe(130);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "one Ctrl-C only interrupts the reply: nothing is said of the refresh",
+    async () => {
+      const { stdin, chatting, seen, second, turn, asked, answer } = refreshingChat();
+      stdin.write("hi" + ENTER);
+      await asked;
+      stdin.write(CTRL_C);
+      await turn();
+      await second();
+      expect(seen()).toContain(INTERRUPTING);
+      expect(seen()).not.toContain("Waiting for");
+      answer();
+      await until(() => seen().includes("(interrupted)"));
+      stdin.write("/exit" + ENTER);
+      expect(await chatting).toBe(0);
+      expect(seen()).not.toContain("Waiting for");
+    },
+    TIMEOUT,
+  );
+
+  test.each([
+    ["/exit", "/exit" + ENTER],
+    ["Ctrl-D", CTRL_D],
+  ])(
+    "%s at the prompt, whose last turn refreshes the token: it says what it waits for",
+    async (_, keys) => {
+      const { stdin, chatting, seen, second, asked, answer, byEntry } = refreshingChat();
+      stdin.write(keys);
+      await asked;
+      expect(seen()).not.toContain("Waiting for");
+      await second();
+      expect(seen().split(WAITING)).toHaveLength(2);
+      answer();
+      expect(await chatting).toBe(0);
+      expect(byEntry).toEqual([]);
     },
     TIMEOUT,
   );

@@ -8,7 +8,7 @@
 // covered by cli_utils.test.ts and the `cli` cases; `yian connection` goes through its own spec.
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import fs, {
@@ -4468,7 +4468,7 @@ describe("connection check", () => {
 });
 
 describe("a stop while a token is refreshed", () => {
-  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to 30 s\n";
+  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
   const tokens = (turn: number, expiresAt = 1) =>
     new OAuthCredentials({ accessToken: `private-${turn}`, refreshToken: `private-r${turn}`, expiresAt, accountId: "private-acct" });
 
@@ -4485,103 +4485,294 @@ describe("a stop while a token is refreshed", () => {
     ["models --connection", 130, ""],
   ];
 
-  test.each(COMMANDS)("a second signal doesn't end `yian %s`, which says what it waits for and saves the new token", async (words, code, said) => {
-    const store = await expired();
-    // Replaces the token as the request arrives, and answers it when let.
-    let [arrived, answer] = [() => {}, () => {}];
-    const asked = new Promise<void>((resolve) => (arrived = resolve));
-    const answered = new Promise<void>((resolve) => (answer = resolve));
+  /**
+   * `yian` with `args` in a process of its own, against a sign-in server that replaces the token as the request
+   * arrives (`asked`) and answers it at `answer()`. `preload` runs in it first.
+   */
+  async function refreshedBy(store: ConnectionStore, args: string[], preload = "") {
+    const [asked, answered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     const paths: string[] = [];
     const server = createServer(async (request, response) => {
       paths.push(request.url!);
-      arrived();
-      await answered;
+      asked.resolve();
+      await answered.promise;
       response.end('{"access_token": "private-2", "refresh_token": "private-r2", "expires_in": 3600}');
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    const preload = join(tmp, "preload.mjs");
     const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    writeFileSync(
-      preload,
-      "const send = globalThis.fetch;\n" +
+    const { child, ended, streams } = spawnYian(
+      store,
+      args,
+      `${preload}\nconst send = globalThis.fetch;\n` +
         `globalThis.fetch = (url, init) => send(${JSON.stringify(origin)} + new URL(url).pathname, init);\n`,
     );
+    const waits = new Promise<void>((resolve) => child.stderr!.on("data", () => streams.err.includes(WAITING) && resolve()));
+    return {
+      child,
+      ended,
+      streams,
+      paths,
+      answer: answered.resolve,
+      asked: Promise.race([asked.promise, ended]),
+      /** Resolves once it says what it waits for. */
+      waits: Promise.race([waits, ended]),
+      close: () => {
+        killGroup(child, "SIGKILL");
+        server.closeAllConnections();
+        server.close();
+      },
+    };
+  }
+
+  /** `yian` with `args`, after the module `preload`, leading a process group as a shell's job does. */
+  function spawnYian(store: ConnectionStore, args: string[], preload: string) {
+    const path = join(tmp, "preload.mjs");
+    writeFileSync(path, preload);
     const flags =
       process.versions.bun !== undefined
-        ? ["--no-install", "--no-env-file", "--preload", preload]
-        : ["--import", pathToFileURL(preload).href];
+        ? ["--no-install", "--no-env-file", "--preload", path]
+        : ["--import", pathToFileURL(path).href];
     const bin = fileURLToPath(new URL("../../src/cli/bin.ts", import.meta.url));
     const env = { PATH: process.env["PATH"], HOME: tmp, TMPDIR: tmp, YIAN_AUTH_FILE: store.path, NODE_NO_WARNINGS: "1" };
-    const args = [...flags, bin, ...words.split(" "), "me"];
-    const child = spawn(process.execPath, args, { cwd: tmp, env, stdio: ["ignore", "pipe", "pipe"], timeout: 20_000 });
-    const ended = once(child, "close");
-    let [out, err] = ["", ""];
-    child.stdout.on("data", (data) => (out += data));
-    const waits = new Promise<void>((resolve) => {
-      child.stderr.on("data", (data) => {
-        err += data;
-        if (err.includes("\n")) resolve();
-      });
+    const child = spawn(process.execPath, [...flags, bin, ...args], {
+      cwd: tmp,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 25_000,
+      detached: true,
     });
+    const streams = { out: "", err: "" };
+    child.stdout.on("data", (data) => (streams.out += data));
+    child.stderr.on("data", (data) => (streams.err += data));
+    return { child, streams, ended: once(child, "close") as Promise<[number | null, NodeJS.Signals | null]> };
+  }
+
+  /** Send `signal` to the process group of `child`, as a terminal's Ctrl-C does; nothing once it is gone. */
+  function killGroup(child: ChildProcess, signal: NodeJS.Signals) {
     try {
-      await Promise.race([asked, ended]);
+      process.kill(-child.pid!, signal);
+    } catch {
+      // It has ended.
+    }
+  }
+
+  const REFRESHES = new URL("../../src/llm_clients/auth/refreshes.ts", import.meta.url).href;
+  const soon = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+  test.each(COMMANDS)("a second signal doesn't end `yian %s`, which says what it waits for and saves the new token", async (words, code, said) => {
+    const store = await expired();
+    const { child, ended, streams, paths, asked, waits, answer, close } = await refreshedBy(store, [...words.split(" "), "me"]);
+    try {
+      await asked;
       // Twice, a moment apart, as `npm exec` and `npm run` pass on one Ctrl-C.
       child.kill("SIGINT");
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await soon();
       child.kill("SIGINT");
-      await Promise.race([waits, ended]);
-      expect([child.exitCode, child.signalCode, err]).toEqual([null, null, WAITING]);
+      await waits;
+      expect([child.exitCode, child.signalCode, streams.err]).toEqual([null, null, WAITING]);
       child.kill("SIGINT");
       child.kill("SIGTERM");
       answer();
       expect(await ended).toEqual([code, null]);
-      expect([out, err, paths]).toEqual(["", WAITING + said, ["/oauth/token"]]);
+      expect([streams, paths]).toEqual([{ out: "", err: WAITING + said }, ["/oauth/token"]]);
       expect(await savedSecret(store, "me")).toMatchObject({ accessToken: "private-2", refreshToken: "private-r2" });
     } finally {
-      child.kill("SIGKILL");
-      server.closeAllConnections();
-      server.close();
+      close();
     }
   }, 30_000);
 
-  test.each(COMMANDS)("`yian %s` says so only a second after the stop, and only of a refresh", async (words, code, said) => {
+  /** `yian run` of a flow whose agent needs the expired token: the command line, and its log. */
+  function runOf(...options: string[]) {
+    const flow = join(tmp, "flow.yaml");
+    writeFileSync(flow, "id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, output: !str}\noutput: ${a.output}\n");
+    return ["run", flow, "--quiet", "--log", join(tmp, "log.jsonl"), ...options];
+  }
+
+  test.each<[string, string[], "group" | "process", NodeJS.Signals]>([
+    ["yian run", [], "process", "SIGINT"],
+    ["yian run", [], "process", "SIGTERM"],
+    ["yian run --json, from its terminal", ["--json"], "group", "SIGINT"],
+    ["yian run --json", ["--json"], "process", "SIGTERM"],
+  ])("a second signal ends %s only once the new token is saved, and the run says what it waits for", async (_, options, to, signal) => {
     const store = await expired();
-    const late = () => new Promise((resolve) => setTimeout(resolve, 20));
-    for (const [name, passes, waiting] of [["me", true, WAITING], ["me", false, ""], ["work", true, ""]] as const) {
-      const signals = new EventEmitter();
-      const fake = fakeService();
-      fake.service.refresh = async () => {
-        signals.emit("SIGINT");
-        await late();
-        // An expired one is refused, so the next case refreshes it again.
-        return tokens(1);
-      };
-      const listModels = async () => {
-        signals.emit("SIGINT");
-        await late();
-        throw new ModelListError("can't reach host");
-      };
-      // A clock on which the second after the stop passes at once, if `passes`, and no deadline does.
-      const seconds: AbortSignal[] = [];
-      const scheduler: Scheduler = {
-        now: () => Date.now(),
-        sleep: async (ms, signal) => {
-          if (ms === 1_000) seconds.push(signal!);
-          if (ms !== 1_000 || !passes) await new Promise(() => {});
-        },
-      };
-      const deps = { openAIAuth: fake.openAIAuth, listModels, signals, scheduler };
-      const io = fakeIo({ env: { YIAN_AUTH_FILE: store.path } });
-      const result = await (words === "connection check"
-        ? connection(["check", name], io, deps)
-        : run(models, modelsArgs({ connection: name }), io, deps));
-      expect([name, result]).toEqual([name, { code, out: "", err: waiting + said }]);
-      // It ends with the command, or the process would stay for it.
-      expect(seconds.map((signal) => signal.aborted)).toEqual([true]);
-      expect(signals.eventNames()).toEqual([]);
+    const { child, ended, streams, paths, asked, waits, answer, close } = await refreshedBy(store, runOf(...options));
+    const send = () => (to === "group" ? killGroup(child, signal) : child.kill(signal));
+    try {
+      await asked;
+      send();
+      await soon();
+      send();
+      await waits;
+      expect([child.exitCode, child.signalCode]).toEqual([null, null]);
+      expect(streams.err.split(WAITING)).toHaveLength(2);
+      answer();
+      // As the shell sees the second signal's end: by the signal itself, or as `run --json` ends on one.
+      expect(await ended).toEqual(options.length === 0 ? [null, signal] : [130, null]);
+      expect([streams.out, paths]).toEqual(["", ["/oauth/token"]]);
+      expect(await savedSecret(store, "me")).toMatchObject({ accessToken: "private-2", refreshToken: "private-r2" });
+    } finally {
+      close();
     }
-  });
+  }, 30_000);
+
+  test.each(["before", "after"])("a second signal ends a run --json whose loop is blocked, as by a synchronous tool, once its token is saved: signals %s the save", async (when) => {
+    const store = await expired();
+    const block = "onRefreshes((out) => out || queueMicrotask(() => { for (;;); }));";
+    const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};\n${block}`;
+    const { child, ended, asked, waits, answer, close } = await refreshedBy(store, runOf("--json"), preload);
+    try {
+      await asked;
+      if (when === "after") {
+        answer();
+        while ((await savedToken(store)) === "private-1") await soon();
+        await soon();
+      }
+      child.kill("SIGTERM");
+      await soon();
+      child.kill("SIGTERM");
+      if (when === "before") await waits;
+      answer();
+      expect(await ended).toEqual([130, null]);
+      expect(await savedToken(store)).toBe("private-2");
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test("a second signal ends a run --json whose process never says the token is saved, once the parent has waited its time", async () => {
+    const store = await expired();
+    // Its loop blocked with the refresh out, and the parent's wait, longer than the answer's 30 s and the
+    // file lock's 30 s, cut to 1.5 s.
+    const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};
+      const later = globalThis.setTimeout;
+      onRefreshes((out) => out && later(() => { for (;;); }, 50));
+      globalThis.setTimeout = (run, ms, ...rest) => later(run, ms > 60_000 ? 1_500 : ms, ...rest);`;
+    const { child, ended, asked, close } = await refreshedBy(store, runOf("--json"), preload);
+    try {
+      await asked;
+      child.kill("SIGTERM");
+      await soon();
+      child.kill("SIGTERM");
+      const stopped = performance.now();
+      expect(await ended).toEqual([130, null]);
+      expect(performance.now() - stopped).toBeGreaterThan(1_400);
+      // The run's process is gone too: only the kill ends it.
+      const alive = () => {
+        try {
+          return process.kill(-child.pid!, 0);
+        } catch {
+          return false;
+        }
+      };
+      for (let i = 0; i < 100 && alive(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(alive()).toBe(false);
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test("Ctrl-C keys at a terminal end yian run's chat once the new token is saved, and the chat says what it waits for", async () => {
+    const store = new ConnectionStore(join(tmp, "auth.json"));
+    await store.add("me", { provider: "openai", credentials: tokens(1, Date.now() / 1000 + 3600), model: "gpt-a" });
+    const flow = join(tmp, "chat.yaml");
+    writeFileSync(
+      flow,
+      "id: f\nname: f\ninput:\n  inbox: !Inbox(str)\nnodes:\n" +
+        "  heard: {kind: call, call: take, input: {from: \"${input.inbox}\", take: all}}\n" +
+        "  reply: {kind: agent, depends_on: [heard], prompt: hi, steer_inbox: \"${input.inbox}\", output: !Optional(str)}\n" +
+        "output: ${reply.output}\n",
+    );
+    // Its pipes read as a terminal's, and an hour passes once `due` exists: after the chat's own key check.
+    const due = join(tmp, "due");
+    const preload = `import { existsSync } from "node:fs";
+      Object.assign(process.stdin, { isTTY: true, setRawMode: () => process.stdin });
+      Object.assign(process.stderr, { isTTY: true, columns: 100 });
+      const { now } = Date;
+      Date.now = () => now() + (existsSync(${JSON.stringify(due)}) ? 3_600_000 : 0);`;
+    const { child, ended, streams, asked, waits, answer, close } = await refreshedBy(store, ["run", flow, "--log", join(tmp, "log.jsonl")], preload);
+    try {
+      await Promise.race([ended, (async () => {
+        while (!streams.err.includes("You:")) await soon();
+      })()]);
+      writeFileSync(due, "");
+      child.stdin!.write("hi\r");
+      await asked;
+      child.stdin!.write("\x03");
+      await soon();
+      child.stdin!.write("\x03");
+      // Before any signal could have it said, as the one that ends a child that runs too long.
+      await Promise.race([waits, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+      expect([child.exitCode, streams.err.split(WAITING).length], streams.err).toEqual([null, 2]);
+      expect(streams.err).not.toContain("chat cancelled");
+      answer();
+      expect(await ended).toEqual([130, null]);
+      expect(streams.err).toContain("chat cancelled");
+      expect(await savedToken(store)).toBe("private-2");
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test("a run --json whose parent is killed still saves the new token, however late its answer", async () => {
+    const store = await expired();
+    const { child, asked, answer, close } = await refreshedBy(store, runOf("--json"));
+    try {
+      await asked;
+      child.kill("SIGKILL");
+      // Past the 5 s that the run's process gives the run to stop.
+      await new Promise((resolve) => setTimeout(resolve, 5_700));
+      answer();
+      for (let i = 0; i < 200 && (await savedToken(store)) === "private-1"; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await savedToken(store)).toBe("private-2");
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test.each<[string, () => string[]]>([
+    ["run", () => runOf()],
+    ["run --json", () => runOf("--json")],
+    ["connection check", () => ["connection", "check", "me"]],
+  ])("a token that can't be saved after a stop is said: yian %s", async (_, args) => {
+    const store = await expired();
+    const { child, ended, streams, asked, answer, close } = await refreshedBy(store, args());
+    try {
+      await asked;
+      child.kill("SIGTERM");
+      await soon();
+      child.kill("SIGTERM");
+      await soon();
+      writeFileSync(store.path, "{");
+      answer();
+      await ended;
+      expect(streams.err.split("\n").filter((line) => line.includes("token"))).toEqual([
+        expect.stringMatching(/^The new token couldn't be saved \(.*auth\.json.*\); you may need to sign in again$/),
+      ]);
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  const savedToken = async (store: ConnectionStore) => ((await savedSecret(store, "me")) as OAuthCredentials).accessToken;
+
+  test("a command that ends while a refresh it left is out exits once the token is saved", async () => {
+    const store = await expired();
+    const marker = join(tmp, "saved");
+    const { ended, streams, child } = spawnYian(
+      store,
+      ["--version"],
+      `import { writeFileSync } from "node:fs";
+       import { refreshSent } from ${JSON.stringify(REFRESHES)};
+       const done = refreshSent();
+       setTimeout(() => { writeFileSync(${JSON.stringify(marker)}, ""); done(); }, 1500);`,
+    );
+    try {
+      expect([await ended, existsSync(marker), streams.err]).toEqual([[0, null], true, WAITING]);
+    } finally {
+      killGroup(child, "SIGKILL");
+    }
+  }, 30_000);
 });
 
 test("a sign-in for a host says what connection add does, its environment counted", async () => {

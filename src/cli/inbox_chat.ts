@@ -653,6 +653,8 @@ export async function inboxChat(
   const typist = { env: env.read, by: host.by ?? null };
   // The chat's own notes, styled when it draws its look.
   const note = (text: string): Promise<void> => io.stderr.write(view === null ? text : view.note(text));
+  // To call once the chat is closing: a token's refresh it then waits for is said among its notes.
+  const closing = io.refreshWait?.((line) => void note(`${line}\n`).catch(() => {})) ?? (() => {});
   // While a turn runs its moves read the news; else the prompt goes down for the loop to move the
   // run, or say what waits.
   const unsubscribe =
@@ -767,6 +769,7 @@ export async function inboxChat(
       interrupting = Promise.all([interrupting, sent]).then(() => {});
       return;
     }
+    closing();
     // A live engine takes the cancel, and its `advance` resolves `cancelled`.
     if (cancelling === null) {
       cancelling = cancelRun(log);
@@ -918,6 +921,7 @@ export async function inboxChat(
   if (outside?.aborted) forwardStop();
   else outside?.addEventListener("abort", forwardStop, { once: true });
   const takeDown = () => {
+    closing();
     line?.abort();
     // Before the run, a stop ends an input or key prompt rather than waiting for its answer.
     if (log === null) terminal.close();
@@ -1080,6 +1084,7 @@ export async function inboxChat(
       const exit = EXIT_LINES.has(line.trim());
       // No line comes after it: the box goes.
       if (exit) {
+        closing();
         exiting = true;
         view?.input(null);
         releaseRaw();
@@ -1244,6 +1249,7 @@ export async function inboxChat(
      * cancel from outside) refuses the close as `ended`; the move then reads how it ended.
      */
     const leave = async (): Promise<RunResult> => {
+      closing();
       releaseRaw();
       // Held for good: no line comes to send it before.
       await holdNews();
@@ -1497,6 +1503,7 @@ export async function inboxChat(
     if (log !== null && (error instanceof ConnectionFault || isStorageError(error))) await note(stopped(log));
     return 1;
   } finally {
+    closing();
     releaseRaw();
     await interrupting;
     // The calls still running detach, so a resume picks them back up or gives each a lost note.

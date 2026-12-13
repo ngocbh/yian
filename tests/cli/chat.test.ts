@@ -21,10 +21,11 @@ import { join } from "node:path";
 
 import { chat, type ChatDeps, type ChatOptions, loadChatFlow } from "../../src/cli/chat.ts";
 import { main } from "../../src/cli/index.ts";
-import { type CliIo, UsageError, type Writer } from "../../src/cli/utils.ts";
+import { type CliIo, holdForRefresh, UsageError, type Writer } from "../../src/cli/utils.ts";
 import { type ChatModel, EventStream, TextDelta } from "../../src/llm/events.ts";
 import { MediaPart, type Message, type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
@@ -41,7 +42,7 @@ import {
   withFetch,
 } from "../helpers/run_state_fixtures.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
-import { ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
+import { CTRL_C, ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const TIMEOUT = 20_000;
 
@@ -936,6 +937,63 @@ test(
     expect((await chatting).code).toBe(0);
     const child = join(home, ".yian", "runs", "chat-5-r1", "log.jsonl");
     expect(stderr()).toContain(`run r1 was stopped while it ran; its log: ${child}\n`);
+  },
+  TIMEOUT,
+);
+
+test.each<[string, string, number]>([
+  ["by Ctrl-C at the prompt", CTRL_C, 130],
+  ["by a reply that fails", `fail${ENTER}`, 1],
+])(
+  "a chat left %s while a run it started refreshes a token says what it waits for, among its notes",
+  async (_, keys, code) => {
+    writeFileSync(join(root, "say.yaml"), "id: say\nname: say\nnodes:\n  a: {kind: agent, prompt: said by the run}\noutput: ${a.output}\n");
+    const { io, stdin, stderr, screen } = chatIo({ tty: true });
+    const assistant = new AnsweringModel((request, count) => {
+      if (count === 1) return callReply(["flows_start", { flow: "say.yaml", inputs: {} }, "c1"]);
+      if (request.messages.at(-1)!.text().includes("fail")) throw new Error("the model broke");
+      return textReply("started");
+    });
+    const [asked, answered] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const model: ChatModel = {
+      provider: "xai",
+      model: "grok-4.3",
+      stream(request, options) {
+        if (!request.messages.at(-1)!.text().includes("said by the run")) return assistant.stream(request, options);
+        // As a call on a sign-in does: a stop doesn't cut the refresh short.
+        async function* events() {
+          const saved = refreshSent();
+          asked.resolve();
+          await answered.promise;
+          saved();
+          yield* new ScriptedModel([textReply("hi")]).stream(request, options);
+        }
+        return new EventStream(events());
+      },
+    };
+    const signals = new EventEmitter();
+    const byEntry: string[] = [];
+    // Its second passes at once.
+    const entry = holdForRefresh({ target: signals, say: (line) => void byEntry.push(line), scheduler: { now: () => 0, sleep: async () => {} } });
+    const waiting = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
+    try {
+      const chatting = runChat({ ...io, refreshWait: entry.refreshWait }, model, undefined, { deps: { signals } });
+      await until(() => screen().includes("You:"));
+      stdin.write(`run say${ENTER}`);
+      await until(() => screen().includes("Run say.yaml"));
+      stdin.write(ENTER);
+      await asked.promise;
+      // The prompt is back after the approval.
+      await until(() => screen().split("Run say.yaml").at(-1)!.includes("You:"));
+      expect(stderr()).not.toContain(waiting);
+      stdin.write(keys);
+      await until(() => stderr().includes(waiting));
+      answered.resolve();
+      expect((await chatting).code).toBe(code);
+      expect([stderr().split(waiting).length, byEntry]).toEqual([2, []]);
+    } finally {
+      entry.off();
+    }
   },
   TIMEOUT,
 );

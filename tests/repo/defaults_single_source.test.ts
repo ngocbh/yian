@@ -158,10 +158,10 @@ const ALLOWED: Record<string, string> = {
   "typesys/temporal.ts: UNIT_SECONDS": "seconds per duration unit",
   // Host call options and network tuning, passed per call.
   "run.ts: startRun.numWorkers": "host run option, passed per call",
-  "llm_clients/auth/openai.ts: OpenAIAuth.constructor.requestTimeoutMs": "network timeout",
+  "llm_clients/auth/refreshes.ts: ANSWER_TIMEOUT_MS": "network timeout",
   "llm_clients/auth/openai.ts: OpenAIAuth.browserLogin.timeoutMs": "sign-in timeout",
   "llm_clients/auth/openai.ts: OpenAIAuth.deviceLogin.timeoutMs": "sign-in timeout",
-  "llm_clients/auth/store.ts: PrivateFile.constructor.lockTimeoutMs": "file lock timeout",
+  "llm_clients/auth/refreshes.ts: LOCK_TIMEOUT_MS": "file lock timeout",
   "runtime/run_index.ts: DEFAULT_TIMEOUT_MS": "run index lock timeout, a host call's timeoutMs",
   "runtime/run_index.ts: BATCH_RUNS": "runs an index update reads between commits, so readers see its rows as it goes",
   "typesys/event_limit.ts: MAX_EVENT_BYTES":
@@ -177,6 +177,8 @@ const ALLOWED: Record<string, string> = {
   "platform.ts: BUSY_RETRY_MS": "sleep between a call's few tries on a busy file lock",
   "cli/index.ts: ORPHAN_EXIT_MS":
     "fixed wait before a run --json child whose parent died exits, standing in for the second signal",
+  "cli/index.ts: REFRESH_MS":
+    "fixed wait of a second signal for a run --json child's token refresh, which is over by itself sooner",
   // Provider contracts.
   "llm/errors.ts: MAX_RETRY_AFTER_SECONDS": "provider retry-after cap, as openai's",
   "llm/errors.ts: OVERFLOW_RETRY_AFTER": "one past the retry-after cap, so an overflowing delay is refused",

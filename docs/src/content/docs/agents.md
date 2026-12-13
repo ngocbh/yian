@@ -247,6 +247,8 @@ the [connection](/models/#connections) it came from, and only:
 | Any other | None |
 
 All other thinking is left out, and the reply's text and tool calls still go.
+The Responses API also refuses thinking with nothing after it in its reply, as a cut reply can
+leave it, so yian leaves that out too.
 
 Claude Fable and Mythos 5.1 and 5.2, and Claude Opus, Sonnet and Haiku 5.5, can refuse a request
 with thinking written before a change to the system prompt, the tools or an earlier message. On
@@ -258,9 +260,9 @@ yian can't send back a blank text, or a tool call it can't read, as the model wr
 models, thinking that follows one in its own reply is always left out.
 
 To leave out a reply's thinking yourself, set `provider_payload` to null on its `reasoning` parts.
-Don't remove the parts: OpenAI can refuse a reply's text and tool calls without the thinking that led
-to them. The Claude models above can also refuse thinking that comes after a gap, so leave it out in
-one of these two ways, and don't put it back:
+Removing all of its `reasoning` parts does the same only on OpenAI and vLLM: elsewhere, or with some
+of them left, the Responses API can refuse the reply. The Claude models above can also refuse
+thinking that comes after a gap, so leave it out in one of these two ways, and don't put it back:
 
 - From the oldest replies, as many as you like, at any time.
 - From a single reply, before the model writes the next one.

@@ -619,7 +619,10 @@ interface ToolTurn {
   /** The calls this start saw move to the background, and end without moving, by index. */
   readonly moved: Set<number>;
   readonly ended: Set<number>;
-  /** The calls this start's checks planned to run alone, by index. */
+  /**
+   * The calls this start's checks planned to run alone, by index, and those of a tool that is gone,
+   * which may have (`planCall`).
+   */
   readonly unsafe: Set<number>;
   readonly skills: ReadonlyMap<string, Skill>;
   readonly live: LiveSinks | null;
@@ -1344,8 +1347,10 @@ async function planCall(
   const ref = { group: grant.group, name: grant.tool };
   const gone = toolset.unavailable(ref);
   if (gone !== null) {
-    // The call may have started before its tool was gone, beside others: a check made again must not
-    // answer it as one that never ran, nor take the calls after it for ones that never started.
+    // A check made again can't tell whether the call started before its tool was gone, beside others or
+    // alone. It counts as safe, so neither it nor a call after it that may have started reads as not
+    // run; and for the cap as one that ran alone, so no call before it that ended counts as open.
+    turn.unsafe.add(index);
     return refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
   }
   const resolved = toolset.resolve([ref])[0]!;
@@ -1460,9 +1465,10 @@ function builtinCall(turn: ToolTurn, call: ToolCallPart, index: number): CallChe
  * agent's steer inbox at the reply's `model_call` step, and the reply's earlier calls of tools it
  * may move that moved or are in the call's own group, which hasn't run. A first check (`fresh`)
  * reads this start's results. One made again reads an earlier start's, and counts a call without
- * one unless a call from it to this one ran alone (`ToolTurn.unsafe`), so ran before the first
- * check: a cut before a refusal comes before its group starts. A call of an earlier group whose
- * result the crash lost counts only once it moves again.
+ * one unless a call from it to this one ran alone, so ran before the first check, or may have
+ * (`ToolTurn.unsafe`): a cut before a refusal comes before its group starts, so a call the first
+ * check refused and this one doesn't never ran. A call of an earlier group whose result the crash
+ * lost counts only once it moves again.
  */
 function openAtCheck(turn: ToolTurn, index: number, fresh: boolean): number {
   const { background, steerInbox, steps } = turn.ctx;

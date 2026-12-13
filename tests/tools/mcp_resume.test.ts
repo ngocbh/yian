@@ -1302,6 +1302,71 @@ for (const [what, pass, text] of GONE) {
   );
 }
 
+for (const [what, pass] of GONE) {
+  test(
+    `a call of ${what}, checked again after a cut, leaves no background call counted open that isn't`,
+    async () => {
+      const env = hostEnv(dir, { YIAN_BACKGROUND_MAX_OPEN: "1" });
+      const flow = await loadFlow(`
+id: mcp_resume_background
+name: mcp_resume_background
+llm_config: {provider: openai, model: test-model}
+input:
+  m: !Inbox(Message)
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [job, one]
+    steer_inbox: \${input.m}
+    background_tools: true
+    output: !str
+output: \${worker.output}
+`);
+      const texts: Record<string, unknown[]> = {};
+      for (const resumable of [true, false]) {
+        const log = join(dir, `${resumable}.jsonl`);
+        const crash = new Crash("cut as the first job ends");
+        let cut = false;
+        // The server's call runs alone between the jobs, so the cut at the first one leaves both others unstarted.
+        const job = (cuts: boolean) =>
+          tool({
+            name: "job",
+            description: "Do job `n`.",
+            parameters: { type: "object", properties: { n: { type: "integer" } } },
+            resumable,
+            isConcurrencySafe: () => true,
+            background: {},
+            execute: ({ n }) => {
+              cut = cuts;
+              return `job ${String(n)} done`;
+            },
+          });
+        const hook = () => {
+          if (cut) throw crash;
+        };
+        const [one] = fake();
+        const reply = calling(["job", { n: 1 }], ["one_echo", { text: "hi" }], ["job", { n: 2 }]);
+        const first = { env, log, tools: { job: job(true), one }, models: serving(new ScriptedModel([reply])) };
+        expect(await rejected(withAppendHook(hook, () => runFlow(flow, {}, first)))).toBe(crash);
+
+        const now = gone(pass);
+        const model = new ScriptedModel([answer()]);
+        const result = await advance({ env, log, tools: { job: job(false), ...now.tools }, models: serving(model) });
+        expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+        texts[String(resumable)] = firstResults(model).map(([text]) => text);
+        await expectNeverStarted(log, now);
+        await expectClosed(one);
+      }
+      expect(texts).toEqual({
+        true: ["job 1 done", TOOL_OUTCOME_UNKNOWN, "job 2 done"],
+        false: [TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN],
+      });
+    },
+    SLOW,
+  );
+}
+
 /** Cut `worker`, granted `one`, right after the record `cut` picks, before it answers its reply's one call. */
 async function cutWorker(log: string, cut: (record: RunRecord) => boolean): Promise<void> {
   const crash = new Crash("cut in the invocation");

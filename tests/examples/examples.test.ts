@@ -166,6 +166,8 @@ test("chat sends each message one take reads as its own user message", async () 
 const config = { provider: "anthropic", model: "claude-test" };
 const opts = { env: NO_ENV, numWorkers: 0, llmConfig: config };
 const turn = (u: string, a: string) => [user(u), assistant(a)];
+/** The line the summarizer reads for an unsigned message of one text. */
+const jsonLine = ({ role, parts }: ReturnType<typeof user>) => JSON.stringify({ role, text: parts[0]!.text });
 
 test("compact_history reads its skipped fold with ?.", () => {
   const text = readFileSync(join(EXAMPLES_DIR, "compact_history.yaml"), "utf8");
@@ -216,11 +218,10 @@ test("compact_history's budget counts only the messages' text parts", async () =
   const over = await runFlow(flow, { summary: "", history, budget: 5n, keep: 0n }, { ...opts, models: serving(model) });
   expect(over.output).toEqual({ summary: "S", history: [] });
   const prompt = model.requests[0]!.messages.at(-1)!.text();
-  for (const line of ["user: a1", "assistant: b1", "user: a2", "assistant: b2"]) expect(prompt).toContain(line);
-  expect(prompt).not.toContain(big);
+  expect(prompt.split("\n").slice(1)).toEqual([...turn("a1", "b1"), ...turn("a2", "b2")].map(jsonLine));
 });
 
-test("compact_history folds a person's actions as `<author> <tool>: <summary>` lines and counts them", async () => {
+test("compact_history folds a person's actions as lines naming who did what and counts them", async () => {
   const flow = await load("compact_history.yaml");
   const action = (part: Record<string, unknown>) => ({ role: "user", author: "Ada", parts: [{ type: "action", ...part }] });
   const history = [
@@ -241,17 +242,15 @@ test("compact_history folds a person's actions as `<author> <tool>: <summary>` l
   const over = await runFlow(flow, { summary: "", history, budget: 10n, keep: 0n }, { ...opts, models: serving(model) });
   expect(over.output).toEqual({ summary: "S", history: [] });
   const lines = model.requests[0]!.messages.at(-1)!.text().split("\n");
-  for (const line of [
-    "Ada shell_type: Ada typed into shell 1",
-    'Ada /model: {"model":"grok-4","provider":"xai"}',
-    "user: a1",
-    'Ada flows_message: {"run":"r1","text":"go"} -> sent',
-    // With neither a summary nor arguments, no colon.
-    "Ada flows_stop -> stopped",
-    "Ada flows_close",
-  ]) {
-    expect(lines).toContain(line);
-  }
+  const did = '{"role":"user","author":"Ada","action":';
+  expect(lines.slice(1)).toEqual([
+    `${did}"shell_type","summary":"Ada typed into shell 1"}`,
+    `${did}"/model","arguments":{"model":"grok-4","provider":"xai"}}`,
+    ...turn("a1", "b1").map(jsonLine),
+    `${did}"flows_message","arguments":{"run":"r1","text":"go"},"result":"sent"}`,
+    `${did}"flows_stop","result":"stopped"}`,
+    `${did}"flows_close"}`,
+  ]);
 });
 
 // The starter's comments sit above `id:`, so the flow below it, comments and all, is the example's.
@@ -274,11 +273,10 @@ test.each([
   const history = [turn("a1", "b1"), turn("a2", "b2"), turn("a3", "b3")];
   const result = await runFlow(flow, { summary: "old", history, budget: 1n, keep }, { ...opts, models: serving(model) });
   expect(result.output).toEqual({ summary: "S", history: history.slice(history.length - kept) });
-  // The summarizer saw the old summary and exactly the folded turns, as `role: text` lines.
+  // The summarizer saw the old summary and exactly the folded turns.
   const prompt = model.requests[0]!.messages.at(-1)!.text();
-  expect(prompt).toContain("old");
-  for (const t of history.slice(0, history.length - kept)) expect(prompt).toContain(`user: ${t[0]!.parts[0]!.text}`);
-  for (const t of history.slice(history.length - kept)) expect(prompt).not.toContain(`user: ${t[0]!.parts[0]!.text}`);
+  const folded = history.slice(0, history.length - kept).flat();
+  expect(prompt.split("\n")).toEqual(['{"previous_summary":"old"}', ...folded.map(jsonLine)]);
 });
 
 test("a failed summary fails the run with the provider's code", async () => {

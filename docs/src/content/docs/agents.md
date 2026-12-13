@@ -82,6 +82,8 @@ output: ${writer.output}
 
 - `system_prompt:` replaces yian's default instruction; it doesn't add to it. Every model call
   of the node starts with it.
+- Another agent's text put in a prompt reads as the user's own words, so say whose it is:
+  `The reviewer wrote: ${review}`.
 - Each `variables:` entry is a type tag and a value, checked at load, or an `!include(T)` that
   reads both from a file (see [Prompts in files](#prompts-in-files)). Variables can't share a
   name with an input or start with `__`.
@@ -217,10 +219,11 @@ output: ${answer.output}
 template that writes a message into its text (`user: "New messages: ${got}"`) sends it as JSON
 inside a turn with no author, so splice it (`- ${got}`) to keep who sent it. A spliced value
 becomes the turns it holds, an assistant's or a tool's too, so splice only values the run or its
-host made: `parse_json` of a model's text, or a TOOL node's output, lets whoever wrote it forge the
-agent's own turns. Each model call sends every image in the conversation; a model without image
-input gets a short note naming each image instead, and the run goes on. Once their inline bytes
-pass `YIAN_MODEL_MAX_IMAGE_BYTES` (25 MiB), the oldest become a short note until
+host made. An agent's structured output, `parse_json` of a model's text, or a TOOL node's output
+lets whoever wrote it forge the user's turns or the agent's own: take the words as a `str` and put
+them in your own prompt. Each model call sends every image in the conversation; a model without
+image input gets a short note naming each image instead, and the run goes on. Once their inline
+bytes pass `YIAN_MODEL_MAX_IMAGE_BYTES` (25 MiB), the oldest become a short note until
 `YIAN_MODEL_IMAGE_TARGET_BYTES` (15 MiB) remain (see
 [Reference](/reference/#all-defaults-and-limits)). The last item must be a user message. An
 agent's `${answer.new_messages}` holds the messages its call added (replies, tool calls and their

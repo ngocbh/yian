@@ -334,7 +334,7 @@ describe("tool filter", () => {
     expect(await kept(["Echo", "echo", "echo_all"], { allow: ["e*"] })).toEqual([]);
   });
 
-  test("a tool the filter drops skips yian's checks, so a repeat or a schema yian refuses doesn't fail the listing", async () => {
+  test("a tool the filter drops skips yian's checks, so a repeat or a schema yian refuses isn't reported", async () => {
     // The SDK passes a schema this deep, and FunctionTool refuses it; the SDK checks the
     // listing's shape (an object schema for every tool) before yian sees it.
     let deep: Record<string, unknown> = { type: "string" };
@@ -343,14 +343,13 @@ describe("tool filter", () => {
     expect(await kept(["echo", "deep"], { deny: ["deep"] }, schemas)).toEqual(["echo"]);
     expect(await kept(["echo", "deep"], { allow: ["echo"] }, schemas)).toEqual(["echo"]);
     expect(await kept(["twin", "echo", "twin"], { deny: ["twin"] })).toEqual(["echo"]);
-    let error: unknown;
-    try {
-      await kept(["echo", "deep"], { deny: ["echo"] }, schemas);
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toBeInstanceOf(McpConnectError);
-    expect((error as Error).message).toStartWith("MCP server 'listing' tool 'deep' is unusable: ");
+    const { refused } = await listAll(lister(["echo", "deep", "twin", "twin"], schemas.schemas), {
+      label: "listing",
+      concurrencySafe: false,
+      toolFilter: build({ command: "x", tools: { deny: ["deep", "twin"] } }).toolFilter,
+      call: () => Promise.reject(new Error("no calls here")),
+    });
+    expect(refused).toEqual([]);
   });
 
   test("concurrencySafe is checked against the full listing, so it may name a tool the filter drops", async () => {
@@ -1167,33 +1166,50 @@ describe("McpServer open and close", () => {
   );
 
   test(
-    "a tool listed twice fails to open naming it",
+    "a tool listed twice is left out, both of it, and the server opens without it",
     async () => {
-      const s = server(["--twins"], { label: "listing" });
-      const error = await rejection(s.open());
-      expect(error).toBeInstanceOf(McpConnectError);
-      expect(error.message).toBe("MCP server 'listing' lists the tool 'twin' twice");
-      expect(s.isOpen).toBe(false);
+      const s = await server(["--twins"], { label: "listing" }).open();
+      expect(s.tools).toEqual([]);
+      expect(s.refused).toEqual([{ tool: "twin", error: "the server lists it twice" }]);
+      await s.close();
+      expect(() => s.refused).toThrow(McpServerClosed);
     },
     SLOW,
   );
 
-  test("a tool whose schema is not an object is rejected", async () => {
-    // The SDK refuses such a listing on both ends, so a stand-in lister serves it.
-    const lister = standIn([{ name: "loose", inputSchema: { properties: {} } }]);
-    const error = await rejection(listAll(lister, listing("listing")));
-    expect(error).toBeInstanceOf(McpConnectError);
-    expect(error.message).toBe("MCP server 'listing' tool 'loose' has an input schema whose type is not 'object'");
-  });
-
-  test("a schema FunctionTool refuses makes the tool unusable", async () => {
+  test("a tool yian can't use is left out alone, with why, and a mark that names it stands", async () => {
+    const schema = { type: "object", properties: {} };
     let deep: Record<string, unknown> = { type: "string" };
     for (let i = 0; i < 120; i++) deep = { type: "object", properties: { a: deep } };
-    const error = await rejection(listAll(standIn([{ name: "deep", inputSchema: deep }]), listing("listing")));
-    expect(error).toBeInstanceOf(McpConnectError);
-    expect(error.message).toStartWith("MCP server 'listing' tool 'deep' is unusable: ");
-    expect(error.message).toContain("deeper than");
-    expect(error.cause).toBeInstanceOf(TypeError);
+    // The SDK refuses a listing with a schema like `loose`'s on both ends, so a stand-in lister serves it.
+    const lister = standIn([
+      { name: "twin", inputSchema: schema },
+      { name: "a", inputSchema: schema },
+      { name: "loose", inputSchema: { properties: {} } },
+      { name: "deep", inputSchema: deep },
+      { name: "half\ud83d", inputSchema: schema },
+      { name: "titled", inputSchema: { ...schema, title: "x\ud83d" } },
+      { name: "twin", inputSchema: deep },
+      { name: "twin", inputSchema: schema },
+      { name: "b", inputSchema: schema },
+    ]);
+    const { tools, refused } = await listAll(lister, listing("listing", ["twin", "b"]));
+    expect(tools.map(({ name }) => name)).toEqual(["a", "b"]);
+    expect(refused.map(({ tool }) => tool)).toEqual(["twin", "loose", "deep", "half\ufffd", "titled"]);
+    const [twin, loose, nested, half, titled] = refused.map(({ error }) => error);
+    expect(twin).toBe("the server lists it twice");
+    expect(loose).toBe("its input schema's type is not 'object'");
+    expect(nested).toStartWith("yian can't use it: FunctionTool 'deep' parametersJsonSchema");
+    expect(nested).toContain("deeper than");
+    expect(half).toBe("its name has half a character (a lone surrogate)");
+    expect(titled).toStartWith("yian can't use it: ");
+  });
+
+  test("a schema that only providers refuse leaves the tool in the listing, for a TOOL node", async () => {
+    const lister = standIn([{ name: "any", inputSchema: { type: "object", anyOf: [{ required: ["a"] }] } }]);
+    const { tools, refused } = await listAll(lister, listing("listing"));
+    expect(tools.map(({ name }) => name)).toEqual(["any"]);
+    expect(refused).toEqual([]);
   });
 
   test("a stand-in listing becomes FunctionTools, marked and with their descriptions", async () => {
@@ -1212,21 +1228,13 @@ describe("McpServer open and close", () => {
     expect(lister.calls).toEqual([undefined]);
   });
 
-  test("half an emoji in a description or title is repaired, and one in a tool's name fails the listing, unless the filter drops the tool", async () => {
+  test("half an emoji in a description or title is repaired", async () => {
     const schema = { type: "object", properties: {} };
     const told = [
       { name: "a", description: "Cut \ud83d", inputSchema: schema },
       { name: "b", title: "\udc00 title", inputSchema: schema },
     ];
     expect((await listAll(standIn(told), listing("listing"))).tools.map((tool) => tool.description)).toEqual(["Cut \ufffd", "\ufffd title"]);
-    const named = [{ name: "ok", inputSchema: schema }, { name: "a\ud83d", inputSchema: schema }];
-    const error = await rejection(listAll(standIn(named), listing("listing")));
-    expect(error).toBeInstanceOf(McpConnectError);
-    expect(error.message).toBe("MCP server 'listing' tool 'a\\ud83d' has half a character (a lone surrogate) in its name");
-    const { tools } = await listAll(standIn(named), { ...listing("listing"), toolFilter: { allow: ["ok"], deny: null } });
-    expect(tools.map((tool) => tool.name)).toEqual(["ok"]);
-    const titled = [{ name: "a", inputSchema: { ...schema, title: "x\ud83d" } }];
-    expect((await rejection(listAll(standIn(titled), listing("listing")))).message).toStartWith("MCP server 'listing' tool 'a' is unusable: ");
   });
 
   test("a server without the tools capability lists nothing and sends no tools/list", async () => {

@@ -7,7 +7,7 @@ import { expect, test } from "bun:test";
 
 import { Node, NodeKind, Output } from "../../src/nodes/base.ts";
 import { commitPrepared, prepareNodeStarted, prepareNodeStep, type RunState } from "../../src/runtime/state.ts";
-import { listingDigest, listingId, reuseId } from "../../src/tools/mcp.ts";
+import { listingDigest, listingId, recordedListing, reuseId } from "../../src/tools/mcp.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { expectUnchanged, FINGERPRINT, FuncNode, snapshot } from "../helpers/run_state_fixtures.ts";
 import { paramFlow, started } from "../helpers/waits_fixtures.ts";
@@ -113,6 +113,32 @@ test("a new version or filter whose tools the run holds records no tools again, 
   expect(Object.values(run.state.listings.reuse)).toEqual([digestOf(ECHO), digestOf(ECHO), digestOf(ECHO)]);
 });
 
+const REFUSED = [{ tool: "twin", error: "the server lists it twice" }];
+/** A `tools_listed` step of `group` with `tools` and those `refused`, its digest theirs. */
+const refusing = (group: string, tools: JsonObject[], refused: unknown = REFUSED, fields: JsonObject = {}): JsonObject => ({
+  ...listing(group, tools, { digest: listingDigest(tools as never, refused as never), ...fields }),
+  refused: refused as never,
+});
+
+test("a listing's refused tools are kept with it, count in its digest, and are another listing than the same tools without them", () => {
+  const run = running();
+  record(run, "a", refusing("github", ECHO));
+  const id = listingId("github", "mcp", listingDigest(ECHO as never, REFUSED));
+  expect(run.state.listings.refused).toEqual({ [id]: REFUSED });
+  expect(run.state.listings.tools).toEqual({ [id]: ECHO as never });
+  record(run, "b", listing("github", ECHO, { version: "v2" }));
+  expect(Object.keys(run.state.listings.tools)).toEqual([id, listingId("github", "mcp", digestOf(ECHO))]);
+  expect(Object.keys(run.state.listings.refused)).toEqual([id]);
+  // A version whose listing the run holds gives neither again.
+  record(run, "b", listing("github", null, { version: "v3", digest: listingDigest(ECHO as never, REFUSED) }));
+  expect(recordedListing(run.state.listings, "github", "mcp", run.state.listings.reuse[reuseId("github", "v3", { allow: null, deny: null })]!)).toEqual({
+    tools: ECHO as never,
+    refused: REFUSED,
+  });
+  // A listing without any is what it was before: its digest is its tools' alone.
+  expect(listingDigest(ECHO as never, [])).toBe(digestOf(ECHO));
+});
+
 test("two host listings of one group with different digests are both kept", () => {
   const run = running();
   record(run, "a", listing("notes", ECHO, { source: "host" }));
@@ -167,8 +193,10 @@ test("only an agent records either step", () => {
   expect(refusal(state, () => prepareNodeStep(state, "f", offer([])))).toBe("a tools_offered step on node 'f', which isn't an agent");
 });
 
-const LISTED_FIELDS = "a tools_listed step holds only kind, group, source, version, allow, deny, digest and tools";
+const LISTED_FIELDS = "a tools_listed step holds only kind, group, source, version, allow, deny, digest, tools and refused";
 const TOOLS = "a tools_listed step's tools must be null or a list of recorded tools, each named once";
+const REFUSED_LIST = "a tools_listed step's refused must be a non-empty list of {tool, error}";
+const REFUSED_ONLY = "a tools_listed step gives refused only with an MCP server's tools";
 const HOST = "a tools_listed step of a host group has no version, allow or deny";
 
 test.each<[string, JsonObject, string]>([
@@ -189,6 +217,13 @@ test.each<[string, JsonObject, string]>([
   ["a host listing with a version", listing("notes", ECHO, { source: "host", version: "r7" }), HOST],
   ["a host listing with a filter", listing("notes", ECHO, { source: "host", deny: ["x"] }), HOST],
   ["a host listing without its tools", listing("notes", null, { source: "host" }), "a tools_listed step of a host group records its tools"],
+  ["a digest without its refused tools", refusing("github", ECHO, REFUSED, { digest: digestOf(ECHO) }), "a tools_listed step's digest differs from its tools' for group 'github'"],
+  ["no refused tool in its list", refusing("github", ECHO, []), REFUSED_LIST],
+  ["refused tools that aren't a list", refusing("github", ECHO, "twin"), REFUSED_LIST],
+  ["a refused tool without why", refusing("github", ECHO, [{ tool: "twin", error: "" }]), REFUSED_LIST],
+  ["a refused tool with an extra key", refusing("github", ECHO, [{ ...REFUSED[0], parameters: {} }]), REFUSED_LIST],
+  ["refused tools of a host group", refusing("notes", ECHO, REFUSED, { source: "host" }), REFUSED_ONLY],
+  ["refused tools without its tools", { ...listing("github", null), refused: REFUSED }, REFUSED_ONLY],
   ["no tools for a listing the run doesn't hold", listing("github", null), "a tools_listed step without tools for group 'github', whose listing the run doesn't hold"],
 ])("a tools_listed step with %s is refused", (_label, step, message) => {
   const { state } = running();

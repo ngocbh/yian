@@ -28,6 +28,7 @@ import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import { base64Forms, replaceForms, type SecretForm, secretForms } from "../llm/auth.ts";
 import { encodeBody } from "../llm/body.ts";
 import { parseReceivedJson, receivedBound, scrubError } from "../llm/errors.ts";
+import { toolSchemaFault } from "../llm/json_schema.ts";
 import { LOOPBACK_HOSTS, processWarn, RedirectError, safeFetch, VERSION } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { freezeParsed, type JsonObject, logJson, oneLineName, parseJson } from "../typesys/json.ts";
@@ -673,6 +674,8 @@ interface Generation {
   /** `"host"`, or the token of the run that opened the server, once its tools are listed. */
   owner: string | undefined;
   tools: readonly FunctionTool[] | undefined;
+  /** The listed tools yian can't use, which `tools` leaves out. */
+  refused: readonly RefusedTool[];
   /**
    * The type of each tool that listed an `outputSchema`, by name, for the check of its results;
    * `null` when the schema is too deep or unsupported, which skips the check.
@@ -710,6 +713,7 @@ function newGeneration(): Generation {
     transport: undefined,
     owner: undefined,
     tools: undefined,
+    refused: [],
     outputTypes: new Map(),
     callTimeout: 0,
     closed: false,
@@ -823,7 +827,8 @@ export class McpServer {
   }
 
   /**
-   * The server's tools, in the order it listed them, but those its `tools` option drops.
+   * The server's tools, in the order it listed them, but those its `tools` option drops and those
+   * yian can't use (`refused`).
    *
    * @throws {McpServerClosed} The server is not open.
    */
@@ -831,6 +836,18 @@ export class McpServer {
     const generation = this.generation;
     if (generation?.owner === undefined || generation.tools === undefined) throw this.notOpenError();
     return generation.tools;
+  }
+
+  /**
+   * The tools the server listed that yian can't use, each with why, which `tools` leaves out: one
+   * listed twice, with half a character in its name, or with a schema a `FunctionTool` refuses.
+   *
+   * @throws {McpServerClosed} The server is not open.
+   */
+  get refused(): readonly RefusedTool[] {
+    const generation = this.generation;
+    if (generation?.owner === undefined) throw this.notOpenError();
+    return generation.refused;
   }
 
   /**
@@ -843,8 +860,7 @@ export class McpServer {
    * @throws {AlreadyOpenError} The server is already open, or still opening.
    * @throws {McpSdkMissingError} The MCP SDK (`@modelcontextprotocol/client`) is not installed.
    * @throws {McpConnectError} The server doesn't start, doesn't list its tools within the connect
-   *   timeout, lists a tool its filter keeps twice or one yian can't use, or `concurrencySafe` names
-   *   a tool it doesn't list; or `close()` ran while it started.
+   *   timeout, or `concurrencySafe` names a tool it doesn't list; or `close()` ran while it started.
    */
   open(options: { signal?: AbortSignal } = {}): Promise<this> {
     return this.start(HOST, options.signal);
@@ -1023,10 +1039,12 @@ export class McpServer {
         );
         check();
         generation.tools = listed.tools;
+        generation.refused = listed.refused.map(({ tool, error }) => ({ tool, error: cutMiddle(this.scrubbedText(error)) }));
         generation.outputTypes = listed.outputTypes;
       } else {
         // The run already holds these tools, and a later change to the server's list is ignored.
         generation.tools = kept.tools;
+        generation.refused = kept.refused;
         generation.outputTypes = kept.outputTypes;
       }
       generation.owner = owner;
@@ -1609,13 +1627,25 @@ export function isMcpServer(value: unknown): value is McpServer {
   return hasBrand(value, MCP_SERVER);
 }
 
+/** A tool a server lists that yian leaves out, and why. */
+export interface RefusedTool {
+  /** Its name, each lone surrogate in it as U+FFFD. */
+  readonly tool: string;
+  /**
+   * Why, for the host: it may hold what the server wrote in the tool's schema, the server's secrets
+   * scrubbed. A model never reads it.
+   */
+  readonly error: string;
+}
+
 /** Where a listing's tools come from: an MCP server, or an array of the host's tools. */
 export type ListingSource = "mcp" | "host";
 
 /**
  * One listing of a tool group, as an agent's `tools_listed` step records it: the group's key, the
- * listing's source, an MCP server's version and filter (`null` for a host group), the digest of
- * its tools (`listingDigest`) and its tools, or `null` when the run holds that listing already.
+ * listing's source, an MCP server's version and filter (`null` for a host group), its digest
+ * (`listingDigest`) and its tools, or `null` when the run holds that listing already; with them, the
+ * tools of an MCP server that no model is offered (`RunServers.list`), when there are any.
  */
 export interface ToolListing {
   readonly group: string;
@@ -1625,33 +1655,53 @@ export interface ToolListing {
   readonly deny: readonly string[] | null;
   readonly digest: string;
   readonly tools: readonly RecordedTool[] | null;
+  readonly refused?: readonly RefusedTool[];
+}
+
+/** The tools a model may be offered of a group, and those of a server that none is, with why. */
+export interface ListedTools {
+  readonly tools: readonly RecordedTool[];
+  readonly refused: readonly RefusedTool[];
 }
 
 /**
- * @internal The listings a run recorded: each listing's tools by `listingId`, and the digest of the
- * listing an MCP server gave under each of its reuse keys (`reuseId`), in record order.
+ * @internal The listings a run recorded: each listing's tools by `listingId`, with those refused
+ * when there are any, and the digest of the listing an MCP server gave under each of its reuse keys
+ * (`reuseId`), in record order.
  */
 export interface RunListings {
   readonly tools: Readonly<Record<string, readonly RecordedTool[]>>;
+  readonly refused: Readonly<Record<string, readonly RefusedTool[]>>;
   readonly reuse: Readonly<Record<string, string>>;
 }
 
 /** @internal A run's listings before it records any. */
-export const NO_LISTINGS: RunListings = Object.freeze({ tools: Object.freeze({}), reuse: Object.freeze({}) });
+export const NO_LISTINGS: RunListings = Object.freeze({
+  tools: Object.freeze({}),
+  refused: Object.freeze({}),
+  reuse: Object.freeze({}),
+});
 
-/** The SHA-256 of `tools`' canonical JSON as the run log writes it (`logJson`): a listing's digest. */
-export function listingDigest(tools: readonly RecordedTool[]): string {
-  return sha256Hex(logJson(jsonPart(tools, [], "refuse")));
+/** A listing's canonical JSON as the run log writes it (`logJson`): its tools, or both when it refuses any. */
+function listingText(tools: readonly RecordedTool[], refused: readonly RefusedTool[]): string {
+  return logJson(jsonPart(refused.length === 0 ? tools : { tools, refused }, [], "refuse"));
+}
+
+/** The SHA-256 of a listing's canonical JSON (`listingText`): its digest. */
+export function listingDigest(tools: readonly RecordedTool[], refused: readonly RefusedTool[] = []): string {
+  return sha256Hex(listingText(tools, refused));
 }
 
 /**
- * `tools` as the run log reads them back, frozen, with their digest (`listingDigest`), so a digest
- * taken live is the one a replay of their record takes.
+ * A listing as the run log reads it back, frozen, with its digest (`listingDigest`), so a digest
+ * taken live is the one a replay of its record takes.
  */
-export function canonicalListing(tools: readonly RecordedTool[]): { digest: string; tools: readonly RecordedTool[] } {
-  const text = logJson(jsonPart(tools, [], "refuse"));
-  const parsed = freezeParsed(parseJson(text, "codec")) as unknown as readonly RecordedTool[];
-  return { digest: sha256Hex(text), tools: parsed };
+export function canonicalListing(tools: readonly RecordedTool[], refused: readonly RefusedTool[] = []): ListedTools & { digest: string } {
+  const text = listingText(tools, refused);
+  const parsed = freezeParsed(parseJson(text, "codec"));
+  const digest = sha256Hex(text);
+  if (refused.length > 0) return { digest, ...(parsed as unknown as ListedTools) };
+  return { digest, tools: parsed as unknown as readonly RecordedTool[], refused: [] };
 }
 
 /** The SHA-256 of `text`'s UTF-8 bytes, as 64 lowercase hex digits. */
@@ -1669,11 +1719,21 @@ export function reuseId(group: string, version: string | null, filter: McpToolFi
   return JSON.stringify([group, version, filter.allow, filter.deny]);
 }
 
+/** @internal The listing `(group, source, digest)` of `listings`, or `null`. */
+export function recordedListing(listings: RunListings, group: string, source: ListingSource, digest: string): ListedTools | null {
+  const { tools, refused } = listings;
+  const id = listingId(group, source, digest);
+  if (!Object.hasOwn(tools, id)) return null;
+  return { tools: tools[id]!, refused: Object.hasOwn(refused, id) ? refused[id]! : [] };
+}
+
 /** @internal `listings` with `listing`: its tools, when it gives them, and an MCP server's reuse key. */
 export function withListing(listings: RunListings, listing: ToolListing): RunListings {
-  const { group, source, version, digest, tools } = listing;
+  const { group, source, version, digest, tools, refused } = listing;
+  const id = listingId(group, source, digest);
   return {
-    tools: tools === null ? listings.tools : { ...listings.tools, [listingId(group, source, digest)]: tools },
+    tools: tools === null ? listings.tools : { ...listings.tools, [id]: tools },
+    refused: refused === undefined ? listings.refused : { ...listings.refused, [id]: refused },
     reuse: source === "mcp" ? { ...listings.reuse, [reuseId(group, version, listing)]: digest } : listings.reuse,
   };
 }
@@ -1856,13 +1916,13 @@ export class RunServers {
    * which an agent's start takes without opening it; `null` before one, and for an array, which a
    * start reads.
    */
-  listing(key: string): { readonly digest: string; readonly tools: readonly RecordedTool[] } | null {
+  listing(key: string): (ListedTools & { readonly digest: string }) | null {
     if (this.#server(key) === undefined) return null;
     const { group, version, allow, deny } = this.reuseKey(key);
     const reuse = reuseId(group, version, { allow, deny });
     if (!Object.hasOwn(this.#listings.reuse, reuse)) return null;
     const digest = this.#listings.reuse[reuse]!;
-    return { digest, tools: this.listed(key, "mcp", digest)! };
+    return { digest, ...this.listed(key, "mcp", digest)! };
   }
 
   /**
@@ -1881,10 +1941,20 @@ export class RunServers {
     return filterKeeps(this.reuseKey(key), name);
   }
 
-  /** The tools of the listing `(group, source, digest)` the run recorded, or `null`. */
-  listed(group: string, source: ListingSource, digest: string): readonly RecordedTool[] | null {
-    const id = listingId(group, source, digest);
-    return Object.hasOwn(this.#listings.tools, id) ? this.#listings.tools[id]! : null;
+  /** The listing `(group, source, digest)` the run recorded, or `null`. */
+  listed(group: string, source: ListingSource, digest: string): ListedTools | null {
+    return recordedListing(this.#listings, group, source, digest);
+  }
+
+  /**
+   * Why yian can't use the tool `name` that the open server under `key` lists (`McpServer.refused`);
+   * `null` when it can, or the server doesn't list it.
+   */
+  unusable(key: string, name: string): string | null {
+    const server = this.#server(key);
+    // `?.`: a server from an older copy of yian fails to open for such a tool.
+    const refused = server?.isOpen === true ? server.refused?.find(({ tool }) => tool === name) : undefined;
+    return refused?.error ?? null;
   }
 
   /** The source of the run's latest listing of the group `key`, passed now or not; `null` when it never listed it. */
@@ -1901,24 +1971,34 @@ export class RunServers {
   /**
    * Open the server under `key`, unless it is open, and return its tools as it listed them, as a
    * run records them: for an agent's start, which remembers a failed open (`open`'s `remember`).
+   * Those yian can't use (`McpServer.refused`) and those with a schema a provider refuses
+   * (`toolSchemaFault`), which would fail each call of an agent that has one, are refused alone. A
+   * TOOL node can still call the latter.
    *
    * @throws As `open`; `McpServerClosed` naming `key` when its host closed it.
    */
-  async list(key: string, signal?: AbortSignal): Promise<RecordedTool[]> {
+  async list(key: string, signal?: AbortSignal): Promise<{ tools: RecordedTool[]; refused: RefusedTool[] }> {
     const server = await this.open(key, signal, { remember: true });
-    let tools: readonly FunctionTool[];
+    const tools: RecordedTool[] = [];
+    const refused: RefusedTool[] = [];
     try {
-      tools = server.tools;
+      // `??`: a server from an older copy of yian fails to open for any of these.
+      refused.push(...(server.refused ?? []));
+      for (const { name, description, parametersJsonSchema } of server.tools) {
+        const fault = toolSchemaFault(parametersJsonSchema);
+        if (fault === null) {
+          tools.push({ name, description, parameters: parametersJsonSchema, resumable: false, background: null });
+          continue;
+        }
+        // A fault shows parts of the schema, cut, so it may hold a part of a secret that no scrub knows.
+        const text = logJson(parametersJsonSchema);
+        const secret = server.scrubbedText(text) !== text;
+        refused.push({ tool: name, error: secret ? "providers refuse its input schema, which holds a secret of the server's" : fault });
+      }
     } catch (error) {
       throw this.keyed(key, error);
     }
-    return tools.map(({ name, description, parametersJsonSchema }) => ({
-      name,
-      description,
-      parameters: parametersJsonSchema,
-      resumable: false,
-      background: null,
-    }));
+    return { tools, refused };
   }
 
   /**
@@ -2197,84 +2277,89 @@ export interface ListOptions {
 
 /**
  * List the server's tools and wrap each in a `FunctionTool`, but those `toolFilter` drops, which
- * are dropped before any check. A server that declares no `tools` capability lists none, and
- * gets no `tools/list` request.
+ * are dropped before any check, and those yian can't use, each `refused` alone. A server that
+ * declares no `tools` capability lists none, and gets no `tools/list` request.
  *
- * @returns The tools kept, frozen and in listing order, and the type of each one's listed
- *   `outputSchema` read open (`null` when too deep or unsupported), by tool name.
- * @throws {McpConnectError} The server lists more than 100 pages; or a tool kept is listed twice,
- *   has a lone surrogate in its name or an input schema whose type is not `"object"`, or is one
- *   `FunctionTool` refuses; or `concurrencySafe` names a tool the server doesn't list, kept or not.
+ * @returns The tools kept, frozen and in listing order; the type of each one's listed
+ *   `outputSchema` read open (`null` when too deep or unsupported), by tool name; and the tools
+ *   `refused`, once each, with why: one the server lists twice, of which neither is kept; one with a
+ *   lone surrogate in its name, which a call must give as the server does; one with an input schema
+ *   whose type is not `"object"`; and one `FunctionTool` refuses.
+ * @throws {McpConnectError} The server lists more than 100 pages; or `concurrencySafe` names a tool
+ *   the server doesn't list, kept or not.
  */
 export async function listAll(
   lister: ToolLister,
   options: ListOptions,
-): Promise<{ tools: readonly FunctionTool[]; outputTypes: Map<string, Type | null> }> {
+): Promise<{ tools: readonly FunctionTool[]; refused: readonly RefusedTool[]; outputTypes: Map<string, Type | null> }> {
   const { label, concurrencySafe, toolFilter, call, signal, timeout } = options;
   const tools: FunctionTool[] = [];
+  const refused: RefusedTool[] = [];
   const outputTypes = new Map<string, Type | null>();
-  const seen = new Set<string>();
+  /** How often the server lists each name. */
+  const times = new Map<string, number>();
   // As OpenCode does: the SDK would answer for such a server itself, with a `console.debug` line.
   if (lister.getServerCapabilities()?.tools) {
-    let listed: readonly unknown[];
+    let listed: readonly { readonly name: string; readonly [key: string]: unknown }[];
     try {
-      ({ tools: listed } = await lister.listTools(undefined, { signal, timeout }));
+      ({ tools: listed } = (await lister.listTools(undefined, { signal, timeout })) as { tools: typeof listed });
     } catch (error) {
       if ((error as { code?: unknown } | null)?.code === "LIST_PAGINATION_EXCEEDED") {
         throw new McpConnectError(`MCP server '${label}' lists more than ${MAX_PAGES} pages of tools`);
       }
       throw error;
     }
-    for (const tool of listed) {
-      const { name, title, description, inputSchema, outputSchema } = tool as Record<string, unknown>;
-      const shown = reprText(String(name));
-      // Every listed name counts for `concurrencySafe`, so a host may drop a tool it marks.
-      const twice = seen.has(name as string);
-      seen.add(name as string);
-      // Dropped before yian's checks, so a host can drop a repeat or a tool whose schema yian
-      // refuses. The SDK has checked the whole listing's shape already, so a denied tool without
-      // an object schema still fails the open.
-      if (!filterKeeps(toolFilter, name)) continue;
-      // A call must name the tool as the server does, so its name can't be repaired.
-      if (!(name as string).isWellFormed()) {
-        throw new McpConnectError(`MCP server '${label}' tool ${shown} has half a character (a lone surrogate) in its name`);
+    // Every listed name counts for `concurrencySafe`, so a host may drop a tool it marks.
+    for (const { name } of listed) times.set(name, (times.get(name) ?? 0) + 1);
+    const repeated = new Set<string>();
+    for (const { name, title, description, inputSchema, outputSchema } of listed) {
+      // Dropped before yian's checks, so a host can drop a tool yian refuses. The SDK has checked
+      // the whole listing's shape already, so a denied tool without an object schema still fails
+      // the open.
+      if (!filterKeeps(toolFilter, name) || repeated.has(name)) continue;
+      const refuse = (error: string) => refused.push({ tool: name.toWellFormed(), error });
+      if (times.get(name)! > 1) {
+        repeated.add(name);
+        refuse("the server lists it twice");
+        continue;
       }
-      if (twice) throw new McpConnectError(`MCP server '${label}' lists the tool ${shown} twice`);
+      if (!name.isWellFormed()) {
+        refuse("its name has half a character (a lone surrogate)");
+        continue;
+      }
       if (!isRecord(inputSchema) || inputSchema.type !== "object") {
-        throw new McpConnectError(
-          `MCP server '${label}' tool ${shown} has an input schema whose type is not 'object'`,
-        );
+        refuse("its input schema's type is not 'object'");
+        continue;
       }
-      const marked = concurrencySafe === true || (concurrencySafe !== false && concurrencySafe.includes(name as string));
-      const listed: ListedTool = { name: name as string, inputSchema: inputSchema as JsonObject };
+      const marked = concurrencySafe === true || (concurrencySafe !== false && concurrencySafe.includes(name));
+      const tool: ListedTool = { name, inputSchema: inputSchema as JsonObject };
       try {
         tools.push(
           new FunctionTool({
-            name: name as string,
+            name,
             // Only a model reads it, so half an emoji, which the run log can't hold, is repaired.
             description: ((description || title || name) as string).toWellFormed(),
             parametersJsonSchema: inputSchema as JsonObject,
             isConcurrencySafe: marked ? () => true : null,
-            execute: (args, ctx) => call(listed, args, ctx),
+            execute: (args, ctx) => call(tool, args, ctx),
           }),
         );
-        if (isRecord(outputSchema)) outputTypes.set(name as string, inputTypeFromJsonSchema(outputSchema));
       } catch (error) {
-        throw new McpConnectError(`MCP server '${label}' tool ${shown} is unusable: ${(error as Error).message}`, {
-          cause: error,
-        });
+        refuse(`yian can't use it: ${(error as Error).message}`);
+        continue;
       }
+      if (isRecord(outputSchema)) outputTypes.set(name, inputTypeFromJsonSchema(outputSchema));
     }
   }
   if (typeof concurrencySafe !== "boolean") {
-    const unknown = concurrencySafe.filter((name) => !seen.has(name));
+    const unknown = concurrencySafe.filter((name) => !times.has(name));
     if (unknown.length > 0) {
       throw new McpConnectError(
         `MCP server '${label}' marks tools it doesn't list as concurrency-safe: ${writeAsText(unknown)}`,
       );
     }
   }
-  return { tools: Object.freeze(tools), outputTypes };
+  return { tools: Object.freeze(tools), refused: Object.freeze(refused), outputTypes };
 }
 
 /** What `resultValue` reads from a `tools/call` result. */

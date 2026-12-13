@@ -22,6 +22,7 @@ import { current, type Defaults } from "../../defaults.ts";
 import { reprText } from "../../diagnostics.ts";
 import { type BackgroundLabels, toolLabelRefusal } from "../../tools/background.ts";
 import { FunctionTool, type RecordedTool, recordedTool } from "../../tools/function_tools.ts";
+import { withModelText } from "../../tools/errors.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import {
   asToolGrant,
@@ -36,10 +37,12 @@ import {
 import {
   canonicalListing,
   groupText,
+  type ListedTools,
   listingDigest,
   type ListingSource,
   McpSdkMissingError,
   notOfferedText,
+  type RefusedTool,
   sourceOfGroup,
   type ToolListing,
 } from "../../tools/mcp.ts";
@@ -70,6 +73,8 @@ export interface BoundGroups {
   readonly unavailable: ReadonlyMap<string, string>;
   /** The groups left out, in the offer's order. */
   readonly leftOut: readonly LeftOutGroup[];
+  /** The tools no model is offered of each bound group that has any, in the offer's order. */
+  readonly refused: ReadonlyMap<string, readonly RefusedTool[]>;
   /** The servers an interrupt left unlisted, which the agent honors before any model call. */
   readonly unlisted: ReadonlySet<string>;
 }
@@ -161,16 +166,22 @@ export function offeredGrants(
 /**
  * `prompt` followed by a paragraph for each group left out, in yian's words only: its tools aren't
  * offered, and why in short. The rest of why stays in the step, for the host, as does a member whose
- * key names a group that is offered: a note would say that group isn't.
+ * key names a group that is offered: a note would say that group isn't. Then one for each server
+ * that one of `grants` offers whole, less the tools no model is offered: how many they are.
  */
 export function offerNotes(
   prompt: string,
-  { groups, leftOut }: Pick<BoundGroups, "leftOut"> & { readonly groups: { has(key: string): boolean } },
+  grants: readonly ToolGrant[],
+  bound: Pick<BoundGroups, "sets" | "leftOut" | "refused" | "unlisted"> & { readonly groups: { has(key: string): boolean } },
 ): string {
-  const notes = leftOut.filter(({ group }) => !groups.has(group)).map(({ group, source, reason }) => {
+  const left = bound.leftOut.filter(({ group }) => !bound.groups.has(group)).map(({ group, source, reason }) => {
     return `The tools of ${groupText(source, group)} aren't offered: ${NOTES[reason]}.`;
   });
-  return [prompt, ...notes].join("\n\n");
+  const whole = new Set(offeredGrants(grants, bound).flatMap((grant) => (grant.kind === "name" ? [grant.name] : [])));
+  const some = [...bound.refused].filter(([key]) => whole.has(key)).map(([key, { length }]) => {
+    return `Not all tools of ${groupText("mcp", key)} are offered: ${length} can't be used here.`;
+  });
+  return [prompt, ...left, ...some].join("\n\n");
 }
 
 /** Why a group's tools aren't offered, as a model reads it. */
@@ -216,6 +227,7 @@ function newBinding(offer: ToolOffer | null) {
     sets: new Map<string, readonly string[]>(Object.entries(offer?.sets ?? {})),
     unavailable: new Map<string, string>(),
     leftOut: [...(offer?.left_out ?? [])],
+    refused: new Map<string, readonly RefusedTool[]>(),
     unlisted: new Set<string>(),
   } satisfies BoundGroups;
 }
@@ -258,7 +270,8 @@ export function offeredGroups(offer: ToolOffer, tools: ToolSet, defaults: Defaul
   const servers = tools.servers!;
   for (const { group, place, source, digest } of offer.groups) {
     // The reducer refuses an offer that names no listing.
-    const specs = servers.listed(group, source, digest)!;
+    const { tools: specs, refused } = servers.listed(group, source, digest)!;
+    if (refused.length > 0) bound.refused.set(group, refused);
     // A group of that name at another place, as a top-level server now in a set, isn't the one offered.
     const passed = servers.place(group) === place && servers.source(group) === source;
     const lose = (name: string, why: string) =>
@@ -397,20 +410,27 @@ export async function bindToolGroups(
         leaveOut("didnt_start", outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason));
         continue;
       }
-      listing = canonicalListing(outcome.value!);
+      listing = canonicalListing(outcome.value!.tools, outcome.value!.refused);
     }
-    const { digest, tools: specs } = listing;
+    const { digest, tools: specs, refused: dropped } = listing;
     const granted = new Set(named.flatMap((grant) => (grant.kind === "group" ? grant.tools : specs.map(({ name }) => name))));
     if (direct) {
       checkShownNames(key, specs, nodeId);
       checkNamedTools(key, specs, nodeId, granted, labels);
+      checkNotRefused(key, listing, nodeId, granted);
     }
     const refused = direct ? null : refusedNames(key, specs, shown, prefixes, labels);
     const held = servers.listed(key, source, digest) !== null;
     // A server's listing is kept though it is left out, so it isn't opened again; an array is read at each start.
     if (source === "mcp" ? reused === null : refused === null && !held) {
       // A new version or filter that lists the same tools records them once.
-      const step: ToolListing = { ...servers.reuseKey(key), source, digest, tools: held ? null : specs };
+      const step: ToolListing = {
+        ...servers.reuseKey(key),
+        source,
+        digest,
+        tools: held ? null : specs,
+        ...(held || dropped.length === 0 ? {} : { refused: dropped }),
+      };
       steps?.record({ kind: TOOLS_LISTED_STEP, ...step } as unknown as ValueRecord);
       servers.noteListing(step);
     }
@@ -420,6 +440,7 @@ export async function bindToolGroups(
     }
     for (const name of granted) shown.add(visibleToolName(key, name));
     offered.push({ group: key, place, source, digest });
+    if (dropped.length > 0) bound.refused.set(key, dropped);
     addGroup(bound, key, source, source === "mcp" ? servers.tools(key, specs, { place, signal, hostFault }) : servers.hostTools(key));
   }
   for (const set of reached.sets) {
@@ -518,4 +539,16 @@ function checkNamedTools(
     if (why !== null) throw new YianRangeError(`agent node ${reprText(nodeId)}: ${why}`);
     names.add(name);
   }
+}
+
+/**
+ * Refuse a tool in `granted` that the server `key` lists and no model can be offered.
+ *
+ * @throws RangeError naming the agent and the tool; its message alone says why.
+ */
+function checkNotRefused(key: string, { tools, refused }: ListedTools, nodeId: string, granted: ReadonlySet<string>): void {
+  const named = refused.find(({ tool }) => granted.has(tool) && !tools.some(({ name }) => name === tool));
+  if (named === undefined) return;
+  const text = `agent node ${reprText(nodeId)} grants the tool ${reprText(named.tool)} of ${groupText("mcp", key)}, which can't be offered to a model`;
+  throw withModelText(new YianRangeError(`${text}: ${named.error}`), text);
 }

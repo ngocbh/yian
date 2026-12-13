@@ -258,7 +258,7 @@ import {
 } from "./runtime/state.ts";
 import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
-import { isMcpServer, listingDigest, listingId, type McpServer, type MemberGroup, NO_LISTINGS, RunServers } from "./tools/mcp.ts";
+import { isMcpServer, listingDigest, type McpServer, type MemberGroup, NO_LISTINGS, recordedListing, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
 import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
 import { type FunctionTool, type RecordedTool, recordedTool } from "./tools/function_tools.ts";
@@ -4890,11 +4890,8 @@ function recordedGrants(
       const key = moduleKey(path, dir);
       return Object.hasOwn(modules, key) ? modules[key]! : null;
     });
-  const listings = state.listings.tools;
-  const listing = (group: string, source: "mcp" | "host", digest: string) => {
-    const id = listingId(group, source, digest);
-    return Object.hasOwn(listings, id) ? listings[id]! : null;
-  };
+  const { listings } = state;
+  const listing = (group: string, source: "mcp" | "host", digest: string) => recordedListing(listings, group, source, digest);
   return { skills, toolSpecs, moduleSpecs, perStart: new Set([...sets, ...groups]), listing };
 }
 

@@ -34,10 +34,11 @@ import {
   ownModelText,
   PermanentToolError,
   ToolCheckError,
+  withModelText,
 } from "../../tools/errors.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import { type MemoryGrant, visibleToolName } from "../../tools/grants.ts";
-import { McpSdkMissingError, notOfferedText } from "../../tools/mcp.ts";
+import { groupText, McpSdkMissingError, notOfferedText } from "../../tools/mcp.ts";
 import { checkedToolModule, moduleScope, splitModuleRef, type ToolModuleRef } from "../../tools/modules.ts";
 import { type ToolRef, ToolSet } from "../../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
@@ -617,10 +618,17 @@ export class ToolNode extends Node {
    * the group `key`, or, for a call that names only the group, its tool of the group's name as a
    * top-level tool.
    *
-   * @throws ToolCheckError for a call that names only the group when it offers no tool of its name.
+   * @throws ToolCheckError for a call that names only the group when it offers no tool of its name,
+   *   and for a tool the server lists and yian can't use, whose message alone says why.
    * @throws RangeError when an array holds two tools of one name.
    */
   private groupToolSet(tools: ToolSet, key: string, listed: readonly FunctionTool[]): ToolSet {
+    const { name } = this.toolRef;
+    const unusable = tools.servers!.unusable(key, name);
+    if (unusable !== null) {
+      const text = `${groupText("mcp", key)} lists the tool ${reprText(name)}, which yian can't use`;
+      throw withModelText(new ToolCheckError(`${text}: ${unusable}`), text);
+    }
     if (this.toolRef.group !== null) return tools.withNodeScope({ groups: new Map([[key, listed]]), tools: [] });
     const own = listed.filter((tool) => tool.name === key);
     // Otherwise the bare name would reach another group's tool of that name.

@@ -166,6 +166,7 @@ import {
   listingId,
   type ListingSource,
   NO_LISTINGS,
+  type RefusedTool,
   reuseId,
   type RunListings,
   SERVER_VERSION,
@@ -5008,6 +5009,8 @@ const CONFIG_KEYS = ["kind", "effective_llm_config", "layered_llm_config"] as co
 
 /** The keys a `tools_listed` step holds. */
 const LISTED_KEYS = ["kind", "group", "source", "version", "allow", "deny", "digest", "tools"] as const;
+/** The keys of each tool a `tools_listed` step's `refused` names. */
+const REFUSED_KEYS = ["tool", "error"] as const;
 
 /** The keys a `tools_offered` step holds, and those of each group its `groups` and `left_out` name. */
 const OFFERED_KEYS = ["kind", "sets", "groups", "left_out"] as const;
@@ -5096,15 +5099,17 @@ function validateCalledConnection(state: RunState, nodeId: string, step: Readonl
  * Require an agent's `tools_listed` step to hold exactly its keys, and a listing the run can keep:
  * a group; its source, `mcp` or `host`; an MCP server's version (`null` or a server's version) and
  * filter (`null` or sorted distinct names), all `null` for a host group; the digest of its tools;
- * its tools, recorded tools each named once, an MCP tool neither resumable nor background. They are
- * `null` only for an MCP listing whose `(group, source, digest)` the run holds, and never given
- * again for one it holds. An MCP server's version and filter are listed once.
+ * its tools, recorded tools each named once, an MCP tool neither resumable nor background; and,
+ * only when a server's listing it gives has any, the tools `refused`, each `{tool, error}`. The
+ * tools are `null` only for an MCP listing whose `(group, source, digest)` the run holds, and never
+ * given again for one it holds. An MCP server's version and filter are listed once.
  */
 function validateListingStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   requireAgentStep(state, nodeId, TOOLS_LISTED_STEP);
   const what = "a tools_listed step";
-  if (!holdsExactly(step, LISTED_KEYS)) {
-    throw new YianRangeError(`${what} holds only kind, group, source, version, allow, deny, digest and tools`);
+  const { refused } = step;
+  if (!holdsExactly(step, refused === undefined ? LISTED_KEYS : [...LISTED_KEYS, "refused"])) {
+    throw new YianRangeError(`${what} holds only kind, group, source, version, allow, deny, digest, tools and refused`);
   }
   const { group, source, version, allow, deny, digest, tools } = step;
   if (!isName(group)) throw new YianRangeError(`${what}'s group must be a non-empty text`);
@@ -5125,6 +5130,15 @@ function validateListingStep(state: RunState, nodeId: string, step: Readonly<Jso
     throw new YianRangeError(`${what}'s digest must be 64 lowercase hex digits`);
   }
   if (tools !== null) checkListedTools(tools, source);
+  if (refused !== undefined) {
+    const isRefused = (item: unknown) => holdsExactly(item, REFUSED_KEYS) && typeof item["tool"] === "string" && isName(item["error"]);
+    if (!isList(refused) || refused.length === 0 || !refused.every(isRefused)) {
+      throw new YianRangeError(`${what}'s refused must be a non-empty list of {tool, error}`);
+    }
+    if (source === "host" || tools === null) {
+      throw new YianRangeError(`${what} gives refused only with an MCP server's tools`);
+    }
+  }
   if (source === "host") {
     if (version !== null || allow !== null || deny !== null) {
       throw new YianRangeError(`${what} of a host group has no version, allow or deny`);
@@ -5132,7 +5146,7 @@ function validateListingStep(state: RunState, nodeId: string, step: Readonly<Jso
     if (tools === null) throw new YianRangeError(`${what} of a host group records its tools`);
   }
   const held = Object.hasOwn(state.listings.tools, listingId(group, source, digest));
-  if (tools !== null && listingDigest(tools as unknown as RecordedTool[]) !== digest) {
+  if (tools !== null && listingDigest(tools as unknown as RecordedTool[], refused as unknown as RefusedTool[] | undefined) !== digest) {
     throw new YianRangeError(`${what}'s digest differs from its tools' for group ${reprText(group)}`);
   }
   if (tools !== null && held) {

@@ -32,7 +32,7 @@ import { renderRecall } from "../../memory/render.ts";
 import { grantedMemorySpecs, memoryTools } from "../../memory/tools.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
-import { asToolGrant, grantName, type MemoryGrant, nodeScopeKey, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
+import { asToolGrant, grantName, type MemoryGrant, nodeScopeKey, type SourcedNodeScope, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
 import { checkedToolModule, moduleScope, type ToolModuleRef } from "../../tools/modules.ts";
 import { ToolSet } from "../../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
@@ -103,7 +103,7 @@ import {
 } from "./llm_values.ts";
 import { rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
-import { bindToolGroups, type BoundGroups, offeredGrants, offerNotes, recordedOffer } from "./servers.ts";
+import { bindToolGroups, offeredGrants, offerNotes, recordedOffer } from "./servers.ts";
 import {
   checkMessage,
   checkModelConversation,
@@ -944,25 +944,24 @@ export class AgentNode extends Node {
     config: Readonly<Record<string, unknown>> | null,
     caps: NodeCaps,
     options: {
-      inputs: Readonly<Record<string, unknown>>;
+      tools: readonly ToolGrant[];
+      toolset: ToolSet;
       systemPrompt: string;
       skills: readonly Skill[];
       models: ModelAccess;
       steerInbox: SteerInbox | undefined;
-      bound: BoundGroups;
     },
   ): AgentRunContext {
-    const { tools, toolset } = this.invocationTools(options.inputs, caps, options.bound);
     return {
       nodeId: this.id,
       messages,
-      tools,
+      tools: options.tools,
       llmConfig: config,
       outputType: isExactly(this.outputContract, ValueContract) ? this.outputContract.type : null,
       retries: this.retries,
       maxToolIterations: this.maxToolIterations(),
       signal: caps.signal,
-      toolset,
+      toolset: options.toolset,
       emitStream: caps.emitStream,
       emitEvent: caps.emitEvent,
       systemPrompt: options.systemPrompt,
@@ -981,24 +980,17 @@ export class AgentNode extends Node {
   }
 
   /**
-   * Return the grants one invocation's model is given and the tool set they resolve in: every
-   * authored grant in its order, but none of a memory left out (an Optional one, null) or of a
-   * group left out of its offer, and the run's tools with this node's own as its node scope: each
-   * bound memory's granted tools as a group over its run session, each granted library's defs as
-   * a group, the other granted flows as top-level tools, each granted tool module's tools
-   * (`moduleScope`), whose modules print to `caps.console`, and each group it was offered
-   * (`bound`); each with its source, which the host's check before a call reads.
+   * Return this node's own tools for one invocation, its node scope over the run's tools `run`: each
+   * memory of `memories`' granted tools as a group over its run session, each granted library's defs
+   * as a group, the other granted flows as top-level tools, and each granted tool module's tools
+   * (`moduleScope`), whose modules print to `caps.console`; each with its source, which the host's
+   * check before a call reads.
    *
    * @throws CapabilityFault carrying the error when a memory is bound but the evaluator gave no
    *   memory sessions, or none on that memory.
    * @throws RangeError when a granted tool module wasn't started for the run.
    */
-  private invocationTools(
-    inputs: Readonly<Record<string, unknown>>,
-    caps: NodeCaps,
-    bound: BoundGroups,
-  ): { tools: ToolGrant[]; toolset: ToolSet | null } {
-    const { tools, memories } = this.memoryPlan(inputs);
+  private ownScope(memories: ReadonlyMap<string, MemoryRef>, caps: NodeCaps, run: ToolSet): SourcedNodeScope<FunctionTool> {
     const groups = new Map<string, FunctionTool[]>();
     const sources = new Map<string, ToolSource>();
     const author = { kind: "agent" as const, name: staticPathOf(this.id) };
@@ -1008,20 +1000,14 @@ export class AgentNode extends Node {
       groups.set(input, local);
       for (const { name } of local) sources.set(nodeScopeKey(input, name), { kind: "memory", input, tool: name });
     }
-    let toolset = caps.tools ?? null;
-    if (groups.size > 0 || this.flowTools.length > 0 || this.moduleTools.length > 0 || bound.groups.size > 0) {
-      const run = toolset ?? new ToolSet();
-      const flows = flowToolScope(this.flowTools, flowToolFunction);
-      const modules = moduleScope(this.moduleTools, run, caps.console ?? null);
-      toolset = run.withNodeScope({
-        groups: new Map([...groups, ...flows.groups, ...modules.groups, ...bound.groups]),
-        tools: [...flows.tools, ...modules.tools],
-        identities: modules.identities,
-        sources: new Map([...sources, ...flows.sources, ...modules.sources, ...bound.sources]),
-        unavailable: bound.unavailable,
-      });
-    }
-    return { tools: offeredGrants(tools, bound), toolset };
+    const flows = flowToolScope(this.flowTools, flowToolFunction);
+    const modules = moduleScope(this.moduleTools, run, caps.console ?? null);
+    return {
+      groups: new Map([...groups, ...flows.groups, ...modules.groups]),
+      tools: [...flows.tools, ...modules.tools],
+      identities: modules.identities,
+      sources: new Map([...sources, ...flows.sources, ...modules.sources]),
+    };
   }
 
   /**
@@ -1188,19 +1174,28 @@ export class AgentNode extends Node {
     if (models === undefined) throw new Error(`agent node ${reprText(this.id)} needs the run's model access`);
     const env = models.env;
     checkStopped(caps);
-    // Without this node's own names, which come before a tool set's member of the same key.
-    const bound = await bindToolGroups(this.grantedTools(), caps.tools ?? null, caps.steps, {
+    const { tools, memories } = this.memoryPlan(inputs);
+    const run = caps.tools ?? new ToolSet();
+    const own = this.ownScope(memories, caps, run);
+    const host = new Set(this.grantedTools());
+    const bound = await bindToolGroups(tools, run.withNodeScope(own), caps.steps, {
       nodeId: this.id,
+      own: new Set(this.tools.filter((grant) => !host.has(grant)).map(grantName)),
       interrupt: steerInbox?.interrupt,
     });
     checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {
-      inputs,
+      tools: offeredGrants(tools, bound),
+      toolset: run.withNodeScope({
+        ...own,
+        groups: new Map([...own.groups, ...bound.groups]),
+        sources: new Map([...own.sources, ...bound.sources]),
+        unavailable: bound.unavailable,
+      }),
       systemPrompt: offerNotes(rendered.systemPrompt, bound.leftOut),
       skills: rendered.skills,
       models,
       steerInbox,
-      bound,
     });
     let result: Output | Pending | Interrupted;
     try {
@@ -1337,7 +1332,12 @@ export class AgentNode extends Node {
     const { tools: grants, memories } = this.memoryPlan(inputs);
     const offer = recordedOffer(steps);
     const offered = new Set(offer?.groups.map(({ group }) => group));
-    const bound = { groups: offered, leftOut: offer?.left_out ?? [], unlisted: new Set<string>() };
+    const bound = {
+      groups: offered,
+      sets: new Map(Object.entries(offer?.sets ?? {})),
+      leftOut: offer?.left_out ?? [],
+      unlisted: new Set<string>(),
+    };
     const system = new ModelMessage({
       role: "system",
       parts: [new TextPart(offerNotes(rendered.systemPrompt, bound.leftOut))],

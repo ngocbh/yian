@@ -828,16 +828,18 @@ test("the start of an agent whose bare grant and group grant of one name reach t
   expect(pids(marker)).toEqual([]);
 });
 
-test("a grant stays when the group left out under its key isn't the one it names", () => {
-  const grants = [asToolGrant("one"), { kind: "group", group: "one", tools: ["echo"] }, asToolGrant("two")] as const;
+test("a set's grant becomes its offered members', and a grant stays when the group left out under its key isn't the one it names", () => {
+  const grants = [asToolGrant("one"), { kind: "group", group: "one", tools: ["echo"] }, asToolGrant("mcp"), asToolGrant("two")] as const;
+  const sets = new Map([["mcp", ["x", "y"]]]);
   const offered = { kept: new Set(["one"]), none: new Set<string>() };
   const left = (reason: LeftOutReason, place: string | null = "mcp") => [{ group: "one", place, source: "mcp", reason, error: null }] as const;
   const names = (groups: Set<string>, leftOut: ReturnType<typeof left>, unlisted: string[] = []) =>
-    offeredGrants(grants, { groups, leftOut, unlisted: new Set(unlisted) }).map(grantText);
-  const all = ["one", "{one: [echo]}", "two"];
+    offeredGrants(grants, { groups, sets, leftOut, unlisted: new Set(unlisted) }).map(grantText);
+  const rest = ["x", "y", "two"];
+  const all = ["one", "{one: [echo]}", ...rest];
   // Left out as itself, at either place.
-  for (const place of [null, "mcp"]) for (const reason of ["didnt_start", "not_passed"] as const) expect(names(offered.none, left(reason, place))).toEqual(["two"]);
-  expect(names(offered.none, [] as never, ["one"])).toEqual(["two"]);
+  for (const place of [null, "mcp"]) for (const reason of ["didnt_start", "not_passed"] as const) expect(names(offered.none, left(reason, place))).toEqual(rest);
+  expect(names(offered.none, [] as never, ["one"])).toEqual(rest);
   // The key is offered at one place and left out at another.
   for (const reason of ["didnt_start", "name_clash"] as const) expect(names(offered.kept, left(reason))).toEqual(all);
   // A set's member is left out for its names only when no grant names it: the grant is a static tool's.
@@ -1411,6 +1413,192 @@ test(
   },
   SLOW,
 );
+
+test(
+  "a set the run grants, left out at advance or passed as anything else, is refused before any server is claimed, and nothing is appended; an empty one is not",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const chat = await chatFlow("mcp");
+    const [member, marker] = fake();
+    expect((await run(chat, {}, { log, tools: { mcp: toolGroups({ fake: member }) } })).status).toBe("waiting");
+    expect((readRunLog(log)[0]!.record as RunStartedRecord).perStart).toEqual({ sets: ["mcp"], groups: [] });
+    await send(log, "m", userText("go"), { env: hostEnv(dir) });
+    const before = readFileSync(log, "utf8");
+    // Another run holds it, so a claim would be refused, with another message.
+    const [held] = fake();
+    expect(held.claimForRun("another run")).toBeNull();
+    const [opened] = fake();
+    await opened.open();
+    try {
+      for (const entry of [undefined, [], [staticTool("echo")], staticTool("mcp"), held, opened]) {
+        const tools = { ...(entry === undefined ? {} : { mcp: entry }), held: toolGroups({ held }) };
+        const error = (await rejected(resume(chat, { log, tools }))) as Error;
+        expect([error instanceof RangeError, error.message]).toEqual([
+          true,
+          "resume refused: the run grants `mcp`, a set of tool groups; pass `mcp: toolGroups({...})` (it may be empty)",
+        ]);
+      }
+    } finally {
+      await opened.close();
+    }
+    expect(((await rejected(resume(chat, { log }))) as Error).message).toStartWith("resume refused: the run grants `mcp`");
+    expect(readFileSync(log, "utf8")).toBe(before);
+    const model = new ScriptedModel([answer()]);
+    expect((await resume(chat, { log, tools: { mcp: toolGroups({}) }, models: serving(model) })).failure).toBeNull();
+    expect(toolsOf(model)).toEqual([[]]);
+    expect(pids(marker)).toEqual([]);
+  },
+  SLOW,
+);
+
+test("a name the run's own tools answered at its start, passed at advance as a set, is refused, and nothing is appended", async () => {
+  const chat = await chatFlow("mcp");
+  const [open] = fake();
+  await open.open();
+  const entries = { tool: staticTool("mcp"), group: [staticTool("echo")], empty: [], open };
+  try {
+    for (const [what, entry] of Object.entries(entries)) {
+      const log = join(dir, `${what}.jsonl`);
+      expect((await run(chat, {}, { log, tools: { mcp: entry } })).status).toBe("waiting");
+      await send(log, "m", userText("go"), { env: hostEnv(dir) });
+      const before = readFileSync(log, "utf8");
+      const [member, marker] = fake();
+      const error = (await rejected(resume(chat, { log, tools: { mcp: toolGroups({ fake: member }) } }))) as Error;
+      expect([error instanceof RangeError, error.message.startsWith("resume refused: tool")]).toEqual([true, true]);
+      expect([readFileSync(log, "utf8") === before, pids(marker)]).toEqual([true, []]);
+    }
+  } finally {
+    await open.close();
+  }
+}, SLOW);
+
+/** An unopened `named_server.ts` serving `tools`, labelled unlike any key. */
+const server = (...tools: string[]) => mcpServer({ ...namedOptions(...tools), label: "SECRET-LABEL" });
+
+/** Each offer the log at `log` holds: the groups offered and left out, as `<place>/<group>`. */
+const offersOf = (log: string) =>
+  stepsOf(log, "tools_offered").map((offer) =>
+    [offer["groups"], offer["left_out"]].map((groups) => (groups as JsonObject[]).map(({ place, group }) => `${String(place)}/${String(group)}`)),
+  );
+
+test(
+  "a start is offered the members its own call passes: one dropped since is gone without a note, its tool unknown",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const chat = await chatFlow("mcp");
+    expect((await run(chat, {}, { log, tools: { mcp: toolGroups({ one: server("echo") }) } })).status).toBe("waiting");
+    const models = [[answer()], [calling(["one_echo", {}]), answer()]].map((replies) => new ScriptedModel(replies));
+    await say(log, chat, "one", { tools: { mcp: toolGroups({ one: server("echo") }) }, models: serving(models[0]!) });
+    await say(log, chat, "two", { tools: { mcp: toolGroups({ two: server("echo") }) }, models: serving(models[1]!) });
+    expect(models.map(toolsOf)).toEqual([[["one_echo"]], [["two_echo"], ["two_echo"]]]);
+    expect(models[1]!.requests[0]!.messages[0]!.text()).toBe("Be exact.");
+    expect(stepsOf(log, "tool_result").map((step) => step["output"])).toEqual(["Unavailable tool: one_echo"]);
+    expect(offersOf(log)).toEqual([[["mcp/one"], []], [["mcp/two"], []]]);
+    await expectRebuilt(log);
+  },
+  SLOW,
+);
+
+test(
+  "a member added at advance is no part of the invocation in progress, and is offered to the next start; a member moved to another set is unavailable to it, the host unasked",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_resume_sets
+name: mcp_resume_sets
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [ask_user, mcp, other]}
+  after: {kind: agent, prompt: go, runs_after: [worker], tools: [mcp, other]}
+output: \${worker.output}
+`);
+    const ask_user = () => pending();
+    const first = new ScriptedModel([calling(["ask_user", { question: "Go on?" }])]);
+    const mcp = toolGroups({ kept: server("echo"), moved: server("echo") });
+    expect((await run(flow, {}, { log, tools: { ask_user, mcp, other: toolGroups({}) }, models: serving(first) })).status).toBe("waiting");
+    await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
+
+    const now = { mcp: toolGroups({ added: server("echo"), kept: server("echo") }), other: toolGroups({ moved: server("echo") }) };
+    const asked: string[] = [];
+    const model = new ScriptedModel([
+      calling(["moved_echo", {}], ["added_echo", {}], ["kept_echo", {}]), answer(),
+      calling(["added_echo", {}], ["moved_echo", {}]), answer("later"),
+    ]);
+    const options = { log, tools: { ask_user, ...now }, models: serving(model) };
+    const result = await resume(flow, gated(options, (call) => void asked.push(`${call.node} ${call.tool}`)));
+    expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+    const offer = ["ask_user", "kept_echo", "moved_echo"];
+    const later = ["added_echo", "kept_echo", "moved_echo"];
+    expect([toolsOf(first), toolsOf(model)]).toEqual([[offer], [offer, offer, later, later]]);
+    expect(asked).toEqual(["worker kept_echo", "after added_echo", "after moved_echo"]);
+    expect(stepsOf(log, "tool_result").slice(1).map((step) => step["output"])).toEqual([
+      "MCP server 'moved' isn't available now",
+      "Unavailable tool: added_echo",
+      "echo ran", "echo ran", "echo ran",
+    ]);
+    expect(offersOf(log)).toEqual([[["mcp/kept", "mcp/moved"], []], [["mcp/added", "mcp/kept", "other/moved"], []]]);
+    await expectRebuilt(log);
+    expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
+  },
+  SLOW,
+);
+
+test(
+  "a bare name means after a resume what it did at the run's start, whatever its set's members are keyed: a static group's tool, or the member",
+  async () => {
+    const chat = await chatFlow("search, mcp");
+    const call = () => new ScriptedModel([calling(["search", {}], ["search_query", {}]), answer()]);
+    const toolbox = [staticTool("search")];
+    const searching = () => ({ toolbox, mcp: toolGroups({ search: server("query"), ok: server("echo") }) });
+
+    // A static tool's at the start: the member that comes later is left out, with a note.
+    const log = join(dir, "static.jsonl");
+    expect((await run(chat, {}, { log, tools: { toolbox, mcp: toolGroups({}) } })).status).toBe("waiting");
+    expect((readRunLog(log)[0]!.record as RunStartedRecord).perStart).toEqual({ sets: ["mcp"], groups: [] });
+    const model = call();
+    await say(log, chat, "one", { tools: searching(), models: serving(model) });
+    expect(toolsOf(model)[0]).toEqual(["search", "ok_echo"]);
+    expect(stepsOf(log, "tool_result").map((step) => step["output"])).toEqual(["static", "Unavailable tool: search_query"]);
+    expect(offersOf(log)).toEqual([[["mcp/ok"], ["mcp/search"]]]);
+    expect(model.requests[0]!.messages[0]!.text()).toBe(
+      "Be exact.\n\nThe tools of MCP server 'search' aren't offered: their names can't be used here.",
+    );
+    await expectRebuilt(log);
+
+    // The member's at the start, which the run recorded: no static tool of the name answers it later.
+    const other = join(dir, "member.jsonl");
+    const started = { toolbox: [staticTool("find")], mcp: toolGroups({ search: server("query") }) };
+    expect((await run(chat, {}, { log: other, tools: started })).status).toBe("waiting");
+    expect((readRunLog(other)[0]!.record as RunStartedRecord).perStart).toEqual({ sets: ["mcp"], groups: ["search"] });
+    const models = [call(), call()];
+    await say(other, chat, "one", { tools: searching(), models: serving(models[0]!) });
+    await say(other, chat, "two", { tools: { toolbox, mcp: toolGroups({}) }, models: serving(models[1]!) });
+    expect(models.map((each) => toolsOf(each)[0])).toEqual([["search_query", "ok_echo"], []]);
+    expect(stepsOf(other, "tool_result").map((step) => step["output"])).toEqual([
+      "Unavailable tool: search", "query ran",
+      "Unavailable tool: search", "Unavailable tool: search_query",
+    ]);
+    expect(offersOf(other)).toEqual([[["mcp/search", "mcp/ok"], []], [[], ["null/search"]]]);
+    await expectRebuilt(other);
+  },
+  SLOW,
+);
+
+test("a request rebuilt from an offer that names a key twice, offered from one set and left out of another, lists its tools", async () => {
+  const log = join(dir, "run.jsonl");
+  const tools = { one: toolGroups({ fake: server("echo") }), two: toolGroups({ fake: server("other") }) };
+  expect((await run(await agentFlow("fake, two"), {}, { log, tools, models: serving(new ScriptedModel([answer()])) })).failure).toBeNull();
+  expect(offersOf(log)).toEqual([[["one/fake"], ["two/fake"]]]);
+  await expectRebuilt(log);
+  // Also from a log that left it out for another reason than its names: the offered one keeps its grant.
+  const text = readFileSync(log, "utf8");
+  const left = (error: string, reason: string) => `{"error":${error},"group":"fake","place":"two","reason":"${reason}"`;
+  const edited = text.replace(left("null", "name_clash"), left('"it stopped"', "didnt_start"));
+  expect(edited === text).toBe(false);
+  writeFileSync(log, edited);
+  const view = await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) });
+  expect(view.request!.tools.map((spec) => spec.name)).toEqual(["fake_echo"]);
+}, SLOW);
 
 /** What a later call passes as its tools when `one`'s `echo` and `add` are gone, and what a call of `one_echo` then reads. */
 const GONE = [

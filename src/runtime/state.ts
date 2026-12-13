@@ -377,12 +377,6 @@ export class RunState {
    */
   nodeStartSeqs = new Map<string, readonly number[]>();
   /**
-   * The seq of each accepted `NodeWoken` record of each unsettled node, in wake order. Appended in
-   * place, and gone with the node's start count; with `nodeStartSeqs` it orders the node's
-   * evaluations against its steps.
-   */
-  nodeWakeSeqs = new Map<string, readonly number[]>();
-  /**
    * The canonical steps each unsettled node recorded, in record order. They survive a resume and
    * go when the node's outcome is applied. The reducer appends to a node's list in place, so a
    * reader copies it to keep a snapshot.
@@ -400,8 +394,6 @@ export class RunState {
   lastStopSequence: number | null = null;
   /** That `RunStopped`, or `null` when none. */
   lastStop: RunStoppedRecord | null = null;
-  /** The sequence of each `RunResumed`, in log order. */
-  readonly resumeSequences: number[] = [];
   /** The derived terminal result, or `null` while the run is live. */
   result: RunSucceeded | RunFailed | RunCancelled | null = null;
   /** The inbox and call fold: the waiting set, registered calls, inboxes and records-only status facts. */
@@ -491,10 +483,10 @@ export class RunState {
   unadmittedCommits = new Map<string, number>();
   /**
    * @internal The nodes whose entries in `nodeState` or a per-node inventory (`inFlight`,
-   * `acceptedStarts`, `nodeStarts`, `nodeStartSeqs`, `nodeWakeSeqs`, `nodeSteps`, `nodeStepSeqs`,
-   * `pendingCommits`, `pendingMessages`, `crashedAttempts`) changed since a transition last
-   * checked them. Each write adds its node, and the next transition checks those nodes before its
-   * append (`requireTouchedInventories`).
+   * `acceptedStarts`, `nodeStarts`, `nodeStartSeqs`, `nodeSteps`, `nodeStepSeqs`, `pendingCommits`,
+   * `pendingMessages`, `crashedAttempts`) changed since a transition last checked them. Each write
+   * adds its node, and the next transition checks those nodes before its append
+   * (`requireTouchedInventories`).
    */
   readonly touched = new Set<string>();
   /**
@@ -1913,7 +1905,7 @@ export function prepareInterrupt(
   // A take since `seen` ended the turn the host meant: only its readers still there are cut.
   const over = pickedUpSince(state, seen);
   const cut = interruptNames(state, inbox, running, until, over ? seen : null);
-  if (cut !== null) return prepareRecord(state, new InterruptedRecord(inbox, cut.named, { by, cancelBackground, unopened: cut.unopened }));
+  if (cut !== null) return prepareRecord(state, new InterruptedRecord(inbox, cut, { by, cancelBackground }));
   if (!cancelBackground) return null;
   // Background calls outlive turns; only a cut of the turn the host meant would reach their moves.
   if (over) return prepareBackgroundCancelled(state, { inbox, handles: null, why: "host", by });
@@ -1935,14 +1927,13 @@ export function pickedUpSince(state: RunState, seen: number | null): boolean {
 }
 
 /**
- * The agents a host's interrupt of `inbox` names (`prepareInterrupt`), and those of them that
- * hadn't opened it, or `null` when it records nothing: the run waits for the inbox's next message,
- * is already stopping, or, with `until: "now"`, it would name no reader. It names the readers that
- * opened the inbox (`running`, live), the waiting ones, then the others bound to it
- * (`boundReaders`): live, those that haven't opened it yet, `unopened`, but none with `until:
- * "now"`; offline, those a crash or a stop left, whose evaluations are over. It leaves out those
- * already stopping. With `startedBy`, only the nodes whose first start is at or before that seq
- * count, and it leaves no Stop.
+ * The agents a host's interrupt of `inbox` names (`prepareInterrupt`), or `null` when it records
+ * nothing: the run waits for the inbox's next message, is already stopping, or, with `until:
+ * "now"`, it would name no reader. It names the readers that opened the inbox (`running`, live), the
+ * waiting ones, then the others bound to it (`boundReaders`): live, those that haven't opened it
+ * yet, but none with `until: "now"`; offline, those a crash or a stop left, whose evaluations are
+ * over. It leaves out those already stopping. With `startedBy`, only the nodes whose first start is
+ * at or before that seq count, and it leaves no Stop.
  */
 function interruptNames(
   state: RunState,
@@ -1950,7 +1941,7 @@ function interruptNames(
   running: readonly string[] | null,
   until: InterruptUntil,
   startedBy: number | null = null,
-): { readonly named: readonly string[]; readonly unopened: readonly string[] } | null {
+): readonly string[] | null {
   const w = state.waits;
   const counts = (nodeId: string): boolean => startedBy === null || firstStart(state, nodeId) <= startedBy;
   const opened = (running ?? []).filter(counts);
@@ -1977,9 +1968,7 @@ function interruptNames(
   // Leaving no Stop (until now, or for a turn that is over), an interrupt naming no one would
   // change nothing.
   if ((until === "now" || startedBy !== null) && named.length === 0) return null;
-  // A reader a resume queued again starts after the record, so it is named plainly, as offline.
-  const unopened = running === null ? [] : named.filter((nodeId) => bound.includes(nodeId) && state.inFlight.has(nodeId));
-  return { named, unopened };
+  return named;
 }
 
 /** The seq of `nodeId`'s first start, unsettled; `Infinity` when it hasn't started. */
@@ -2295,7 +2284,7 @@ export function callResultStep(state: RunState, callId: string): Readonly<JsonOb
  * `tool_result` only records that answer); `null` while it is open or released, and for a take or
  * sleep.
  */
-export function callSettledAt(state: RunState, call: Call): number | null {
+function callSettledAt(state: RunState, call: Call): number | null {
   if (call.state === "closed") return call.closedSeq;
   if (call.state !== "answered") return null;
   return call.scope === null ? call.resultSeq : (state.producers.get(`${call.scope}/${END_ID}`) ?? null);
@@ -3969,7 +3958,6 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       addCrashedAttempts(state.crashedAttempts, state.acceptedStarts, state.lastStopSequence);
       state.lastStopSequence = null;
       state.lastStop = null;
-      state.resumeSequences.push(prepared.expectedSequence);
       // Steps and start counts outlive the segment: a retried node reads them back. One `unshift`
       // per id, last first, puts the retries ahead in order without spreading a wide list.
       for (let index = delta.retryNodeIds.length - 1; index >= 0; index--) {
@@ -4020,7 +4008,6 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       state.touched.add(delta.nodeId);
       state.inFlight.add(delta.nodeId);
       state.acceptedStarts.set(delta.nodeId, prepared.expectedSequence);
-      appendTo(state.nodeWakeSeqs, delta.nodeId, prepared.expectedSequence);
       break;
     case "withdrawn":
       // Withdrawn sends get no reply; nothing reads their values again.
@@ -4371,7 +4358,6 @@ function hasReducerContainers(state: RunState): boolean {
     isExactly(state.acceptedStarts, Map) &&
     isExactly(state.nodeStarts, Map) &&
     isExactly(state.nodeStartSeqs, Map) &&
-    isExactly(state.nodeWakeSeqs, Map) &&
     isExactly(state.connections, Map) &&
     isExactly(state.nodeSteps, Map) &&
     isExactly(state.nodeStepSeqs, Map) &&
@@ -4381,7 +4367,6 @@ function hasReducerContainers(state: RunState): boolean {
     isExactly(state.touched, Set) &&
     isExactly(state.producers, Map) &&
     isExactly(state.crashedAttempts, Map) &&
-    Array.isArray(state.resumeSequences) &&
     isExactly(state.depth, Map) &&
     isExactly(state.growthOwner, Map) &&
     isExactly(state.deferredPrune, Set) &&
@@ -4467,7 +4452,6 @@ function inventoryFault(state: RunState, nodeId: string): string | null {
     (starts !== undefined && !(Number.isSafeInteger(starts) && starts >= 1)) ||
     (steps !== undefined && (starts === undefined || !Array.isArray(steps) || steps.length === 0)) ||
     state.nodeStartSeqs.get(nodeId)?.length !== starts ||
-    (state.nodeWakeSeqs.has(nodeId) && starts === undefined) ||
     state.nodeStepSeqs.get(nodeId)?.length !== steps?.length ||
     (pending !== undefined &&
       (pending.admitted
@@ -4531,7 +4515,6 @@ function requireInventories(state: RunState): void {
     ...state.acceptedStarts.keys(),
     ...state.nodeStarts.keys(),
     ...state.nodeStartSeqs.keys(),
-    ...state.nodeWakeSeqs.keys(),
     ...state.nodeSteps.keys(),
     ...state.nodeStepSeqs.keys(),
     ...state.pendingCommits.keys(),
@@ -4845,15 +4828,6 @@ function validateInterrupted(state: RunState, record: InterruptedRecord): void {
     if (retried(state, nodeId) && w._honored.has(nodeId)) {
       throw new YianRangeError(`Interrupted node ${reprText(nodeId)}, queued again by a resume, has honored an interrupt`);
     }
-  }
-  for (const nodeId of record.unopened) {
-    // Only a live press lists them: in flight, bound to the inbox (as checked above), not waiting.
-    if (!state.inFlight.has(nodeId)) {
-      throw new YianRangeError(`Interrupted lists node ${reprText(nodeId)} as unopened, but it isn't in flight`);
-    }
-  }
-  if (stop !== undefined && record.unopened.length > 0) {
-    throw new YianRangeError(`Interrupted while a Stop stands on ${reprText(inbox)} lists no unopened node`);
   }
   if (stop === undefined && nodes.length > 0) return;
   const waiting = waitingReaders(state, inbox).filter((nodeId) => !w.interrupts.has(nodeId));
@@ -5883,7 +5857,6 @@ function forgetNodeSteps(state: RunState, nodeId: string): void {
   state.touched.add(nodeId);
   if (!state.nodeStarts.delete(nodeId)) throw new YianRangeError(`node ${reprText(nodeId)} has no start count`);
   state.nodeStartSeqs.delete(nodeId);
-  state.nodeWakeSeqs.delete(nodeId);
   for (const step of state.nodeSteps.get(nodeId) ?? []) {
     if (step["kind"] === "steer") for (const seq of seqList(step["from"]) ?? []) forgetSend(state, seq);
   }
@@ -7797,7 +7770,6 @@ function requirePristine(state: RunState): void {
     state.acceptedStarts.size === 0 &&
     state.nodeStarts.size === 0 &&
     state.nodeStartSeqs.size === 0 &&
-    state.nodeWakeSeqs.size === 0 &&
     state.nodeSteps.size === 0 &&
     state.nodeStepSeqs.size === 0 &&
     state.pendingCommits.size === 0 &&
@@ -7807,7 +7779,6 @@ function requirePristine(state: RunState): void {
     state.crashedAttempts.size === 0 &&
     state.lastStopSequence === null &&
     state.lastStop === null &&
-    state.resumeSequences.length === 0 &&
     state.gated === false &&
     state.result === null &&
     state.terminalUnreachableFailure === null &&

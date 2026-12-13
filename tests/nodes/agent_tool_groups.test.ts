@@ -979,6 +979,37 @@ describe("set members of FunctionTools", () => {
     expect(steps<ToolListing>(log, "tools_listed")[0]!.tools).toEqual([{ name, description, parameters: parametersJsonSchema, resumable: false, background: null }]);
   });
 
+  /** `noted("read")` with `over` in place of its own fields, as a program that copies yian's brand may make it. */
+  const forged = (over: object) => Object.create(FunctionTool.prototype, Object.getOwnPropertyDescriptors({ ...noted("read"), ...over })) as FunctionTool;
+  const cycle: Record<string, unknown> = { type: "object" };
+  cycle["properties"] = cycle;
+  const FORGED: [what: string, over: object, message: string][] = [
+    ["an empty name", { name: "" }, 'toolGroups["notes"][1] name must be a non-empty string'],
+    ["no description", { description: undefined }, 'toolGroups["notes"][1] description must be a string'],
+    ["half an emoji in its schema", { parametersJsonSchema: { type: "object", description: "\ud83d" } }, "text holding a lone surrogate is not a yian value"],
+    ["a schema that holds itself", { parametersJsonSchema: cycle }, "value contains itself"],
+    ["`background: true`", { background: true }, 'toolGroups["notes"][1] background label must be a string or null'],
+  ];
+  test.each(FORGED)("a forged tool with %s is refused before the log exists, as in a static array, and before a resume appends", async (_what, over, message) => {
+    const options = (tools: Record<string, ToolEntry>) => ({ log: freshLog(), tools, models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+    const refusal = async (grant: string, tools: Record<string, ToolEntry>) => {
+      const given = options(tools);
+      const error = (await rejected(runFlow(await loadFlow(worker(grant)), {}, given))) as Error;
+      expect(existsSync(given.log)).toBe(false);
+      return error;
+    };
+    const fixed = await refusal("notes", { notes: [forged(over)] });
+    const error = await refusal("mcp", notes(noted("write"), forged(over)));
+    expect([error.constructor, error.message]).toEqual([fixed.constructor, message]);
+    expect(fixed.message.replace(/^RunStarted tools\['notes_\w*'\]/, 'toolGroups["notes"][1]')).toBe(message);
+
+    const { log, env, drive } = await chat(chatLoop({ tools: ["mcp"], background: false }), { tools: notes(noted("read")), models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+    await send(log, "m", userText("go"), { env });
+    const before = readRunLog(log).length;
+    expect(((await rejected(advance({ ...drive, tools: notes(noted("write"), forged(over)) }))) as Error).message).toBe(error.message);
+    expect(readRunLog(log).length).toBe(before);
+  });
+
   test("a key names one group, an array's or a server's, and a grant that names an array reaches it", async () => {
     const never = mcpServer({ command: "/never/started" });
     const tools = {
@@ -1165,6 +1196,9 @@ describe("a restart of an agent offered an array", () => {
     return log;
   }
 
+  /** What a model reads, after why a call's tool is gone, when the call may have started. */
+  const FIRST_RUN = ". How its first run ended is unknown; check before retrying.";
+
   test("a call a cut stopped is closed crashed unless its tool is resumable, whatever the next call passes", async () => {
     const gone = toolGroups({});
     const changed = { description: "Another." };
@@ -1173,8 +1207,8 @@ describe("a restart of an agent offered an array", () => {
       [{}, { mcp: gone }, TOOL_OUTCOME_UNKNOWN, 1],
       [{}, notes(noted("sync", changed)), TOOL_OUTCOME_UNKNOWN, 1],
       [{ resumable: true }, notes(noted("sync", { resumable: true })), "sync ran", 2],
-      [{ resumable: true }, { mcp: gone }, "tool group 'notes' isn't available now", 1],
-      [{ resumable: true }, notes(noted("sync", { resumable: true, ...changed })), "tool 'notes_sync' isn't available now: its group changed", 1],
+      [{ resumable: true }, { mcp: gone }, `tool group 'notes' isn't available now${FIRST_RUN}`, 1],
+      [{ resumable: true }, notes(noted("sync", { resumable: true, ...changed })), `tool 'notes_sync' isn't available now: its group changed${FIRST_RUN}`, 1],
     ] as const) {
       ran = [];
       const log = await cutInCall("sync", over);
@@ -1182,6 +1216,30 @@ describe("a restart of an agent offered an array", () => {
       expect([result.failure, resultsOf(log), ran.length, new Set(ran).size]).toEqual([null, { c1: output }, runs, 1]);
       await expectRequestsRebuild(log);
     }
+  });
+
+  test.each([
+    ["beside a held call", "c1", "waiting"],
+    ["released by the host", "c2", "succeeded"],
+  ])("a resumable call that a cut stopped, %s, reads that how it ended is unknown once its tool changed", async (_what, held, status) => {
+    const log = freshLog();
+    let cut = false;
+    const over = { resumable: true, isConcurrencySafe: () => true };
+    const [ask, sync] = [noted("ask", over), noted("sync", { ...over, execute: () => ((cut = true), "never recorded") })];
+    const model = new ScriptedModel([callReply(["notes_ask", {}, "c1"], ["notes_sync", {}, "c2"]), textReply("done")], CONFIG);
+    const hook = ({ tool }: GatedCall) => (tool === (held === "c1" ? "notes_ask" : "notes_sync") ? pending() : undefined);
+    const options = { log, models: serving(model), beforeToolCall: hook };
+    const started = async () => runFlow(await loadFlow(worker("mcp")), {}, { ...options, tools: notes(ask, sync) });
+    if (held === "c1") await crashWhen(() => cut, started);
+    else {
+      expect((await started()).status).toBe("waiting");
+      await release(log, pendingCalls(log)[0]!.callId);
+      await crashWhen(() => cut, () => advance({ ...options, tools: notes(ask, sync) }));
+    }
+    expect(cut).toBe(true);
+    const result = await advance({ ...options, tools: notes(ask, noted("sync", { ...over, description: "Another." })) });
+    expect(result.status).toBe(status as never);
+    expect(resultsOf(log)["c2"]).toBe(`tool 'notes_sync' isn't available now: its group changed${FIRST_RUN}`);
   });
 
   test("ends from a cut after every record, its set emptied or one tool changed, and runs no call twice", async () => {
@@ -1217,7 +1275,11 @@ describe("a restart of an agent offered an array", () => {
           const gone = what === "emptied" || name === "sync";
           // A start the cut left without an offer is offered the groups of now.
           const now = offered ? (gone ? texts[what] : `${name} ran`) : what === "emptied" ? `Unavailable tool: notes_${name}` : `${name} ran`;
-          const wanted = answered[call] ?? (before.includes(call) && name === "read" ? TOOL_OUTCOME_UNKNOWN : now);
+          // The log doesn't say which calls a gone tool could run beside, so one after a call that a cut
+          // stopped may have started too.
+          const sibling = what === "emptied" && name === "sync" ? ["c1", "c3"][(index - 1) / 2]! : call;
+          const started = [call, sibling].some((each) => before.includes(each) && answered[each] === undefined);
+          const wanted = answered[call] ?? (!started ? now : name === "read" ? TOOL_OUTCOME_UNKNOWN : `${now}${FIRST_RUN}`);
           expect(resultsOf(log)[call], `${at}: ${call}`).toEqual(wanted);
           seen.add(wanted);
         }
@@ -1225,7 +1287,29 @@ describe("a restart of an agent offered an array", () => {
       }
     }
     expect(seen).toContain(TOOL_OUTCOME_UNKNOWN);
+    for (const text of Object.values(texts)) for (const end of ["", FIRST_RUN]) expect(seen).toContain(`${text}${end}`);
   }, 60_000);
+
+  test("a resumable call behind one a cut stopped reads that its tool is gone, and that it may have run only once a resume reached it", async () => {
+    const flow = await loadFlow(worker("mcp"));
+    let cut = false;
+    const stuck = (name: string) => noted(name, { resumable: true, execute: () => ((cut = true), ran.push(name), "never recorded") });
+    const pair = callReply(["notes_read", {}, "c1"], ["notes_sync", {}, "c2"]);
+    const [read, sync] = [noted("read", { resumable: true }), noted("sync", { resumable: true })];
+    const other = noted("sync", { resumable: true, description: "Another." });
+    const gone = "tool 'notes_sync' isn't available now: its group changed";
+    for (const resumed of [false, true]) {
+      [cut, ran] = [false, []];
+      const log = freshLog();
+      await crashWhen(() => cut, () => runFlow(flow, {}, { log, tools: notes(stuck("read"), sync), models: serving(new ScriptedModel([pair], CONFIG)) }));
+      cut = false;
+      // This resume records `c1`, starts `c2` and is cut.
+      if (resumed) await crashWhen(() => cut, () => advance({ log, tools: notes(read, stuck("sync")), models: serving(new ScriptedModel([], CONFIG)) }));
+      const result = await advance({ log, tools: notes(read, other), models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
+      expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "read ran", c2: resumed ? `${gone}${FIRST_RUN}` : gone }]);
+      expect(ran.includes("sync")).toBe(resumed);
+    }
+  });
 
   test("a call the host holds open stays pending through an advance without its array, and complete answers it", async () => {
     const log = freshLog();

@@ -271,9 +271,10 @@ export class ToolGroups {
       if (isMcpServer(member)) return [key, member];
       if (Array.isArray(member)) {
         const tools = [...new Set(groupTools(where, member, "member"))];
-        // An agent's start records these tools, and the log can't hold half a character.
-        const texts = ({ name, description, background }: FunctionTool) => [name, description, background?.label ?? ""];
-        const broken = tools.find((tool) => !texts(tool).every((text) => text.isWellFormed()));
+        // An agent's start records these tools, and the log can't hold half a character. A run refuses a
+        // text that isn't one, as a tool that only carries yian's brand may have.
+        const texts = ({ name, description, background }: FunctionTool): unknown[] => [name, description, background?.label];
+        const broken = tools.find((tool) => texts(tool).some((text) => typeof text === "string" && !text.isWellFormed()));
         if (broken === undefined) return [key, Object.freeze(tools)];
         throw new YianTypeError(`${where}: tool ${reprText(broken.name)} has an unpaired surrogate in its name, description or label`);
       }

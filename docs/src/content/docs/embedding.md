@@ -1522,7 +1522,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | Who needs it | What happens |
 |---|---|
 | An agent that starts | It gets none of the server's tools, and a line of its system prompt says the server isn't available now. Its `tools_offered` step lists the server in `left_out`, with the `reason` `not_passed` |
-| An agent already running | It keeps the tools it was offered, so its requests don't change. A call to one reads `MCP server 'github' isn't available now` |
+| An agent already running | Its requests still show the tools it was offered. A call to one reads `MCP server 'github' isn't available now` |
 | A TOOL node that calls it | It fails with `tool group 'github' isn't available now`, and `retries:` doesn't call it again |
 
 - A server the run opens on first use may move between the top level and a tool set, or from one set
@@ -1535,7 +1535,8 @@ leave out a server the run opens on first use, such as one a person turned off, 
 - An array in a tool set may be left out the same way; a text about one says `tool group 'notes'`.
   It may also hold other tools. A running agent runs a tool as this call passes it while its
   description, parameters, `resumable` and `background` are those the agent was offered. A call to
-  one that changed or is gone reads `tool 'notes_read' isn't available now: its group changed`.
+  one that changed or is gone reads `tool 'notes_read' isn't available now: its group changed`. The
+  agent's requests show that tool as it was offered, but with its schema's keys in sorted order.
 - In each case the call is refused before its arguments are checked and before `beforeToolCall`
   is asked, and no server starts for it. A call you hold open with `pending()` isn't refused: it
   waits for your `complete`.
@@ -1544,7 +1545,8 @@ leave out a server the run opens on first use, such as one a person turned off, 
   to resume it.
 - An agent that starts with a tool set is offered the members the set holds now. It reads no line
   about one that left the set. An agent already running isn't offered one added since.
-- A call that a crash cut off may have run. The model reads that its outcome is unknown. A TOOL
+- A call that a crash cut off may have run. The model reads that its outcome is unknown, also after
+  the refusal of a `resumable` call whose tool changed or is gone. A TOOL
   node's failure says the same when the server no longer takes the call, with why. When the server
   doesn't start again, the failure lists the cut attempt as `unfinished`.
 - Pass a server an agent grants unopened each time, or in a tool set. An `advance` that has work to

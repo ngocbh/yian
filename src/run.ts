@@ -83,6 +83,7 @@ import { memoryGrantTools, memoryTypeTools } from "./compose/helpers/memory.ts";
 import { loadFlowSource } from "./compose/loader.ts";
 import { childSignature } from "./compose/nodes/resolver.ts";
 import {
+  BUILTIN,
   checkRecorded,
   current,
   type Defaults,
@@ -207,6 +208,7 @@ import {
   RunStartedRecord,
   validatedBy,
   validatedRunId,
+  validatedTool,
 } from "./runtime/log.ts";
 import { backgroundOf, emptyRunScan, foldRunScan, scanStatus, unfinishedStatus } from "./runtime/run_index.ts";
 import {
@@ -244,7 +246,7 @@ import {
 } from "./runtime/state.ts";
 import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
-import { isMcpServer, listingId, type McpServer, type MemberGroup, NO_LISTINGS, RunServers } from "./tools/mcp.ts";
+import { isMcpServer, listingDigest, listingId, type McpServer, type MemberGroup, NO_LISTINGS, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
 import { type BeforeToolCall, checkGateText, GATE_FAILED_TEXT, gatedCall, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
 import { type FunctionTool, type RecordedTool, recordedTool } from "./tools/function_tools.ts";
@@ -5934,6 +5936,18 @@ interface SplitTools {
 }
 
 /**
+ * Refuse an array `key` of a tool set that an agent's start couldn't record. `toolGroups` knows a
+ * tool by its brand, which one that another program made may carry with fields yian never checked.
+ *
+ * @throws TypeError or RangeError naming the tool's place and the field, as a run's other tools are
+ *   refused when it starts; TypeCheckError for parameters that aren't JSON.
+ */
+function checkRecordable(key: string, tools: readonly FunctionTool[]): void {
+  // Any settings do: they only fill in a background tool's unset numbers.
+  listingDigest(tools.map((tool, index) => validatedTool(recordedTool(tool, BUILTIN), `toolGroups[${JSON.stringify(key)}][${index}]`)));
+}
+
+/**
  * Split the run's tools into the entries that need no opening and the unopened servers, which
  * the run opens on first use, and list the groups its tool sets hold.
  *
@@ -5947,7 +5961,7 @@ interface SplitTools {
  *   order; and each tool set's groups, with whether each is its key's holder: no top-level entry
  *   and no earlier set's member has its key. One server may sit under several keys.
  * @throws RangeError when a server is open because another run in progress opened it; or what
- *   `toolGroups` throws for a set's members.
+ *   `toolGroups` throws for a set's members, or `checkRecordable` for its arrays.
  */
 function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): SplitTools {
   if (!isRecord(tools)) return { others: tools, servers: [], members: [] };
@@ -5962,7 +5976,8 @@ function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): Spl
       others[key] = entry;
       // Another copy of yian's set is known by its brand, with members this one hasn't checked.
       for (const [member, group] of Object.entries(toolGroups(entry.members).members)) {
-        if (isMcpServer(group) && group.openedByRun) throw otherRunError(member, key);
+        if (!isMcpServer(group)) checkRecordable(member, group);
+        else if (group.openedByRun) throw otherRunError(member, key);
         members.push({ key: member, place: key, group, holder: !held.has(member), hostOpened: isMcpServer(group) && group.isOpen });
         held.add(member);
       }

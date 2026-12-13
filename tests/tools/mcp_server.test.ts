@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { Client } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import { BUILTIN, current, install } from "../../src/defaults.ts";
 
@@ -16,6 +16,7 @@ import {
   isPermanentToolError,
   isReportedToolError,
   isTransientToolError,
+  modelText,
   TOOL_ERROR,
   toolErrorKinds,
   type ToolErrorKind,
@@ -842,6 +843,54 @@ describe("StdioTransport", () => {
     SLOW,
   );
 
+  test.each([
+    ["until its stderr ended", "read -r _; sleep 0.05; echo oops >&2; exit 4", 1],
+    ["half a second at most while it runs on", "echo oops >&2; exec sleep 30", 450],
+  ])(
+    "a server that a write failed to reach is waited for, %s",
+    async (_, script, least) => {
+      const t = shell(script);
+      await t.start();
+      await t.send({});
+      const stdin = (t as unknown as { child: { stdin: { write: unknown } } }).child.stdin;
+      stdin.write = (_line: string, written: (error: Error) => void) => {
+        written(new Error("write EPIPE"));
+        return true;
+      };
+      await expect(t.send({})).rejects.toThrow("write EPIPE");
+      const start = performance.now();
+      await t.stderrSettled();
+      expect(performance.now() - start).toBeGreaterThanOrEqual(least);
+      expect(performance.now() - start).toBeLessThan(1500);
+      expect(t.stderrTail()).toBe("\nserver stderr:\noops");
+    },
+    SLOW,
+  );
+
+  test(
+    "a server that closed its stdout is waited for too",
+    async () => {
+      const t = shell("exec >&-; sleep 0.05; echo oops >&2; exec sleep 30");
+      await t.start();
+      expect(await waitFor(() => (t as unknown as { ended: boolean }).ended, 3000)).toBe(true);
+      await t.stderrSettled();
+      expect(t.stderrTail()).toBe("\nserver stderr:\noops");
+    },
+    SLOW,
+  );
+
+  test(
+    "a server that runs, with no write failed, isn't waited for",
+    async () => {
+      const t = shell("exec sleep 30");
+      await t.start();
+      const start = performance.now();
+      await t.stderrSettled();
+      expect(performance.now() - start).toBeLessThan(100);
+    },
+    SLOW,
+  );
+
   test(
     "a server that closes its stdout and keeps running closed its stdout, even once close kills it",
     async () => {
@@ -1229,6 +1278,42 @@ describe("McpServer open and close", () => {
       // The tail also proves stderr is piped: an inherited stderr would leave it empty.
       expect(error.message).toEndWith("\nserver stderr:\nboom");
       expect(error.cause).toBeInstanceOf(Error);
+    },
+    SLOW,
+  );
+
+  // Node fails the first write to a server that is gone, before its stderr is read.
+  test.each([
+    ["exits before it reads anything", "echo boom >&2; exit 1"],
+    ["does so, and leaves a process that keeps its stderr open", "set -m; sleep 5 & echo boom >&2; exit 1"],
+  ])(
+    "the stderr of a server that %s is in the connect error",
+    async (_, script) => {
+      const start = performance.now();
+      const error = await rejection(tracker.track(mcpServer({ command: "bash", args: ["-c", script], label: "gone" })).open());
+      expect(performance.now() - start).toBeLessThan(3000);
+      expect(error).toBeInstanceOf(McpConnectError);
+      expect(error.message).toStartWith("MCP server 'gone' didn't start: ");
+      expect(error.message).toEndWith("\nserver stderr:\nboom");
+      expect(modelText(error)).toBe("MCP server 'gone' didn't start (McpConnectError)");
+    },
+    SLOW,
+  );
+
+  test(
+    "an open whose signal aborts while a gone server's stderr is waited for ends as aborted; its timeout no longer counts",
+    async () => {
+      const stop = new AbortController();
+      const waited = spyOn(StdioTransport.prototype, "stderrSettled");
+      const gone = () => tracker.track(mcpServer({ command: "bash", args: ["-c", "exit 1"], connectTimeout: 1, label: "gone" }));
+      try {
+        waited.mockImplementationOnce(async () => stop.abort(new Error("stopped by its host")));
+        expect((await rejection(gone().open({ signal: stop.signal }))).message).toBe("stopped by its host");
+        waited.mockImplementationOnce(() => new Promise((resolve) => void setTimeout(resolve, 1200)));
+        expect((await rejection(gone().open())).message).not.toContain("within 1 s");
+      } finally {
+        waited.mockRestore();
+      }
     },
     SLOW,
   );

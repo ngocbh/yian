@@ -1031,7 +1031,13 @@ export class McpServer {
       generation.owner = owner;
     } catch (error) {
       const transport = generation.transport;
-      const tail = transport instanceof StdioTransport ? transport.stderrTail() : "";
+      let tail = "";
+      if (transport instanceof StdioTransport) {
+        // The start failed by now: the wait for the server's last lines doesn't make it late.
+        clearTimeout(timer);
+        await transport.stderrSettled();
+        tail = transport.stderrTail();
+      }
       const late = `MCP server '${label}' didn't start within ${secondsText(connectTimeout)} s` + tail;
       if (timedOut) throw new McpConnectError(late);
       if (generation.closed) throw new McpConnectError(`MCP server '${label}' was closed while starting`);
@@ -2439,6 +2445,9 @@ const WATCH_SCRIPT = [
   'kill -KILL -"$g" 2>/dev/null',
 ].join("; ");
 
+/** How long yian waits for a stdio server that ended to have its exit and the last of its stderr read. */
+const SETTLE_MS = 500;
+
 /** Whether this process warned that a stdio server runs without its watcher. */
 let watchWarned = false;
 
@@ -2501,6 +2510,8 @@ export class StdioTransport {
   private stderrCut = false;
   private stdoutEnded = false;
   private stderrEnded = false;
+  /** Whether a write to the server's stdin failed, which may come before its exit is seen. */
+  private writeFailed = false;
   private exited = false;
   /** The server's exit code, or the signal that killed it, once it exited before `close()`. */
   private exitCode: number | null = null;
@@ -2554,6 +2565,14 @@ export class StdioTransport {
     if (lines[lines.length - 1] === "") lines.pop();
     if (lines.length === 0) return "";
     return "\nserver stderr:\n" + lines.slice(-STDERR_LINES).join("\n");
+  }
+
+  /**
+   * Wait for `stderrTail()` to hold the last lines of a server that is gone, as its exit, its closed stdout or
+   * a failed write shows: `SETTLE_MS` at most, as when it only closed its stdin. One that runs isn't waited for.
+   */
+  async stderrSettled(): Promise<void> {
+    if (this.ended || this.writeFailed) await within(this.settled, SETTLE_MS);
   }
 
   /** Start the server; reject with the spawn error when it can't start. */
@@ -2689,7 +2708,9 @@ export class StdioTransport {
     }
     return new Promise((resolve, reject) => {
       const flushed = stdin.write(line, (error) => {
-        if (error) reject(error);
+        if (!error) return;
+        this.writeFailed = true;
+        reject(error);
       });
       if (flushed) resolve();
       else this.drain(stdin).then(resolve, reject);
@@ -2754,7 +2775,7 @@ export class StdioTransport {
     this.unwatch();
     await within(exit, 1000);
     // Let `onclose` fire with the stderr tail settled.
-    await within(this.settled, 500);
+    await within(this.settled, SETTLE_MS);
     this.fireClose();
     child.stdout?.destroy();
     child.stderr?.destroy();

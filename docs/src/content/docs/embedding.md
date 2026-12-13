@@ -952,7 +952,7 @@ import { ChildFlows, childFlows } from "@ngocbh/yian/run";
 const driver = new ChildFlows({
   codeRoot, logDir, env, scheduler, llmConfig: {}, skillsFor: () => null,
   connections,                               // the ones the owner's run got
-  preflight: () => {},                       // throws to refuse a start
+  preflight: (flow, llmConfig, inputs, signal) => {},   // throws to refuse a start
   memories: { bind: () => ({}), drift: (d) => `${d.input} changed`, scrub: (error) => error },
 });
 const owner = driver.owner({ runId, log, inbox: "news", group: "flows", label: "assistant", people: ["Ada"] });

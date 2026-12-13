@@ -168,11 +168,12 @@ export class ChatRuns extends ChildFlows {
     super({
       ...options,
       codeRoot: root,
-      preflight: (flow, llmConfig, inputs) =>
+      preflight: (flow, llmConfig, inputs, signal) =>
         ensureProviderKeys(flow, llmConfig, inputs, {
           env: new CommandEnv(env),
           connections: store,
           terminal: null,
+          signal: signal ?? undefined,
         }),
       memories: {
         bind: (flow, project, note) => {

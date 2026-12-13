@@ -344,12 +344,14 @@ export interface ChildFlowsSettings {
   memories: MemoryHooks;
   /**
    * Check that `flow` can start with `llmConfig` and `inputs` before anything is written: that
-   * the provider keys its agents need are there, say. What it throws, `start` throws.
+   * the provider keys its agents need are there, say. What it throws, `start` throws. `signal` is
+   * the start's (`ChildStartOptions.signal`), which should end a wait: later starts wait for it too.
    */
   preflight: (
     flow: ComposedFlow,
     llmConfig: Readonly<Record<string, string>>,
     inputs: Readonly<Record<string, unknown>>,
+    signal: AbortSignal | null,
   ) => Promise<void> | void;
   /** The skills a child's flow grants, as `yian run` reads them, or `null` for none. */
   skillsFor: (flow: ComposedFlow) => ReadonlyMap<string, Skill> | null;
@@ -1415,7 +1417,7 @@ export class ChildFlows {
     try {
       const { logDir, skillsFor, memories } = this.#options;
       try {
-        await this.#options.preflight(flow, this.#llmConfig, inputs);
+        await this.#options.preflight(flow, this.#llmConfig, inputs, signal);
       } catch (error) {
         throw memories.scrub(error, {});
       }

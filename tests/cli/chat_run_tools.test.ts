@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { type ChildFlowOwner, type ChildFlows, type ChildStatus, childEvent } from "../../src/child_flows.ts";
 import { AUTHOR_TOOLS } from "../../src/cli/authoring.ts";
@@ -37,6 +37,7 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionStore } from "../../src/llm_clients/index.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
+import { lockFile } from "../../src/platform.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { ToolContext } from "../../src/tools/context.ts";
 import { toolText } from "../../src/nodes/agent/results.ts";
@@ -48,6 +49,7 @@ import { besideDecoys } from "../helpers/decoy_store.ts";
 import { callReply, NO_ENV, responsesText, serving, textReply, withFetch } from "../helpers/run_state_fixtures.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
+import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
 
 let tmp: string;
 let root: string;
@@ -1487,6 +1489,54 @@ describe("ChatRuns", () => {
         ),
       );
       expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer own-key", "Bearer own-key"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a stop ends a start whose key check waits on another process's refresh, and nothing is written",
+    async () => {
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      const id = await seedLogin(connections.path, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+      // As another process holds it while its refresh request is out.
+      const holder = lockFile(`${connections.path}.${id}.lock`, { private: true });
+      const stop = new AbortController();
+      try {
+        const start = rejection(chat(childRuns({ connections })).start(await flow(AGENT), {}, { signal: stop.signal }));
+        // Long enough for the check to find the lock held and wait for its next try.
+        await new Promise((done) => setTimeout(done, 300));
+        const stopped = performance.now();
+        stop.abort(new Error("turn stopped"));
+        expect((await start).message).toBe("turn stopped");
+        // The wait for the lock would last 30 s.
+        expect(performance.now() - stopped).toBeLessThan(5_000);
+      } finally {
+        holder.release();
+      }
+      expect(existsSync(join(root, "runs"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a stop ends a start once the refresh its key check sent is saved",
+    async () => {
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      await seedLogin(connections.path, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+      const server = slowRefresh();
+      const stop = new AbortController();
+      const fetch = spyOn(globalThis, "fetch").mockImplementation(server.fetch as typeof globalThis.fetch);
+      try {
+        const start = rejection(chat(childRuns({ connections })).start(await flow(AGENT), {}, { signal: stop.signal }));
+        await server.asked;
+        stop.abort(new Error("turn stopped"));
+        server.answer();
+        expect((await start).message).toBe("turn stopped");
+      } finally {
+        fetch.mockRestore();
+      }
+      expect(readFileSync(connections.path, "utf8")).toContain('"rt-new"');
+      expect(existsSync(join(root, "runs"))).toBe(false);
     },
     TIMEOUT,
   );

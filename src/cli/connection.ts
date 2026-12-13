@@ -1320,8 +1320,11 @@ async function guarded(
   }
 }
 
-/** Delete the whole file of `store`, a version 1 or damaged one too, and say so: `what` names its contents. */
-async function removeAll(store: ConnectionStore, what: string, json: boolean, io: CliIo): Promise<void> {
+/**
+ * Delete the whole file of `store`, a version 1 or damaged one too. Returns what was there
+ * (`ConnectionStore.delete`) and the line that says so, where `what` names the file's contents.
+ */
+async function removeAll(store: ConnectionStore, what: string): Promise<{ removed: string | null; said: string }> {
   let embedding: string | null = null;
   try {
     embedding = store.read().defaultEmbedding;
@@ -1329,10 +1332,11 @@ async function removeAll(store: ConnectionStore, what: string, json: boolean, io
     // A damaged file is deleted all the same: that is how it is fixed.
     if (!(error instanceof AuthError)) throw error;
   }
-  await store.delete();
+  const removed = await store.delete();
+  if (removed === null) return { removed, said: `There was no file ${store.path} to remove\n` };
+  if (removed === "link") return { removed, said: `Removed the link ${store.path}, not the file it names\n` };
   const also = embedding === null ? "" : `, and its default embedding model ${embedding}`;
-  if (json) await printJson({ ok: true }, io.stdout);
-  else await io.stdout.write(`${forTerminal(`Removed the saved ${what}${also}`, io.stdout)}\n`);
+  return { removed, said: `Removed the saved ${what} in ${store.path}${also}\n` };
 }
 
 /**
@@ -1405,7 +1409,10 @@ export async function auth(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}):
             "--remove without a provider deletes the whole --auth-file; it takes no --default or setup option",
           );
         }
-        return removeAll(store, `logins in ${authFile}`, json, io);
+        const { said } = await removeAll(store, "logins");
+        if (json) return printJson({ ok: true }, io.stdout);
+        await io.stdout.write(forTerminal(said, io.stdout));
+        return;
       }
       if (options.default || options.remove || setup) {
         throw new AuthError("Name a provider: yian auth <provider> [options]");
@@ -1614,7 +1621,17 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
   if ((name === undefined) !== (o["all"] === true)) throw new UsageError("Give either NAME or --all");
   return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
     const store = commandStore(o, ctx);
-    if (name === undefined) return removeAll(store, `connections in ${store.path}`, json, io);
+    if (name === undefined) {
+      const { removed, said } = await removeAll(store, "connections");
+      if (json) return printJson({ ok: true, removed }, io.stdout);
+      // Runs read this file only where the environment says it is.
+      const left = removed === null || store.path !== new ConnectionStore(null, { env: io.env }).path;
+      const keys = left ? [] : [...envConnections(io.env).connections.values()].filter(({ method }) => method !== "none");
+      const names = keys.map((each) => each.name).join(", ");
+      const runs = names === "" ? "" : `Runs now use the keys in your environment: ${names}\n`;
+      await io.stdout.write(forTerminal(said + runs, io.stdout));
+      return;
+    }
     const { connection, ...was } = await store.remove(name);
     const { provider } = connection;
     if (json) {

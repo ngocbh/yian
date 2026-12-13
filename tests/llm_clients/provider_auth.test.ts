@@ -2417,12 +2417,17 @@ describe("a ConnectionStore's private-file rules", () => {
     fs.renameSync(file, other);
     fs.symlinkSync(other, file);
     fs.unlinkSync(`${file}.lock`);
-    await open(file).delete();
+    expect(await open(file).delete()).toBe("link");
     expect(fs.readdirSync(folder).sort()).toEqual(["auth.json.lock", "other.json"]);
+    // The lock file alone, then a file.
+    expect(await open(file).delete()).toBeNull();
+    fs.renameSync(other, file);
+    expect(await open(file).delete()).toBe("file");
     const empty = join(tmp, "empty");
     fs.mkdirSync(empty, { mode: 0o700 });
-    await open(join(empty, "auth.json")).delete();
+    expect(await open(join(empty, "auth.json")).delete()).toBeNull();
     expect(fs.readdirSync(empty)).toEqual([]);
+    expect(await open(join(tmp, "missing", "auth.json")).delete()).toBeNull();
   });
 
   test("an aborted signal stops a read, an edit and a delete before they touch storage", async () => {

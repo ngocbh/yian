@@ -726,7 +726,8 @@ key, so use a long random key, not a password you chose.
 After `yian connection remove NAME`, no other saved connection becomes a default in its place. Runs
 on its provider then use the provider's key in your environment, if one is set, and `remove` says so.
 `yian connection remove --all` deletes the whole file, its default embedding model included, and
-works on a file yian can't read. Both take `--auth-file` and `--json`.
+works on a file yian can't read. If the path is a symbolic link, only the link goes. Both take
+`--auth-file` and `--json`.
 
 ## yian auth
 

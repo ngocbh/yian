@@ -643,12 +643,12 @@ class PrivateFile {
    * left, an older yian's included, and the folders of sign-ins.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
-   * is removed, never followed.
+   * is removed, never followed; returns which was there, `null` for nothing.
    */
-  async delete(): Promise<void> {
+  async delete(): Promise<"file" | "link" | null> {
     this.signal?.throwIfAborted();
     const directory = this.openDirectory();
-    if (directory === null) return;
+    if (directory === null) return null;
     try {
       const exists = (path: string) => {
         try {
@@ -664,22 +664,25 @@ class PrivateFile {
       if (!exists(this.path) && !exists(`${this.path}.lock`)) {
         // Missing files in a swapped-in directory say nothing about the checked one.
         this.checkSameDirectory(directory);
-        return;
+        return null;
       }
       // Unlinking the lock file would let a waiter and a newcomer lock different files, so only
       // the store goes.
-      await this.locked(() => {
+      return await this.locked(() => {
         this.sweep(directory, true);
         // The unlink goes by path, not through the checked directory's descriptor, so check the
         // path still names that directory, as `write` does.
         this.checkSameDirectory(directory);
+        let link: boolean;
         try {
+          link = fs.lstatSync(this.path).isSymbolicLink();
           fs.unlinkSync(this.path);
         } catch (error) {
-          if (isMissing(error)) return;
+          if (isMissing(error)) return null;
           throw accessError();
         }
         access(() => fs.fsyncSync(directory.fd));
+        return link ? "link" : "file";
       });
     } finally {
       closeFd(directory.fd);
@@ -1241,9 +1244,10 @@ export class ConnectionStore {
    * Every lock file stays, so a waiter and a newcomer never lock different files. Creates nothing
    * when there is no store.
    *
+   * @returns What was at the path: the file, a symbolic link, whose file stays, or `null` for nothing.
    * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
    */
-  delete(): Promise<void> {
+  delete(): Promise<"file" | "link" | null> {
     return this.#file.delete();
   }
 

@@ -4100,7 +4100,39 @@ describe("connection remove", () => {
     if (contents !== null) writeFileSync(path, contents);
     expect(await call("remove", "--all")).toEqual({ code: 0, out: `Removed the saved connections in ${path}\n`, err: "" });
     expect(existsSync(path)).toBe(false);
-    expect(JSON.parse((await call("remove", "--all", "--json")).out)).toEqual({ format: "yian.cli.v1", ok: true });
+  });
+
+  test("--all says when there was no file, and when only a link went", async () => {
+    const { path, store, call } = await threeConnections();
+    const removed = async () => JSON.parse((await call("remove", "--all", "--json")).out);
+    const format = "yian.cli.v1";
+    expect(await removed()).toEqual({ format, ok: true, removed: "file" });
+    expect(await call("remove", "--all")).toEqual({ code: 0, out: `There was no file ${path} to remove\n`, err: "" });
+    expect(await removed()).toEqual({ format, ok: true, removed: null });
+
+    const other = join(tmp, "auth", "other.json");
+    await store.add("work", { provider: "openai", credentials: new ApiKeyCredentials("private-a"), model: "gpt-a" });
+    fs.renameSync(path, other);
+    const before = readFileSync(other);
+    for (const json of [false, true]) {
+      fs.symlinkSync(other, path);
+      if (json) expect(await removed()).toEqual({ format, ok: true, removed: "link" });
+      else expect((await call("remove", "--all")).out).toBe(`Removed the link ${path}, not the file it names\n`);
+      expect(existsSync(path)).toBe(false);
+      expect(readFileSync(other)).toEqual(before);
+    }
+  });
+
+  test("--all removes the file --auth-file names, and says that runs go to the environment's keys", async () => {
+    const { path, call } = await threeConnections({ XAI_API_KEY: "private-x", GOOGLE_API_KEY: "private-g" });
+    const other = join(tmp, "auth", "other.json");
+    fs.copyFileSync(path, other);
+    const before = readFileSync(path);
+    expect((await call("remove", "--all", "--auth-file", other)).out).toBe(`Removed the saved connections in ${other}\n`);
+    expect([existsSync(other), readFileSync(path)]).toEqual([false, before]);
+    expect((await call("remove", "--all")).out).toBe(
+      `Removed the saved connections in ${path}\nRuns now use the keys in your environment: env:GOOGLE_API_KEY, env:XAI_API_KEY\n`,
+    );
   });
 
   test("takes either a NAME or --all", async () => {

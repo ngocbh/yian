@@ -453,11 +453,16 @@ The file uses the `mcpServers` format other MCP clients use:
   all with `tools: [mcp]`, or name one: a grant of `github` or `{github: [search]}`, or a TOOL
   node's `call: {github: search}`. With no server configured, `mcp` grants nothing.
 - A bare tool name, as `call: search`, never reaches a server's tool: name the server.
-- `mcp` is taken in `yian run`. A flow that grants its own def, alias or library named `mcp` is
-  refused, and so is every run while a registered tool has that name.
+- `yian chat`'s assistant gets every server enabled in `~/.yian/mcp.json`, and passes them to the
+  flows it starts as `mcp`. `yian chat` has no approval for each tool call: the assistant's MCP
+  calls run without one. To narrow what a server offers, give its entry a `"tools"` list,
+  `{"allow": [...]}` or `{"deny": [...]}`; `"disabled": true` keeps it from every run.
+- `mcp` is taken in `yian run` and `yian chat`. A flow that grants its own def, alias or library
+  named `mcp` is refused, and so is every run while a registered tool has that name.
 - A server starts on first use: when an agent that grants it starts, or when a TOOL node calls it.
-  A server nothing reaches never starts, and every one stops when the run ends. The run lists each
-  server's tools once, records them in its log and keeps that list.
+  A server nothing reaches never starts, and every one stops when the run ends or waits, as a chat
+  does after each turn. The run lists each server's tools once, records them in its log and keeps
+  that list.
 - The config files are read only when the flow names a tool yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
   tools, and its system prompt says the server didn't start. A call to it is a failed call, which

@@ -1715,7 +1715,7 @@ export class ChildFlows {
    * none without it, as the host's own sends are recorded as no one's. Returns its status, as
    * `answer` does, with the sends taken back and the interrupt's result (`landed` says whether it
    * happened). When the take-back landed but the interrupt then fails, the fault is the status's
-   * note, so what came back is still returned.
+   * note, as a model may read it, so what came back is still returned.
    *
    * @throws {RangeError} When no child has the id.
    * @throws What a delivery fault throws, as `answer` says, when nothing was taken back.
@@ -1742,8 +1742,8 @@ export class ChildFlows {
       if (taken.length === 0) throw error;
       // The take-back may have reopened a take.
       this.nudge(id);
-      const note = (error as Error | null)?.message ?? String(error);
-      return { ...none, taken, status: { ...child.status, note } };
+      if (ownModelText(error) !== null) warn(`run ${id} not interrupted: ${(error as Error).message}`);
+      return { ...none, taken, status: { ...child.status, note: modelText(error) } };
     }
     if (cut === null) {
       if (taken.length > 0) this.nudge(id);
@@ -3423,8 +3423,8 @@ export function childFlows<T extends ChildFlowTarget>(
           inputs = await checkStartInputs(owner, flow, args["inputs"]);
         } catch (error) {
           // A check that can't be made, under a bad `YIAN_*` value say, fails the start as the run would.
-          if (error instanceof ReportedToolError || !(error instanceof Error)) throw error;
-          return `not started: ${error.message}`;
+          if (error instanceof ReportedToolError) throw error;
+          return notStarted(error, `flow ${listedName(flow, name)}`);
         }
         const refused = await hooks.approve(target, inputs, ctx.signal);
         if (refused !== null) return `not started: ${refused}`;

@@ -2882,6 +2882,20 @@ describe("interrupt", () => {
       const bare = withAppendHook(full, () => call(tools, "interrupt", args, `${CHAT}/reply/4/0`));
       await expect(bare).rejects.toThrow("disk full");
       expect(pendingCalls(holding.log)).toHaveLength(1);
+      // What only the host may read of a fault is warned, not told to the model.
+      const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+      const down = (_: unknown, record: unknown) => {
+        if (record instanceof InterruptedRecord) throw store;
+      };
+      await call(tools, "message", { run: "r1", inbox: "m", text: "again" }, `${CHAT}/reply/5/0`);
+      const warnings: string[] = [];
+      const kept = await withWarnings(
+        (text) => void warnings.push(text),
+        () => withAppendHook(down, () => call(tools, "interrupt", args, `${CHAT}/reply/6/0`)),
+      );
+      expect(kept).toMatchObject({ note: expect.stringContaining("only the host can fix that"), taken_back: ["again"] });
+      expect(JSON.stringify(kept)).not.toContain("/secret");
+      expect(warnings).toEqual([`run r1 not interrupted: ${store.message}`]);
       expect((await call(tools, "interrupt", args, `${CHAT}/reply/5/0`))["interrupted"]).toBe(
         "interrupted (took back 0 messages; closed 1 question)",
       );
@@ -3871,6 +3885,19 @@ output: \${c.output}
       'not started: YIAN_MAX_VALUE_NESTING="abc" is not an integer; use an integer from 1 to 100, or unset it',
     );
     expect(asked).toEqual(["resolve greet"]);
+    // What only the host may read of the fault is warned, not told to the model.
+    const store = new StorageError("Credential storage at /secret/auth.json is malformed");
+    const unread = (name: string) => {
+      if (name === "YIAN_MAX_VALUE_NESTING") throw store;
+      return NO_ENV(name);
+    };
+    const warnings: string[] = [];
+    const told = await withWarnings(
+      (text) => void warnings.push(text),
+      () => call(childFlows(chat(childRuns({ env: unread })), { start }), "start", { flow: "greet", inputs: { who: "a" } }),
+    );
+    expect<unknown>(told).toBe("not started: The host's saved connections can't be read; only the host can fix that");
+    expect(warnings).toEqual([`flow greet.yaml not started: ${store.message}`]);
   });
 
   test("a value nested past the limit is bad inputs, however deep", async () => {

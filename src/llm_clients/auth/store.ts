@@ -1049,10 +1049,10 @@ export class ConnectionStore {
    *
    * A signal of either store ends the wait.
    *
-   * @throws AuthError `other` has no connection `name`, or as `add` throws.
-   * @throws ConnectionFault The connection was removed or replaced during the wait.
+   * @throws AuthError `other` has no connection `name`, it was removed or replaced there during the
+   *   wait, or as `add` throws.
    * @throws {TypeError} `other` isn't a `ConnectionStore`.
-   * @throws {RangeError} `other` is this store.
+   * @throws {RangeError} `other` is this store, whatever links lead to its folder.
    */
   async addFrom(
     other: ConnectionStore,
@@ -1060,7 +1060,7 @@ export class ConnectionStore {
     options: { as?: string; makeDefault?: boolean } = {},
   ): Promise<{ connection: SavedConnection; keptId: boolean; keyChanged: boolean }> {
     if (!(other instanceof ConnectionStore)) throw new YianTypeError("addFrom takes the ConnectionStore to copy from");
-    if (other.path === this.path) {
+    if (sameStoreFile(other.path, this.path)) {
       throw new YianRangeError("addFrom copies a connection of another store; `rename` gives this one's another name");
     }
     const { as = name, makeDefault } = options;
@@ -1072,10 +1072,16 @@ export class ConnectionStore {
     signal.throwIfAborted();
     const read = () => source.snapshot(other.#parse) ?? emptyStore();
     const [{ id }] = found(read(), name);
-    const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(
-      () => pinned(read(), id, name),
-      { path: `${other.path}.${id}.lock`, signal },
-    );
+    const copied = () => {
+      const { entries } = read();
+      for (const entry of entries.values()) if (entry[0].id === id) return entry;
+      throw new AuthError(
+        `Connection '${name}' was ${entries.has(name) ? "replaced" : "removed"} in the other store while it was ` +
+          "being copied, so nothing was saved here; sign in again",
+      );
+    };
+    const lock = { path: `${other.path}.${id}.lock`, signal };
+    const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(copied, lock);
     return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault });
   }
 

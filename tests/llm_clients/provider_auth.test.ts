@@ -1898,19 +1898,39 @@ describe("ConnectionStore addFrom", () => {
     expect(fs.existsSync(real.path)).toBe(false);
   });
 
-  test("fails when the connection is replaced by another account's during the wait", async () => {
+  test.each([
+    ["removed", () => new ConnectionStore(unsaved.path).remove("me")],
+    [
+      "replaced",
+      () => new ConnectionStore(unsaved.path).add("me", subscribed("other", "other-refresh", "acct-2")),
+    ],
+  ])("fails when the connection is %s during the wait, and says nothing was saved", async (what, change) => {
     const { connection } = await unsaved.add("me", subscribed("old", "old-refresh"));
     const lock = lockFile(`${unsaved.path}.${connection.id}.lock`, { private: true });
     const added = rejected(real.addFrom(unsaved, "me"));
     try {
       await realScheduler.sleep(150);
-      await new ConnectionStore(unsaved.path).add("me", subscribed("other", "other-refresh", "acct-2"));
+      await change();
     } finally {
       lock.release();
     }
     const error = await added;
-    expect(error).toBeInstanceOf(ConnectionFault);
-    expect((error as ConnectionFault).code).toBe("provider.connection_changed");
+    expect([error.constructor, error.message]).toEqual([
+      AuthError,
+      `Connection 'me' was ${what} in the other store while it was being copied, so nothing was saved here; sign in again`,
+    ]);
+    expect(fs.existsSync(real.path)).toBe(false);
+  });
+
+  test("refuses a connection its provider can't use, as `add` does", async () => {
+    await unsaved.add("work", { provider: "openai", credentials: new ApiKeyCredentials("sk-work"), model: "gpt" });
+    // Only a hand edit makes one: Ollama takes no key.
+    const edited = JSON.parse(fs.readFileSync(unsaved.path, "utf8"));
+    edited.connections.work.provider = "ollama";
+    fs.writeFileSync(unsaved.path, JSON.stringify({ ...edited, provider_defaults: {} }), { mode: 0o600 });
+    expect((await rejected(real.addFrom(unsaved, "work"))).message).toBe(
+      "This connection can't be saved: its provider can't use this credential or endpoint",
+    );
     expect(fs.existsSync(real.path)).toBe(false);
   });
 
@@ -1929,11 +1949,17 @@ describe("ConnectionStore addFrom", () => {
     expect((await refusal(unsaved, "work", "env:work"))[0]).toBe("AuthError");
     expect((await refusal(unsaved, "env:work"))[0]).toBe("AuthError");
     const own = "addFrom copies a connection of another store; `rename` gives this one's another name";
-    expect((await refusal(new ConnectionStore(real.path), "work"))[1]).toBe(own);
+    await real.add("work", full());
+    // Through a link above its folder too: the folder itself is never one.
+    fs.symlinkSync(tmp, join(tmp, "link"));
+    for (const path of [real.path, join(tmp, "link", "real", "auth.json")]) {
+      expect(await refusal(new ConnectionStore(path), "work", "copy")).toEqual(["RangeError", own]);
+    }
+    expect(real.list().map(({ name }) => name)).toEqual(["work"]);
     for (const other of [unsaved.path, null, undefined, {}]) {
       expect((await refusal(other, "work"))[1]).toBe("addFrom takes the ConnectionStore to copy from");
     }
-    expect([fs.readdirSync(tmp), fs.readdirSync(dirname(unsaved.path))]).toEqual([["unsaved"], files]);
+    expect([real.list().length, fs.readdirSync(dirname(unsaved.path))]).toEqual([1, files]);
   });
 });
 

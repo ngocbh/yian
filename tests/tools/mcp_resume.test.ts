@@ -1515,6 +1515,18 @@ test(
   SLOW,
 );
 
+test("advance names the set it isn't passed, of two the run grants", async () => {
+  const log = join(dir, "run.jsonl");
+  const chat = await chatFlow("zed, mcp");
+  expect((await run(chat, {}, { log, tools: { mcp: toolGroups({}), zed: toolGroups({}) } })).status).toBe("waiting");
+  expect((readRunLog(log)[0]!.record as RunStartedRecord).perStart).toEqual({ sets: ["mcp", "zed"], groups: [] });
+  await send(log, "m", userText("go"), { env: hostEnv(dir) });
+  for (const [passed, missing] of [["mcp", "zed"], ["zed", "mcp"]] as const) {
+    const error = (await rejected(resume(chat, { log, tools: { [passed]: toolGroups({}) } }))) as Error;
+    expect(error.message).toStartWith(`resume refused: the run grants \`${missing}\`, a set of tool groups;`);
+  }
+});
+
 test(
   "a server added at advance takes the names under its key from a shorter key at the next start, though it doesn't start, and from no invocation in progress",
   async () => {

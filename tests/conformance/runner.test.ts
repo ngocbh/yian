@@ -1202,6 +1202,28 @@ describe("run", () => {
     await RUNNERS.resume!(case_, ctx);
   });
 
+  test("a resume passes the tool sets `resume.sets` names changed, and the others as they were", async () => {
+    // The cut comes before the agent starts, so the resume's start is offered the sets as they are then.
+    const stub = (result: string) => `{group: {read: {parameters: {type: object}, results: [${result}]}}}`;
+    const called = ["a", "b"].map((member) => `{type: tool_call, id: ${member}, name: ${member}_read, arguments: {}}`).join(", ");
+    const text =
+      "kind: resume\nflow: |\n  id: f\n  name: f\n  nodes:\n    n:\n      kind: agent\n" +
+      "      tools: [one, two]\n      output: !str\n      llm_config: {provider: openai, model: gpt-5.5}\n" +
+      "      prompt: Read.\n  output: ${n.output}\n" +
+      'env: {OPENAI_API_KEY: "<key:1>"}\nrun: {run_id: r1, num_workers: 0}\nhost:\n  tools:\n' +
+      `    one: {set: {a: ${stub("")}}}\n    two: {set: {b: ${stub("{return: two}")}}}\n` +
+      "  models:\n    n:\n      agent:\n" +
+      `        - reply: {format: yian.message.v1, role: assistant, parts: [${called}]}\n` +
+      "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: done}]}\n" +
+      `  crash_after_record: 5\nresume: {sets: {one: {a: ${stub("{return: one}")}}}}\n` +
+      "expect:\n  output: {status: succeeded, output: done}\n  tool_calls:\n" +
+      "    a_read: [{args: {}, attempt: 1, call_id: r1/n/4/0, node: n}]\n    b_read: [{args: {}, attempt: 1, call_id: r1/n/4/1, node: n}]\n";
+    const case_ = prepare(checkCase(readCase(text)));
+    const ctx = setUp(case_, join(tmpdir(), "none"));
+    made.push(ctx.dir);
+    await RUNNERS.resume!(case_, ctx);
+  });
+
   test("`host.human` answers a TOOL `ask` through the ask slot, recorded under `ask`", async () => {
     const calls =
       `{ask: [{args: {question: Ship?, answer_schema: ${SCHEMA}, node_id: n}, ${CALL}}]}`;

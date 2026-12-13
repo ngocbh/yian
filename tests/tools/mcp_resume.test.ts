@@ -898,6 +898,37 @@ test(
   SLOW,
 );
 
+test(
+  "a key the call no longer passes is named as the run last listed it: a server's, then an array's",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await chatFlow("notes");
+    const servers: McpServer[] = [];
+    const server = () => {
+      servers.push(mcpServer(namedOptions("echo")));
+      return servers.at(-1)!;
+    };
+    const inSet = (members: Parameters<typeof toolGroups>[0]) => ({ mcp: toolGroups(members) });
+    expect((await run(flow, {}, { log, tools: inSet({ notes: server() }) })).status).toBe("waiting");
+    const left: [tools: Readonly<Record<string, ToolEntry>>, note: string | null][] = [
+      [inSet({ notes: server() }), null],
+      [inSet({}), "MCP server 'notes'"],
+      [inSet({ notes: [staticTool("read")] }), null],
+      [inSet({}), "tool group 'notes'"],
+    ];
+    for (const [index, [tools, named]] of left.entries()) {
+      const model = new ScriptedModel([answer()]);
+      await say(log, flow, `turn ${index}`, { tools, models: serving(model) });
+      const note = named === null ? "" : `\n\nThe tools of ${named} aren't offered: it isn't available now.`;
+      expect(model.requests[0]!.messages[0]!.text()).toBe(`Be exact.${note}`);
+    }
+    expect(stepsOf(log, "tools_offered").map((offer) => (offer["left_out"] as JsonObject[]).map(({ source }) => source))).toEqual([[], ["mcp"], [], ["host"]]);
+    await expectRebuilt(log);
+    for (const each of servers) await expectClosed(each);
+  },
+  SLOW,
+);
+
 test("run start still refuses a name the call doesn't pass, an agent's or a TOOL node's", async () => {
   const log = join(dir, "run.jsonl");
   for (const [flow, message] of [

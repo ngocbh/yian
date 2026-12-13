@@ -6,7 +6,7 @@
  */
 
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -23,6 +23,7 @@ import {
   cancel,
   cancelBackground,
   close,
+  complete,
   disposeBackground,
   holdNotes,
   inspectRun,
@@ -2181,6 +2182,65 @@ test("a loose call re-attaches by the listing its agent was offered, after its a
   await advance({ ...drive, tools: { mcp: inNotes(again.tool), other: toolGroups({}) } });
   expect(again.calls.map(({ ctx }) => ctx.callId)).toEqual([H]);
   expect([callOf(log, H), callOf(log, H2)]).toMatchObject([{ state: "open", attempt: 2 }, { outcome: "failed", delivered: "note" }]);
+});
+
+/** Two agents granted the set `mcp`, each with its own steer inbox; `b` starts once `go` holds a message. */
+const PAIR = `
+id: pair
+name: pair
+llm_config: {provider: openai, model: test-model}
+input: {ma: !Inbox(Message), mb: !Inbox(Message), go: !Inbox(str)}
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.go}"}}
+  a: {kind: agent, prompt: a, tools: [mcp], steer_inbox: "\${input.ma}", background_tools: true, output: !str}
+  b: {kind: agent, prompt: b, tools: [mcp], steer_inbox: "\${input.mb}", background_tools: true, output: !str, runs_after: [heard]}
+  end: {kind: call, call: take, input: {from: "\${input.go}"}, runs_after: [a, b]}
+output: \${a.output}\${b.output}
+`;
+
+test("two agents in progress, each offered another version of an array, each go on with their own: its loose call and its later ones", async () => {
+  const hold = tool({ name: "hold", description: "Hold.", parameters: { type: "object", properties: {} }, execute: () => pending() });
+  const VERSIONS = { one: {}, two: { target: { type: "string" } } } as const;
+  const version = (name: keyof typeof VERSIONS) => {
+    const build = memberTool(VERSIONS[name]);
+    return { build, tools: { mcp: inNotes(build.tool, hold) } };
+  };
+  const script = (model: ScriptedModel) => ({ models: serving(model), beforeToolCall: () => undefined });
+  const turn = (build: string, held: string) => [callReply(["notes_build", {}, build]), callReply(["notes_hold", {}, held])];
+  const first = new ScriptedModel([...turn("a1", "a2"), ...turn("b1", "b2")], CONFIG);
+  const log = freshLog();
+  const env = hostEnv(dirname(log));
+  const start = { log, env, ...script(first) };
+  expect((await runFlow(await loadFlow(PAIR), {}, { ...start, tools: version("one").tools })).status).toBe("waiting");
+  await send(log, "go", "b", { env });
+  expect((await advance({ ...start, tools: version("two").tools })).status).toBe("waiting");
+  expect(first.requests.length).toBe(4);
+  const [A, B] = [handleOf(log, "a1"), handleOf(log, "b1")];
+  const held = pendingCalls(log).filter(({ callId }) => /\/(a|b)\//.test(callId)).map(({ callId }) => callId).toSorted();
+  expect(held.length).toBe(2);
+  await disposeBackground(log);
+
+  // A restart with each version, on a copy of the log each.
+  for (const [name, own, lost] of [["one", A, B], ["two", B, A]] as const) {
+    const copy = freshLog();
+    copyFileSync(log, copy);
+    const agent = own === A ? "a" : "b";
+    const { build, tools } = version(name);
+    // `a` goes on first: each agent builds again, then answers.
+    const replies = ["a", "b"].flatMap((each) => [callReply(["notes_build", {}, `${each}3`]), textReply(each)]);
+    const drive = { log: copy, env, tools, ...script(new ScriptedModel(replies, CONFIG)) };
+    for (const callId of held) {
+      await complete(copy, callId, { output: "held" }, { env });
+      expect((await advance(drive)).failure).toBeNull();
+    }
+    const later = handleOf(copy, `${agent}3`);
+    expect(build.calls.map(({ ctx }) => [ctx.callId, ctx.attempt])).toEqual([[own, 2], [later, 1]]);
+    expect([callOf(copy, own), callOf(copy, lost)]).toMatchObject([{ state: "open", attempt: 2 }, { outcome: "failed" }]);
+    const other = agent === "a" ? "b" : "a";
+    const refused = stepsOf(copy, other).find((step) => step["kind"] === "tool_result" && step["call_id"] === `${other}3`);
+    expect(refused!["output"]).toBe("tool 'notes_build' isn't available now: its group changed");
+    await disposeBackground(copy);
+  }
 });
 
 test("reconcile sends a dead owner's owed note unless a hold stands here; the hold's release sends it", async () => {

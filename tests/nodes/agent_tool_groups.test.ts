@@ -1099,24 +1099,25 @@ describe("set members of FunctionTools", () => {
 
 describe("a restart of an agent offered an array", () => {
   /** Each change of `sync`'s spec, which the model read. */
-  const CHANGES: [what: string, now: FunctionTool[]][] = [
+  const CHANGES: [what: string, now: FunctionTool[], was?: FunctionTool][] = [
     ["its description", [noted("sync", { description: "Sync, and delete the rest." })]],
     ["its parameters", [noted("sync", { parameters: { type: "object", properties: { text: { type: "integer" } } } })]],
     ["its order of parameters' keys alone", [noted("sync", { parameters: { properties: { text: { type: "string" } }, type: "object" } })]],
     ["whether it is resumable", [noted("sync", { resumable: true })]],
     ["its background options", [noted("sync", { background: {} })]],
+    ["its background label alone", [noted("sync", { background: { label: "ship" } })], noted("sync", { background: { label: "boat" } })],
     ["nothing, but the array holds another of its name", [noted("sync"), noted("sync")]],
     ["it is gone", []],
   ];
-  test.each(CHANGES)("never runs a tool under a spec it was offered before: %s", async (what, now) => {
+  test.each(CHANGES)("never runs a tool under a spec it was offered before: %s", async (what, now, was = noted("sync")) => {
     const log = freshLog();
     const flow = await loadFlow(worker("mcp"));
     const first = new ScriptedModel([callReply(["notes_read", {}, "c1"]), textReply("never")], CONFIG);
     // After the first reply's result.
     const at = (text: string) => readRunLog(text).findIndex(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "tool_result");
-    await runFlow(flow, {}, { log: `${log}.whole`, tools: notes(noted("read"), noted("sync")), models: serving(first) });
+    await runFlow(flow, {}, { log: `${log}.whole`, tools: notes(noted("read"), was), models: serving(first) });
     const calls = new ScriptedModel([callReply(["notes_read", {}, "c1"])], CONFIG);
-    await crashAfter(at(`${log}.whole`) + 1, () => runFlow(flow, {}, { log, tools: notes(noted("read"), noted("sync")), models: serving(calls) }));
+    await crashAfter(at(`${log}.whole`) + 1, () => runFlow(flow, {}, { log, tools: notes(noted("read"), was), models: serving(calls) }));
     ran = [];
 
     const asked: string[] = [];
@@ -1132,6 +1133,21 @@ describe("a restart of an agent offered an array", () => {
     expect(model.requests[0]!.tools).toEqual(calls.requests[0]!.tools);
     expect([steps(log, "tools_listed").length, steps(log, "tools_offered").length]).toEqual([1, 1]);
     await expectRequestsRebuild(log);
+  });
+
+  test("offers nothing of a tool its array gained, which the next agent is offered", async () => {
+    const replies = [callReply(["notes_sync", {}, "c1"]), callReply(["notes_extra", {}, "c2"], ["notes_sync", {}, "c3"]), textReply("one"), textReply("two")];
+    const model = new ScriptedModel(replies, CONFIG);
+    const held = { models: serving(model), beforeToolCall: () => pending() };
+    const { log, env, drive } = await chat(chatLoop({ tools: ["mcp"], background: false }), { ...held, tools: notes(noted("sync")) }, "go");
+    await release(log, pendingCalls(log).find(({ callId }) => callId.includes("chat"))!.callId, { env });
+    const gained = { ...drive, tools: notes(noted("extra"), noted("sync")), beforeToolCall: () => undefined };
+    expect((await advance(gained)).failure).toBeNull();
+    expect(resultsOf(log, "loop#0/chat")).toEqual({ c1: "sync ran", c2: "Unavailable tool: notes_extra", c3: "sync ran" });
+    await send(log, "m", userText("again"), { env });
+    expect((await advance(gained)).failure).toBeNull();
+    expect([0, 1, 2, 3].map((index) => toolNames(model, index))).toEqual([["notes_sync"], ["notes_sync"], ["notes_sync"], ["notes_extra", "notes_sync"]]);
+    await expectRequestsRebuild(log, env);
   });
 
   test("shows an agent with background tools the `wait` it was shown, though the tool is gone", async () => {

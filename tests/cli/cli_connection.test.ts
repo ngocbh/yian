@@ -4050,7 +4050,7 @@ describe("connection list", () => {
   test("an empty store says how to add one, and creates nothing", async () => {
     const path = join(tmp, "none", "auth.json");
     const { code, out } = await connection(["list", "--auth-file", path], fakeIo());
-    expect([code, out]).toEqual([0, `No connection is saved; add one with \`yian connection add NAME\`\nFrom the environment:\n${KEYLESS}`]);
+    expect([code, out]).toEqual([0, `No connection is saved; add one with \`yian connection add NAME --auth-file ${path}\`\nFrom the environment:\n${KEYLESS}`]);
     expect(existsSync(join(tmp, "none"))).toBe(false);
   });
 
@@ -4174,14 +4174,17 @@ describe("connection remove", () => {
   });
 
   test("--all removes the file --auth-file names, and says that runs go to the environment's keys", async () => {
-    const { path, call } = await threeConnections({ XAI_API_KEY: "private-x", GOOGLE_API_KEY: "private-g" });
+    // Azure's has no endpoint here, but a run whose llm_config names one uses it.
+    const keys = { XAI_API_KEY: "private-x", GOOGLE_API_KEY: "private-g", AZURE_OPENAI_API_KEY: "private-z" };
+    const { path, call } = await threeConnections(keys);
     const other = join(tmp, "auth", "other.json");
     fs.copyFileSync(path, other);
     const before = readFileSync(path);
     expect((await call("remove", "--all", "--auth-file", other)).out).toBe(`Removed the saved connections in ${other}\n`);
     expect([existsSync(other), readFileSync(path)]).toEqual([false, before]);
     expect((await call("remove", "--all")).out).toBe(
-      `Removed the saved connections in ${path}\nRuns now use the keys in your environment: env:GOOGLE_API_KEY, env:XAI_API_KEY\n`,
+      `Removed the saved connections in ${path}\nRuns now use the keys in your environment: ` +
+        "env:GOOGLE_API_KEY, env:AZURE_OPENAI_API_KEY, env:XAI_API_KEY\n",
     );
   });
 

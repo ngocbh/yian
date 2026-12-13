@@ -617,9 +617,9 @@ class PrivateFile {
   }
 
   /**
-   * Remove from `directory` the folders that sign-ins made (`makeLoginFolder`), with `age` only those at
-   * least that many milliseconds old. Only this user's folders go, never what a link of such a name points to, and
-   * one that can't go stays.
+   * Remove from `directory` the folders that sign-ins made (`makeLoginFolder`), with `age` only
+   * those at least that many milliseconds old. Only this user's folders go, never what a link of
+   * such a name points to, and one that can't go stays.
    */
   sweepLogins(directory: Directory, age?: number): void {
     this.checkSameDirectory(directory);

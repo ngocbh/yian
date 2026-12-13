@@ -29,6 +29,7 @@ import { Message, Request, TextPart } from "../llm/messages.ts";
 import {
   apiKeyEnvNames,
   AZURE_AD_TOKEN_ENV,
+  ENV_CONNECTION_VARIABLES,
   OPTIONAL_API_KEY_PROVIDERS,
   PROVIDER_API_KEY_ENV,
 } from "../llm_clients/api_key_env.ts";
@@ -131,6 +132,7 @@ const newOpenAIAuth: NonNullable<AuthDeps["openAIAuth"]> = (options) => new Open
 
 /** How a message names the commands that change the saved connection `name`, quoted. */
 interface Commands {
+  add(name: string): string;
   /** Make it the default, and its provider's. */
   setDefault(name: string): string;
   /** Make it its provider's default only. */
@@ -144,13 +146,14 @@ function connectionCommands(o: ParsedArgs["options"]): Commands {
   const at = authFile === undefined ? "" : ` --auth-file ${shellQuote(authFile)}`;
   const command = (words: string) => `\`yian connection ${words}${at}\``;
   return {
+    add: (name) => command(`add ${name}`),
     setDefault: (name) => command(`default ${name}`),
     setProviderDefault: (name) => command(`default ${name} --provider-only`),
     remove: (name) => command(`remove ${name}`),
   };
 }
 
-/** `yian auth`'s commands, which name no `--auth-file`; `yian connection` sets a provider's default. */
+/** `yian auth`'s commands, which name no `--auth-file`; `yian connection` has the rest. */
 function authCommands(o: ParsedArgs["options"]): Commands {
   return {
     ...connectionCommands(o),
@@ -160,7 +163,9 @@ function authCommands(o: ParsedArgs["options"]): Commands {
 }
 
 /** The line that says the store is empty. */
-const NONE_SAVED = "No connection is saved; add one with `yian connection add NAME`\n";
+function noneSaved(commands: Commands): string {
+  return `No connection is saved; add one with ${commands.add("NAME")}\n`;
+}
 
 /** The line that says the store has no default connection. */
 function noDefault(commands: Commands): string {
@@ -1106,7 +1111,7 @@ function runsNow(
     said = `Runs that name no provider fail, as the default connection '${saved}' isn't ${owner}'s default; fix it with ${fix}\n`;
     fixes = true;
   } else if (unnamed === undefined) {
-    said = connections.length > 0 ? noDefault(commands) : NONE_SAVED;
+    said = connections.length > 0 ? noDefault(commands) : noneSaved(commands);
     fixes = true;
   } else {
     const named = usedOn(unnamed, state, env);
@@ -1331,7 +1336,10 @@ async function guarded(
  * Delete the whole file of `store`, a version 1 or damaged one too. Returns what was there
  * (`ConnectionStore.delete`) and the line that says so, where `what` names the file's contents.
  */
-async function removeAll(store: ConnectionStore, what: string): Promise<{ removed: string | null; said: string }> {
+async function removeAll(
+  store: ConnectionStore,
+  what: string,
+): Promise<{ removed: "file" | "link" | null; said: string }> {
   let embedding: string | null = null;
   try {
     embedding = store.read().defaultEmbedding;
@@ -1594,7 +1602,7 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
       const details = [provider, method, ...shownSettings(connection)].join(", ");
       return `  ${name}: ${details}${marks.length > 0 ? ` (${marks.join(", ")})` : ""}\n`;
     };
-    let said = NONE_SAVED;
+    let said = noneSaved(connectionCommands(o));
     if (state.connections.length > 0) {
       said = "Saved connections:\n";
       for (const connection of state.connections) {
@@ -1632,10 +1640,10 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
       const { removed, said } = await removeAll(store, "connections");
       if (json) return printJson({ ok: true, removed }, io.stdout);
       // Runs read this file only where the environment says it is.
-      const left = removed === null || store.path !== new ConnectionStore(null, { env: io.env }).path;
-      const keys = left ? [] : [...envConnections(io.env).connections.values()].filter(({ method }) => method !== "none");
-      const names = keys.map((each) => each.name).join(", ");
-      const runs = names === "" ? "" : `Runs now use the keys in your environment: ${names}\n`;
+      const read = removed !== null && store.path === new ConnectionStore(null, { env: io.env }).path;
+      const keys = ENV_CONNECTION_VARIABLES.filter(({ variable, method }) => method !== "none" && io.env(variable));
+      const names = keys.map(({ variable }) => `env:${variable}`).join(", ");
+      const runs = read && names !== "" ? `Runs now use the keys in your environment: ${names}\n` : "";
       await io.stdout.write(forTerminal(said + runs, io.stdout));
       return;
     }

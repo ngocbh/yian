@@ -220,7 +220,9 @@ export function typesNullable(layer: unknown, types: readonly (readonly [ValuePa
  * literal, or to a value that can't be null. A higher whole block or whole record shields the
  * field only when it can't be null and its type declares the field as present and non-null. A
  * lower whole block or whole record always contributes, since a partial higher layer leaves the
- * rest of it.
+ * rest of it. By `mergeLlmConfig` a `connection` `higher` always sets also shields a lower `provider`
+ * and `model`, and nothing else shields a `provider`: a lower one that differs drops the connection
+ * and model below it, even when `higher` sets its own.
  *
  * @param lower The lower-precedence layer.
  * @param higher The layer above it for the same agent.
@@ -232,7 +234,7 @@ export function contributing(lower: unknown, higher: unknown, nullable: Nullable
   const shielded: ValuePath[] = [];
   for (const [path] of valueLeaves(lower)) {
     const field = mergeField(path);
-    if (field !== null && shields(higher, field, nullable) && !shielded.some((seen) => sameItems(seen, field))) {
+    if (field !== null && shieldedBy(field).some((each) => shields(higher, each, nullable)) && !shielded.some((seen) => sameItems(seen, field))) {
       shielded.push(field);
     }
   }
@@ -756,6 +758,12 @@ function mergeField(path: ValuePath): ValuePath | null {
     return path.length >= 2 ? path.slice(0, 2) : null;
   }
   return path.slice(0, 1);
+}
+
+/** Return the fields of a higher layer that, always set, keep a lower layer's `field` from counting. */
+function shieldedBy(field: ValuePath): readonly ValuePath[] {
+  if (field[0] === "provider") return [["connection"]];
+  return field[0] === "model" ? [field, ["connection"]] : [field];
 }
 
 /** Whether `higher` always sets `field` to a non-null value. */

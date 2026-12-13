@@ -7,6 +7,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
@@ -14,7 +15,7 @@ import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
-import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
+import { mergeLlmConfig, SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { defaultsView } from "../../src/llm_clients/connection.ts";
 import {
   agentLabel,
@@ -166,6 +167,14 @@ test("a literal shields a lower value", () => {
   const kept = keep(lower, { model: "gpt-4" });
 
   expect(valueLeaves(kept)).toEqual([[["provider"], "${input.p}"]]);
+});
+
+test("a lower provider counts under a higher one, and only a higher connection shields it and the model", () => {
+  const lower = new ValueTemplate({ connection: "${input.c}", model: "${input.m}", provider: "${input.p}" });
+
+  expect(keep(lower, { provider: "openai" })).toBe(lower);
+  expect(valueLeaves(keep(lower, { connection: "work" }))).toEqual([]);
+  expect(keep(lower, new ValueTemplate({ connection: typed("${ask.output}", OPT_STR) }))).toBe(lower);
 });
 
 test("a null literal does not shield", () => {
@@ -347,6 +356,52 @@ test("splitLayers leaves out a flow layer the node wholly overrides", () => {
 
   expect(carriedTree(carried)).toEqual({ node: node.value });
   expect(carriedTree(splitLayers(node, {}, true, contractNullable))).toEqual({ node: node.value });
+});
+
+test("a value gives what the same literal gives, for every mix of connection, provider and model", () => {
+  /** A field left out, or its value, written out, `${...}` from a value that can't be null, or from one that is null. */
+  type Field = readonly [value: string | null, how: "literal" | "value" | "null"] | null;
+  const literal = (value: string): Field => [value, "literal"];
+  const value = (text: string): Field => [text, "value"];
+  const unset: Field = [null, "null"];
+  const mixes = (connections: Field[], providers: Field[], models: Field[]): Record<string, Field>[] =>
+    connections.flatMap((connection) => providers.flatMap((provider) => models.map((model) => ({ connection, model, provider }))));
+  /** The layer `fields` writes, the same one in literals, and what its values read, under `prefix`. */
+  const layer = (fields: Record<string, Field>, prefix: string) => {
+    const set = Object.entries(fields).flatMap(([key, field]) => (field === null ? [] : [[key, ...field] as const]));
+    const written = set.map(([key, text, how]) => [key, how === "literal" ? text : typed(`\${${prefix}_${key}.output}`, how === "null" ? OPT_STR : STR)]);
+    return {
+      written: new ValueTemplate(Object.fromEntries(written)),
+      literal: Object.fromEntries(set.map(([key, text]) => [key, text])),
+      values: Object.fromEntries(set.filter(([, , how]) => how !== "literal").map(([key, text]) => [`${prefix}_${key}`, text])),
+      fixed: Object.fromEntries(set.filter(([, , how]) => how === "literal").map(([key, text]) => [key, text])),
+    };
+  };
+  const nodes = mixes(
+    [null, literal("n"), value("n"), unset],
+    [null, literal("openai"), value("openai"), unset],
+    [null, literal("m-n"), value("m-n"), unset],
+  ).map((fields) => layer(fields, "n"));
+  const flows = mixes(
+    [null, literal("f"), value("f")],
+    [null, literal("openai"), literal("xai"), value("openai"), value("xai")],
+    [null, literal("m-f"), value("m-f")],
+  ).map((fields) => layer(fields, "f"));
+  const hosts = [{}, { connection: "h" }, { provider: "openai", model: "m-h" }, { provider: "xai", connection: "h", model: "m-h" }];
+  const wrong: unknown[] = [];
+  for (const node of nodes) {
+    for (const flow of flows) {
+      const carried = splitLayers(node.written, flow.written, true, contractNullable);
+      // With no value that counts, the layers' literals are the agent's whole config.
+      const [own, outer] = carried === null ? [node.fixed, flow.fixed] : resolveLayers(carried, pool({}, { ...node.values, ...flow.values }), WHERE);
+      for (const host of hosts) {
+        const got = mergeLlmConfig(own, mergeLlmConfig(outer, host));
+        const want = mergeLlmConfig(node.literal, mergeLlmConfig(flow.literal, host));
+        if (!isDeepStrictEqual(got, want)) wrong.push([node.written.value, flow.written.value, host, got, want]);
+      }
+    }
+  }
+  expect(wrong.slice(0, 3)).toEqual([]);
 });
 
 test("splitLayers carries a whole record", () => {

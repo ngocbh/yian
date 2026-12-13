@@ -132,6 +132,17 @@ test("a child agent that sets the field loads", async () => {
   await loadFlow(defCall({ childLlm: "        llm_config: {model: m1}\n" }));
 });
 
+test("a child agent that sets a connection loads under a run-time provider or model", async () => {
+  const child = "        llm_config: {connection: work}\n";
+  await loadFlow(defCall({ childLlm: child }));
+  await loadFlow(defCall({ childLlm: child }).replace("{model: '${pick.output}'}", "{provider: '${pick.output}'}").replace("{model: m0}", "{model: m0, inherit: false}"));
+});
+
+test("a run-time provider reaches a child agent that sets its own, as it decides what of the host's layer stays", async () => {
+  const text = defCall({ childLlm: "        llm_config: {provider: openai, model: m1}\n" }).replace("{model: '${pick.output}'}", "{provider: '${pick.output}'}").replace("{model: m0}", "{model: m0, inherit: false}");
+  expect((await error(text)).diagnostic.message).toStartWith("flow llm_config.provider: ");
+});
+
 test("a child agent that does not inherit loads", async () => {
   await loadFlow(defCall({ childLlm: "        llm_config: {inherit: false, model: m1}\n" }));
 });

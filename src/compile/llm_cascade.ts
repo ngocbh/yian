@@ -287,8 +287,8 @@ export class InheritedValue {
  *
  * The walk follows the cascade: a child's agent inherits every enclosing flow's layer unless it
  * has `inherit: false`. A value reaches it unless a layer closer to the agent (its own, its
- * flow's, a nearer enclosing flow's) always sets that field. A value answers from the static type
- * Compose proved for it, else from its tag.
+ * flow's, a nearer enclosing flow's) always overrides it (`contributing`). A value answers from the
+ * static type Compose proved for it, else from its tag.
  *
  * @param flow The run's flow; its static call tree is walked, unchanged.
  * @returns The first such value in static tree order, or `null`.

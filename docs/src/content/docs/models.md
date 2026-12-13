@@ -124,8 +124,9 @@ Agent 'draft' has no provider or model; set llm_config.provider/model, pass --pr
 A field may also come from a value, such as `model: ${input.model}`; a value that resolves to
 null leaves the field unset. A value in a flow's `llm_config:` that an agent in a child flow
 would inherit must read the root flow's input, or the load fails; pass it to the child as an
-input instead. Every `llm_config:` is checked at load: an unknown key, an unknown
-provider or a bad setting fails there.
+input instead. A `provider:` value reaches even an agent that sets its own, since it decides which
+connection and model that agent inherits; give an agent the value comes from `inherit: false`. Every
+`llm_config:` is checked at load: an unknown key, an unknown provider or a bad setting fails there.
 
 ## Request settings
 

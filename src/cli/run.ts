@@ -94,6 +94,7 @@ import { iterRunRecords, type RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
+import { grantName } from "../tools/grants.ts";
 import { McpConnectError, McpSdkMissingError, type McpServer, openTogether } from "../tools/mcp.ts";
 import { registeredTools, type ToolEntry } from "../tools/registry.ts";
 import { confinedPath, inspectConfined, loadConfinedText, type RootFills } from "./confined_load.ts";
@@ -804,9 +805,7 @@ function mcpNeededNames(flow: ComposedFlow): [Set<string>, Set<string>] {
       if (call.group !== null) grants.add(call.group);
       else toolIds.add(call.toolId);
     }
-    for (const grant of node.grantedTools()) {
-      grants.add(grant.kind === "group" ? grant.group : grant.name);
-    }
+    for (const grant of node.grantedTools()) grants.add(grantName(grant));
   }
   return [toolIds, grants];
 }

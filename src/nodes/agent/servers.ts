@@ -18,7 +18,7 @@
 import { reprText } from "../../diagnostics.ts";
 import type { FunctionTool, RecordedTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
-import { nodeScopeKey, type ToolGrant } from "../../tools/grants.ts";
+import { grantName, nodeScopeKey, type ToolGrant } from "../../tools/grants.ts";
 import { canonicalListing, McpSdkMissingError, notOfferedText, type ToolListing } from "../../tools/mcp.ts";
 import { reservedShownError, type ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
@@ -56,7 +56,7 @@ export interface BoundGroups {
 function perStartGroups(grants: readonly ToolGrant[], tools: ToolSet): Map<string, "passed" | "absent"> {
   const named = new Map<string, "passed" | "absent">();
   for (const grant of grants) {
-    const name = grant.kind === "group" ? grant.group : grant.name;
+    const name = grantName(grant);
     const now = tools.perStart(name, grant.kind === "name");
     if (now !== null) named.set(name, now);
   }
@@ -75,7 +75,7 @@ export function offeredGrants(
   bound: Pick<BoundGroups, "leftOut" | "unlisted">,
 ): ToolGrant[] {
   const dropped = new Set([...bound.leftOut.map((entry) => entry.group), ...bound.unlisted]);
-  return grants.filter((grant) => !dropped.has(grant.kind === "group" ? grant.group : grant.name));
+  return grants.filter((grant) => !dropped.has(grantName(grant)));
 }
 
 /**

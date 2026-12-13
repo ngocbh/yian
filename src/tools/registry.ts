@@ -905,10 +905,10 @@ export class ToolSet {
   /**
    * @internal Return a copy that also holds one node's own tools (`NodeScope`), such as its
    * memories' groups, the flows it grants and its tool modules' stand-ins, with their identities,
-   * sources and the ones unavailable, in place of any this set held. A ref `{group, name}` to a group of them, and a
-   * bare name of a top-level one, resolve to it before any tool of this set; a bare name never
-   * reaches a group's tool. `scopes()` tries them first. The copy keeps this set's run, signal,
-   * context, tools and modules.
+   * sources and the ones unavailable, in place of any this set held. A ref `{group, name}` to a
+   * group of them, and a bare name of a top-level one, resolve to it before any tool of this set; a
+   * bare name never reaches a group's tool. `scopes()` tries them first. The copy keeps this set's
+   * run, signal, context, tools and modules.
    *
    * @throws {RangeError} A group holds two tools of one name, two top-level tools share a name, a
    *   name is both a group and a top-level tool, or the scope names sources but none for an entry.

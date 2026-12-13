@@ -247,6 +247,7 @@ import {
   expandGrants,
   GrantError,
   type GrantedTool,
+  grantName,
   type GrantScope,
   type NodeScope,
   nodeScope,
@@ -1917,7 +1918,7 @@ function hostGrants(node: Node, tools: ToolSet): readonly ToolGrant[] {
 
 /** Whether `grant` names a group the run resolves at each agent start (`ToolSet.perStart`). */
 function isPerStart(grant: ToolGrant, tools: ToolSet): boolean {
-  return tools.perStart(grant.kind === "group" ? grant.group : grant.name, grant.kind === "name") !== null;
+  return tools.perStart(grantName(grant), grant.kind === "name") !== null;
 }
 
 /**
@@ -1929,7 +1930,7 @@ function perStartNames(flow: CompiledFlow, tools: ToolSet): PerStart {
   const groups = new Set<string>();
   for (const [, node] of staticNodes(flow)) {
     for (const grant of node.grantedTools()) {
-      if (isPerStart(grant, tools)) groups.add(grant.kind === "group" ? grant.group : grant.name);
+      if (isPerStart(grant, tools)) groups.add(grantName(grant));
     }
     const call = node.hostToolCall();
     if (call !== null && servedCall(call, tools)) groups.add(call.group ?? call.toolId);
@@ -1958,7 +1959,7 @@ function resumedPerStart(flow: CompiledFlow, recorded: PerStart, { others }: Spl
   if (passed.size === 0) return recorded.groups;
   for (const [, node] of staticNodes(flow)) {
     for (const grant of node.grantedTools()) {
-      const name = grant.kind === "group" ? grant.group : grant.name;
+      const name = grantName(grant);
       if (!passed.has(name)) continue;
       throw new YianRangeError(
         `resume refused: ${reprText(name)} was given as an MCP server the run opens on first use when the run ` +
@@ -2036,7 +2037,7 @@ function recordedToolGroups(flow: CompiledFlow, tools: ToolSet): Record<string, 
 function recordedToolModules(flow: CompiledFlow, tools: ToolSet, defaults: Defaults): Record<string, RecordedTool[]> {
   const recorded = new Map<string, Map<string, RecordedTool>>();
   for (const [, node] of staticNodes(flow)) {
-    const granted = new Set(node.moduleGrants().map((grant) => (grant.kind === "name" ? grant.name : grant.group)));
+    const granted = new Set(node.moduleGrants().map(grantName));
     for (const { alias, ref, path } of node.toolModules()) {
       if (!granted.has(alias)) continue;
       const { key, listing } = tools.toolModule(path)!;
@@ -4766,7 +4767,7 @@ function checkToolGrants(flow: CompiledFlow, tools: ToolSet): void {
     } catch (error) {
       if (!(error instanceof GrantError)) throw error;
       // A grant naming another flow's memory input is a host grant here.
-      const named = grants.some((grant) => memories.has(grant.kind === "name" ? grant.name : grant.group));
+      const named = grants.some((grant) => memories.has(grantName(grant)));
       let hint = named ? "; memory grants name the node's own flow inputs" : "";
       const unknown = error.unknownName;
       if (unknown !== null) hint += serverHint(unknown, tools, (server) => `{${server}: [${unknown}]}`);

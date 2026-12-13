@@ -20,6 +20,11 @@ export type ToolGrant =
   | { readonly kind: "name"; readonly name: string }
   | { readonly kind: "group"; readonly group: string; readonly tools: readonly string[] };
 
+/** The name a grant gives: a tool or group's name, or the group of a group grant. */
+export function grantName(grant: ToolGrant): string {
+  return grant.kind === "name" ? grant.name : grant.group;
+}
+
 /**
  * A grant of a memory's tools, by the memory input of the node's own flow: `lessons` grants all
  * its tools (`tools: null`), `{lessons: [read]}` some of them.

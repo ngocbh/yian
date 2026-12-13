@@ -32,7 +32,7 @@ import { renderRecall } from "../../memory/render.ts";
 import { grantedMemorySpecs, memoryTools } from "../../memory/tools.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
-import { asToolGrant, type MemoryGrant, nodeScopeKey, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
+import { asToolGrant, grantName, type MemoryGrant, nodeScopeKey, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
 import { checkedToolModule, moduleScope, type ToolModuleRef } from "../../tools/modules.ts";
 import { ToolSet } from "../../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
@@ -1385,9 +1385,4 @@ export class AgentNode extends Node {
   override declaredVariables(): readonly Parameter[] {
     return [...this.variables];
   }
-}
-
-/** The name a grant gives: a tool or group's name, or the group of a group grant. */
-function grantName(grant: ToolGrant): string {
-  return grant.kind === "name" ? grant.name : grant.group;
 }

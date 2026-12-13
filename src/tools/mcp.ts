@@ -1989,7 +1989,7 @@ export class RunServers {
   }
 }
 
-/** The text the model reads for a call of the tool `name` the server under `key` doesn't offer now. */
+/** The text of a refused call of the tool `name`, which the server under `key` doesn't offer now. */
 export function notOfferedText(key: string, name: string): string {
   return `MCP server ${reprText(key)} doesn't offer the tool ${reprText(name)} now`;
 }

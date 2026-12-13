@@ -1725,7 +1725,7 @@ output: \${b.output}
     expect(requests.map(keyOf)).toEqual(["sk-environment"]);
   });
 
-  test("`false` stops a run at an agent whose key the environment doesn't have, and a resume with it until the store is given", async () => {
+  test("`false` stops a run at an agent whose key the environment doesn't have, and refuses its resume until the store is given", async () => {
     const own = ownPath();
     await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
     const requests = await besideDecoys({}, (runEnv) =>
@@ -1738,8 +1738,9 @@ output: \${b.output}
           if (event instanceof NodeStarted && event.nodeId === "a") throw new Error("host stopped");
         };
         await rejected(runFlow(flow, {}, { log, env: runEnv, connections: own, onEvent: stop }));
+        const before = readFileSync(log, "utf8");
         expect(await rejected(advance({ log, env: runEnv, connections: false }))).toMatchObject(missing);
-        expect(inspectRun(log)).toMatchObject({ status: "stopped", stop: { reason: "connection", connection: missing.connection } });
+        expect(readFileSync(log, "utf8")).toBe(before);
         expect(sent).toEqual([]);
         const resumed = await advance({ log, env: runEnv, connections: own });
         expect(resumed.status, resumed.failure?.message).toBe("succeeded");

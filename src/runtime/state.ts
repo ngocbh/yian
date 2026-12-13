@@ -2026,6 +2026,17 @@ function boundSteerInbox(state: RunState, nodeId: string): string | null {
   return node.boundSteerInbox(wiring, state.pool);
 }
 
+/**
+ * Whether `nodeId`, started or woken now, would find itself interrupted: an interrupt names it or it has
+ * honored one, or a Stop stands on the inbox it opens (`prepareAppliedStop`).
+ */
+export function startsInterrupted(state: RunState, nodeId: string): boolean {
+  const w = state.waits;
+  if (w.interrupts.has(nodeId) || w._honored.has(nodeId)) return true;
+  const inbox = boundSteerInbox(state, nodeId);
+  return inbox !== null && w.stops.has(inbox);
+}
+
 /** The waiting nodes whose `node_waiting` named `inbox` as their steer inbox, in waiting order. */
 function waitingReaders(state: RunState, inbox: string): string[] {
   return [...state.waits.waiting].filter(([, node]) => node.steerInbox === inbox).map(([nodeId]) => nodeId);

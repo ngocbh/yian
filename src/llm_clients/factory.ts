@@ -53,6 +53,8 @@ import {
   type Connections,
   connectionsOption,
   connectionStore,
+  type ConnectionView,
+  connectionView,
   describedModelConfig,
   missingModelMessage,
   resolveModelConfig,
@@ -623,6 +625,14 @@ export interface ModelAccess {
    * built to read it off. Throws as `createModel` does for a config it refuses.
    */
   structuredTarget?(config: Readonly<Record<string, unknown>>): StructuredTarget;
+}
+
+/**
+ * Return the connections an agent's start binds from, as of now: `connectionView`'s of `models`, or
+ * `null` for a model access without `connections`, which binds none. Throws as `connectionView` does.
+ */
+export function accessView({ connections, env }: Pick<ModelAccess, "connections" | "env">): ConnectionView | null {
+  return connections === undefined ? null : connectionView(connections, env);
 }
 
 /**

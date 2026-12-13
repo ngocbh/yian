@@ -418,8 +418,13 @@ such as which run started which, are your host's to keep.
 model settings. Pass again what the log doesn't hold: `tools`, `skills`, `context`,
 `completesCalls`, `beforeToolCall`, the memories (`memory: { lessons: instance }`, for any
 unfinished run; see [Memory](/memory/#bind-a-memory)), and the `env` and `connections` its keys and
-logins come from: without the one an agent uses, the run stops until you pass it (see
-[Host faults](/reference/#host-faults)).
+logins come from.
+
+Before it writes anything, `advance` checks the [connection](/models/#connections) of every agent it is about
+to start or wake. If one can't be used, it throws the [host fault](/reference/#host-faults) and leaves the
+log as it was, so the answers and approvals you gave still stand. Only that error says why the run doesn't go
+on: `inspectRun` and `yian status` show the run as it was before. Put the connection right, then call
+`advance` again.
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one

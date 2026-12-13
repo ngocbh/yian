@@ -70,6 +70,7 @@ import {
   callReply,
   chatText,
   NO_ENV,
+  recording,
   serving,
   SUMMARIZER_FIRST_LINE,
   textReply,
@@ -1666,6 +1667,36 @@ describe("runOrChat", () => {
         TIMEOUT,
       );
     });
+
+    // With servers the command's own check finds it, and without any the chat's first move does.
+    test.each([["with servers", "[mcp]"], ["without any", "[]"]])(
+      "--resume of a run %s whose agent's connection is gone reads no line and says why; one that only waits for a line opens its chat",
+      async (_what, granted) => {
+        const log = join(tmp, "gone.jsonl");
+        const env = (name: string) => (Object.hasOwn(XAI, name) ? XAI[name as keyof typeof XAI] : NO_ENV(name));
+        const tools: Record<string, ToolEntry> = granted === "[mcp]" ? { mcp: toolGroups({}) } : {};
+        const given = { log, tools, env, models: recording(env, []) };
+        expect((await runFlow(await loadFlow(agentChat(granted)), {}, given)).status).toBe("waiting");
+        const options = { resume: log, env: { ...XAI, XAI_API_KEY: "another-key" } };
+
+        const chatting = runOn(undefined, options);
+        await until(() => signals.listenerCount("SIGTERM") > 0);
+        signals.emit("SIGTERM");
+        expect((await chatting).code).toBe(130);
+
+        await send(log, "messages", "hi", { env });
+        const cut = (event: RunEvent) => {
+          if (event instanceof ModelCallStarted) throw new Error("cut");
+        };
+        await expect(advance({ ...given, onEvent: cut })).rejects.toThrow("cut");
+        const before = readFileSync(log);
+        const { code, stdout, stderr } = await runOn(undefined, { ...options, typed: `again${ENTER}` });
+        expect([code, stdout]).toEqual([1, ""]);
+        expect(stderr).toContain("$XAI_API_KEY is not the key this run started with; set it to that key and resume again\n");
+        expect(readFileSync(log)).toEqual(before);
+      },
+      TIMEOUT,
+    );
 
     test(
       "--resume with its servers configured goes on with the chat",

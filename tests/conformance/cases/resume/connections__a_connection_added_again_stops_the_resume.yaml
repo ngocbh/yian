@@ -1,5 +1,5 @@
 # A connection removed and added again under its name is another one, so a run that started on the
-# first doesn't resume on it.
+# first doesn't resume on it, and its log isn't changed.
 kind: resume
 flow: |
   id: saved
@@ -73,13 +73,3 @@ expect:
           provider: openai
         kind: llm_config
         layered_llm_config: null
-  - - run_resumed
-    - null
-    - num_workers: 0
-      retry_node_ids: [chat]
-  - [node_started, chat]
-  - - run_stopped
-    - null
-    - connection: {code: provider.connection_changed, name: openai, node_id: chat, provider: openai}
-      node_ids: [chat]
-      reason: connection

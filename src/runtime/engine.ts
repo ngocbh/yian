@@ -36,7 +36,8 @@ import {
   ToolCallFinished,
 } from "../events.ts";
 import { ConnectionFault } from "../llm_clients/auth/common.ts";
-import type { ModelAccess } from "../llm_clients/factory.ts";
+import type { ConnectionView } from "../llm_clients/connection.ts";
+import { accessView, type ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
 import {
   CapabilityFault,
@@ -51,7 +52,7 @@ import {
   Route,
   type SteerInbox,
 } from "../nodes/base.ts";
-import { copyValue, type SourceResolver } from "../nodes/binding.ts";
+import { BindingError, copyValue, type SourceResolver } from "../nodes/binding.ts";
 import { type CallView, isExactly, LLM_CONFIG_STEP, NodeSteps } from "../nodes/contracts.ts";
 import { realScheduler, type Scheduler, warn } from "../platform.ts";
 import type { Skill } from "../skills/catalog.ts";
@@ -60,6 +61,7 @@ import { ToolSet } from "../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { referenceRoot } from "../typesys/pool.ts";
 import {
+  bindStarted,
   type EvaluatedOutcome,
   EvaluationFailure,
   evalNode,
@@ -126,10 +128,11 @@ import {
   requireExpansionOutput,
   resolveFromPool,
   retryIsNext,
+  startsInterrupted,
   stepsWithSteerValues,
   ungrownFlowCalls,
 } from "./state.ts";
-import { availableUnread, decideWait, dueTimeouts, isWakeable, nodeCalls, wakeAt } from "./waits.ts";
+import { availableUnread, decideWait, dueTimeouts, isWakeable, nodeCalls, wakeableNodes, wakeAt } from "./waits.ts";
 
 /** Why a node's evaluation stops: its flow call's scope ended (a failure inside it, an interrupt). */
 class ScopeEnded extends Error {
@@ -386,6 +389,37 @@ function idleEvaluations(state: RunState, nodeId: string): ReadonlySet<number> {
   const configs = (state.nodeSteps.get(nodeId) ?? []).flatMap((step, index) => (step["kind"] === LLM_CONFIG_STEP ? [seqs[index]!] : []));
   if (configs.length === 0) return new Set();
   return new Set(began.filter((at, index) => index + 1 < began.length && !configs.some((seq) => seq > at && seq < began[index + 1]!)));
+}
+
+/**
+ * Check, changing nothing, that each node an engine over `state` would start or wake at once finds what it
+ * needs outside the run (`Node.checkStart`): those in flight, those ready, and the waiting ones whose calls
+ * are settled, or past their deadline at `now`. So an agent whose connection is gone doesn't let the others
+ * start or wake, only to be cut. A node whose inputs don't bind fails by itself, so it isn't checked.
+ *
+ * @param models The run's model access, whose connections are read once, if a start needs them.
+ * @throws What a start would: a ConnectionFault, a StorageError, or a RangeError for a log whose agent's
+ *   recorded config isn't its flow's.
+ */
+export function checkStarts(state: RunState, models: ModelAccess, now: number): void {
+  const { waits: w, flow, pool } = state;
+  let view: ConnectionView | null | undefined;
+  const connections = () => (view === undefined ? (view = accessView(models)) : view);
+  for (const nodeId of new Set([...state.inFlight, ...state.ready, ...wakeableNodes(w), ...dueTimeouts(w, now).keys()])) {
+    const node = flow.nodes.get(nodeId)!;
+    if (node.needsModels !== true) continue;
+    try {
+      node.checkStart(bindStarted(node, flow, pool, state.wiringOverrides.get(nodeId) ?? null), {
+        prior: state.nodeSteps.get(nodeId) ?? [],
+        interrupted: startsInterrupted(state, nodeId),
+        boundConnections: state.connections,
+        connections,
+      });
+    } catch (error) {
+      if (error instanceof BindingError) continue;
+      throw error instanceof CapabilityFault ? error.original : error;
+    }
+  }
 }
 
 /** The node's calls as its evaluation sees them, each answer a copy the state doesn't hold. */

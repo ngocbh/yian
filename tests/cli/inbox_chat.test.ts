@@ -51,6 +51,7 @@ import { backgroundModule } from "../helpers/background_module.ts";
 import { callReply, NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply, writeSmallBudgetChat } from "../helpers/run_state_fixtures.ts";
 import { toHost } from "../../src/typesys/values.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 import {
   CTRL_C,
   CTRL_U,
@@ -1480,6 +1481,33 @@ test(
       expect(stdout()).toBe("7\n7\n");
       expect(calls).toBe(2);
       expect(inspectRun(log).status).toBe("succeeded");
+    } finally {
+      globalThis.fetch = original;
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "a chat checks and runs on the store its environment named first",
+  async () => {
+    const [own, empty] = [join(tmp, "own", "auth.json"), join(tmp, "empty", "auth.json")];
+    await seedLogin(own, { provider: "xai", key: "own-key", model: "grok-4.3" });
+    const { io, stdin, stdout, stderr } = chatIo();
+    let asked = 0;
+    const { env } = io;
+    io.env = (name) => (name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : empty) : env(name));
+    stdin.write("hi\n/exit\n");
+    const keys: (string | null)[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init: RequestInit) => {
+      keys.push(new Headers(init.headers).get("authorization"));
+      return new Response(SEVEN, { headers: { "content-type": "text/event-stream" } });
+    }) as unknown as typeof fetch;
+    try {
+      const { code } = await runChat(EXAMPLE_CHAT, io);
+      expect([code, stdout()], stderr()).toEqual([0, "7\n"]);
+      expect(keys).toEqual(["Bearer own-key"]);
     } finally {
       globalThis.fetch = original;
     }

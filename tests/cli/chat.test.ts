@@ -33,10 +33,14 @@ import { toHost } from "../../src/typesys/values.ts";
 import {
   callReply,
   chatServing,
+  chatText,
+  chatTool,
   namingRequest,
   serving,
   textReply,
+  withFetch,
 } from "../helpers/run_state_fixtures.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 import { ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const TIMEOUT = 20_000;
@@ -491,6 +495,46 @@ test(
       status: "succeeded",
       output: "Hi Ada",
     });
+  },
+  TIMEOUT,
+);
+
+test(
+  "the chat and the runs it starts use the store its environment named first",
+  async () => {
+    const [own, other] = [join(tmp, "own", "auth.json"), join(tmp, "other", "auth.json")];
+    await seedLogin(own, { provider: "xai", key: "own-key", model: "grok-4.3" });
+    await seedLogin(other, { provider: "xai", key: "other-key", model: "grok-4" });
+    let asked = 0;
+    const environment = (name: string) =>
+      name === "YIAN_AUTH_FILE" ? (asked++ === 0 ? own : other) : homeOnly(name);
+    writeFileSync(join(root, "say.yaml"), "id: say\nname: say\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n");
+    const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true, environment });
+    const script = [
+      chatTool("flows_start", JSON.stringify({ flow: "say.yaml", inputs: {} })),
+      chatTool("flows_wait", JSON.stringify({ run: "r1", seconds: 30 })),
+      chatText("done"),
+    ];
+    const sent = await withFetch(
+      // The chat's name and the child's reply are asked for without tools.
+      ({ body }) => (body["tools"] === undefined ? chatText("hello") : (script.shift() ?? chatText("noted"))),
+      async (requests) => {
+        const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, { deps: { models: undefined } });
+        await until(() => screen().includes("You:"));
+        stdin.write(`run say${ENTER}`);
+        await until(() => screen().includes("Run say.yaml"));
+        stdin.write(ENTER);
+        await until(() => stdout().includes("done"));
+        stdin.write(`/exit${ENTER}`);
+        expect((await chatting).code).toBe(0);
+        return requests;
+      },
+    );
+    const child = join(home, ".yian", "runs", readdirSync(join(home, ".yian", "runs")).find((name) => name.endsWith("-r1"))!);
+    expect(inspectRun(join(child, "log.jsonl")).status).toBe("succeeded");
+    expect(new Set(sent.map(({ headers }) => headers.get("authorization")))).toEqual(new Set(["Bearer own-key"]));
+    expect(new Set(sent.map(({ body }) => body["model"]))).toEqual(new Set(["grok-4.3"]));
+    expect(stderr()).toContain("xai/grok-4.3\n");
   },
   TIMEOUT,
 );

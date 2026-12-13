@@ -557,3 +557,65 @@ test("resume of a call time agent's run asks for its key and runs", async () => 
   expect(readFileSync(log, "utf8")).toContain('"call_time_llm"');
   await resumesWithTheKey(flow, log);
 });
+
+/** An agent, then a search of a VectorDB memory. */
+const RECALL = `id: recall
+name: recall
+input:
+  cases: !VectorDBMemory
+nodes:
+  write: {kind: agent, prompt: hi, output: !str}
+  found: {kind: call, depends_on: [write], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${write.output}
+`;
+
+/**
+ * Let the environment name the test's store when it is first asked, and another login's afterwards:
+ * a command that asks twice uses two accounts.
+ */
+async function nameTheStoreOnce(): Promise<void> {
+  const other = join(tmp, "other", "auth.json");
+  await seedLogin(other, { provider: "openai", key: "other-key", model: "gpt-5.5" });
+  const own = vars["YIAN_AUTH_FILE"]!;
+  let asked = false;
+  Object.defineProperty(vars, "YIAN_AUTH_FILE", {
+    configurable: true,
+    get: () => {
+      if (asked) return other;
+      asked = true;
+      return own;
+    },
+  });
+}
+
+test("a run and its resume each check, run and embed on the store the environment named first", async () => {
+  const flow = flowFile(tmp, "openai", RECALL);
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
+  const own = vars["YIAN_AUTH_FILE"]!;
+  await new ConnectionStore(own).setDefaultEmbedding("openai/small");
+  const keys: (string | null)[] = [];
+  const model: FakeFetch = async (input, init) => {
+    const request = new Request(input as string, init);
+    keys.push(request.headers.get("authorization"));
+    if (!request.url.endsWith("/embeddings")) return fakeModel(input, init);
+    return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+  };
+  const log = join(tmp, "run.jsonl");
+  await nameTheStoreOnce();
+  const fresh = await withFetch(model, () => command(["run", flow, "--log", log, "--quiet"]));
+  expect([fresh.code, fresh.stdout], fresh.output).toEqual([0, "written offline\n"]);
+  expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
+
+  // The same run, cut off before its first node.
+  const cut = join(tmp, "cut.jsonl");
+  const lines = readFileSync(log, "utf8").split("\n");
+  const started = lines.findIndex((line) => line !== "" && JSON.parse(line).kind === "node_started");
+  expect(started).toBeGreaterThan(0);
+  writeFileSync(cut, `${lines.slice(0, started).join("\n")}\n`, { mode: 0o600 });
+  keys.length = 0;
+  Object.defineProperty(vars, "YIAN_AUTH_FILE", { value: own, configurable: true });
+  await nameTheStoreOnce();
+  const resumed = await withFetch(model, () => resume(cut));
+  expect([resumed.code, resumed.stdout], resumed.output).toEqual([0, "written offline\n"]);
+  expect(keys).toEqual(["Bearer saved-key", "Bearer saved-key"]);
+});

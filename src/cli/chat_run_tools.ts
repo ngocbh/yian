@@ -34,8 +34,9 @@ import { LoadError } from "../compose/helpers/errors.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
+import type { ConnectionStore } from "../llm_clients/auth/index.ts";
 import { defaultEmbedding } from "../llm_clients/connection.ts";
-import { defaultEmbed } from "../llm_clients/factory.ts";
+import { defaultEmbed, givenConnections } from "../llm_clients/factory.ts";
 import { splitReference } from "../nodes/code/worker.ts";
 import { isSystemError } from "../platform.ts";
 import { type ConsoleHook, skillGrants, staticNodes } from "../run.ts";
@@ -155,19 +156,32 @@ function consoleTo(file: string): ConsoleHook {
 export class ChatRuns extends ChildFlows {
   readonly #home: string;
   readonly #env: Env;
+  readonly #store: ConnectionStore | false | undefined;
 
   constructor({ root, home, embed, consoleFile = null, ...options }: ChatRunsOptions) {
     const { env } = options;
+    const store = givenConnections(options, env);
     super({
       ...options,
+      connections: store,
       codeRoot: root,
       preflight: (flow, llmConfig, inputs) =>
-        ensureProviderKeys(flow, llmConfig, inputs, { env: new CommandEnv(env), terminal: null }),
+        ensureProviderKeys(flow, llmConfig, inputs, {
+          env: new CommandEnv(env),
+          connections: store,
+          terminal: null,
+        }),
       memories: {
         bind: (flow, project, note) => {
           const told = (created: CreatedMemory) => note(createdLine(created, false));
-          const given = { home, note: told, project, memoryFlag: false, embed: embed ?? defaultEmbed(env) };
-          return bindMemories(flow, [], { ...given, defaultEmbedding: () => defaultEmbedding({ env }) });
+          return bindMemories(flow, [], {
+            home,
+            note: told,
+            project,
+            memoryFlag: false,
+            embed: embed ?? defaultEmbed(env, { connections: store }),
+            defaultEmbedding: () => defaultEmbedding({ env, store }),
+          });
         },
         drift: driftNote,
         // A memory's open names its folder or store. A store's own folder, in an OS error on
@@ -182,6 +196,7 @@ export class ChatRuns extends ChildFlows {
     });
     this.#home = home;
     this.#env = env;
+    this.#store = store;
   }
 
   /**
@@ -194,9 +209,9 @@ export class ChatRuns extends ChildFlows {
    */
   defaultMemories(flow: ComposedFlow, project: string | null): DefaultMemory[] {
     const home = this.#home;
-    const env = this.#env;
+    const [env, store] = [this.#env, this.#store];
     try {
-      const options = { home, project, memoryFlag: false, defaultEmbedding: () => defaultEmbedding({ env }) };
+      const options = { home, project, memoryFlag: false, defaultEmbedding: () => defaultEmbedding({ env, store }) };
       return defaultMemories(flow, options);
     } catch (error) {
       throw withoutLocations(error, home, []);

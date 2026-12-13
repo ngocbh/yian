@@ -34,6 +34,7 @@ import type { Embed } from "../../src/llm/embeddings.ts";
 import { type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { compareCodeUnits } from "../../src/diagnostics.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionStore } from "../../src/llm_clients/index.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
 import { Skill } from "../../src/skills/catalog.ts";
@@ -43,8 +44,10 @@ import { isReportedToolError } from "../../src/tools/errors.ts";
 import { type FunctionTool, stringArguments, tool } from "../../src/tools/function_tools.ts";
 import type { ToolEntry } from "../../src/tools/registry.ts";
 import { ASKED, FORGED } from "../helpers/forged_messages.ts";
-import { callReply, NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { besideDecoys } from "../helpers/decoy_store.ts";
+import { callReply, NO_ENV, responsesText, serving, textReply, withFetch } from "../helpers/run_state_fixtures.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
+import { seedLogin } from "../helpers/seed_login.ts";
 
 let tmp: string;
 let root: string;
@@ -1449,6 +1452,39 @@ describe("ChatRuns", () => {
       await expect(chat(children).start(await flow(AGENT), {})).rejects.toThrow(MissingKeyError);
       await expect(chat(children).start(await flow(AGENT), {})).rejects.toThrow("$OPENAI_API_KEY is not set");
       expect(existsSync(join(root, "runs"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a child is checked, run and given memories on the store the chat passes, never the environment's",
+    async () => {
+      mkdirSync(join(root, "own"), { mode: 0o700 });
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      await seedLogin(connections.path, { provider: "openai", key: "own-key", model: "gpt-5.5" });
+      await connections.setDefaultEmbedding("openai/small");
+      const recall = AGENT.replace("nodes:", "input:\n  cases: !VectorDBMemory\nnodes:").replace(
+        "output: ${a.output}",
+        "  found: {kind: call, depends_on: [a], call: {cases: search}, input: {query: bravo, k: 1}}\noutput: ${a.output}",
+      );
+      const requests = await besideDecoys({}, (env) =>
+        withFetch(
+          ({ url }) =>
+            url.endsWith("/embeddings")
+              ? globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] })
+              : responsesText("ok"),
+          async (sent) => {
+            const children = childRuns({ env, connections });
+            const loaded = await flow(recall);
+            expect(children.defaultMemories(loaded, root)).toMatchObject([{ input: "cases", exists: false }]);
+            const { id } = await chat(children).start(loaded, {}, { project: root });
+            const done = await settled(children, id);
+            expect(done.status, JSON.stringify(done)).toBe("succeeded");
+            return sent;
+          },
+        ),
+      );
+      expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer own-key", "Bearer own-key"]);
     },
     TIMEOUT,
   );

@@ -27,6 +27,7 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
 import { Diagnostic, shellQuote } from "../diagnostics.ts";
 import { NodeSucceeded, type RunEvent, type StreamChunk } from "../events.ts";
+import { ConnectionStore } from "../llm_clients/auth/index.ts";
 import { defaultEmbedding } from "../llm_clients/connection.ts";
 import { defaultEmbed, type ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
@@ -175,6 +176,8 @@ export interface InboxChatHost {
   skills?: ReadonlyMap<string, Skill> | null;
   /** The run's id; a fresh one when absent. */
   runId?: string;
+  /** The store of the host's saved logins; the one the environment names when absent. */
+  connections?: ConnectionStore;
   /** Host tools added to the registered ones; a function gets the chat's terminal, to ask through. */
   tools?: Readonly<Record<string, ToolEntry>> | ((terminal: Terminal) => Readonly<Record<string, ToolEntry>>);
   /**
@@ -922,12 +925,14 @@ export async function inboxChat(
   stop.signal.addEventListener("abort", takeDown, { once: true });
 
   try {
+    // One store for the whole chat: its key checks, its memories and the run.
+    const connections = host.connections ?? new ConnectionStore(null, { env: env.read });
     // A memory its `open` creates is the chat's own note, with its folder: the terminal is the user's.
     const binding = {
       home: homeDir(io.env),
       note: (created: CreatedMemory) =>
         void note(`${forTerminal(createdLine(created, true), io.stderr)}\n`).catch(() => {}),
-      embed: io.embed ?? defaultEmbed(env.read),
+      embed: io.embed ?? defaultEmbed(env.read, { connections }),
       accountHome: io.accountHome ?? accountHome,
     };
     const memory =
@@ -936,7 +941,7 @@ export async function inboxChat(
             ...binding,
             project: flowPath === undefined ? null : projectFolder(flowPath),
             embedding: embeddingFlag(options.embedding),
-            defaultEmbedding: () => defaultEmbedding({ env: env.read }),
+            defaultEmbedding: () => defaultEmbedding({ env: env.read, store: connections }),
           })
         : resumeMemories(flow, resumed, options.memory ?? [], binding);
     if (host.start) {
@@ -962,6 +967,7 @@ export async function inboxChat(
       Object.assign(supplied, gathered);
       const keyRefusal = await preflightKeys(flow, cliCfg, supplied, io, {
         env,
+        connections,
         terminal: prompter,
         signal: stop.signal,
       });
@@ -983,7 +989,7 @@ export async function inboxChat(
     // A resume runs with the configs the log recorded: each move that can call a model first
     // checks their keys, prompting for a missing one on a terminal.
     const checkLlmConfigs =
-      resumed === null ? null : resumeKeyCheck({ env, terminal: prompter, signal: stop.signal });
+      resumed === null ? null : resumeKeyCheck({ env, connections, terminal: prompter, signal: stop.signal });
     // A node named `reply`, at any depth, is what the chat says.
     const onEvent = (event: RunEvent) => {
       view?.onEvent(event);
@@ -1008,7 +1014,8 @@ export async function inboxChat(
         ...(typeof host.tools === "function" ? host.tools(terminal) : host.tools),
         ask: terminal.askUser,
       },
-      models: deps.models,
+      // A test's models have their own connections.
+      ...(deps.models ? { models: deps.models } : { connections }),
       skills,
       env: env.read,
       signal: stop.signal,

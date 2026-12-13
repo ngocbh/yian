@@ -3146,6 +3146,15 @@ describe("auth provider setup", () => {
     expect([c.fake.listings, c.chat.built, existsSync(c.path)]).toEqual([[], [], false]);
   });
 
+  test("a key too short for a secret may be part of the endpoint or a header's name", async () => {
+    const c = checks();
+    Object.assign(c.env, { VLLM_API_KEY: "local", VLLM_BASE_URL: "http://localhost:8000/v1", GW_TOKEN: "g" });
+    expect(await runAuth(c, "vllm", { header: ["X-Local-local=GW_TOKEN"], model: "m1" })).toMatchObject({ code: 0 });
+    Object.assign(c.env, { VLLM_API_KEY: "localhos" });
+    const eight = await runAuth(c, "vllm", { header: [], model: "m1" });
+    expect(eight).toMatchObject({ code: 1, err: expect.stringMatching(/^The endpoint contains the API key/) });
+  });
+
   // Listing failure text is scrubbed of header values.
   test("the listing failure text is scrubbed of header values", async () => {
     const c = checks();

@@ -414,9 +414,11 @@ async function headers(
 
 /**
  * Throw if `endpoint` or a `--header` option of `specs` contains `key`, pasted there by mistake: run logs
- * hold a connection's endpoint and its headers' names. Messages never say where in the text.
+ * hold a connection's endpoint and its headers' names. Messages never say where in the text. A key under 8
+ * characters is no secret, as in `secretFormsOf`, and may well be part of an address: `local`, of `localhost`.
  */
 function checkKeyApart(key: string, endpoint: string, specs: readonly string[]): void {
+  if (key.length < 8) return;
   if (endpoint.includes(key)) {
     throw new AuthError("The endpoint contains the API key, which run logs would show; leave the key out of it");
   }

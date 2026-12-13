@@ -194,7 +194,7 @@ function groupsModel(): ScriptedModel {
 
 // --- the steps of a run, in order --- //
 
-test("an AGENT writes each model call, then each of its tool results, before the next call", async () => {
+test("an AGENT writes each model call, then which of its calls start, group by group, and each of their results, before the next call", async () => {
   const model = groupsModel();
   const tools = { lookup: topicTool("lookup", { safe: true }), save: topicTool("save") };
   const { log, result } = await run(model, { tools });
@@ -204,18 +204,25 @@ test("an AGENT writes each model call, then each of its tool results, before the
     "NodeStartedRecord",
     "llm_config 1",
     "model_call 2",
-    "tool_result 3",
+    "calls_started 3",
     "tool_result 4",
-    "model_call 5",
+    "calls_started 5",
     "tool_result 6",
-    "tool_result 7",
-    "tool_result 8",
-    "model_call 9",
+    "model_call 7",
+    "calls_started 8",
+    "tool_result 9",
+    "tool_result 10",
+    "calls_started 11",
+    "tool_result 12",
+    "model_call 13",
     "PoolCommitRecord",
     "PoolCommitRecord",
     "NodeSucceededRecord",
   ]);
   const written = steps(log);
+  expect(written.flatMap((step) => (step["kind"] === "calls_started" ? [[step["reply"], step["calls"]]] : []))).toEqual([
+    [2n, [0n]], [2n, [1n]], [7n, [0n, 1n]], [7n, [2n]],
+  ]);
   expect(written.filter((step) => step["kind"] === "tool_result").map((step) => step["call_id"])).toEqual([
     "call-a",
     "call-b",
@@ -240,15 +247,15 @@ test("an AGENT writes each model call, then each of its tool results, before the
     usage: null,
   });
   expect(first["request_sha256"]).toBe(requestSha256(model.requests[0]!));
-  expect(Object.hasOwn(written[1]!, "closed")).toBe(false);
+  expect(Object.hasOwn(results[0]!, "closed")).toBe(false);
 });
 
-test("each step has its start time, and a model call the time of its first event", async () => {
+test("a model call and a tool result have their start time, and a model call the time of its first event", async () => {
   const model = groupsModel();
   const tools = { lookup: topicTool("lookup", { safe: true }), save: topicTool("save") };
   const { log } = await run(model, { tools });
   const written = steps(log);
-  for (const step of written) expect(step["started_at"]).toMatch(TIME);
+  for (const step of written.filter((each) => each["kind"] !== "calls_started")) expect(step["started_at"]).toMatch(TIME);
   for (const step of written.filter((each) => each["kind"] === "model_call")) {
     expect(step["first_token_at"]).toMatch(TIME);
   }
@@ -274,8 +281,8 @@ test("safe calls write their results in finish order; the next request lists the
   expect(result.status, result.failure?.message).toBe("succeeded");
   const results = steps(log).filter((step) => step["kind"] === "tool_result");
   expect(results.map((step) => [step["n"], step["call_id"]])).toEqual([
-    [3, "call-y"],
-    [4, "call-x"],
+    [4, "call-y"],
+    [5, "call-x"],
   ]);
   expect(sentResults(model, 1).map((part) => part.callId)).toEqual(["call-x", "call-y"]);
 });
@@ -315,7 +322,7 @@ test("a resumed AGENT's tool call gets an idempotency key no earlier start used"
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { tools: { save }, flow, runId: "r" });
   keys.length = 0;
   const log = runLog();
-  // Cut at the second model_call: the first start wrote its config (n 1), its reply (n 2) and the tool's result (n 3).
+  // Cut at the second model_call: the first start wrote its config (n 1), its reply (n 2), the tool's start (n 3) and its result (n 4).
   const cut = seqOf(uncut.log, "tool_result") + 1;
   await crashAfter(cut, () => run(new ScriptedModel(replies(), CONFIG), { log, tools: { save }, flow, runId: "r" }));
   const resumed = await advance({
@@ -327,8 +334,8 @@ test("a resumed AGENT's tool call gets an idempotency key no earlier start used"
     models: serving(new ScriptedModel([calls(["call-b", "save", "b"]), textReply("done")], CONFIG)),
   });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
-  // Steps outlive the first start, so the live reply is step 5, after this start's config, and its key is new.
-  expect(keys).toEqual(["r/writer/2/0", "r/writer/5/0"]);
+  // Steps outlive the first start, so the live reply is step 6, after this start's config, and its key is new.
+  expect(keys).toEqual(["r/writer/2/0", "r/writer/6/0"]);
 });
 
 test("a reply whose arguments nest too deep still writes its model_call before the node fails", async () => {
@@ -710,7 +717,7 @@ test("a reply's media is a run file; the model_call and the next request hold it
   expect(result.status, result.failure?.message).toBe("succeeded");
   const name = `${createHash("sha256").update(Buffer.from(PNG, "base64")).digest("hex")}.png`;
   expect(readFileSync(join(log, "..", "media", name)).toString("base64")).toBe(PNG);
-  const [first, , second] = steps(log);
+  const [first, , , second] = steps(log);
   const media = ((first!["output"] as JsonObject)["parts"] as JsonObject[])[0]!;
   expect(media).toMatchObject({ type: "media", file: { uri: `media/${name}`, mime: "image/png", name } });
   expect(Object.hasOwn(media, "data")).toBe(false);

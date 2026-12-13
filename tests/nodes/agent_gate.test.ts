@@ -198,7 +198,7 @@ test("the hook decides a whole group before any call starts; a refusal is record
   ]);
   // Frozen, so the hook can't change what the tool gets.
   expect([asked[0], asked[0]!.arguments, asked[0]!.source, asked[0]!.scopes].every(Object.isFrozen)).toBe(true);
-  const [, refusal, allowed] = stepsOf(log);
+  const [, refusal, , allowed] = stepsOf(log);
   expect(refusal).toEqual({ kind: "tool_result", call_id: "c2", started_at: null, output: "No team tools.", is_error: true, closed: "refused" });
   expect(allowed).toMatchObject({ call_id: "c1", output: "lookup:x", is_error: false, note: "rule 7" });
   expect(read(model, 1)).toEqual([
@@ -380,7 +380,7 @@ test("a hold decided at once and a Promise still out when an interrupt lands wri
   expect(warnings).toEqual([]);
 });
 
-test("a stop while the hook decides writes nothing; the resume asks again about a resumable call and closes the other crashed", async () => {
+test("a stop while the hook decides writes nothing; the resume asks again about each call, none of which started", async () => {
   const decision = Promise.withResolvers<GateDecision>();
   const askedNow = Promise.withResolvers<void>();
   const first = asking(() => {
@@ -403,9 +403,9 @@ test("a stop while the hook decides writes nothing; the resume asks again about 
   const second = asking();
   const done = await advance(gated({ ...options, log }, second.hook));
   expect(done.status, done.failure?.message).toBe("succeeded");
-  expect(second.asked.map((call) => [call.tool, call.attempt])).toEqual([["lookup", 2]]);
-  expect(ran).toEqual(["lookup"]);
-  expect(shape(log)).toEqual(["model_call", "tool_result", "crashed", "model_call"]);
+  expect(second.asked.map((call) => [call.tool, call.attempt])).toEqual([["lookup", 1], ["team_a", 1]]);
+  expect(ran).toEqual(["lookup", "a"]);
+  expect(shape(log)).toEqual(["model_call", "calls_started", "tool_result", "tool_result", "model_call"]);
 });
 
 test("an interrupt from onEvent while a refusal is written skips the group's allowed call", async () => {
@@ -437,10 +437,10 @@ async function crashThenResume(at: number, hook: BeforeToolCall, ran: string[] =
   return { done, log };
 }
 
-test("a resend after a crash asks the hook again with its attempt; a replayed result isn't asked about", async () => {
+test("the hook is asked again after a crash, with the attempt the call's starts make it; a replayed result isn't asked about", async () => {
   const whole = await gatedRun("lookup", oneLookup(), () => undefined);
-  // Cut before the call's result, it is sent again; cut after, it is replayed.
-  for (const [kind, attempts] of [["model_call", [1, 2]], ["tool_result", [1]]] as const) {
+  // Cut before the call started, it runs as live; cut before its result, it is sent again; cut after, it is replayed.
+  for (const [kind, attempts] of [["model_call", [1, 1]], ["calls_started", [1, 2]], ["tool_result", [1]]] as const) {
     const { asked, hook } = asking();
     const { done } = await crashThenResume(through(whole.log, kind), hook);
     expect(done.status, done.failure?.message).toBe("succeeded");
@@ -448,14 +448,15 @@ test("a resend after a crash asks the hook again with its attempt; a replayed re
   }
 });
 
-test("a hook refusing a resend writes refused, not crashed", async () => {
+test("a resend the hook refuses is closed crashed: the model reads that its outcome is unknown, then the hook's text", async () => {
   const whole = await gatedRun("lookup", oneLookup(), () => undefined);
   const ran: string[] = [];
   const { asked, hook } = asking((call) => (call.attempt === 1 ? undefined : { refuse: "Not again." }));
-  const { done, log } = await crashThenResume(through(whole.log, "model_call"), hook, ran);
+  const { done, log } = await crashThenResume(through(whole.log, "calls_started"), hook, ran);
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect([asked.length, ran]).toEqual([2, ["lookup"]]);
-  expect(shape(log)).toEqual(["model_call", "refused", "model_call"]);
+  expect(shape(log)).toEqual(["model_call", "calls_started", "crashed", "model_call"]);
+  expect(stepsOf(log)[2]).toMatchObject({ output: `${TOOL_OUTCOME_UNKNOWN} Not again.`, is_error: true, started_at: null });
 });
 
 test("a resend with an interrupt pending is closed crashed without asking the hook", async () => {
@@ -477,12 +478,12 @@ test("a resend with an interrupt pending is closed crashed without asking the ho
   const { asked, hook } = asking();
   // Cut after the interrupt's record, before the call's result.
   await crashAfter(readRunLog(uncut).findIndex(({ kind }) => kind === "interrupted") + 1, () => waitRun(log, hook, ran));
-  expect(shape(log)).toEqual(["model_call"]);
+  expect(shape(log)).toEqual(["model_call", "calls_started"]);
   const done = await advance(gated({ env, log, tools: hostTools(ran), models: serving(new ScriptedModel([], CONFIG)) }, hook));
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(done.output).toBeNull();
   expect([asked.length, ran]).toEqual([1, ["wait"]]);
-  expect(shape(log)).toEqual(["model_call", "crashed", "interrupted"]);
+  expect(shape(log)).toEqual(["model_call", "calls_started", "crashed", "interrupted"]);
 });
 
 /**
@@ -654,7 +655,7 @@ test("a crash after the hook allows a flow call, before its pending step, asks a
   expect([asked, shape(log)]).toEqual([[[1, false]], ["model_call"]]);
   const done = await advance(gated({ env, log, models: serving(new ScriptedModel(replies().slice(1), CONFIG)) }, hook));
   expect(done.status, done.failure?.message).toBe("succeeded");
-  expect(asked).toEqual([[1, false], [2, false]]);
+  expect(asked).toEqual([[1, false], [1, false]]);
   expect([shape(log), scopesOf(log)]).toEqual([["model_call", "pending", "tool_result", "model_call"], ["reply/shout#0"]]);
 });
 
@@ -665,7 +666,7 @@ test("an allowed module, memory or flow call runs with its note on its first rec
   const { result, log, applied, quotes } = await ownRun(model, hook);
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect([asked.map((call) => call.tool), quotes, applied.length]).toEqual([["price", "lessons_append", "shout"], "quote ", 1]);
-  const [, price, append, flow, answer] = stepsOf(log);
+  const [, , price, , append, flow, answer] = stepsOf(log);
   expect([price, append]).toMatchObject([{ call_id: "c1", note: "ok price" }, { call_id: "c2", note: "ok lessons_append" }]);
   expect(flow).toMatchObject({ kind: "pending", flow: true, scope: "reply/shout#0", note: "ok shout" });
   // The flow's answer is the agent's, as the run shaped it: it holds no note.
@@ -791,9 +792,9 @@ test("a crash inside a flow call's scope asks the child again on resume, with th
     gated({ env, log, runId: "r", tools: hostTools([]), models: serving(new ScriptedModel(replies, CONFIG)) }, hook);
   const uncut = freshLog();
   await runFlow(flow, {}, run(uncut, () => undefined, nestedReplies()));
-  // Cut after `leaf`'s reply, before its call's result.
+  // Cut after `leaf`'s call started, before its result.
   const cut = readRunLog(uncut).findIndex(
-    ({ record }) => record instanceof NodeStepRecord && record.nodeId === leaf && record.step["kind"] === "model_call",
+    ({ record }) => record instanceof NodeStepRecord && record.nodeId === leaf && record.step["kind"] === "calls_started",
   ) + 1;
   const log = freshLog();
   const first = asking();
@@ -977,7 +978,7 @@ test.each<[string, BeforeToolCall | null]>([
   const model = new ScriptedModel([...turns, textReply("done")], CONFIG);
   let toolset = new ToolSet(hostTools([]));
   if (hook !== null) toolset = toolset.withGate(hook);
-  const steerInbox = { inbox: "m", queuedBesidesActions: () => false, read: () => null, interrupt: interrupt.signal, interruptedBy: () => null, interruptedSince: () => null, onSend: () => () => {} };
+  const steerInbox = { inbox: "m", queuedBesidesActions: () => false, read: () => null, interrupt: interrupt.signal, interruptedBy: () => null, onSend: () => () => {} };
   const output = await direct(model, toolset.forRun("r"), ["lookup", "team"], { signal: node.signal, steerInbox });
   expect((output as { value: unknown }).value).toBe("done");
   expect([node.live.size, interrupt.live.size]).toEqual([0, 0]);
@@ -1072,7 +1073,7 @@ test("a held call never runs: the calls before it and in its group run, and the 
   const first = await runFlow(await flowOf(NOTED), {}, gated(notedOptions(log, ran, heldReplies(), events), hook));
   expect(first.status, first.failure?.message).toBe("waiting");
   expect([ran, asked.map((call) => call.arguments["q"])]).toEqual([["later:0", "lookup:1", "a:3"], ["0", "1", "2", "3"]]);
-  expect(stepsOf(log)[2]).toEqual({
+  expect(stepsOf(log)[3]).toEqual({
     kind: "pending", call_id: heldId(2), tool: "team_a", tool_call_id: "c2", reply: 2n, index: 2n, held: true,
     source: { kind: "host", group: "team", tool: "a" }, group_end: 3n,
   });
@@ -1099,9 +1100,9 @@ test("a held call never runs: the calls before it and in its group run, and the 
 /**
  * Cut the life of a gated run of `replies`, holding the calls `held`, at every record from its
  * reply's model call on; resume and finish each cut run (`finish`), and check it. A held call never
- * runs, and has the host's answer when its hold was written, else a crashed closer (a resend can't
- * be held); each call in `once` runs at most once; each call in `after` (a run, by the `q` of the
- * hold it waits for) runs only after that hold's answer; and every call has one result.
+ * runs, and has the host's answer; each call in `once` runs once, or is closed crashed after its one
+ * run; each call in `after` (a run, by the `q` of the hold it waits for) runs only after that hold's
+ * answer; and every call has one result.
  */
 async function sweep(replies: () => Response[], held: string[], once: string[], after: Record<string, string>) {
   const flow = await flowOf(NOTED);
@@ -1147,17 +1148,12 @@ async function sweep(replies: () => Response[], held: string[], once: string[], 
       const steps = stepsOf(log);
       const results = steps.filter((step) => step["kind"] === "tool_result");
       for (const q of held) {
-        const answer = results.find((step) => step["call_id"] === `c${q}`)?.["output"];
-        const wrote = steps.some((step) => step["held"] === true && step["tool_call_id"] === `c${q}`);
-        expect(answer, `${where}: ${q}`).toBe(wrote ? "approved" : TOOL_OUTCOME_UNKNOWN);
+        expect(results.find((step) => step["call_id"] === `c${q}`)?.["output"], `${where}: ${q}`).toBe("approved");
         expect(ran.some((name) => name.endsWith(`:${q}`) && !name.startsWith("answer:")), `${where}: ${q} ran`).toBe(false);
       }
-      for (const name of once) expect(ran.filter((each) => each === name).length, `${where}: ${name}`).toBeLessThanOrEqual(1);
-      // A later call waits for a hold that was written; a cut before it leaves nothing to wait for.
+      for (const name of once) expect(ran.filter((each) => each === name), `${where}: ${name}`).toEqual([name]);
       for (const [name, hold] of Object.entries(after)) {
-        const answered = ran.indexOf(`answer:${hold}`);
-        const wrote = steps.some((step) => step["held"] === true && step["tool_call_id"] === `c${hold}`);
-        if (wrote && ran.includes(name)) expect(answered >= 0 && answered < ran.indexOf(name), `${where}: ${name} before ${hold}`).toBe(true);
+        expect(ran.includes(`answer:${hold}`) && ran.indexOf(`answer:${hold}`) < ran.indexOf(name), `${where}: ${name} before ${hold}`).toBe(true);
       }
       expect(ids.map((id) => results.filter((step) => step["call_id"] === id).length), where).toEqual(ids.map(() => 1));
     }
@@ -1448,31 +1444,31 @@ test("two crashes cutting a hold's resumable mate leave the later calls to run, 
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect([warnings, closersOf(log, ran).neverRan]).toEqual([[], []]);
   expect(ran).toEqual(["lookup:x", "lookup:x", "lookup:x", "answer:h2", "later:L0", "a:L1", "a:L2", "later:L3"]);
-  // Two evaluations began after h1's answer, which made h2 runnable.
-  expect(asked.filter((call) => call.arguments["q"] === "h2").map((call) => call.attempt)).toEqual([2]);
+  // Two starts began after h1's answer, which made h2 runnable, but none started it.
+  expect(asked.filter((call) => call.arguments["q"] === "h2").map((call) => call.attempt)).toEqual([1]);
 });
 
 test("a call cut alongside a hold is sent again when its tool is resumable, else closed crashed; it never runs fresh", async () => {
   const flow = await flowOf(NOTED);
   const uncut = freshLog();
   await runFlow(flow, {}, gated(notedOptions(uncut, [], heldReplies()), holding("2").hook));
-  // Cut right after the hold: its group's other calls started, and their results are lost.
+  // Cut once the hold's group started: the results of its other calls are lost.
   const log = freshLog();
   const ran: string[] = [];
   const { asked, hook } = holding("2");
-  await crashAfter(through(uncut, "pending"), () => runFlow(flow, {}, gated(notedOptions(log, ran, heldReplies()), hook)));
+  await crashAfter(recordAt(uncut, (step) => step["kind"] === "calls_started", 2), () => runFlow(flow, {}, gated(notedOptions(log, ran, heldReplies()), hook)));
   expect(ran).toEqual(["later:0", "lookup:1", "a:3"]);
   const resumed = await advance(gated(notedOptions(log, ran, heldReplies().slice(1)), hook));
   expect(resumed.status, resumed.failure?.message).toBe("waiting");
   expect(ran).toEqual(["later:0", "lookup:1", "a:3", "lookup:1"]);
   expect(asked.slice(4).map((call) => [call.arguments["q"], call.attempt])).toEqual([["1", 2]]);
-  expect(shape(log)).toEqual(["model_call", "tool_result", "pending", "tool_result", "crashed"]);
+  expect(shape(log)).toEqual(["model_call", "calls_started", "tool_result", "pending", "calls_started", "calls_started", "tool_result", "crashed"]);
   expect(pendingCalls(log).map((call) => call.callId)).toEqual([heldId(2)]);
 });
 
-test.each([false, true])("calls cut beside a second hold count their attempts from the first answer, and an interrupt (%s) never skips them", async (interrupted) => {
+test.each([false, true])("calls cut beside a second hold count their attempts by their starts, and an interrupt (%s) never skips them", async (interrupted) => {
   // [h1] [m] [h2, y, w] [z]. A crash before the first wait makes the start after the answer a
-  // second resume, so counting resumes since the reply would give y a third attempt.
+  // second resume: y's attempts count its own starts, not the node's.
   const replies = replying(["lookup", "h1"], ["later", "m"], ["lookup", "h2"], ["lookup", "y"], ["team_a", "w"], ["later", "z"]);
   const flow = await flowOf(NOTED);
   /** The record count up to and with the `nth` hold of the log at `log`. */
@@ -1491,11 +1487,11 @@ test.each([false, true])("calls cut beside a second hold count their attempts fr
   await runFlow(flow, {}, gated(notedOptions(uncut, [], replies()), holding("h1", "h2").hook));
   const whole = freshLog();
   await run(whole, [], holding("h1", "h2").hook, null);
-  // Cut after the second hold: y and w started beside it.
+  // Cut right after the second hold, once y and w started beside it.
   const log = freshLog();
   const ran: string[] = [];
   const { asked, hook } = holding("h1", "h2");
-  await run(log, ran, hook, holdAt(whole, 2));
+  await run(log, ran, hook, holdAt(whole, 2) + 1);
   expect(ran).toEqual(["later:m", "lookup:y", "a:w"]);
   if (interrupted) await interrupt(log, "m", { env });
   const done = await advance(gated(notedOptions(log, ran, replies().slice(1)), hook));
@@ -1670,8 +1666,8 @@ test("an interrupt closes a waiting hold, whose closer reads Not run, and skips 
   expect(done.output).toBeNull();
   expect(ran).toEqual(["later:0", "lookup:1", "a:3"]);
   const steps = stepsOf(log);
-  expect(steps[5]).toEqual({ kind: "tool_result", call_id: "c2", started_at: null, output: SKIPPED_TOOL_RESULT, is_error: true, closed: "interrupted" });
-  expect(shape(log).slice(5)).toEqual(["interrupted", "skipped", "skipped", "interrupted"]);
+  expect(steps[7]).toEqual({ kind: "tool_result", call_id: "c2", started_at: null, output: SKIPPED_TOOL_RESULT, is_error: true, closed: "interrupted" });
+  expect(shape(log).slice(7)).toEqual(["interrupted", "skipped", "skipped", "interrupted"]);
 });
 
 test("an honored interrupt that closed a hold and skipped the later calls stands across a crash at every record after it", async () => {
@@ -1718,7 +1714,7 @@ test.each<[string, (event: RunEvent) => boolean, boolean, string[], string[]]>([
     (event) => event instanceof ToolCallStarted && event.toolCallId === "c1",
     false,
     ["later:0", "lookup:1", "a:3"],
-    ["tool_result", "tool_result", "interrupted", "skipped", "skipped", "interrupted"],
+    ["calls_started", "tool_result", "tool_result", "interrupted", "skipped", "skipped", "interrupted"],
   ],
 ])("an interrupt delivered from onEvent as %s closes the hold or keeps its answer, and no later call starts", async (_, when, answer, runs, rest) => {
   const ran: string[] = [];
@@ -1734,12 +1730,12 @@ test.each<[string, (event: RunEvent) => boolean, boolean, string[], string[]]>([
   await Promise.all(delivered);
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(ran).toEqual(runs);
-  expect(shape(log)).toEqual(["model_call", "tool_result", "pending", ...rest]);
+  expect(shape(log)).toEqual(["model_call", "calls_started", "tool_result", "pending", ...rest]);
   const closer = stepsOf(log).find((step) => step["call_id"] === "c2" && step["kind"] === "tool_result");
   expect(closer).toMatchObject(answer ? { output: "approved" } : { output: SKIPPED_TOOL_RESULT, closed: "interrupted" });
 });
 
-test("a hold answered between its node's wake and the node reading its calls pends again; the later call then runs once, across a crash too", async () => {
+test("a hold answered between its node's wake and the node reading its calls is read at once; the later call then runs once, across a crash too", async () => {
   // Two holds in one group, then `later`. The first hold's answer, given as it is announced, wakes
   // the node; the second's lands from onEvent(NodeWoken), before the woken node reads its calls.
   const flow = await flowOf(NOTED);
@@ -1763,9 +1759,8 @@ test("a hold answered between its node's wake and the node reading its calls pen
   const uncut = freshLog();
   const ran: string[] = [];
   const { asked, events } = await run(uncut, ran, null);
-  // The wake saw the second answer recorded after it began, so it waited on that call again.
   const waits = events.filter((event) => event instanceof NodeWaiting).map((event) => (event as NodeWaiting).callIds);
-  expect(waits).toEqual([[heldId(0), heldId(1)], [heldId(1)]]);
+  expect(waits).toEqual([[heldId(0), heldId(1)]]);
   expect(ran).toEqual(["later:3"]);
   expect(asked.slice(2).map((call) => [call.tool, call.attempt])).toEqual([["later", 1]]);
   // A crash right after the second answer: the next start is the first evaluation to see it.
@@ -1843,8 +1838,8 @@ test("a replayed call whose view is a host's answer its steps don't hold fails t
 });
 
 test.each<[string, "hold" | "run"]>([
-  ["the hold's group was being written (skipFrom)", "hold"],
-  ["its group-mate ran (closePended, at the honor)", "run"],
+  ["the hold's group was being written", "hold"],
+  ["its group-mate ran", "run"],
 ])("a release in flight, then an interrupt, skips the released call, which never started, once %s", async (_, when) => {
   // [lookup h (held), lookup x]: the release and the interrupt land as the hold is recorded, or
   // while x runs. Each path settles the reply's pended calls, and finds h released.
@@ -1871,7 +1866,7 @@ test.each<[string, "hold" | "run"]>([
     return written.length;
   };
   const steps = new NodeSteps(1, [], record, [], undefined, true, { currentCalls: () => current });
-  const steerInbox = { inbox: "m", queuedBesidesActions: () => false, read: () => null, interrupt: interrupt.signal, interruptedBy: () => 7, interruptedSince: () => 7, onSend: () => () => {} };
+  const steerInbox = { inbox: "m", queuedBesidesActions: () => false, read: () => null, interrupt: interrupt.signal, interruptedBy: () => 7, onSend: () => () => {} };
   const toolset = new ToolSet({ lookup }).withGate(holding("h").hook).forRun("r");
   const model = new ScriptedModel([callReply(["lookup", { q: "h" }, "ch"], ["lookup", { q: "x" }, "cx"])], CONFIG);
   expect(await direct(model, toolset, ["lookup"], { steps, steerInbox })).toEqual(new Interrupted(7));
@@ -1899,11 +1894,11 @@ test("a resend the hook holds is closed crashed with a warning, since it may hav
   const { asked, hook } = asking((call) => (call.attempt === 1 ? undefined : pending()));
   const { done, log } = await withWarnings(
     (text) => void warnings.push(text),
-    () => crashThenResume(through(whole.log, "model_call"), hook, ran),
+    () => crashThenResume(through(whole.log, "calls_started"), hook, ran),
   );
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect([asked.length, ran]).toEqual([2, ["lookup"]]);
-  expect(shape(log)).toEqual(["model_call", "crashed", "model_call"]);
+  expect(shape(log)).toEqual(["model_call", "calls_started", "crashed", "model_call"]);
   expect(warnings).toEqual(["node 'reply': beforeToolCall held tool 'lookup', sent again after a cut; it may have run, so it is closed crashed"]);
 });
 
@@ -1969,9 +1964,9 @@ test("the hook sees what a call acts on as its tool's target, never the model's 
   expect(seen).toEqual(asked.map((call) => call.callId));
   const target = asked[0]!.target!;
   expect([target, target["held"], (target["held"] as JsonObject)["arguments"]].every(Object.isFrozen)).toBe(true);
-  expect(stepsOf(log)[2]).toMatchObject({ call_id: "c2", output: "Never rm.", closed: "refused" });
+  expect(stepsOf(log)[3]).toMatchObject({ call_id: "c2", output: "Never rm.", closed: "refused" });
   // The hold records it, so a host rebuilds its card from the log after a restart.
-  expect(stepsOf(log)[3]).toMatchObject({ held: true, target: targets[2] });
+  expect(stepsOf(log)[4]).toMatchObject({ held: true, target: targets[2] });
   expect(pendingCalls(log).map((call) => [call.callId, call.target])).toEqual([["r/reply/2/2", targets[2]!]]);
   await release(log, "r/reply/2/2", { env });
   const model = new ScriptedModel(replies().slice(1), CONFIG);

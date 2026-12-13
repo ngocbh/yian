@@ -220,6 +220,8 @@ const pendingStep = (node: string, n: number, index: number, toolCallId: string,
   index: BigInt(index),
   ...extra,
 });
+/** An agent's `calls_started` step naming `calls` of its reply 1. */
+const startedStep = (...calls: number[]) => ({ kind: "calls_started", reply: 1n, calls: calls.map(BigInt) });
 const closerStep = (toolCallId: string, closed: string) => ({
   kind: "tool_result",
   call_id: toolCallId,
@@ -235,13 +237,18 @@ function commitStep(log: RunLog, state: RunState, node: string, body: Record<str
   return prepared.expectedSequence;
 }
 
-/** `a` runs with an open call `c1`; `w` waits on its call `c1` with steer inbox msgs; `w2` waits on other. */
-function interruptible() {
+/**
+ * `a` runs with an open call `c1`, and started the calls `more` of the same reply; `w` waits on its
+ * call `c1` with steer inbox msgs; `w2` waits on other.
+ */
+function interruptible(...more: string[]) {
   const run = readersFlow();
   const { log, state } = run;
   for (const node of ["a", "w", "w2", "t"]) commitPrepared(log, state, prepareNodeStarted(state, node));
   for (const node of ["a", "w", "w2"]) {
-    commitStep(log, state, node, replyStep(["c1", "ask_user"]));
+    const calls = ["c1", ...(node === "a" ? more : [])];
+    commitStep(log, state, node, replyStep(...calls.map((id): [string, string] => [id, "ask_user"])));
+    commitStep(log, state, node, startedStep(...calls.keys()));
     commitStep(log, state, node, pendingStep(node, 1, 0, "c1"));
   }
   commitPrepared(log, state, prepareNodeWaiting(state, "w", { callIds: [agentCall("w", 1, 0)], steerInbox: "msgs" }));
@@ -375,6 +382,7 @@ test("prepareAppliedStop names the opener and each waiting reader without an int
   interruptNow(run, []);
   startUpTo(run, "t");
   commitStep(log, state, "w", replyStep(["c1", "ask_user"]));
+  commitStep(log, state, "w", startedStep(0));
   commitStep(log, state, "w", pendingStep("w", 1, 0, "c1"));
   commitPrepared(log, state, prepareNodeWaiting(state, "w", { callIds: [agentCall("w", 1, 0)], steerInbox: "msgs" }));
   const prepared = prepareAppliedStop(state, "msgs", "a");
@@ -400,33 +408,14 @@ test("prepareAppliedStop also names each other reader in flight its wiring binds
   expect([...run.state.waits.interrupts.keys()]).toEqual(["w", "a"]);
 });
 
-test("a live press lists the bound readers that haven't opened the inbox as unopened; an offline one names its crashed readers plainly", () => {
+test("a live press names the bound readers in flight that haven't opened the inbox too, as an offline one does", () => {
   const run = readersFlow();
   waitTake(run);
   const live = prepareInterrupt(run.state, "msgs", ["w"])!.record as InterruptedRecord;
-  expect([[...live.nodes], [...live.unopened]]).toEqual([["w", "a"], ["a"]]);
-  expect((prepareInterrupt(run.state, "msgs")!.record as InterruptedRecord).unopened).toEqual([]);
-  // Replayed: an unopened node is in flight; a waiting one can't be.
-  expect(() => prepareRecord(run.state, new InterruptedRecord("msgs", ["t2"], { unopened: ["t2"] }))).toThrow();
+  expect([...live.nodes]).toEqual(["w", "a"]);
+  expect([...(prepareInterrupt(run.state, "msgs")!.record as InterruptedRecord).nodes].sort()).toEqual(["a", "w"]);
   commitPrepared(run.log, run.state, prepareRecord(run.state, live));
-  // It takes the interrupt as it opens the inbox, as one does a Stop: its evaluation began with it.
-  expect(run.state.waits._appliedStops.get("a")).toBe(run.state.nextSequence - 1);
-  expect(run.state.waits._appliedStops.has("w")).toBe(false);
-});
-
-test("an unopened node must be in flight, and a record the run applies for a Stop lists none", () => {
-  const run = readersFlow();
-  startUpTo(run, "w2");
-  commitPrepared(run.log, run.state, prepareRunResumed(run.state, { numWorkers: 0 }));
-  expect(() => prepareRecord(run.state, new InterruptedRecord("msgs", ["a"], { unopened: ["a"] }))).toThrow(
-    "Interrupted lists node 'a' as unopened, but it isn't in flight",
-  );
-  const fresh = readersFlow();
-  interruptNow(fresh, []);
-  startUpTo(fresh, "w2");
-  expect(() => prepareRecord(fresh.state, new InterruptedRecord("msgs", ["a", "w"], { unopened: ["w"] }))).toThrow(
-    "Interrupted while a Stop stands on 'msgs' lists no unopened node",
-  );
+  expect([...run.state.waits.interrupts.keys()]).toEqual(["w", "a"]);
 });
 
 test("a record names only nodes bound to its inbox, a retried one only as a cut would, and under a Stop exactly the cut's", () => {
@@ -458,6 +447,7 @@ test("a fenced cut leaves a waiting reader that started after seen, which a repl
   // w starts after seen and waits reading msgs; then t2's take on msgs waits: a pickup.
   startUpTo(run, "w");
   commitStep(log, state, "w", replyStep(["c1", "ask_user"]));
+  commitStep(log, state, "w", startedStep(0));
   commitStep(log, state, "w", pendingStep("w", 1, 0, "c1"));
   commitPrepared(log, state, prepareNodeWaiting(state, "w", { callIds: [agentCall("w", 1, 0)], steerInbox: "msgs" }));
   waitTake(run);
@@ -479,7 +469,7 @@ test("an applied Stop carries the standing Stop's by; a replayed one carrying an
   );
   expect(state.waits.stops.get("msgs")).toEqual({ seq: host.expectedSequence, by: ADA });
   commitPrepared(log, state, prepared);
-  expect([state.waits.stops.size, state.waits._appliedStops.get("a")]).toEqual([0, host.expectedSequence]);
+  expect(state.waits.stops.size).toBe(0);
 });
 
 test("prepareAppliedStop refusals: unknown inbox, not started, ended", () => {
@@ -590,7 +580,7 @@ test("an agent writes one interrupted closer for its call the record closed", ()
 });
 
 test("a pending step after the record registers its call closed and withdraws it from the host", () => {
-  const { log, state } = interruptible();
+  const { log, state } = interruptible("c2", "c3");
   commitStep(log, state, "a", pendingStep("a", 1, 1, "c2"));
   commitPrepared(log, state, prepareInterrupt(state, "msgs", ["a"])!);
   const prepared = prepareNodeStep(state, "a", pendingStep("a", 1, 2, "c3"));
@@ -621,6 +611,7 @@ test("a timeout re-wait whose open call an interrupt closed in between is accept
   const { log, state } = run;
   commitPrepared(log, state, prepareNodeStarted(state, "a"));
   commitStep(log, state, "a", replyStep(["ask", "ask_user"], ["hold", "ask_user"]));
+  commitStep(log, state, "a", startedStep(0, 1));
   commitStep(log, state, "a", pendingStep("a", 1, 0, "ask", { deadline: "2026-10-21T00:00:00.000Z" }));
   commitStep(log, state, "a", pendingStep("a", 1, 1, "hold"));
   const [ask, hold] = [agentCall("a", 1, 0), agentCall("a", 1, 1)];
@@ -651,20 +642,11 @@ describe("stops", () => {
     expect(fold(...START, new NodeStartedRecord("reply"), stop("msgs", ["reply"])).stops.size).toBe(0);
   });
 
-  test("the record the run applies for a Stop uses it up and keeps its seq, which the in-flight reader it names holds until it honors or settles", () => {
+  test("the record the run applies for a Stop uses it up, and interrupts each reader it names", () => {
     // 2 the host's Stop, 3 reply starts, 4 w waits reading msgs, 5 the applied record naming both.
     const records = [...START, stop("msgs"), new NodeStartedRecord("reply"), new NodeWaitingRecord("w", ["r/w"], { steerInbox: "msgs" })];
     const w = fold(...records, stop("msgs", ["reply", "w"]));
-    expect([w.stops.size, [...w._appliedStops], [...w.interrupts]]).toEqual([
-      0,
-      [["reply", 2]],
-      [["reply", 5], ["w", 5]],
-    ]);
-    expect([...WaitsState.fromJSON(JSON.parse(JSON.stringify(w.toJSON())))._appliedStops]).toEqual([["reply", 2]]);
-    expect(fold(...records, stop("msgs", ["reply", "w"]), honor("reply", 1, 5))._appliedStops.size).toBe(0);
-    expect(fold(...records, stop("msgs", ["reply", "w"]), new NodeSucceededRecord("reply", 1))._appliedStops.size).toBe(0);
-    // The host's own record names a reader with no Stop standing yet.
-    expect(fold(...START, new NodeStartedRecord("reply"), stop("msgs", ["reply"]))._appliedStops.size).toBe(0);
+    expect([w.stops.size, [...w.interrupts]]).toEqual([0, [["reply", 5], ["w", 5]]]);
   });
 
   test("a Stop that stopped no one stands through run_waiting, a host stop and a resume", () => {

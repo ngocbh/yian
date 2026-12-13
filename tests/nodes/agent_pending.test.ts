@@ -105,7 +105,7 @@ test("one call pends, its sibling's result is written, the agent waits; complete
 
   expect(result.status, result.failure?.message).toBe("waiting");
   expect(result.waits.map((w) => [w.node, w.callId, w.tool, w.settled])).toEqual([["agent", "r/agent/2/0", "ask_user", false]]);
-  expect(kinds(log).slice(-5)).toEqual(["model_call", "pending", "tool_result", "node_waiting", "run_waiting"]);
+  expect(kinds(log).slice(-7)).toEqual(["model_call", "calls_started", "pending", "calls_started", "tool_result", "node_waiting", "run_waiting"]);
   expect(pendingCalls(log).map((c) => [c.callId, c.tool, c.arguments])).toEqual([["r/agent/2/0", "ask_user", { question: "Ship?" }]]);
 
   expect(await complete(log, "r/agent/2/0", { output: "yes" })).toBeNumber();
@@ -162,6 +162,7 @@ test("a complete landing while a sibling still runs is accepted, and the node wa
   const all = kinds(log);
   expect(all.slice(all.indexOf("pending"), all.indexOf("node_woken") + 1)).toEqual([
     "pending",
+    "calls_started",
     "tool_result",
     "tool_result",
     "node_waiting",

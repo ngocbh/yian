@@ -217,8 +217,9 @@ function expectAgentCalls(seen: ToolContext[], db: Db): void {
     expect(ctx.attempt).toBe(1);
     expect(ctx.runId).toBe("run-7f3a");
   }
-  // The first reply is step 1 and its results steps 2 and 3, so the second reply is step 4.
-  expect(seen.map((ctx) => ctx.callId)).toEqual(["run-7f3a/worker/2/0", "run-7f3a/worker/2/1", "run-7f3a/worker/5/0"]);
+  // The first reply is step 2, after the config. Each of its calls runs alone and takes two steps, its
+  // start and its result, so the second reply is step 7.
+  expect(seen.map((ctx) => ctx.callId)).toEqual(["run-7f3a/worker/2/0", "run-7f3a/worker/2/1", "run-7f3a/worker/7/0"]);
   expect(new Set(seen.map((ctx) => ctx.callId)).size).toBe(3);
 }
 

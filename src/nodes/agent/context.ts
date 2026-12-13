@@ -42,7 +42,7 @@ import { YianRangeError } from "../../typesys/errors.ts";
 import { eventBytes, type JsonObject, logJson, oneLineJson } from "../../typesys/json.ts";
 import { FileRef, jsonSafeText, type Type, type ValueRecord } from "../../typesys/values.ts";
 import { type BackgroundMove, CapabilityFault, type NodeBackground, type NodeCaps, type ShownEnd, type SteerInbox } from "../base.ts";
-import type { NodeSteps } from "../contracts.ts";
+import { CALLS_STARTED_STEP, type NodeSteps } from "../contracts.ts";
 import type { CloserReason } from "./results.ts";
 import { foldSteps, type NumberedStep, type SteerRender, type StepExchange, steerValues } from "./messages.ts";
 
@@ -249,10 +249,6 @@ export interface RecordedResult {
   readonly isError: boolean;
   /** `skipped`, `crashed`, `timed_out` or `interrupted` for a result yian wrote in place of running the call, else `null`. */
   readonly closed: string | null;
-  /** The `n` of its `tool_result` step. */
-  readonly n: number;
-  /** Whether it is a yield: the call moved to the background. */
-  readonly moved: boolean;
 }
 
 /**
@@ -286,8 +282,8 @@ export interface PriorAttempts {
  * `foldSteps` groups them: each logical call is taken back (`takeRecorded`) in place of
  * calling the model, and the retried attempts after the last one are the next live call's
  * (`priorAttempts`). Each `tool_result` is found by its reply and its call id (`recordedResult`),
- * each `pending` step by its call id, a hold's apart (`recordedPending`, `recordedHold`), and each
- * host's `released` step by its call id (`recordedRelease`).
+ * each hold and each host's `released` step by its call id (`recordedHold`, `recordedRelease`), and
+ * how often a call started by its reply and its place in it (`recordedStarts`).
  * The `steer` steps before a logical call are handed back (`takeRecordedSteers`), in order, before
  * it, with the values the engine attached to each copy; those after the last call are handed back
  * after it. An `interrupted` step, the honor of a host interrupt, ends the replay where it was
@@ -302,8 +298,6 @@ export class AgentSteps {
   readonly #scrub: (error: unknown) => unknown;
   readonly #nodeId: string;
   #count = 0;
-  /** The `n` of the last step this start wrote, or `null`. */
-  #lastWritten: number | null = null;
   /** The recorded logical calls, each its failed attempts then its reply or its last failure. */
   readonly #calls: readonly (readonly NumberedStep[])[];
   /** How many of `#calls` were taken. */
@@ -312,12 +306,12 @@ export class AgentSteps {
   #trailing: readonly NumberedStep[];
   /** The recorded tool results, by the `n` of the reply they answer, then by call id. */
   readonly #results: ReadonlyMap<number, StepExchange["results"]>;
-  /** The `n` of each recorded `pending` step that isn't a hold, by its yian call id. */
-  readonly #pending: ReadonlyMap<string, number>;
   /** The `group_end` of each recorded hold, by its yian call id. */
   readonly #holds: ReadonlyMap<string, number>;
-  /** The `n` of each recorded `released` step, by the yian call id it releases. */
-  readonly #released: ReadonlyMap<string, number>;
+  /** The yian call ids the recorded `released` steps release. */
+  readonly #released: ReadonlySet<string>;
+  /** How many recorded `calls_started` steps name a call, by `<reply>/<index>`. */
+  readonly #starts = new Map<string, number>();
   /** The `n` of the latest reply this start took or recorded, which its `tool_result` steps answer. */
   #reply: number | null = null;
   /** The result keys (`call_id`) of the `tool_result` steps this start wrote for `#reply`. */
@@ -360,16 +354,18 @@ export class AgentSteps {
     this.#calls = exchanges.map((exchange) => exchange.attempts);
     this.#trailing = open.attempts;
     this.#results = new Map(exchanges.map((exchange) => [exchange.attempts.at(-1)!.n, exchange.results]));
-    const pending = (steps?.prior ?? []).flatMap((step, index) => (step["kind"] === "pending" ? [{ step, n: index + 1 }] : []));
-    this.#pending = new Map(pending.filter(({ step }) => step["held"] !== true).map(({ step, n }) => [step["call_id"] as string, n]));
-    this.#holds = new Map(
-      pending
-        .filter(({ step }) => step["held"] === true)
-        .map(({ step }) => [step["call_id"] as string, Number(step["group_end"])]),
-    );
-    const released = (steps?.prior ?? []).flatMap((step, index) => (step["kind"] === "released" ? [{ step, n: index + 1 }] : []));
-    this.#released = new Map(released.map(({ step, n }) => [step["call_id"] as string, n]));
-    for (const step of steps?.prior ?? []) {
+    const prior = steps?.prior ?? [];
+    const holds = prior.filter((step) => step["kind"] === "pending" && step["held"] === true);
+    this.#holds = new Map(holds.map((step) => [step["call_id"] as string, Number(step["group_end"])]));
+    this.#released = new Set(prior.filter((step) => step["kind"] === "released").map((step) => step["call_id"] as string));
+    for (const step of prior) {
+      if (step["kind"] !== CALLS_STARTED_STEP) continue;
+      for (const index of step["calls"] as readonly unknown[]) {
+        const key = `${step["reply"]}/${index}`;
+        this.#starts.set(key, (this.#starts.get(key) ?? 0) + 1);
+      }
+    }
+    for (const step of prior) {
       if (step["kind"] !== "pending" || step["flow"] !== true) continue;
       const tool = step["tool"] as string;
       this.#flowCalls.set(tool, (this.#flowCalls.get(tool) ?? 0) + 1);
@@ -478,17 +474,15 @@ export class AgentSteps {
       output: step["output"] as string,
       isError: step["is_error"] === true,
       closed: typeof closed === "string" ? closed : null,
-      n: recorded.n,
-      moved: step["background"] != null,
     };
   }
 
   /**
-   * Return the `n` of the `pending` step an earlier start recorded for yian call `callId`, or
-   * `null`; a hold's is `recordedHold`'s.
+   * Return how many times earlier starts started call `index` of the reply whose `model_call` step is
+   * `n`: the `calls_started` steps naming it. A call with none never started.
    */
-  recordedPending(callId: string): number | null {
-    return this.#pending.get(callId) ?? null;
+  recordedStarts(n: number, index: number): number {
+    return this.#starts.get(`${n}/${index}`) ?? 0;
   }
 
   /**
@@ -499,9 +493,9 @@ export class AgentSteps {
     return this.#holds.get(callId) ?? null;
   }
 
-  /** Return the `n` of the `released` step a host recorded for yian call `callId`, or `null` when none did. */
-  recordedRelease(callId: string): number | null {
-    return this.#released.get(callId) ?? null;
+  /** Whether a host recorded its release of yian call `callId`. */
+  recordedRelease(callId: string): boolean {
+    return this.#released.has(callId);
   }
 
   /**
@@ -623,6 +617,16 @@ export class AgentSteps {
       error: errorStep(this.#scrub(error)),
       retry_in: call.retryIn,
     });
+  }
+
+  /**
+   * Write that `calls`, places among the tool calls of the reply whose `model_call` step is `n`,
+   * start now, together, as a `calls_started` step. It is on disk when this returns.
+   *
+   * @throws Whatever `NodeSteps.record` throws: then none of them may start.
+   */
+  callsStarted(n: number, calls: readonly number[]): void {
+    this.#record({ kind: CALLS_STARTED_STEP, reply: BigInt(n), calls: calls.map(BigInt) });
   }
 
   /**
@@ -790,13 +794,7 @@ export class AgentSteps {
   }
 
   #record(step: ValueRecord, options?: { settled?: boolean }): number {
-    this.#lastWritten = this.#steps === undefined ? ++this.#count : this.#steps.record(step, options);
-    return this.#lastWritten;
-  }
-
-  /** The `n` of the last step this start wrote, or `null` before any. */
-  lastWritten(): number | null {
-    return this.#lastWritten;
+    return this.#steps === undefined ? ++this.#count : this.#steps.record(step, options);
   }
 }
 

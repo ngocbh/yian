@@ -1336,8 +1336,8 @@ describe("a restart of an agent offered an array", () => {
     return log;
   }
 
-  /** What a model reads, after why a call's tool is gone, when the call may have started. */
-  const FIRST_RUN = ". How its first run ended is unknown; check before retrying.";
+  /** What a model reads of a call that started once its tool is gone for the reason `why`. */
+  const startedThen = (why: string) => `${TOOL_OUTCOME_UNKNOWN} ${why}`;
 
   test("a call a cut stopped is closed crashed unless its tool is resumable, whatever the next call passes", async () => {
     const gone = toolGroups({});
@@ -1347,8 +1347,8 @@ describe("a restart of an agent offered an array", () => {
       [{}, { mcp: gone }, TOOL_OUTCOME_UNKNOWN, 1],
       [{}, notes(noted("sync", changed)), TOOL_OUTCOME_UNKNOWN, 1],
       [{ resumable: true }, notes(noted("sync", { resumable: true })), "sync ran", 2],
-      [{ resumable: true }, { mcp: gone }, `tool group 'notes' isn't available now${FIRST_RUN}`, 1],
-      [{ resumable: true }, notes(noted("sync", { resumable: true, ...changed })), `tool 'notes_sync' isn't available now: its group changed${FIRST_RUN}`, 1],
+      [{ resumable: true }, { mcp: gone }, startedThen("tool group 'notes' isn't available now"), 1],
+      [{ resumable: true }, notes(noted("sync", { resumable: true, ...changed })), startedThen("tool 'notes_sync' isn't available now: its group changed"), 1],
     ] as const) {
       ran = [];
       const log = await cutInCall("sync", over);
@@ -1379,7 +1379,7 @@ describe("a restart of an agent offered an array", () => {
     expect(cut).toBe(true);
     const result = await advance({ ...options, tools: notes(ask, noted("sync", { ...over, description: "Another." })) });
     expect(result.status).toBe(status as never);
-    expect(resultsOf(log)["c2"]).toBe(`tool 'notes_sync' isn't available now: its group changed${FIRST_RUN}`);
+    expect(resultsOf(log)["c2"]).toBe(startedThen("tool 'notes_sync' isn't available now: its group changed"));
   });
 
   test("ends from a cut after every record, its set emptied or one tool changed, and runs no call twice", async () => {
@@ -1415,11 +1415,8 @@ describe("a restart of an agent offered an array", () => {
           const gone = what === "emptied" || name === "sync";
           // A start the cut left without an offer is offered the groups of now.
           const now = offered ? (gone ? texts[what] : `${name} ran`) : what === "emptied" ? `Unavailable tool: notes_${name}` : `${name} ran`;
-          // The log doesn't say which calls a gone tool could run beside, so one after a call that a cut
-          // stopped may have started too.
-          const sibling = what === "emptied" && name === "sync" ? ["c1", "c3"][(index - 1) / 2]! : call;
-          const started = [call, sibling].some((each) => before.includes(each) && answered[each] === undefined);
-          const wanted = answered[call] ?? (!started ? now : name === "read" ? TOOL_OUTCOME_UNKNOWN : `${now}${FIRST_RUN}`);
+          const started = before.includes(call) && answered[call] === undefined;
+          const wanted = answered[call] ?? (!started ? now : name === "read" ? TOOL_OUTCOME_UNKNOWN : startedThen(now));
           expect(resultsOf(log)[call], `${at}: ${call}`).toEqual(wanted);
           seen.add(wanted);
         }
@@ -1427,10 +1424,10 @@ describe("a restart of an agent offered an array", () => {
       }
     }
     expect(seen).toContain(TOOL_OUTCOME_UNKNOWN);
-    for (const text of Object.values(texts)) for (const end of ["", FIRST_RUN]) expect(seen).toContain(`${text}${end}`);
+    for (const text of Object.values(texts)) for (const each of [text, startedThen(text)]) expect(seen).toContain(each);
   }, 60_000);
 
-  test("a resumable call behind one a cut stopped reads that its tool is gone, and that it may have run only once a resume reached it", async () => {
+  test("a resumable call behind one a cut stopped reads that its tool is gone, and that its outcome is unknown only once a resume started it", async () => {
     const flow = await loadFlow(worker("mcp"));
     let cut = false;
     const stuck = (name: string) => noted(name, { resumable: true, execute: () => ((cut = true), ran.push(name), "never recorded") });
@@ -1446,7 +1443,7 @@ describe("a restart of an agent offered an array", () => {
       // This resume records `c1`, starts `c2` and is cut.
       if (resumed) await crashWhen(() => cut, () => advance({ log, tools: notes(read, stuck("sync")), models: serving(new ScriptedModel([], CONFIG)) }));
       const result = await advance({ log, tools: notes(read, other), models: serving(new ScriptedModel([textReply("done")], CONFIG)) });
-      expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "read ran", c2: resumed ? `${gone}${FIRST_RUN}` : gone }]);
+      expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "read ran", c2: resumed ? startedThen(gone) : gone }]);
       expect(ran.includes("sync")).toBe(resumed);
     }
   });

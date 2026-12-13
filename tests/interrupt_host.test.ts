@@ -800,8 +800,8 @@ test("a host interrupt reaches a running tool as ctx.interrupted: its early resu
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(done.output).toBeNull();
   expect(seen).toEqual([{ attempt: 1, start: [false, false], end: [true, false] }]);
-  expect(stepKinds(log, "reply")).toEqual(["model_call", "tool_result", "interrupted"]);
-  expect(stepsOf(log, "reply")[1]).toMatchObject({ call_id: "c1", output: "stopped", is_error: false });
+  expect(stepKinds(log, "reply")).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
+  expect(stepsOf(log, "reply")[2]).toMatchObject({ call_id: "c1", output: "stopped", is_error: false });
 });
 
 test("a resume replays a call's recorded early result: the tool isn't called again, and the agent honors the interrupt", async () => {
@@ -810,14 +810,14 @@ test("a resume replays a call's recorded early result: the tool isn't called aga
   const seen: WaitSeen[] = [];
   const log = freshLog();
   await crashAfter(kinds(whole).indexOf("tool_result") + 1, () => interruptedWait(log, seen));
-  expect(stepKinds(log, "reply")).toEqual(["model_call", "tool_result"]);
+  expect(stepKinds(log, "reply")).toEqual(["model_call", "calls_started", "tool_result"]);
   const model = new ScriptedModel([], CONFIG);
   const done = await advance({ env, log, tools: waiting(seen), models: serving(model) });
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(done.output).toBeNull();
   expect(model.requests).toHaveLength(0);
   expect(seen).toHaveLength(1);
-  expect(stepKinds(log, "reply")).toEqual(["model_call", "tool_result", "interrupted"]);
+  expect(stepKinds(log, "reply")).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
 });
 
 test("a resumable call a crash cut off is sent again with ctx.interrupted aborted from its start while the agent holds the interrupt", async () => {
@@ -827,15 +827,15 @@ test("a resumable call a crash cut off is sent again with ctx.interrupted aborte
   const log = freshLog();
   // Cut after the interrupt's record, before the call's result.
   await crashAfter(kinds(whole).indexOf("interrupted") + 1, () => interruptedWait(log, seen));
-  expect(stepKinds(log, "reply")).toEqual(["model_call"]);
+  expect(stepKinds(log, "reply")).toEqual(["model_call", "calls_started"]);
   const model = new ScriptedModel([], CONFIG);
   const done = await advance({ env, log, tools: waiting(seen), models: serving(model) });
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(done.output).toBeNull();
   expect(model.requests).toHaveLength(0);
   expect(seen.at(-1)).toEqual({ attempt: 2, start: [true, false], end: [true, false] });
-  expect(stepKinds(log, "reply")).toEqual(["model_call", "tool_result", "interrupted"]);
-  expect(stepsOf(log, "reply")[1]).toMatchObject({ call_id: "c1", output: "stopped" });
+  expect(stepKinds(log, "reply")).toEqual(["model_call", "calls_started", "calls_started", "tool_result", "interrupted"]);
+  expect(stepsOf(log, "reply")[3]).toMatchObject({ call_id: "c1", output: "stopped" });
 });
 
 // --- An interrupt that cuts only the readers open now (`until: "now"`) ------------------------ //
@@ -1154,11 +1154,12 @@ test.each([1, 0])(
     const drive = (log: string, model: ScriptedModel, slow: typeof ok) => ({ env, log, tools: { slow }, models: serving(model), runId: "r" });
     const whole = freshLog();
     await runFlow(flow, {}, { ...drive(whole, script(), ok), numWorkers: 2 });
-    const calls = kinds(whole).flatMap((kind, index) => (kind === "model_call" ? [index] : []));
+    // Both readers' calls have started.
+    const started = kinds(whole).flatMap((kind, index) => (kind === "calls_started" ? [index] : []));
     /** Resume a run both readers crashed in, pressing Esc from p's resent call while q waits its turn; cut at `cut`. */
     const life = async (cut: number | null) => {
       const log = freshLog();
-      await crashAfter(calls[1]! + 1, () => runFlow(flow, {}, { ...drive(log, script(), ok), numWorkers: 2 }));
+      await crashAfter(started[1]! + 1, () => runFlow(flow, {}, { ...drive(log, script(), ok), numWorkers: 2 }));
       const after: string[] = [];
       let pressed: Promise<unknown> | null = null;
       const pressing = tool({
@@ -1181,7 +1182,6 @@ test.each([1, 0])(
     const uncut = await life(null);
     expect(uncut.press).toMatchObject({ nodes: ["p", "q"] });
     expect(stopsAt(uncut.log)).toEqual([["p", "q"]]);
-    expect((readRunLog(uncut.log).find(({ record }) => record instanceof InterruptedRecord)!.record as InterruptedRecord).unopened).toEqual([]);
     // q's call the crash cut is sent again under the interrupt, as a resumable call is, and sees it.
     expect([uncut.done.status, uncut.done.output, uncut.after, uncut.requests]).toEqual(["succeeded", "-/-", ["resend r/q/2/0"], 0]);
     const records = readRunLog(uncut.log).length;

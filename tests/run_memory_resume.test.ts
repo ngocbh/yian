@@ -63,16 +63,16 @@ function scripted(replies: Reply[]): ScriptedModel {
 /** The replies of a run that appends `second` to `a.md`, then answers. */
 const appendReplies = (): Reply[] => [callReply(["lessons_append", { path: "a.md", text: "second" }, "c1"]), textReply("done")];
 
-/** Run `FLOW` over `log`, crashing once the reply's `model_call` step is written. */
+/** Run `FLOW` over `log`, crashing once its append's `calls_started` step is written. */
 async function crashedRun(log: string, inputs: Record<string, unknown>, options: RunFlowOptions = {}): Promise<void> {
-  // The k-th record is the AGENT's first node step (its model_call); the append runs after it.
+  // The k-th record says that the append started; it runs after it.
   const probe = runLog();
   await runFlow(await loadFlow(FLOW), { lessons: new FileMemory({ root: folder(), id: "t/probe" }) }, {
     models: serving(scripted(appendReplies())),
     env: NO_ENV,
     log: probe,
   });
-  const k = readFileSync(probe, "utf8").split("\n").findIndex((line) => line.includes('"model_call"')) + 1;
+  const k = readFileSync(probe, "utf8").split("\n").findIndex((line) => line.includes('"calls_started"')) + 1;
   await crashAfter(k, async () =>
     runFlow(await loadFlow(FLOW), inputs, { models: serving(scripted(appendReplies())), env: NO_ENV, log, ...options }),
   );
@@ -344,7 +344,7 @@ async function crashedVectorRun(log: string, path: string): Promise<void> {
     env: NO_ENV,
     log: probe,
   });
-  const k = readFileSync(probe, "utf8").split("\n").findIndex((line) => line.includes('"model_call"')) + 1;
+  const k = readFileSync(probe, "utf8").split("\n").findIndex((line) => line.includes('"calls_started"')) + 1;
   await crashAfter(k, async () =>
     runFlow(await loadFlow(VECTOR_FLOW), { cases: cases(path) }, {
       models: serving(scripted(addReplies())),

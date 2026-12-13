@@ -136,7 +136,7 @@ function steer(event: string): void {
 }
 
 /** A steer inbox opener that never has anything queued, for a node driven without an engine. */
-const NO_STEERS = (inbox: string): SteerInbox => ({ inbox, queuedBesidesActions: () => false, read: () => null, interrupt: new AbortController().signal, interruptedBy: () => null, interruptedSince: () => null, onSend: () => () => {} });
+const NO_STEERS = (inbox: string): SteerInbox => ({ inbox, queuedBesidesActions: () => false, read: () => null, interrupt: new AbortController().signal, interruptedBy: () => null, onSend: () => () => {} });
 
 /**
  * One loaded `chat` agent granted `tools`, output `${chat.output}`; with
@@ -280,7 +280,7 @@ test("steers are sent as one user message per read at the top of each iteration"
   ]);
   expect(model.requests[1]!.messages.at(-2)!.parts[0]).toMatchObject({ content: "found a" });
   const steps = running!.log.records().flatMap(({ record }) => (record instanceof NodeStepRecord ? [record.step["kind"]] : []));
-  expect(steps).toEqual(["llm_config", "steer", "model_call", "tool_result", "steer", "model_call"]);
+  expect(steps).toEqual(["llm_config", "steer", "model_call", "calls_started", "tool_result", "steer", "model_call"]);
   expect(unread()).toEqual([]);
 });
 
@@ -455,7 +455,7 @@ test("a steer queued during the model call has ctx.steered fired at the tool's s
 
   expect(await run(chatFlow({ tools: ["wait"] }), model, { tools, onEvent })).toBe("done");
   expect(atStart).toEqual([true]);
-  expect(trail()).toEqual(["model_call", "partial", "steer", "model_call"]);
+  expect(trail()).toEqual(["model_call", "calls_started", "partial", "steer", "model_call"]);
   expect(model.requests[1]!.messages.at(-1)!.text()).toBe("hurry");
 });
 
@@ -473,14 +473,14 @@ test("a steer sent while the tool waits fires its ctx.steered, not its ctx.inter
 
   expect(await done).toBe("done");
   expect(seen[0]!.steered.aborted).toBe(true);
-  expect(trail()).toEqual(["model_call", "partial", "model_call"]);
+  expect(trail()).toEqual(["model_call", "calls_started", "partial", "model_call"]);
 });
 
 test("a steer the model call read never fires a later call's ctx.steered", async () => {
   const tools = waitTools([], (ctx) => String(ctx.steered.aborted));
 
   expect(await run(chatFlow({ tools: ["wait"] }), waitThenDone(), { tools, before: ["early"] })).toBe("done");
-  expect(trail()).toEqual(["steer", "model_call", "false", "model_call"]);
+  expect(trail()).toEqual(["steer", "model_call", "calls_started", "false", "model_call"]);
 });
 
 test("calls running together each have their own ctx.steered: a steer fires the running ones, not one that returned", async () => {
@@ -505,7 +505,7 @@ test("calls running together each have their own ctx.steered: a steer fires the 
 
   expect(await done).toBe("done");
   expect(seen.map((ctx) => ctx.steered.aborted)).toEqual([false, true, true]);
-  expect(trail()).toEqual(["model_call", "quick", "a partial", "b partial", "steer", "model_call"]);
+  expect(trail()).toEqual(["model_call", "calls_started", "quick", "a partial", "b partial", "steer", "model_call"]);
 });
 
 test.each<[string, (ctx: ToolContext) => Promise<unknown>]>([
@@ -519,7 +519,7 @@ test.each<[string, (ctx: ToolContext) => Promise<unknown>]>([
   steer("hurry");
 
   expect(await done).toBe("done");
-  expect(trail()).toEqual(["model_call", TOOL_STEERED_OUTCOME, "steer", "model_call"]);
+  expect(trail()).toEqual(["model_call", "calls_started", TOOL_STEERED_OUTCOME, "steer", "model_call"]);
   const result = running!.log.records().find(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "tool_result");
   expect((result!.record as NodeStepRecord).step["is_error"]).toBe(true);
 });
@@ -534,7 +534,6 @@ function countingInbox() {
     inbox: "notes",
     interrupt: interrupt.signal,
     interruptedBy: () => by,
-    interruptedSince: () => by,
     onSend: (listener) => (listeners.add(listener), () => void listeners.delete(listener)),
     queuedBesidesActions: () => queue.length > 0,
     read: () => (queue.length === 0 ? null : { n: 0, from: queue.map((_, index) => 100 + index), values: queue.splice(0) }),
@@ -580,7 +579,7 @@ test("a steer withdrawn before the call starts leaves ctx.steered unfired", asyn
   };
 
   expect(await run(chatFlow({ tools: ["wait"] }), waitThenDone(), { tools, onEvent })).toBe("done");
-  expect(trail()).toEqual(["model_call", "false", "model_call"]);
+  expect(trail()).toEqual(["model_call", "calls_started", "false", "model_call"]);
 });
 
 test("an agent without a steer inbox: its tool's ctx.steered never fires", async () => {
@@ -588,7 +587,7 @@ test("an agent without a steer inbox: its tool's ctx.steered never fires", async
   const tools = waitTools(seen, (ctx) => (steer("now"), String(ctx.steered.aborted)));
 
   expect(await run(chatFlow({ steerInbox: false, tools: ["wait"] }), waitThenDone(), { tools, before: ["early"] })).toBe("done");
-  expect(trail()).toEqual(["model_call", "false", "model_call"]);
+  expect(trail()).toEqual(["model_call", "calls_started", "false", "model_call"]);
   expect(unread()).toEqual(["early", "now"]);
 });
 

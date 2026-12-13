@@ -73,6 +73,9 @@ const pendingOf = (index: number, tool = "lookup") => ({
   index: BigInt(index),
 });
 
+/** Agent `a`'s `calls_started` step naming `calls` of its reply 1. */
+const startedOf = (...calls: number[]) => ({ kind: "calls_started", reply: 1n, calls: calls.map(BigInt) });
+
 /** The hold of call `index`, whose group ends at call `groupEnd`. */
 const holdOf = (index: number, groupEnd = index) => ({
   ...pendingOf(index),
@@ -193,6 +196,7 @@ describe("a refused call's result", () => {
 
   test("refuses a call a pending step registered", () => {
     const { log, state } = replied();
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", pendingOf(0));
     expect(() => prepareNodeStep(state, "a", refusal("c0"))).toThrow(
       `a refused tool_result for call '${callOf(0)}', which a pending step registered; only a call that never pended is refused`,
@@ -211,6 +215,7 @@ describe("a refused call's result", () => {
 describe("a note", () => {
   test("rides an allowed call's result or its pending step", () => {
     const { log, state } = replied();
+    step(log, state, "a", startedOf(0, 1));
     step(log, state, "a", result("c0", { note: "rule 4 allows reads" }));
     step(log, state, "a", { ...pendingOf(1), note: "a person reviews" });
     expect(state.waits.calls.get(callOf(1))!.state).toBe("open");
@@ -227,7 +232,8 @@ describe("a note", () => {
   });
 
   test.each(["ask_user", "load_skill"])("refuses a note on a %s call's pending step, which is never checked", (tool) => {
-    const { state } = replied();
+    const { log, state } = replied();
+    step(log, state, "a", startedOf(0));
     expect(() => prepareNodeStep(state, "a", { ...pendingOf(0, tool), note: "ok" })).toThrow(
       `a ${tool} call's pending step holds no note; its calls are never checked`,
     );
@@ -247,6 +253,7 @@ describe("a note", () => {
     expect(() => prepareNodeStep(state, "a", result("c0", { note: "ok", closed: "skipped" }))).toThrow(
       "a tool_result with a note is no closer",
     );
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", pendingOf(0));
     expect(() => prepareNodeStep(state, "a", result("c0", { note: "ok" }))).toThrow(
       `a tool_result for call '${callOf(0)}', which a pending step registered, holds no note; its pending step does`,
@@ -256,6 +263,7 @@ describe("a note", () => {
   test("refuses an oversized note on a pending step, and any note on a TOOL node's", () => {
     const { log, state } = replied();
     const long = "a".repeat(GATE_TEXT_MAX_BYTES + 1);
+    step(log, state, "a", startedOf(0));
     expect(() => prepareNodeStep(state, "a", { ...pendingOf(0), note: long })).toThrow(
       "a pending step's note is 4097 UTF-8 bytes, over the limit of 4096",
     );
@@ -348,6 +356,7 @@ describe("a released step", () => {
   ])("refuses %s", (_name, body, message) => {
     const { log, state } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     expect(() => prepareNodeStep(state, "a", body)).toThrow(message);
   });
@@ -379,6 +388,7 @@ describe("a held call's run state", () => {
   test("its pending step registers it held and publishes CallHeld; a host's pending() call is neither", () => {
     const { log, state } = replied();
     expect(published(log, state, holdOf(0, 1))).toEqual([new CallHeld({ nodeId: "a", callId: callOf(0), tool: "lookup" })]);
+    step(log, state, "a", startedOf(1));
     expect(published(log, state, pendingOf(1))).toEqual([]);
     expect([state.waits.calls.get(callOf(0))!.held, state.waits.calls.get(callOf(1))!.held]).toEqual([true, false]);
     const back = WaitsState.fromJSON(JSON.parse(JSON.stringify(state.waits.toJSON())));
@@ -402,6 +412,7 @@ describe("a held call's run state", () => {
 
     const { log, state, path } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     expect(commitPrepared(log, state, prepareRunResumed(state, { numWorkers: 0 }))).toEqual([
       new RunResumed(),
@@ -415,6 +426,7 @@ describe("a held call's run state", () => {
   test("complete answers it, and wakes its waiting node while the node's other call is open", () => {
     const { log, state } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1)] }));
     expect(wakeableNodes(state.waits)).toEqual([]);
@@ -428,6 +440,7 @@ describe("a held call's run state", () => {
   test("a wait may name a hold answered in flight, and its node wakes at once", () => {
     const { log, state } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     commitPrepared(log, state, prepareComplete(state, callOf(0), { output: "done" })!);
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1)] }));
@@ -436,6 +449,7 @@ describe("a held call's run state", () => {
 
   test("an answer to a call that isn't held doesn't wake the node while another is open", () => {
     const { log, state } = replied();
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", pendingOf(0));
     step(log, state, "a", holdOf(1));
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1)] }));
@@ -464,6 +478,7 @@ describe("a held call's run state", () => {
     const { log, state, path } = replied();
     const target = { run: "r1", call: { tool: "push", n: 2n, at: 1.5 } };
     step(log, state, "a", { ...holdOf(0), target });
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1)] }));
     log.close();
@@ -513,6 +528,7 @@ describe("a released call", () => {
   test("its release is a released step publishing nothing, and wakes its waiting node while another call is open", () => {
     const { log, state, path } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1)] }));
     const prepared = prepareRelease(state, callOf(0), "approved by Ada")!;
@@ -520,7 +536,7 @@ describe("a released call", () => {
       prepared.record,
     );
     expect([prepared.record, prepared.observers]).toEqual([
-      new NodeStepRecord("a", 4, { kind: "released", call_id: callOf(0), note: "approved by Ada" }),
+      new NodeStepRecord("a", 5, { kind: "released", call_id: callOf(0), note: "approved by Ada" }),
       [],
     ]);
     commitPrepared(log, state, prepared);
@@ -543,6 +559,7 @@ describe("a released call", () => {
     expect(prepareRelease(state, callOf(0), "second")).toBeNull();
     const refused = refusedBy(() => prepareComplete(state, callOf(0), { output: "done" }));
     expect([refused.reason, refused.callState, refused.message]).toEqual(["call_settled", "released", `call '${callOf(0)}' is already released`]);
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", result("c0"));
     expect(prepareRelease(state, callOf(0))).toBeNull();
     expect(state.nodeSteps.get("a")!.filter((each) => each["kind"] === "released")).toEqual([
@@ -573,6 +590,7 @@ describe("a released call", () => {
 
     const { log, state } = replied({ steers: true });
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     step(log, state, "a", holdOf(2));
     expect(refusedBy(() => prepareRelease(state, "nobody")).reason).toBe("unknown_call");
@@ -622,6 +640,7 @@ describe("a released call", () => {
     ["crashed, as a cut that may have started it closes it", { started_at: null, output: TOOL_OUTCOME_UNKNOWN, is_error: true, closed: "crashed" }],
   ])("its running agent settles it once, with %s", (_name, extra) => {
     const { log, state, released } = wokenToRelease();
+    if (extra["closed"] !== "skipped") step(log, state, "a", startedOf(0));
     step(log, state, "a", result("c0", extra));
     expect(state.waits.calls.get(callOf(0))).toMatchObject({ state: "answered", releasedSeq: released });
     expect(callResultStep(state, callOf(0))).toEqual(result("c0", extra));
@@ -637,16 +656,13 @@ describe("a released call", () => {
     );
   });
 
-  test.each<[string, Record<string, unknown>]>([
-    ["its run's result", result("c0")],
-    ["a crashed closer", result("c0", { started_at: null, output: TOOL_OUTCOME_UNKNOWN, is_error: true, closed: "crashed" })],
-    ["a skip with no interrupt pending", result("c0", { started_at: null, output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" })],
-    ["a pending step registering it again", pendingOf(0)],
-  ])("refuses %s from the evaluation that began before the release: it pends the call again", (_name, body) => {
+  test("a running agent may start and settle a call released while it ran", () => {
     const { log, state } = replied();
     step(log, state, "a", holdOf(0));
-    release(log, state, 0);
-    expect(() => prepareNodeStep(state, "a", body)).toThrow("released after its node's latest start or wake");
+    const released = release(log, state, 0);
+    step(log, state, "a", startedOf(0));
+    step(log, state, "a", result("c0"));
+    expect(state.waits.calls.get(callOf(0))).toMatchObject({ state: "answered", releasedSeq: released });
   });
 
   test.each<[string, (log: RunLog, state: RunState) => unknown, string]>([
@@ -671,15 +687,19 @@ describe("a released call", () => {
     release(log, state, 0);
     expect(() => prepareNodeStep(state, "a", refusal("c0"))).toThrow("only a call that never pended is refused");
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0)] }));
-    expect(() => prepareNodeStep(state, "a", result("c0"))).toThrow(`tool_result for call '${callOf(0)}', which is already released`);
+    expect(() => prepareNodeStep(state, "a", result("c0", { started_at: null }))).toThrow(
+      `tool_result for call '${callOf(0)}', which is already released`,
+    );
   });
 
   test("its tool's pending() registers it again, not held, its release kept, as its own tool and call", () => {
     const { log, state, released } = wokenToRelease();
     expect(() => prepareNodeStep(state, "a", holdOf(0))).toThrow(`call '${callOf(0)}' is already registered`);
+    step(log, state, "a", startedOf(0));
     const again = `released call '${callOf(0)}' registers again only as tool 'lookup', call 'c0', with no note`;
     expect(() => prepareNodeStep(state, "a", pendingOf(0, "ask_user"))).toThrow(again);
     expect(() => prepareNodeStep(state, "a", { ...pendingOf(0), note: "ok" })).toThrow(again);
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", pendingOf(0));
     expect(state.waits.calls.get(callOf(0))).toMatchObject({ state: "open", held: false, releasedSeq: released });
     expect(prepareRelease(state, callOf(0))).toBeNull();
@@ -705,6 +725,7 @@ describe("a released call", () => {
   test("an interrupt's CallClosed events follow the calls' registration order", () => {
     const { log, state } = replied({ steers: true });
     step(log, state, "a", holdOf(0, 1));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     step(log, state, "a", holdOf(2));
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1), callOf(2)], steerInbox: "msgs" }));
@@ -731,6 +752,7 @@ describe("a released call", () => {
     );
     commitPrepared(log, state, prepareNodeStarted(state, "a"));
     expect(state.nodeStartSeqs.get("a")!.at(-1)).toBeGreaterThan(answered.expectedSequence);
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", result("c0"));
     expect(state.waits.calls.get(callOf(0))).toMatchObject({ state: "answered", releasedSeq: released });
   });
@@ -748,6 +770,7 @@ describe("a released call", () => {
   test("a wait must name it when it was released in flight, and the node wakes at once", () => {
     const { log, state } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     release(log, state, 0);
     expect(() => prepareNodeWaiting(state, "a", { callIds: [callOf(1)] })).toThrow(`NodeWaiting must name the node's released call '${callOf(0)}'`);
@@ -758,6 +781,7 @@ describe("a released call", () => {
   test("a call released before the evaluation began is its agent's to settle, never to wait on", () => {
     const woken = replied();
     step(woken.log, woken.state, "a", holdOf(0));
+    step(woken.log, woken.state, "a", startedOf(1));
     step(woken.log, woken.state, "a", pendingOf(1));
     commitPrepared(woken.log, woken.state, prepareNodeWaiting(woken.state, "a", { callIds: [callOf(0), callOf(1)] }));
     release(woken.log, woken.state, 0);
@@ -778,6 +802,7 @@ describe("a released call", () => {
   test("a resume leaves it released, closing only the reply's other open calls", () => {
     const { log, state, path } = replied();
     step(log, state, "a", holdOf(0));
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     release(log, state, 0);
     expect(commitPrepared(log, state, prepareRunResumed(state, { numWorkers: 0 }))).toEqual([
@@ -797,6 +822,7 @@ describe("a released call", () => {
     keep();
     step(log, state, "a", holdOf(0));
     keep();
+    step(log, state, "a", startedOf(1));
     step(log, state, "a", pendingOf(1));
     keep();
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [callOf(0), callOf(1)] }));
@@ -805,6 +831,7 @@ describe("a released call", () => {
     keep();
     commitPrepared(log, state, prepareNodeWoken(state, "a"));
     keep();
+    step(log, state, "a", startedOf(0));
     step(log, state, "a", result("c0"));
     keep();
     log.close();

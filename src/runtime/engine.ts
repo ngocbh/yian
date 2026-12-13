@@ -54,7 +54,7 @@ import {
   type SteerInbox,
 } from "../nodes/base.ts";
 import { BindingError, copyValue, type SourceResolver } from "../nodes/binding.ts";
-import { type CallView, isExactly, LLM_CONFIG_STEP, NodeSteps } from "../nodes/contracts.ts";
+import { type CallView, isExactly, NodeSteps } from "../nodes/contracts.ts";
 import { realScheduler, type Scheduler, warn } from "../platform.ts";
 import type { Skill } from "../skills/catalog.ts";
 import { toolCallId } from "../tools/context.ts";
@@ -85,7 +85,6 @@ import {
 } from "./log.ts";
 import {
   callResultStep,
-  callSettledAt,
   callView,
   commitPrepared,
   type GrowBuilder,
@@ -362,34 +361,6 @@ export function prepareDelivery(state: RunState, op: DeliveryOp): PreparedTransi
       );
     }
   }
-}
-
-/** Return the seq `SteerInbox.interruptedSince` gives node `nodeId`; `null` when it holds no interrupt. */
-function interruptedSince(state: RunState, nodeId: string): number | null {
-  const by = state.waits.interrupts.get(nodeId);
-  const stop = state.waits._appliedStops.get(nodeId);
-  if (by === undefined || stop === undefined) return by ?? null;
-  // The evaluation the Stop was applied in took it as it opened the inbox, before it could start a
-  // call, so it counts as one that began with the interrupt even when it began before the Stop.
-  const evaluations = [...(state.nodeStartSeqs.get(nodeId) ?? []), ...(state.nodeWakeSeqs.get(nodeId) ?? [])];
-  const began = Math.max(...evaluations.filter((seq) => seq < by));
-  // An evaluation a resume ended before the record (a node it queued to run again) never took it.
-  if (state.resumeSequences.some((seq) => began < seq && seq < by)) return by;
-  return Math.min(stop, began - 1);
-}
-
-/**
- * Return the starts and wakes of agent `nodeId` before its latest that a crash, a stop or a fault ended
- * before they recorded their config, by seq: each ended before it could call a model or a tool, so no later
- * evaluation counts it as one that may have. A node that records no config has none.
- */
-function idleEvaluations(state: RunState, nodeId: string): ReadonlySet<number> {
-  const began = [...(state.nodeStartSeqs.get(nodeId) ?? []), ...(state.nodeWakeSeqs.get(nodeId) ?? [])];
-  began.sort((a, b) => a - b);
-  const seqs = state.nodeStepSeqs.get(nodeId) ?? [];
-  const configs = (state.nodeSteps.get(nodeId) ?? []).flatMap((step, index) => (step["kind"] === LLM_CONFIG_STEP ? [seqs[index]!] : []));
-  if (configs.length === 0) return new Set();
-  return new Set(began.filter((at, index) => index + 1 < began.length && !configs.some((seq) => seq > at && seq < began[index + 1]!)));
 }
 
 /** A start an engine would make at once, of a node that binds a connection. */
@@ -931,10 +902,6 @@ export class FlowEngine {
     // The node reads its calls on every evaluation, so a node holding a call reuses it instead of
     // calling its handler again after a wake or a crash.
     const calls = callViews(state, nodeId);
-    const idle = idleEvaluations(state, nodeId);
-    const after = (seqs: ReadonlyMap<string, readonly number[]>, seq: number): number =>
-      (seqs.get(nodeId) ?? []).filter((at) => at > seq && !idle.has(at)).length;
-    const evaluationsAfter = (seq: number): number => after(state.nodeStartSeqs, seq) + after(state.nodeWakeSeqs, seq);
     const stepSeq = (n: number): number => {
       const seq = state.nodeStepSeqs.get(nodeId)?.[n - 1];
       if (seq === undefined) throw new YianRangeError(`node ${reprText(nodeId)} has no step ${String(n)}`);
@@ -951,16 +918,7 @@ export class FlowEngine {
         currentCalls: () => callViews(state, nodeId),
         // A steer read and a host's answer append the node's steps without `record`.
         nextStep: () => (state.nodeSteps.get(nodeId)?.length ?? 0) + 1,
-        // Only a resume that found the node cut off (by a crash or a stop) starts it again; a wake
-        // records no start.
-        resumesSince: (n) => after(state.nodeStartSeqs, stepSeq(n)),
         seqOf: stepSeq,
-        evaluationsSince: (n) => evaluationsAfter(stepSeq(n)),
-        evaluationsAfter,
-        settledAt: (callId) => {
-          const call = state.waits.calls.get(callId);
-          return call?.nodeId === nodeId ? callSettledAt(state, call) : null;
-        },
         // Read on demand, so a node that never asks does no more work per start.
         flowCalls: () => enclosingFlowCalls(state, nodeId),
       },
@@ -995,7 +953,6 @@ export class FlowEngine {
         inbox,
         interrupt: controller.signal,
         interruptedBy: () => state.waits.interrupts.get(nodeId) ?? null,
-        interruptedSince: () => interruptedSince(state, nodeId),
         onSend: (listener) => {
           listeners.add(listener);
           return () => void listeners.delete(listener);

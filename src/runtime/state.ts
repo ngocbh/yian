@@ -54,6 +54,7 @@ import { BindingError, copyValue } from "../nodes/binding.ts";
 import { ToolNode } from "../nodes/tool/node.ts";
 import {
   type Binding,
+  CALLS_STARTED_STEP,
   type CallView,
   type EnclosingFlowCall,
   fileFieldsType,
@@ -4914,8 +4915,10 @@ function validateRunWaiting(state: RunState, record: RunWaitingRecord): void {
  * by a resume (`retried`), and be its next step. A `pending` step registers a host call; a
  * `tool_result` for a registered call answers it. A node that isn't running records only a host's
  * `tool_result` answering one of its open calls, or a `released` step naming one of its holds. An
- * agent records no `model_call` or honor while one of its calls is released, and a `model_call` names
- * no connection its start didn't bind. Only a step a host call writes holds `by` (`hostWritten`).
+ * agent records no `model_call` or honor while one of its calls is released, a `model_call` names no
+ * connection its start didn't bind, and what it records of a call agrees with whether a
+ * `calls_started` step names it (`callStarted`). Only a step a host call writes holds `by`
+ * (`hostWritten`).
  */
 function validateNodeStep(state: RunState, record: NodeStepRecord): void {
   const nodeId: unknown = record.nodeId;
@@ -4952,6 +4955,8 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
     validatePendingStep(state, nodeId, step);
   } else if (step["kind"] === "steer") {
     validateSteerStep(state, nodeId, step);
+  } else if (step["kind"] === CALLS_STARTED_STEP) {
+    validateStartedStep(state, nodeId, step);
   } else if (step["kind"] === LLM_CONFIG_STEP) {
     validateConfigStep(state, nodeId, step);
   } else if (step["kind"] === TOOLS_LISTED_STEP) {
@@ -5436,11 +5441,79 @@ function requireHoldStep(step: Readonly<JsonObject>, index: number, calls: numbe
   }
 }
 
-/** The number of tool calls in the reply of `nodeId`'s `model_call` step `reply`. */
-function replyCallCount(state: RunState, nodeId: string, reply: number): number {
+/** The provider's id of each tool call in the reply of `nodeId`'s `model_call` step `reply`, in order. */
+function replyCallIds(state: RunState, nodeId: string, reply: number): unknown[] {
   const output = state.nodeSteps.get(nodeId)?.[reply - 1]?.["output"];
   const parts = isRecord(output) ? output["parts"] : undefined;
-  return Array.isArray(parts) ? parts.filter((part) => isRecord(part) && part["type"] === "tool_call").length : 0;
+  return Array.isArray(parts) ? parts.flatMap((part) => (isRecord(part) && part["type"] === "tool_call" ? [part["id"]] : [])) : [];
+}
+
+/**
+ * Whether a `calls_started` step names call `index` of the reply of `nodeId`'s `model_call` step
+ * `reply`, its latest.
+ */
+function callStarted(state: RunState, nodeId: string, reply: number, index: number): boolean {
+  const since = state.nodeSteps.get(nodeId)!.slice(reply);
+  return since.some((step) => step["kind"] === CALLS_STARTED_STEP && (step["calls"] as unknown[]).some((each) => stepInt(each) === index));
+}
+
+/** The keys a `calls_started` step holds. */
+const STARTED_KEYS = ["kind", "reply", "calls"] as const;
+
+/**
+ * Require an agent's `calls_started` step, written right before calls start, to hold exactly its
+ * keys: `reply`, the `n` of the node's latest `model_call` step, and `calls`, the places of some of
+ * that reply's tool calls, ascending. None has a result, and one the run registered is a hold the
+ * host released. So a call whose result the log would refuse never starts.
+ */
+function validateStartedStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  requireAgentStep(state, nodeId, CALLS_STARTED_STEP);
+  const what = "a calls_started step";
+  if (!holdsExactly(step, STARTED_KEYS)) throw new YianRangeError(`${what} holds only kind, reply and calls`);
+  const reply = stepInt(step["reply"]);
+  const latest = latestReply(state, nodeId);
+  if (reply === null || reply !== latest) {
+    const given = writeAsText(step["reply"] ?? null);
+    throw new YianRangeError(`${what}'s reply must be node ${reprText(nodeId)}'s latest model_call step ${latest ?? "(none)"}, got ${given}`);
+  }
+  const ids = replyCallIds(state, nodeId, reply);
+  const calls = Array.isArray(step["calls"]) ? step["calls"].map(stepInt) : [];
+  const ascending = calls.every((call, at) => call !== null && call > (at === 0 ? -1 : calls[at - 1]!) && call < ids.length);
+  if (calls.length === 0 || !ascending) {
+    throw new YianRangeError(`${what}'s calls must be places among its reply's ${ids.length} tool calls, ascending, got ${writeAsText(step["calls"] ?? null)}`);
+  }
+  const since = state.nodeSteps.get(nodeId)!.slice(reply);
+  for (const index of calls) {
+    const which = `call ${index} of node ${reprText(nodeId)}'s reply ${reply}`;
+    if (since.some((other) => other["kind"] === "tool_result" && other["call_id"] === ids[index!])) {
+      throw new YianRangeError(`${what} names ${which}, which has a result`);
+    }
+    const call = state.waits.calls.get(`${state.runId}/${nodeId}/${reply}/${index}`);
+    if (call !== undefined && call.state !== "released") {
+      throw new YianRangeError(`${what} names ${which}, which is ${call.state === "open" ? "open" : `already ${settledText(call)}`}`);
+    }
+  }
+}
+
+/**
+ * Require an AGENT's `tool_result` for a call of its latest reply to agree with whether a
+ * `calls_started` step names the call. One that none names never started, so it has no `started_at`
+ * and isn't closed `crashed`, unless its own tool or its flow pended (`call`, when it is registered
+ * and isn't a hold). One that a step names may have run, so it isn't closed `skipped` or `refused`.
+ */
+function validateResultStart(state: RunState, nodeId: string, step: Readonly<JsonObject>, call: Call | undefined): void {
+  const reply = latestReply(state, nodeId);
+  const index = reply === null ? -1 : replyCallIds(state, nodeId, reply).indexOf(step["call_id"]);
+  const started = index >= 0 && callStarted(state, nodeId, reply!, index);
+  const closed = step["closed"];
+  const which = `tool_result for call ${writeAsText(step["call_id"] ?? null)} of node ${reprText(nodeId)}`;
+  if (started) {
+    if (closed !== "skipped" && closed !== "refused") return;
+    throw new YianRangeError(`${which} closes it ${closed}, but a calls_started step names it, so it may have run`);
+  }
+  const pended = call !== undefined && !call.held;
+  if ((step["started_at"] ?? null) !== null) throw new YianRangeError(`${which} has a started_at, but no calls_started step names it`);
+  if (closed === "crashed" && !pended) throw new YianRangeError(`${which} closes it crashed, but no calls_started step names it, so it never ran`);
 }
 
 /**
@@ -5497,7 +5570,8 @@ function validatePendingStep(state: RunState, nodeId: string, step: Readonly<Jso
  * a call of a flow the node grants, which says `flow: true` and holds its `arguments` as an
  * object; a `deadline` only on `ask_user`, as a record time; a `note` (`checkGateText`) on any
  * tool but `ask_user` and `load_skill`; not yet registered, and within the run's
- * `MAX_EVENT_BYTES`. A hold's fields are `requireHoldStep`'s.
+ * `MAX_EVENT_BYTES`. A tool pended only once a `calls_started` step names its call. A hold's fields
+ * are `requireHoldStep`'s.
  */
 function validateAgentPendingStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   const { call_id: callId, tool, tool_call_id: toolCallIdOf } = step;
@@ -5522,7 +5596,7 @@ function validateAgentPendingStep(state: RunState, nodeId: string, step: Readonl
     throw new YianRangeError(`pending call_id ${writeAsText(callId ?? null)} isn't ${which}`);
   }
   if (["held", "source", "target", "group_end"].some((key) => Object.hasOwn(step, key))) {
-    requireHoldStep(step, index, replyCallCount(state, nodeId, reply));
+    requireHoldStep(step, index, replyCallIds(state, nodeId, reply).length);
   } else if (Object.hasOwn(step, "flow")) {
     const flows = state.flow.nodes.get(nodeId)!.originChildSegments();
     if (step["flow"] !== true || !flows.includes(tool)) {
@@ -5539,6 +5613,8 @@ function validateAgentPendingStep(state: RunState, nodeId: string, step: Readonl
     }
   } else if (Object.hasOwn(step, "arguments") || Object.hasOwn(step, "scope")) {
     throw new YianRangeError("an agent's pending step holds no arguments or scope; they are in its reply");
+  } else if (!callStarted(state, nodeId, reply, index)) {
+    throw new YianRangeError(`an agent's pending step registers ${reprText(callId)}, but no calls_started step names it`);
   }
   if (Object.hasOwn(step, "deadline")) {
     if (tool !== ASK_USER) throw new YianRangeError(`an agent's pending ${reprText(tool)} call has no deadline; only ask_user times out`);
@@ -5609,19 +5685,6 @@ function requireNewPendingCall(state: RunState, callId: string, step: Readonly<J
         `call ${reprText(registered.resultKey)}, with no note`,
     );
   }
-  if (releasedSince(state, registered)) {
-    throw new YianRangeError(
-      `released call ${reprText(callId)} was released after its node's latest start or wake; that evaluation never runs it`,
-    );
-  }
-}
-
-/**
- * Whether released call `call` was released after its in-flight node's latest start or wake: that
- * evaluation read the hold open, so it never runs the call.
- */
-function releasedSince(state: RunState, call: Call): boolean {
-  return call.releasedSeq! > state.acceptedStarts.get(call.nodeId)!;
 }
 
 /** A step field's int (a recorded int reads back as a bigint), or `null` when it isn't a safe int. */
@@ -5648,16 +5711,16 @@ function latestReply(state: RunState, nodeId: string): number | null {
  * latest reply (`resultCall`), since provider ids repeat across replies and nodes. A call closed
  * by record takes one more result on a running AGENT, its closer: `closed` equal to the call's
  * reason, once. A released call takes one result on its running agent: its run's, or `closed:
- * "skipped"` or `"crashed"` for one it didn't run; an evaluation that began before the release
- * writes only `skipped`, for a pending interrupt. No other result carries `closed` for a
+ * "skipped"` or `"crashed"` for one it didn't run or may have. No other result carries `closed` for a
  * registered call. A flow call its scope's END answered takes one result on its running agent:
- * exactly the answer that output gives. A refused call's result and a note are
- * `validateGateResult`'s.
+ * exactly the answer that output gives. What a result says of its call's start is
+ * `validateResultStart`'s; a refused call's result and a note are `validateGateResult`'s.
  */
 function validateToolResultStep(state: RunState, nodeId: string, step: Readonly<JsonObject>, idle: boolean): void {
   const key = typeof step["tool_call_id"] === "string" ? step["tool_call_id"] : step["call_id"];
   const call = resultCall(state, nodeId, key);
   if (step["closed"] === "refused" || Object.hasOwn(step, "note")) validateGateResult(state, nodeId, step, call);
+  if (state.flow.nodes.get(nodeId)!.kind === NodeKind.AGENT) validateResultStart(state, nodeId, step, call);
   if (call === undefined) {
     if (idle) {
       throw new YianRangeError(`${idleNode(state, nodeId)} records only a tool_result answering one of its open calls`);
@@ -5686,12 +5749,6 @@ function validateToolResultStep(state: RunState, nodeId: string, step: Readonly<
     if (closed !== undefined && closed !== "skipped" && closed !== "crashed") {
       throw new YianRangeError(
         `tool_result for released call ${reprText(call.callId)} closes it only skipped or crashed, not ${writeAsText(closed)}`,
-      );
-    }
-    if (releasedSince(state, call) && !(closed === "skipped" && state.waits.interrupts.has(nodeId))) {
-      throw new YianRangeError(
-        `tool_result for released call ${reprText(call.callId)}, released after its node's latest start or wake; ` +
-          "that evaluation pends it again, or skips it for a pending interrupt",
       );
     }
   } else if (call.state !== "open") {

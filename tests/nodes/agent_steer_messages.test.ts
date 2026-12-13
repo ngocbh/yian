@@ -278,7 +278,7 @@ function inboxDouble(queue: Value[] = []) {
   let seq = 100;
   const inbox: SteerInbox = {
     inbox: "notes",
-    interrupt: new AbortController().signal, interruptedBy: () => null, interruptedSince: () => null, onSend: () => () => {},
+    interrupt: new AbortController().signal, interruptedBy: () => null, onSend: () => () => {},
     queuedBesidesActions: () => queue.length > 0,
     read: () => {
       if (queue.length === 0) {
@@ -590,6 +590,7 @@ test("a send while the agent runs joins the next request and writes steer {inbox
   const [seq] = sendSeqs(log);
   expect(stepsOf(log).map(({ kind, step }) => (kind === "steer" ? step : kind))).toEqual([
     "model_call",
+    "calls_started",
     "tool_result",
     { kind: "steer", inbox: "notes", from: [BigInt(seq!)] },
     "model_call",
@@ -681,7 +682,7 @@ test("a send that lands while the model call is in flight joins the next read, n
   expect(inner.requests[0]!.messages.at(-1)!.role).toBe("user");
   expect(sent(inner.requests[0]!).at(-1)).toEqual(["user", ["Help the user."]]);
   expect(sent(inner.requests[1]!).at(-1)).toEqual(["user", ["mid-call"]]);
-  expect(stepsOf(log).map(({ kind }) => kind)).toEqual(["model_call", "tool_result", "steer", "model_call"]);
+  expect(stepsOf(log).map(({ kind }) => kind)).toEqual(["model_call", "calls_started", "tool_result", "steer", "model_call"]);
 });
 
 test("several sends while the run is live are each read once, none lost", async () => {

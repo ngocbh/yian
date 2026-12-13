@@ -192,10 +192,18 @@ test("labels: a stem, and the default people", () => {
 
 const CONFIG = { provider: "openai", model: "test-model" };
 
-/** The seq of the log's first agent `model_call` step, or `Infinity` while there is none. */
-function replySeq(log: string): number {
-  const reply = readRunLog(log).find(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "model_call");
-  return reply?.seq ?? Infinity;
+/** The seq of the log's first `calls_started` step, or `Infinity` while there is none. */
+function startedSeq(log: string): number {
+  const started = readRunLog(log).find(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "calls_started");
+  return started?.seq ?? Infinity;
+}
+
+/** A copy of `log` that ends after its first `records` records, as a crash there leaves it. */
+function cutCopy(log: string, records: number): string {
+  const copy = join(mkdtempSync(join(dirname(log), "cut-")), "run.jsonl");
+  const lines = readFileSync(log, "utf8").split("\n");
+  writeFileSync(copy, `${lines.slice(0, records).join("\n")}\n`);
+  return copy;
 }
 
 test("a run's moved call is adopted by this process, and its end note reaches the agent's inbox", async () => {
@@ -249,9 +257,9 @@ test("a yield the log refuses gives its label back, so a resume in this process 
   const env = hostEnv(dirname(log));
   const build = slowTool({ wait: 0 }, {}, { resumable: true });
   const first = { env, log, tools: { build: build.tool }, models: serving(new ScriptedModel([callReply(["build", {}, "c1"])], CONFIG)) };
-  // After the reply's model_call: the yield's append is refused.
+  // After the call started: the yield's append is refused.
   const cut = (runLog: RunLog) => {
-    if (runLog.nextSequence > replySeq(log)) throw new Error("cut");
+    if (runLog.nextSequence > startedSeq(log)) throw new Error("cut");
   };
   await withAppendHook(cut, async () => {
     await runFlow(flow, {}, first);
@@ -998,14 +1006,14 @@ test("a released call isn't capped again: it passed the cap at its check, before
   expect(backgroundOfLog(log).map((call) => call.node).sort()).toEqual(["a", "b"]);
 });
 
-test("the cap counts another reply's calls as they stood at the reply, so a resume after a cut refuses as the live check did", async () => {
-  // Turn 1 moves A. Turn 2's first call moves when A's note lands, then its second is checked:
-  // A was open at the reply, so with the first call two are open.
+test("the cap counts the calls open as each is checked: one that ended since the reply frees its place, and a resume counts as it finds them", async () => {
+  // Turn 1 moves A. Turn 2's first call moves when A's note lands, then its second is checked: only
+  // the first call is open.
   const build = slowTool({ wait: 30 }, {}, { resumable: true });
   const model = new ScriptedModel(
     [
       callReply(["build", { wait: 0n }, "c1"]), textReply("started"),
-      callReply(["build", { wait: 5n }, "c1"], ["build", { wait: 0n }, "c2"]), textReply("one more"),
+      callReply(["build", { wait: 5n }, "c1"], ["build", { wait: 0n }, "c2"], ["build", { wait: 0n }, "c3"]), textReply("two more"),
     ],
     CONFIG,
   );
@@ -1021,17 +1029,43 @@ test("the cap counts another reply's calls as they stood at the reply, so a resu
   build.finish("A done"); // its note steers turn 2's first call, which moves
   await running;
   const refusal = "2 background calls are open: wait on one with background_wait, or stop one with background_cancel.";
-  expect(resultText(stepsOf(log, "loop#1/chat"), "c2")).toBe(refusal);
-  // Cut after the first call's yield, before the refusal: a resume checks the second call again.
+  expect(yieldOf(stepsOf(log, "loop#1/chat"), "c2")).toMatchObject({ label: "build 3" });
+  expect(resultText(stepsOf(log, "loop#1/chat"), "c3")).toBe(refusal);
+  // Cut after the first call's yield, before the second starts: a resume checks the others again.
   const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");
-  const cut = lines.findIndex((line) => line.includes('"loop#1/chat"') && line.includes('"background":{'));
-  const copy = join(mkdtempSync(join(dirname(log), "cut-")), "run.jsonl");
-  writeFileSync(copy, `${lines.slice(0, cut + 1).join("\n")}\n`);
+  const copy = cutCopy(log, lines.findIndex((line) => line.includes('"loop#1/chat"') && line.includes('"background":{')) + 1);
   const again = slowTool({ wait: 30 }, {}, { resumable: true });
-  await advance({ env: runEnv, log: copy, tools: { build: again.tool }, models: serving(new ScriptedModel([textReply("one more")], CONFIG)) });
-  expect(resultText(stepsOf(copy, "loop#1/chat"), "c2")).toBe(refusal);
-  // Only the moved call, which no process runs at the copy, re-attaches: the refused one isn't sent.
-  expect(again.calls.map(({ ctx }) => [ctx.callId?.endsWith("/loop#1/chat/2/0"), ctx.attempt])).toEqual([[true, 2]]);
+  await advance({ env: runEnv, log: copy, tools: { build: again.tool }, models: serving(new ScriptedModel([textReply("two more")], CONFIG)) });
+  expect(yieldOf(stepsOf(copy, "loop#1/chat"), "c2")).toMatchObject({ label: "build 3" });
+  expect(resultText(stepsOf(copy, "loop#1/chat"), "c3")).toBe(refusal);
+  // The moved call, which no process runs at the copy, re-attaches; the second never started, so it's its first attempt.
+  expect(again.calls.map(({ ctx }) => [ctx.callId?.slice(-4), ctx.attempt]).sort()).toEqual([["/2/0", 2], ["/2/1", 1]]);
+});
+
+test("a resume never refuses to send again a call that started, though the cap is full", async () => {
+  // Agents a and b at once, one place. a's call starts and still runs; then b's is checked, starts and moves.
+  const flow = TWO_AGENTS_ONE_INBOX.replace("    depends_on: [a]\n", "    depends_on: [heard]\n").replace("depends_on: [b]", "depends_on: [a, b]");
+  const build = slowTool({ wait: 30 }, {}, { resumable: true });
+  const model = new ScriptedModel([callReply(["build", { wait: 20n }, "c1"]), callReply(["build", { wait: 0n }, "c1"]), textReply("ok"), textReply("ok")], CONFIG);
+  let aRuns = () => {};
+  const aStarted = new Promise<void>((resolve) => (aRuns = resolve));
+  const beforeToolCall = (call: GatedCall) => (call.node === "a" ? undefined : aStarted.then(() => undefined));
+  const log = freshLog();
+  const drive = { env: hostEnv(dirname(log), { YIAN_BACKGROUND_MAX_OPEN: "1" }), tools: { build: build.tool }, models: serving(model), beforeToolCall };
+  await runFlow(await loadFlow(flow), {}, { ...drive, log });
+  await send(log, "m", userText("go"), { env: drive.env });
+  const running = advance({ ...drive, log });
+  await until(() => build.calls.some(({ ctx }) => ctx.node === "a"));
+  aRuns();
+  await until(() => yieldOf(stepsOf(log, "b"), "c1") !== undefined);
+  const copy = cutCopy(log, readRunLog(log).length);
+  const again = slowTool({ wait: 30 }, {}, { resumable: true });
+  const resumed = advance({ ...drive, log: copy, tools: { build: again.tool }, models: serving(new ScriptedModel([textReply("x"), textReply("y")], CONFIG)) });
+  await until(() => again.calls.length === 2);
+  expect(again.calls.map(({ ctx }) => [ctx.node, ctx.attempt]).sort()).toEqual([["a", 2], ["b", 2]]);
+  for (const tools of [build, again]) for (const _ of tools.calls) tools.finish("done");
+  await Promise.all([running, resumed]);
+  expect(resultText(stepsOf(copy, "a"), "c1")).toBe("done");
 });
 
 // --- notes ---------------------------------------------------------------------- //
@@ -2561,11 +2595,8 @@ test("a hook that fails refuses a re-attach with the loop's text, and a host sto
 
 test("a call resent after a crash and moved again re-attaches at the attempt after the one that moved", async () => {
   const { log, env, drive } = await movedResumable();
-  // A copy cut after the reply that called c1, before its yield: the resume sends it again, at attempt 2.
-  const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");
-  const reply = lines.findIndex((line) => line.includes('"model_call"') && line.includes('"c1"'));
-  const copy = join(mkdtempSync(join(dirname(log), "cut-")), "run.jsonl");
-  writeFileSync(copy, `${lines.slice(0, reply + 1).join("\n")}\n`);
+  // A copy cut once c1 started, before its yield: the resume sends it again, at attempt 2.
+  const copy = cutCopy(log, startedSeq(log) + 1);
   const again = slowTool({ wait: 0 }, { target: { type: "string" } }, { resumable: true });
   await advance({ ...drive, log: copy, env, tools: { build: again.tool }, models: serving(new ScriptedModel([textReply("started"), textReply("heard")], CONFIG)) });
   const H = handleOf(copy, "c1");

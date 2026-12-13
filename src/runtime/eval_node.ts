@@ -162,8 +162,8 @@ function observerSink<T>(
 
 /**
  * Wrap the engine's steer inbox opener for one evaluation: once the evaluation ended, opening and
- * each `queuedBesidesActions`, `read`, `interruptedBy`, `interruptedSince` or `onSend` throw a
- * `CapabilityFault`; a `CapabilityFault` the engine throws reaches `onFault` before it is rethrown,
+ * each `queuedBesidesActions`, `read`, `interruptedBy` or `onSend` throw a `CapabilityFault`;
+ * a `CapabilityFault` the engine throws reaches `onFault` before it is rethrown,
  * so a node that catches it can't hide it.
  */
 function steerInboxCapability(
@@ -188,7 +188,6 @@ function steerInboxCapability(
       read: () => guarded(() => opened.read()),
       interrupt: opened.interrupt,
       interruptedBy: () => guarded(() => opened.interruptedBy()),
-      interruptedSince: () => guarded(() => opened.interruptedSince()),
       onSend: (listener) => guarded(() => opened.onSend(listener)),
     };
   };
@@ -219,7 +218,6 @@ function backgroundCapability(
     owner: () => background.owner(),
     calls: (inbox) => background.calls(inbox),
     result: (handle) => background.result(handle),
-    openAt: (inbox, seq) => background.openAt(inbox, seq),
     labels: background.labels,
     holdsMessages: (inbox) => background.holdsMessages(inbox),
     cancelledSince: (inbox, node, seq) => background.cancelledSince(inbox, node, seq),

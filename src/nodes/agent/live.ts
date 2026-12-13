@@ -189,11 +189,10 @@ interface CallOptions {
   readonly record?: CallRecord;
 }
 
-/** What `callModel` returns: the reply, its `model_call` step's `n` (`N`), and whether it was replayed. */
+/** What `callModel` returns: the reply, and its `model_call` step's `n` (`N`). */
 interface Called<N extends number | null> {
   readonly response: Response;
   readonly n: N;
-  readonly replayed: boolean;
 }
 
 /**
@@ -246,9 +245,9 @@ interface Called<N extends number | null> {
  * @param options `purpose` goes on every event; `signal` stops the call;
  *   `interrupt` is the host's interrupt signal; `retry`'s `scheduler` and `random` run the retry
  *   waits; `record` holds the steps to write to and the request's digest (`requestSha256`).
- * @returns The successful attempt's reply, its media in file form with `record`; with `record`
- *   the `n` of the reply's `model_call` step (typed `number` then; `null` without); and whether the
- *   reply was replayed.
+ * @returns The successful attempt's reply, its media in file form with `record`, recorded now or
+ *   replayed; and with `record` the `n` of its `model_call` step (typed `number` then; `null`
+ *   without).
  * @throws ReplyInterrupted carrying the text shown before the cut and its usage (an empty reply
  *   for an attempt cut before its reply started), or an empty reply and `null` usage for a cut
  *   wait; it is never marked.
@@ -286,7 +285,7 @@ export async function callModel(
       const { response, n } = recorded;
       // A reply a host interrupt cut ends the call as that interrupt did.
       if (response.finishReason === "interrupted") throw new ReplyInterrupted(response.message, usageOf(response));
-      return { response, n, replayed: true };
+      return { response, n };
     }
     prior = record.steps.priorAttempts(purpose, record.digest) ?? undefined;
   }
@@ -432,7 +431,7 @@ export async function callModel(
     step = record.steps.modelCall({ ...call(), output, responseId, finish, usage: used }, { settled: true });
   }
   emitEvent?.(new ModelCallFinished({ ...identity, n, usage: usageOf(response) }));
-  return { response, n: step, replayed: false };
+  return { response, n: step };
 }
 
 /**

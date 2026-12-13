@@ -474,35 +474,15 @@ test("two asks with different deadlines close one at a time", async () => {
   ]);
 });
 
-test("the other call answered while the woken agent replays: the re-wait names it and wakes at once", async () => {
-  let log = "";
-  let replaying = false;
-  // `hold`'s argument check runs again in the replay; there the host's answer lands mid-evaluation.
-  const hold = {
-    hold: new FunctionTool({
-      name: "hold",
-      description: "hold.",
-      parametersJsonSchema: { type: "object", properties: {} },
-      parametersValidator: {
-        "~standard": {
-          version: 1,
-          vendor: "test",
-          validate: async (value: unknown) => {
-            if (replaying) {
-              replaying = false;
-              await complete(log, HOLD_CALL, { output: "held" });
-            }
-            return { value };
-          },
-        },
-      },
-      execute: () => pending(),
-    }),
-  };
-  log = await waitingOnAsk("30m", [["hold", {}, "c2"]], hold);
-  replaying = true;
+test("the other call answered while the woken agent starts: the re-wait names it and wakes at once", async () => {
+  const hold = holdTool();
+  const log = await waitingOnAsk("30m", [["hold", {}, "c2"]], hold);
   const m = scripted(textReply("done"));
-  const done = await advance(resumeOf(log, m, () => pending(), START + 31 * MINUTE, undefined, hold));
+  const options = resumeOf(log, m, () => pending(), START + 31 * MINUTE, undefined, hold);
+  // The agent builds its model before it replays; there the host's answer lands.
+  const { createModel } = options.models;
+  const models = { ...options.models, createModel: async (...args: Parameters<typeof createModel>) => (await complete(log, HOLD_CALL, { output: "held" }), createModel(...args)) };
+  const done = await advance({ ...options, models });
 
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(wakes(log)).toEqual([[CALL], []]);

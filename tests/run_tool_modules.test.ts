@@ -346,8 +346,8 @@ test.each([
   expect([done.status, done.output]).toEqual(["succeeded", null]);
   expect(model.requests).toHaveLength(1);
   const steps = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === "a" ? [record.step] : []));
-  expect(steps.map((step) => step["kind"])).toEqual(["llm_config", "model_call", "tool_result", "interrupted"]);
-  expect(steps[2]).toMatchObject({ call_id: "c1", output, is_error: isError });
+  expect(steps.map((step) => step["kind"])).toEqual(["llm_config", "model_call", "calls_started", "tool_result", "interrupted"]);
+  expect(steps[3]).toMatchObject({ call_id: "c1", output, is_error: isError });
 });
 
 test("a steer sent while a module tool waits reaches it as ctx.steered on its thread: it returns early, and the agent reads the steer next", async () => {
@@ -370,8 +370,8 @@ test("a steer sent while a module tool waits reaches it as ctx.steered on its th
 
   expect([done.status, done.output]).toEqual(["succeeded", "done"]);
   const steps = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === "a" ? [record.step] : []));
-  expect(steps.map((step) => step["kind"])).toEqual(["llm_config", "model_call", "tool_result", "steer", "model_call"]);
-  expect(steps[2]).toMatchObject({ call_id: "c1", output: "partial", is_error: false });
+  expect(steps.map((step) => step["kind"])).toEqual(["llm_config", "model_call", "calls_started", "tool_result", "steer", "model_call"]);
+  expect(steps[3]).toMatchObject({ call_id: "c1", output: "partial", is_error: false });
 });
 
 test.each([

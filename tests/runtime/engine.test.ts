@@ -511,7 +511,6 @@ test("the engine gives its background capability to steer-inbox readers only", a
     owner: () => "o1",
     calls: () => [],
     result: () => null,
-    openAt: () => [],
     labels: { people: ["the user"], reserved: {} },
     holdsMessages: () => true,
     cancelledSince: () => false,

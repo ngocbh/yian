@@ -165,7 +165,6 @@ import {
   type BackgroundOutcome,
   cancelledSince,
   openOnInbox,
-  openOnInboxAt,
   owesCancelNote,
 } from "./runtime/background.ts";
 import { leasePath } from "./runtime/background_lease.ts";
@@ -782,7 +781,6 @@ function segmentBackground(
         return { handle, tool, label, node, owner: id, startedAt, state: at, outcome, delivered, cancelNoteOwed: owesCancelNote(call), ...live };
       }),
     result: (handle) => settledResult(key, state.background.calls.get(handle)),
-    openAt: (inbox, seq) => openOnInboxAt(state.background, inbox, seq),
     labels,
     holdsMessages: (inbox) => {
       const holds = inboxHoldsMessages(state, inbox);

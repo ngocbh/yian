@@ -569,7 +569,7 @@ describe("scrubbing the server's secrets", () => {
     "an arg of 8 or more characters, and the value after `=` of one, are scrubbed from an open error; a short arg stays",
     async () => {
       // A server that reads the first request, writes its args and its second's value to stderr,
-      // then exits. Exiting before the request is written would fail the open with EPIPE on Node.
+      // then exits.
       const script = 'read -r _; echo "args: $* value: ${2#*=}" >&2; exit 1';
       const args = ["-c", script, "sh", "ARG-SECRET-1234", "--token=TOKEN-VALUE-5678", "-y"];
       const server = tracker.track(mcpServer({ command: "/bin/sh", args, label: "loud" }));

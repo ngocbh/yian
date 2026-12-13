@@ -127,6 +127,7 @@ const ALLOWED: Record<string, string> = {
   "llm/structured.ts: SHOWN_ARGUMENTS_CHARS": "length of a call's arguments shown in a structured-output error",
   "llm/testing.ts: MAX_DIFFS": "differences listed in a cassette mismatch message",
   "tools/mcp.ts: STDERR_LINES": "MCP server stderr lines shown when it fails to start or ends during a call",
+  "tools/mcp.ts: SETTLE_MS": "wait for an ended MCP server's exit and last stderr lines",
   "tools/mcp.ts: STDERR_KEEP_CHARS": "MCP server stderr kept for a start error or a call it ends",
   "diagnostics.ts: getCloseMatches.n": "suggestions offered, difflib's own default",
   // Internal sizes that no user input reaches.

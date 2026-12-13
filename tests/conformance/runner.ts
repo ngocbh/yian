@@ -245,7 +245,7 @@ const ALL_EXPECT_KEYS: ReadonlySet<string> = new Set(
 const RUN_KEYS: ReadonlySet<string> = new Set([
   "run_id", "num_workers", "llm_config", "context",
 ]);
-const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate", "connections", "sets"]);
+const RESUME_KEYS: ReadonlySet<string> = new Set(["num_workers", "context", "memory", "gate", "connections", "sets", "rebind"]);
 // Host keys the format reserves and this runner doesn't support yet.
 const RESERVED_HOST_KEYS: readonly string[] = ["skills"];
 const HOST_KEYS: ReadonlySet<string> = new Set([
@@ -1786,6 +1786,7 @@ const RUN_OPTIONS: Readonly<Record<string, keyof RunFlowOptions>> = {
 const RESUME_OPTIONS: Readonly<Record<string, keyof AdvanceOptions>> = {
   num_workers: "numWorkers",
   context: "context",
+  rebind: "rebind",
 };
 
 /**
@@ -2958,7 +2959,7 @@ const TRACE: ReadonlyMap<string, TraceRow> = new Map<string, TraceRow>([
     "run_started",
     [null, ["num_workers", "defaults", "effective_llm_by_static_path", "call_time_llm", "gated"]],
   ],
-  ["run_resumed", [null, ["retry_node_ids", "num_workers", "closed_calls", "gated"]]],
+  ["run_resumed", [null, ["retry_node_ids", "num_workers", "closed_calls", "gated", "rebound"]]],
   ["run_stopped", [null, ["reason", "node_ids", "connection"]]],
   ["node_waiting", ["node_id", ["call_ids", "waits", "steer_inbox"]]],
   ["node_woken", ["node_id", ["timed_out"]]],

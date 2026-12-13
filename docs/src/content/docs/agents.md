@@ -428,8 +428,9 @@ The file uses the `mcpServers` format other MCP clients use:
 - A `url` must use `https`. Plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`,
   as for a provider's `base_url`, so headers and tokens never cross the network in cleartext.
 - A key set to `null` counts as absent.
-- A server can't share a name with a registered tool or a built-in: `take`, `sleep`, `ask`,
-  `ask_user`, `load_skill`, `background_list`, `background_wait`, `background_cancel`.
+- A server can't share a name with a registered tool, the tool set `mcp` (below) or a built-in:
+  `take`, `sleep`, `ask`, `ask_user`, `load_skill`, `background_list`, `background_wait`,
+  `background_cancel`. A run an earlier yian started with a server named `mcp` can't be resumed.
 - A server may share its name with one of its own tools, as a server keyed `fetch` that lists
   `fetch` does. `tools: [fetch]` then grants the whole server, `{fetch: [fetch]}` just the tool,
   and a TOOL node's `call: fetch` calls the tool, or fails if the server doesn't offer it.

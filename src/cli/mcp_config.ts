@@ -130,12 +130,13 @@ export function loadMcpConfig(
       }
     }
   }
-  const taken = new Set([...RESERVED_TOOL_NAMES, ...reserved]);
+  const own = [...RESERVED_TOOL_NAMES, MCP_SET];
+  const taken = new Set([...own, ...reserved]);
   for (const name of Object.keys(servers)) {
     if (taken.has(name)) {
       throw new McpConfigError(
         `${sources[name]}: server ${reprText(name)}: the name is reserved (a registered tool or a yian` +
-          ` built-in: ${[...RESERVED_TOOL_NAMES].join(", ")}); rename the server`,
+          ` built-in: ${own.join(", ")}); rename the server`,
       );
     }
   }

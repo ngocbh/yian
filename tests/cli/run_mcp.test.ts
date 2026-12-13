@@ -295,10 +295,9 @@ test.each([
   "an agent is offered the servers it names, or every one configured by `mcp`, and no other starts: tools: [%s]",
   async (grant, every) => {
     const files = { fake: marker("fake.pid"), other: marker("other.pid") };
-    const cfg = config(join(tmp, "cfg.json"), {
-      fake: stdio("--only", "echo", "--marker", files.fake),
-      other: stdio("--only", "add", "--marker", files.other),
-    });
+    // The user's config and the flag's are read together.
+    config(join(home, ".yian", "mcp.json"), { fake: stdio("--only", "echo", "--marker", files.fake) });
+    const cfg = config(join(tmp, "cfg.json"), { other: stdio("--only", "add", "--marker", files.other) });
 
     const { result, tools } = await asked(() => run([flowFile(granting(grant)), "--mcp-config", cfg], XAI_AGENT));
 
@@ -643,6 +642,64 @@ test.each([
 );
 
 test(
+  "a log of a yian that passed each server alone goes on: the agent in progress keeps its own, a later one gets its own",
+  async () => {
+    const files = { a: marker("a.pid"), b: marker("b.pid"), c: marker("c.pid") };
+    const servers = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, stdio("--only", "echo", "--marker", file)]));
+    const flow = await loadFlow(`id: alone
+name: alone
+nodes:
+  first: {kind: agent, prompt: go, tools: [a]}
+  second: {kind: agent, prompt: go, tools: [b], runs_after: [first]}
+  third: {kind: agent, prompt: go, tools: [c], runs_after: [second]}
+output: \${third.output}
+`);
+    const log = join(tmp, "host.jsonl");
+    const env = (name: string) => (Object.hasOwn(XAI_AGENT, name) ? XAI_AGENT[name as keyof typeof XAI_AGENT] : NO_ENV(name));
+    const tools = Object.fromEntries(Object.entries(servers).map(([key, options]) => [key, mcpServer(options)]));
+    const crash = new Error("simulated crash");
+    let offered = false;
+    const freeze = (_log: unknown, record: RunRecord) => {
+      if (offered) throw crash;
+      offered = record instanceof NodeStepRecord && record.nodeId === "second" && record.step["kind"] === "tools_offered";
+    };
+    await expect(answering(() => withAppendHook(freeze, () => runFlow(flow, {}, { log, tools, env })))).rejects.toBe(crash);
+    expect(existsSync(files.c)).toBe(false);
+
+    const cfg = config(join(tmp, "cfg.json"), servers);
+    const resumed = await calling("b_echo", { text: "hi" }, () => run(["--mcp-config", cfg], XAI_AGENT, log));
+
+    expect([resumed.result.code, lastLine(resumed.result.stdout)], resumed.result.output).toEqual([0, "done"]);
+    expect(resumed.read).toEqual(["hi"]);
+    // The first agent had ended, so its server isn't started again; the third's starts with it.
+    expect([files.a, files.b, files.c].map((file) => pids(file).length)).toEqual([1, 2, 1]);
+    await expectNoChildren(...Object.values(files));
+  },
+  SLOW,
+);
+
+test(
+  "a run an earlier yian started with a server keyed `mcp` can't go on: the name is the set's now",
+  async () => {
+    const log = join(tmp, "host.jsonl");
+    const entry = stdio("--marker", marker());
+    const env = (name: string) => (Object.hasOwn(XAI_AGENT, name) ? XAI_AGENT[name as keyof typeof XAI_AGENT] : NO_ENV(name));
+    const flow = await loadFlow(granting("mcp"));
+    await crashAfter(8, () => runFlow(flow, {}, { log, tools: { mcp: mcpServer(entry) }, env }));
+    const before = readFileSync(log);
+
+    const kept = await run(["--mcp-config", config(join(tmp, "cfg.json"), { mcp: entry })], XAI_AGENT, log);
+    const renamed = await run(["--mcp-config", config(join(tmp, "renamed.json"), { other: entry })], XAI_AGENT, log);
+
+    expect([kept.code, renamed.code]).toEqual([1, 1]);
+    expect(kept.stderr).toContain("server 'mcp': the name is reserved");
+    expect(renamed.stderr).toContain("resume failed: this run was started with MCP server 'mcp'");
+    expect(readFileSync(log)).toEqual(before);
+  },
+  SLOW,
+);
+
+test(
   "a resume of a finished run prints its result without the config of its servers",
   async () => {
     const pid = marker();
@@ -827,6 +884,18 @@ test("a flow that needs no mcp tool reads no config", async () => {
   expect(withFlag.code, withFlag.output).toBe(0);
 });
 
+test("one tool yian doesn't have, among its own, is enough to read the configs", async () => {
+  mkdirSync(join(home, ".yian"));
+  writeFileSync(join(home, ".yian", "mcp.json"), "{not json");
+
+  const own = await answering(() => run([flowFile(granting("ask_user"))], XAI_AGENT));
+  const both = await answering(() => run([flowFile(granting("ask_user, fake"))], XAI_AGENT));
+
+  expect([own.code, lastLine(own.stdout)], own.output).toEqual([0, "done"]);
+  expect([both.code, both.stdout], both.output).toEqual([1, ""]);
+  expect(both.stderr).toContain("the MCP config is not valid JSON");
+});
+
 test.each([
   ["{crm: lookup}", "./crm.ts"],
   ["find", "./crm.ts:lookup"],
@@ -881,7 +950,7 @@ test("a server named like a registered tool exits", async () => {
   expect(result.code).toBe(1);
   expect(result.output).toContain(
     `${cfg}: server 'shadowed': the name is reserved (a registered tool or a yian built-in: take, sleep, ask, ` +
-      "ask_user, load_skill, background_list, background_wait, background_cancel)",
+      "ask_user, load_skill, background_list, background_wait, background_cancel, mcp)",
   );
   expect(existsSync(pid)).toBe(false);
 });

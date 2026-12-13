@@ -228,7 +228,7 @@ test("a reference inside a default is an error", () => {
 });
 
 // Each row: a name yian reserves, or one the caller does.
-test.each(["ask_user", "background_list", "shadowed"])("the reserved server name %s is an error naming the file", (name) => {
+test.each(["ask_user", "background_list", "mcp", "shadowed"])("the reserved server name %s is an error naming the file", (name) => {
   const first = write("first.json", { ok: { command: "srv" } });
   const second = write("second.json", { [name]: { command: "srv" } });
 
@@ -236,7 +236,7 @@ test.each(["ask_user", "background_list", "shadowed"])("the reserved server name
 
   expect(error.message).toBe(
     `${second}: server '${name}': the name is reserved (a registered tool or a yian built-in: take,` +
-      " sleep, ask, ask_user, load_skill, background_list, background_wait, background_cancel); rename the server",
+      " sleep, ask, ask_user, load_skill, background_list, background_wait, background_cancel, mcp); rename the server",
   );
 });
 

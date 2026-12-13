@@ -127,6 +127,7 @@ const ALLOWED: Record<string, string> = {
   "llm_clients/connection_settings.ts: SHORTEST_KEY": "characters a key must have to be looked for inside a connection's name",
   "llm_clients/redact.ts: MIN_VISIBLE": "key characters a masked echo must show to count",
   "llm/errors.ts: MAX_DETAIL_CHARS": "length of provider error text kept in a message",
+  "llm/json_schema.ts: SHOWN_PART_CHARS": "length of a place or value of a tool's schema shown in why it is refused",
   "llm/structured.ts: SHOWN_ARGUMENTS_CHARS": "length of a call's arguments shown in a structured-output error",
   "llm/testing.ts: MAX_DIFFS": "differences listed in a cassette mismatch message",
   "tools/mcp.ts: STDERR_LINES": "MCP server stderr lines shown when it fails to start or ends during a call",

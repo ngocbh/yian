@@ -4,6 +4,7 @@
  * `anthropicOutputSchema`, checked against recorded results (LangChain's, openai's and
  * anthropic's among them) for the schemas `typeToSchema` emits, and on hand-written schemas; and
  * `withinAnthropicGrammarLimits`, counting a request's strict schemas against Anthropic's limits.
+ * Then `toolSchemaFault`, why providers refuse a schema as a tool's parameters.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -17,6 +18,7 @@ import {
   hasOpenSchema,
   moveAzureKeywords,
   strictJsonSchema,
+  toolSchemaFault,
   withinAnthropicGrammarLimits,
 } from "../../src/llm/json_schema.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
@@ -1944,3 +1946,126 @@ describe("every transform", () => {
   });
 });
 
+describe("toolSchemaFault", () => {
+  /** An object schema whose one property `a` is `schema`, with the root's other keys `rest`. */
+  const holding = (schema: JsonValue, rest: JsonObject = {}): JsonObject => ({ type: "object", properties: { a: schema }, ...rest });
+  /** An object schema that says which draft it is written in. */
+  const DRAFT_07 = { $schema: "http://json-schema.org/draft-07/schema#" };
+
+  test.each<[string, JsonObject]>([
+    ["no property", { type: "object" }],
+    ["every keyword of draft 2020-12", {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      $id: "https://example.com/tool",
+      $comment: "c",
+      type: "object",
+      title: "T",
+      description: "d",
+      properties: {
+        text: { type: "string", minLength: 1, maxLength: 5n, pattern: "^(a+)+$", format: "email", contentEncoding: "base64", contentMediaType: "text/plain", contentSchema: true },
+        number: { type: ["number", "null"], minimum: 0, maximum: 1.5, exclusiveMinimum: -1n, exclusiveMaximum: 2, multipleOf: 0.5, default: null, examples: [1] },
+        list: { type: "array", prefixItems: [{ type: "string" }], items: false, contains: {}, minContains: 0, maxContains: 2, minItems: 0, maxItems: 9.0, uniqueItems: true, unevaluatedItems: false },
+        record: { type: "object", patternProperties: { "^x-": { type: "string" } }, additionalProperties: { type: "integer" }, propertyNames: { maxLength: 3 }, minProperties: 0, maxProperties: 2, required: ["x-a"], dependentRequired: { "x-a": ["x-b"] }, dependentSchemas: { "x-a": {} }, unevaluatedProperties: false },
+        either: { anyOf: [{ const: "a" }, { enum: ["b", null, 1] }], oneOf: [true], allOf: [{ not: { type: "null" } }], if: {}, then: {}, else: {}, deprecated: true, readOnly: false, writeOnly: false },
+        tree: { $ref: "#/$defs/node" },
+        named: { $ref: "#leaf" },
+        itself: { $ref: "#" },
+      },
+      required: ["text"],
+      $defs: { node: { type: "object", properties: { next: { $ref: "#/$defs/node" } } }, leaf: { $anchor: "leaf" } },
+    }],
+    ["a keyword that isn't JSON Schema's, whatever it holds", holding(JSON.parse('{"type": "string", "x-order": 3, "nullable": "maybe", "constructor": 1, "__proto__": {"type": "x"}}') as JsonObject)],
+    ["a property named as a keyword", { type: "object", properties: { type: { type: "string" }, required: { type: "object", properties: { $ref: { type: "string" }, items: {} } } } }],
+    ["a combinator below the root", holding({ oneOf: [{ type: "string" }, { type: "null" }] })],
+    ["a name a provider refuses, below the top level", holding({ type: "object", properties: { "my key!": {} } })],
+    ["names of 1 and 64 letters, digits, _, . and -", { type: "object", properties: { a: {}, ["A.b_c-9".padEnd(64, "x")]: {} } }],
+    ["a ref whose pointer is escaped", holding({ $ref: "#/$defs/a~1b%20c~0d/anyOf/1" }, { $defs: { "a/b c~d": { anyOf: [{}, { type: "string" }] } } })],
+    ["a ref to a place no keyword names", holding({ $ref: "#/components/schemas/Pet" }, { components: { schemas: { Pet: { type: "string" } } } })],
+    ["a ref to another document, which only its host can read", holding({ $ref: "https://example.com/pet.json#/none" })],
+    ["a ref within a schema with an id of its own", holding({ $id: "inner.json", $defs: { x: {} }, items: { $ref: "#/$defs/x" } })],
+    ["a tuple and a bound as an older draft it names writes them", holding({ type: "array", items: [{ type: "string" }], additionalItems: false, minimum: 1, exclusiveMinimum: true }, DRAFT_07)],
+    ["an anchor as an older draft writes it", holding({ $ref: "#leaf" }, { ...DRAFT_07, definitions: { x: { $id: "#leaf" } } })],
+  ])("takes a schema with %s", (_label, schema) => {
+    expect(toolSchemaFault(schema)).toBeNull();
+  });
+
+  test.each(["oneOf", "anyOf", "allOf", "enum", "not"])("refuses %s at the root, which OpenAI or Anthropic refuses", (key) => {
+    expect(toolSchemaFault({ type: "object", properties: {}, [key]: key === "not" ? {} : [{ required: [] }] })).toBe(
+      `its input schema has \`${key}\` at the root`,
+    );
+  });
+
+  test.each(["my key!", "", "x".repeat(65), "naïve", "a b", "a\n"])("refuses a top-level property named %j", (name) => {
+    const fault = toolSchemaFault({ type: "object", properties: { ok: {}, [name]: {} } });
+    expect(fault).toBe(`its input schema has the property ${JSON.stringify(name)}, whose name isn't 1 to 64 of A-Z a-z 0-9 _ . -`);
+  });
+
+  test.each<[string, JsonValue, string]>([
+    ["type", "nonsense", '"nonsense"'],
+    ["type", [], "[]"],
+    ["type", ["string", "string"], '["string","string"]'],
+    ["type", null, "null"],
+    ["properties", [], "[]"],
+    ["properties", { b: "string" }, '"string"'],
+    ["items", [{ type: "string" }], '[{"type":"string"}]'],
+    ["items", "string", '"string"'],
+    ["additionalProperties", "no", '"no"'],
+    ["anyOf", [], "[]"],
+    ["anyOf", { type: "string" }, '{"type":"string"}'],
+    ["prefixItems", ["x"], '"x"'],
+    ["required", true, "true"],
+    ["required", ["a", "a"], '["a","a"]'],
+    ["required", [1], "[1]"],
+    ["dependentRequired", { a: "b" }, '{"a":"b"}'],
+    ["enum", "a", '"a"'],
+    ["description", null, "null"],
+    ["pattern", 1, "1"],
+    ["minimum", "0", '"0"'],
+    ["exclusiveMinimum", true, "true"],
+    ["multipleOf", 0, "0"],
+    ["maxLength", -1, "-1"],
+    ["maxLength", 1.5, "1.5"],
+    ["uniqueItems", "true", '"true"'],
+    ["$ref", 1, "1"],
+  ])("refuses a nested %s of %j", (key, value, shown) => {
+    const place = key === "properties" && shown === '"string"' ? "a.properties.b" : key === "prefixItems" ? "a.prefixItems.0" : `a.${key}`;
+    expect(toolSchemaFault(holding({ [key]: value }))).toBe(`its input schema isn't valid JSON Schema: properties.${place} is ${shown}`);
+  });
+
+  test("refuses the two shapes of an older draft in a schema that names none, or names 2020-12", () => {
+    for (const rest of [{}, { $schema: "https://json-schema.org/draft/2020-12/schema#" }] as JsonObject[]) {
+      expect(toolSchemaFault(holding({ items: [{}] }, rest))).toContain("properties.a.items is [{}]");
+    }
+  });
+
+  test.each<[string, JsonObject]>([
+    ["#/$defs/none", {}],
+    ["#/$defs/x/none", { $defs: { x: {} } }],
+    ["#/$defs/constructor", { $defs: {} }],
+    ["#/$defs/list/7", { $defs: { list: { anyOf: [{}] } } }],
+    ["#/title", { title: "a text, not a schema" }],
+    ["#none", { $defs: { x: { $anchor: "leaf" } } }],
+    ["#/%zz", {}],
+  ])("refuses a $ref to %s, which is nothing", (ref, rest) => {
+    expect(toolSchemaFault(holding({ items: { $ref: ref } }, rest))).toBe(`its input schema's $ref ${JSON.stringify(ref)} points to nothing`);
+  });
+
+  test("a long name, value or ref is cut in the text", () => {
+    const long = "x".repeat(100_000);
+    for (const schema of [{ type: "object", properties: { [long]: {} } }, holding({ type: long }), holding({ $ref: `#/${long}` }), holding({ properties: { [long]: { type: 1 } } })]) {
+      expect(toolSchemaFault(schema)!.length).toBeLessThan(600);
+    }
+  });
+
+  test("a schema's patterns are never run or read, and its size alone sets the time", () => {
+    // Each pattern takes exponential time on the text beside it, and the second isn't JavaScript's.
+    const slow = Object.fromEntries(Array.from({ length: 20_000 }, (_, i) => [`p${i}`, { type: "string", pattern: i % 2 === 0 ? "^(a+)+$" : "(?P<x>(a|a)*)\\Z", default: "a".repeat(40) + "!", $ref: "#/$defs/d" }]));
+    const started = performance.now();
+    expect(toolSchemaFault({ type: "object", properties: slow, $defs: { d: {} } })).toBeNull();
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
+  test("the schemas yian itself writes pass", () => {
+    for (const { schema } of Object.values(FIXTURES)) expect(toolSchemaFault(schema)).toBeNull();
+  });
+});

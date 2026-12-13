@@ -215,8 +215,8 @@ log prints the same failure, so "retry" below means a new run.
 | `tool.timeout` | An `ask` timed out with no answer and its output type doesn't allow null | Declare `output: !Optional(...)`, or give it longer |
 | `tool.module_exited` | A tool module's thread exited (`process.exit` or an uncaught error) during a call. A TOOL node never retries it, since its outcome is unknown; an AGENT's model reads the error, unless the thread exited while checking the result | Fix the module; the next call starts a fresh thread |
 | `tool.module_restart` | After a tool module's thread exited, a fresh thread couldn't take over: the import failed or outlasted `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or the module's tools changed since the run imported it | Fix the module, and leave its tools as they are while a run uses them |
-| `provider.auth` | The provider refused the agent's credentials, or yian couldn't supply them | Save the login again (`yian connection add`), or fix the key |
-| `provider.auth_storage` | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
+| `provider.auth` | The provider refused the agent's credentials, a subscription's sign-in ended, or the run started with no OpenAI login or key | Save the login again (`yian connection add`), or fix the key |
+| `provider.auth_storage` | Only in logs of older yian versions: the saved-login file couldn't be used. It is a [host fault](#host-faults) | Start a new run |
 | `provider.rate_limit` | The provider's rate limit (HTTP 429) outlasted yian's model-call retries | Retry later, or run fewer calls at once |
 | `provider.quota` | The account's quota or credit is used up | Add credit or change plan |
 | `provider.unavailable` | The provider was unreachable or failing (a 5xx, a timeout, a dropped connection) past yian's retries | Retry later, or switch provider |
@@ -225,6 +225,20 @@ log prints the same failure, so "retry" below means a new run.
 
 A `loop.max_exceeded` failure is on the LOOP node. A failure inside a loop body keeps its own
 code, and a `times:` loop never raises it.
+
+## Host faults
+
+A fault only you can put right doesn't fail the run. `runFlow` or `advance` rejects with it,
+`yian run` prints it and exits 1, and the log records nothing of it: the run reads `crashed`. Once you put it
+right, resume the run; the nodes it cut run again and reuse their recorded steps.
+
+| Error | When | What to do |
+|---|---|---|
+| An `AuthError` with `code` `provider.connection_missing` | A connection an agent uses is gone: its saved login was removed, its key variable isn't set, or its endpoint variable can't be used | Put back the login's file, or fix the variable |
+| An `AuthError` with `code` `provider.connection_changed` | The connection is another one: a login saved with another endpoint, organization, project, account or header names, another `OPENAI_API_KEY` or `OPENAI_BASE_URL`, or an `AZURE_OPENAI_ENDPOINT` that isn't the agent's `base_url` | Put back the login's file or the variable, or start a new run |
+| An error `isStorageError` recognizes | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
+
+An agent meets them as it starts, or, on a ChatGPT subscription, at any model call.
 
 ## CLI error codes
 

@@ -100,7 +100,8 @@ note:
 |---|---|---|
 | Conflicts or passes a cap, writing nothing | The model reads the reason and the file's or item's current state | Fails with `node.execute`, never retried |
 | Finds the memory busy past `YIAN_MEMORY_LOCK_TIMEOUT_SECONDS` (30), or its embedder rate-limited, overloaded or down | The model reads "`lessons` is busy; try again" or "`cases` couldn't embed: rate_limit; try again" | Retried per `retries:`, then fails with `node.execute` |
-| Hits any other fault, such as an I/O error | Fails the node with `node.execute` | Fails with `node.execute` |
+| Hits any other fault, such as an I/O error, or an embedder with no login or key | Fails the node with `node.execute` | Fails with `node.execute` |
+| Finds the saved-login file unusable | Stops the run as a [host fault](/reference/#host-faults) | The same |
 
 ## FileMemory
 

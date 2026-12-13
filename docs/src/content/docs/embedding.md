@@ -117,7 +117,8 @@ run gets.
 
 A flow that fails still resolves, with `status: "failed"`. `runFlow` rejects for problems in your
 program or setup: a bad option, a tool, provider or model the flow needs but the run lacks, a bad
-`YIAN_*` value, a callback that throws, a log it can't write.
+`YIAN_*` value, a callback that throws, a log it can't write, a login or key that is gone (a
+[host fault](/reference/#host-faults), which leaves the run ready to resume).
 A failure to close the log after a call has done its work, such as a `send` that was appended, is
 only a warning: the call still resolves, so your program doesn't repeat it.
 

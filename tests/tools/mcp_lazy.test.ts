@@ -5,7 +5,7 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,6 +14,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
+import { FileMemory } from "../../src/memory/file.ts";
 import { NodeStarted, type RunEvent } from "../../src/events.ts";
 import {
   advance,
@@ -1351,6 +1352,17 @@ describe("tool sets", () => {
   /** A host tool `name` that answers `static`. */
   const hostTool = (name: string) =>
     tool({ name, description: `The host's ${name}.`, parameters: { type: "object", properties: {} }, execute: () => "static" });
+  /** Write `lib.yaml`, whose def is `hello`, and `mod.ts`, which exports the tool `lookup`. */
+  const writeOwnTools = () => {
+    writeFileSync(
+      join(dir, "lib.yaml"),
+      "id: lib\nname: lib\ndefs:\n  hello: {description: Greet., nodes: {n: {kind: code, code: return 'hi'}}, output: \"${n.output}\"}\n",
+    );
+    writeFileSync(
+      join(dir, "mod.ts"),
+      'export const lookup = { name: "lookup", description: "Look up.", parameters: { type: "object" }, execute: () => "module" };\n',
+    );
+  };
   /** The groups each offer in the log at `log` names, as `<place>/<group>`, by node. */
   const places = (log: string) =>
     stepsOf(log, "tools_offered").map(([node, offer]) => [
@@ -1926,14 +1938,7 @@ output: \${worker.output}
     test("is a name of the agent's own: a flow's, a library's, a tool module's or a memory's, one left null too", async () => {
       const log = join(dir, "run.jsonl");
       const own = ["greet", "lib", "mod", "lessons"];
-      writeFileSync(
-        join(dir, "lib.yaml"),
-        "id: lib\nname: lib\ndefs:\n  hello: {description: Greet., nodes: {n: {kind: code, code: return 'hi'}}, output: \"${n.output}\"}\n",
-      );
-      writeFileSync(
-        join(dir, "mod.ts"),
-        'export const lookup = { name: "lookup", description: "Look up.", parameters: { type: "object" }, execute: () => "module" };\n',
-      );
+      writeOwnTools();
       const flow = await loadFlow(
         "id: own\nname: own\nllm_config: {provider: openai, model: test-model}\nuses: {lib: ./lib, mod: ./mod.ts}\n" +
           "input: {lessons: !Optional(FileMemory)}\n" +
@@ -1954,10 +1959,10 @@ output: \${worker.output}
   describe("a member a set grant reaches is left out when one of its tools would show under a longer key the agent reaches", () => {
     const clash = (key: string) => [`mcp/${key}`, "mcp", "name_clash", true];
     /** The tools the one agent of `flow` is shown with `tools`, its prompt, and its offer. */
-    const start = async (flow: ComposedFlow, tools: Record<string, ToolEntry>) => {
+    const start = async (flow: ComposedFlow, tools: Record<string, ToolEntry>, inputs: Record<string, unknown> = {}) => {
       const log = join(dir, "run.jsonl");
       const model = new ScriptedModel([answer()]);
-      expect((await run(flow, tools, { log, models: serving(model) })).failure).toBeNull();
+      expect((await runFlow(flow, inputs, { env: hostEnv(dir), log, tools, models: serving(model) })).failure).toBeNull();
       return { ...sent(model, 0), ...offerOf(log) };
     };
 
@@ -1981,20 +1986,34 @@ output: \${worker.output}
       }
     }
 
-    test("a server or a static group it names, a set's member left out for its key, and a memory, one left null too", async () => {
-      const flow = await loadFlow(
-        "id: own\nname: own\nllm_config: {provider: openai, model: test-model}\ninput: {a_note: !Optional(FileMemory)}\n" +
-          "nodes:\n  worker: {kind: agent, prompt: go, tools: [a_note, {b_top: [echo]}, {c_box: [find]}, mcp]}\noutput: ${worker.output}\n",
-      );
+    test("a server or a static group it names, and a set's member left out for its key", async () => {
+      const flow = await agentFlow("{b_top: [echo]}, {c_box: [find]}, mcp");
       const tools = {
         b_top: named("echo"),
         c_box: [hostTool("find")],
         other: toolGroups({ d_far: named("echo") }),
-        mcp: toolGroups({ a: named("note_x"), b: named("top_x"), c: named("box_x"), d: named("far_x"), d_far: named("echo"), ok: named("echo") }),
+        mcp: toolGroups({ b: named("top_x"), c: named("box_x"), d: named("far_x"), d_far: named("echo"), ok: named("echo") }),
       };
       const { tools: shown, groups, left } = await start(flow, tools);
       expect([shown, groups]).toEqual([["b_top_echo", "c_box_find", "ok_echo"], ["null/b_top", "mcp/ok"]]);
-      expect(left).toEqual(["a", "b", "c", "d", "d_far"].map(clash));
+      expect(left).toEqual(["b", "c", "d", "d_far"].map(clash));
+    }, SLOW);
+
+    test("a memory, one left null too, a library or a tool module of its own, and a static group beside them, but not a flow or a module's one tool, which show no other name", async () => {
+      writeOwnTools();
+      copyFileSync(join(dir, "mod.ts"), join(dir, "one.ts"));
+      const flow = await loadFlow(
+        "id: own\nname: own\nllm_config: {provider: openai, model: test-model}\n" +
+          "uses: {c_lib: ./lib, d_mod: ./mod.ts, f_one: ./one.ts:lookup}\ninput: {a_note: !Optional(FileMemory), b_log: !FileMemory}\n" +
+          "defs:\n  e_flow: {description: Greet., nodes: {n: {kind: code, code: return 'hi'}}, output: \"${n.output}\"}\n" +
+          "nodes:\n  worker: {kind: agent, prompt: go, tools: [a_note, b_log, c_lib, d_mod, e_flow, f_one, {g_box: [find]}, mcp]}\noutput: ${worker.output}\n",
+        { searchPaths: [dir] },
+      );
+      const taken = { a: named("note_x"), b: named("log_x"), c: named("lib_x"), d: named("mod_x"), g: named("box_x") };
+      const tools = { g_box: [hostTool("find")], mcp: toolGroups({ ...taken, e: named("flow_x"), f: named("one_x") }) };
+      const { tools: shown, groups, left } = await start(flow, tools, { b_log: new FileMemory({ root: join(dir, "log"), id: "t/log" }) });
+      expect([groups, left]).toEqual([["mcp/e", "mcp/f"], Object.keys(taken).map(clash)]);
+      expect(shown.filter((name) => !name.startsWith("b_log_"))).toEqual(["c_lib_hello", "d_mod_lookup", "e_flow", "f_one", "g_box_find", "e_flow_x", "f_one_x"]);
     }, SLOW);
 
     test("but not for a server or group it doesn't reach, a tool's whole name or a shorter key, and a server it names keeps its tools", async () => {

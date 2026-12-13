@@ -1479,9 +1479,9 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
   the agent is offered another server under that key, and the server's `left_out` entry in the
   `tools_offered` step has the `reason` `name_clash`, `reserved_name` or `bad_name`. When the agent
   names the server itself, such a tool name fails the agent's start instead.
-- The names under a longer key belong to it, even when its server doesn't start. So beside
-  `google_drive`, a `google` server with a `drive_search` tool is left out too: give it another key, or
-  name it in the agent's `tools:`.
+- The names under a longer key belong to that key's group, even when it is a server that doesn't start.
+  So beside `google_drive`, a `google` server with a `drive_search` tool is left out too: give it
+  another key, or name it in the agent's `tools:`.
 - yian doesn't limit how many tools a server lists, nor check their schemas against what your model
   provider accepts. Give a server you don't control a `tools` filter.
 - The agents of a flow granted as a tool, of a `call:` child, and of a child run you pass the set to

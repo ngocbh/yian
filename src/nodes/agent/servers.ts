@@ -280,9 +280,12 @@ export async function bindToolGroups(
   const offered: OfferedGroup[] = [];
   // The names the agent's other tools show under, which a set's member leaves to them.
   const shown = new Set(reached.sets.length === 0 ? [] : expandGrants(reached.others, tools.scopes()).map(({ visible }) => visible));
-  // The names the agent grants or reaches that show tools as `<name>_<tool>`, offered or not.
-  const staticGroups = grants.map(grantName).filter((name) => tools.groups.includes(name));
-  const prefixes = [...ownNames, ...staticGroups, ...reached.groups.map(({ key }) => key)];
+  // The names the agent grants or reaches that show tools as `<name>_<tool>`, offered or not. Of its
+  // own, only a memory left null has no grant here.
+  const names = grants.map(grantName);
+  const isGroup = (name: string) => tools.scopes().some((scope) => scope.group(name) !== null);
+  const unbound = [...ownNames].filter((name) => !names.includes(name));
+  const prefixes = [...names.filter(isGroup), ...unbound, ...reached.groups.map(({ key }) => key)];
   for (const [index, { key, place, direct, grants: named, left }] of reached.groups.entries()) {
     const leaveOut = (reason: LeftOutReason, error: string | null = null) => {
       leftOut.push({ group: key, place, source: reason === "not_passed" ? servers.listedSource(key) : "mcp", reason, error });

@@ -114,6 +114,31 @@ test("after", () => {});
   }
 }, 60_000);
 
+// Node's limit comes from `node_runner.ts`. `--timeout` stands in for Bun's own default, 5 s.
+test.if(runtime === "bun")("every file's tests and hooks get the preload's limit, and a test's own limit still counts", () => {
+  const work = fs.mkdtempSync(join(tmpdir(), "yian-conftest-"));
+  try {
+    const fixture = `import { afterAll, afterEach, beforeEach, test } from "bun:test";
+const nap = () => new Promise((resolve) => setTimeout(resolve, 300));
+beforeEach(nap);
+afterEach(nap);
+afterAll(nap);
+test("slow", nap);
+test("limited", nap, 20);
+test("thrown", () => { throw new Error("at line " + new Error().stack?.match(/test\\.ts:(\\d+)/)?.[1]); });
+`;
+    for (const name of ["a", "b", "c"]) fs.writeFileSync(join(work, `${name}.test.ts`), fixture);
+    const args = ["test", "--timeout", "100", "--preload", join(import.meta.dirname, "conftest.ts"), "."];
+    const result = spawnSync(process.execPath, args, { cwd: work, encoding: "utf8", timeout: 50_000 });
+    const failed = [...result.stderr.matchAll(/^\(fail\) (.*) \[/gm)].map((match) => match[1]);
+    expect(failed).toEqual(["limited", "thrown", "limited", "thrown", "limited", "thrown"]);
+    // An error still names the line in the file as written.
+    expect([...result.stderr.matchAll(/error: at line (.*)/g)].map((match) => match[1])).toEqual(["8", "8", "8"]);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
 // The variables the conformance runner strips too, and Azure's AD token.
 const CREDENTIALS = {
   OPENAI_API_KEY: "sk-dev-real",

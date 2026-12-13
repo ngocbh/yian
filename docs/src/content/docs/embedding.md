@@ -1593,8 +1593,9 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
     its start.
   - An agent offers no more tools than its provider takes in one request: 128 for `openai`,
     `azure`, `google`, `glm` and `glm-cn`, and 1,000 for `xai`. The others publish no number, and
-    have no limit, nor does a [connection](/models/#connections) to another endpoint, such as a
-    gateway, since its limit isn't known. `YIAN_MAX_AGENT_TOOLS` sets one for them all. A server
+    have no limit, nor does a [connection](/models/#connections) to a host that isn't the
+    provider's, such as a gateway, since its limit isn't known. A region's host, such as
+    `eu.api.openai.com`, is the provider's. `YIAN_MAX_AGENT_TOOLS` sets one for them all. A server
     granted whole that would pass the limit is left out whole, with the `reason` `too_many_tools`,
     and the next one that fits is still offered. The tools your flow names, as `{github: [search]}`
     does, count first and are always sent.

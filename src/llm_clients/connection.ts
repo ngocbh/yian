@@ -108,13 +108,17 @@ export interface Connection {
 }
 
 /**
- * Whether calls on `connection` go to its provider's own endpoint for how it signs in, however that is
- * written, and not to another server that takes the provider's requests, such as a gateway. Azure's
- * always do: its endpoint is the customer's resource.
+ * Whether calls on `connection` go to its provider itself, and not to another server that takes the
+ * provider's requests, such as a gateway: to the host it calls by default for how it signs in, or one
+ * below it, as a region's is (`eu.api.openai.com`), on any path. Azure's always do: its endpoint is
+ * the customer's resource.
  */
 export function atProviderEndpoint({ provider, method, endpoint }: Connection): boolean {
   const own = defaultEndpoint(provider, method);
-  return own === null || calledEndpoint({ provider, endpoint }) === calledEndpoint({ provider, endpoint: own });
+  if (own === null) return true;
+  const ownHost = new URL(own).host;
+  const host = URL.canParse(endpoint) ? new URL(endpoint).host : "";
+  return host === ownHost || host.endsWith(`.${ownHost}`);
 }
 
 /** One agent's `llm_config` as a mutable record of yian values. */

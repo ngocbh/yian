@@ -1134,7 +1134,7 @@ describe("set members of FunctionTools", () => {
 
     test.each<[string, Record<string, string>, string, boolean]>([
       ["openai", { OPENAI_API_KEY: "sk-fake" }, "", true],
-      ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://API.openai.com/v1/" }, "", true],
+      ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://eu.api.openai.com/v1/" }, "", true],
       ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://gateway.example.com/v1" }, "", false],
       ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://gateway.example.com/v1" }, "128", true],
       ["google", { GEMINI_API_KEY: "fake", GOOGLE_GEMINI_BASE_URL: "https://gateway.example.com" }, "", false],

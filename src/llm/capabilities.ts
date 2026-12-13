@@ -220,8 +220,8 @@ export function modelProfile(protocol: string, model: string): ModelProfile {
  * The most tools one request may hold, by `llm_config` provider, as its docs gave it in December
  * 2026: OpenAI's for `functions` (its docs give none for `tools`, and its error names the same),
  * Azure OpenAI's quotas page, Google's for Vertex AI, Z.ai's API reference, and xAI's function
- * calling guide. A provider that isn't here publishes none. They hold at the provider's own endpoint:
- * a gateway or another server that takes its requests has limits of its own.
+ * calling guide. A provider that isn't here publishes none. They hold at the provider's own hosts: a
+ * gateway or another server that takes its requests has limits of its own.
  */
 const MAX_REQUEST_TOOLS: ReadonlyMap<string, number> = new Map([
   ["openai", 128],

@@ -279,7 +279,7 @@ describe("whether a connection calls its provider itself", () => {
   const itself = (provider: string, endpoint: string, method = "api_key") =>
     atProviderEndpoint(saved(provider, endpoint, { method }) as Connection);
 
-  test("each provider's own endpoint is, by each way to sign in, and no other server is", () => {
+  test("each provider's own endpoint does, by each way to sign in, and no other server does", () => {
     for (const provider of SUPPORTED_LLM_PROVIDERS.filter((each) => each !== "azure")) {
       expect(itself(provider, defaultEndpoint(provider, "api_key")!)).toBe(true);
       expect(itself(provider, "https://gateway.example.com/v1")).toBe(false);
@@ -289,18 +289,25 @@ describe("whether a connection calls its provider itself", () => {
   });
 
   test.each([
-    ["https://API.OpenAI.com:443/v1//", true],
-    ["https://api.openai.com/v1/", true],
-    ["https://api.openai.com/v2", false],
-    ["https://api.openai.com.example.com/v1", false],
-    ["https://example.com/https://api.openai.com/v1", false],
-    ["http://localhost:8000/v1", false],
-  ])("OpenAI's %s: %p, however it is written", (endpoint, own) => {
-    expect(itself("openai", endpoint)).toBe(own);
+    ["openai", "https://API.OpenAI.com:443/v1//", true],
+    ["openai", "https://api.openai.com/v2", true],
+    ["openai", "https://eu.api.openai.com/v1", true],
+    ["xai", "https://us-east-1.api.x.ai/v1", true],
+    ["glm", "https://api.z.ai/api/coding/paas/v4", true],
+    ["openai", "https://api.openai.com.example.org/v1", false],
+    ["openai", "https://notapi.openai.com/v1", false],
+    ["openai", "https://openai.com/v1", false],
+    ["openai", "https://example.org/https://api.openai.com/v1", false],
+    ["openai", "https://api.openai.com@example.org/v1", false],
+    ["openai", "https://api.openai.com:8443/v1", false],
+    ["openai", "api.openai.com/v1", false],
+    ["openai", "https://api.x.ai/v1", false],
+  ])("%s at %s: %p, as the host is its own, or one below it", (provider, endpoint, own) => {
+    expect(itself(provider, endpoint)).toBe(own);
   });
 
   test.each(["https://res.openai.azure.com/", "https://res.openai.azure.com/openai/v1", "https://gateway.example.com"])(
-    "Azure's %s is, as its endpoint is always the customer's resource",
+    "Azure's %s does, as its endpoint is always the customer's resource",
     (endpoint) => {
       expect(itself("azure", endpoint)).toBe(true);
       expect(itself("azure", endpoint, "ad_token")).toBe(true);

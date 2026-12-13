@@ -28,8 +28,17 @@ import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../
 import { Message, type Request as ModelRequest, TextPart } from "../../src/llm/messages.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { FileLockError, lockFile, virtualScheduler } from "../../src/platform.ts";
-import { loadFlow } from "../../src/compose/loader.ts";
-import { advance, backgroundCalls, cancel, disposeBackground, inspectRun, readRunIndex, runFlow, send, withdraw } from "../../src/run.ts";
+import {
+  advance,
+  backgroundCalls,
+  cancel,
+  disposeBackground,
+  inspectRun,
+  readRunIndex,
+  runFlow,
+  send,
+  withdraw,
+} from "../../src/run.ts";
 import {
   InboxClosedRecord,
   InboxWithdrawnRecord,
@@ -45,6 +54,7 @@ import {
 } from "../../src/runtime/log.ts";
 import type { ToolContext } from "../../src/tools/context.ts";
 import { defaultIdentity, defaultLocation } from "../../src/cli/memory_bind.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { mcpServer } from "../../src/tools/mcp.ts";
 import { ToolModuleThread } from "../../src/tools/module_thread.ts";
@@ -63,6 +73,7 @@ import {
 import { toHost } from "../../src/typesys/values.ts";
 import { heldScheduler } from "../helpers/schedulers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
+import { EXPIRED } from "../helpers/slow_refresh.ts";
 import {
   CTRL_C,
   CTRL_U,
@@ -1495,6 +1506,51 @@ test(
     } finally {
       globalThis.fetch = original;
     }
+  },
+  TIMEOUT,
+);
+
+/** A reply to the first message. */
+const ASKING = `id: asking
+name: asking
+input:
+  m: !Inbox(str)
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.m}", take: one}}
+  reply: {kind: agent, depends_on: [heard], prompt: hi, output: !str}
+output: \${reply.output}
+`;
+
+test.each(["a chat", "its resume"])(
+  "a stop ends %s whose key check waits on another process's refresh",
+  async (which) => {
+    const auth = join(tmp, "own", "auth.json");
+    const id = await seedLogin(auth, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+    const { io, stderr } = chatIo({ env: { HOME: join(tmp, "home"), YIAN_AUTH_FILE: auth } });
+    const log = join(tmp, "run.jsonl");
+    const resumed = which === "its resume";
+    // It waits for its first message, so it has read no token yet.
+    if (resumed) {
+      expect((await runFlow(await loadFlow(ASKING), {}, { log, env: io.env })).status).toBe("waiting");
+      await send(log, "m", "hi");
+    }
+    const before = resumed ? readFileSync(log, "utf8") : null;
+    // As another process holds it while its refresh request is out.
+    const holder = lockFile(`${auth}.${id}.lock`, { private: true });
+    try {
+      const options = { inputValues: [], engineTrace: false, ...(resumed ? { resume: log } : { log }) };
+      const chatting = inboxChat(resumed ? undefined : flowFile(ASKING), options, io, { signals });
+      // Long enough for the check to find the lock held and wait for its next try.
+      await new Promise((done) => setTimeout(done, 500));
+      const stopped = performance.now();
+      signals.emit("SIGTERM");
+      expect(await chatting, stderr()).toBe(130);
+      // The wait for the lock would last 30 s.
+      expect(performance.now() - stopped).toBeLessThan(5_000);
+    } finally {
+      holder.release();
+    }
+    expect(existsSync(log) ? readFileSync(log, "utf8") : null).toBe(before);
   },
   TIMEOUT,
 );

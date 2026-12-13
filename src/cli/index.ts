@@ -545,10 +545,10 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
   models: {
     spec: {
       name: "models",
-      summary: "List the models an openai subscription login or a provider's key offers.",
+      summary: "List the models a saved connection or a provider's key is offered.",
       positionals: [],
       options: [
-        { name: "auth-file", type: "string", help: "Auth file whose openai subscription login is listed." },
+        { name: "connection", type: "string", metavar: "NAME", help: "Saved connection whose models are listed." },
         { name: "provider", type: "string", help: "Provider whose host is listed, with the key on stdin." },
         { name: "base-url", type: "string", help: "Host to list instead of the provider's own; --provider only." },
         { name: "timeout", type: "float", metavar: "FLOAT", help: "Seconds for the whole listing." },

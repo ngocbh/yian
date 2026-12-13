@@ -277,6 +277,7 @@ const NAMES: Record<string, string[]> = {
     "validateEndpoint",
     "chatModelTakesImages",
     "listModels",
+    "listConnectionModels",
     "ModelListError",
     "ConnectionStore",
     "OpenAIAuth",

@@ -6,7 +6,8 @@ files:
                  "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "endpoint": "https://chatgpt.com/backend-api/codex",
                  "credentials": {"access_token": "fake-access", "refresh_token": "fake-refresh",
                                  "expires_at": 4102444800, "account_id": "account-1"}}}}
-args: [models, --auth-file, auth.json, --json]
+env: {YIAN_AUTH_FILE: auth.json}
+args: [models, --connection, openai, --json]
 http:
   - request:
       method: GET

@@ -1,20 +1,31 @@
 /**
  * List the model ids a provider's host offers, for model pickers and key checks.
  *
- * A listing uses only the key, base URL and connection settings passed in, never values from the
- * environment, so a host can try a key before it saves it. Providers echo rejected keys and
- * headers in error bodies, so every failure throws a `ModelListError` with a short fixed reason
- * and no `cause`.
+ * `listModels` uses only the key, base URL and connection settings passed in, never values from the
+ * environment, so a host can try a key before it saves it; `listConnectionModels` uses a saved
+ * connection's. Providers echo rejected keys and headers in error bodies, so every failed listing
+ * throws a `ModelListError` with a short fixed reason and no `cause`, or for a subscription
+ * `OpenAIAuth`'s error, as fixed.
  */
 
 import { current } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
 import { BasicAuth } from "../llm/auth.ts";
 import { ProviderError } from "../llm/errors.ts";
-import { realScheduler, type Scheduler } from "../platform.ts";
+import { realScheduler, type Scheduler, withDeadline } from "../platform.ts";
 import { isRecord } from "../typesys/index.ts";
-import { HttpResponse, isVisibleText } from "./auth/common.ts";
+import {
+  ApiKeyCredentials,
+  AuthError,
+  ConnectionFault,
+  HttpResponse,
+  isUsableConnection,
+  isVisibleText,
+  OAuthCredentials,
+} from "./auth/common.ts";
 import { request as httpRequest } from "./auth/http.ts";
+import { OpenAIAuth } from "./auth/openai.ts";
+import type { ConnectionStore } from "./auth/store.ts";
 import { splitOllamaBaseUrl, stripTrailingSlashes, validateBaseUrl } from "./config.ts";
 import { openaiIdHeaders, validateHeaders } from "./connection_settings.ts";
 import {
@@ -209,6 +220,90 @@ export async function listModels(
   const ids = await pages(getPage);
   if (!ids.every((id): id is string => typeof id === "string")) throw new ModelListError("invalid response");
   return Object.freeze([...new Set(ids)].sort(compareCodeUnits));
+}
+
+/** Options for `listConnectionModels`. */
+export interface ListConnectionModelsOptions extends Pick<ListModelsOptions, "timeout" | "signal" | "scheduler"> {
+  /** List the models a key, or no credential, is offered; defaults to `listModels`. */
+  listModels?: typeof listModels;
+  /** Build what refreshes a subscription and lists its models; defaults to `new OpenAIAuth(options)`. */
+  openAIAuth?: (options: {
+    signal?: AbortSignal;
+    requestTimeoutMs?: number;
+    scheduler?: Scheduler;
+  }) => Pick<OpenAIAuth, "refresh" | "subscriptionModels">;
+}
+
+/**
+ * Return the models the saved connection `name` of `store` is offered, asked at its own endpoint with
+ * its own credential and settings: a subscription's in its catalog's order, others sorted, as
+ * `listModels` gives them; `null` for azure, which has no model listing.
+ *
+ * A subscription's expiring token is refreshed first and saved, the only change this makes. `timeout`
+ * and `signal` cover that refresh's wait for another one too. But once this call has asked for a new
+ * token it waits for the answer, up to 30 seconds more, and saves it before it rejects: the server may
+ * already have replaced the old one.
+ *
+ * @throws {ModelListError} The listing failed or `timeout` isn't positive, as `listModels` says, or
+ *   `timeout` passed.
+ * @throws {AuthError} `name` saves no connection, or one this yian can't use or that was replaced or
+ *   removed meanwhile; the store can't be read; or a subscription's refresh or listing was refused.
+ * @throws `signal.reason` once it aborts.
+ */
+export async function listConnectionModels(
+  store: ConnectionStore,
+  name: string,
+  options: ListConnectionModelsOptions = {},
+): Promise<readonly string[] | null> {
+  const { signal, scheduler = realScheduler, timeout = current().modelListTimeoutSeconds } = options;
+  const openAIAuth = options.openAIAuth ?? ((each) => new OpenAIAuth(each));
+  const saved = store.require(name);
+  const { id, provider } = saved;
+  if (!isUsableConnection(saved)) throw new AuthError(`This yian can't use the connection '${name}'`);
+  if (provider === "azure") return null;
+  if (!Number.isFinite(timeout) || timeout <= 0) throw new ModelListError("invalid request");
+  const timedOut = new ModelListError("timed out", { timedOut: true });
+  const timeoutMs = timeoutMilliseconds(timeout);
+  return withDeadline(timeoutMs, timedOut, scheduler, async (deadline) => {
+    const stop = signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
+    try {
+      // One read gives the key and the endpoint it may go to.
+      const { connection, credentials } = await store.credentials(id, {
+        name,
+        // Without `stop`: a request cut short may have replaced the saved token with one never seen.
+        refresh: (old) => openAIAuth({ scheduler }).refresh(old),
+        signal: stop,
+        scheduler,
+      });
+      // A refresh that a stop met still resolves, with the token it saved; ask for nothing more.
+      stop.throwIfAborted();
+      if (credentials instanceof OAuthCredentials) {
+        const service = openAIAuth({ signal: stop, requestTimeoutMs: timeoutMs, scheduler });
+        return await service.subscriptionModels(credentials);
+      }
+      const key = credentials instanceof ApiKeyCredentials ? credentials : null;
+      return await (options.listModels ?? listModels)(provider, {
+        apiKey: key?.apiKey ?? null,
+        headers: key === null ? null : Object.fromEntries(key.headers),
+        organization: connection.organization,
+        project: connection.project,
+        baseUrl: connection.endpoint,
+        timeout,
+        signal: stop,
+        scheduler,
+      });
+    } catch (error) {
+      // Whatever a call cut short rejects with, the stop or the deadline is the cause.
+      if (signal?.aborted) throw signal.reason;
+      if (deadline.aborted) throw timedOut;
+      if (!(error instanceof ConnectionFault)) throw error;
+      // Its message is a run's.
+      throw new AuthError(
+        `The connection '${name}' was replaced or removed while its models were listed; try again`,
+        { cause: error },
+      );
+    }
+  });
 }
 
 /**

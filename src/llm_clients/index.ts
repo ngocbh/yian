@@ -16,7 +16,8 @@
  * `connection_settings.ts` checks the settings that travel with a key (an OpenAI organization or
  * project id and extra request headers). `layers.ts` resolves an agent's `llm_config` layers into
  * its effective configuration. `listModels` lists the model ids a provider's host offers, using
- * only the key, base URL and connection settings passed in.
+ * only the key, base URL and connection settings passed in, and `listConnectionModels` those a saved
+ * connection is offered.
  *
  * Knows about: `llm/` (routes, auth objects, wire protocols, errors), `defaults.ts`, `platform.ts`
  * and the `typesys` and `diagnostics.ts` helpers.
@@ -56,5 +57,11 @@ export {
   embedderFromConfig,
   type ModelAccess,
 } from "./factory.ts";
-export { type ListModelsOptions, listModels, ModelListError } from "./model_list.ts";
+export {
+  listConnectionModels,
+  type ListConnectionModelsOptions,
+  type ListModelsOptions,
+  listModels,
+  ModelListError,
+} from "./model_list.ts";
 export { type Issue, ValidationError } from "./provider_blocks.ts";

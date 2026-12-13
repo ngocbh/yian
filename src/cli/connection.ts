@@ -9,8 +9,8 @@
  * `yian.cli.v1` document, and an OpenAI device sign-in JSON lines.
  * `configCheck` checks a host `llm_config` layer read from stdin, `configEmbedding` saves the
  * default embedding model in the same store, `providers` lists the providers
- * and the login kinds `auth` can save for each, and `models` (`yian models`) lists the models an
- * OpenAI subscription login or a provider's key offers.
+ * and the login kinds `auth` can save for each, and `models` (`yian models`) lists the models a
+ * saved connection or a provider's key is offered.
  */
 
 import { spawn } from "node:child_process";
@@ -76,10 +76,10 @@ import {
 } from "../llm_clients/connection.ts";
 import { defaultEndpoint, prefersResponses } from "../llm_clients/endpoints.ts";
 import { chatModelFromConfig, warnOnce } from "../llm_clients/factory.ts";
-import { listModels, ModelListError, timeoutMilliseconds } from "../llm_clients/model_list.ts";
+import { listConnectionModels, listModels, ModelListError } from "../llm_clients/model_list.ts";
 import { ValidationError } from "../llm_clients/provider_blocks.ts";
 import { redactKeys } from "../llm_clients/redact.ts";
-import { realScheduler, type Scheduler } from "../platform.ts";
+import { realScheduler, type Scheduler, withDeadline } from "../platform.ts";
 import { isRecord } from "../typesys/index.ts";
 import { parseJson } from "../typesys/json.ts";
 import { Terminal } from "./terminal.ts";
@@ -112,6 +112,7 @@ export interface AuthDeps {
   openAIAuth?: (options: {
     signal?: AbortSignal;
     requestTimeoutMs?: number;
+    scheduler?: Scheduler;
   }) => Pick<OpenAIAuth, "apiModels" | "browserLogin" | "deviceLogin" | "refresh" | "subscriptionModels">;
   /** List a provider's models; defaults to `listModels`. */
   listModels?: typeof listModels;
@@ -203,30 +204,6 @@ interface SetupContext {
 /** A deadline passed before the work it bounds was done. */
 class TimeoutError extends Error {
   override name = "TimeoutError";
-}
-
-/**
- * Run `work` with a signal that aborts with `reason` once `ms` milliseconds pass on `scheduler`,
- * and return its result. The timer ends with the work, so none outlives it.
- */
-async function withDeadline<T>(
-  ms: number,
-  reason: Error,
-  scheduler: Scheduler,
-  work: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const deadline = new AbortController();
-  const cancel = new AbortController();
-  // A cancelled sleep rejects; the handler keeps that rejection from ending the process.
-  void scheduler.sleep(ms, cancel.signal).then(
-    () => deadline.abort(reason),
-    () => {},
-  );
-  try {
-    return await work(deadline.signal);
-  } finally {
-    cancel.abort();
-  }
 }
 
 /** Read `stdin` to its end and return its bytes. */
@@ -1961,53 +1938,6 @@ export async function providers(command: ParsedArgs, io: CliIo): Promise<number>
   return 0;
 }
 
-/**
- * Return the models the openai subscription login in `authFile` offers, in its order: the one
- * that is openai's default.
- *
- * An expiring token is refreshed first. The store's lock wait, each request and the whole listing
- * get `timeoutMs` milliseconds.
- *
- * @throws {AuthError} There is no openai subscription login, or the store, the refresh or the
- *   listing failed.
- * @throws {TimeoutError} `timeoutMs` passed first.
- */
-async function subscriptionModels(
-  authFile: string,
-  timeoutMs: number,
-  io: CliIo,
-  deps: AuthDeps,
-): Promise<readonly string[]> {
-  const timedOut = new TimeoutError("The model listing timed out");
-  return withDeadline(timeoutMs, timedOut, deps.scheduler ?? realScheduler, async (signal) => {
-    try {
-      const store = new ConnectionStore(authFile, { env: io.env, signal, lockTimeoutMs: timeoutMs });
-      const saved = defaultConnections(store.read()).find(({ provider }) => provider === "openai");
-      if (saved?.method !== "subscription") {
-        throw new AuthError(`There is no saved openai subscription login in ${authFile}`);
-      }
-      const service = (deps.openAIAuth ?? newOpenAIAuth)({ signal, requestTimeoutMs: timeoutMs });
-      const { credentials } = await store.credentials(saved.id, {
-        name: saved.name,
-        refresh: (old) => service.refresh(old),
-      });
-      // A subscription's credential is OAuth, and its id keeps its method.
-      return await service.subscriptionModels(credentials as OAuthCredentials);
-    } catch (error) {
-      // Whatever a call cut short by the deadline rejects with, the deadline is the cause.
-      if (signal.aborted) throw timedOut;
-      if (!(error instanceof ConnectionFault)) throw error;
-      // Its message is a run's.
-      throw new AuthError(
-        error.code === "provider.connection_missing"
-          ? `There is no saved openai subscription login in ${authFile}`
-          : `The saved openai subscription login in ${authFile} changed meanwhile; run the command again`,
-        { cause: error },
-      );
-    }
-  });
-}
-
 /** A model a saved login offers, as `loginModels` lists it. */
 export interface LoginModel {
   readonly provider: string;
@@ -2019,7 +1949,7 @@ export interface LoginModel {
  * run uses (each provider's default), in the store's order, its saved model, then the others its
  * listing gives (an openai subscription's, or its own endpoint's). A login whose listing fails, or
  * that has none (azure), offers its saved model only, and `failed` names its provider. Each listing
- * gets `timeout` seconds.
+ * gets `timeout` seconds, and the answer to a token refresh is awaited past it (`listConnectionModels`).
  */
 export async function loginModels(
   io: CliIo,
@@ -2029,28 +1959,13 @@ export async function loginModels(
   const store = new ConnectionStore(null, { env: io.env });
   const failed: string[] = [];
   const lists = await Promise.all(
-    defaultConnections(store.read()).map(async ({ id, name, provider, method, model: saved }) => {
+    defaultConnections(store.read()).map(async ({ name, provider, method, model: saved }) => {
       let listed: readonly string[] = [];
       try {
-        if (method === "subscription") {
-          listed = await subscriptionModels(store.path, timeoutMilliseconds(timeout), io, deps);
-        } else if (provider !== "azure") {
-          // One read gives the key and the endpoint it may go to.
-          const { connection, credentials } = await store.credentials(id, { name });
-          const key = credentials instanceof ApiKeyCredentials ? credentials : null;
-          listed = (await (deps.listModels ?? listModels)(provider, {
-            apiKey: key?.apiKey ?? null,
-            headers: key === null ? null : Object.fromEntries(key.headers),
-            organization: connection.organization,
-            project: connection.project,
-            baseUrl: connection.endpoint,
-            timeout,
-          })) ?? [];
-          if (provider === "openai") listed = textModels(listed);
-        }
+        listed = (await listConnectionModels(store, name, { ...deps, timeout })) ?? [];
+        if (provider === "openai" && method === "api_key") listed = textModels(listed);
       } catch (error) {
-        const listing = error instanceof TimeoutError || error instanceof ModelListError;
-        if (!(listing || error instanceof AuthError)) throw error;
+        if (!(error instanceof ModelListError || error instanceof AuthError)) throw error;
         failed.push(provider);
       }
       const names = [saved, ...listed.filter((model) => model !== saved)];
@@ -2061,28 +1976,29 @@ export async function loginModels(
 }
 
 /**
- * List the models an openai subscription login or a provider's key offers.
+ * List the models a saved connection or a provider's key is offered.
  *
- * `yian models --auth-file F` lists the models the openai subscription login saved in F offers, in
- * its order, refreshing an expiring token first. `yian models --provider P` lists the model ids
- * P's host gives the key read from stdin (none when stdin is empty or a terminal), sorted;
- * `--base-url` lists another host, and for openai `OPENAI_BASE_URL` does when it is set. azure has
- * no model listing. `--timeout` (default 8) bounds the whole listing, in seconds. Prints a
- * `yian.cli.v1` document `{models}` or `{error: {code, message, status}}` with `--json`, else one
- * id per line, or the failure on stderr.
+ * `yian models --connection NAME` lists what the saved connection NAME is offered at its own endpoint
+ * (`listConnectionModels`), refreshing a subscription's expiring token first. `yian models --provider
+ * P` lists the model ids P's host gives the key read from stdin (none when stdin is empty or a
+ * terminal), sorted; `--base-url` lists another host, and for openai `OPENAI_BASE_URL` does when it is
+ * set. azure has no model listing. `--timeout` (default 8) bounds the whole listing, in seconds, but a
+ * refresh that was sent is finished and saved, past it or a stop. Prints a `yian.cli.v1` document
+ * `{models}` or `{error: {code, message, status}}` with `--json`, else one id per line, or the failure
+ * on stderr.
  *
- * @returns 0, or 1 when the listing fails.
- * @throws {UsageError} Not exactly one of `--auth-file` and `--provider` is given, `--base-url`
+ * @returns 0; 1 when the listing fails; 130, printing nothing, when a signal stops a connection's.
+ * @throws {UsageError} Not exactly one of `--connection` and `--provider` is given, `--base-url`
  *   comes without `--provider`, the provider isn't supported, `--timeout` isn't a finite number
  *   above 0, or stdin isn't text.
  */
 export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
-  const authFile = command.options["auth-file"] as string | undefined;
+  const connection = command.options["connection"] as string | undefined;
   let provider = command.options["provider"] as string | undefined;
   const baseUrl = command.options["base-url"] as string | undefined;
   const timeout = (command.options["timeout"] as number | undefined) ?? current().modelListTimeoutSeconds;
-  if ((authFile === undefined) === (provider === undefined)) {
-    throw new UsageError("Invalid value: Give exactly one of --auth-file and --provider");
+  if ((connection === undefined) === (provider === undefined)) {
+    throw new UsageError("Invalid value: Give exactly one of --connection and --provider");
   }
   if (baseUrl !== undefined && provider === undefined) {
     throw new UsageError("Invalid value: --base-url applies only to --provider");
@@ -2118,25 +2034,23 @@ export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}
       };
     }
   } else {
-    const timeoutMs = timeoutMilliseconds(timeout);
+    const stop = new AbortController();
+    const off = stopOnSignals(stop, deps.signals);
     try {
-      listed = await subscriptionModels(authFile!, timeoutMs, io, deps);
+      const store = new ConnectionStore(null, { env: io.env });
+      listed = await listConnectionModels(store, connection!, { ...deps, timeout, signal: stop.signal });
     } catch (failure) {
-      if (failure instanceof TimeoutError) {
-        error = {
-          code: "models.timeout",
-          message: "Couldn't list the openai subscription models: timed out",
-          status: null,
-        };
-      } else if (failure instanceof AuthError) {
-        error = {
-          code: "models.failed",
-          message: `Couldn't list the openai subscription models: ${failure.message}`,
-          status: failure.status === null ? null : BigInt(failure.status),
-        };
-      } else {
-        throw failure;
-      }
+      if (stop.signal.aborted) return 130;
+      const timedOut = failure instanceof ModelListError && failure.timedOut;
+      if (!(failure instanceof ModelListError || failure instanceof AuthError)) throw failure;
+      error = {
+        code: timedOut ? "models.timeout" : "models.failed",
+        // The name isn't shown: it may be a pasted key.
+        message: `Couldn't list the connection's models: ${failure.message}`,
+        status: failure.status === null ? null : BigInt(failure.status),
+      };
+    } finally {
+      off();
     }
   }
   const json = command.options["json"] === true;
@@ -2146,7 +2060,7 @@ export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}
     return 1;
   }
   if (json) await printJson({ models: listed === null ? null : [...listed] }, io.stdout);
-  else if (listed === null) await io.stderr.write(`${provider} has no model listing\n`);
+  else if (listed === null) await io.stderr.write("azure has no model listing\n");
   // One write for the whole listing: a write per id costs a round trip each on long lists.
   else if (listed.length > 0) await io.stdout.write(listed.map((model) => `${forTerminal(model, io.stdout)}\n`).join(""));
   return 0;

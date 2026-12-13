@@ -616,12 +616,12 @@ describe("models usage", () => {
     expect(fake.calls).toEqual([]);
   });
 
-  const exactlyOne = "Invalid value: Give exactly one of --auth-file and --provider";
+  const exactlyOne = "Invalid value: Give exactly one of --connection and --provider";
   const timeout = "Invalid value: --timeout must be a finite number of seconds above 0";
   test.each<[string, Record<string, OptionValue>, string]>([
     ["neither source", {}, exactlyOne],
-    ["both sources", { "auth-file": "auth.json", provider: "openai" }, exactlyOne],
-    ["--base-url with --auth-file", { "auth-file": "auth.json", "base-url": "https://gateway.example/v1" }, "Invalid value: --base-url applies only to --provider"],
+    ["both sources", { connection: "work", provider: "openai" }, exactlyOne],
+    ["--base-url with --connection", { connection: "work", "base-url": "https://gateway.example/v1" }, "Invalid value: --base-url applies only to --provider"],
     ["an unsupported provider", { provider: "nope" }, `Invalid value: Unsupported provider; choose one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`],
     ["--timeout 0", { provider: "openrouter", timeout: 0 }, timeout],
     ["--timeout=-1", { provider: "openrouter", timeout: -1 }, timeout],
@@ -823,7 +823,7 @@ describe("models --provider with escape sequences in the provider's text", () =>
   });
 });
 
-describe("models --auth-file", () => {
+describe("models --connection", () => {
   const FAR = 4102444800;
 
   /** OAuth credentials for `account-1` with `accessToken`, expiring at `expiresAt` (epoch seconds). */
@@ -832,192 +832,135 @@ describe("models --auth-file", () => {
   }
 
   /**
-   * A fake `openAIAuth` factory recording the options each service is built with; its services
-   * list with `list` and refresh to a fresh `new-access` token, recording both calls.
+   * A fake `openAIAuth` factory whose services list with `list` and refresh with `refresh`, by default to
+   * a fresh `new-access` token, recording both calls.
    */
-  function fakeServices(list: (credentials: OAuthCredentials, signal?: AbortSignal) => Promise<readonly string[]>) {
-    const built: { signal?: AbortSignal; requestTimeoutMs?: number }[] = [];
+  function fakeServices(
+    list: (credentials: OAuthCredentials, signal?: AbortSignal) => Promise<readonly string[]>,
+    refresh: () => Promise<OAuthCredentials> = async () => oauth("new-access"),
+  ) {
     const calls: string[] = [];
-    const openAIAuth: AuthDeps["openAIAuth"] = (options) => {
-      built.push(options);
-      return {
-        deviceLogin: async () => {
-          throw new Error("yian models never signs in");
-        },
-        refresh: async (old: OAuthCredentials) => {
-          calls.push(`refresh ${old.accessToken}`);
-          return oauth("new-access");
-        },
-        subscriptionModels: async (credentials: OAuthCredentials) => {
-          calls.push(`list ${credentials.accessToken}`);
-          return list(credentials, options.signal);
-        },
-        browserLogin: async () => {
-          throw new Error("yian models never signs in");
-        },
-        apiModels: async () => {
-          throw new Error("yian models never lists API-key models");
-        },
-      };
+    const never = async () => {
+      throw new Error("yian models never signs in");
     };
-    return { openAIAuth, built, calls };
-  }
-
-  /** The path of an auth file holding an `openai` login with `credentials`, by default a subscription's. */
-  async function savedLogin(credentials: Pick<LoginFields, "key" | "tokens"> = { tokens: oauth("old-access") }) {
-    const path = join(tmp, "auth.json");
-    await seedLogin(path, { provider: "openai", ...credentials, model: "gpt-a" });
-    return path;
-  }
-
-  /** Run `yian models --auth-file path --json` with `options` and return the code and document. */
-  async function listJson(path: string, deps: AuthDeps, options: Record<string, OptionValue> = {}) {
-    const result = await run(models, modelsArgs({ "auth-file": path, json: true, ...options }), fakeIo(), deps);
-    return { code: result.code, document: JSON.parse(result.out), err: result.err };
-  }
-
-  test("lists the subscription models", async () => {
-    const path = await savedLogin();
-    const fake = fakeServices(async () => ["gpt-a", "gpt-b"]);
-    const result = await listJson(path, fake);
-    expect(result).toEqual({ code: 0, document: { format: "yian.cli.v1", models: ["gpt-a", "gpt-b"] }, err: "" });
-    expect(fake.calls).toEqual(["list old-access"]);
-    const text = await run(models, modelsArgs({ "auth-file": path }), fakeIo(), fake);
-    expect(text).toEqual({ code: 0, out: "gpt-a\ngpt-b\n", err: "" });
-  });
-
-  test.each([
-    ["no auth file", false],
-    ["an API-key openai login", true],
-  ])("%s has no subscription login", async (_, saved) => {
-    const path = saved ? await savedLogin({ key: "k" }) : join(tmp, "missing", "auth.json");
-    const fake = fakeServices(async () => ["gpt-a"]);
-    const { code, document } = await listJson(path, fake);
-    expect(code).toBe(1);
-    expect(document.error).toEqual({
-      code: "models.failed",
-      message: `Couldn't list the openai subscription models: There is no saved openai subscription login in ${path}`,
-      status: null,
-    });
-    expect(fake.calls).toEqual([]);
-  });
-
-  test.each<[string, number | null]>([
-    ["OpenAI authentication request failed (HTTP 401)", 401],
-    ["OpenAI returned an invalid model catalog", null],
-  ])("a refused listing (%s) is models.failed", async (message, status) => {
-    const path = await savedLogin();
-    // As `OpenAIAuth` throws them: an HTTP refusal carries its status.
-    const fake = fakeServices(async () => {
-      throw new AuthError(message, status === null ? {} : { status });
-    });
-    const { code, document } = await listJson(path, fake);
-    expect(code).toBe(1);
-    expect(document.error).toEqual({
-      code: "models.failed",
-      message: `Couldn't list the openai subscription models: ${message}`,
-      status,
-    });
-  });
-
-  test("a listing past --timeout is models.timeout", async () => {
-    const path = await savedLogin();
-    const fake = fakeServices(
-      // A request cut short rejects with a plain AuthError, not the deadline's reason.
-      (_, signal) =>
-        new Promise((_, reject) =>
-          signal!.addEventListener("abort", () => reject(new AuthError("OpenAI authentication request failed"))),
-        ),
-    );
-    const { code, document } = await listJson(path, fake, { timeout: 0.05 });
-    expect(code).toBe(1);
-    expect(document.error).toEqual({
-      code: "models.timeout",
-      message: "Couldn't list the openai subscription models: timed out",
-      status: null,
-    });
-  });
-
-  test("the service gets the deadline's signal and --timeout as its request timeout", async () => {
-    const path = await savedLogin();
-    const fake = fakeServices(async () => ["gpt-a"]);
-    await listJson(path, fake, { timeout: 0.5 });
-    expect(fake.built).toHaveLength(1);
-    expect(fake.built[0]!.requestTimeoutMs).toBe(500);
-    expect(fake.built[0]!.signal).toBeInstanceOf(AbortSignal);
-  });
-
-  test("an expiring token is refreshed and saved first", async () => {
-    const path = await savedLogin({ tokens: oauth("old-access", Date.now() / 1000 + 10) });
-    const fake = fakeServices(async () => ["gpt-a"]);
-    const { code } = await listJson(path, fake);
-    expect(code).toBe(0);
-    expect(fake.calls).toEqual(["refresh old-access", "list new-access"]);
-    const saved = (await savedSecret(new ConnectionStore(path), "openai")) as OAuthCredentials;
-    expect(saved.accessToken).toBe("new-access");
-  });
-
-  test.each<[string, (store: ConnectionStore) => Promise<unknown>, (path: string) => string]>([
-    ["removed", (store) => store.remove("openai"), (path) => `There is no saved openai subscription login in ${path}`],
-    [
-      "replaced by another account's",
-      (store) =>
-        store.add("openai", {
-          provider: "openai",
-          credentials: new OAuthCredentials({
-            accessToken: "other-access",
-            refreshToken: "other-refresh",
-            expiresAt: FAR,
-            accountId: "account-2",
-          }),
-          model: "gpt-a",
-        }),
-      (path) => `The saved openai subscription login in ${path} changed meanwhile; run the command again`,
-    ],
-  ])("a login %s during its refresh fails the listing, naming no run", async (_, change, problem) => {
-    const path = await savedLogin({ tokens: oauth("old-access", Date.now() / 1000 + 10) });
-    const fake = fakeServices(async () => ["gpt-a"]);
-    const openAIAuth: AuthDeps["openAIAuth"] = (options) => ({
-      ...fake.openAIAuth!(options),
-      refresh: async () => {
-        await change(new ConnectionStore(path));
-        return oauth("new-access");
+    const openAIAuth: AuthDeps["openAIAuth"] = ({ signal }) => ({
+      deviceLogin: never,
+      browserLogin: never,
+      apiModels: never,
+      refresh: async (old: OAuthCredentials) => {
+        calls.push(`refresh ${old.accessToken}`);
+        return refresh();
+      },
+      subscriptionModels: async (credentials: OAuthCredentials) => {
+        calls.push(`list ${credentials.accessToken}`);
+        return list(credentials, signal);
       },
     });
-    const { code, document } = await listJson(path, { openAIAuth });
-    expect(code).toBe(1);
-    expect(document.error).toEqual({
-      code: "models.failed",
-      message: `Couldn't list the openai subscription models: ${problem(path)}`,
-      status: null,
-    });
+    return { openAIAuth, calls };
+  }
+
+  /** A store whose connection `work` is an openai subscription with `credentials`, and `me` its provider's default. */
+  async function subscribed(credentials = oauth("old-access")) {
+    const store = new ConnectionStore(join(tmp, "auth.json"));
+    await store.add("me", { provider: "openai", credentials: new ApiKeyCredentials("private-me"), model: "gpt-a" });
+    await store.add("work", { provider: "openai", credentials, model: "gpt-a" });
+    return store;
+  }
+
+  /** Run `yian models --connection name` with `options`, on the store at `tmp` the environment names. */
+  function list(name: string, deps: AuthDeps, options: Record<string, OptionValue> = {}) {
+    const io = fakeIo({ env: { YIAN_AUTH_FILE: join(tmp, "auth.json"), OPENAI_API_KEY: "private-env" }, stdin: "unread" });
+    return run(models, modelsArgs({ connection: name, ...options }), io, deps);
+  }
+
+  test("lists a subscription's models in its order, one per line or as one document", async () => {
+    await subscribed();
+    const fake = fakeServices(async () => ["gpt-b", "gpt-a"]);
+    expect(await list("work", fake)).toEqual({ code: 0, out: "gpt-b\ngpt-a\n", err: "" });
+    expect(fake.calls).toEqual(["list old-access"]);
+    const { code, out } = await list("work", fake, { json: true });
+    expect([code, JSON.parse(out)]).toEqual([0, { format: "yian.cli.v1", models: ["gpt-b", "gpt-a"] }]);
+  });
+
+  test("lists what a key is offered at the connection's own endpoint, and says when there is no listing", async () => {
+    const store = await subscribed();
+    const endpoint = "https://eu.example/v1";
+    await store.add("eu", { provider: "openai", credentials: new ApiKeyCredentials("private-eu"), model: "m", endpoint });
+    const fake = fakeListModels();
+    expect(await list("eu", fake, { timeout: 3 })).toEqual({ code: 0, out: "m-b\nm-a\n", err: "" });
+    expect(fake.calls).toMatchObject([
+      { provider: "openai", options: { apiKey: "private-eu", baseUrl: endpoint, timeout: 3 } },
+    ]);
+    const azure = "https://r.openai.azure.com/";
+    await store.add("az", { provider: "azure", credentials: new ApiKeyCredentials("private-az"), model: "dep", endpoint: azure });
+    expect(await list("az", fake)).toEqual({ code: 0, out: "", err: "azure has no model listing\n" });
+    expect(JSON.parse((await list("az", fake, { json: true })).out).models).toBeNull();
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  test.each<[string, string, number | null, Error]>([
+    ["a subscription's", "models.failed", 401, new AuthError("OpenAI authentication request failed (HTTP 401)", { status: 401 })],
+    ["a subscription's", "models.failed", null, new AuthError("OpenAI returned an invalid model catalog")],
+    ["a key's", "models.failed", 403, new ModelListError("HTTP 403", { status: 403 })],
+    ["a key's", "models.timeout", null, new ModelListError("timed out", { timedOut: true })],
+  ])("%s refused listing is %s, with status %p", async (which, code, status, refusal) => {
+    await subscribed();
+    const deps = which === "a key's" ? fakeListModels(refusal) : fakeServices(async () => Promise.reject(refusal));
+    const result = await list(which === "a key's" ? "me" : "work", deps, { json: true });
+    const message = `Couldn't list the connection's models: ${refusal.message}`;
+    expect([result.code, JSON.parse(result.out).error]).toEqual([1, { code, message, status }]);
+    expect((await list(which === "a key's" ? "me" : "work", deps)).err).toBe(`${message}\n`);
+  });
+
+  test("a name that isn't saved lists nothing, and a pasted key isn't shown", async () => {
+    const fake = { ...fakeServices(async () => ["gpt-a"]), listModels: fakeListModels().listModels };
+    const { code, out } = await list("gone", fake, { json: true });
+    expect([code, JSON.parse(out).error]).toEqual([
+      1,
+      {
+        code: "models.failed",
+        message: "Couldn't list the connection's models: There is no connection 'gone'; run `yian connection list` to list them",
+        status: null,
+      },
+    ]);
+    const pasted = await list("sk-Pasted-SECRET", fake);
+    expect([pasted.code, pasted.out, pasted.err]).toEqual([1, "", expect.not.stringContaining("SECRET")]);
+    expect((await list("env:OPENAI_API_KEY", fake)).code).toBe(1);
     expect(fake.calls).toEqual([]);
+    expect(readdirSync(tmp)).toEqual([]);
   });
 
-  test.each([1e9, 1e306])("--timeout %p neither aborts nor throws", async (timeout) => {
-    const path = await savedLogin();
+  test("a token refreshed past --timeout is saved, though the listing fails", async () => {
+    const store = await subscribed(oauth("old-access", 1));
+    // It answers long after the deadline, when the server has replaced the old token.
+    const late = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return oauth("new-access");
+    };
+    const fake = fakeServices(async () => ["gpt-a"], late);
+    const { code, out } = await list("work", fake, { json: true, timeout: 0.02 });
+    expect([code, JSON.parse(out).error]).toEqual([
+      1,
+      { code: "models.timeout", message: "Couldn't list the connection's models: timed out", status: null },
+    ]);
+    expect(((await savedSecret(store, "work")) as OAuthCredentials).accessToken).toBe("new-access");
+  });
+
+  test.each(["SIGINT", "SIGTERM", "SIGHUP"])("%s during a refresh exits 130 once the new token is saved", async (name) => {
+    const store = await subscribed(oauth("old-access", 1));
+    const signals = new EventEmitter();
     const fake = fakeServices(
-      (_, signal) =>
-        new Promise((resolve, reject) => {
-          signal?.addEventListener("abort", () => reject(signal.reason));
-          setTimeout(() => resolve(["gpt-a"]), 20);
-        }),
+      async () => ["gpt-a"],
+      async () => {
+        signals.emit(name);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return oauth("new-access");
+      },
     );
-    const { code, document } = await listJson(path, fake, { timeout });
-    expect(code).toBe(0);
-    expect(document.models).toEqual(["gpt-a"]);
-  });
-
-  test("no deadline sleeper outlives a listing", async () => {
-    const path = await savedLogin();
-    const scheduler = virtualScheduler();
-    const fake = fakeServices(async () => ["gpt-a"]);
-    const { code } = await listJson(path, { ...fake, scheduler });
-    expect(code).toBe(0);
-    // A sleeper left behind would move the virtual clock to the 8 s deadline meanwhile.
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    await scheduler.sleep(1);
-    expect(scheduler.now()).toBe(1);
+    expect(await list("work", { ...fake, signals }, { json: true })).toEqual({ code: 130, out: "", err: "" });
+    expect(fake.calls).toEqual(["refresh old-access"]);
+    expect(((await savedSecret(store, "work")) as OAuthCredentials).accessToken).toBe("new-access");
+    expect(signals.eventNames()).toEqual([]);
   });
 });
 
@@ -1492,8 +1435,8 @@ describe("auth list, default and remove", () => {
     ] as const) {
       expect(await runAuth(setup, provider, options)).toMatchObject({ code: 1, out: "", err: `${message}\n` });
     }
-    const listed = await run(models, modelsArgs({ "auth-file": setup.path }), fakeIo(), setup.deps);
-    expect(listed).toMatchObject({ code: 1, out: "", err: `Couldn't list the openai subscription models: ${message}\n` });
+    const listed = await run(models, modelsArgs({ connection: "work" }), fakeIo({ env: setup.env }), setup.deps);
+    expect(listed).toMatchObject({ code: 1, out: "", err: `Couldn't list the connection's models: ${message}\n` });
     expect(readFileSync(setup.path, "utf8")).toBe(text);
     const removed = await runAuth(setup, undefined, { remove: true, "auth-file": setup.path });
     expect(removed).toMatchObject({ code: 0, out: `Removed the saved logins in ${setup.path}\n` });

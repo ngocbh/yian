@@ -1,5 +1,6 @@
 kind: cli
-args: [models, --auth-file, auth.json, --json]
+env: {YIAN_AUTH_FILE: auth.json}
+args: [models, --connection, openai, --json]
 expect:
   exit: 1
   json: {format: yian.cli.v1, error: {code: models.failed, status: null}}

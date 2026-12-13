@@ -1079,6 +1079,16 @@ export class ConnectionStore {
     return this.list().find((connection) => connection.name === name) ?? null;
   }
 
+  /**
+   * The saved connection `name`.
+   *
+   * @throws AuthError The name is invalid or saves no connection, or storage fails.
+   */
+  require(name: string): SavedConnection {
+    savedName(name);
+    return this.#found(this.#file.snapshot(this.#parse) ?? emptyStore(), name)[0];
+  }
+
   /** The saved connection with `id`; `null` if there is none. */
   getById(id: string): SavedConnection | null {
     return this.list().find((connection) => connection.id === id) ?? null;

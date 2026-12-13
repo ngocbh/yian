@@ -1196,6 +1196,7 @@ output: \${add.output.id}
     expect(shown.items.map((each: { text: string }) => each.text)).toEqual(["Thrice."]);
   });
 
+  // Each item is its own durable write, slow on a network disk.
   test("show and reset count a store's items without reading them; show --all writes a page at a time", async () => {
     const flow = casesFile();
     await addCase(flow, "Check sums twice.");
@@ -1232,7 +1233,7 @@ output: \${add.output.id}
     const json = JSON.parse((await yian(["memory", "show", flow, "cases", "--all", "--json"], vectors)).stdout);
     expect(json).toMatchObject({ count: 501, retired: 0 });
     expect(json.items.map((item: { id: number }) => item.id)).toEqual(Array.from({ length: 501 }, (_, i) => i + 1));
-  });
+  }, 60_000);
 
   test("show --at and list leave another program's database and its hot journal as they were", async () => {
     const folder = join(home, ".yian", "memory", "apps");

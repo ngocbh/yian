@@ -487,6 +487,8 @@ async function seed(items: Seed[], at = path): Promise<number[]> {
       "INSERT INTO items(text, fields, version, author, retired, vector) VALUES (?, ?, ?, ?, ?, ?)",
     );
     const ids: number[] = [];
+    // One commit: a durable write for each item is slow on a network disk.
+    db.exec("BEGIN");
     for (const [i, item] of items.entries()) {
       version += 1;
       const vector = vectors[i]!;
@@ -496,6 +498,7 @@ async function seed(items: Seed[], at = path): Promise<number[]> {
       ids.push(Number(insert.run(item.text, fields, version, author, item.retired ?? null, bytes).lastInsertRowid));
     }
     db.prepare("UPDATE meta SET value = ? WHERE key = 'version'").run(String(version));
+    db.exec("COMMIT");
     return ids;
   } finally {
     db.close();

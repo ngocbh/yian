@@ -1018,6 +1018,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   `runFlow` and `advance` it makes, for the children a model starts too. So a [tool set](#tool-sets)
   it returns may hold other members each time, with unopened servers built anew, as children run at
   once. Its other tools stay the same, as for any `advance`.
+- **Live view.** The driver's option `live`, a function of the child's run id, gives each child a
+  [`LiveChannel`](#events) for all its passes. It is called once, as the child starts.
 - **Labels.** Labels name who speaks, and you supply them; yian keeps them from passing for one
   another.
   - An owner's `label` is the agent's name (`yian-chat`), and `people` are the people who act

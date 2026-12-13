@@ -1,7 +1,8 @@
 /**
  * Reading `mcpServers` files into unopened MCP servers (`cli/mcp_config.ts`): the accepted and
- * refused entries, their warnings (collected through the `warn` option) and the user config path.
- * A value path quotes its key as JSON (`env["A"]`).
+ * refused entries, their warnings (collected through the `warn` option) and the user config path;
+ * and what it says of the servers a run's agents didn't get. A value path quotes its key as JSON
+ * (`env["A"]`).
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -11,9 +12,20 @@ import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { loadMcpConfig, McpConfigError, userMcpConfig } from "../../src/cli/mcp_config.ts";
+import { leftOutServers, loadMcpConfig, McpConfigError, userMcpConfig } from "../../src/cli/mcp_config.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { McpServer, type McpServerSpec } from "../../src/tools/mcp.ts";
+import { ScriptedModel } from "../../src/llm/testing.ts";
+import { LEFT_OUT_REASONS } from "../../src/nodes/contracts.ts";
+import { runFlow } from "../../src/run.ts";
+import type { LiveChannel } from "../../src/runtime/live.ts";
+import { MemoryRunLog, NodeStepRecord } from "../../src/runtime/log.ts";
+import { tool } from "../../src/tools/function_tools.ts";
+import { McpServer, mcpServer, type McpServerSpec } from "../../src/tools/mcp.ts";
+import { type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
+import type { Value } from "../../src/typesys/values.ts";
+import { namedOptions } from "../helpers/mcp_helpers.ts";
+import { NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { testNode } from "../helpers/test_node.ts";
 
 let tmp: string;
@@ -505,6 +517,122 @@ test("a __proto__ server name and a __proto__ env key stay data", () => {
   const env = spec(servers["__proto__"]).env!;
   expect(Object.keys(env)).toEqual(["__proto__"]);
   expect(Object.getOwnPropertyDescriptor(env, "__proto__")?.value).toBe("x");
+});
+
+describe("what is said of the servers an agent didn't get", () => {
+  const SLOW = 60_000;
+  const missing = () => mcpServer({ command: join(tmp, "missing") });
+  const named = (...tools: string[]) => mcpServer(namedOptions(...tools));
+  /** A server that writes `lines` to its stderr and exits. */
+  const exits = (...lines: string[]) =>
+    mcpServer({ command: process.execPath, args: ["-e", `process.stderr.write(${JSON.stringify(lines.join("\n"))}); process.exit(1)`] });
+
+  /** Run one agent granting `grants`, given `tools`, on `live`. */
+  async function start(live: LiveChannel, tools: Record<string, ToolEntry>, grants = "mcp") {
+    const flow = await loadFlow(
+      "id: f\nname: f\nllm_config: {provider: openai, model: test-model}\n" +
+        `nodes:\n  worker: {kind: agent, prompt: go, tools: [${grants}]}\noutput: \${worker.output}\n`,
+    );
+    const result = await runFlow(flow, {}, { live, tools, env: NO_ENV, models: serving(new ScriptedModel([textReply("done")])) });
+    expect(result.failure).toBeNull();
+  }
+
+  /** Append to a log under `live` an agent's offer with `leftOut` and `groups`. */
+  const offer = (live: LiveChannel, leftOut: Value[], groups: Value[] = []) =>
+    live.wrap(new MemoryRunLog("r")).append(new NodeStepRecord("a", 1, { kind: "tools_offered", sets: {}, groups, left_out: leftOut }));
+
+  test("each way a server fails to start is said once, and again after it worked", async () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const turn = async (server: McpServer) => {
+      await start(live, { mcp: toolGroups({ git: server }) });
+      return said.splice(0);
+    };
+
+    const first = await turn(missing());
+    expect(first).toEqual([expect.stringMatching(/^MCP server 'git' didn't start: .*missing/)]);
+    expect(await turn(missing())).toEqual([]);
+    expect(await turn(exits("10:01 no token"))).toEqual([expect.stringMatching(/^MCP server 'git' didn't start: .*; server stderr: 10:01 no token$/)]);
+    expect(await turn(exits("10:02 no token"))).toEqual([]);
+    expect(await turn(missing())).toEqual([]);
+    expect(await turn(named("search"))).toEqual([]);
+    expect(await turn(missing())).toEqual(first);
+  }, SLOW);
+
+  test("a server that exits at once is said once, however yian found out, whatever time it writes", () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const fails = (error: string) => {
+      offer(live, [{ group: "git", place: "mcp", source: "mcp", reason: "didnt_start", error }]);
+      return said.splice(0).length;
+    };
+    const closed = (wrote: string) => `MCP server 'git' didn't start: SdkError: Connection closed${wrote}`;
+    const late = (wrote: string) => `MCP server 'git' didn't start: Error: Not connected${wrote}`;
+    const wrote = (text: string) => `\nserver stderr:\n${text}`;
+    expect([closed(wrote("10:01 no token")), late(wrote("10:02 no token")), closed(wrote("another reason"))].map(fails)).toEqual([1, 0, 0]);
+    // It may write nothing, and end in either way.
+    offer(live, [], [{ group: "git", place: "mcp", source: "mcp", digest: "0" }]);
+    const hangs = "MCP server 'git' didn't start within 30 s";
+    expect([hangs, closed(""), late(""), closed(""), hangs, late("")].map(fails)).toEqual([1, 1, 1, 0, 0, 0]);
+  });
+
+  test("the runs of one chat share what was said", () => {
+    const said: string[] = [];
+    const newLive = leftOutServers((line) => void said.push(line));
+    const gone = { group: "git", place: "mcp", source: "mcp", reason: "didnt_start", error: "no such server" };
+    const left = [gone, { ...gone, group: "gh", reason: "name_clash", error: null }];
+    const one = newLive();
+    offer(one, left);
+    const other = newLive();
+    for (const live of [other, one]) offer(live, left);
+    expect(said).toHaveLength(2);
+    offer(other, [], [{ group: "git", place: "mcp", source: "mcp", digest: "0" }]);
+    offer(one, [gone]);
+    expect(said).toEqual([expect.stringContaining("'git'"), expect.stringContaining("'gh'"), said[0]]);
+  });
+
+  test("what the server wrote is on the one line, its controls escaped, and the middle of a long text left to the log", async () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const wrote = exits("\x1b[2J\x1b]0;title\x07red", "", "\ttab\u2028next\u202elast\x85end");
+    await start(live, { mcp: toolGroups({ git: wrote, long: exits(`start ${"x".repeat(2_000)} end`) }) });
+    expect(said).toHaveLength(2);
+    expect(said[0]).toEndWith("; server stderr: ^[[2J^[]0;title^Gred; tab\\u{2028}next\\u{202e}last\ufffdend");
+    expect(said[1]).toMatch(/^MCP server 'long' didn't start: .*server stderr: start x+ … x+ end \(cut; the run log has the rest\)$/);
+    expect(said[1]!.length).toBeLessThan(450);
+  }, SLOW);
+
+  test("a server left out for its names is said once, with what to do; one the agent got at another place isn't", async () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const own = tool({ name: "git", description: "Mine.", parameters: { type: "object" }, execute: () => "" });
+    for (let turn = 0; turn < 2; turn++) await start(live, { git: own, mcp: toolGroups({ git: named("search") }) }, "git, mcp");
+    expect(said).toEqual([
+      "an agent doesn't get the tools of MCP server 'git': another of the agent's tools has its name or one of their names; " +
+        "rename the server in its MCP config",
+    ]);
+    said.length = 0;
+    await start(live, { git: named("search"), mcp: toolGroups({ git: named("search") }) }, "git, mcp");
+    await start(live, { gh: named("search"), mcp: toolGroups({ gh: named("search") }) }, "gh, mcp");
+    expect(said).toEqual([]);
+  }, SLOW);
+
+  test("each reason a log may give has a line that names the server", () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const left = LEFT_OUT_REASONS.map((reason, at) => ({
+      group: `s${at}`, place: "mcp", source: reason === "not_passed" ? null : "mcp", reason, error: reason === "didnt_start" ? "no such server" : null,
+    }));
+    offer(live, left);
+    expect(said).toHaveLength(LEFT_OUT_REASONS.length);
+    expect(said[0]).toBe("MCP server 's0' didn't start: no such server");
+    for (const [at, line] of said.entries()) expect(line).toContain(`MCP server 's${at}'`);
+    for (const line of said.slice(1)) expect(line).toMatch(/; (add|rename|give) /);
+    // One of them, for another reason.
+    said.length = 0;
+    offer(live, [{ ...left[2]!, group: "s1", reason: "bad_name" }, { ...left[2]!, group: "s2" }]);
+    expect(said).toEqual([expect.stringContaining("MCP server 's1': a model can't call one of their names")]);
+  });
 });
 
 /** The package root. */

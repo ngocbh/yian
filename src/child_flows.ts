@@ -120,6 +120,7 @@ import {
   withdraw,
   type WithdrawnEvent,
 } from "./run.ts";
+import type { LiveChannel } from "./runtime/live.ts";
 import {
   iterRunRecords,
   NodeStepRecord,
@@ -365,6 +366,11 @@ export interface ChildFlowsSettings {
    * once the child has started, it fails the child and leaves its run as it is.
    */
   tools?: ((runId: string) => Readonly<Record<string, ToolEntry>>) | null;
+  /**
+   * The live channel of each child, for all its passes: called with the child's run id as it starts.
+   * `null` (the default), here or returned, is none. What it throws, `start` throws.
+   */
+  live?: ((runId: string) => LiveChannel | null) | null;
   /** Gets each line the children's CODE nodes print; `null` (the default) leaves it on the console. */
   onConsole?: ConsoleHook | null;
   /**
@@ -2034,11 +2040,13 @@ export class ChildFlows {
       background,
     };
     try {
+      const live = this.#options.live?.(child.runId) ?? null;
       let result = await runFlow(child.flow, { ...inputs, ...child.memory }, {
         log: child.log,
         runId: child.runId,
         llmConfig: Object.keys(llmConfig).length > 0 ? llmConfig : null,
         tools: passTools(),
+        live,
         ...common,
       });
       // Already settled by `RunStarted`; kept so that `start` can never hang.
@@ -2058,7 +2066,7 @@ export class ChildFlows {
         const wake: string | null = next === spent ? null : next;
         if (await this.#rest(child, wake)) spent = wake;
         if (child.halt.signal.aborted) return;
-        result = await move({ log: child.log, ...this.#deliveryOptions(child), tools: passTools(), ...common, memory: child.memory });
+        result = await move({ log: child.log, ...this.#deliveryOptions(child), tools: passTools(), live, ...common, memory: child.memory });
       }
     } catch (thrown) {
       // A memory's open may name its folder or store.

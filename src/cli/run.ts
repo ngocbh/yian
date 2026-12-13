@@ -103,6 +103,7 @@ import { confinedPath, inspectConfined, loadConfinedText, type RootFills } from 
 import {
   checkMcpSetName,
   configWarning,
+  leftOutServers,
   loadMcpConfig,
   MCP_SET,
   McpConfigError,
@@ -1049,9 +1050,10 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * skill a `warning:` line on stderr. When a static TOOL node or AGENT grant names a tool yian
  * lacks, `~/.yian/mcp.json` (when it is a file) and the `mcpConfig` files are read, a bad config
  * printed and exiting 1. Every server they enable goes to the run in the tool set `mcp`, empty when
- * none was read; the run starts one on first use and stops it when it ends. Unless `quiet`, the flow's banner and per-node progress go to stderr; the log path
- * always does. A warning raised during the run prints as a `warning:` line on stderr, above the
- * spinners. On a TTY stdin, each input not supplied is prompted for on stderr, and a cancelled
+ * none was read; the run starts one on first use and stops it when it ends. Unless `quiet`, the
+ * flow's banner, per-node progress and a warning for each server an agent doesn't get
+ * (`leftOutServers`) go to stderr; the log path always does. A warning raised during the run prints
+ * as a `warning:` line on stderr, above the spinners. On a TTY stdin, each input not supplied is prompted for on stderr, and a cancelled
  * prompt prints `run cancelled` and exits 1. Off a terminal (stdin or stderr isn't a TTY), each
  * prompt, an `ask` node's included, is written once, with no escape codes. `provider` and `model`,
  * those given, are the run's outermost `llmConfig` layer. Before the log exists, every key the
@@ -1261,6 +1263,7 @@ async function startRun(
         if (banner !== null) await io.stderr.write(banner);
       }
       const onEvent = reporter === null ? null : (event: RunEvent) => reporter.handle(event);
+      const live = reporter === null ? null : leftOutServers((line) => reporter.warn(line))();
       /**
        * Print `log`, then start the run with `start`. With `runDir`, the run folder this command made
        * for `log`, the folder is removed when the command ends before the run created the log in it.
@@ -1310,6 +1313,7 @@ async function startRun(
             log,
             numWorkers: options.numWorkers ?? null,
             onEvent,
+            live,
             tools,
             skills,
             env: commandEnv.read,
@@ -1361,6 +1365,7 @@ async function startRun(
             llmConfig: Object.keys(cliCfg).length > 0 ? cliCfg : null,
             numWorkers: options.numWorkers,
             onEvent,
+            live,
             tools,
             skills,
             env: commandEnv.read,

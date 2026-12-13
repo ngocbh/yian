@@ -366,6 +366,31 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
   );
 
   test(
+    "are named in a warning once for the chat when they don't start, before the first reply",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { gone: { command: join(tmp, "missing") } } }));
+      const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true });
+      const warned: boolean[] = [];
+      const model = new AnsweringModel((_, count) => {
+        warned.push(stderr().includes("warning: MCP server 'gone' didn't start: "));
+        return textReply(count === 1 ? "first" : "second");
+      });
+      const chatting = runChat(io, model);
+      await until(() => screen().includes("You:"));
+      stdin.write(`hi${ENTER}`);
+      await until(() => stdout().includes("first"));
+      stdin.write(`again${ENTER}`);
+      await until(() => stdout().includes("second"));
+      stdin.write(`/exit${ENTER}`);
+      expect((await chatting).code).toBe(0);
+
+      expect(warned[0]).toBe(true);
+      expect(stderr().split("warning: ")).toHaveLength(2);
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
     "reach the flows it starts, whose card names those the flow can reach",
     async () => {
       userConfig(JSON.stringify({ mcpServers: { fake: fake(), idle: { command: join(tmp, "missing") } } }));
@@ -388,6 +413,41 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
 
       expect((await chatting).code).toBe(0);
       expect(JSON.parse(toolResults(model.requests[2]!).at(-1)!)).toMatchObject({ status: "succeeded", output: "from a flow" });
+      for (const each of pids(pid)) expect(await waitFor(() => !childAlive(each), 5_000)).toBe(true);
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
+    "that an agent of a flow it starts doesn't get are said too, but not again what the chat has said",
+    async () => {
+      userConfig(JSON.stringify({ mcpServers: { fake: fake(), gone: { command: join(tmp, "missing") } } }));
+      const own = 'defs:\n  fake: {description: Mine., nodes: {n: {kind: code, code: "return 1"}}, output: "${n.output}"}\n';
+      const agent = "a: {kind: agent, prompt: go, tools: [fake, mcp]}";
+      writeFileSync(join(root, "go.yaml"), `id: go\nname: go\n${own}nodes:\n  ${agent}\noutput: \${a.output}\n`);
+      const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true });
+      const script = [
+        callReply(["flows_start", { flow: "go.yaml", inputs: {} }, "c1"]),
+        callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"]),
+        textReply("done"),
+      ];
+      const model = new AnsweringModel((request) =>
+        request.tools.length === 1 ? textReply("from the flow") : (script.shift() ?? textReply("noted")),
+      );
+      const chatting = runChat(io, model);
+      await until(() => screen().includes("You:"));
+      stdin.write(`run go${ENTER}`);
+      await until(() => screen().includes("Run go.yaml"));
+      stdin.write(ENTER);
+      await until(() => stdout().includes("done"));
+      stdin.write(`/exit${ENTER}`);
+
+      expect((await chatting).code).toBe(0);
+      const said = stderr().split("\n").filter((each) => each.includes("warning: "));
+      expect(said).toEqual([
+        expect.stringContaining("warning: MCP server 'gone' didn't start: "),
+        expect.stringContaining("warning: an agent doesn't get the tools of MCP server 'fake': another of the agent's tools has its name"),
+      ]);
       for (const each of pids(pid)) expect(await waitFor(() => !childAlive(each), 5_000)).toBe(true);
     },
     2 * TIMEOUT,

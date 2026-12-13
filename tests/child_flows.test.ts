@@ -54,12 +54,14 @@ import { VectorDBMemory } from "../src/memory/vectordb.ts";
 import { lockFile, withWarnings } from "../src/platform.ts";
 import {
   InterruptedRecord,
+  iterRunRecords,
   JsonlRunLog,
   NodeStepRecord,
   PoolCommitRecord,
   readRunLog,
   type RunLog,
 } from "../src/runtime/log.ts";
+import { LiveChannel } from "../src/runtime/live.ts";
 import { Skill } from "../src/skills/catalog.ts";
 import { pending, ToolContext } from "../src/tools/context.ts";
 import { ReportedToolError } from "../src/tools/errors.ts";
@@ -684,6 +686,51 @@ test(
     expect(await settled(children, "r1", waiting.seq)).toMatchObject({ status: "succeeded", output: "yes" });
   },
   TIMEOUT,
+);
+
+test(
+  "each child has a live channel of its own, which gets every record of every pass",
+  async () => {
+    const seen = new Map<string, number[]>();
+    const live = (runId: string) => {
+      const channel = new LiveChannel();
+      const seqs: number[] = [];
+      seen.set(runId, seqs);
+      channel.subscribe((frame) => void (frame.type === "record" && seqs.push(frame.seq)));
+      return channel;
+    };
+    const children = childRuns({ live });
+    await chat(children).start(await flow(ASK), {});
+    await chat(children).start(await flow(GREET), { who: "ada" });
+    const waiting = await settled(children, "r1");
+    await children.answer("r1", `${CHAT}-r1/sure`, "yes");
+    const [asked, greeted] = [await settled(children, "r1", waiting.seq), await settled(children, "r2")];
+    expect([asked.status, greeted.status]).toEqual(["succeeded", "succeeded"]);
+    expect([...seen.keys()]).toEqual([`${CHAT}-r1`, `${CHAT}-r2`]);
+    const records = (status: ChildStatus) => [...iterRunRecords(status.log)];
+    // All but the answer's step, which `answer` appends while no pass runs.
+    const missed = records(asked).filter(({ seq }) => !seen.get(`${CHAT}-r1`)!.includes(seq));
+    expect(missed.map(({ kind }) => kind)).toEqual(["node_step"]);
+    expect(seen.get(`${CHAT}-r2`)).toEqual(records(greeted).map(({ seq }) => seq));
+  },
+  TIMEOUT,
+);
+
+test(
+  "what `live` throws, `start` throws, and the next child can start",
+  async () => {
+    let fails = true;
+    const live = () => {
+      if (fails) throw new Error("no viewer");
+      return null;
+    };
+    const children = childRuns({ live });
+    await expect(chat(children).start(await flow(GREET), { who: "ada" })).rejects.toThrow("no viewer");
+    fails = false;
+    expect((await chat(children).start(await flow(GREET), { who: "ada" })).id).toBe("r1");
+    expect((await settled(children, "r1")).output).toBe("hi ada");
+  },
+  5_000,
 );
 
 test(

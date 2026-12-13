@@ -1,5 +1,6 @@
 /**
- * Read `mcpServers` JSON files into unopened MCP servers for the CLI's runs.
+ * Read `mcpServers` JSON files into unopened MCP servers for the CLI's runs, and say which of them an
+ * agent didn't get (`leftOutServers`).
  *
  * The CLI reads the user's `~/.yian/mcp.json` when it exists, plus each file named with
  * `--mcp-config`; nothing is discovered from the working directory. Each file holds the common
@@ -13,13 +14,17 @@ import process from "node:process";
 
 import type { Env } from "../defaults.ts";
 import { reprText, shellQuote } from "../diagnostics.ts";
+import { type LeftOutReason, type ToolOffer, TOOLS_OFFERED_STEP } from "../nodes/contracts.ts";
 import { homeDir, isSystemError, warn as platformWarn } from "../platform.ts";
-import { type McpServer, type McpServerOptions, mcpServer } from "../tools/mcp.ts";
+import { LiveChannel, type LiveFrame } from "../runtime/live.ts";
+import { decodeRecord, NodeStepRecord } from "../runtime/log.ts";
+import { groupText, type McpServer, type McpServerOptions, mcpServer } from "../tools/mcp.ts";
 import { registeredTools, RESERVED_TOOL_NAMES } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../typesys/json.ts";
 import { type Value, writeAsJson, writeAsText } from "../typesys/values.ts";
-import { printStyled } from "./render.ts";
+import { printStyled, splitLines } from "./render.ts";
+import { sanitize } from "./sanitize.ts";
 import { type CliIo, osReason, UsageError } from "./utils.ts";
 
 const KNOWN_KEYS: ReadonlySet<string> = new Set([
@@ -54,9 +59,87 @@ export function checkMcpSetName(): void {
   throw new UsageError(`the registered tool \`${MCP_SET}\` has the name yian passes your MCP servers under; rename it`);
 }
 
-/** Return a `warn` for `loadMcpConfig` that prints each warning on `io.stderr`. */
+/** Return a `warn` for `loadMcpConfig` or `leftOutServers` that prints each warning on `io.stderr`. */
 export function configWarning(io: CliIo): (message: string) => void {
   return (message) => void printStyled(io, `warning: ${message}`, "yellow").catch(() => {});
+}
+
+/** What to do about a server whose tools an agent can't be offered, by why. */
+const FIXES: Readonly<Record<Exclude<LeftOutReason, "didnt_start">, string>> = {
+  not_passed: "no MCP config enables it now; add it to one",
+  name_clash: "another of the agent's tools has its name or one of their names; rename the server in its MCP config",
+  reserved_name: "yian keeps one of their names for itself; rename the server in its MCP config",
+  bad_name:
+    "a model can't call one of their names, as <server>_<tool>; give the server a short name of letters, digits, " +
+    "'_' and '-' in its MCP config, or leave the tool out with the entry's \"tools\"",
+  refused_label: "one of their background calls would sign as someone else; rename the server in its MCP config",
+};
+
+/** The most characters a line shows of what a server's failure says, half from its start and half from its end. */
+const FAILURE_CHARS = 400;
+
+/**
+ * Return a server's failure `error`, which may hold what the server wrote, as one line: its lines joined,
+ * what a terminal acts on or a reader can't see escaped, and the middle of a long one left to the run log.
+ */
+function failureLine(error: string): string {
+  const lines = splitLines(error).map((line) => line.trim()).filter((line) => line !== "");
+  const text = Array.from(sanitize(lines.join("; ").replaceAll(":; ", ": "), { sequences: "show", tabs: "show" }));
+  if (text.length <= FAILURE_CHARS) return text.join("");
+  const half = FAILURE_CHARS / 2;
+  return `${text.slice(0, half).join("")} … ${text.slice(-half).join("")} (cut; the run log has the rest)`;
+}
+
+/**
+ * Whether two failures of a server's start, as the log holds them, read as one: yian's own line is the same, or
+ * what the server wrote below it is, but for its numbers. One that exits at once fails in more than one way, by
+ * whether yian was still writing to it, and may write a time.
+ */
+function sameFailure(one: string, other: string): boolean {
+  const [[said, ...wrote], [saidNow, ...wroteNow]] = [splitLines(one), splitLines(other)];
+  const text = (lines: string[]) => lines.join("\n").replace(/\d+/g, "0");
+  return said === saidNow || (wrote.length > 0 && text(wrote) === text(wroteNow));
+}
+
+/**
+ * Return what gives a run its live channel, one for all its moves, that has `say` tell the user of each MCP
+ * server an agent didn't get, and why, as the run records it (`tools_offered`): a failed start in the words
+ * of the log. Each way a server fails to start (`sameFailure`), and each other reason, is told once over all
+ * the runs given one, a chat's and its flows', a failed start again after an agent got the server.
+ */
+export function leftOutServers(say: (line: string) => void): () => LiveChannel {
+  // The failed starts told of each server, dropped once an agent got it.
+  const failures = new Map<string, string[]>();
+  const told = new Set<string>();
+  const hear = (frame: LiveFrame) => {
+    if (frame.type !== "record" || !frame.line.includes(TOOLS_OFFERED_STEP)) return;
+    const { record } = decodeRecord(frame.line);
+    if (!(record instanceof NodeStepRecord) || record.step["kind"] !== TOOLS_OFFERED_STEP) return;
+    const offer = record.step as unknown as ToolOffer;
+    const offered = new Set(offer.groups.map(({ group }) => group));
+    for (const group of offered) failures.delete(group);
+    for (const { group, source, reason, error } of offer.left_out) {
+      // The agent got it at its other place.
+      if (offered.has(group)) continue;
+      const server = groupText(source ?? "mcp", group);
+      if (reason === "didnt_start") {
+        const earlier = failures.get(group) ?? [];
+        if (earlier.some((each) => sameFailure(each, error!))) continue;
+        failures.set(group, [...earlier, error!]);
+        say(failureLine(error!.startsWith("MCP server ") ? error! : `${server} didn't start: ${error}`));
+        continue;
+      }
+      const key = JSON.stringify([group, reason]);
+      if (told.has(key)) continue;
+      told.add(key);
+      say(failureLine(`an agent doesn't get the tools of ${server}: ${FIXES[reason]}`));
+    }
+  };
+  return () => {
+    const live = new LiveChannel();
+    live.subscribe(hear);
+    return live;
+  };
 }
 
 /** Builds the configured servers, by name, new and not yet open: each `runFlow` and `advance` takes its own. */

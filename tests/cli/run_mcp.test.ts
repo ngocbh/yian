@@ -122,9 +122,9 @@ function lastLine(text: string): string {
 
 /**
  * Run `yian run <args> --quiet` with `HOME` and `vars` as its env, on a fresh `--log` or, with
- * `resume`, recovering that log; return its code and output.
+ * `resume`, recovering that log; return its code and output. With `quiet` false, without `--quiet`.
  */
-async function run(args: string[], vars: Record<string, string> = {}, resume?: string) {
+async function run(args: string[], vars: Record<string, string> = {}, resume?: string, quiet = true) {
   const out: string[] = [];
   const err: string[] = [];
   const env: Record<string, string> = { HOME: home, ...vars };
@@ -137,7 +137,7 @@ async function run(args: string[], vars: Record<string, string> = {}, resume?: s
   };
   runs += 1;
   const logArgs = resume === undefined ? ["--log", join(tmp, `run-${runs}.jsonl`)] : ["--resume", resume];
-  const code = await main(["run", ...args, "--quiet", ...logArgs], io);
+  const code = await main(["run", ...args, ...(quiet ? ["--quiet"] : []), ...logArgs], io);
   const stdout = out.join("");
   const stderr = err.join("");
   return { code, stdout, stderr, output: stdout + stderr };
@@ -359,6 +359,69 @@ test(
   SLOW,
 );
 
+/** The lines of `text` that say a server isn't there. */
+const saidOf = (text: string) => text.split("\n").filter((line) => line.startsWith("warning: ") && line.includes("MCP server"));
+
+test.each([["", false], ["--json", false], ["--quiet", true]])(
+  "the servers the agents didn't get are said on stderr, each once for the run however many agents and retries asked: yian run %s",
+  async (flag, quiet) => {
+    const pid = marker();
+    const cfg = config(join(tmp, "cfg.json"), {
+      gone: { command: join(tmp, "missing") },
+      fake: stdio("--only", "echo", "--marker", pid),
+    });
+    const own = 'defs:\n  fake: {description: Mine., nodes: {n: {kind: code, code: "return 1"}}, output: "${n.output}"}\nnodes:\n';
+    const text = granting("mcp")
+      .replace("nodes:\n", own)
+      .replace("\noutput:", "\n  other: {kind: agent, prompt: go, tools: [mcp], retries: 1, runs_after: [worker]}\n" +
+        "  last: {kind: agent, prompt: go, tools: [fake, mcp], runs_after: [other]}\noutput:");
+    const args = [flowFile(text), "--mcp-config", cfg, ...(flag === "--json" ? [flag] : [])];
+
+    const { result, tools } = await asked(() => run(args, XAI_AGENT, undefined, quiet));
+
+    expect(result.code, result.output).toBe(0);
+    expect(tools).toEqual([["fake_echo"], ["fake_echo"], ["fake"]]);
+    const said = [
+      expect.stringMatching(/^warning: MCP server 'gone' didn't start: .*missing/),
+      "warning: an agent doesn't get the tools of MCP server 'fake': another of the agent's tools has its name or one of their names; " +
+        "rename the server in its MCP config",
+    ];
+    expect(saidOf(result.stderr)).toEqual(quiet ? [] : said);
+    if (flag === "--json") expect(JSON.parse(result.stdout)).toMatchObject({ status: "succeeded", output: "done" });
+    else expect(result.stdout).toBe("done\n");
+    await expectNoChildren(pid);
+  },
+  SLOW,
+);
+
+test(
+  "no secret of the config is in what is said of a server, whatever the server or the connection quotes",
+  async () => {
+    const secrets = ["envtoken-1", "argtoken-2", "headertoken-3", "usertoken-4", "passtoken-5", "querytoken-6"];
+    const [env, arg, header, user, password, query] = secrets as [string, string, string, string, string, string];
+    // It quotes its arguments and environment, whole and in another form, and ends.
+    const quoting = "const all = [...process.argv.slice(1), process.env.API_KEY]; " +
+      "process.stderr.write(all.join(' ') + ' ' + encodeURIComponent(all.join(' ')) + ' ' + btoa(process.env.API_KEY)); process.exit(1)";
+    const script = join(tmp, "quoting.mjs");
+    writeFileSync(script, quoting);
+    const cfg = config(join(tmp, "cfg.json"), {
+      local: { command: process.execPath, args: [script, `--token=${arg}`], env: { API_KEY: "${MY_KEY}" } },
+      remote: { url: `http://${user}:${password}@127.0.0.1:9/mcp?key=${query}`, headers: { Authorization: `Bearer ${header}` } },
+    });
+
+    const { result } = await asked(() => run([flowFile(granting("mcp")), "--mcp-config", cfg], { ...XAI_AGENT, MY_KEY: env }, undefined, false));
+
+    expect(result.code, result.output).toBe(0);
+    const said = saidOf(result.stderr);
+    expect(said).toEqual([
+      expect.stringMatching(/^warning: MCP server 'local' didn't start: .*server stderr: \[REDACTED\] /),
+      expect.stringMatching(/^warning: MCP server 'remote' didn't start: /),
+    ]);
+    for (const secret of secrets) for (const form of [secret, btoa(secret)]) expect(result.output).not.toContain(form);
+  },
+  SLOW,
+);
+
 // Each row: a flow that names a server's tool by its bare name, and the fix its refusal gives.
 test.each([
   [`id: t\nname: t\nnodes:\n  call: {kind: call, call: echo, input: {text: hi}}\noutput: \${call.output}\n`, "`{fake: echo}`"],
@@ -441,7 +504,7 @@ test("a flow granting its own def `mcp` is refused, naming the clash", async () 
 });
 
 test(
-  "a resume passes the servers read then: an agent that starts after it is offered them",
+  "a resume passes the servers read then: an agent that starts after it is offered them, and one that doesn't start is said",
   async () => {
     const files = { fake: marker("fake.pid"), other: marker("other.pid") };
     const [fake, other] = [stdio("--only", "echo", "--marker", files.fake), stdio("--only", "add", "--marker", files.other)];
@@ -450,11 +513,12 @@ test(
     const second = (record: RunRecord) => record instanceof NodeStartedRecord && record.nodeId === "second";
     const log = await answering(() => cutRun(flowFile(text), cfg, second));
 
-    const now = config(join(tmp, "now.json"), { other });
-    const { result, tools } = await asked(() => run(["--mcp-config", now], XAI_AGENT, log));
+    const now = config(join(tmp, "now.json"), { other, gone: { command: join(tmp, "missing") } });
+    const { result, tools } = await asked(() => run(["--mcp-config", now], XAI_AGENT, log, false));
 
     expect([result.code, lastLine(result.stdout)], result.output).toEqual([0, "done"]);
     expect(tools).toEqual([["other_add"]]);
+    expect(saidOf(result.stderr)).toEqual([expect.stringContaining("MCP server 'gone' didn't start: ")]);
     expect(pids(files.fake)).toHaveLength(1);
     await expectNoChildren(...Object.values(files));
   },

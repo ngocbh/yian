@@ -50,6 +50,7 @@ import {
   type WaitInfo,
   withdraw,
 } from "../run.ts";
+import type { LiveChannel } from "../runtime/live.ts";
 import {
   type InboxClosedRecord,
   iterRunRecords,
@@ -65,6 +66,7 @@ import { registeredTools, type ToolEntry } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { builtinType } from "../typesys/types.ts";
 import { canonicalTypeLabel, isInboxType, typeEquals, type Value, writeAsText } from "../typesys/values.ts";
+import { configWarning, leftOutServers } from "./mcp_config.ts";
 import {
   accountHome,
   bindMemories,
@@ -129,6 +131,8 @@ export interface InboxChatOptions {
   engineTrace: boolean;
   /** The `--mcp-config` files, read as `yian run` reads them unless the host gives `callTools`. */
   mcpConfig?: readonly string[] | undefined;
+  /** Say nothing of the MCP servers an agent doesn't get. */
+  quiet?: boolean | undefined;
   /** The `--memory NAME=PATH` flags; absent binds no input by flag. */
   memory?: readonly string[] | undefined;
   /** The `--embedding provider/model` a new VectorDB memory is made with. */
@@ -189,6 +193,8 @@ export interface InboxChatHost {
    * of unopened MCP servers, which belong to one call. Absent, the servers `yian run` would pass.
    */
   callTools?: () => Readonly<Record<string, ToolEntry>>;
+  /** The run's live channel; absent, one that warns of the servers an agent doesn't get, unless `quiet`. */
+  live?: LiveChannel;
   /**
    * The sends the host makes to the inbox itself, such as its child runs' reports. `subscribe`
    * calls its listener with each once it is in the log, or once it is held, and returns what ends
@@ -554,6 +560,7 @@ function inboxClosed(log: string, inbox: string): boolean {
  * `yian run` reads them, once per chat, before any input prompt. So are the MCP configs without
  * `host.callTools`. A resume that lacks a server its flow names, which the run was started with, is
  * refused then, its log as it was, and so is any chat with servers while the MCP SDK isn't installed.
+ * A server an agent doesn't get is a warning among the chat's lines (`leftOutServers`).
  * A host failure prints `chat failed: <message>`, its stack below under `engineTrace`, and exits 1.
  *
  * With `options.resume` there is no `flowPath`: the chat picks up the run recorded in that log,
@@ -1028,6 +1035,7 @@ export async function inboxChat(
     };
     const shared = {
       onEvent,
+      live: host.live ?? (options.quiet === true ? null : leftOutServers(configWarning(io))()),
       onStream: view === null ? null : (chunk: StreamChunk) => view.onStream(chunk),
       // Read at each `...shared`, so each call gets servers of its own.
       get tools() {
@@ -1576,16 +1584,17 @@ export async function runOrChat(
       if (code === 0) await io.stderr.write(`chat not opened: ${forTerminal(refusal, io.stderr)}\n`);
       return code;
     }
-    const { inbox, numWorkers, engineTrace, resume, mcpConfig, memory, fillId } = options;
-    const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, mcpConfig, memory, fillId };
+    const { inbox, numWorkers, engineTrace, resume, mcpConfig, quiet, memory, fillId } = options;
+    const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, mcpConfig, quiet, memory, fillId };
     return inboxChat(undefined, resumeOptions, io, deps, { by: TYPIST });
   }
   const flow = await chatFlow(flowPath, options, io);
   if (flow === null) return run(flowPath, options, io);
   const { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding } = options;
   const chatOptions = { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding };
-  const { mcpConfig, fill, fillFile, fillId } = options;
-  return inboxChat(flowPath!, { ...chatOptions, mcpConfig, fill, fillFile, fillId }, io, deps, { flow, by: TYPIST });
+  const { mcpConfig, quiet, fill, fillFile, fillId } = options;
+  const all = { ...chatOptions, mcpConfig, quiet, fill, fillFile, fillId };
+  return inboxChat(flowPath!, all, io, deps, { flow, by: TYPIST });
 }
 
 /** Who types `yian run`'s chat lines: Esc takes back only their sends, never a tool's note. */

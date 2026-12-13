@@ -56,7 +56,7 @@ yian run --resume ~/.yian/runs/4f1c/log.jsonl
 | `--inbox` | name | On a terminal, the inbox input to send typed lines to, when the flow has several (see [Chatting on a terminal](#chatting-on-a-terminal)) |
 | `--log` | path | Write the run log here instead of the default location. The path must not exist, and its folder must |
 | `--resume` | path | Resume the run recorded in this run log, with the flow it recorded |
-| `-q`, `--quiet` | | Print no banner and no per-node progress |
+| `-q`, `--quiet` | | Print no banner, no per-node progress, and no line for an [MCP server that doesn't start](#skills-and-mcp-servers) |
 | `-v`, `--verbose` | | Also print each node's output as it finishes |
 | `-w`, `--num-workers` | int | How many nodes may run at once. Default 8 for a fresh run; `0` runs nodes one at a time |
 | `--provider` | name | Provider for agents that set none |
@@ -261,6 +261,18 @@ name replaces an earlier one. An agent grants every server with `tools: [mcp]`, 
 A server starts when an agent or a TOOL node first uses it, and stops when the run ends or waits, as
 a chat does after each turn. See [Agents](/agents/#mcp-servers) for the file format.
 
+A server that doesn't start doesn't stop the run: its agents go on without its tools. `yian run`
+says so on stderr, once per server, unless you pass `--quiet`:
+
+```
+warning: MCP server 'notes' didn't start: SdkError: Connection closed; server stderr: NOTES_TOKEN is not set
+```
+
+It is what the [run log](/reference/#run-log-records) holds of the failure, on one line and with
+control characters shown (`^[` for ESC); a long one is cut in the middle. A server whose tools
+clash with other tools by name gets a line too, with what to rename. A chat prints each line once,
+and again if the server fails after it had worked.
+
 ### Output and progress
 
 - The output goes to stdout: a string as it is, any other value in text form (`true`, `[1,"a"]`,
@@ -381,8 +393,10 @@ It also has the `composing-agents` skill, yian's guide to writing flows.
 
 `yian chat` reads `~/.yian/mcp.json` once, as it opens. If the file has an error, or the
 [package MCP needs](/agents/#mcp-servers) isn't installed, the chat prints a warning and goes on
-without your servers. A server named like one of the assistant's own tools is left out, with a note
-to the assistant.
+without your servers. A server that doesn't start, or is named like one of the assistant's own
+tools, is left out: the chat prints [a warning](#skills-and-mcp-servers), and the assistant gets a
+note. The chat also warns of a server that an agent of a flow it starts doesn't get, unless it has
+said so already.
 
 ### Approvals
 

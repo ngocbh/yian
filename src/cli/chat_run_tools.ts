@@ -61,7 +61,7 @@ import {
 } from "./chat_tools.ts";
 import { type AuthoredGrant, AUTHOR_TOOLS, loadAuthorFlow, loadReviewFlow, REVIEW_TOOLS } from "./authoring.ts";
 import { loadConfinedText } from "./confined_load.ts";
-import { fit } from "./cells.ts";
+import { fit, fitMiddle, mostCells } from "./cells.ts";
 import { unifiedDiff } from "./diff.ts";
 import { MCP_SET, type NewServers } from "./mcp_config.ts";
 import {
@@ -298,12 +298,22 @@ function startDigest(flow: ComposedFlow, text: string, files: readonly string[],
   return hash.update(can.join("\n")).digest("hex");
 }
 
-/** The cells a name takes on the start card; one longer is cut there. */
+/** The cells a name takes on the start card, as any terminal draws it (`mostCells`); one longer is cut there. */
 const NAME_CELLS = 80;
 
-/** `name` as the start card shows it: on one line, its invisible characters shown, then cut to `NAME_CELLS`. */
+/** `name` whole, as the start card shows it: on one line, with its invisible characters shown. */
+function wholeName(name: string): string {
+  return sanitize(oneLine(name), { sequences: "show" });
+}
+
+/** `name` as the start card shows it (`wholeName`), cut to `NAME_CELLS`. */
 function shownName(name: string): string {
-  return fit(sanitize(oneLine(name), { sequences: "show" }), NAME_CELLS);
+  return fit(wholeName(name), NAME_CELLS, mostCells);
+}
+
+/** The file path `path` as the start card shows it: as `shownName`, but cut in its middle. */
+function shownPath(path: string): string {
+  return fitMiddle(wholeName(path), NAME_CELLS);
 }
 
 /**
@@ -311,7 +321,7 @@ function shownName(name: string): string {
  * tools its TOOL nodes call, the tools its agents are granted, which of the chat's MCP `servers`
  * they reach, the skills its agents are granted, and whether it runs code, with the `files` it runs
  * it from (`codeFiles`, relative to the chat's folder); one line each, for the approval card, which
- * shows each name as `shownName` does.
+ * shows each name as `shownName` does, and each file as `shownPath` does.
  */
 function capabilities(flow: ComposedFlow, files: readonly string[], servers: readonly string[]): string[] {
   const kinds = new Set<string>();
@@ -354,7 +364,7 @@ function capabilities(flow: ComposedFlow, files: readonly string[], servers: rea
   if (skills.size > 0) lines.push(`skills its agents get: ${listed(skills)}`);
   const code = [...(kinds.has("code") ? ["CODE nodes"] : []), ...(modules ? ["tool modules"] : [])];
   if (code.length > 0) {
-    const named = files.length > 0 ? `; files: ${files.map(shownName).join(", ")}` : "";
+    const named = files.length > 0 ? `; files: ${files.map(shownPath).join(", ")}` : "";
     lines.push(`runs code on this machine (${code.join(" and ")}${named})`);
     lines.push("an approval for this chat doesn't cover changes to the files the code imports");
   }
@@ -439,9 +449,9 @@ function chatStart(
       if (approved.get(real) === digest) return null;
       // A draft is on no disk for the user to read, so the card shows all of it.
       const answer = await host.approve({
-        title: startTitle(shownName(file), draft, requester),
+        title: startTitle(shownPath(file), draft, requester),
         body: [
-          `Starts ${draft ? "the draft " : ""}${shownName(file)} in the background.`,
+          `Starts ${draft ? "the draft " : ""}${shownPath(file)} in the background.`,
           `inputs: ${cutStatusText(JSON.stringify(inputs))}`,
           ...can,
           ...memoryLine(marked),

@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { cells, charCells, wrapLine } from "../../src/cli/cells.ts";
+import { cells, charCells, fitMiddle, mostCells, wrapLine } from "../../src/cli/cells.ts";
 import { WIDE_RANGES } from "../../src/cli/wide_cells.ts";
 
 /**
@@ -46,4 +46,26 @@ describe("a character's cells", () => {
       [2, 3],
     ]);
   });
+
+  test("are at most what some terminal draws: a mark by itself, and what a newer Unicode or glibc has wide", () => {
+    // A mark Unicode 14 has, a hexagram, a circled number, a flag's half and an emoji of Unicode 16.
+    const wider = ["\u0897", "\u4dc0", "\u3248", "\u{1f1e6}", "\u{1fae9}"];
+    expect(wider.map(charCells)).toEqual([0, 1, 1, 1, 1]);
+    expect(wider.map(mostCells)).toEqual([1, 2, 2, 2, 2]);
+    // An emoji after its variation selector is two wide on some.
+    expect([cells("☺️"), cells("☺️", mostCells)]).toEqual([1, 2]);
+    expect(["a", "é", "─", "…", "中"].map(mostCells)).toEqual([1, 1, 1, 1, 2]);
+    // Counted so in a folded word, in what a row holds already, and in a word that starts one.
+    const rows = (text: string) => wrapLine(text, 4, mostCells).map(([start, end]) => text.slice(start, end));
+    expect(["䷀䷀䷀", "䷀ ab", "abc ䷀ ab"].map(rows)).toEqual([["䷀䷀", "䷀"], ["䷀", "ab"], ["abc", "䷀", "ab"]]);
+  });
+});
+
+test("a text too long is cut in its middle, how it starts and ends kept", () => {
+  expect(fitMiddle("flows/a.yaml", 12)).toBe("flows/a.yaml");
+  expect(fitMiddle("flows/a.yaml", 11)).toBe("flows….yaml");
+  expect(fitMiddle("flows/a.yaml", 10)).toBe("flow….yaml");
+  // A wide character that fits neither half whole is left out.
+  expect(fitMiddle("中中中中中中", 10)).toBe("中中…中中");
+  expect(fitMiddle("abc", 1)).toBe("…");
 });

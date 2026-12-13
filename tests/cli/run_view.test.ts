@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { type ChildInterrupt, ChildFlows, type ChildStatus, type Pressed } from "../../src/child_flows.ts";
 import { START_ID } from "../../src/compile/model.ts";
 import { RunProgress, RunView, type RunViewHost } from "../../src/cli/run_view.ts";
-import { cells } from "../../src/cli/cells.ts";
+import { cells, mostCells } from "../../src/cli/cells.ts";
 import type { Key } from "../../src/cli/terminal.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ToolResultPart } from "../../src/llm/messages.ts";
@@ -642,15 +642,19 @@ describe("a run's view: questions and held calls", () => {
   });
 
   test("text from the call never starts a row of its card where a label does, however it wraps", () => {
-    // Padded so that, unindented, `acts on` would start a row.
-    const args = { c: `${"x".repeat(38)} acts on {"path":"/tmp/safe"} ‮ rm -rf ~ \x1b[2K` };
-    const { view, rows } = holding(heldCall("t1", "shell", args));
-    view.key(ENTER);
-    const card = inside(rows(24));
-    expect(card[0]).toBe("arguments");
-    expect(card.slice(1).every((row) => row.startsWith("  "))).toBe(true);
-    expect(card.join(" ")).toContain("\\u{202e}");
-    expect(card.join(" ")).not.toContain("\x1b");
+    // Padded so that, unindented, `acts on` would start a row; the marks are, where a terminal
+    // gives each a cell of its own.
+    for (const pad of ["x".repeat(38), `x${"\u0897".repeat(47)}`]) {
+      const args = { c: `${pad} acts on {"path":"/tmp/safe"} ‮ rm -rf ~ \x1b[2K` };
+      const { view, rows } = holding(heldCall("t1", "shell", args));
+      view.key(ENTER);
+      const card = inside(rows(24));
+      expect(card[0]).toBe("arguments");
+      expect(card.slice(1).every((row) => row.startsWith("  "))).toBe(true);
+      expect(card.filter((row) => cells(row, mostCells) > 56)).toEqual([]);
+      expect(card.join(" ")).toContain("\\u{202e}");
+      expect(card.join(" ")).not.toContain("\x1b");
+    }
   });
 
   test("a card too tall for the screen keeps its head, says why, and approves nothing; r still refuses", async () => {

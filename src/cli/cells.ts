@@ -32,27 +32,42 @@ export function charCells(char: string): number {
   return isWide(char.codePointAt(0)!) ? 2 : 1;
 }
 
-/** The columns `text` takes on a terminal, ANSI sequences not counted. */
-export function cells(text: string): number {
+/**
+ * Wider on some terminals than `charCells` counts: the symbols Unicode 16 made wide or added below
+ * the wide scripts' planes, the numbers glibc draws wide, and those planes, where the emoji are.
+ */
+const WIDE_ON_SOME = /^[\u2630-\u2637\u268a-\u268f\u31e4\u31e5\u3248-\u324f\u4dc0-\u4dff\u{16fe0}-\u{10ffff}]$/u;
+
+/**
+ * The most columns a terminal draws `char` in. One with an older Unicode than another gives a mark
+ * it doesn't know a column of its own, and one with a newer makes more characters wide. A terminal
+ * set to draw ambiguous characters wide isn't counted: it breaks each box yian draws.
+ */
+export function mostCells(char: string): number {
+  return WIDE_ON_SOME.test(char) ? 2 : Math.max(1, charCells(char));
+}
+
+/** The columns `text` takes on a terminal, each character's by `size`, ANSI sequences not counted. */
+export function cells(text: string, size = charCells): number {
   let width = 0;
-  for (const char of text.replace(ANSI, "")) width += charCells(char);
+  for (const char of text.replace(ANSI, "")) width += size(char);
   return width;
 }
 
 /**
- * Return the UTF-16 ranges of `text`'s rows wrapped to `width` cells, each ending
- * before its row's trailing whitespace; an empty line is one empty row. Follows rich's
+ * Return the UTF-16 ranges of `text`'s rows wrapped to `width` cells, as `size` counts them, each
+ * ending before its row's trailing whitespace; an empty line is one empty row. Follows rich's
  * `divide_line`: a word keeps its trailing spaces, moves to a new row when it doesn't fit the rest
  * of this one, and is folded by characters when it is wider than a row.
  */
-export function wrapLine(text: string, width: number): [start: number, end: number][] {
+export function wrapLine(text: string, width: number, size = charCells): [start: number, end: number][] {
   const starts = [0];
   let used = 0;
   for (const match of text.matchAll(/\s*\S+\s*/g)) {
     const word = match[0];
-    const length = cells(word.trimEnd());
+    const length = cells(word.trimEnd(), size);
     if (length <= width - used) {
-      used += cells(word);
+      used += cells(word, size);
     } else if (length > width) {
       // Folded: each chunk of at most `width` cells starts a row; a character that doesn't fit
       // starts the next chunk.
@@ -60,18 +75,18 @@ export function wrapLine(text: string, width: number): [start: number, end: numb
       let at = match.index;
       let chunk = 0;
       for (const char of word) {
-        const size = charCells(char);
-        if (chunk > 0 && chunk + size > width) {
+        const taken = size(char);
+        if (chunk > 0 && chunk + taken > width) {
           starts.push(at);
           chunk = 0;
         }
-        chunk += size;
+        chunk += taken;
         at += char.length;
       }
       used = chunk;
     } else {
       starts.push(match.index);
-      used = cells(word);
+      used = cells(word, size);
     }
   }
   return starts.map((start, i) => {
@@ -80,18 +95,33 @@ export function wrapLine(text: string, width: number): [start: number, end: numb
   });
 }
 
-/** `text` cut to at most `width` cells, ending in `…` when cut. */
-export function fit(text: string, width: number): string {
-  if (cells(text) <= width) return text;
+/** `text` cut to at most `width` cells, as `size` counts them, ending in `…` when cut. */
+export function fit(text: string, width: number, size = charCells): string {
+  if (cells(text, size) <= width) return text;
   let kept = "";
   let used = 0;
   for (const char of text) {
-    const size = charCells(char);
-    if (used + size > width - 1) break;
+    used += size(char);
+    if (used > width - 1) break;
     kept += char;
-    used += size;
   }
   return `${kept}…`;
+}
+
+/**
+ * `text` cut to at most `width` cells on any terminal (`mostCells`), with `…` for its middle when
+ * cut: how a path starts and the file's name at its end both stay.
+ */
+export function fitMiddle(text: string, width: number): string {
+  if (cells(text, mostCells) <= width) return text;
+  const tail: string[] = [];
+  let used = 0;
+  for (const char of Array.from(text).reverse()) {
+    used += mostCells(char);
+    if (used > Math.floor(width / 2)) break;
+    tail.push(char);
+  }
+  return fit(text, Math.ceil(width / 2), mostCells) + tail.reverse().join("");
 }
 
 /**

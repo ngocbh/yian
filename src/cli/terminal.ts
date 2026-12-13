@@ -25,7 +25,7 @@ import {
   ValueKind,
   writeAsText,
 } from "../typesys/values.ts";
-import { ANSI, cells, charCells, clip, columnsOf, fit, rowsOf, wrapLine } from "./cells.ts";
+import { ANSI, cells, charCells, clip, columnsOf, fit, fitMiddle, mostCells, rowsOf, wrapLine } from "./cells.ts";
 import { liveRows, type LiveRows, SYNC_OFF, SYNC_ON } from "./live_rows.ts";
 import { box, userRows } from "./render.ts";
 import { sanitize } from "./sanitize.ts";
@@ -72,7 +72,7 @@ export interface TerminalOptions {
 
 /** What `Terminal.approve` asks the user to approve. */
 export interface ApproveRequest {
-  /** What is to be done, such as `Write a.yaml`; the select's label. */
+  /** What is to be done, such as `Write a.yaml`; the select's label, cut to one row. */
   title: string;
   /** More about it, written above the select; empty for none. */
   body: string;
@@ -189,12 +189,12 @@ function plainOutput(output: Output): Output {
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
 /**
- * `line` in rows of at most `width` cells, wrapped at its spaces (`wrapLine`), each after the first
- * set in by two. So text padded up to a row's end, such as a name a model chose, never starts a row
- * as a line of its own does.
+ * `line` in rows of at most `width` cells on any terminal (`mostCells`), wrapped at its spaces
+ * (`wrapLine`), each after the first set in by two. So text padded up to a row's end, such as a name
+ * a model chose, never starts a row as a line of its own does.
  */
 function hangingRows(line: string, width: number): string[] {
-  const rows = wrapLine(line, Math.max(1, width - 2));
+  const rows = wrapLine(line, Math.max(1, width - 2), mostCells);
   return rows.map(([start, end], i) => (i === 0 ? "" : "  ") + line.slice(start, end));
 }
 
@@ -202,16 +202,16 @@ function hangingRows(line: string, width: number): string[] {
  * The lines of an approval's card, `columns` wide: a box titled `title` holding `body` and then
  * `diff` (a unified diff) without its `---`/`+++` header, each line numbered (an old line's number
  * for a `-` line, the new one's otherwise), `-` lines red and `+` lines green, a dim `⋯` between
- * hunks; a title too long for the edge is cut with `…`. Long lines wrap at their spaces inside the
- * box, the rows after a line's first set in (`hangingRows`, or past the line number). The text is
- * drawn as it is given: sanitize it first.
+ * hunks; a title too long for the edge is cut in its middle. Long lines wrap at their spaces inside
+ * the box, the rows after a line's first set in (`hangingRows`, or past the line number). The text
+ * is drawn as it is given: sanitize it first.
  */
 export function diffCard(title: string, body: string, diff: string, columns: number): string[] {
   const inner = Math.max(1, columns - 4);
   const rows: [string, string][] = [];
   const add = (text: string, codes: string | null, gutter = "") => {
     const lead = cells(gutter);
-    for (const [i, [start, end]] of wrapLine(text, Math.max(1, inner - lead)).entries()) {
+    for (const [i, [start, end]] of wrapLine(text, Math.max(1, inner - lead), mostCells).entries()) {
       const part = (i === 0 ? gutter : " ".repeat(lead)) + text.slice(start, end);
       rows.push([part, codes === null ? part : style(codes, part)]);
     }
@@ -246,7 +246,7 @@ export function diffCard(title: string, body: string, diff: string, columns: num
     } else add(line, "2");
   }
   // The terminal's widgets draw in colour whatever the environment says, and so does the card.
-  const card = box(rows, "cyan", { isTTY: true }, () => undefined, fit(title, Math.max(1, inner - 2)), inner);
+  const card = box(rows, "cyan", { isTTY: true }, () => undefined, fitMiddle(title, Math.max(1, inner - 2)), inner);
   return card.split("\n");
 }
 
@@ -1779,12 +1779,14 @@ export class Terminal {
     // Only a person at a terminal can approve: piped input could approve on their behalf.
     if (this.#plain || this.#input.isTTY !== true || signal?.aborted) return null;
     // A sequence is shown, not dropped: what the user approves must not hide anything it holds.
-    const shown = (text: string): string => sanitize(text, { sequences: "show" });
-    const label = shown(request.title);
-    const texts = [request.body, request.diff ?? ""].map((text) => shown(text).replaceAll("\t", "    "));
+    const shown = (text: string): string => sanitize(text, { sequences: "show" }).replaceAll("\t", "    ");
+    const title = shown(request.title.replaceAll("\n", "^J"));
+    const texts = [request.body, request.diff ?? ""].map(shown);
     const columns = columnsOf(this.#output);
+    // On one row, after its mark: a name in it could start the next.
+    const label = fitMiddle(title, Math.max(1, columns - cells("? ")));
     const card = request.frame
-      ? diffCard(label, texts[0]!, texts[1]!, columns)
+      ? diffCard(title, texts[0]!, texts[1]!, columns)
       : texts
           .filter((text) => text !== "")
           .flatMap((text) => text.replace(/\n$/, "").split("\n"))
@@ -2641,7 +2643,7 @@ function writePanel(print: Print, title: string, prompt: string, count: number):
   ];
   const head = " human input ";
   const headWidth = cells(head);
-  const inner = Math.max(headWidth, ...body.map(cells)) + 2;
+  const inner = Math.max(headWidth, ...body.map((row) => cells(row))) + 2;
   const left = Math.floor((inner - headWidth) / 2);
   const lines = [
     style("36", `╭${"─".repeat(left)}${head}${"─".repeat(inner - headWidth - left)}╮`),

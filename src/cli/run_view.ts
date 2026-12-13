@@ -36,7 +36,7 @@ import { ASK_USER } from "../tools/context.ts";
 import type { ToolSource } from "../tools/gate.ts";
 import type { AskUserRequest } from "../tools/registry.ts";
 import { TypedValue } from "../typesys/values.ts";
-import { cells, fit, wrapLine } from "./cells.ts";
+import { cells, fit, mostCells, wrapLine } from "./cells.ts";
 import { runStatusLabel, shortArgs, summary } from "./chat_view.ts";
 import { TAB } from "./markdown.ts";
 import {
@@ -483,7 +483,7 @@ function heldCard(
   const label = (text: string) => void rows.push([text, paint(text, "bold", out, env)]);
   const value = (text: string) => {
     for (const line of shown(text).split("\n")) {
-      for (const [start, end] of wrapLine(line, inner - 2)) rows.push([`  ${line.slice(start, end)}`, `  ${line.slice(start, end)}`]);
+      for (const [start, end] of wrapLine(line, inner - 2, mostCells)) rows.push([`  ${line.slice(start, end)}`, `  ${line.slice(start, end)}`]);
     }
   };
   if (call.target === null) label("arguments");

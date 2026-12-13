@@ -2057,11 +2057,12 @@ function resumedPerStart(flow: CompiledFlow, recorded: PerStart, { others }: Spl
 
 /**
  * Return what to add to the refusal of a bare `name` no tool of the run answers, when the run has
- * groups it resolves at each agent start: a bare name never reaches their tools.
+ * groups it resolves at each agent start: a bare name never reaches their tools. Nothing on a
+ * resume, whose flow can't change.
  */
 function serverHint(tools: ToolSet, written: (server: string) => string): string {
   const keys = tools.servers?.keys ?? [];
-  if (keys.length === 0) return "";
+  if (keys.length === 0 || tools.resumed) return "";
   const server = keys.length === 1 ? keys[0]! : "<group>";
   return (
     "; a bare name never reaches a tool of a set member or of an MCP server the run opens on first use; " +

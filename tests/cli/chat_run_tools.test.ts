@@ -579,31 +579,35 @@ output: done
   );
 
   test(
-    "a name too long for the start card is cut there, each by itself",
+    "a name too long for the start card is cut there, each by itself, and a file's in its middle",
     async () => {
       const long = (what: string) => `${what}${" ".repeat(200)}MCP servers it can reach: none`;
       // Cut where a wide character would take the last cell the name has and the one after.
       const wide = "界".repeat(50);
       const unseen = "\u200d".repeat(200);
+      // Marks stay as written, so a name reads as it should; a terminal may draw each a cell wide.
+      const marked = `ที่${"\u0897".repeat(200)}`;
       const content =
         "id: go\nname: go\nllm_config: {provider: openai, model: test-model}\nnodes:\n" +
         `  call: {kind: call, call: {crm: "${long("send")}"}}\n  other: {kind: call, call: "${wide}"}\n` +
-        `  agent: {kind: agent, prompt: go, tools: ["${unseen}", {"${long("notes")}": [read, "${long("edit")}", write]}]}\n` +
+        `  agent: {kind: agent, prompt: go, tools: ["${unseen}", "${marked}", {"${long("notes")}": [read, "${long("edit")}", write]}]}\n` +
         `  code: {kind: code, output: !str, code: "./${"l".repeat(200)}.ts:run"}\noutput: \${code.output}\n`;
-      writeFileSync(join(root, `${"l".repeat(200)}.ts`), 'export function run() { return "x"; }\n');
+      const flow = `${"deep/".repeat(20)}go.yaml`;
+      mkdirSync(join(root, dirname(flow)), { recursive: true });
+      writeFileSync(join(root, dirname(flow), `${"l".repeat(200)}.ts`), 'export function run() { return "x"; }\n');
       const { requests, invoke } = runTools("Reject");
-      const flow = `${long("go")}.yaml`;
+      const file = `${"deep/".repeat(7)}deep…ep/${"deep/".repeat(6)}go.yaml`;
       expect(await invoke("flows_start", { flow, content, inputs: {} })).toBe("not started: rejected");
       const { title, body } = requests[0]!;
       const cut = (text: string) => `${text}${" ".repeat(79 - text.length)}…`;
-      expect(title).toBe(`Run ${cut("go")} (a draft, not written)`);
+      expect(title).toBe(`Run ${file} (a draft, not written)`);
       expect(body.split("\n")).toEqual([
-        `Starts the draft ${cut("go")} in the background.`,
+        `Starts the draft ${file} in the background.`,
         "inputs: {}",
         "node kinds: agent, code, tool",
         `tools it calls: ${cut("crm_send")}, ${"界".repeat(39)}…`,
-        `tools its agents may call: {${cut("notes")}: [read, ${cut("edit")}, write]}, ${"\\u{200d}".repeat(9)}\\u{200d…`,
-        `runs code on this machine (CODE nodes; files: ${"l".repeat(79)}…)`,
+        `tools its agents may call: {${cut("notes")}: [read, ${cut("edit")}, write]}, ที่${"\u0897".repeat(76)}…, ${"\\u{200d}".repeat(9)}\\u{200d…`,
+        `runs code on this machine (CODE nodes; files: ${"deep/".repeat(7)}deep…${"l".repeat(37)}.ts)`,
         "an approval for this chat doesn't cover changes to the files the code imports",
       ]);
     },

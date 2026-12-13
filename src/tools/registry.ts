@@ -1096,6 +1096,11 @@ export class ToolSet {
     return this.serverSet;
   }
 
+  /** @internal Whether a resume made this set, for a run whose flow is recorded (`withServers`). */
+  get resumed(): boolean {
+    return this.recordedPerStart !== null;
+  }
+
   /**
    * @internal Whether `name`, which a grant or a TOOL node's call names, is a tool group the run
    * resolves at each agent start or call: `"passed"` for a group this call passes, a top-level

@@ -208,8 +208,9 @@ llm_config:
 - Messages and the log show names, so one that looks like an API key, or is or holds a key or a header value
   yian has, saved or in a key variable, is refused without being shown. One under 8 characters, such as a
   local server's dummy key, is no secret. The log holds the flow's text too, so each `connection` a flow
-  writes is checked before the run starts, also where another is used; one in a def that nothing calls isn't.
-  A key yian doesn't have can look like any other name, so never put one where a name goes.
+  writes is checked before the run starts, also where another is used. One in a def that nothing calls
+  isn't, nor is a name written inside an expression, as in `"${'work' if input.x else 'home'}"`, and a key
+  yian doesn't have can look like any other name. So never put a key where a name goes.
 
 None of a connection's settings go in an `llm_config`, a flow's or a
 [host's](/embedding/#runflow-options): `api_key`, `base_url`, `organization`, `project` and `headers`

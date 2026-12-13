@@ -989,6 +989,40 @@ describe("a key yian holds, though it could be a name, is refused as one without
     if (!text("nope").includes("pick")) expect((await start("nope")).output).toBe("ok");
   });
 
+  const TAGGED = (tag: string): [string, (name: string) => string, boolean] => [`tagged ${tag}`, (name) => `${tag} ${name}`, false];
+  test.each([TAGGED("!str"), TAGGED("!Optional(str)"), ["filled by the host", () => '"{{conn}}"', true] as const])(
+    "%s, beside a value: a good one is used, and a key is refused",
+    async (_, written, filled) => {
+      const rig = new Rig({ DEEPSEEK_API_KEY: "gsk-ab12cd34ef56gh78" });
+      await rig.save("work", "sk-a");
+      await rig.save("home", "sk-b", { model: "h" });
+      await rig.store.setDefault("home");
+      const texts: [string, (name: string) => string][] = [
+        ["node 'a'", (name) => `{kind: agent, prompt: hi, llm_config: {connection: ${written(name)}, model: "\${pick.output}"}}\n`],
+        ["flow", () => "{kind: agent, prompt: hi, depends_on: [pick]}\n"],
+      ];
+      for (const [layer, agent] of texts) {
+        const start = async (name: string) => {
+          const flow = layer === "flow" ? `input: {m: !str m}\nllm_config: {connection: ${written(name)}, model: "\${input.m}"}\n` : "";
+          const text = `${HEAD}${flow}nodes:\n${PICK}  a: ${agent(name)}output: \${a.output}\n`;
+          const loaded = await loadFlow(text, filled ? { fill: { conn: name }, id: "f" } : {});
+          return runFlow(loaded, {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) });
+        };
+        const error = (await rejected(start("gsk-ab12cd34ef56gh78"))) as Error;
+        expect(error.message).toBe(`${layer} llm_config.connection: ${REFUSED}`);
+        expect(existsSync(rig.log)).toBe(false);
+        expect((await start("work")).output).toBe("ok");
+        expect(rig.bound()[0]![0]).toBe("work");
+        rmSync(rig.log);
+        // A null names none, so the default is used.
+        if (filled || written("null").startsWith("!str")) continue;
+        expect((await start("null")).output).toBe("ok");
+        expect(rig.bound()[0]![0]).toBe("home");
+        rmSync(rig.log);
+      }
+    },
+  );
+
   test("a connection that has the name is used, and a short key, such as a local server's dummy one, is no secret", async () => {
     const rig = new Rig();
     await rig.save("work-box", "sk-a");

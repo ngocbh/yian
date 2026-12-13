@@ -1109,15 +1109,26 @@ describe("ConnectionStore", () => {
     expect((await at("https://localhost/research-team/%zz")).connection.endpoint).toBe("https://localhost/research-team/%zz");
   });
 
-  test("a key that another connection's name shows is refused, so no list of names shows one", async () => {
+  test("a key that another connection's name or endpoint shows is refused, as a log or a list would show it", async () => {
     const store = new ConnectionStore(file);
+    const SHOWN = "Another connection's name or endpoint is or holds this API key, and run logs show both; change that one first";
     const keyed = (key: string) => ({ provider: "vllm", credentials: new ApiKeyCredentials(key), model: "m" });
     await store.add("work-gateway", keyed("sk-1"));
     const error = await rejected(store.add("b", keyed("work-gateway")));
     expect([error instanceof AuthError, error.message]).toEqual([
       true,
-      "Another connection's name is or holds this API key, and run logs show names; rename that one first",
+      SHOWN,
     ]);
+    await store.add("gw", { ...keyed("sk-2"), endpoint: "https://gw.example/team%2Dkey-77/v1" });
+    const before = store.list();
+    for (const key of ["team-key-77", "team%2Dkey-77"]) {
+      expect((await rejected(store.add("c", keyed(key)))).message).toBe(SHOWN);
+      expect(store.list()).toEqual(before);
+    }
+    // Its own endpoint, replaced with it, and a short key count for nothing.
+    for (const [name, key] of [["gw", "team-key-77"], ["c", "example"]] as const) {
+      await store.add(name, { ...keyed(key), endpoint: "https://gw.example/v1" });
+    }
     // A connection saved before its name was also a key keeps it, and can be saved again.
     const own = new ConnectionStore(file, { env: (name) => (name === "VLLM_API_KEY" ? "work-gateway" : undefined) });
     expect((await own.add("work-gateway", keyed("sk-2"))).keyChanged).toBe(true);

@@ -18,6 +18,7 @@
 
 import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
 import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
+import { Verbatim } from "../expr/template.ts";
 import { mergeLlmConfig } from "../llm_clients/config.ts";
 import type { ConnectionView } from "../llm_clients/connection.ts";
 import { checkRequestedName } from "../llm_clients/connection_settings.ts";
@@ -532,9 +533,15 @@ const FLOW_SUBJECT = "flow llm_config";
  */
 function checkWrittenName(layer: unknown, view: ConnectionView | null, subject: string): void {
   const written = layer instanceof ValueTemplate ? layer.value : layer;
-  const name = isRecord(written) ? written["connection"] : null;
   // A value is checked once it is known.
-  if (!valueLeaves(layer).some(([field]) => field[0] === "connection")) checkName(name, view, subject);
+  if (!isRecord(written) || valueLeaves(layer).some(([field]) => field[0] === "connection")) return;
+  checkName(plainText(written["connection"]), view, subject);
+}
+
+/** Return the text a tag's binding or a host's fill holds as a field beside a value (`Verbatim`); any other value as it is. */
+function plainText(field: unknown): unknown {
+  if (field instanceof Binding) return plainText(field.source);
+  return field instanceof Verbatim ? field.text : field;
 }
 
 /**

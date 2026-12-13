@@ -1225,7 +1225,7 @@ export class ConnectionStore {
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
    *   connection, the name is or holds a key (`showsKey`) or is another provider's, the endpoint holds a
-   *   key (`endpointShowsKey`), another connection's name shows this key, or storage fails.
+   *   key (`endpointShowsKey`), another connection's name or endpoint shows this key, or storage fails.
    */
   async add(name: string, fields: ConnectionFields, options: { makeDefault?: boolean } = {}): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
@@ -1260,12 +1260,13 @@ export class ConnectionStore {
           !timingSafeEqual(keyDigest(credentials), keyDigest(previous[1] as ApiKeyCredentials));
       }
       saved.entries.set(name, [connection, credentials]);
-      if (namesShowKeys(saved)) {
+      if (urlHoldsKey(connection.endpoint, this.#keys(saved))) throw new AuthError(KEY_IN_ENDPOINT);
+      const added = credentials instanceof ApiKeyCredentials ? [credentials.apiKey] : [];
+      if (namesShowKeys(saved) || Array.from(saved.entries.values()).some(([each]) => urlHoldsKey(each.endpoint, added))) {
         throw new AuthError(
-          "Another connection's name is or holds this API key, and run logs show names; rename that one first",
+          "Another connection's name or endpoint is or holds this API key, and run logs show both; change that one first",
         );
       }
-      if (urlHoldsKey(connection.endpoint, this.#keys(saved))) throw new AuthError(KEY_IN_ENDPOINT);
       if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);
       if (options.makeDefault || saved.default === null) saved.default = name;
       return { connection, replaced: previous?.[0] ?? null, keptId, keyChanged };

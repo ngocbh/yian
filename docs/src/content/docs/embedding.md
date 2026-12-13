@@ -1443,8 +1443,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     a secret the server writes into a tool's name, description or schema, like one in a call's
     result, reaches the model and the log.
   - A server you opened yourself with `await server.open()` stays open, and you close it. Its
-    tools are listed already, so a bare name reaches them. One that died is reconnected by its
-    next call.
+    tools are listed already, so a bare name reaches them, unless it is in a
+    [tool set](/embedding/#tool-sets). One that died is reconnected by its next call.
   - On Linux and macOS, if your process dies, even by SIGKILL, a watcher started beside a stdio
     server gives it 2 s to exit, then sends its process group SIGTERM and, 2 s later, SIGKILL. The
     watcher needs `/bin/sh` (without it, yian warns once and the server runs unwatched) and `sleep`
@@ -1476,7 +1476,11 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: servers } });
   same node or another: name the tool as `{toolbox: [search]}`.
 - A set is fixed for one call, and the next may pass other servers. A server you pass unopened
   belongs to one call at a time, so build new ones for each `runFlow` and `advance`. One you
-  opened yourself is used as it is, and stays open.
+  opened yourself is used as it is, and stays open; name it by its key, as a bare name doesn't
+  reach its tools there.
+- The run lists a server once and reuses the list for every later server with the same key, `version`
+  and `tools` filter. So give two servers that take turns under one key, such as one person's and
+  their team's `github`, each its own `version`.
 - A member that isn't an MCP server is a `TypeError`. A key yian reserves, such as `ask`, is a
   `RangeError`.
 
@@ -1492,9 +1496,10 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | An agent already running | It keeps the tools it was offered, so its requests don't change. A call to one reads `MCP server 'github' isn't available now` |
 | A TOOL node that calls it | It fails with `tool group 'github' isn't available now`, and `retries:` doesn't call it again |
 
-- A server may move between the top level and a tool set, or from one set to another. An agent that
-  starts is offered it where it is now. For an agent already running, a server that moved counts as
-  left out.
+- A server the run opens on first use may move between the top level and a tool set, or from one set
+  to another. An agent that starts is offered it where it is now. For an agent already running, a
+  server that moved counts as left out. An `advance` refuses a move to the top level when a node's
+  own flow, library, module or memory has the server's key.
 - A running agent also keeps a tool that the server's `tools` filter drops. A call to it reads
   `MCP server 'github' doesn't offer the tool 'x' now`.
 - In both cases the call is refused before its arguments are checked and before `beforeToolCall`

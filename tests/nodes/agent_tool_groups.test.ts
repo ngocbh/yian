@@ -22,7 +22,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync } from "node:fs";
+import { copyFileSync, existsSync } from "node:fs";
 
 import { END_ID, START_ID } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
@@ -879,6 +879,13 @@ async function crashWhen(when: () => boolean, fn: () => Promise<unknown>): Promi
   expect(await withAppendHook(refuse, () => rejected(fn()))).toBe(crash);
 }
 
+/** `worker(grants)` with `background_tools`, steered from the inbox `m`. */
+const reading = (grants: string) =>
+  worker(grants, "    steer_inbox: ${input.m}\n    background_tools: true\n    output: !Optional(str)\n").replace(
+    "nodes:\n",
+    "input:\n  m: !Inbox(Message)\nnodes:\n",
+  );
+
 /** The ids of the calls that ran, as `<tool> <call id>`. */
 let ran: string[] = [];
 beforeEach(() => void (ran = []));
@@ -989,8 +996,6 @@ describe("set members of FunctionTools", () => {
   });
 
   const label = (text?: string) => ({ background: text === undefined ? {} : { label: text } });
-  const BACKGROUND = "    steer_inbox: ${input.m}\n    background_tools: true\n    output: !Optional(str)\n";
-  const reading = (grants: string) => worker(grants, BACKGROUND).replace("nodes:\n", "input:\n  m: !Inbox(Message)\nnodes:\n");
   const NAMING: [what: string, key: string, tools: FunctionTool[], reason: string, failure: string][] = [
     ["two tools of one name", "notes", [noted("read"), noted("read")], "name_clash", "tool group 'notes' holds two tools named 'read'"],
     ["a tool shown under a reserved name", "background", [noted("wait")], "reserved_name", "would show as `background_wait`, a name yian reserves"],
@@ -1077,6 +1082,21 @@ describe("a restart of an agent offered an array", () => {
     // It is shown the tools it was offered, and no listing or offer is recorded again.
     expect(model.requests[0]!.tools).toEqual(calls.requests[0]!.tools);
     expect([steps(log, "tools_listed").length, steps(log, "tools_offered").length]).toEqual([1, 1]);
+    await expectRequestsRebuild(log);
+  });
+
+  test("shows an agent with background tools the `wait` it was shown, though the tool is gone", async () => {
+    const background = { wait: 7, maxWait: 70, timeLimit: null, label: "sync", onYield: () => ({ text: "so far" }) };
+    const flow = await loadFlow(reading("mcp"));
+    const log = freshLog();
+    const first = new ScriptedModel([callReply(["notes_sync", {}, "c1"])], CONFIG);
+    const answered = () => steps(log, "tool_result").length > 0;
+    await crashWhen(() => existsSync(log) && answered(), () => runFlow(flow, {}, { log, tools: notes(noted("sync", { background })), models: serving(first) }));
+    expect(first.requests[0]!.tools.find(({ name }) => name === "notes_sync")!.parameters["properties"]).toHaveProperty("wait");
+    const model = new ScriptedModel([callReply(["notes_sync", {}, "c2"]), textReply("done")], CONFIG);
+    const result = await advance({ log, tools: { mcp: toolGroups({}) }, models: serving(model) });
+    expect([result.failure, resultsOf(log)]).toEqual([null, { c1: "sync ran", c2: "tool group 'notes' isn't available now" }]);
+    expect(model.requests[0]!.tools).toEqual(first.requests[0]!.tools);
     await expectRequestsRebuild(log);
   });
 

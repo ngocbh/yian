@@ -269,7 +269,14 @@ export class ToolGroups {
       if (RESERVED_TOOL_NAMES.has(key)) throw reservedKeyError(where, key);
       if (isToolGroups(member)) throw new YianTypeError(`${where}: a tool set can't hold another set`);
       if (isMcpServer(member)) return [key, member];
-      if (Array.isArray(member)) return [key, Object.freeze([...new Set(groupTools(where, member, "member"))])];
+      if (Array.isArray(member)) {
+        const tools = [...new Set(groupTools(where, member, "member"))];
+        // An agent's start records these tools, and the log can't hold half a character.
+        const texts = ({ name, description, background }: FunctionTool) => [name, description, background?.label ?? ""];
+        const broken = tools.find((tool) => !texts(tool).every((text) => text.isWellFormed()));
+        if (broken === undefined) return [key, Object.freeze(tools)];
+        throw new YianTypeError(`${where}: tool ${reprText(broken.name)} has an unpaired surrogate in its name, description or label`);
+      }
       const kinds = "an MCP server or an array of FunctionTools";
       throw new YianTypeError(`${where}: a tool set's member must be ${kinds}, got ${jsTypeName(member)}`);
     });
@@ -301,7 +308,7 @@ export function isToolGroups(value: unknown): value is ToolGroups {
  * tools this call passes.
  *
  * @throws {TypeError} `members` isn't a plain object, a key is empty, a member is neither an
- *   `McpServer` nor an array, or an array's item isn't a `FunctionTool`.
+ *   `McpServer` nor an array, or an array's item isn't a `FunctionTool` the run log can hold.
  * @throws {RangeError} A key is a name yian reserves, as for a top-level entry.
  *
  * @example

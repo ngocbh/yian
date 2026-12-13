@@ -1121,6 +1121,13 @@ describe("toolGroups", () => {
     ["an array holding a hole", () => ({ a: [, tool("b")] }), TypeError, 'toolGroups["a"][0] must be a FunctionTool, got undefined'],
     ["an array holding a server", () => ({ a: [server("b")] }), TypeError, 'toolGroups["a"][0] is an MCP server; pass it as its own member, which becomes its group'],
     ["an array holding a set", () => ({ a: [toolGroups({})] }), TypeError, 'toolGroups["a"][0] is a tool set; pass it as its own tools entry'],
+    ...["name", "description", "background"].map((field): [string, () => unknown, typeof TypeError, string] => {
+      const half = field === "background" ? { background: { label: "\ud83d" } } : { [field]: "\ud83d" };
+      const given = { name: "c", description: "C.", parametersJsonSchema: { type: "object" }, execute: () => 1, ...half };
+      const named = field === "name" ? "'\\ud83d'" : "'c'";
+      const message = `toolGroups["a"]: tool ${named} has an unpaired surrogate in its name, description or label`;
+      return [`an array holding a tool with half an emoji in its ${field}`, () => ({ a: [tool("b"), new FunctionTool(given)] }), TypeError, message];
+    }),
     ["an array under a reserved key", () => ({ ask: [tool("b")] }), RangeError, 'toolGroups["ask"]: the name is reserved by yian: '],
     ["another set", () => ({ a: toolGroups({}) }), TypeError, 'toolGroups["a"]: a tool set can\'t hold another set'],
     ...["take", "sleep", "ask", "ask_user", "load_skill", "background_wait"].map(

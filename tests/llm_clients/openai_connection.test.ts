@@ -408,6 +408,25 @@ test("refresh retains connection identity on model requests", async () => {
   }
 });
 
+test("a stop during a refresh doesn't cut it short, and the new token is saved", async () => {
+  const id = await expiringSubscription();
+  const connection = resolveModelConfig({}, { env })["_connection"];
+  const stop = new AbortController();
+  const spy = spyOn(globalThis, "fetch").mockImplementation((async (_: unknown, init?: RequestInit) => {
+    stop.abort(new Error("stopped"));
+    init?.signal?.throwIfAborted();
+    const tokens = { access_token: "fresh-token", refresh_token: "new-refresh", expires_in: 3600 };
+    return new Response(JSON.stringify(tokens), { headers: { "content-type": "application/json" } });
+  }) as unknown as typeof fetch);
+  try {
+    await connectionCredentials(connection, "openai", { env, signal: stop.signal });
+  } finally {
+    spy.mockRestore();
+  }
+  expect(stop.signal.aborted).toBe(true);
+  expect(authStore().secrets(id)).toEqual(expect.arrayContaining(["fresh-token", "new-refresh"]));
+});
+
 test("an explicit refresh wins over OpenAI's", async () => {
   await expiringSubscription();
   const spy = spyOn(OpenAIAuth.prototype, "refresh").mockImplementation(async () => {

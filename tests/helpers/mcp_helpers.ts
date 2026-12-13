@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { tool } from "../../src/tools/function_tools.ts";
 import { mcpServer } from "../../src/tools/mcp.ts";
 import { toolGroups, type ToolGroups } from "../../src/tools/registry.ts";
+import type { JsonObject } from "../../src/typesys/json.ts";
 import { testNode } from "./test_node.ts";
 
 // Built, this file runs as `dist/tests/helpers/mcp_helpers.js`, one directory deeper.
@@ -169,4 +170,44 @@ export function killMarkers(files: Iterable<string>): void {
       }
     }
   }
+}
+
+/**
+ * Each JSON record of the log at `log` without the host-only fields that may name a server's
+ * command path or cwd: a `tools_offered` `left_out` entry's `error`, a `tool_result`'s `detail`, a TOOL node's
+ * failed attempt's `error.message`, and a node failure's `message` with its `traceback`, whose
+ * first line is that message.
+ */
+export function withoutHostOnlyFields(log: string): unknown[] {
+  const strip = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(strip);
+    if (value === null || typeof value !== "object") return value;
+    const record = { ...(value as Record<string, unknown>) };
+    if (record["kind"] === "tools_offered") for (const left of record["left_out"] as JsonObject[]) delete left["error"];
+    if (record["kind"] === "tool_result") delete record["detail"];
+    if (record["kind"] === "tool_attempt" && record["event"] === "failed") {
+      record["error"] = { ...(record["error"] as Record<string, unknown>), message: null };
+    }
+    if ("node_id" in record && "traceback" in record) {
+      delete record["message"];
+      delete record["traceback"];
+    }
+    return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, strip(item)]));
+  };
+  return readFileSync(log, "utf8")
+    .split("\n")
+    .filter((text) => text !== "")
+    .map((text) => strip(JSON.parse(text)));
+}
+
+/** Every key of every object in `value`, at any depth. */
+export function keysOf(value: unknown, into = new Set<string>()): Set<string> {
+  if (Array.isArray(value)) for (const item of value) keysOf(item, into);
+  else if (value !== null && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      into.add(key);
+      keysOf(item, into);
+    }
+  }
+  return into;
 }

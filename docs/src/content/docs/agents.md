@@ -335,7 +335,8 @@ server. Each entry grants one of these:
   its own name. When two groups have one, grant it as `{github: [search]}`.
 - A tool in two granted groups is offered once, under the first grant's name.
 - The run fails before it starts when a granted name is missing or held by two groups, a group
-  lacks a listed tool, or two granted tools would show one name.
+  lacks a listed tool, or two granted tools would show one name. An MCP server's tools are known only
+  when the agent starts, so the last two fail the agent then.
 - It also fails when a node names `search` bare, which is another group's tool, and a node of the
   same flow names `{search: [query]}`, a group in a tool set. Name the tool as
   `{toolbox: [search]}`.
@@ -422,9 +423,9 @@ The file uses the `mcpServers` format other MCP clients use:
   exact and case-sensitive. `allow` is the closed form: a tool the server adds later stays out,
   and `allow: []` keeps none. A name the server doesn't list is ignored; one in both lists is an
   error.
-- A tool `tools` leaves out is offered to no agent that lists the server, and no call reaches it.
-  A run that recorded the server's tools earlier keeps them: its agents may still see a tool the
-  filter now drops, and a call to it fails without being sent.
+- A tool `tools` leaves out is offered to no agent that starts under the filter, and no call reaches
+  it. An agent that a resume finds already running keeps the tools it was offered: it may still see
+  one the filter now drops, and a call to it fails without being sent.
 - A `url` must use `https`. Plain `http` works only for `localhost`, `127.0.0.1` and `[::1]`,
   as for a provider's `base_url`, so headers and tokens never cross the network in cleartext.
 - A key set to `null` counts as absent.
@@ -435,7 +436,8 @@ The file uses the `mcpServers` format other MCP clients use:
   `fetch` does. `tools: [fetch]` then grants the whole server, `{fetch: [fetch]}` just the tool,
   and a TOOL node's `call: fetch` calls the tool, or fails if the server doesn't offer it.
 - A model sees a server's tools as `<server>_<tool>`, so name servers with letters, digits, `_`
-  and `-`. The run fails before it starts on a name a model can't call, or one past 64 characters.
+  and `-`. A server with a name a model can't call, or one past 64 characters, is left out of what
+  `mcp` grants, and fails the start of an agent that names it.
 - In `command`, `args`, `cwd`, `url` and the values of `env` and `headers`, `${VAR}` reads an
   environment variable, `${VAR:-default}` gives a fallback, and `$$` is a literal `$`. An unset
   variable with no fallback is an error, so keep tokens in the environment, not the file.
@@ -462,7 +464,7 @@ The file uses the `mcpServers` format other MCP clients use:
 - A server starts on first use: when an agent that grants it starts, or when a TOOL node calls it.
   A server nothing reaches never starts, and every one stops when the run ends or waits, as a chat
   does after each turn. The run lists each server's tools once, records them in its log and keeps
-  that list.
+  that list, until a resume finds the server with another `tools` filter.
 - The config files are read only when the flow names a tool yian doesn't already have.
 - A server that doesn't start doesn't fail the run. An agent that grants it gets none of its
   tools, and its system prompt says the server didn't start. `yian run` and `yian chat`

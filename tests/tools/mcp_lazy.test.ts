@@ -43,12 +43,14 @@ import {
   expectClosed,
   foreignSet,
   hostEnv,
+  keysOf,
   killMarkers,
   namedOptions,
   pids,
   stdioOptions,
   strayProcesses,
   waitFor,
+  withoutHostOnlyFields,
 } from "../helpers/mcp_helpers.ts";
 import { Crash, rejected } from "../helpers/run_state_fixtures.ts";
 
@@ -1180,46 +1182,6 @@ test(
   },
   SLOW,
 );
-
-/**
- * Each JSON record of the log at `log` without the host-only fields that may name a server's
- * command path or cwd: a `tools_offered` `left_out` entry's `error`, a `tool_result`'s `detail`, a TOOL node's
- * failed attempt's `error.message`, and a node failure's `message` with its `traceback`, whose
- * first line is that message.
- */
-function withoutHostOnlyFields(log: string): unknown[] {
-  const strip = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(strip);
-    if (value === null || typeof value !== "object") return value;
-    const record = { ...(value as Record<string, unknown>) };
-    if (record["kind"] === "tools_offered") for (const left of record["left_out"] as JsonObject[]) delete left["error"];
-    if (record["kind"] === "tool_result") delete record["detail"];
-    if (record["kind"] === "tool_attempt" && record["event"] === "failed") {
-      record["error"] = { ...(record["error"] as Record<string, unknown>), message: null };
-    }
-    if ("node_id" in record && "traceback" in record) {
-      delete record["message"];
-      delete record["traceback"];
-    }
-    return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, strip(item)]));
-  };
-  return readFileSync(log, "utf8")
-    .split("\n")
-    .filter((text) => text !== "")
-    .map((text) => strip(JSON.parse(text)));
-}
-
-/** Every key of every object in `value`, at any depth. */
-function keysOf(value: unknown, into = new Set<string>()): Set<string> {
-  if (Array.isArray(value)) for (const item of value) keysOf(item, into);
-  else if (value !== null && typeof value === "object") {
-    for (const [key, item] of Object.entries(value)) {
-      into.add(key);
-      keysOf(item, into);
-    }
-  }
-  return into;
-}
 
 test(
   "no record holds a server's spec, and no model reads one",

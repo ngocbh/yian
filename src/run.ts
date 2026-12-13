@@ -140,7 +140,15 @@ import { callEnd } from "./nodes/agent/background.ts";
 import { readRunFile, writeRunFile } from "./nodes/agent/context.ts";
 import { type BoundGroups, offeredGrants, offeredGroups, withBoundGroups } from "./nodes/agent/servers.ts";
 import { staticPathOf } from "./nodes/ids.ts";
-import { type CompleteResult, type LocalToolSpec, type Node, type NodeBackground, NodeKind, type RebuildCaps } from "./nodes/base.ts";
+import {
+  type CompleteResult,
+  type LocalToolSpec,
+  type Node,
+  type NodeBackground,
+  NodeKind,
+  type RebuildCaps,
+  type UnrebuiltReason,
+} from "./nodes/base.ts";
 import { applyDefaults, BindingError, checkInputNames, coerceInputs, copyValue } from "./nodes/binding.ts";
 import {
   type CallableHint,
@@ -368,7 +376,7 @@ export type { ConsoleLine, ConsoleMethod } from "./events.ts";
 export type { RecordedMemoryTool } from "./typesys/memory.ts";
 export type { WaitInfo } from "./runtime/waits.ts";
 export type { MemoryDrift } from "./runtime/memories.ts";
-export type { CompleteResult } from "./nodes/base.ts";
+export type { CompleteResult, UnrebuiltReason } from "./nodes/base.ts";
 export type { DeliveryOp } from "./runtime/engine.ts";
 export type { NoteEvent, NoteHold } from "./runtime/background_owner.ts";
 export type {
@@ -4118,11 +4126,10 @@ export interface AgentCallView {
   /** The `n` of the call's last attempt. */
   readonly n: number;
   readonly purpose: string;
-  /**
-   * The request, or `null` when it couldn't be rebuilt: a structured call whose model can't be
-   * built to read its plan off, or a granted tool the recorded specs lack.
-   */
+  /** The request, or `null` when it couldn't be rebuilt. */
   readonly request: AgentCallRequest | null;
+  /** Why `request` is `null`, or `null` when it isn't. */
+  readonly unrebuilt: UnrebuiltReason | null;
   /**
    * Whether the request was rebuilt and an attempt's recorded purpose or `request_sha256` differs
    * from it; `false` when `request` is `null`.
@@ -4246,8 +4253,7 @@ function listedToolCalls(
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
  * returns it with `digestMismatch: true` rather than throwing. A structured call's request needs
  * no credential: the default model access reads its settings off the recorded config. A request
- * that can't be rebuilt (a structured call whose model settings can't be read, a granted tool the
- * recorded specs lack) is `null`, with `digestMismatch: false`.
+ * that can't be rebuilt is `null`, with the reason in `unrebuilt` and `digestMismatch: false`.
  *
  * @param log The JSONL run log.
  * @param call `nodeId` and the `n` of any attempt of the call, such as an `agentCalls` entry.
@@ -4328,14 +4334,14 @@ export async function agentCall(
   );
 
   const caps: RebuildCaps = {
-    ...recordedGrants(state, flow.source?.dir ?? null),
+    ...recordedGrants(state, start.perStart, flow.source?.dir ?? null),
     models: options.models ?? defaultModelAccess(env, { connections: false }),
     localTypes: localTypes(state.flow, agent),
   };
   const rebuiltRequests = await withEnv(env, () => agent.rebuildRequests(inputs, steps, caps));
   const rebuilt = (attempt: NumberedStep) => rebuiltRequests?.requests.get(attempt.n - 1) ?? null;
   const last = attempts.at(-1)!;
-  const request = rebuilt(last)?.request ?? null;
+  const { request, unrebuilt } = rebuilt(last) ?? { request: null, unrebuilt: "steps" };
   // A call-time agent's config is its latest `llm_config` step before the call.
   const recorded = inFlightLlmConfigs(state.flow.nodes, new Map([[nodeId, steps.slice(0, attempts[0]!.n - 1)]]));
   const config = recorded[nodeId] ?? state.effectiveLlmByStaticPath[staticPathOf(nodeId)] ?? {};
@@ -4345,6 +4351,7 @@ export async function agentCall(
     n: last.n,
     purpose: last.step["purpose"] as string,
     request: request === null ? null : requestView(request, last.step["model"] as string, publicConfig(config)),
+    unrebuilt,
     digestMismatch: request !== null && attempts.some((attempt) => rebuilt(attempt)?.digestOk !== true),
     attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!)),
     reply: output == null ? null : fromModelMessage(Message.fromJSON(output)),
@@ -4672,14 +4679,16 @@ function typeLabel(type: Type | null): string {
  * a request's tool list for some grants, expanded as the live loop expands them but over the node
  * scope's specs (its memories' recorded tools, the flows it grants and its tool modules' recorded
  * tools) and the groups and tools the run recorded (`null` when a grant names no recorded tool),
- * a tool that declares `background:` with yian's `wait` for a background agent; and the
+ * a tool that declares `background:` with yian's `wait` for a background agent; the
  * node scope of some tool modules, their recorded tools found by their key relative to
- * `dir`, the root flow's folder (`null` for none).
+ * `dir`, the root flow's folder (`null` for none); and the names it resolved at each agent start
+ * (`perStart`), with each listing's tools.
  */
 function recordedGrants(
   state: RunState,
+  { sets, groups }: PerStart,
   dir: string | null,
-): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "listing"> {
+): Pick<RebuildCaps, "skills" | "toolSpecs" | "moduleSpecs" | "perStart" | "listing"> {
   const skills = new Map(
     Object.entries(state.recordedSkills).map(([name, { description, instructions }]) => [
       name,
@@ -4727,7 +4736,7 @@ function recordedGrants(
     const id = listingId(group, source, digest);
     return Object.hasOwn(listings, id) ? listings[id]! : null;
   };
-  return { skills, toolSpecs, moduleSpecs, listing };
+  return { skills, toolSpecs, moduleSpecs, perStart: new Set([...sets, ...groups]), listing };
 }
 
 /**

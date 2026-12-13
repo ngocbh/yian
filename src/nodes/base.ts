@@ -400,22 +400,33 @@ export function retainFailure(failure: Failure): Failure {
 
 /** The requests one accepted invocation sent, rebuilt from its recorded steps. */
 export interface RebuiltRequests {
-  /**
-   * Each `model_call` step's rebuilt request, by the step's index in the steps given; a step the
-   * rebuild didn't reach (it stopped at a reply that failed the node, or never started) has none.
-   */
+  /** Each `model_call` step's rebuilt request, or why it has none, by the step's index in the steps given. */
   readonly requests: ReadonlyMap<number, RebuiltRequest>;
   /** Whether every recorded model call's `request_sha256` matched its rebuilt request. */
   readonly digestOk: boolean;
 }
 
+/**
+ * Why a recorded model call's request can't be rebuilt:
+ * - `settings`: it is a structured call, which its model's settings shape, and they can't be read;
+ * - `prompt`: the agent's prompt doesn't render;
+ * - `skill`, `tool`: the agent is granted a skill or a tool that the run's start doesn't record;
+ * - `offer`: the agent is granted an MCP server or a tool set, and its steps don't record the tools it
+ *   was offered (`tools_offered`);
+ * - `steps`: the steps before the call don't lead to it: a steer has no messages, or a reply had failed
+ *   the node.
+ *
+ * yian records all that `skill`, `tool`, `offer` and `steps` need, so a log without it was edited or
+ * damaged.
+ */
+export type UnrebuiltReason = "settings" | "prompt" | "skill" | "tool" | "offer" | "steps";
+
 /** One `model_call` step's request, rebuilt from the invocation's render and the steps before it. */
 export interface RebuiltRequest {
-  /**
-   * The request as the call sent it; `null` when it can't be rebuilt (a tool the recorded specs
-   * lack, a structured model whose settings can't be read).
-   */
+  /** The request as the call sent it; `null` when it can't be rebuilt. */
   readonly request: Request | null;
+  /** Why `request` is `null`; `null` when it isn't. */
+  readonly unrebuilt: UnrebuiltReason | null;
   /** Whether the step recorded the purpose and the `request_sha256` of the rebuilt request. */
   readonly digestOk: boolean;
 }
@@ -442,6 +453,8 @@ export interface RebuildCaps {
    * by alias (`recordedModuleScope`).
    */
   readonly moduleSpecs: (refs: readonly ToolModuleRef[]) => NodeScope<LocalToolSpec>;
+  /** The MCP servers and tool sets the run resolves at each agent start, by name (`per_start`). Absent, none. */
+  readonly perStart?: ReadonlySet<string>;
   /**
    * The tools of the listing `(group, source, digest)` the run recorded of a group agents bind
    * when they start (`tools_listed`), which an invocation's offer names; else `null`. Absent, the

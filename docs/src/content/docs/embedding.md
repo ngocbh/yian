@@ -1598,6 +1598,20 @@ its outcome until its agent records the closer, which a cancelled run's agent ne
 
 More outcomes may come, so show one you don't know as it is.
 
+`agentCall` rebuilds the request from the log, and `digestMismatch` says whether it differs from the
+one that was sent. When it can't rebuild it, `request` is `null` and `unrebuilt` says why:
+
+| `unrebuilt` | The call |
+|---|---|
+| `settings` | It is a structured call, which its model's settings shape, and they can't be read, as when your `models` can't build the model |
+| `prompt` | Its agent's prompt doesn't render |
+| `skill`, `tool` | Its agent is granted a skill or a tool that the log doesn't hold |
+| `offer` | Its agent is granted an MCP server or a tool set, and the log doesn't hold the tools it was offered |
+| `steps` | The agent's steps before it don't lead to it |
+
+yian records all that `skill`, `tool`, `offer` and `steps` need, so a log without it was edited or
+damaged. More reasons may come, so show one you don't know as it is.
+
 `nodeView(log, nodeId, attempt, { env, codeRoot })` reads one attempt of a node of any kind,
 `attempt` counting its starts from 1 (a resume that restarts a node starts the next). A grown
 node goes by its own id, such as `count#1/step`, and the run, each call, map item, loop turn and

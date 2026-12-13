@@ -777,6 +777,50 @@ test("resume hook sees recorded configs before run resumed", async () => {
   expect(built.map((config) => config["model"])).toEqual(["recorded-model"]);
 });
 
+test("resume hook sees the agents that run or may still start, in a loop's next turn and a flow tool too", async () => {
+  const agent = (id: string, more = "") => `${id}: {kind: agent, prompt: hi, llm_config: {provider: openai, model: m}${more}}`;
+  const flow = await load(`id: left
+name: left
+defs:
+  helper:
+    description: Helps.
+    nodes:
+      ${agent("inner")}
+    output: "\${inner.output}"
+nodes:
+  ${agent("first")}
+  turns:
+    kind: loop
+    times: 2
+    runs_after: [first]
+    input: {n: 0}
+    nodes:
+      ${agent("each")}
+      bump: {kind: code, runs_after: [each], input: {n: "\${input.n}"}, output: {n: !int }, code: 'return {"n": inputs["n"] + 1}'}
+    output: \${bump.output}
+  ${agent("boss", ", runs_after: [turns], tools: [helper]")}
+output: "\${boss.output}"
+`);
+  const path = join(dir, "hook-left.jsonl");
+  const stopAt = (nodeId: string) => (event: RunEvent) => {
+    if (event instanceof NodeStarted && event.nodeId === nodeId) throw new Error("stop");
+  };
+  const seen: string[][] = [];
+  const options = {
+    log: path,
+    numWorkers: 0,
+    models: scripted([]),
+    checkLlmConfigs: (configs: object) => void seen.push(Object.keys(configs).sort()),
+  };
+  await rejected(runFlow(flow, {}, { ...options, onEvent: stopAt("turns#0/bump") }));
+  await rejected(resume(flow, { ...options, onEvent: stopAt("boss") }));
+  expect((await resume(flow, options)).status).toBe("succeeded");
+  expect(seen).toEqual([
+    ["boss", "boss/helper/inner", "turns/each"],
+    ["boss", "boss/helper/inner"],
+  ]);
+});
+
 test("resume hook failure leaves the log unchanged", async () => {
   const path = join(dir, "hook-failure.jsonl");
   await agentResumePrefix(path);

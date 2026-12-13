@@ -183,7 +183,7 @@ import { checkStarts, type DeliveryOp, FlowEngine, nextStarts, prepareDelivery, 
 import { LiveChannel } from "./runtime/live.ts";
 import { type MemoryBinding, memoryBindings, type MemoryDrift, RunMemories } from "./runtime/memories.ts";
 import { bindStarted } from "./runtime/eval_node.ts";
-import { rebindEntries, reboundConfigs, reboundConnections } from "./runtime/rebind.ts";
+import { laterStarts, rebindEntries, reboundConfigs, reboundConnections } from "./runtime/rebind.ts";
 import {
   BackgroundCancelledRecord,
   BackgroundSettledRecord,
@@ -2235,9 +2235,10 @@ function recordedSkills(flow: CompiledFlow, skills: ReadonlyMap<string, Skill> |
 
 /**
  * @internal A check of the recorded model configs before a resume appends anything (the CLI's
- * credential check). It gets a copy of the recorded effective map plus each started agent's recorded
- * config keyed by its node id, each on the connection its name stands for now (`reboundConfigs`). A
- * throw, or a rejection of the promise it returns, stops the resume and appends nothing.
+ * credential check). It gets the recorded effective config of each agent that may still start (of every
+ * agent, when a memory of the run embeds), by static path, and the one each unsettled agent recorded as it
+ * started, by node id; each on the connection its name stands for now (`reboundConfigs`). A throw, or a
+ * rejection of the promise it returns, stops the resume and appends nothing.
  */
 export type LlmConfigsCheck = (configs: Record<string, AgentConfig>) => unknown;
 
@@ -2570,7 +2571,13 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       const rebound = reboundConnections(state, rebinds, () => accessView(models), starts);
       const bound = new Map<string, Connection>([...state.connections, ...Object.entries(rebound)]);
       if (options.checkLlmConfigs != null) {
-        await options.checkLlmConfigs(reboundConfigs(recordedLlm, bound));
+        // An agent that has ended, or that a branch left out, needs no login any more. With a memory that embeds
+        // each one counts, as its search may need the same login, and fails the run without it. That can go once
+        // a lost login stops a search's run, as it does an agent's.
+        const embeds = memoryBound.some(({ instance }) => instance instanceof VectorDBMemory);
+        const mayStart = laterStarts(state);
+        const left = Object.entries(state.effectiveLlmByStaticPath).filter(([path]) => embeds || mayStart(path));
+        await options.checkLlmConfigs(reboundConfigs({ ...Object.fromEntries(left), ...inFlight }, bound));
       }
       // Before a record of this segment, its reconcile's included: an agent that can't go on yet cuts no other.
       // Read after the check above, which may have asked the person for a key.

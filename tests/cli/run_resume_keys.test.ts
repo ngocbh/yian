@@ -1022,6 +1022,34 @@ describe("a resume without the login of an agent", () => {
     if (waits) expect(result.output).toContain("run waiting: write");
     else expect(result.stdout).toBe("written offline\n");
   });
+
+  test("that has finished, or that a branch left out, goes on and asks for none", async () => {
+    await saveNamed("work");
+    const on = (connection: string) => `output: !str , llm_config: {connection: "${connection}", model: offline-model}`;
+    const text = `id: leaves
+name: leaves
+input:
+  topic: !str
+nodes:
+  first: {kind: agent, prompt: hi, ${on("env:OPENAI_API_KEY")}}
+  pick: {kind: case, runs_after: [first], cases: [{when: input.topic == "no", then: left}], else: write}
+  left: {kind: agent, prompt: hi, ${on("env:XAI_API_KEY")}}
+  write: {kind: agent, prompt: hi, ${on("work")}}
+output: \${write.output}
+`;
+    vars["XAI_API_KEY"] = "sk-xai";
+    const log = await withFetch(fakeModel, () => unfinishedLog(flowFile(tmp, "", text), { at: "write" }));
+    delete vars["XAI_API_KEY"];
+    expect(authorizations).toEqual(["Bearer sk-fake"]);
+
+    for (const keys of [undefined, () => {}]) {
+      const copy = join(tmp, `copy-${keys === undefined}.jsonl`);
+      writeFileSync(copy, readFileSync(log), { mode: 0o600 });
+      const result = await withFetch(fakeModel, () => resume(copy, keys));
+      expect([result.code, result.prompts, result.stdout], result.output).toEqual([0, 0, "written offline\n"]);
+      expect(authorizations).toEqual(["Bearer key-of-work"]);
+    }
+  });
 });
 
 test("resume on a sign-in that was revoked says to sign in again, before it writes", async () => {

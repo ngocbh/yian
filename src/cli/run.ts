@@ -1019,8 +1019,8 @@ async function resumeEnvKey(
  * gone or another one now is left to `advance`, which refuses the resume only for the agents it would
  * start now; with `context.embeds` it is refused here.
  *
- * @param effective The recorded effective model map, keyed by static agent path, with the config
- *   each started agent recorded, which holds the connection it bound.
+ * @param effective The recorded effective configs, as `advance` gives them: by static path those of the
+ *   agents that may still start, and the one each started agent recorded, which holds the connection it bound.
  * @throws {ResumeKeyError} As `resumeEnvKey` does, or a subscription can't be refreshed; with
  *   `context.embeds`, a connection is gone or another one now.
  * @throws {StorageError} The saved connections can't be read.

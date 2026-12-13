@@ -157,10 +157,13 @@ that matches the run's flow id.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
 - Before it appends anything, the resume checks the [connection](/models/#connections) of each agent it would
-  start or wake now. A missing key prompts in a terminal. A changed key, an endpoint variable the key can't go
-  to, or a login that was removed or now has another account or endpoint [stops it](#when-a-connection-is-lost)
-  and leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
-  with.
+  start or wake now. An unset or changed key, an endpoint variable the key can't go to, or a login that was
+  removed or now has another account or endpoint [stops it](#when-a-connection-is-lost) and leaves the log as
+  it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started with.
+- An unset key that an agent further on needs stops the resume too; one that only finished agents used doesn't.
+  In a terminal the resume asks for an unset key.
+- In a run with a [VectorDB memory](/memory/#vectordbmemory), the unset key of a finished agent and the lost
+  login of a waiting one also stop the resume, as a search without its login would fail the run.
 - A run keeps the connections it started with. When one is gone for good, `--rebind NAME=CONNECTION` puts
   another of the same provider in its place from then on, such as `--rebind work=work-2`. `NAME` is the one
   the run asks for, and either may be an `env:` one. For a login you removed and added again as `work`, give

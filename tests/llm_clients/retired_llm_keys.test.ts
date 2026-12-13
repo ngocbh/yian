@@ -20,6 +20,7 @@ import { decodeRecord, encodeRecord } from "../../src/runtime/log.ts";
 import { assembled, assembleText, loadError, loadErrorAsync, runCase } from "../helpers/declarations.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { savedView } from "../helpers/views.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-retired-llm-keys-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -141,7 +142,7 @@ test.each(Object.keys(RETIRED))("a retired key in a host layer fails the cascade
   const flow = (await loadFlow(FLOW)).compiled;
   let caught: unknown;
   try {
-    resolveRunLlm(flow, { [key]: RETIRED[key]![0] }, { defaults: { provider: "vllm", model: "served-model" } });
+    resolveRunLlm(flow, { [key]: RETIRED[key]![0] }, { view: savedView({ vllm: "served-model" }) });
   } catch (error) {
     caught = error;
   }

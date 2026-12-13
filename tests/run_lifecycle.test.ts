@@ -43,7 +43,6 @@ import {
   RunSucceeded,
 } from "../src/events.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
-import { legacyConnectionConfig, legacyConnectionMap } from "../src/llm_clients/connection.ts";
 import type { ModelAccess } from "../src/llm_clients/factory.ts";
 import type { Node } from "../src/nodes/base.ts";
 import { CodeNode } from "../src/nodes/code/node.ts";
@@ -105,7 +104,7 @@ afterEach(() => {
 /** An environment that fails any read of the current model defaults or the credential store. */
 function noDefaultsEnv(): Env {
   return (name) => {
-    if (name === "YIAN_DEFAULT_PROVIDER" || name === "YIAN_AUTH_FILE") {
+    if (/^YIAN_(DEFAULT_|AUTH_FILE)/.test(name)) {
       throw new Error("recovery consulted an ambient LLM default");
     }
     return undefined;
@@ -447,12 +446,11 @@ function scripted(built: Record<string, unknown>[], reply = "recorded reply"): M
   };
 }
 
-/** Leave the one-agent flow's `answer` in flight with a recorded pre-connection map. */
+/** Leave the one-agent flow's `answer` in flight, before it recorded its config. */
 async function agentResumePrefix(path: string): Promise<Record<string, Record<string, unknown>>> {
   const loaded = await load(AGENT_FLOW);
-  const effective = resolveRunLlm(copyGraph(loaded.compiled), {}, {
-    defaults: { provider: "openai", model: "recorded-model" },
-  }).effective;
+  const host = { provider: "openai", model: "recorded-model" };
+  const { effective } = resolveRunLlm(copyGraph(loaded.compiled), host, { view: null });
   writeNonterminalPrefix(path, loaded, { topic: "Ada" }, { started: ["answer"], numWorkers: 0, effective });
   return effective;
 }
@@ -676,7 +674,7 @@ test("nonterminal resume restores recorded llm without reading defaults", async 
   expect(result.status).toBe("succeeded");
   expect(result.input).toEqual({ topic: "Ada" });
   expect(result.output).toBe("recorded reply");
-  expect(built).toEqual([legacyConnectionConfig(effective["answer"]!)]);
+  expect(built).toEqual([{ ...effective["answer"]!, _connection: null }]);
   expectResumedSegment(result.events);
 });
 
@@ -774,8 +772,7 @@ test("resume hook sees recorded configs before run resumed", async () => {
   });
 
   expect(result.status).toBe("succeeded");
-  expect(seen).toEqual([legacyConnectionMap(effective)]);
-  expect((seen[0]!["answer"]!["_connection"] as Record<string, unknown>)["source"]).toBe("legacy_environment");
+  expect(seen).toEqual([effective]);
   expect(resumedAtHook).toEqual([false]);
   expect(built.map((config) => config["model"])).toEqual(["recorded-model"]);
 });

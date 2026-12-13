@@ -11,7 +11,6 @@ import { afterAll, expect, test } from "bun:test";
 
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
-import { resolveModelConfig } from "../../src/llm_clients/connection.ts";
 import { runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { serving, textReply } from "../helpers/run_state_fixtures.ts";
@@ -25,7 +24,7 @@ test("run flow applies cli llm config", async () => {
   const text = "id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n";
   const loaded = await loadFlow(text, { env });
   await runFlow(loaded, {}, { env, models, llmConfig: { provider: "openai", model: "gpt-5.5" } });
-  expect(models.configs).toEqual([resolveModelConfig({ provider: "openai", model: "gpt-5.5" }, { env })]);
+  expect(models.configs).toEqual([{ provider: "openai", model: "gpt-5.5", _connection: null }]);
 });
 
 test("a flow's api reaches its agents and is kept in their effective config", async () => {

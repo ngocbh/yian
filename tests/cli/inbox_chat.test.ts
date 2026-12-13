@@ -26,6 +26,7 @@ import {
 import { ChatView } from "../../src/cli/chat_view.ts";
 import { main } from "../../src/cli/index.ts";
 import { type CliIo, holdForRefresh, HostStop, UsageError, type Writer } from "../../src/cli/utils.ts";
+import { ModelCallStarted, type RunEvent } from "../../src/events.ts";
 import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, type Request as ModelRequest, TextPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
@@ -622,12 +623,12 @@ output: \${add.output.path}
     TIMEOUT,
   );
 
-  test.each<[string, (auth: string) => void, string]>([
-    ["a connection gone", (auth) => rmSync(auth), "The saved anthropic connection this run uses is gone; restore it to resume this run"],
-    ["a store that can't be read", (auth) => writeFileSync(auth, "not json"), "is malformed"],
+  test.each<[string, (auth: string) => void, string, "stopped" | "crashed"]>([
+    ["a connection gone", (auth) => rmSync(auth), "API key for provider 'anthropic' is not set", "stopped"],
+    ["a store that can't be read", (auth) => writeFileSync(auth, "not json"), "is malformed", "crashed"],
   ])(
     "%s mid-chat ends the chat, not its run, and says how to go on",
-    async (_, spoil, says) => {
+    async (_, spoil, says, status) => {
       const reply = `      reply:
         kind: agent
         depends_on: [heard]
@@ -647,7 +648,7 @@ output: \${add.output.path}
       expect(stderr()).toMatch(/^chat failed: /m);
       expect(stderr()).toContain(says);
       expect(stderr()).toContain(`chat stopped; the run is in ${log}\ncontinue with: yian run --resume ${log}\n`);
-      expect(inspectRun(log).status).toBe("crashed");
+      expect(inspectRun(log).status).toBe(status);
     },
     TIMEOUT,
   );
@@ -1312,6 +1313,7 @@ describe("runOrChat", () => {
 
     /** A chat whose replies are an agent's, granted `tools`. */
     const agentChat = (tools: string) =>
+      "llm_config: {provider: xai, model: grok-4.3}\n" +
       turnFlow(`      reply:
         kind: agent
         input:
@@ -1890,7 +1892,7 @@ const SEVEN =
 test(
   "examples/chat.yaml replies to each line through the provider",
   async () => {
-    const env = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+    const env = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
     const { io, stdin, stdout, stderr } = chatIo({ env });
     stdin.write("hi\nhow are you?\n/exit\n");
     let calls = 0;
@@ -1912,6 +1914,9 @@ test(
   TIMEOUT,
 );
 
+/** An expiry (epoch seconds) far from now. */
+const LATER = 4_102_444_800;
+
 /** A reply to the first message. */
 const ASKING = `id: asking
 name: asking
@@ -1927,14 +1932,20 @@ test.each(["a chat", "its resume"])(
   "a stop ends %s whose key check waits on another process's refresh",
   async (which) => {
     const auth = join(tmp, "own", "auth.json");
-    const id = await seedLogin(auth, { provider: "openai", tokens: EXPIRED, model: "gpt-5.5" });
+    const resumed = which === "its resume";
+    const tokens = resumed ? { ...EXPIRED, expiresAt: LATER } : EXPIRED;
+    const id = await seedLogin(auth, { provider: "openai", tokens, model: "gpt-5.5" });
     const { io, stderr } = chatIo({ env: { HOME: join(tmp, "home"), YIAN_AUTH_FILE: auth } });
     const log = join(tmp, "run.jsonl");
-    const resumed = which === "its resume";
-    // It waits for its first message, so it has read no token yet.
+    // Cut as its agent's first call goes out; its token expires before the resume.
     if (resumed) {
       expect((await runFlow(await loadFlow(ASKING), {}, { log, env: io.env })).status).toBe("waiting");
       await send(log, "m", "hi");
+      const cut = (event: RunEvent) => {
+        if (event instanceof ModelCallStarted) throw new Error("cut");
+      };
+      await expect(advance({ log, env: io.env, onEvent: cut })).rejects.toThrow("cut");
+      writeFileSync(auth, readFileSync(auth, "utf8").replace(String(LATER), "1"));
     }
     const before = resumed ? readFileSync(log, "utf8") : null;
     // As another process holds it while its refresh request is out.
@@ -2056,7 +2067,7 @@ function gatedStream() {
   return { started, counter, restore: () => (globalThis.fetch = original) };
 }
 
-const XAI = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+const XAI = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
 
 /**
  * Mock `fetch` with a chat-completions stream that sends all of "Once upon a time", resolves
@@ -3187,7 +3198,7 @@ test(
   "the summary a fold writes is never printed",
   async () => {
     const path = writeSmallBudgetChat(tmp);
-    const env = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+    const env = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
     const { io, stdin, stdout, stderr } = chatIo({ env });
     // Five turns of 51 characters (a 50-character line and the reply "7") pass 200 and keep 4,
     // so the closing turn folds once.
@@ -4026,6 +4037,7 @@ describe("a chat that closes while a token is refreshed", () => {
   /** Once a line comes, an agent answers it while the flow asks the user a question. */
   const ASK_BESIDE_REPLY = `id: beside
 name: beside
+llm_config: {provider: xai, model: grok-4.3}
 input:
   messages: !Inbox(str)
 nodes:

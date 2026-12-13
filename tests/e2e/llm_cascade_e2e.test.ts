@@ -1,8 +1,7 @@
 /**
  * A 2-level flow run through `runFlow` with a host `llmConfig` layer. The config each agent builds
  * its model from reflects the whole authored ladder (node, flow, parent, host), and an
- * `inherit: false` agent skips those authored outer layers while keeping the process provider and
- * model defaults.
+ * `inherit: false` agent skips the outer layers.
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -13,22 +12,12 @@ import { afterAll, expect, test } from "bun:test";
 
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
-import { resolveModelConfig } from "../../src/llm_clients/connection.ts";
 import { runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { serving, textReply } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-cascade-e2e-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
-
-// With no saved anthropic login, the agent reads ANTHROPIC_API_KEY.
-const ENVIRONMENT = {
-  method: "api_key",
-  source: "environment",
-  credential_id: null,
-  endpoint: null,
-  store_path: null,
-};
 
 // The top flow sets the provider and an anthropic temperature, and calls `sub`. Inside `sub`,
 // `inner` overrides only `model` (so it fills the provider and its anthropic block from the flow
@@ -71,8 +60,8 @@ test("cascade end to end with cli layer", async () => {
     model: "claude-opus-4-8",
     provider: "anthropic",
     anthropic: { temperature: 0.2, output_config: { effort: "low" } },
-    _connection: ENVIRONMENT,
+    _connection: null,
   });
   // solo: inherit: false, its own complete selection, no authored flow or host layers.
-  expect(byModel["gpt-5.5"]).toEqual(resolveModelConfig({ provider: "openai", model: "gpt-5.5" }, { env }));
+  expect(byModel["gpt-5.5"]).toEqual({ provider: "openai", model: "gpt-5.5", _connection: null });
 });

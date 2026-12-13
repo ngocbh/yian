@@ -11,6 +11,7 @@ import { PassThrough } from "node:stream";
 
 import { main } from "../../src/cli/index.ts";
 import type { CliIo } from "../../src/cli/utils.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { outputTag } from "../helpers/output_tags.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 
@@ -175,25 +176,20 @@ test("the key check covers a call time agent with a known provider", async () =>
   expect(calls).toEqual([]);
 });
 
-test("the key check sends a known azure agent to its literal base url", async () => {
-  await seedLogin(env, {
-    provider: "azure",
-    key: "az",
-    model: "dep",
-    endpoint: "https://r.openai.azure.com/",
-    makeDefault: false,
-  });
-  // The saved key belongs to its own resource; this agent calls another one.
-  const text = callTimeFlow("{model: '${pick.output}'}").replace(
-    "llm_config: {provider: anthropic}",
-    "llm_config: {provider: azure, base_url: 'https://other.openai.azure.com/'}",
-  );
+test("the key check covers the connection a call time agent names", async () => {
+  const text = callTimeFlow("{model: '${pick.output}'}").replace("{provider: anthropic}", "{connection: work}");
   const { flow, log } = flowFile(text);
-  const result = await invoke([flow, "--log", log]);
-  expect(result.code, result.output).toBe(1);
-  expect(compact(result.output)).toContain("AZURE_OPENAI_API_KEY");
+  const missing = await invoke([flow, "--log", log]);
+  expect(missing.code, missing.output).toBe(1);
+  expect(compact(missing.output)).toContain(compact("there is no connection 'work' to use"));
   expect(existsSync(log)).toBe(false);
   expect(calls).toEqual([]);
+
+  const store = new ConnectionStore(null, { env });
+  await store.add("work", { provider: "vllm", credentials: null, model: "served-model" });
+  const found = await invoke([flow, "--log", log]);
+  expect(found.code, found.output).toBe(0);
+  expect(calls).toHaveLength(1);
 });
 
 describe("a provider a value may still set is not checked up front", () => {

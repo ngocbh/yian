@@ -486,31 +486,6 @@ nodes:
 output: \${hello.output}
 `;
 
-test("a waiting run whose host passed its key takes deliveries, and refuses every advance unchanged", async () => {
-  const log = freshLog();
-  const llmConfig = { provider: "openai", model: "gpt-test" };
-  const model = new ScriptedModel([]);
-  const flow = await loadFlow(NOTES_AGENT, { sourceLabel: "notes.yaml" });
-  expect((await runFlow(flow, {}, { log, env: NO_ENV, llmConfig, models: serving(model) })).status).toBe("waiting");
-  // As such a run was recorded: the agent marked, with no connection.
-  const recorded = readFileSync(log, "utf8");
-  const marked = recorded.replace(/"_connection":\{[^}]*\}/, '"_host_key":true');
-  expect(marked).not.toBe(recorded);
-  writeFileSync(log, marked);
-
-  await send(log, "notes", "buy milk", { env: NO_ENV });
-  await close(log, "notes", { env: NO_ENV });
-  const before = readFileSync(log);
-  const error = await rejected(advance({ log, env: NO_ENV, models: serving(model) }));
-  expect(error).toBeInstanceOf(RangeError);
-  expect((error as Error).message).toBe(
-    "Agent 'hello': this run used a provider key its host passed (llm_config.api_key), which yian no longer " +
-      "takes; start a new run",
-  );
-  expect(readFileSync(log).equals(before)).toBe(true);
-  expect(model.requests).toEqual([]);
-});
-
 test("a resume refuses a tool whose background changed", async () => {
   const flow = await loadFlow(chatLoop());
   const log = freshChatLog();

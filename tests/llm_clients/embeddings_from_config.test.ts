@@ -62,7 +62,7 @@ beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "yian-embeddings-"));
   vars = new Map([
     ["YIAN_AUTH_FILE", join(home, "auth.json")],
-    ["YIAN_DEFAULT_PROVIDER", "openai"],
+    ["YIAN_DEFAULT_CONNECTION", "openai"],
     ["YIAN_DEFAULT_MODEL", "gpt-5.5"],
   ]);
 });
@@ -227,7 +227,7 @@ test("a key or a connection setting is refused by name however it is given, send
       for (const call of [embedderFromConfig(config, { env, send }), defaultEmbed(env, { send })(["a"], config)]) {
         const error = await rejected(call);
         expect(error).toBeInstanceOf(RangeError);
-        expect(error.message).toStartWith(`llm_config.${field} is `);
+        expect(error.message).toStartWith(field === "base_url" ? "`base_url` was removed: " : `llm_config.${field} is `);
         expect(error.message).not.toContain(secret);
       }
     }

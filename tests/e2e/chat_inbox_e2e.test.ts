@@ -285,7 +285,7 @@ test("a crash with the owner's call open closes it: the reply reads its outcome 
   expect((await advance({ ...options, log, models: serving(after) })).status).toBe("waiting");
   const resumed = records(log).find(({ record }) => record instanceof RunResumedRecord)!.record as RunResumedRecord;
   expect(resumed.closedCalls).toHaveLength(1);
-  expect(resumed.closedCalls[0]).toEndWith("/chat#1/answered/reply/1/0");
+  expect(resumed.closedCalls[0]).toEndWith("/chat#1/answered/reply/2/0");
   const refused = await complete(log, resumed.closedCalls[0]!, { output: "yes" }, env).catch((error: unknown) => error);
   expect(refused).toBeInstanceOf(DeliveryRefused);
   // The closed call's reply has settled since, so the call is gone.

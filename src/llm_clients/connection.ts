@@ -1,33 +1,25 @@
 /**
- * Record nonsecret connection identities and the selection they come from.
+ * The connections model calls use: their nonsecret identity, what a start binds, and what a call sends.
  *
  * There is no built-in provider or model: defaults come only from the environment and the saved
- * logins, read once into a `ConnectionSnapshot`. Auth storage owns credentials and refresh. Binding
- * records on every keyed agent which connection it uses (the saved login or the provider's key
- * environment variable; OpenAI also a subscription, or a missing key), and
- * `recordSelection` records the selection an agent whose config resolves only when it runs binds
- * from. `connectionCredentials` resolves the credentials a model call sends and the endpoint they
- * belong to, `callCredentials` lists them, and `scrubCallCredentials` scrubs them from the call's errors. Recorded metadata is
- * internal, never a YAML option, and never contains a token, API key or header value; its keys
- * are snake_case because it goes into run logs, which spell keys that way.
- *
- * Named connections: `envConnections` reads the environment's `env:` connections,
- * `connectionView` joins them with a `ConnectionStore`'s as of now, and `resolveRequested`
- * resolves the connection name and model an agent start requests against a view.
+ * connections. `envConnections` reads the environment's `env:` connections, `connectionView` joins
+ * them with a `ConnectionStore`'s as of now, and `resolveRequested` resolves the connection name and
+ * model an agent start requests against a view. `bindConnection` binds it, and gives the identity a run
+ * records (`Connection`). Auth storage owns credentials and refresh: `connectionCredentials` resolves
+ * the credentials a call on a bound connection sends and the endpoint they belong to,
+ * `callCredentials` lists them, and `scrubCallCredentials` scrubs them from the call's errors. A
+ * recorded identity is internal, never a YAML option, and never contains a token, API key or header
+ * value; its keys are snake_case because it goes into run logs, which spell keys that way.
  *
  * The `YIAN_*` limits, such as `YIAN_MAX_BASE_URL_CHARS`, come through `defaults.ts`'s `current()`;
  * everything else is read only through the `env` parameter (default `processEnv`), one variable
- * at a time: `YIAN_DEFAULT_PROVIDER`, `YIAN_DEFAULT_MODEL`, `OPENAI_BASE_URL` and `OPENAI_API_KEY`
- * for the snapshot; `YIAN_DEFAULT_EMBEDDING` for `defaultEmbedding`; for `callCredentials`, each
- * provider's key variables (`apiKeyEnvNames`, so `GEMINI_API_KEY` after Google's),
- * `AZURE_OPENAI_AD_TOKEN` for Azure and `OLLAMA_BASE_URL` for Ollama; through `ConnectionStore`,
- * `YIAN_AUTH_FILE`, `XDG_CONFIG_HOME` and `HOME` for the store path; for the environment's
- * connections, named or sent by a call, the variables of `ENV_CONNECTION_VARIABLES` and
- * `PROVIDER_BASE_URL_ENV`; and `YIAN_DEFAULT_CONNECTION`. An empty value counts as unset.
+ * at a time: for the environment's connections, the variables of `ENV_CONNECTION_VARIABLES` and
+ * `PROVIDER_BASE_URL_ENV`; `YIAN_DEFAULT_CONNECTION` and `YIAN_DEFAULT_MODEL` for a view's defaults;
+ * `YIAN_DEFAULT_EMBEDDING` for `defaultEmbedding`; and, through `ConnectionStore`, `YIAN_AUTH_FILE`,
+ * `XDG_CONFIG_HOME` and `HOME` for the store path. An empty value counts as unset.
  */
 
 import { createHash } from "node:crypto";
-import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { type Env, processEnv } from "../defaults.ts";
@@ -40,6 +32,7 @@ import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isList, isRecord, valueRepr } from "../typesys/values.ts";
 import {
   apiKeyEnvNames,
+  AZURE_AD_TOKEN_ENV,
   ENV_CONNECTION_VARIABLES,
   type EnvConnectionVariable,
   OPTIONAL_API_KEY_PROVIDERS,
@@ -87,65 +80,25 @@ import {
 import { blockSchema, checkBlock, type Issue } from "./provider_blocks.ts";
 import { redactKeys } from "./redact.ts";
 
-const FIELDS: ReadonlySet<string> = new Set(["method", "source", "credential_id", "endpoint", "store_path"]);
-// Optional fields of a saved API-key login's connection: the connection settings saved with it,
-// header names only. Records made before them carry none.
-const SETTINGS_FIELDS: ReadonlySet<string> = new Set(["organization", "project", "header_names"]);
-// Providers whose agents authenticate with a key and so carry a connection.
-const KEYED: ReadonlySet<string> = new Set(SUPPORTED_LLM_PROVIDERS.filter((name) => name !== "ollama"));
-const ENVIRONMENT_CONNECTION: Connection = {
-  method: "api_key",
-  source: "environment",
-  credential_id: null,
-  endpoint: null,
-  store_path: null,
-};
-// Token variables listed whenever set, though only a call given no key sends them.
-const ALWAYS_SENT_ENV: ReadonlyMap<string, readonly string[]> = new Map([["azure", ["AZURE_OPENAI_AD_TOKEN"]]]);
-const SELECTION_FIELDS: ReadonlySet<string> = new Set([
-  "defaults",
-  "provider_models",
-  "connections",
-  "api_endpoint",
-  "stray_model",
-  "host",
-]);
-// What a run recorded on each agent whose key its host passed, when hosts still passed keys: the
-// marker, the header names, and the key's endpoint, settings and connection.
-const HOST_KEY_MARKER = "_host_key";
-const HOST_KEY_FIELDS: ReadonlySet<string> = new Set([
-  HOST_KEY_MARKER,
-  "_header_names",
-  "base_url",
-  "organization",
-  "project",
-  "_connection",
-]);
-
 /**
- * The nonsecret identity of the connection an agent uses, as recorded on its config under
- * `_connection`.
- *
- * `organization`, `project` (OpenAI only) and the sorted `header_names` are the settings saved
- * with an API-key login, never a header value; older records carry none.
+ * The nonsecret identity of a connection a run bound, as its records hold it (`_connection` on a
+ * config). `name` is the one it had then; a run names it by the one it was requested by.
  */
 export interface Connection {
-  /** `none` is a saved connection without a credential, such as a local server's. */
-  method: "api_key" | "subscription" | "none";
-  source: "store" | "environment" | "missing" | "legacy_environment";
-  credential_id: string | null;
-  endpoint: string | null;
-  store_path: string | null;
-  organization?: string;
-  project?: string;
-  header_names?: string[];
+  readonly name: string;
+  readonly id: string;
+  readonly provider: string;
+  /** `none` is a connection without a credential, such as a local server's. */
+  readonly method: "api_key" | "subscription" | "ad_token" | "none";
+  readonly endpoint: string;
+  readonly organization: string | null;
+  readonly project: string | null;
+  /** The names, sorted, of the extra headers its key sends. */
+  readonly header_names: readonly string[];
 }
 
 /** One agent's `llm_config` as a mutable record of yian values. */
 export type AgentConfig = Record<string, unknown>;
-
-/** A selection's default provider and its model, either of which may be absent. */
-export type Defaults = { provider?: string; model?: string };
 
 /**
  * The saved connections a host gives its calls: a store, the path of one, or `false` for none, which
@@ -185,16 +138,15 @@ export function connectionsOption(
  * Say which agent has no model and the three ways to set one.
  *
  * `path` is the agent's static path, or `null` outside a flow; `provider` the selected provider,
- * if one is set. `strayModel` says `YIAN_DEFAULT_MODEL` is set without a default provider,
- * `defaultError` why the default connection can't give the provider, and `label`, the authored site
- * of a synthesized agent's `llm_config`, is named instead of the path.
+ * if one is set. `strayModel` says `YIAN_DEFAULT_MODEL` is set, with no connection to use it on, and
+ * `label`, the authored site of a synthesized agent's `llm_config`, is named instead of the path.
  */
 export function missingModelMessage(
   path: string | null,
   provider: unknown,
-  options: { strayModel?: boolean; defaultError?: string | null; label?: string | null } = {},
+  options: { strayModel?: boolean; label?: string | null } = {},
 ): string {
-  const { strayModel = false, defaultError = null, label = null } = options;
+  const { strayModel = false, label = null } = options;
   let agent: string | null;
   if (label !== null) {
     // Uppercase the first code point; `slice(0, 1)` would split a surrogate pair.
@@ -208,8 +160,6 @@ export function missingModelMessage(
   let subject: string;
   if (provider === null || provider === undefined) {
     subject = agent ? `${agent} has no provider or model` : "No model is set";
-    // A default was chosen, so its fix is the one to show.
-    if (defaultError !== null) return agent ? `${subject}; ${defaultError}` : defaultError;
   } else {
     const quoted = typeof provider === "string" ? reprText(provider) : valueRepr(provider);
     subject = agent ? `${agent} has no model for provider ${quoted}` : `No model is set for provider ${quoted}`;
@@ -218,194 +168,9 @@ export function missingModelMessage(
   let message = `${subject}; set llm_config.provider/model, pass --provider/--model, or run \`yian connection add ${login}\``;
   if (strayModel) {
     message +=
-      "; YIAN_DEFAULT_MODEL is set but names no provider; set YIAN_DEFAULT_PROVIDER or run `yian connection add <provider>`";
+      "; YIAN_DEFAULT_MODEL is set but names no provider; set YIAN_DEFAULT_CONNECTION or run `yian connection add <provider>`";
   }
   return message;
-}
-
-/**
- * One detached host selection shared across every static agent in a run. Instances are frozen and
- * hold copies of the values they are given.
- *
- * `defaults` holds the selected default provider and its model, either of which may be absent.
- * `connections` holds one connection per provider: its default saved one, else its key environment
- * variable (for OpenAI, the environment key or a missing one), else none (Ollama). A saved Azure
- * connection carries its resource endpoint. `strayModel` records a `YIAN_DEFAULT_MODEL` that names
- * no provider, and `defaultError` why the default connection can't be used, so an agent that needs a
- * default can say why there is none. A run's log doesn't hold `defaultError`.
- */
-export class ConnectionSnapshot {
-  readonly defaults: Readonly<Defaults>;
-  readonly providerModels: Readonly<Record<string, string>>;
-  readonly connections: Readonly<Record<string, Readonly<Connection>>>;
-  readonly apiEndpoint: string;
-  readonly strayModel: boolean;
-  readonly defaultError: string | null;
-
-  constructor(fields: {
-    defaults: Readonly<Defaults>;
-    providerModels: Readonly<Record<string, string>>;
-    connections: Readonly<Record<string, Connection>>;
-    apiEndpoint?: string;
-    strayModel?: boolean;
-    defaultError?: string | null;
-  }) {
-    this.defaults = Object.freeze(structuredClone(fields.defaults));
-    this.providerModels = Object.freeze(structuredClone(fields.providerModels));
-    const connections = structuredClone(fields.connections) as Record<string, Connection>;
-    for (const connection of Object.values(connections)) Object.freeze(connection);
-    this.connections = Object.freeze(connections);
-    this.apiEndpoint = fields.apiEndpoint ?? OPENAI_API_ENDPOINT;
-    this.strayModel = fields.strayModel ?? false;
-    this.defaultError = fields.defaultError ?? null;
-    Object.freeze(this);
-  }
-
-  /**
-   * Return `effective` with each agent's selected connection identity attached; no input map
-   * changes.
-   *
-   * `effective` maps agent paths to configs of yian values with their `provider` set (converting
-   * host values is the host entry points' job). Every agent records its provider's connection from
-   * the snapshot; an `ollama` agent without a saved one records none.
-   */
-  bind(effective: Readonly<Record<string, Readonly<AgentConfig>>>): Record<string, AgentConfig> {
-    return Object.fromEntries(Object.entries(effective).map(([path, config]) => [path, this.bindOne(config)]));
-  }
-
-  /** Return one agent's `config` with its connection attached, as `bind` attaches it. */
-  bindOne(config: Readonly<AgentConfig>): AgentConfig {
-    const result = structuredClone(config) as AgentConfig;
-    attach(this, result);
-    return result;
-  }
-}
-
-/** Record the provider's snapshot connection on one mutable config. */
-function attach(snapshot: ConnectionSnapshot, config: AgentConfig): void {
-  const provider = config["provider"];
-  if (typeof provider !== "string" || !Object.hasOwn(snapshot.connections, provider)) return;
-  config["_connection"] = validateConnection(snapshot.connections[provider], provider);
-}
-
-/** The JSON record of a connection selection, as `recordSelection` writes it into a run log. */
-export interface SelectionRecord {
-  defaults: Defaults;
-  provider_models: Record<string, string>;
-  connections: Record<string, Connection>;
-  api_endpoint: string;
-  stray_model: boolean;
-  /**
-   * Always `null`. A run whose host passed its key, when hosts still passed keys, recorded the key's
-   * provider here, and where the key went.
-   */
-  host: Record<string, unknown> | null;
-}
-
-/**
- * Return the JSON record of a selection, limited to the given providers.
- *
- * Only the given providers' saved models and connections are recorded (`providers: null` records
- * every one); the defaults only when their provider is one of them; and the OpenAI endpoint only
- * when OpenAI is one of them (else the built-in one). The record never holds a key or header value.
- */
-export function recordSelection(
-  snapshot: ConnectionSnapshot,
-  options: { providers: Iterable<string> | null },
-): SelectionRecord {
-  const allowed = options.providers === null ? null : new Set(options.providers);
-  const reachable = (provider: unknown): boolean =>
-    typeof provider === "string" && (allowed === null || allowed.has(provider));
-  return {
-    defaults: reachable(snapshot.defaults.provider) ? structuredClone(snapshot.defaults) : {},
-    provider_models: Object.fromEntries(Object.entries(snapshot.providerModels).filter(([name]) => reachable(name))),
-    connections: Object.fromEntries(
-      Object.entries(snapshot.connections)
-        .filter(([name]) => reachable(name))
-        .map(([name, connection]) => [name, structuredClone(connection)]),
-    ),
-    // The endpoint configures only OpenAI; another run's records keep the built-in one.
-    api_endpoint: reachable("openai") ? snapshot.apiEndpoint : OPENAI_API_ENDPOINT,
-    stray_model: snapshot.strayModel,
-    host: null,
-  };
-}
-
-/**
- * Validate a `recordSelection` record and return the snapshot it holds, with only the recorded
- * providers' saved models and connections, sharing no value with `record`.
- *
- * Throws `RangeError` if the record does not have the recorded shape, names an unsupported
- * provider, or holds an invalid connection or endpoint. Errors never echo values.
- */
-export function restoreSelection(record: unknown): ConnectionSnapshot {
-  try {
-    return restore(record);
-  } catch (error) {
-    if (error instanceof RangeError) {
-      throw new YianRangeError(`Invalid recorded connection selection: ${error.message}`);
-    }
-    throw error;
-  }
-}
-
-/** Validate and restore a selection record; `restoreSelection` prefixes errors. */
-function restore(record: unknown): ConnectionSnapshot {
-  if (!isRecord(record) || !hasExactKeys(record, SELECTION_FIELDS)) throw new YianRangeError("fields");
-  const defaults = record["defaults"];
-  if (
-    !isRecord(defaults) ||
-    !Object.keys(defaults).every((key) => key === "provider" || key === "model") ||
-    (Object.hasOwn(defaults, "model") && !Object.hasOwn(defaults, "provider"))
-  ) {
-    throw new YianRangeError("defaults");
-  }
-  for (const value of Object.values(defaults)) nonempty(value, "defaults");
-  if (Object.hasOwn(defaults, "provider")) supported(defaults["provider"], "defaults");
-  const models = record["provider_models"];
-  if (!isRecord(models)) throw new YianRangeError("provider_models");
-  for (const [name, model] of Object.entries(models)) {
-    supported(name, "provider_models");
-    nonempty(model, "provider_models");
-  }
-  const connections = record["connections"];
-  if (!isRecord(connections)) throw new YianRangeError("connections");
-  for (const [name, connection] of Object.entries(connections)) {
-    supported(name, "connections");
-    validateConnection(connection, name);
-  }
-  if (typeof record["stray_model"] !== "boolean") throw new YianRangeError("stray_model");
-  const apiEndpoint = nonempty(record["api_endpoint"], "api_endpoint");
-  checkOpenaiEndpoint(apiEndpoint);
-  // A record may name the host key its run used: such a run still replays, and is not resumed.
-  if (record["host"] !== null && !isRecord(record["host"])) throw new YianRangeError("host fields");
-  return new ConnectionSnapshot({
-    defaults: defaults as Defaults,
-    providerModels: models as Record<string, string>,
-    connections: connections as unknown as Record<string, Connection>,
-    apiEndpoint,
-    strayModel: record["stray_model"],
-  });
-}
-
-/** Whether `value`'s own keys are exactly `keys`. */
-function hasExactKeys(value: object, keys: ReadonlySet<string>): boolean {
-  const own = Object.keys(value);
-  return own.length === keys.size && own.every((key) => keys.has(key));
-}
-
-/** Return `value` if it is a non-empty string; otherwise throw `RangeError` naming `where`. */
-function nonempty(value: unknown, where: string): string {
-  if (typeof value !== "string" || !value) throw new YianRangeError(where);
-  return value;
-}
-
-/** Return `value` if it names a supported provider; otherwise throw `RangeError` naming `where`. */
-function supported(value: unknown, where: string): string {
-  if (!isProvider(value)) {
-    throw new YianRangeError(`${where} names an unsupported provider`);
-  }
-  return value;
 }
 
 /**
@@ -468,319 +233,102 @@ export function defaultEmbedding(options: { env?: Env; store?: ConnectionStore |
   }
 }
 
-/** Return the nonsecret SHA-256 identity recorded for an environment API key. */
-export function keyIdentity(key: string): string {
-  return createHash("sha256").update(key, "utf8").digest("hex");
+/**
+ * Return the nonsecret identity a run records of `connection`: where its calls go and what they send
+ * beside its secret, by header name only. Never its model, a secret or a path.
+ */
+export function connectionRecord(connection: NamedConnection): Connection {
+  const { name, id, provider, method, endpoint, organization, project, headerNames } = connection;
+  return { name, id, provider, method, endpoint, organization, project, header_names: [...headerNames] };
 }
 
 /**
- * Return the endpoint OpenAI API-key calls go to: a non-empty `OPENAI_BASE_URL`, else
- * `OPENAI_API_ENDPOINT`.
- *
- * @throws {RangeError} `OPENAI_BASE_URL` isn't an allowed endpoint (`validateEndpoint`); the
- *   message names the variable, never its value.
+ * Whether `connection` is still the one `bound` records, whatever it is named and however its endpoint
+ * is written now.
  */
-function openaiEndpoint(env: Env = processEnv): string {
-  const value = env("OPENAI_BASE_URL");
-  if (!value) return OPENAI_API_ENDPOINT;
+function isBound(connection: NamedConnection, bound: Connection): boolean {
+  const now = { ...connectionRecord(connection), name: bound.name, endpoint: calledEndpoint(connection) };
+  return isDeepStrictEqual(now, { ...bound, endpoint: calledEndpoint(bound) });
+}
+
+const CONNECTION_FIELDS = ["endpoint", "header_names", "id", "method", "name", "organization", "project", "provider"];
+const METHODS: ReadonlySet<unknown> = new Set(["api_key", "subscription", "ad_token", "none"]);
+// A saved connection's id, or an environment one's (`envConnectionId`).
+const CONNECTION_ID = /^(?:c|env)_[0-9a-f]{32}$/;
+
+/**
+ * Check the form of a recorded connection, as `connectionRecord` gives one, and return it. The same
+ * whatever this process's limits are, so a run log reads the same everywhere; `checkConnection` also
+ * checks what its texts say.
+ *
+ * Throws `RangeError` if it doesn't have exactly the recorded fields, or one has another type or an
+ * unknown name, id or method. Errors name the field, never its value.
+ */
+export function connectionForm(value: unknown): Connection {
+  if (!isRecord(value) || !isDeepStrictEqual(Object.keys(value).sort(compareCodeUnits), CONNECTION_FIELDS)) {
+    throw new YianRangeError("Invalid recorded connection fields");
+  }
+  const { name, id, provider, method, endpoint, organization, project, header_names: headerNames } = value;
+  const text = (each: unknown) => typeof each === "string" && each !== "";
+  const env = typeof name === "string" && name.startsWith("env:");
+  const valid: Record<string, boolean> = {
+    name: isRequestedName(name),
+    id: typeof id === "string" && CONNECTION_ID.test(id) && id.startsWith("env_") === env,
+    provider: text(provider),
+    method: METHODS.has(method),
+    endpoint: text(endpoint),
+    organization: organization === null || text(organization),
+    project: project === null || text(project),
+    header_names: isList(headerNames) && headerNames.every(text),
+  };
+  for (const [field, ok] of Object.entries(valid)) {
+    if (!ok) throw new YianRangeError(`Invalid recorded connection ${field}`);
+  }
+  return value as unknown as Connection;
+}
+
+/** Whether `name` is one a run can request (`checkRequestedName`). */
+function isRequestedName(name: unknown): name is string {
   try {
-    return validateEndpoint(value);
+    checkRequestedName(name);
+    return true;
   } catch (error) {
-    if (error instanceof RangeError) throw new YianRangeError(`Invalid OPENAI_BASE_URL: ${error.message}`);
+    if (error instanceof RangeError) return false;
     throw error;
   }
 }
 
 /**
- * Read the saved connections and the environment once, without resolving credentials, and return
- * the snapshot.
+ * Check a recorded connection's form (`connectionForm`), and that its calls may go where it says: its
+ * provider is supported, its endpoint can carry its secret, and each id or header name can be sent.
+ * Return a copy of it.
  *
- * Each provider uses its default saved connection, which also supplies its model, else its key
- * environment variable. The default provider is `YIAN_DEFAULT_PROVIDER`, else that of the overall
- * default connection (`defaultProvider`), else none; `YIAN_DEFAULT_MODEL` overrides its model. An
- * overall default that can't be used is the snapshot's `defaultError`: only an agent that sets no
- * provider needs it. `store` defaults to the store `env` names; `false` is none.
- *
- * Throws `RangeError` if `YIAN_DEFAULT_PROVIDER` names an unsupported provider, or a provider's
- * default connection is missing, another provider's or one this yian can't use, since a run must not
- * fall back to another account. Throws `AuthError` if the store cannot be read.
+ * Throws `RangeError` as `connectionForm` does, or if one is invalid.
  */
-export function connectionSnapshot(options: { env?: Env; store?: ConnectionStore | false } = {}): ConnectionSnapshot {
-  const { env = processEnv } = options;
-  const store = options.store ?? new ConnectionStore(null, { env });
-  const view = connectionView(store, env);
-  const envProvider = env("YIAN_DEFAULT_PROVIDER") || null;
-  const apiEndpoint = openaiEndpoint(env);
-  let provider = envProvider?.toLowerCase() ?? null;
-  if (envProvider !== null && !isProvider(provider)) {
-    throw new YianRangeError(
-      `YIAN_DEFAULT_PROVIDER=${reprText(envProvider)} is not a supported provider; ` +
-        `set it to one of: ${SUPPORTED_LLM_PROVIDERS.join(", ")}`,
-    );
-  }
-  let defaultError: string | null = null;
-  if (envProvider === null) {
+function checkConnection(value: unknown): Connection {
+  const connection = connectionForm(value);
+  const { provider, method, endpoint, organization, project, header_names: headerNames } = connection;
+  const check = (field: string, valid: () => unknown) => {
     try {
-      provider = defaultProvider(view, env);
+      if (valid() !== false) return;
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      defaultError = error.message;
     }
-  }
-  const models: Record<string, string> = {};
-  const connections: Record<string, Connection> = {};
-  for (const each of SUPPORTED_LLM_PROVIDERS) {
-    const name = view.providerDefault(each);
-    if (name !== null && !name.startsWith("env:")) {
-      const { connection } = resolveRequested(view, { provider: each })!;
-      if (!(connection instanceof SavedConnection) || connection.provider !== each) {
-        throw new YianRangeError(
-          `The saved ${each} connection '${name}' can't be used; run \`yian connection add ${name} --provider ${each}\` again`,
-        );
-      }
-      models[each] = connection.model;
-      // Only a store has saved connections.
-      connections[each] = connectionRecord(connection, (store as ConnectionStore).path);
-    } else if (each === "openai") {
-      const key = env("OPENAI_API_KEY");
-      connections[each] = {
-        method: "api_key",
-        source: key ? "environment" : "missing",
-        credential_id: key ? keyIdentity(key) : null,
-        endpoint: apiEndpoint,
-        store_path: null,
-      };
-    } else if (KEYED.has(each)) {
-      connections[each] = structuredClone(ENVIRONMENT_CONNECTION);
-    }
-  }
-  let strayModel = false;
-  const { defaultModel } = view;
-  if (defaultModel !== null) {
-    if (provider === null) strayModel = true;
-    else models[provider] = defaultModel;
-  }
-  const defaults: Defaults = {};
-  if (provider !== null) {
-    defaults.provider = provider;
-    if (Object.hasOwn(models, provider)) defaults.model = models[provider]!;
-  }
-  const validated = Object.fromEntries(
-    Object.entries(connections).map(([name, value]) => [name, validateConnection(value, name)]),
-  );
-  return new ConnectionSnapshot({
-    defaults,
-    providerModels: models,
-    connections: validated,
-    apiEndpoint,
-    strayModel,
-    defaultError,
-  });
-}
-
-/**
- * Return the provider of `view`'s overall default connection, read from `env` or the store; `null`
- * when there is none. Throws `RangeError`, saying what to change, if it is missing, this yian can't
- * use it, or it isn't its provider's default, since a run records one connection per provider.
- */
-function defaultProvider(view: ConnectionView, env: Env): string | null {
-  const name = view.overallDefault();
-  if (name === null) return null;
-  // `yian connection default` changes the store's, which the variable outranks.
-  const variable = Boolean(env("YIAN_DEFAULT_CONNECTION"));
-  const named = variable ? `YIAN_DEFAULT_CONNECTION='${name}'` : `The default connection '${name}'`;
-  let connection: NamedConnection | null;
-  try {
-    connection = view.byName(name);
-  } catch (error) {
-    // Only the variable can name an environment connection.
-    if (error instanceof RangeError) throw new YianRangeError(`Invalid YIAN_DEFAULT_CONNECTION: ${error.message}`);
-    throw error;
-  }
-  if (connection === null) {
-    const fix = variable
-      ? "set it to a connection `yian connection list` lists, or unset it"
-      : "choose another with `yian connection default <name>`";
-    throw new YianRangeError(`${named} is missing, or this yian can't use it; ${fix}`);
-  }
-  const { provider } = connection;
-  const own = view.providerDefault(provider);
-  if (own !== name) {
-    const fix = variable
-      ? "set it to a provider's default, or unset it"
-      : "make one connection both with `yian connection default <name>`";
-    throw new YianRangeError(
-      `${named} isn't the default of its provider ${provider}${own === null ? "" : `, '${own}'`}; ${fix}`,
-    );
-  }
-  return provider;
-}
-
-/**
- * Return what a run records of `connection`, saved in the store at `storePath`: its method, id and
- * settings, and an OpenAI or Azure one's endpoint. Another provider's endpoint is read with the
- * credential at the call. Never a secret or a header value. The path is for information: a call
- * reads the store its host gives it, whatever path the record names.
- */
-export function connectionRecord(connection: SavedConnection, storePath: string): Connection {
-  const { id, provider, method, endpoint, organization, project, headerNames } = connection;
-  const record: Connection = {
-    method,
-    source: "store",
-    credential_id: id,
-    endpoint: provider === "openai" || provider === "azure" ? endpoint : null,
-    store_path: storePath,
+    throw new YianRangeError(`Invalid recorded connection ${field}`);
   };
-  if (organization !== null) record.organization = organization;
-  if (project !== null) record.project = project;
-  if (headerNames.length > 0) record.header_names = [...headerNames];
-  return record;
+  check("provider", () => isProvider(provider));
+  // Plain http may name any host only where no secret goes.
+  check("endpoint", () => validateEndpoint(endpoint, { plainHttp: method === "none" }));
+  for (const [field, set] of Object.entries({ organization, project })) {
+    if (set !== null) check(field, () => provider === "openai" && validateOrganization(set, field));
+  }
+  check("header_names", () => headerNames.every((each) => validateHeaderName(each, provider)));
+  return structuredClone(connection);
 }
 
-/**
- * Validate the exact nonsecret metadata schema before use or replay, and return a deep copy of
- * `value`.
- *
- * An OpenAI connection records its endpoint and may be a subscription, or a missing or legacy
- * environment key. Another keyed provider's connection is an API key, either a saved
- * login (`store`, pinned by credential id and store path, with the resource endpoint for `azure`)
- * or the provider's key environment variable (`environment`, unpinned). A `store` connection of a
- * provider that runs without a key (Ollama, vLLM) may also have no credential (`none`). A saved
- * API-key login may also record the settings saved with it: `organization` and `project`
- * (`openai` only) and the sorted `header_names`. `provider`, the provider of the config that
- * carries it, defaults to `"openai"`.
- *
- * Throws `RangeError` if the metadata does not fit the schema for `provider`, or `provider` takes
- * no connection. Errors never echo values.
- */
-export function validateConnection(value: unknown, provider: unknown = "openai"): Connection {
-  if (!isProvider(provider)) {
-    throw new YianRangeError("Internal connection metadata is not used for an unsupported provider");
-  }
-  if (
-    !isRecord(value) ||
-    ![...FIELDS].every((field) => Object.hasOwn(value, field)) ||
-    !Object.keys(value).every((key) => FIELDS.has(key) || SETTINGS_FIELDS.has(key))
-  ) {
-    throw new YianRangeError("Invalid internal connection metadata fields");
-  }
-  checkConnectionSettings(value, provider);
-  if (provider !== "openai") return validateKeyedConnection(value, provider);
-  const { method, source } = value;
-  if (
-    !["api_key", "subscription"].includes(method as string) ||
-    !["store", "environment", "missing", "legacy_environment"].includes(source as string)
-  ) {
-    throw new YianRangeError("Invalid internal connection method or source");
-  }
-  if (typeof value["endpoint"] !== "string") throw new YianRangeError("Invalid internal connection endpoint");
-  checkOpenaiEndpoint(value["endpoint"]);
-  const identity = value["credential_id"];
-  const path = value["store_path"];
-  if (source === "store") {
-    if (typeof identity !== "string" || !identity || typeof path !== "string" || !isAbsolute(path)) {
-      throw new YianRangeError("Invalid stored connection identity");
-    }
-  } else if (
-    path !== null ||
-    (source === "environment" && (typeof identity !== "string" || [...identity].length !== 64)) ||
-    (source !== "environment" && identity !== null)
-  ) {
-    throw new YianRangeError("Invalid environment connection identity");
-  }
-  if (method === "subscription" && (source !== "store" || value["endpoint"] !== SUBSCRIPTION_ENDPOINT)) {
-    throw new YianRangeError("Invalid subscription connection routing");
-  }
-  return structuredClone(value) as unknown as Connection;
-}
-
-/** Check a recorded OpenAI endpoint; throw a `RangeError` that doesn't echo it. */
-function checkOpenaiEndpoint(endpoint: string): void {
-  rethrowRange(
-    () => validateEndpoint(endpoint),
-    "Connection endpoint must be an https URL (http only for localhost, 127.0.0.1 and ::1) " +
-      "without credentials, query, or fragment",
-  );
-}
-
-/**
- * Check the optional settings fields of a connection with the connection fields, for a keyed
- * `provider`.
- *
- * Throws `RangeError` if a settings field is on a connection other than a saved API-key login,
- * `organization` or `project` is on a provider other than `openai`, or a value is malformed.
- * Errors name only the field.
- */
-function checkConnectionSettings(value: Readonly<Record<string, unknown>>, provider: string): void {
-  if (!Object.keys(value).some((key) => SETTINGS_FIELDS.has(key))) return;
-  if (value["source"] !== "store" || value["method"] !== "api_key") {
-    throw new YianRangeError("Internal connection settings are only for a saved API-key login");
-  }
-  for (const field of ["organization", "project"]) {
-    if (!Object.hasOwn(value, field)) continue;
-    if (provider !== "openai") throw new YianRangeError(`Internal connection ${field} is only for provider openai`);
-    rethrowRange(() => validateOrganization(value[field], field), `Invalid internal connection ${field}`);
-  }
-  if (Object.hasOwn(value, "header_names")) checkHeaderNames(value["header_names"], provider);
-}
-
-/** Run `check`, replacing a `RangeError` it throws with one saying `message`. */
-function rethrowRange(check: () => unknown, message: string): void {
-  try {
-    check();
-  } catch (error) {
-    if (error instanceof RangeError) throw new YianRangeError(message);
-    throw error;
-  }
-}
-
-/**
- * Validate a non-OpenAI provider's connection fields and return a deep copy of `value`.
- *
- * Throws `RangeError` if the method, source, identity, or endpoint is invalid.
- */
-function validateKeyedConnection(value: Readonly<Record<string, unknown>>, provider: string): Connection {
-  const { method, source } = value;
-  const keyed = method === "api_key" && KEYED.has(provider) && (source === "store" || source === "environment");
-  if (!keyed && !(method === "none" && source === "store" && KEYLESS_LOGINS.has(provider))) {
-    throw new YianRangeError("Invalid internal connection method or source");
-  }
-  const identity = value["credential_id"];
-  const path = value["store_path"];
-  const endpoint = value["endpoint"];
-  if (source === "environment") {
-    if (identity !== null || path !== null || endpoint !== null) {
-      throw new YianRangeError("Invalid environment connection identity");
-    }
-    return structuredClone(value) as unknown as Connection;
-  }
-  if (typeof identity !== "string" || !identity || typeof path !== "string" || !isAbsolute(path)) {
-    throw new YianRangeError("Invalid stored connection identity");
-  }
-  if (provider === "azure") {
-    rethrowRange(() => validateBaseUrl(endpoint), "Invalid stored Azure connection endpoint");
-  } else if (endpoint !== null) {
-    throw new YianRangeError("Invalid stored connection endpoint");
-  }
-  return structuredClone(value) as unknown as Connection;
-}
-
-/**
- * Check a recorded `header_names`, the sorted names of a saved login's headers, for `provider`.
- *
- * Throws `RangeError` if `value` is not a non-empty sorted list of distinct (ignoring case) header
- * names that `provider` may be sent; errors name only the field.
- */
-function checkHeaderNames(value: unknown, provider: string): void {
-  const invalid = new YianRangeError("Invalid internal connection header_names");
-  if (!isList(value) || value.length === 0) throw invalid;
-  // `for...of` visits a hole as `undefined`, so a sparse list fails too.
-  for (const name of value) if (typeof name !== "string") throw invalid;
-  const names = value as string[];
-  const sorted = [...names].sort(compareCodeUnits);
-  if (sorted.some((name, index) => name !== names[index])) throw invalid;
-  if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) throw invalid;
-  for (const name of names) rethrowRange(() => validateHeaderName(name, provider), invalid.message);
+/** Whether `a` and `b` record one connection: every field but its name is the same. */
+export function sameConnection(a: Connection, b: Connection): boolean {
+  return isDeepStrictEqual({ ...a, name: null }, { ...b, name: null });
 }
 
 /** Return `config`'s set fields as a new record. */
@@ -789,24 +337,34 @@ function setFields(config: LLMConfig): AgentConfig {
 }
 
 /**
- * Validate public fields separately from host-owned connection metadata, and return the validated
- * fields with the pinned connection, if any.
+ * Split a config into its validated public fields and the connection it is bound to (`_connection`),
+ * `null` for none.
  *
  * `config` holds yian values (ints as `bigint`, as YAML and run records give them); host configs go
  * through `fromHost` at the host entry points (`runFlow`, the factory). `config` is not mutated.
  *
- * Throws `RangeError` if a public field or the metadata is invalid.
+ * Throws `RangeError` if a public field or the connection is invalid, or the connection is another
+ * provider's.
  */
 export function splitModelConfig(config: Readonly<AgentConfig> | LLMConfig): [LLMConfig, Connection | null] {
-  const { _connection: metadata = null, ...raw } = config instanceof LLMConfig ? setFields(config) : config;
+  const { _connection: bound = null, ...raw } = config instanceof LLMConfig ? setFields(config) : config;
   const validated = new LLMConfig(raw);
-  if (metadata === null) return [validated, null];
-  return [validated, validateConnection(metadata, validated.provider)];
+  if (bound === null) return [validated, null];
+  const connection = checkConnection(bound);
+  if (validated.provider !== connection.provider) {
+    throw new YianRangeError(otherProvider(validated.connection ?? connection.name, connection.provider, validated.provider));
+  }
+  return [validated, connection];
+}
+
+/** Say that the connection requested as `name` reaches the provider `reached`, not the `wanted` one. */
+export function otherProvider(name: string, reached: string, wanted: string | null): string {
+  return `connection '${name}' is a connection of provider ${reached}, not ${wanted}`;
 }
 
 /**
  * Validate a resolved config as the factory does, without building a model, and return the
- * validated public fields with the pinned connection, if any.
+ * validated public fields with the connection it is bound to, if any.
  *
  * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
  * entry points (`runFlow`, the factory).
@@ -887,99 +445,180 @@ function blockErrorText(provider: string, issue: Issue): string {
 }
 
 /**
- * Resolve a fresh config, preserving any existing pinned connection, and return it as a new record.
+ * Return `config`, the merged layers of an agent start, bound to the connection it requests: with the
+ * requested name as `connection`, the identity it has now as `_connection`, and the provider and model
+ * the connection gives where `config` sets none (`resolveRequested`).
  *
- * `config` holds yian values (ints as `bigint`); host configs go through `fromHost` at the host
- * entry points. An unset provider or model comes from the snapshot's defaults and saved models. A
- * config with a model and a pinned connection returns without reading the snapshot. Any other gets
- * its provider's connection as `ConnectionSnapshot.bind` attaches it. The snapshot is `snapshot`, else one of `store` (default the store `env`
- * names) and `env`, read then.
+ * `table` holds what the run has bound so far, by requested name. A name it lacks binds what `view`
+ * gives it now. A name it holds binds that same connection, under any name it has by now, and only if
+ * nothing else of it changed. Synchronous, so no other start can bind between this check and the
+ * record its caller makes. A message says which agent has no model by `agent`, its static path and the
+ * authored site of a synthesized one's `llm_config`.
  *
- * With `recorded`, `config` is one a run bound: an Ollama one without a connection was bound to
- * `OLLAMA_BASE_URL`, so it stays so, whatever was saved since, and nothing is read.
+ * The caller compares `provider`, when `config` sets it, with the connection's, and checks the
+ * provider's block (`checkModelConfig`).
  *
- * Throws `RangeError` if no layer sets the provider or its model, or a saved login is invalid
- * (and as `splitModelConfig` does). Throws `AuthError` if the credential store cannot be read.
+ * Throws `ConnectionFault` if the connection is gone, can't be used, or is another one now;
+ * `RangeError` if `config` requests none and there is no default, or nothing gives a model.
+ */
+export function bindConnection(
+  view: ConnectionView,
+  table: ReadonlyMap<string, Connection>,
+  config: Readonly<AgentConfig>,
+  agent: { path: string | null; label: string | null } = { path: null, label: null },
+): AgentConfig {
+  const { connection: named = null, provider = null, model = null } = config as Partial<Record<string, string | null>>;
+  // A provider with no connection at all requests its key variable's, which then is missing.
+  const name = requestedName(view, { connection: named, provider }) ?? (provider === null ? null : firstVariable(provider));
+  if (name === null) {
+    const strayModel = view.defaultModel !== null;
+    throw new YianRangeError(missingModelMessage(agent.path, null, { strayModel, label: agent.label }));
+  }
+  const bound = table.get(name) ?? null;
+  const fault = (code: ConnectionFaultCode, currentId: string | null, message?: string) =>
+    new ConnectionFault({
+      code,
+      connection: name,
+      provider: bound?.provider ?? provider,
+      recordedId: bound?.id ?? null,
+      currentId,
+      message,
+    });
+  let connection = bound === null ? null : view.byId(bound.id);
+  if (connection === null) {
+    let now: NamedConnection | null = null;
+    // Its variables are set, but refused.
+    let refused: string | null = null;
+    try {
+      now = view.byName(name);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      refused = error.message;
+    }
+    if (now === null) {
+      const absent = bound === null ? absentConnection(name, { provider, isDefault: named === null }) : undefined;
+      throw fault("provider.connection_missing", null, refused ?? absent);
+    }
+    if (bound !== null) throw fault("provider.connection_changed", now.id);
+    connection = now;
+  } else if (bound !== null && !isBound(connection, bound)) {
+    throw fault("provider.connection_changed", connection.id);
+  }
+  const used = model ?? connection.model ?? view.defaultModel;
+  if (used === null) {
+    throw new YianRangeError(missingModelMessage(agent.path, provider ?? connection.provider, { label: agent.label }));
+  }
+  return {
+    ...(structuredClone(config) as AgentConfig),
+    provider: provider ?? connection.provider,
+    model: used,
+    connection: name,
+    // As first bound, so that every record of the name holds one endpoint text.
+    _connection: bound === null ? connectionRecord(connection) : { ...bound, name: connection.name },
+  };
+}
+
+/**
+ * Return `config`, a static agent's at run start, with the connection it requests of `view` now as its
+ * `_connection`, to check it as its start will (`checkModelConfig`); as it is when it requests none, or one
+ * that isn't there, which its start says.
+ *
+ * Throws `RangeError` if the connection is an environment one whose variables are refused.
+ */
+export function requestedNow(view: ConnectionView, config: Readonly<AgentConfig>): Readonly<AgentConfig> {
+  const found = resolveRequested(view, config as Partial<Record<string, string | null>>)?.connection ?? null;
+  return found === null ? config : { ...config, _connection: connectionRecord(found) };
+}
+
+/** Return the name of the environment connection of `provider`'s own key variable, or `null`. */
+function firstVariable(provider: string): string | null {
+  const [variable] = apiKeyEnvNames(provider);
+  return variable === undefined ? null : `env:${variable}`;
+}
+
+/**
+ * Return what to say of the environment connection `name` of a provider's key variable that isn't set;
+ * `null` for any other name.
+ */
+function unsetVariable(name: string): string | null {
+  const found = ENV_CONNECTION_VARIABLES.find(({ variable, method }) => name === `env:${variable}` && method === "api_key");
+  if (found === undefined) return null;
+  const { provider } = found;
+  const names = apiKeyEnvNames(provider);
+  if (provider === "azure") {
+    return (
+      `provider azure has no credential; run \`yian connection add NAME --provider azure\`, set ${names.join(" or ")}, or ` +
+      `set ${AZURE_AD_TOKEN_ENV} and name it as the connection env:${AZURE_AD_TOKEN_ENV}`
+    );
+  }
+  return (
+    `API key for provider '${provider}' is not set. Please set the ${names.join(" or ")} environment variable (e.g. ` +
+    `add ${names[0]}=your_key to your .env file), or run \`yian connection add NAME --provider ${provider}\`.`
+  );
+}
+
+/**
+ * Say that the connection requested as `name` isn't there, or this yian can't use it, and how to add
+ * it. `provider` is its provider, when known; `isDefault` says a default names it.
+ */
+export function absentConnection(name: string, options: { provider?: string | null; isDefault?: boolean } = {}): string {
+  const { provider = null, isDefault = false } = options;
+  const unset = unsetVariable(name);
+  if (unset !== null) return unset;
+  if (name.startsWith("env:")) return `there is no connection '${name}'; set ${name.slice("env:".length)}`;
+  const add = (added: string) => `yian connection add ${added}${provider === null ? "" : ` --provider ${provider}`}`;
+  if (isDefault) {
+    return (
+      `the default connection '${name}' is missing, or this yian can't use it; choose another with \`yian connection ` +
+      `default <name>\` or YIAN_DEFAULT_CONNECTION, or add one with \`${add("NAME")} --default\``
+    );
+  }
+  return `there is no connection '${name}' to use; add it with \`${add(name)}\`, or pick one \`yian connection list\` lists`;
+}
+
+/**
+ * Return `config` bound as a call outside any run uses it: the connection it is bound to already, or
+ * the one it requests of `store` (default the store `env` names; `false` is none) and `env` now
+ * (`bindConnection`). `config` holds yian values (ints as `bigint`); host configs go through
+ * `fromHost` at the host entry points.
+ *
+ * Throws as `splitModelConfig` and `bindConnection` do, `RangeError` if the connection is another
+ * provider's than `config`'s, and `AuthError` if the store can't be read.
  */
 export function resolveModelConfig(
   config: Readonly<AgentConfig> | LLMConfig,
-  options: { snapshot?: ConnectionSnapshot; env?: Env; store?: ConnectionStore | false; recorded?: boolean } = {},
+  options: { env?: Env; store?: ConnectionStore | false } = {},
 ): AgentConfig {
-  const [validated, metadata] = splitModelConfig(config);
+  const { env = processEnv } = options;
+  const [validated, bound] = splitModelConfig(config);
   const raw = setFields(validated);
-  if (metadata !== null && validated.model) {
-    raw["_connection"] = metadata;
-    return raw;
+  if (bound !== null) {
+    if (validated.model === null) throw new YianRangeError(missingModelMessage(null, bound.provider));
+    return { ...raw, _connection: bound };
   }
-  if (options.recorded && validated.provider && validated.model && !KEYED.has(validated.provider)) return raw;
-  const snapshot = options.snapshot ?? connectionSnapshot({ env: options.env, store: options.store });
-  const provider = validated.provider || snapshot.defaults.provider || null;
-  const saved = provider !== null && Object.hasOwn(snapshot.providerModels, provider) ? snapshot.providerModels[provider] : null;
-  const model = validated.model || saved || null;
-  if (provider === null || model === null) {
-    const { strayModel, defaultError } = snapshot;
-    throw new YianRangeError(missingModelMessage(null, provider, { strayModel, defaultError }));
-  }
-  raw["provider"] = provider;
-  raw["model"] = model;
-  if (metadata !== null) raw["_connection"] = metadata;
-  else attach(snapshot, raw);
-  return raw;
+  const view = defaultsView(options.store ?? new ConnectionStore(null, { env }), env)!;
+  const resolved = bindConnection(view, new Map(), raw);
+  // Refuses another provider's connection.
+  splitModelConfig(resolved);
+  return resolved;
 }
 
 /**
- * Pin an old record to its original route without I/O, and return the pinned copy; `config` is
- * not mutated.
- *
- * An old OpenAI record gets its legacy environment API-key route. Another keyed provider's record
- * gets the environment connection: those records always read the provider's key variable. A record
- * whose key came from its host (`usedHostKey`) gets none.
+ * Return `config` to say what its model is, not to call it: as it is when a run recorded it, whose
+ * `_connection` is `null` where the host's own models bind none, else as `resolveModelConfig` gives it,
+ * but that one which sets its provider and model needs no connection (`requestedNow`).
  */
-export function legacyConnectionConfig(config: Readonly<AgentConfig>): AgentConfig {
-  const result = structuredClone(config) as AgentConfig;
-  // Old records serialized every optional public field, including these empty retired defaults
-  // (sandbox/cwd, and the keys now written in provider blocks). As nulls they configured nothing;
-  // a set one still fails validation.
-  const nullable = [...RETIRED_LLM_CONFIG_KEYS];
-  if (result["provider"] !== "codex") nullable.push("sandbox", "cwd");
-  for (const field of nullable) {
-    if (Object.hasOwn(result, field) && result[field] === null) delete result[field];
+export function describedModelConfig(
+  config: Readonly<AgentConfig> | LLMConfig,
+  options: { env: Env; store?: ConnectionStore | false },
+): Readonly<AgentConfig> {
+  const values = config instanceof LLMConfig ? setFields(config) : config;
+  if (values["_connection"] !== undefined) return values;
+  const { env, store = new ConnectionStore(null, { env }) } = options;
+  if ((values["provider"] ?? null) === null || (values["model"] ?? null) === null) {
+    return resolveModelConfig(values, { env, store });
   }
-  const provider = result["provider"];
-  if (result["_connection"] !== undefined || usedHostKey(result)) return result;
-  if (provider === "openai") {
-    result["_connection"] = {
-      method: "api_key",
-      source: "legacy_environment",
-      credential_id: null,
-      endpoint: OPENAI_API_ENDPOINT,
-      store_path: null,
-    };
-  } else if (typeof provider === "string" && KEYED.has(provider)) {
-    result["_connection"] = structuredClone(ENVIRONMENT_CONNECTION);
-  }
-  return result;
-}
-
-/** Adapt a recorded effective map at the host replay boundary; `effective` is not mutated. */
-export function legacyConnectionMap(
-  effective: Readonly<Record<string, Readonly<AgentConfig>>>,
-): Record<string, AgentConfig> {
-  return Object.fromEntries(Object.entries(effective).map(([path, config]) => [path, legacyConnectionConfig(config)]));
-}
-
-/**
- * Whether a recorded config says its agent's key came from the host. Yian takes no key from a host
- * now, so such a run still replays but is never resumed.
- */
-export function usedHostKey(config: Readonly<AgentConfig>): boolean {
-  return Object.hasOwn(config, HOST_KEY_MARKER);
-}
-
-/** Return a recorded config without what `usedHostKey`'s key recorded beside it. */
-export function withoutHostKey(config: Readonly<AgentConfig>): Readonly<AgentConfig> {
-  if (!usedHostKey(config)) return config;
-  return Object.fromEntries(Object.entries(config).filter(([key]) => !HOST_KEY_FIELDS.has(key)));
+  return requestedNow(defaultsView(store, env)!, values);
 }
 
 /** What a call on a connection sends, and where: read together, so one's key never goes to another's endpoint. */
@@ -987,44 +626,29 @@ export interface ConnectionAccess {
   /** Its key or tokens, an Azure AD token as a key; `null` when it sends none. */
   readonly credentials: Credentials | null;
   readonly endpoint: string;
-  /** Whether the key is an Azure AD token, which goes as a bearer token. */
-  readonly adToken?: boolean;
   /** The user name and password written in `OLLAMA_BASE_URL`, sent as Basic auth. */
   readonly basic?: readonly [user: string, password: string];
 }
 
-/** What a saved connection's fault says when the run's own auth file is the one read. */
-const SAVED_FAULT: Readonly<Record<ConnectionFaultCode, (provider: string) => string>> = {
-  "provider.connection_missing": (provider) =>
-    `The saved ${provider} connection this run uses is gone; restore it to resume this run, or run ` +
-    `\`yian connection add ${provider}\` and start a new run`,
-  "provider.connection_changed": (provider) =>
-    `The saved ${provider} connection this run uses changed; restore it to resume this run, or start a new run`,
-};
-
 /**
- * Resolve what a call on the recorded `connection` sends, and where, while enforcing the recorded
- * identity; a config without one (`null`), a keyless local server's, is on the environment's.
+ * Resolve what a call on the bound `connection` sends, and where, while enforcing its identity.
  *
- * A `store` connection resolves the saved connection with its id in `store` (default the store `env`
- * names; `false` has none), never in the file the record names. Its secret, header values and
- * endpoint come from one read. What it records must still be what the store says, so one removed or
- * replaced since fails instead of switching accounts, while a rotated key is used. `refresh` renews
- * an expiring OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. Any other
- * connection is the environment's, as `environmentAccess` reads it; OpenAI's key and endpoint must be
- * the recorded ones. `provider` is the provider of the config that carries `connection`; `signal` and
+ * A saved connection is the one with its id in `store` (default the store `env` names; `false` has
+ * none), whose secret, header values and endpoint come from one read. `refresh` renews an expiring
+ * OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. An environment one is
+ * read from its variables. Everything the identity records but its name must still be so, so one
+ * removed, replaced or edited since fails instead of sending anything, while a rotated saved key is
+ * used. `name` is the name the run requests it by, which a fault says (default its own); `signal` and
  * `scheduler` go to the store, and `scheduler` to the default refresh. A stop ends a wait for another
  * caller's refresh at once, but one this call has sent is finished and saved.
  *
- * Rejects with `ConnectionFault` if the connection is gone or changed, or isn't in `store` because the
- * run started on another, which it then says without its path; with `StorageError` if the store can't be
- * read; with another `AuthError` if a subscription can't be refreshed, or no OpenAI connection was
- * selected; with `RangeError` if the metadata is invalid for `provider`.
+ * Rejects with `ConnectionFault` if the connection is gone or changed; with `StorageError` if the
+ * store can't be read; with another `AuthError` if a subscription can't be refreshed.
  */
 export async function connectionCredentials(
-  connection: unknown,
-  provider = "openai",
+  connection: Connection,
   options: {
+    name?: string;
     env?: Env;
     store?: ConnectionStore | false;
     refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials>;
@@ -1032,41 +656,28 @@ export async function connectionCredentials(
     scheduler?: Scheduler;
   } = {},
 ): Promise<ConnectionAccess> {
-  const { env = processEnv, refresh, signal, scheduler } = options;
-  const checked = connection === null ? null : validateConnection(connection, provider);
-  if (checked === null || checked.source !== "store") {
-    if (checked?.source === "missing") {
-      throw new AuthError(
-        "No OpenAI connection was selected; run `yian connection add openai` or set OPENAI_API_KEY before starting a " +
-          "new run",
-      );
+  const { name = connection.name, env = processEnv, refresh, signal, scheduler } = options;
+  const { id, provider } = connection;
+  const fault = (code: ConnectionFaultCode, currentId: string | null = null, message?: string) =>
+    new ConnectionFault({ code, connection: name, provider, recordedId: id, currentId, message });
+  if (connection.name.startsWith("env:")) {
+    const { connections, refused } = envConnections(env);
+    const current = connections.get(connection.name);
+    if (current === undefined) throw fault("provider.connection_missing", null, refused.get(connection.name));
+    if (!isBound(current, connection)) throw fault("provider.connection_changed", current.id);
+    try {
+      return { endpoint: current.endpoint, ...environmentSecret(current, env) };
+    } catch (error) {
+      if (!(error instanceof AuthError)) throw error;
+      throw fault("provider.connection_missing", null, `The environment connection ${current.name} can't be used: ${error.message}`);
     }
-    const access = environmentAccess(provider, env);
-    if (checked !== null && provider === "openai") checkOpenaiEnvironment(checked, access);
-    return access;
   }
   const store = options.store ?? new ConnectionStore(null, { env });
-  // `validateConnection` requires a saved connection's id and path.
-  const id = checked.credential_id!;
-  const fault = (code: ConnectionFaultCode, currentId: string | null = null, name = provider) =>
-    new ConnectionFault({
-      code,
-      connection: name,
-      provider,
-      recordedId: id,
-      currentId,
-      message:
-        store !== false && sameStoreFile(store.path, checked.store_path!)
-          ? SAVED_FAULT[code](provider)
-          : "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or " +
-            "`connections`; if its login is gone, start a new run",
-    });
   if (store === false) throw fault("provider.connection_missing");
   let stored: StoredConnection;
   try {
     stored = await store.credentials(id, {
-      // The record holds no name: only one named after its provider can be told replaced from gone.
-      name: provider,
+      name,
       // Without `signal`: a request cut short may have replaced the saved token with one never seen.
       refresh:
         provider === "openai" ? (refresh ?? ((current) => new OpenAIAuth({ scheduler }).refresh(current))) : undefined,
@@ -1077,109 +688,35 @@ export async function connectionCredentials(
     if (error instanceof ConnectionFault) throw fault(error.code, error.currentId);
     // A storage error names the file and its fix; logging in again would read the same file.
     if (error instanceof AuthError && !(error instanceof StorageError)) {
-      // Only a subscription's refresh fails so. Its connection may have been renamed since the run started.
-      const name = store.getById(id)?.name;
-      if (name === undefined) throw fault("provider.connection_missing");
+      // Only a subscription's refresh fails so.
+      const current = store.getById(id)?.name;
+      if (current === undefined) throw fault("provider.connection_missing");
       throw new AuthError(
-        `${error.message}. Run \`yian connection add ${name} --provider ${provider} --method subscription\` ` +
-          "and start a new run",
+        `${error.message}. Run \`yian connection add ${current} --provider ${provider} --method subscription\` to sign in again`,
         { cause: error, status: error.status ?? undefined },
       );
     }
     throw error;
   }
-  const { connection: current, credentials } = stored;
-  // An id keeps one identity, so only a record or a file changed by hand differs. The recorded
-  // path isn't part of it: the store may have moved.
-  if (current.provider !== provider || !isDeepStrictEqual(connectionRecord(current, checked.store_path!), checked)) {
-    throw fault("provider.connection_changed", current.id, current.name);
-  }
-  return { credentials, endpoint: current.endpoint };
+  if (!isBound(stored.connection, connection)) throw fault("provider.connection_changed", id);
+  return { credentials: stored.credentials, endpoint: stored.connection.endpoint };
 }
 
 /**
- * Throw the `ConnectionFault` of a recorded OpenAI environment `connection` whose key or endpoint isn't what
- * the environment gives now (`access`): the key belongs to the endpoint it was set beside, so it goes to
- * neither. An old record (`legacy_environment`) holds no key's identity.
+ * Return the secret a call on the environment connection `connection` sends: its key or token, or the
+ * user name and password in Ollama's URL. Throws `AuthError` for a key no request can carry.
  */
-function checkOpenaiEnvironment(connection: Connection, access: ConnectionAccess): void {
-  // `validateConnection` requires an OpenAI connection's endpoint.
-  const { credential_id: recordedId, endpoint } = connection;
-  const { apiKey } = access.credentials as ApiKeyCredentials;
-  let changed: string;
-  if (recordedId !== null && keyIdentity(apiKey) !== recordedId) {
-    changed = "OPENAI_API_KEY changed since this run started; set it back";
-  } else if (!sameEndpoint("openai", endpoint!, access.endpoint)) {
-    // Named, as the variable may have been unset then.
-    changed = `OPENAI_BASE_URL isn't the endpoint this run started with; set it to ${endpoint}`;
-  } else return;
-  throw new ConnectionFault({
-    code: "provider.connection_changed",
-    connection: "env:OPENAI_API_KEY",
-    provider: "openai",
-    recordedId,
-    message: `${changed} to resume this run, or start a new run`,
-  });
-}
-
-/** Whether `provider`'s calls reach one endpoint at both URLs, however each is spelled (`calledEndpoint`). */
-function sameEndpoint(provider: string, one: string, other: string): boolean {
-  const called = (endpoint: string) => calledEndpoint({ provider, endpoint });
-  return called(one) === called(other);
-}
-
-/**
- * Return the variable a call of `provider` on the environment's connection authenticates with: Azure's AD
- * token, else the first of its key variables set (`apiKeyEnvNames` order), else its keyless local server's
- * URL variable, set or not; `null` if none.
- */
-export function usedVariable(provider: string, env: Env): EnvConnectionVariable | null {
-  const own = ENV_CONNECTION_VARIABLES.filter((each) => each.provider === provider);
-  const set = ({ method, variable }: EnvConnectionVariable) => method === "none" || Boolean(env(variable));
-  return own.find((each) => each.method === "ad_token" && set(each)) ?? own.find(set) ?? null;
-}
-
-/**
- * Return what a call of `provider` on the environment's connection sends, and where: the key or token of
- * `usedVariable`, or the user name and password in Ollama's URL, at the endpoint of that connection
- * (`envConnections`).
- *
- * Throws `ConnectionFault` if none is set, or its variables are refused; its message names variables, never
- * their values.
- */
-export function environmentAccess(provider: string, env: Env = processEnv): ConnectionAccess {
-  const used = usedVariable(provider, env);
-  const fault = (variable: string, message: string) =>
-    new ConnectionFault({ code: "provider.connection_missing", connection: `env:${variable}`, provider, message });
-  if (used === null) {
-    const variables = apiKeyEnvNames(provider);
-    throw fault(
-      variables[0]!,
-      provider === "azure"
-        ? "provider azure has no credential; run `yian connection add azure`, or set AZURE_OPENAI_API_KEY or " +
-            "AZURE_OPENAI_AD_TOKEN"
-        : `API key for provider '${provider}' is not set. Please set the ${variables.join(" or ")} environment ` +
-            `variable (e.g. add ${variables[0]}=your_key to your .env file).`,
-    );
-  }
-  const { variable, method } = used;
-  try {
-    if (method === "none") {
-      const [endpoint, url] = keylessEndpoint(provider, env);
-      const basic = provider === "ollama" ? splitOllamaBaseUrl(url)[1] : null;
-      return { credentials: null, endpoint, ...(basic !== null && { basic }) };
-    }
-    const credentials = new ApiKeyCredentials(env(variable));
-    return { credentials, endpoint: keyedEndpoint(provider, env), ...(method === "ad_token" && { adToken: true }) };
-  } catch (error) {
-    if (!(error instanceof RangeError || error instanceof AuthError)) throw error;
-    throw fault(variable, refusal(used, env, error));
-  }
+function environmentSecret({ name, provider, method }: EnvConnection, env: Env): Pick<ConnectionAccess, "credentials" | "basic"> {
+  const value = env(name.slice("env:".length));
+  if (method !== "none") return { credentials: new ApiKeyCredentials(value) };
+  const basic = provider === "ollama" && value ? splitOllamaBaseUrl(value)[1] : null;
+  return { credentials: null, ...(basic !== null && { basic }) };
 }
 
 /**
  * Why the environment connection of `variable` is refused, its variables set but unusable for `error`'s
- * reason. When only its optional key is in the way, as beside plain http, it says to unset it.
+ * reason. When only its optional key is in the way, as beside plain http, it names the connection
+ * without one.
  */
 function refusal({ variable, provider }: EnvConnectionVariable, env: Env, error: Error): string {
   const refused = `The environment connection env:${variable} can't be used: ${error.message}`;
@@ -1189,34 +726,23 @@ function refusal({ variable, provider }: EnvConnectionVariable, env: Env, error:
   } catch {
     return refused;
   }
-  return `${refused}. If the server takes no key, unset ${variable} instead`;
-}
-
-/**
- * Refuse, before a run starts, an Azure config on the environment's `connection` without a valid
- * `AZURE_OPENAI_ENDPOINT`. Throws `RangeError` naming the variable.
- */
-export function checkAzureResource(config: LLMConfig, connection: Connection | null, env: Env): void {
-  if (config.provider === "azure" && connection?.source !== "store") keyedEndpoint("azure", env);
+  return `${refused}. If the server takes no key, unset ${variable} and use the connection env:${PROVIDER_BASE_URL_ENV[provider]}`;
 }
 
 /**
  * Return every credential the model call built from `config` may send: the distinct plain
  * credentials in first-seen order, possibly none.
  *
- * `config` is an `LLMConfig` or a record of yian values; `null` and `undefined` resolve like `{}`.
- * A `store` connection sends its saved secret, read from the saved connections of `connections`
- * (`connectionStore`) as stored now, without refresh: its key and header values, or its
- * subscription tokens and account id, expired ones too. Otherwise (an
- * `environment` or `legacy_environment` connection, or none) the client reads the first set
- * variable of `apiKeyEnvNames` (for Google, `GOOGLE_API_KEY` then `GEMINI_API_KEY`).
- * `AZURE_OPENAI_AD_TOKEN` is listed for `azure` whenever set. For `ollama`, a non-empty
- * `OLLAMA_BASE_URL` whose userinfo has a non-empty user lists the Basic auth password and token the
- * route sends (`splitOllamaBaseUrl`); a malformed value lists nothing. A config without connection
- * metadata is resolved first, as the factory does. For one that doesn't resolve, such as a provider
- * in another case, each of the provider's key variables and its saved login are listed. Each step is
- * guarded, so a failing one still leaves the others' credentials. Every header value is listed
- * however short, so a value such as `prod` is scrubbed wherever it appears.
+ * `config` is an `LLMConfig` or a record of yian values; `null` and `undefined` resolve like `{}`. It is
+ * bound first, as the factory does (`resolveModelConfig`), unless it is already. A saved
+ * connection's secrets are read from the saved connections of `connections` (`connectionStore`) as
+ * stored now, without refresh: its key and header values, or its subscription tokens and account id,
+ * expired ones too. An environment one's are its variable's: the key or token, or for Ollama the Basic
+ * auth password and token of a URL with a user name (`splitOllamaBaseUrl`). For a config that can't be
+ * bound, such as one with a provider in another case, all of its provider's are listed: each of its
+ * variables' and its default saved connection's. Each step is guarded, so a failing one still leaves
+ * the others' credentials. Every header value is listed however short, so a value such as `prod` is
+ * scrubbed wherever it appears.
  *
  * Throws `RangeError` only for a config that sets a credential field, such as `api_key`
  * (`credentialFieldError`): no call takes it, so leaving its value off the list would let it show.
@@ -1235,67 +761,49 @@ export function callCredentials(
 /**
  * Return what `callCredentials` lists for `config`, whatever it holds. Never throws.
  *
- * A config no call takes, for a credential field or its provider's spelling, is read by its
- * provider alone, whatever its case. What was sent for it isn't known, so each of that provider's
- * key variables is listed beside its saved login.
+ * What was sent for a config that can't be bound isn't known, so all of its provider's credentials
+ * are listed, whatever the provider's case, and those of the default connection when it names none.
  */
 function listedCredentials(config: unknown, env: Env, store: ConnectionStore | false | undefined): readonly string[] {
   const found: string[] = [];
-  const value = config ?? {};
-  let provider: unknown = null;
-  let connection: unknown = null;
-  let unresolved = false;
-  const resolve = (from: LLMConfig | AgentConfig) => {
-    const resolved = resolveModelConfig(from, { env, store });
-    [provider, connection] = [resolved["provider"] ?? null, resolved["_connection"] ?? null];
-  };
-  try {
-    if (value instanceof LLMConfig) provider = value.provider;
-    else if (typeof value === "object") {
-      const held = value as AgentConfig;
-      [provider, connection] = [held["provider"] ?? null, held["_connection"] ?? null];
-    }
-    unresolved = credentialFieldError(value) !== null;
-  } catch {}
-  if (connection === null && typeof value === "object") {
+  const list = (secrets: () => readonly string[]) => {
     try {
-      resolve(value as LLMConfig | AgentConfig);
-    } catch {
-      unresolved = true;
-      try {
-        if (provider === null) resolve({});
-        else if (typeof provider === "string") resolve({ provider: provider.toLowerCase() });
-      } catch {}
-    }
-  }
-  if (typeof provider !== "string") return [...new Set(found)];
-  const name = provider.toLowerCase();
-  try {
-    const source = isRecord(connection) ? connection["source"] : connection === null ? null : undefined;
-    if (unresolved || source === null || source === "environment" || source === "legacy_environment") {
-      const keys = apiKeyEnvNames(name).flatMap((variable) => env(variable) || []);
-      found.push(...(unresolved ? keys : keys.slice(0, 1)));
-    }
-    // Last, since a store that can't be read throws.
-    if (source === "store" && isRecord(connection) && store !== false) {
-      const id = connection["credential_id"];
-      if (typeof id === "string") found.push(...(store ?? new ConnectionStore(null, { env })).secrets(id));
-    }
-  } catch {}
-  try {
-    for (const variable of ALWAYS_SENT_ENV.get(name) ?? []) {
-      const token = env(variable);
-      if (token) found.push(token);
-    }
-  } catch {}
-  if (name === "ollama") {
-    try {
-      const url = env("OLLAMA_BASE_URL");
-      const credentials = url ? splitOllamaBaseUrl(url)[1] : null;
-      if (credentials !== null) found.push(...new BasicAuth(...credentials).credentials());
+      found.push(...secrets());
     } catch {}
+  };
+  const saved = (id: string) => (store === false ? [] : (store ?? new ConnectionStore(null, { env })).secrets(id));
+  const secretsOf = ({ name, id }: Connection) =>
+    name.startsWith("env:") ? variableSecrets(name.slice("env:".length), env) : saved(id);
+  const bind = (from: unknown) => resolveModelConfig(from as AgentConfig | LLMConfig, { env, store })["_connection"] as Connection;
+  const value = config ?? {};
+  try {
+    if (credentialFieldError(value) === null) return [...new Set(secretsOf(bind(value)))];
+  } catch {}
+  let provider: unknown = null;
+  try {
+    provider = (value as AgentConfig)["provider"] ?? null;
+  } catch {}
+  if (typeof provider !== "string") {
+    if (provider === null) list(() => secretsOf(bind({})));
+    return [...new Set(found)];
   }
+  const name = provider.toLowerCase();
+  for (const each of ENV_CONNECTION_VARIABLES) {
+    if (each.provider === name) list(() => variableSecrets(each.variable, env));
+  }
+  // Last, since a store that can't be read throws. The model is any: only the connection counts.
+  list(() => secretsOf(bind({ provider: name, model: "m" })));
   return [...new Set(found)];
+}
+
+/** Return the secrets in `variable`, of `ENV_CONNECTION_VARIABLES`, as a call sends them; none when unset. */
+function variableSecrets(variable: string, env: Env): readonly string[] {
+  const value = env(variable);
+  if (!value) return [];
+  if (ENV_CONNECTION_VARIABLES.some((each) => each.variable === variable && each.method !== "none")) return [value];
+  // Only Ollama's URL carries any.
+  const credentials = variable === PROVIDER_BASE_URL_ENV["ollama"] ? splitOllamaBaseUrl(value)[1] : null;
+  return credentials === null ? [] : new BasicAuth(...credentials).credentials();
 }
 
 /**
@@ -1434,7 +942,7 @@ export function keylessEndpoint(provider: string, env: Env): [endpoint: string, 
           "127.0.0.1, and ::1",
       );
     }
-    return [endpoint, value];
+    return [checkedUrl(variable, () => validateEndpoint(endpoint, { plainHttp: true })), value];
   }
   if (value === null) return [defaultEndpoint(provider, "none")!, defaultEndpoint(provider, "none")!];
   // No secret goes there, so plain http may name any host; credentials never show.
@@ -1577,6 +1085,21 @@ export function connectionView(
   });
 }
 
+/**
+ * Return the view a run's start, or a call outside a run, takes its defaults from: `connectionView`'s of
+ * `store` and `env`, or `null` for a model access with no `connections` (`undefined`), which binds none.
+ *
+ * Throws as `connectionView` does, and `RangeError` for the removed `YIAN_DEFAULT_PROVIDER`, rather than
+ * run on another default than it says.
+ */
+export function defaultsView(store: ConnectionStore | false | undefined, env: Env): ConnectionView | null {
+  if (store === undefined) return null;
+  if (env("YIAN_DEFAULT_PROVIDER")) {
+    throw new YianRangeError("YIAN_DEFAULT_PROVIDER was removed: set YIAN_DEFAULT_CONNECTION to a connection name");
+  }
+  return connectionView(store, env);
+}
+
 /** Return `name` if an allow-list may hold it; throw `RangeError` otherwise, never echoing it. */
 function allowedName(name: unknown): string {
   try {
@@ -1600,27 +1123,36 @@ export interface RequestedConnection {
 }
 
 /**
- * Resolve the connection a start whose layers set `layers` requests, in `view`: its `connection`
- * when set; else, with a `provider`, that provider's default (`providerDefault`); else the overall
- * default (`overallDefault`). Return `null` when none applies. Synchronous, as the view is.
+ * Return the name a start whose layers set `layers` requests: its `connection` when set; else, with a
+ * `provider`, that provider's default in `view` (`providerDefault`); else the overall default
+ * (`overallDefault`). `null` when none applies.
  *
- * @throws {RangeError} `layers.connection` isn't a name a run can request (never echoed), the
- *   name gives a refused `env:` connection, or `YIAN_DEFAULT_CONNECTION` is invalid.
+ * @throws {RangeError} `layers.connection` isn't a name a run can request (never echoed), or
+ *   `YIAN_DEFAULT_CONNECTION` is invalid.
+ */
+function requestedName(view: ConnectionView, layers: { connection?: string | null; provider?: string | null }): string | null {
+  const { connection = null, provider = null } = layers;
+  if (connection !== null) return checkRequestedName(connection);
+  return provider === null ? view.overallDefault() : view.providerDefault(provider);
+}
+
+/**
+ * Resolve the connection a start whose layers set `layers` requests (`requestedName`), in `view`.
+ * Return `null` when it requests none. Synchronous, as the view is.
+ *
+ * @throws {RangeError} As `requestedName` does, or the name gives a refused `env:` connection.
  */
 export function resolveRequested(
   view: ConnectionView,
   layers: { connection?: string | null; provider?: string | null; model?: string | null },
 ): RequestedConnection | null {
-  const provider = layers.provider ?? null;
-  let name: string | null;
-  if (layers.connection !== undefined && layers.connection !== null) name = checkRequestedName(layers.connection);
-  else name = provider === null ? view.overallDefault() : view.providerDefault(provider);
+  const name = requestedName(view, layers);
   if (name === null) return null;
   const connection = view.byName(name);
   return Object.freeze({
     name,
     connection,
-    provider: connection?.provider ?? provider,
+    provider: connection?.provider ?? layers.provider ?? null,
     model: layers.model ?? connection?.model ?? view.defaultModel,
   });
 }

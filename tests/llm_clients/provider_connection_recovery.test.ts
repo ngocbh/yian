@@ -1,6 +1,7 @@
 /**
- * A run keeps the connections it started with: a resume uses the recorded ones, and one that is gone
- * or changed, or a store that can't be read, stops it unrecorded until the host puts that right.
+ * A run keeps the connections it bound: a resume uses the recorded ones. One that is gone or changed
+ * stops it, which the log records, and a store that can't be read stops it unrecorded, until the host
+ * puts that right.
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,7 +13,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { ModelCallFinished, NodeFailed, NodeStarted, type RunEvent } from "../../src/events.ts";
+import { ModelCallFinished, ModelCallStarted, NodeFailed, type RunEvent } from "../../src/events.ts";
 import { ConnectionFault, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
@@ -71,35 +72,24 @@ function answers(...texts: string[]): Replier {
 /** The key a request sent: Anthropic's `x-api-key`, else the bearer token. */
 const keyOf = (sent: Sent) => sent.headers.get("x-api-key") ?? sent.headers.get("authorization")?.replace(/^Bearer /, "");
 
-/** Throw when the agent starts, as a host stopping before the model call. */
+/** Throw as the first model call goes out, once its start bound its connection. */
 function stopBeforeModel(event: RunEvent): void {
-  if (event instanceof NodeStarted && event.nodeId === "agent") throw new Error("host stopped before model");
+  if (event instanceof ModelCallStarted) throw new Error("host stopped before model");
 }
 
-/** Run `flow` to a log at `path` and expect the host to stop it before the model call. */
+/** Run `flow` to a log at `path` and expect the host to stop it before its model call is recorded. */
 async function interrupt(flow: ComposedFlow, path: string, options: RunFlowOptions): Promise<void> {
   const error = await rejected(runFlow(flow, {}, { log: path, onEvent: stopBeforeModel, ...options }));
   expect((error as Error).message).toContain("host stopped");
 }
 
-/** Make the store at `auth` fail every read, and expect a fresh run of `flow` to read it and fail. */
-async function breakStore(env: Env, auth: string, flow: ComposedFlow): Promise<void> {
-  writeFileSync(auth, "not json", { mode: 0o600 });
-  const models = recording(env, answers("ok"));
-  const error = await rejected(runFlow(flow, {}, { models, env }));
-  expect((error as Error).message).toContain(`Credential storage at ${auth} is malformed`);
-  // Logging in again reads the same file and fails the same way, so that isn't the advice.
-  expect((error as Error).message).not.toContain("start a new run");
-}
-
-/** The agent's effective config the log at `path` records at the run's start. */
-function recorded(path: string): Record<string, any> {
-  return JSON.parse(readFileSync(path, "utf8").split("\n")[0]!).payload["effective_llm_by_static_path"]["agent"];
-}
-
 /** The records in the log at `path`. */
 const records = (path: string): { kind: string; payload: Record<string, any> }[] =>
   readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+
+/** The connection the last start in the log at `path` recorded. */
+const recorded = (path: string): Record<string, any> =>
+  records(path).findLast(({ payload }) => payload["step"]?.kind === "llm_config")!.payload["step"].effective_llm_config._connection;
 
 /** The kinds of the records in the log at `path`. */
 const kindsOf = (path: string): string[] => records(path).map((record) => record.kind);
@@ -109,17 +99,20 @@ const stepsOf = (path: string): string[] =>
   records(path).flatMap(({ kind, payload }) => (kind === "node_step" ? [payload.step.kind] : []));
 
 test("a run records its connection's id, and resumes on it after its key was rotated", async () => {
-  const { env, auth, path } = fresh();
+  const { env, path } = fresh();
   const login = { provider: "anthropic", model: "claude-x", endpoint: "https://gw.example" };
   const id = await seedLogin(env, { ...login, key: "old-key" });
   const flow = await flowOf(env, "anthropic", "claude-x");
-  await interrupt(flow, path, { env });
-  expect(recorded(path)["_connection"]).toEqual({
+  await interrupt(flow, path, { env, models: recording(env, answers("ok")) });
+  expect(recorded(path)).toEqual({
+    name: "anthropic",
+    id,
+    provider: "anthropic",
     method: "api_key",
-    source: "store",
-    credential_id: id,
-    endpoint: null,
-    store_path: auth,
+    endpoint: "https://gw.example",
+    organization: null,
+    project: null,
+    header_names: [],
   });
 
   expect(await seedLogin(env, { ...login, key: "new-key" })).toBe(id);
@@ -147,50 +140,36 @@ test.each([
     return new Response(JSON.stringify({ error: { message: echoed } }), { status: 401 });
   };
   const createModel: ModelAccess["createModel"] = (config, options) =>
-    chatModelFromConfig(config, { env, send, recorded: true, ...options });
+    chatModelFromConfig(config, { env, send, ...options });
   const result = await runFlow(await flowOf(env, provider, model), {}, { log: path, models: { ...models, createModel }, env });
   expect(result.status).toBe("failed");
   expect(result.failure!.message).toContain("x-gateway: [REDACTED]");
   expect(result.failure!.message + readFileSync(path, "utf8")).not.toMatch(/sk-sent|gw-sent|rotated/);
 });
 
-test("a run never resumes on another connection: one saved since for another endpoint, or an older yian's login", async () => {
+test("a run never resumes on another connection: one saved since for another endpoint, or with its endpoint edited", async () => {
   const login = { provider: "anthropic", key: "new-key", model: "claude-x" };
-  const changed = "The saved anthropic connection this run uses changed; restore it to resume this run, or start a new run";
-  /** Start a run, change what it finds on resume, and return what stopped the resume. */
-  const resumed = async (change: (at: { env: Env; auth: string; path: string }) => unknown) => {
+  /** Start a run, change what it finds on resume, and expect that to stop the resume. */
+  const stopped = async (change: (at: { env: Env; auth: string }) => unknown) => {
     const at = fresh();
     await seedLogin(at.env, { ...login, key: "old-key" });
-    await interrupt(await flowOf(at.env, "anthropic", "claude-x"), at.path, { env: at.env });
-    await change(at);
     const models = recording(at.env, answers("ok"));
+    await interrupt(await flowOf(at.env, "anthropic", "claude-x"), at.path, { env: at.env, models });
+    await change(at);
+    const sent = models.requests.length;
     const error = (await rejected(advance({ log: at.path, models, env: at.env }))) as Error;
-    expect(models.requests).toEqual([]);
+    expect(error).toBeInstanceOf(ConnectionFault);
+    expect(error.message).toBe(
+      "connection 'anthropic' this run uses changed since the run bound it; restore it, or rebind it: " +
+        'advance({ rebind: { anthropic: "<connection>" } })',
+    );
+    expect(models.requests).toHaveLength(sent);
     expect(kindsOf(at.path)).not.toContain("node_failed");
     expect(readFileSync(at.path, "utf8")).not.toContain("-key");
-    return error.message;
   };
-  expect(await resumed(({ env }) => seedLogin(env, { ...login, endpoint: "https://gw.example" }))).toBe(changed);
-
-  // By hand, the file can give the recorded id to another provider's login, whose record reads the same.
-  const rewritten = ({ auth }: { auth: string }) =>
-    writeFileSync(auth, readFileSync(auth, "utf8").replaceAll("anthropic", "xai"));
-  expect(await resumed(rewritten)).toBe(changed);
-
-  // An older yian recorded its login's id, which no connection has.
-  const older = ({ path }: { path: string }) => {
-    const text = readFileSync(path, "utf8");
-    expect(text).toMatch(/c_[0-9a-f]{32}/);
-    writeFileSync(path, text.replaceAll(/c_[0-9a-f]{32}/g, "a".repeat(32)));
-  };
-  expect(await resumed(older)).toBe(changed);
-  // Its store, if still there, is refused as version 1.
-  const versionOne = { version: 1, default_provider: null, providers: {} };
-  const message = await resumed((at) => {
-    older(at);
-    writeFileSync(at.auth, JSON.stringify(versionOne));
-  });
-  expect(message).toContain("holds version 1 logins, which this yian can't read; remove it with `yian connection remove --all");
+  await stopped(({ env }) => seedLogin(env, { ...login, endpoint: "https://gw.example" }));
+  // By hand, the file can give the recorded id another endpoint.
+  await stopped(({ auth }) => writeFileSync(auth, readFileSync(auth, "utf8").replace("https://api.anthropic.com", "https://gw.example")));
 });
 
 test("a run on a saved Azure login needs no AZURE_OPENAI_ENDPOINT", async () => {
@@ -208,8 +187,8 @@ test("a run on a saved Azure login needs no AZURE_OPENAI_ENDPOINT", async () => 
 test("environment connection never switches to a later login", async () => {
   const { env, path } = fresh({ ANTHROPIC_API_KEY: "env-key" });
   const flow = await flowOf(env, "anthropic", "claude-x");
-  await interrupt(flow, path, { env });
-  expect(recorded(path)["_connection"]["source"]).toBe("environment");
+  await interrupt(flow, path, { env, models: recording(env, answers("ok")) });
+  expect(recorded(path)["name"]).toBe("env:ANTHROPIC_API_KEY");
 
   await seedLogin(env, { provider: "anthropic", key: "later-key", model: "claude-x" });
   const models = recording(env, answers("ok"));
@@ -220,16 +199,16 @@ test("environment connection never switches to a later login", async () => {
   expect(models.requests.map(keyOf)).toEqual(models.requests.map(() => "env-key"));
 });
 
-describe("a run whose connection goes stops unrecorded, and goes on once it is back", () => {
+describe("a run whose connection goes stops, and goes on once it is back", () => {
   const TWO_AGENTS = `id: two
 name: two
 nodes:
-  first: {kind: agent, prompt: hi, llm_config: {provider: anthropic, model: claude-x}}
+  first: {kind: agent, prompt: hi, llm_config: {connection: anthropic, model: claude-x}}
   second:
     kind: agent
     prompt: \${said}
     input: {said: "\${first.output}"}
-    llm_config: {provider: anthropic, model: claude-x}
+    llm_config: {connection: anthropic, model: claude-x}
 output: \${second.output}
 `;
   /** Give the connection in the store at `auth` another id, as saving another login under its name does. */
@@ -239,8 +218,8 @@ output: \${second.output}
     writeFileSync(auth, text.replaceAll(/c_[0-9a-f]{32}/g, `c_${"0".repeat(32)}`), { mode: 0o600 });
   };
   const GONE =
-    "The saved anthropic connection this run uses is gone; restore it to resume this run, or run `yian connection add anthropic` " +
-    "and start a new run";
+    "connection 'anthropic' this run uses is gone; add it back with `yian connection add anthropic --provider anthropic`, " +
+    'or rebind it: advance({ rebind: { anthropic: "<connection>" } })';
 
   test.each<[string, (auth: string) => void, string | null]>([
     ["is gone", (auth) => rmSync(auth), "provider.connection_missing"],
@@ -269,12 +248,15 @@ output: \${second.output}
     expect(events.filter((event) => event instanceof NodeFailed)).toEqual([]);
     expect(models.requests).toHaveLength(1);
 
-    // The log says the start was cut short, and nothing of why or of where the store is.
-    const log = readFileSync(path, "utf8");
+    // The log says which connection stopped it, or that the start was cut short, and never where
+    // the store is.
     expect(kindsOf(path)).not.toContain("node_failed");
-    expect(log.slice(log.indexOf("\n"))).not.toContain(auth);
-    expect(log).not.toContain("this run uses");
-    expect(inspectRun(path).status).toBe("crashed");
+    expect(readFileSync(path, "utf8")).not.toContain(auth);
+    expect(inspectRun(path)).toMatchObject(
+      code === null
+        ? { status: "crashed", stop: null }
+        : { status: "stopped", stop: { reason: "connection", connection: "anthropic", code } },
+    );
 
     // Resumed too early it stops the same way, however often.
     for (let i = 0; i < 4; i++) {
@@ -323,7 +305,7 @@ output: \${agent.output}
     const onEvent = (event: RunEvent) => void events.push(event);
     expect(await rejected(runFlow(flow, {}, { log: path, tools, models, env, onEvent }))).toBeInstanceOf(fault);
     expect(models.requests).toHaveLength(1);
-    expect(stepsOf(path)).toEqual(["model_call", "tool_result"]);
+    expect(stepsOf(path)).toEqual(["llm_config", "model_call", "tool_result"]);
     expect(events.filter((event) => event instanceof ModelCallFinished && event.error !== null)).toEqual([]);
 
     expect(await rejected(advance({ log: path, tools, models, env }))).toBeInstanceOf(fault);
@@ -332,7 +314,8 @@ output: \${agent.output}
     expect([result.status, result.output]).toEqual(["succeeded", "done"]);
     // What was recorded is replayed: neither the first request nor the tool runs again.
     expect([models.requests.length, calls.count]).toEqual([2, 1]);
-    expect(stepsOf(path)).toEqual(["model_call", "tool_result", "model_call"]);
+    // The start that found it gone recorded nothing.
+    expect(stepsOf(path)).toEqual(["llm_config", "model_call", "tool_result", "llm_config", "model_call"]);
   });
 
   test.each(["rotated", "removed"])("but an API key %s while a tool runs stops nothing: the start keeps the key it read", async (how) => {
@@ -348,22 +331,22 @@ output: \${agent.output}
   });
 });
 
-test("ollama resume never reads the snapshot", async () => {
-  const { env, auth, path } = fresh();
+test("a keyless run stays on the environment's server, whatever is saved since", async () => {
+  const { env, path } = fresh({ OLLAMA_BASE_URL: "http://user:pw-7d1e@localhost:11434" });
   const flow = await flowOf(env, "ollama", "llama3");
-  await interrupt(flow, path, { env });
-  expect("_connection" in recorded(path)).toBe(false);
-
-  await breakStore(env, auth, flow);
   const models = recording(env, answers("ok"));
+  await interrupt(flow, path, { env, models });
+  expect(recorded(path)).toMatchObject({ name: "env:OLLAMA_BASE_URL", method: "none", endpoint: "http://localhost:11434" });
+  expect(readFileSync(path, "utf8")).not.toContain("pw-7d1e");
+
+  await seedLogin(env, { provider: "ollama", model: "llama3", endpoint: "http://gpu-box:11434" });
   const result = await advance({ log: path, models, env });
 
   expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(new URL(models.requests[0]!.url).pathname).toBe("/api/chat");
+  expect(models.requests.map(({ url }) => new URL(url).origin)).toEqual(models.requests.map(() => "http://localhost:11434"));
 });
 
 const SAVED_HEADER = "saved-gw-51ad0e";
-const CONNECTION_FIELDS = ["credential_id", "endpoint", "method", "source", "store_path"];
 
 test("saved settings are recorded by name and sent on resume", async () => {
   const { env, path } = fresh();
@@ -376,11 +359,12 @@ test("saved settings are recorded by name and sent on resume", async () => {
     project: "proj-saved",
   });
   const flow = await flowOf(env, "openai", "gpt-x");
-  await interrupt(flow, path, { env });
-  const connection = recorded(path)["_connection"];
-  expect(connection["organization"]).toBe("org-saved");
-  expect(connection["project"]).toBe("proj-saved");
-  expect(connection["header_names"]).toEqual(["X-Gateway"]);
+  await interrupt(flow, path, { env, models: recording(env, answers("ok")) });
+  expect(recorded(path)).toMatchObject({
+    organization: "org-saved",
+    project: "proj-saved",
+    header_names: ["X-Gateway"],
+  });
   expect(readFileSync(path, "utf8")).not.toContain(SAVED_HEADER);
   expect(readFileSync(path, "utf8")).not.toContain("sk-saved");
 
@@ -397,19 +381,4 @@ test("saved settings are recorded by name and sent on resume", async () => {
     "proj-saved",
     SAVED_HEADER,
   ]);
-});
-
-test("a login without settings records and replays the old fields", async () => {
-  const { env, path } = fresh();
-  await seedLogin(env, { provider: "anthropic", key: "saved-key", model: "claude-x" });
-  const flow = await flowOf(env, "anthropic", "claude-x");
-  await interrupt(flow, path, { env });
-  expect(Object.keys(recorded(path)["_connection"]).sort()).toEqual(CONNECTION_FIELDS);
-
-  const models = recording(env, answers("ok"));
-  const result = await advance({ log: path, models, env });
-
-  expect(result.status, result.failure?.message).toBe("succeeded");
-  expect(keyOf(models.requests[0]!)).toBe("saved-key");
-  expect(models.requests[0]!.headers.get("X-Gateway")).toBeNull();
 });

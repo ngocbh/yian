@@ -281,7 +281,7 @@ async function asked<T>(body: () => Promise<T>): Promise<{ result: T; tools: str
   }
 }
 
-const XAI_AGENT = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+const XAI_AGENT = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
 
 /** `AGENT_FLOW`, its agent granting `tools`. */
 const granting = (tools: string) => AGENT_FLOW.replace("tools: [fake]", `tools: [${tools}]`);
@@ -530,7 +530,7 @@ test(
   async () => {
     const flow = flowFile(AGENT_FLOW);
     const log = join(tmp, "run.jsonl");
-    const vars = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+    const vars = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
     const echo = tool({
       name: "echo",
       description: "Return `text`.",
@@ -838,7 +838,7 @@ output: \${worker.output}
 test(
   "a resume runs the recorded flow, not the flow file edited since",
   async () => {
-    const vars = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_PROVIDER: "xai", YIAN_DEFAULT_MODEL: "grok-4.3" };
+    const vars = { XAI_API_KEY: "test-xai-key", YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY", YIAN_DEFAULT_MODEL: "grok-4.3" };
     const env = (name: string) => (Object.hasOwn(vars, name) ? vars[name as keyof typeof vars] : NO_ENV(name));
     const skillDir = join(home, ".claude", "skills", "brief");
     mkdirSync(skillDir, { recursive: true });

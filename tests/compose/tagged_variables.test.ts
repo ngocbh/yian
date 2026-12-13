@@ -10,6 +10,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { BUILTIN, forget, install } from "../../src/defaults.ts";
 import { Message, Response, TextPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import { runFlow } from "../../src/run.ts";
 import { readTypedefs } from "../../src/typesys/types.ts";
 import {
@@ -22,6 +23,7 @@ import {
   runCase,
 } from "../helpers/declarations.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
+import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
 // Pinned before `REG` is read too, so neither depends on the shell's `YIAN_*` limits.
 install(BUILTIN);
@@ -144,13 +146,9 @@ describe("tagged variables", () => {
     const reply = new Message({ role: "assistant", parts: [new TextPart("done")] });
     const model = new ScriptedModel([new Response({ message: reply, finishReason: "stop" })], DEFAULT_MODEL);
     const node = assembleText(compactFlow(VARIABLES)).flow.compiled.nodes.get("tagged_variables")!;
-    const defaults: Readonly<Record<string, string>> = {
-      YIAN_DEFAULT_PROVIDER: DEFAULT_MODEL.provider,
-      YIAN_DEFAULT_MODEL: DEFAULT_MODEL.model,
-    };
-    const env = (name: string) => defaults[name];
+    (node as AgentNode).llmConfig = DEFAULT_MODEL;
 
-    await node.forward({}, { models: { env, createModel: () => model } });
+    await node.forward({}, { models: { env: NO_ENV, createModel: () => model } });
 
     expect(model.requests[0]!.messages.at(-1)!.text()).toBe("Summarize clearly in 4 sentences, concise.");
   });
@@ -166,12 +164,10 @@ describe("tagged variables", () => {
     ])("tagged variables render their defaults at the %s placement", async (_placement, flow) => {
       const reply = new Message({ role: "assistant", parts: [new TextPart("done")] });
       const model = new ScriptedModel([new Response({ message: reply, finishReason: "stop" })], DEFAULT_MODEL);
-      const env = hostEnv(dir, {
-        YIAN_DEFAULT_PROVIDER: DEFAULT_MODEL.provider,
-        YIAN_DEFAULT_MODEL: DEFAULT_MODEL.model,
-      });
+      const env = hostEnv(dir);
+      const models = { env, createModel: () => model };
 
-      const result = await runFlow(await loadFlow(flow(VARIABLES)), {}, { env, models: { env, createModel: () => model } });
+      const result = await runFlow(await loadFlow(flow(VARIABLES)), {}, { env, llmConfig: DEFAULT_MODEL, models });
 
       expect(result.status).toBe("succeeded");
       expect(model.requests[0]!.messages.at(-1)!.text()).toBe("Summarize clearly in 4 sentences, concise.");

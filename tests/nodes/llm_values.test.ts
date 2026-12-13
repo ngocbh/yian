@@ -15,9 +15,10 @@ import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
-import { connectionSnapshot } from "../../src/llm_clients/connection.ts";
+import { defaultsView } from "../../src/llm_clients/connection.ts";
 import {
   agentLabel,
+  bindStart,
   CallTimeLLM,
   callTimeConfig,
   checkResolvedLayer,
@@ -627,7 +628,7 @@ describe("callTimeConfig", () => {
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), "yian-llm-values-"));
     vars = new Map([
-      ["YIAN_DEFAULT_PROVIDER", "openai"],
+      ["YIAN_DEFAULT_CONNECTION", "env:OPENAI_API_KEY"],
       ["YIAN_DEFAULT_MODEL", "gpt-default"],
       ["OPENAI_API_KEY", "sk-env-secret"],
     ]);
@@ -642,28 +643,19 @@ describe("callTimeConfig", () => {
     return new ConnectionStore(join(home, "auth.json"), { env });
   }
 
-  /** Return what run start fixes for the agent `chat`. */
-  function callTime(base: Record<string, unknown> = {}): CallTimeLLM {
-    return new CallTimeLLM({ path: "chat", base, selection: connectionSnapshot({ env, store: store() }) });
-  }
-
-  /** Resolve `chat`'s config from its node and flow layers against `pick`'s output. */
-  function config(
-    node: unknown,
-    flow: unknown,
-    pick: unknown,
-    at: CallTimeLLM = callTime(),
-  ): Record<string, unknown> {
+  /** Resolve `chat`'s config from its node and flow layers against `pick`'s output, over the recorded `base`, and bind it. */
+  function config(node: unknown, flow: unknown, pick: unknown, base: Record<string, unknown> = {}): Record<string, unknown> {
     const template = splitLayers(node, flow, true, contractNullable)!;
-    return callTimeConfig(template, pool({}, { pick }), at, { label: null });
+    const callTime = new CallTimeLLM({ path: "chat", base, template });
+    const layered = callTimeConfig(template, pool({}, { pick }), callTime, { label: null });
+    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime });
   }
 
-  test("a resolved config is canonical, with the run's connection", () => {
-    const canonical = config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x", callTime({ provider: "openai" }));
+  test("a resolved config is canonical, with its connection", () => {
+    const canonical = config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x", { provider: "openai" });
 
-    expect(canonical["provider"]).toBe("openai");
-    expect(canonical["model"]).toBe("gpt-x");
-    expect(canonical["_connection"]).toMatchObject({ method: "api_key", source: "environment" });
+    expect(canonical).toMatchObject({ provider: "openai", model: "gpt-x", connection: "env:OPENAI_API_KEY" });
+    expect(canonical["_connection"]).toMatchObject({ name: "env:OPENAI_API_KEY", method: "api_key" });
     expect(JSON.stringify(canonical, (_key, value) => (typeof value === "bigint" ? String(value) : value))).not.toContain(
       "sk-env-secret",
     );

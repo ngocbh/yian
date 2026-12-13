@@ -73,14 +73,12 @@ export function richChat(io: CliIo): boolean {
 }
 
 /**
- * How a connection (an agent config's `_connection`) reaches the model: `ChatGPT login` for a
- * subscription, `API key` for a key that is there, null for anything else.
+ * How a connection, null for none, reaches the model: `ChatGPT login` for a subscription, `API key` for a
+ * key, null for anything else.
  */
-export function loginLabel(connection: unknown): string | null {
-  if (typeof connection !== "object" || connection === null) return null;
-  const { method, source } = connection as { method?: unknown; source?: unknown };
-  if (method === "subscription") return "ChatGPT login";
-  return method === "api_key" && source !== "missing" ? "API key" : null;
+export function loginLabel(connection: { readonly method: string } | null): string | null {
+  if (connection?.method === "subscription") return "ChatGPT login";
+  return connection?.method === "api_key" ? "API key" : null;
 }
 
 /**

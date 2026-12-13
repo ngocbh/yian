@@ -195,7 +195,7 @@ test("a host tool's call moves after its window; its end note starts a turn when
     callReply(["crawl", { wait: 0 }, "c3"]), textReply("bye"), // turn 3: "bye", the last
   ];
   const run = await start({ crawl: crawl.tool, lookup: lookup.tool }, ["crawl", "lookup"], replies, 3);
-  const [H1, H2, H3] = ["r/loop#0/chat/1/0", "r/loop#1/chat/1/0", "r/loop#2/chat/1/0"];
+  const [H1, H2, H3] = ["r/loop#0/chat/2/0", "r/loop#1/chat/2/0", "r/loop#2/chat/2/0"];
 
   // Turn 1: the call outlasts its window and moves, and the model reads that it still runs.
   const first = await say(run, "go");
@@ -253,7 +253,7 @@ test("a module tool's call moves at once; loud and quiet notes, a host's withdra
     textReply("crawl is lost"), // turn 4: "status?", and the lost note
   ];
   const run = await start({ crawl: crawl.tool }, ["crawl", "build"], replies, 5);
-  const [H1, H2] = ["r/loop#0/chat/1/0", "r/loop#0/chat/1/1"];
+  const [H1, H2] = ["r/loop#0/chat/2/0", "r/loop#0/chat/2/1"];
 
   // Both move at once; the module's hook adds its text to what the model reads of its call.
   const first = await say(run, "go");
@@ -328,7 +328,7 @@ test("a module tool's call moves at once; loud and quiet notes, a host's withdra
 
 test("the model lists its calls, waits on one, whose end its wait shows in place of a note, and cancels another", async () => {
   const crawl = slowTool({ wait: 0 }, {}, { name: "crawl" });
-  const [H1, H2] = ["r/loop#0/chat/1/0", "r/loop#0/chat/1/1"];
+  const [H1, H2] = ["r/loop#0/chat/2/0", "r/loop#0/chat/2/1"];
   const replies = [
     callReply(["crawl", {}, "c1"], ["build", {}, "c2"]), textReply("started"), // turn 1: "go"
     callReply(["background_list", {}, "b1"]), // turn 2: "how is it going?"
@@ -367,7 +367,7 @@ test("Esc moves a call still in its window, whose end note then starts a turn; a
     textReply("probe ran out of time"), // turn 6: probe's end note, and c4's cancel note
   ];
   const run = await start({ crawl: crawl.tool, probe: probe.tool }, ["crawl", "probe"], replies, 6);
-  const [H1, H2, H3, H4, P1] = ["r/loop#0/chat/1/0", "r/loop#1/chat/1/0", "r/loop#2/chat/1/0", "r/loop#4/chat/1/0", "r/loop#4/chat/1/1"];
+  const [H1, H2, H3, H4, P1] = ["r/loop#0/chat/2/0", "r/loop#1/chat/2/0", "r/loop#2/chat/2/0", "r/loop#4/chat/2/0", "r/loop#4/chat/2/1"];
 
   /** Send `text`, and press Esc (`options`) once the turn's crawl call, the `n`th, runs in its window. */
   const cut = async (text: string, n: number, options: { cancelBackground?: boolean } = {}) => {
@@ -455,7 +455,7 @@ test("a process that exits leaves its calls open; the next advance reconciles th
   const crawl = slowTool({ wait: 0 }, {}, { name: "crawl" });
   const drive = { log, env, tools: { crawl: crawl.tool }, models: serving(model), background: { onNote: (note: NoteEvent) => void notes.push(note) } };
   const run: Run = { dir, log, flow, env, model, flag, notes, drive };
-  const [H1, H2] = ["r/loop#0/chat/1/0", "r/loop#0/chat/1/1"];
+  const [H1, H2] = ["r/loop#0/chat/2/0", "r/loop#0/chat/2/1"];
 
   // Both calls are open, and their owner's lease, which its file still names, is free.
   const exited = views(run);

@@ -49,7 +49,7 @@ import {
   type Value,
   writeAsText,
 } from "../typesys/values.ts";
-import { apiKeyEnvNames } from "../llm_clients/api_key_env.ts";
+import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES } from "../llm_clients/api_key_env.ts";
 import { AuthError } from "../llm_clients/auth/index.ts";
 import { defaultEmbed } from "../llm_clients/factory.ts";
 import { ConnectionStore, StorageError } from "../llm_clients/auth/store.ts";
@@ -57,9 +57,9 @@ import {
   type AgentConfig,
   type Connection,
   connectionCredentials,
+  connectionView,
   defaultEmbedding,
-  keyIdentity,
-  usedVariable,
+  envConnectionId,
 } from "../llm_clients/connection.ts";
 import { checkInputNames } from "../nodes/binding.ts";
 import { type Parameter, TOOLS_OFFERED_STEP, type ToolOffer } from "../nodes/contracts.ts";
@@ -917,15 +917,15 @@ interface ResumeKeyContext extends KeyCheckContext {
 }
 
 /**
- * Require the first set variable of `envVars` to hold the key a recorded run started with.
+ * Require the first set variable of `envVars` to hold a key, the one its run used when it recorded one.
  *
  * Only a missing key prompts, at `context.terminal`, for the first variable; a typed key that
  * passes is `set` there in `context.env`, as a fresh run's prompted key is.
  *
  * @param provider The provider name shown in prompts and errors.
  * @param envVars The variables the provider's client reads its key from, in its order.
- * @param identity The recorded `keyIdentity` of the key, or `null` when the record has none, in
- *   which case any non-empty key passes.
+ * @param bound The environment connection the run bound, read from the one variable of `envVars`; `null`
+ *   when it bound none yet, in which case any non-empty key passes.
  * @throws {ResumeKeyError} The key is set but differs from the recorded one, is missing with no
  *   terminal, is declined or left empty `current().maxKeyPrompts` times, or a typed key differs
  *   from the recorded one.
@@ -934,13 +934,16 @@ interface ResumeKeyContext extends KeyCheckContext {
 async function resumeEnvKey(
   provider: string,
   envVars: readonly string[],
-  identity: string | null,
+  bound: Connection | null,
   { env, terminal, signal }: ResumeKeyContext,
 ): Promise<void> {
+  // Told at the endpoint it had then, so that one changed since isn't called another key.
+  const another = (name: string, key: string) =>
+    bound !== null && envConnectionId(name, bound.endpoint, key) !== bound.id;
   for (const name of envVars) {
     const existing = env.read(name);
     if (!existing) continue;
-    if (identity !== null && keyIdentity(existing) !== identity) {
+    if (another(name, existing)) {
       throw new ResumeKeyError(`$${name} is not the key this run started with; set it to that key and resume again`);
     }
     return;
@@ -963,7 +966,7 @@ async function resumeEnvKey(
     if (answer === null) throw new ResumeKeyError(cancelled);
     const key = answer.trim();
     if (!key) continue;
-    if (identity !== null && keyIdentity(key) !== identity) {
+    if (another(envVar, key)) {
       throw new ResumeKeyError(
         `the key entered is not the one this run started with; set $${envVar} to that key and resume again`,
       );
@@ -978,18 +981,15 @@ async function resumeEnvKey(
  * Check that the recorded model configs of a resumed run can authenticate (`advance`'s
  * `checkLlmConfigs`).
  *
- * Like a fresh run's preflight, it requires each provider's environment key unless the agent
- * recorded a saved login; it also requires an OpenAI environment key to be the one the run started
- * with. Only a missing key prompts. Each distinct connection then resolves what its calls send
- * (`connectionCredentials`), so one that is gone, replaced or refused fails here instead of at the
- * first model call.
+ * A key variable a started agent's connection is read from must hold the key the run bound, and an agent
+ * that hasn't started must have a connection to request. Only a missing key prompts. Each connection a
+ * started agent bound then resolves what its calls send (`connectionCredentials`), so one that is gone,
+ * replaced or refused fails here instead of at the first model call.
  *
  * @param effective The recorded effective model map, keyed by static agent path, with the config
- *   each started call-time agent recorded. Only each config's `provider` and
- *   `_connection` are read.
+ *   each started agent recorded, which holds the connection it bound.
  * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
  *   prompt, or a recorded connection can no longer resolve its credentials.
- * @throws {RangeError} As `connectionCredentials` does, for invalid connection metadata.
  * @throws The signal's reason when the stop closes a prompt or ends the wait for a saved login another
  *   process is refreshing.
  */
@@ -997,32 +997,31 @@ async function checkResumeCredentials(
   effective: Readonly<Record<string, AgentConfig>>,
   context: ResumeKeyContext,
 ): Promise<void> {
-  const { signal, connections: store } = context;
   const env = context.env.read;
-  const connections: [string, Connection | null][] = [];
+  const store = context.connections ?? new ConnectionStore(null, { env });
+  const used: { provider: string; name: string | null; bound: Connection | null }[] = [];
   for (const config of Object.values(effective)) {
-    const used: [string, Connection | null] = [
-      config["provider"] as string,
-      (config["_connection"] as Connection | undefined) ?? null,
-    ];
-    if (!connections.some((other) => isDeepStrictEqual(other, used))) connections.push(used);
+    const name = (config["connection"] as string | undefined) ?? null;
+    const bound = (config["_connection"] as Connection | undefined) ?? null;
+    const each = { provider: config["provider"] as string, name, bound };
+    if (!used.some((other) => isDeepStrictEqual(other, each))) used.push(each);
   }
-
-  for (const [provider, connection] of connections) {
-    if (connection?.source === "store" || connection?.source === "missing") continue;
-    // Only OpenAI's record holds the key's identity.
-    const identity = connection?.credential_id ?? null;
-    if (identity !== null || usedVariable(provider, env) === null) {
-      await resumeEnvKey(provider, apiKeyEnvNames(provider), identity, context);
+  try {
+    for (const { provider, name, bound } of used) {
+      const requested = bound?.name ?? name ?? connectionView(store, env).providerDefault(provider);
+      const variable = ENV_CONNECTION_VARIABLES.find((each) => requested === `env:${each.variable}`);
+      if (requested === null) await resumeEnvKey(provider, apiKeyEnvNames(provider), null, context);
+      else if (variable !== undefined && variable.method !== "none") {
+        await resumeEnvKey(provider, [variable.variable], bound, context);
+      }
     }
-  }
-  for (const [provider, connection] of connections) {
-    try {
-      await connectionCredentials(connection, provider, { env, store, signal });
-    } catch (error) {
-      if (!(error instanceof AuthError)) throw error;
-      throw new ResumeKeyError(error instanceof StorageError ? resumeAdvice(error) : error.message, { cause: error });
+    for (const { name, bound } of used) {
+      if (bound === null) continue;
+      await connectionCredentials(bound, { name: name ?? bound.name, env, store, signal: context.signal });
     }
+  } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
+    throw new ResumeKeyError(error instanceof StorageError ? resumeAdvice(error) : error.message, { cause: error });
   }
 }
 

@@ -57,9 +57,7 @@ import { itemDeclaredType, localTypes, nodeOutputType } from "./compile/declared
 import { buildGrow } from "./compile/expand.ts";
 import {
   applyEffectiveLlmMap,
-  callTimeSelection,
   inFlightLlmConfigs,
-  knownCallTimeProviders,
   resolveRunLlm,
   type RunLLM,
   staticAgentLabels,
@@ -112,18 +110,14 @@ import { credentialFieldError } from "./llm_clients/config.ts";
 import {
   type AgentConfig,
   blockProblem,
-  checkAzureResource,
   checkModelConfig,
   type Connections,
-  type ConnectionSnapshot,
-  connectionSnapshot,
   connectionsOption,
-  legacyConnectionConfig,
-  legacyConnectionMap,
+  type ConnectionView,
+  defaultsView,
   refusedBlock,
-  type SelectionRecord,
+  requestedNow,
   splitModelConfig,
-  usedHostKey,
 } from "./llm_clients/connection.ts";
 import { defaultModelAccess, embedsOnEnvironment, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
@@ -1684,14 +1678,9 @@ function checkMemoryEmbeds(bindings: readonly MemoryBinding[], connections: Conn
   }
 }
 
-/** A run's `RunStarted.call_time_llm`: the call-time agents' bases and the selection they bind from. */
-type CallTimeLlm = {
-  selection: SelectionRecord;
-  agents: Record<string, AgentConfig>;
-};
-
 /**
- * Reject any agent config its model call would reject, before the run starts.
+ * Reject any agent config its model call would reject, before the run starts: a provider block the
+ * connection it requests now refuses, say. One that isn't there is left to the agent's start.
  *
  * @param effectiveLlm The effective model map, keyed by static agent path.
  * @param labels The authored site of each synthesized agent's `llm_config`, keyed by static agent
@@ -1699,8 +1688,7 @@ type CallTimeLlm = {
  * @param located The `llm_config` subject of each agent whose layers carry values
  *   (`valueConfigSubjects`), keyed by static agent path; its message names the subject, and the
  *   provider's block when the block is what is refused.
- * @param env The run's environment.
- * @param given Whether a host gave the run's models, which send what they like.
+ * @param view The run start's connections, or `null` for models that bind none.
  * @throws RangeError when a config would be rejected by its model call; the message names its agent
  *   path, or the authored site of a synthesized agent.
  */
@@ -1708,21 +1696,19 @@ function checkEffectiveLlm(
   effectiveLlm: Readonly<Record<string, Readonly<AgentConfig>>>,
   labels: ReadonlyMap<string, string>,
   located: ReadonlyMap<string, string>,
-  env: Env,
-  given: boolean,
+  view: ConnectionView | null,
 ): void {
   for (const [path, config] of Object.entries(effectiveLlm)) {
-    // Whether the config itself passed, so that what is refused is where its call goes.
-    let passed = false;
+    // The block refused; none when its connection is.
+    let block = "";
     try {
-      const [validated, connection] = checkModelConfig(config);
-      passed = true;
-      if (!given) checkAzureResource(validated, connection, env);
+      const bound = view === null ? config : requestedNow(view, config);
+      block = refusedBlock(bound).slice(1);
+      checkModelConfig(bound);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       const subject = located.get(path);
       if (subject !== undefined) {
-        const block = passed ? "" : refusedBlock(config).slice(1);
         throw new YianRangeError(blockProblem(subject, block, error.message), { cause: error });
       }
       const where = labels.get(path) ?? `Agent ${reprText(path)}`;
@@ -1785,21 +1771,18 @@ export function runStartInputs(
  * @param compiled The run's private flow copy; its agents get their effective configs.
  * @param coerced The supplied inputs, already coerced at the run boundary.
  * @param llmConfig The host layer.
- * @param snapshot The one selection snapshot that determines every agent's defaults.
- * @returns The resolved configurations, before any connection is bound.
+ * @param view The connections every agent's defaults come from (`defaultsView`).
+ * @returns The resolved configurations.
  * @throws RangeError as `resolveRunLlm` throws it.
  */
 export function runStartLlm(
   compiled: CompiledFlow,
   coerced: Readonly<Record<string, unknown>>,
   llmConfig: Readonly<Record<string, unknown>>,
-  snapshot: ConnectionSnapshot,
+  view: ConnectionView | null,
 ): RunLLM {
   return resolveRunLlm(compiled, llmConfig, {
-    defaults: snapshot.defaults,
-    providerModels: snapshot.providerModels,
-    strayModel: snapshot.strayModel,
-    defaultError: snapshot.defaultError,
+    view,
     runInputs: runStartInputs(compiled.nodes.get(compiled.startId)!.params ?? [], coerced),
   });
 }
@@ -1860,21 +1843,13 @@ async function startRun(
     const runLlmConfig = fromHost(options.llmConfig ?? {}, "llm_config");
     if (!isRecord(runLlmConfig)) throw new YianTypeError("llmConfig must be a record or null");
 
-    // One selection snapshot determines every static agent before RunStarted, and what each agent
-    // resolved only when it runs binds from.
-    const snapshot = connectionSnapshot({ env, store: models.connections });
-    const runLlm = runStartLlm(privateFlow, coerced, runLlmConfig, snapshot);
-    const effectiveLlm = snapshot.bind(runLlm.effective);
-    // Each call-time agent's provider when run start already knows it: it limits the recorded
-    // selection.
-    const known = knownCallTimeProviders(privateFlow, runLlm.callTime, snapshot.defaults);
-    let callTimeLlm: CallTimeLlm | null = null;
-    if (Object.keys(runLlm.callTime).length > 0) {
-      callTimeLlm = { selection: callTimeSelection(snapshot, known), agents: runLlm.callTime };
-    }
+    // One view gives every static agent what its layers leave out. An agent binds its connection when
+    // it starts.
+    const view = defaultsView(models.connections, env);
+    const { effective: effectiveLlm, callTime } = runStartLlm(privateFlow, coerced, runLlmConfig, view);
+    const callTimeLlm = Object.keys(callTime).length > 0 ? callTime : null;
     applyEffectiveLlmMap(privateFlow, effectiveLlm, callTimeLlm);
-    const given = (options.models ?? null) !== null;
-    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow), env, given);
+    checkEffectiveLlm(effectiveLlm, staticAgentLabels(privateFlow), valueConfigSubjects(privateFlow), view);
 
     // Last before the log: a memory read now is each memory's recall for the whole run.
     memories = await RunMemories.open(memoryBound, {
@@ -2210,14 +2185,11 @@ function recordedSkills(flow: CompiledFlow, skills: ReadonlyMap<string, Skill> |
 
 /**
  * @internal A check of the recorded model configs before a resume appends anything (the CLI's
- * credential check). It gets a copy of the recorded effective map plus each started call-time
- * agent's recorded config keyed by its node id (old OpenAI records adapted to their legacy
- * connection). A throw, or a rejection of the promise it returns, stops the resume and appends
- * nothing.
+ * credential check). It gets a copy of the recorded effective map plus each started agent's recorded
+ * config keyed by its node id. A throw, or a rejection of the promise it returns, stops the resume
+ * and appends nothing.
  */
-export type LlmConfigsCheck = (
-  configs: Record<string, AgentConfig>,
-) => unknown;
+export type LlmConfigsCheck = (configs: Record<string, AgentConfig>) => unknown;
 
 /** The options of one `advance` call. */
 export interface AdvanceOptions {
@@ -2377,10 +2349,10 @@ export interface AdvanceOptions {
  * @throws RangeError when the log's prefix is invalid, the run's flow was built in code and no
  *   `flow` was passed, or its flow files were recorded and one was, `codeRoot` isn't the recorded
  *   code root, the flow fingerprint differs, the worker count is negative, a recorded agent config
- *   has an invalid field, or, for an unfinished run, its agents used a key its host passed (before
- *   anything is appended), a tool or skill check of `runFlow` fails, a granted tool's spec, a
- *   granted tool module's tool's spec or a skill's text differs from the recorded one (`resume
- *   refused: tools.<name> description differs from the recorded one`, `resume refused:
+ *   has an invalid field, or, for an unfinished run, it was given its own `connections` and this
+ *   call isn't (before anything is appended), a tool or skill check of `runFlow` fails, a granted
+ *   tool's spec, a granted tool module's tool's spec or a skill's text differs from the recorded one
+ *   (`resume refused: tools.<name> description differs from the recorded one`, `resume refused:
  *   tool_modules.<key>.<name> ...`), a server an AGENT grants that the run started with unopened is
  *   passed as a tool, a group or an open server, a `tools` server was opened by, or given to,
  *   another run in progress, or a started call-time agent resolves to another config than the one it
@@ -2497,10 +2469,8 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         warn(`run log ${log} was started by yian ${start.yianVersion}; resuming it with yian ${VERSION}`);
       }
       const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
-      // A started call-time agent resumes with the config it recorded; one not yet started is
-      // checked when it resolves.
-      const callTime = state.callTimeLlm as CallTimeLlm | null;
-      if (callTime !== null && callTime.selection.host !== null) throw new YianRangeError(HOST_KEY_RUN);
+      // A started agent goes on with the config and the connection it recorded; one not yet started is
+      // checked when it starts.
       const inFlight = inFlightLlmConfigs(state.flow.nodes, state.nodeSteps);
       const recordedLlm = { ...state.effectiveLlmByStaticPath, ...inFlight };
       checkRecordedLlmFields(
@@ -2509,7 +2479,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         staticPathKeys(Object.keys(inFlight)),
       );
       if (options.checkLlmConfigs != null) {
-        await options.checkLlmConfigs(legacyConnectionMap(recordedLlm));
+        await options.checkLlmConfigs(recordedLlm);
       }
       // Skills need no server, so a changed one is refused before any server starts, as is a server
       // passed as something else.
@@ -3730,8 +3700,8 @@ export interface RunInspection {
    * run ended; `unstarted` when the log ends inside its run start, before its inputs were recorded,
    * so `advance` refuses it (delete the log and start the run again); `waiting` when its last
    * segment ended with every unsettled node waiting (on a take, a sleep or a host call); `stopped`
-   * when the host stopped the last segment; otherwise `crashed` (the process ended without a stop).
-   * A `waiting`, `stopped` or `crashed` run can be advanced.
+   * when the host, or a connection fault, stopped the last segment (`stop`); otherwise `crashed`
+   * (the process ended without a stop). A `waiting`, `stopped` or `crashed` run can be advanced.
    */
   readonly status: RunStatus;
   /**
@@ -4423,9 +4393,9 @@ export async function agentCall(
   const rebuilt = (attempt: NumberedStep) => rebuiltRequests?.requests.get(attempt.n - 1) ?? null;
   const last = attempts.at(-1)!;
   const { request, unrebuilt } = rebuilt(last) ?? { request: null, unrebuilt: "steps" };
-  // A call-time agent's config is its latest `llm_config` step before the call.
+  // Its latest `llm_config` step before the call.
   const recorded = inFlightLlmConfigs(state.flow.nodes, new Map([[nodeId, steps.slice(0, attempts[0]!.n - 1)]]));
-  const config = recorded[nodeId] ?? state.effectiveLlmByStaticPath[staticPathOf(nodeId)] ?? {};
+  const config = recorded[nodeId] ?? {};
   const output = last.step["output"];
   return {
     nodeId,
@@ -5469,26 +5439,19 @@ function staticPathKeys(nodeIds: Iterable<string>): Map<string, string> {
 }
 
 /**
- * Why a run whose host passed its provider key, when hosts still passed keys, isn't resumed: the key
- * isn't recorded, and another one must not take its place.
- */
-const HOST_KEY_RUN =
-  "this run used a provider key its host passed (llm_config.api_key), which yian no longer takes; start a new run";
-
-/**
  * @internal Check the public fields of each recorded agent config before a resume appends.
  *
  * A record written before a key was retired may carry it set; resuming would then run with a config
- * the current carrier refuses. One written when hosts passed keys may say its agent used such a key.
+ * the current carrier refuses.
  *
  * @param effective The recorded configs: the effective model map keyed by static agent path, and
- *   the config of each started call-time agent keyed by its runtime id.
+ *   the config of each started agent keyed by its runtime id, with the connection it bound.
  * @param labels The authored site of each synthesized agent's `llm_config`, keyed by static agent
  *   path; a message names it instead of the path.
  * @param staticPaths The static path of each runtime id in `effective`, under which its label is
  *   looked up; other keys are static paths already.
- * @throws RangeError when a config has an invalid or retired field, or used a key its host passed;
- *   the message names its agent path or runtime id, or the authored site of a synthesized agent,
+ * @throws RangeError when a config has an invalid or retired field, or an invalid connection; the
+ *   message names its agent path or runtime id, or the authored site of a synthesized agent,
  *   and never echoes values.
  */
 export function checkRecordedLlmFields(
@@ -5498,8 +5461,7 @@ export function checkRecordedLlmFields(
 ): void {
   for (const [path, config] of Object.entries(effective)) {
     try {
-      if (usedHostKey(config)) throw new YianRangeError(HOST_KEY_RUN);
-      splitModelConfig(legacyConnectionConfig(config));
+      splitModelConfig(config);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       const where = labels.get(staticPaths.get(path) ?? path) ?? `Agent ${reprText(path)}`;
@@ -5710,7 +5672,7 @@ export function replayCompiledRunLog(
   }
 
   const privateFlow = copyGraph(flow);
-  applyEffectiveLlmMap(privateFlow, legacyConnectionMap(first.effectiveLlmByStaticPath), first.callTimeLlm);
+  applyEffectiveLlmMap(privateFlow, first.effectiveLlmByStaticPath, first.callTimeLlm);
   const state = replayRecords(new RunState(privateFlow, { resultContract }), canonical, {
     growBuilder: buildGrow,
     onPrepared,

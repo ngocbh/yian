@@ -246,7 +246,7 @@ test("azure endpoint base stripping", async () => {
   vars.set("OPENAI_API_VERSION", "2024-02-01");
   // A portal's v1 surface is stripped back to the base resource URL.
   vars.set("AZURE_OPENAI_ENDPOINT", "https://res.openai.azure.com/openai/v1");
-  const model = await build({ provider: "azure", model: "gpt-4o", base_url: "https://res.openai.azure.com/" });
+  const model = await build({ provider: "azure", model: "gpt-4o" });
   expect(model.route.baseUrl).toBe("https://res.openai.azure.com");
 });
 
@@ -256,14 +256,14 @@ test("azure reads no deployment from the environment", async () => {
   vars.set("AZURE_OPENAI_ENDPOINT", "https://res.openai.azure.com");
   vars.set("AZURE_OPENAI_DEPLOYMENT_NAME", "env-deployment");
   for (const deployment of ["gpt-5.5", "gpt-4.1"]) {
-    const model = await build({ provider: "azure", model: deployment, base_url: "https://res.openai.azure.com/" });
+    const model = await build({ provider: "azure", model: deployment });
     expect(model.route.url()).toBe(
       `https://res.openai.azure.com/openai/deployments/${deployment}/chat/completions?api-version=2024-02-01`,
     );
   }
 });
 
-test("azure without base_url goes to AZURE_OPENAI_ENDPOINT, and without either says to set it", async () => {
+test("azure goes to AZURE_OPENAI_ENDPOINT, and without it says to set it", async () => {
   vars.set("AZURE_OPENAI_API_KEY", "x");
   vars.set("OPENAI_API_VERSION", "2024-02-01");
   vars.set("AZURE_OPENAI_ENDPOINT", "https://env-resource.openai.azure.com");
@@ -487,7 +487,7 @@ describe("llm_config.api", () => {
       "http://localhost:8000/v1/responses",
       "OpenAIResponses",
     ]);
-    expect(await routed({ provider: "azure", model: "pro-east", base_url: AZURE })).toEqual([
+    expect(await routed({ provider: "azure", model: "pro-east" })).toEqual([
       "https://res.openai.azure.com/openai/deployments/pro-east/chat/completions?api-version=2025-03-01-preview",
       "OpenAIChat",
     ]);
@@ -502,11 +502,11 @@ describe("llm_config.api", () => {
       "https://api.deepseek.com/responses",
       "OpenAIResponses",
     ]);
-    expect(await routed({ provider: "azure", model: "pro-east", base_url: AZURE, api: "responses" })).toEqual([
+    expect(await routed({ provider: "azure", model: "pro-east", api: "responses" })).toEqual([
       "https://res.openai.azure.com/openai/responses?api-version=2025-03-01-preview",
       "OpenAIResponses",
     ]);
-    expect(await routed({ provider: "azure", model: "my-codex", base_url: AZURE, api: "chat" })).toEqual([
+    expect(await routed({ provider: "azure", model: "my-codex", api: "chat" })).toEqual([
       "https://res.openai.azure.com/openai/deployments/my-codex/chat/completions?api-version=2025-03-01-preview",
       "OpenAIChat",
     ]);

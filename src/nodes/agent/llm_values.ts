@@ -5,8 +5,8 @@
  * blocks from values), or a `Binding` (the whole record from one value). The helpers here find a
  * layer's value leaves and the references they read, decide which lower-layer values a higher
  * layer leaves able to contribute, carry an agent's node and own-flow layers as one reserved
- * binding, resolve that binding against a pool, check the resolved layers, and build a call-time
- * agent's config. Precedence and merge granularity follow `mergeLlmConfig`.
+ * binding, resolve that binding against a pool, check the resolved layers, merge a call-time agent's,
+ * and bind an agent start's config to its connection. Precedence and merge granularity follow `mergeLlmConfig`.
  *
  * Knows about: diagnostics, expr, llm_clients, nodes/binding, nodes/contracts and typesys.
  */
@@ -20,11 +20,15 @@ import {
   mergeLlmConfig,
   SUPPORTED_LLM_PROVIDERS,
 } from "../../llm_clients/config.ts";
+import { ConnectionFault } from "../../llm_clients/auth/common.ts";
 import {
   type AgentConfig,
+  bindConnection,
   blockProblem,
   checkModelConfig,
-  type ConnectionSnapshot,
+  type Connection,
+  type ConnectionView,
+  otherProvider,
   refusedBlock,
 } from "../../llm_clients/connection.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../../llm_clients/layers.ts";
@@ -74,18 +78,17 @@ export function declaredCredentialError(names: Iterable<string>): string | null 
  *
  * `path` is the agent's static path. `base` holds the layers below the agent's node and own-flow
  * layers: the enclosing flows' layers and the host layer, merged; empty under `inherit: false`.
- * `selection` is the run's recorded selection: the defaults and saved models the resolved config
- * falls back to, and the connection it binds.
+ * `template` is the agent's reserved `__llm_config` binding, as written.
  */
 export class CallTimeLLM {
   readonly path: string;
   readonly base: Readonly<Record<string, unknown>>;
-  readonly selection: ConnectionSnapshot;
+  readonly template: Binding;
 
-  constructor(fields: { path: string; base: Readonly<Record<string, unknown>>; selection: ConnectionSnapshot }) {
+  constructor(fields: { path: string; base: Readonly<Record<string, unknown>>; template: Binding }) {
     this.path = fields.path;
     this.base = fields.base;
-    this.selection = fields.selection;
+    this.template = fields.template;
     Object.freeze(this);
   }
 }
@@ -496,13 +499,33 @@ export function fieldWhere(subject: string, field: ValuePath): string {
   return subject + field.map((part) => `.${part}`).join("");
 }
 
+/** How messages name an agent's `llm_config`: `site` up to the field, `callsite` after it. */
+interface Named {
+  readonly path: string;
+  readonly label: string | null;
+  readonly site: string;
+  readonly callsite: string;
+}
+
+/** Return how messages name the `llm_config` of the agent at static `path`, or of a synthesized one by `label`. */
+function named(path: string, label: string | null): Named {
+  const site = label || `node ${reprText(path)} llm_config`;
+  const subject = agentLabel(label, parentPath(path)) || site;
+  // A nested label names its callsite after the field: `<label>.model in 'sub'`.
+  return { path, label, site, callsite: subject.slice(site.length) };
+}
+
+/** Return the static path of the callsite an agent is in; empty at the run's flow. */
+function parentPath(path: string): string {
+  return path.slice(0, Math.max(0, path.lastIndexOf("/")));
+}
+
 /**
- * Resolve and check a call-time agent's config.
+ * Resolve a call-time agent's layers into the config its start binds (`bindStart`).
  *
  * The node and own-flow layers resolve against `pool` and are each checked as an authored layer
- * is. They merge over the recorded base, the defaults and saved models of the recorded selection
- * fill the gaps, and the selection binds the connection. The result has the shape of a
- * `RunStarted` map entry. It is then checked as the model call would check it.
+ * is. They merge over the recorded base. Pure: it reads no connection or default, so a replay gives the
+ * same config.
  *
  * @param template The agent's reserved `__llm_config` binding.
  * @param pool The pool its values read.
@@ -510,9 +533,9 @@ export function fieldWhere(subject: string, field: ValuePath): string {
  * @param options.label The authored site of a synthesized agent's `llm_config`, named instead of
  *   its path.
  * @param options.declared As `resolveLayers` takes it.
- * @returns The canonical config.
+ * @returns The merged layers, which may leave the provider, model and connection out.
  * @throws {BindingError} A value breaks its tag (`binding.type`) or fails to resolve (its own
- *   code), or the resolved config is refused (`contract.input`). The message names the field,
+ *   code), or a resolved layer is refused (`contract.input`). The message names the field,
  *   under `node '<path>' llm_config` or the label, and the origin is that field's authored site
  *   when known.
  */
@@ -523,12 +546,8 @@ export function callTimeConfig(
   options: { label: string | null; declared?: DeclaredTypes | null },
 ): AgentConfig {
   const { label, declared = null } = options;
-  const path = callTime.path;
-  const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
-  const site = label || `node ${reprText(path)} llm_config`;
-  const subject = agentLabel(label, parent) || site;
-  // A nested label names its callsite after the field: `<label>.model in 'sub'`.
-  const callsite = subject.slice(site.length);
+  const { site, callsite } = named(callTime.path, label);
+  const parent = parentPath(callTime.path);
   const flowSubject = parent ? `flow ${reprText(parent)} llm_config` : "flow llm_config";
   const tree = (template.source as ValueTemplate).value as Record<string, unknown>;
   const [nodeLayer, flowLayer] = resolveLayers(template, pool, {
@@ -548,33 +567,76 @@ export function callTimeConfig(
       throw refused(error.message, fieldOrigin(template, [part, ...error.field]));
     }
   }
-  const { selection } = callTime;
-  let canonical: AgentConfig;
+  return mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, callTime.base));
+}
+
+/**
+ * Return `config`, what an agent start asks for, bound to its connection: what its calls use and its
+ * `llm_config` step records.
+ *
+ * With `view`, the connections there are now, the connection is the one `table`, the run's bindings so
+ * far, or the view gives (`bindConnection`), and it gives the provider and model `config` leaves out.
+ * `null` is a model access that binds none: the config must set both, and its `_connection` is `null`.
+ * The result is then checked as the model call would check it. Synchronous, as `bindConnection` is.
+ *
+ * @param agent.path The agent's static path.
+ * @param agent.label The authored site of a synthesized agent's `llm_config`.
+ * @param agent.callTime What run start fixed for a call-time agent; `null` for a static one, whose config
+ *   run start checked.
+ * @throws {ConnectionFault} The connection is gone or changed; or a static agent's now reaches another
+ *   provider, or an API that refuses its provider block, though run start took them.
+ * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection
+ *   refuses its provider or provider block (`contract.input`, with the field's authored site when
+ *   known).
+ */
+export function bindStart(
+  config: Readonly<AgentConfig>,
+  view: ConnectionView | null,
+  table: ReadonlyMap<string, Connection>,
+  agent: { path: string; label: string | null; callTime: CallTimeLLM | null },
+): AgentConfig {
+  const { callTime } = agent;
+  const { site, callsite, path, label } = named(agent.path, agent.label);
+  let bound: AgentConfig;
   try {
-    const config = resolveAgentConfig(mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, callTime.base)), {
-      defaults: selection.defaults,
-      providerModels: selection.providerModels,
-      strayModel: selection.strayModel,
-      path,
-      label,
-    });
-    canonical = selection.bindOne(config);
-    requireConcreteSelection(canonical, { path, label });
+    bound =
+      view === null
+        ? { ...resolveAgentConfig(config, { view, path, label }), _connection: null }
+        : bindConnection(view, table, config, { path, label });
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
     throw refused(error.message, null);
   }
+  const connection = bound["_connection"] as Connection | null;
+  // A field of a call-time config, at its authored site; else what run start took, and refuses now.
+  const refuse = (field: string, message: string, text = `${fieldWhere(site, [field])}${callsite}: ${message}`): Error => {
+    if (callTime !== null || connection === null) {
+      const origin =
+        callTime === null
+          ? null
+          : (fieldOrigin(callTime.template, ["node", field]) ?? fieldOrigin(callTime.template, ["flow", field]));
+      return refused(text, origin);
+    }
+    return new ConnectionFault({
+      code: "provider.connection_changed",
+      connection: bound["connection"] as string,
+      provider: bound["provider"] as string,
+      recordedId: table.get(bound["connection"] as string)?.id ?? null,
+      currentId: connection.id,
+      message: `connection '${bound["connection"]}' changed since the run started: ${text}`,
+    });
+  };
+  if (connection !== null && connection.provider !== bound["provider"]) {
+    throw refuse("connection", otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string));
+  }
   try {
-    checkModelConfig(canonical);
+    checkModelConfig(bound);
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
-    const block = refusedBlock(canonical);
-    const origin = block
-      ? (fieldOrigin(template, ["node", block.slice(1)]) ?? fieldOrigin(template, ["flow", block.slice(1)]))
-      : null;
-    throw refused(blockProblem(site, block.slice(1), error.message, callsite), origin);
+    const block = refusedBlock(bound).slice(1);
+    throw refuse(block, error.message, blockProblem(site, block, error.message, callsite));
   }
-  return canonical;
+  return bound;
 }
 
 /** Return the `contract.input` failure of a resolved config refused at a field. */

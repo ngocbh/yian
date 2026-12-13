@@ -218,7 +218,7 @@ function expectAgentCalls(seen: ToolContext[], db: Db): void {
     expect(ctx.runId).toBe("run-7f3a");
   }
   // The first reply is step 1 and its results steps 2 and 3, so the second reply is step 4.
-  expect(seen.map((ctx) => ctx.callId)).toEqual(["run-7f3a/worker/1/0", "run-7f3a/worker/1/1", "run-7f3a/worker/4/0"]);
+  expect(seen.map((ctx) => ctx.callId)).toEqual(["run-7f3a/worker/2/0", "run-7f3a/worker/2/1", "run-7f3a/worker/5/0"]);
   expect(new Set(seen.map((ctx) => ctx.callId)).size).toBe(3);
 }
 

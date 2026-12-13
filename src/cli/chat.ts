@@ -21,11 +21,7 @@ import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
 import { AuthError, ConnectionStore } from "../llm_clients/auth/index.ts";
-import {
-  connectionSnapshot,
-  type ConnectionSnapshot,
-  resolveModelConfig,
-} from "../llm_clients/connection.ts";
+import { absentConnection, connectionView, defaultsView, resolveRequested } from "../llm_clients/connection.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../llm_clients/config.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import {
@@ -41,6 +37,7 @@ import { pendingCalls, skillGrants } from "../run.ts";
 import { type Skill, SkillError } from "../skills/catalog.ts";
 import { checkMcpSdk, McpSdkMissingError } from "../tools/mcp.ts";
 import { toolGroups } from "../tools/registry.ts";
+import { YianRangeError } from "../typesys/errors.ts";
 import { DOCS, FLOWS } from "./bundled.ts";
 import { bundledSkill } from "./bundled_skill.ts";
 import { ChatRuns, type ChatRunsOptions, chatRunTools } from "./chat_run_tools.ts";
@@ -183,14 +180,11 @@ export async function loadChatFlow(env: Env, root: string): Promise<ComposedFlow
   });
 }
 
-/** The message `resolveModelConfig`'s `RangeError` has when no layer gives a provider and model. */
-const NO_MODEL = /^No model is set/;
-
 /**
- * The provider and model the chat's agents use under `layer` (`--provider`, `--model`) and the
- * defaults saved in `store` while none is chosen, or `null` when nothing gives them.
+ * The provider and model the chat's agents use under `layer` (`--provider`, `--model`), and the
+ * defaults of `env` and `store`, or `null` when nothing gives them.
  *
- * @throws {RangeError} As `resolveModelConfig` does for anything else, a bad default in `env` say.
+ * @throws {RangeError} When a default is bad, or the default connection is missing.
  * @throws {AuthError} When the saved logins can't be read.
  */
 function defaultModel(
@@ -198,27 +192,26 @@ function defaultModel(
   env: Env,
   store: ConnectionStore,
 ): ModelChoice | null {
-  let config: Readonly<Record<string, unknown>>;
-  try {
-    config = resolveModelConfig({ ...layer }, { env, store });
-  } catch (error) {
-    if (error instanceof RangeError && NO_MODEL.test(error.message)) return null;
-    throw error;
-  }
-  return { provider: config["provider"] as string, model: config["model"] as string };
+  const view = defaultsView(store, env)!;
+  const requested = resolveRequested(view, layer);
+  const provider = requested?.provider ?? layer["provider"] ?? null;
+  const model = requested === null ? (layer["model"] ?? view.defaultModel) : requested.model;
+  if (provider !== null && model !== null) return { provider, model };
+  if (requested === null || requested.connection !== null) return null;
+  throw new YianRangeError(absentConnection(requested.name, { provider, isDefault: true }));
 }
 
-/** How `provider` is reached under the logins of `env` and `store` (`loginLabel`); null when they can't be read. */
-function loginOf(provider: string, env: Env, store: ConnectionStore): string | null {
-  let snapshot: ConnectionSnapshot;
+/**
+ * How the connection `layer` requests of `env` and `store` is reached (`loginLabel`); null when they
+ * can't be read.
+ */
+function loginOf(layer: { provider?: string }, env: Env, store: ConnectionStore): string | null {
   try {
-    snapshot = connectionSnapshot({ env, store });
+    return loginLabel(resolveRequested(connectionView(store, env), layer)?.connection ?? null);
   } catch (error) {
     if (error instanceof RangeError || error instanceof AuthError) return null;
     throw error;
   }
-  const { connections } = snapshot;
-  return loginLabel(Object.hasOwn(connections, provider) ? connections[provider] : null);
 }
 
 /**
@@ -853,7 +846,8 @@ export async function chat(
     if (view !== null) {
       const home = env("HOME");
       const cwd = homePath(reachedAs(root, env("PWD")), home, realHome(home));
-      const info = { model: name, login: loginOf(model.provider, env, connections), cwd, focus };
+      const login = loginOf(model === defaults ? cliLayer(options) : model, env, connections);
+      const info = { model: name, login, cwd, focus };
       const box = chatBanner(info, out.stderrStream, env);
       await out.stderr.write(`${box}${view.note(sanitize(hint))}`);
       view.model(name);

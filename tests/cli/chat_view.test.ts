@@ -112,7 +112,7 @@ function envWith(extra: Record<string, string> = {}): Env {
   const values: Record<string, string> = {
     HOME: home,
     XAI_API_KEY: "test-xai-key",
-    YIAN_DEFAULT_PROVIDER: "xai",
+    YIAN_DEFAULT_CONNECTION: "env:XAI_API_KEY",
     YIAN_DEFAULT_MODEL: "grok-4.3",
     ...extra,
   };
@@ -196,11 +196,9 @@ function reported(status: ChildStatus, label = "hello r1", heard: readonly Heard
 
 describe("the banner's pieces", () => {
   test("loginLabel names a subscription and a key that is there", () => {
-    expect(loginLabel({ method: "subscription", source: "store" })).toBe("ChatGPT login");
-    expect(loginLabel({ method: "api_key", source: "environment" })).toBe("API key");
-    expect(loginLabel({ method: "api_key", source: "store" })).toBe("API key");
-    expect(loginLabel({ method: "api_key", source: "missing" })).toBeNull();
-    expect(loginLabel(undefined)).toBeNull();
+    expect(loginLabel({ method: "subscription" })).toBe("ChatGPT login");
+    expect(loginLabel({ method: "api_key" })).toBe("API key");
+    expect(loginLabel(null)).toBeNull();
   });
 
   test("homePath shows the home as ~", () => {

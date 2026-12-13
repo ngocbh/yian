@@ -499,7 +499,7 @@ test("a layer with a credential field is refused however it is given, and never 
     for (const llmConfig of layers) {
       for (const give of [() => childRuns({ llmConfig }), () => children.setLlmConfig(llmConfig)]) {
         expect(give).toThrow(RangeError);
-        expect(give).toThrow(`llm_config.${field} is `);
+        expect(give).toThrow(field === "base_url" ? "`base_url` was removed: " : `llm_config.${field} is `);
         expect(give).not.toThrow(SECRET);
       }
     }
@@ -2279,7 +2279,7 @@ describe("approve", () => {
     "a held call that is itself an approve shows the owner's hook the call it would release",
     async () => {
       const MID = "id: mid\nname: mid\nnodes:\n  work: {kind: agent, tools: [spawn, flows], prompt: Mid work., output: !str}\n";
-      const deep = `${CHAT}-r1-r2/say/1/0`;
+      const deep = `${CHAT}-r1-r2/say/2/0`;
       const scripts: Record<string, ScriptedModel> = {
         "Shout hi.": new ScriptedModel([callReply(["shout", { text: "rm -rf /" }, "t1"]), textReply("done")], XAI),
         "Mid work.": new ScriptedModel(

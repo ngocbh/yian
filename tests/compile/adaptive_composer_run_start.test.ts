@@ -49,7 +49,7 @@ output: \${w.output}
 /** Replay `text`'s resolved map without the model at `path`; return the error message. */
 async function replayWithoutModel(text: string, path: string): Promise<string> {
   const flow = (await loadFlow(text)).compiled;
-  const effective = resolveRunLlm(copyGraph(flow), {}, { defaults: { provider: "openai", model: "m" } }).effective;
+  const effective = resolveRunLlm(copyGraph(flow), { provider: "openai", model: "m" }, { view: null }).effective;
   delete effective[path]!["model"];
   try {
     applyEffectiveLlmMap(copyGraph(flow), effective);
@@ -102,20 +102,26 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 /** The run's ask handler, declaring the gate's context input `proj`; never reached. */
 const ASK_TOOL = { handler: () => "unused", inputs: { proj: { type: "string" } } };
 
+// A key, and no endpoint to send it to.
+const env = hostEnv(dir, { AZURE_OPENAI_API_KEY: "private-key" });
+
 /** The message of the `RangeError` running `text` on `inputs` rejects with. */
 async function runStartError(text: string, inputs: Record<string, unknown>): Promise<string> {
-  const error = await rejected(runFlow(await loadFlow(text), inputs, { env: hostEnv(dir), tools: { ask: ASK_TOOL } }));
+  const error = await rejected(runFlow(await loadFlow(text), inputs, { env, tools: { ask: ASK_TOOL } }));
   expect(error).toBeInstanceOf(RangeError);
   return (error as RangeError).message;
 }
 
+const REFUSED =
+  "The environment connection env:AZURE_OPENAI_API_KEY can't be used: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint";
+
 test("a run start error names the gate", async () => {
   const message = await runStartError(GATE_FLOW.replace(OPENAI, AZURE), { proj: "x" });
-  expect(message).toStartWith(`${LLM_SITE}: set AZURE_OPENAI_ENDPOINT to the Azure OpenAI resource endpoint`);
+  expect(message).toStartWith(`${LLM_SITE}: ${REFUSED}`);
   expect(message).not.toContain("ask__compose");
 });
 
 test("a plain agent run start error is unchanged", async () => {
   const message = await runStartError(AGENT_FLOW.replace(OPENAI, AZURE), {});
-  expect(message).toStartWith("Agent 'w': set AZURE_OPENAI_ENDPOINT");
+  expect(message).toStartWith(`Agent 'w': ${REFUSED}`);
 });

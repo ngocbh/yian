@@ -12,20 +12,14 @@
  * aliases between shared descendant defs and would let one parent's cascade overwrite another's.
  *
  * Knows about: diagnostics, typesys, llm_clients, nodes (base, binding, contracts, the AGENT node
- * and its `llm_config` values) and the compiled model (`copyGraph`). Defaults are injected by the
- * host.
+ * and its `llm_config` values) and the compiled model (`copyGraph`). The host gives the view of its
+ * connections.
  */
 
 import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
 import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
 import { mergeLlmConfig } from "../llm_clients/config.ts";
-import {
-  type ConnectionSnapshot,
-  recordSelection,
-  restoreSelection,
-  type SelectionRecord,
-  withoutHostKey,
-} from "../llm_clients/connection.ts";
+import type { ConnectionView } from "../llm_clients/connection.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../llm_clients/layers.ts";
 import {
   agentLabel,
@@ -90,9 +84,9 @@ export class RunLLM {
 /**
  * Bake every AGENT node's complete effective configuration at run start.
  *
- * The normal precedence is node, current flow, enclosing flows, caller layer, then `defaults`. An
- * AGENT node with `llmInherit` false skips the flow/enclosing/caller layers but still receives the
- * defaults. An unset model comes from `providerModels` for the agent's provider.
+ * The normal precedence is node, current flow, enclosing flows, then caller layer. An AGENT node with
+ * `llmInherit` false skips the flow/enclosing/caller layers. What no layer sets comes from the
+ * connection the agent requests in `view` (`resolveAgentConfig`).
  *
  * Values (`${...}`) in the run's flow that read only its inputs are resolved here, in that flow's
  * layer and in the layers of its agents. Each input such a value reads is checked first, as START
@@ -108,34 +102,23 @@ export class RunLLM {
  * @param flow The flow whose complete static call tree is resolved in place.
  * @param parentConfig The outermost gap-fill layer. At the root this is the CLI/host layer; in a
  *   child it is the already-accumulated enclosing flow layer.
- * @param options.defaults Lowest-precedence host defaults, possibly empty. `model` applies only to
- *   the default `provider`. No environment is read.
- * @param options.providerModels Saved models by provider. An authored model still wins per field;
- *   a provider with no saved model needs an authored one.
- * @param options.strayModel Whether `YIAN_DEFAULT_MODEL` was set without a default provider; an
- *   agent missing its provider or model then says so. Defaults to `false`.
- * @param options.defaultError Why the default connection can't be used, which an agent missing its
- *   provider then says. Defaults to `null`.
+ * @param options.view The run start's connections, which give a static agent the provider and model
+ *   its layers leave out; `null` for models that bind no connection: its layers must set both. No
+ *   environment is read.
  * @param options.runInputs The run's supplied inputs, coerced at the run boundary; `null` (the
  *   default) is none.
  * @returns The resolved configurations.
  * @throws {RangeError} If a provider or model selection is invalid, an agent has no provider or
- *   model, an input a value reads is missing or breaks its contract, a value fails to resolve, or a
- *   child flow's agent would inherit an `llm_config` value read only when its flow runs
- *   (`findInheritedLlmValue`).
+ *   model, the connection it requests is missing, refused or another provider's, an input a value
+ *   reads is missing or breaks its contract, a value fails to resolve, or a child flow's agent would
+ *   inherit an `llm_config` value read only when its flow runs (`findInheritedLlmValue`).
  */
 export function resolveRunLlm(
   flow: CascadeFlow,
   parentConfig: Readonly<Config>,
-  options: {
-    defaults: Readonly<Config>;
-    providerModels?: Readonly<Record<string, string>> | null;
-    strayModel?: boolean;
-    defaultError?: string | null;
-    runInputs?: Readonly<Record<string, unknown>> | null;
-  },
+  options: { view: ConnectionView | null; runInputs?: Readonly<Record<string, unknown>> | null },
 ): RunLLM {
-  const { defaults, providerModels = null, strayModel = false, defaultError = null, runInputs = null } = options;
+  const { view, runInputs = null } = options;
   const inherited = findInheritedLlmValue(flow);
   if (inherited !== null) {
     const where =
@@ -149,14 +132,10 @@ export function resolveRunLlm(
     );
   }
   validateLayer(parentConfig);
-  validateLayer(defaults);
   const effective: Record<string, Config> = {};
   const callTime: Record<string, Config> = {};
   resolveFlow(flow, copied(parentConfig), {
-    defaults: copied(defaults),
-    providerModels: { ...providerModels },
-    strayModel,
-    defaultError,
+    view,
     path: [],
     effective,
     callTime,
@@ -432,36 +411,22 @@ function valueOrigin(layer: unknown, field: ValuePath, leaf: unknown): OriginRef
  *
  * The effective map and the call-time `agents` together must name exactly the flow's static agent
  * paths, each once. Validation finishes before mutation. Applying deep-copies each config onto its
- * agent's `llmConfig`, gives each call-time agent a `CallTimeLLM` with its base and the restored
- * selection (its `llmConfig` stays `null` until it runs), and de-aliases every static child
- * callsite, without importing settings or reading the environment.
+ * agent's `llmConfig`, gives each call-time agent a `CallTimeLLM` with its base (its `llmConfig`
+ * stays `null` until it runs), and de-aliases every static child callsite, without importing settings
+ * or reading the environment.
  *
  * @param flow A clean compiled flow to mutate in place.
  * @param effective Recorded complete configurations keyed by static agent path.
- * @param callTime The recorded `RunStarted.call_time_llm`: `agents`, the base of each agent whose
- *   config resolves only when it runs, keyed by static agent path, and `selection`, the
- *   `recordSelection` record they bind from. `null` (the default) when there are none.
+ * @param callTime The recorded `RunStarted.call_time_llm`: the base of each agent whose config
+ *   resolves only when it runs, keyed by static agent path. `null` (the default) when there are none.
  * @throws {RangeError} If paths are missing, extra or in both maps, a config lacks provider/model,
- *   a call-time path names an agent with no `llm_config` value, a base is not a valid layer, or the
- *   selection is invalid.
+ *   a call-time path names an agent with no `llm_config` value, or a base is not a valid layer.
  * @throws {TypeError} If a map or one of its entries is not a record.
  */
 export function applyEffectiveLlmMap(flow: CascadeFlow, effective: unknown, callTime: unknown = null): void {
   if (!isRecord(effective)) throw new YianTypeError("effective LLM map must be a dict keyed by static agent path");
-  let selection: ConnectionSnapshot | null = null;
-  let agents: Record<string, unknown> = {};
-  if (callTime !== null && callTime !== undefined) {
-    if (!isRecord(callTime)) throw new YianTypeError("call-time LLM record must be a dict of selection and agents");
-    const keys = Object.keys(callTime);
-    if (keys.length !== 2 || !keys.includes("selection") || !keys.includes("agents")) {
-      throw new YianRangeError("call-time LLM record must hold exactly selection and agents");
-    }
-    selection = restoreSelection(callTime["selection"]);
-    if (!isRecord(callTime["agents"])) {
-      throw new YianTypeError("call-time LLM agents must be a dict keyed by static agent path");
-    }
-    agents = callTime["agents"];
-  }
+  const agents = callTime ?? {};
+  if (!isRecord(agents)) throw new YianTypeError("call-time LLM bases must be a dict keyed by static agent path");
 
   const statics = staticAgents(flow);
   const expected = new Set(statics.map(([path]) => path));
@@ -485,7 +450,7 @@ export function applyEffectiveLlmMap(flow: CascadeFlow, effective: unknown, call
     if (!isRecord(config)) {
       throw new YianTypeError(`effective LLM config for ${labels.get(path) || reprText(path)} must be a dict`);
     }
-    requireConcreteSelection(withoutHostKey(config), { path, label: labels.get(path) ?? null });
+    requireConcreteSelection(config, { path, label: labels.get(path) ?? null });
   }
   const carrying = carryingAgentPaths(statics);
   for (const path of Object.keys(agents).sort(compareCodeUnits)) {
@@ -503,7 +468,7 @@ export function applyEffectiveLlmMap(flow: CascadeFlow, effective: unknown, call
     }
   }
 
-  applyFlow(flow, effective as Record<string, Config>, agents as Record<string, Config>, selection, []);
+  applyFlow(flow, effective as Record<string, Config>, agents as Record<string, Config>, []);
 }
 
 /** Resolve one flow scope recursively into `effective` and `callTime`. */
@@ -511,10 +476,7 @@ function resolveFlow(
   flow: CascadeFlow,
   parentConfig: Readonly<Config>,
   scope: {
-    defaults: Readonly<Config>;
-    providerModels: Readonly<Record<string, string>>;
-    strayModel: boolean;
-    defaultError: string | null;
+    view: ConnectionView | null;
     path: readonly string[];
     effective: Record<string, Config>;
     callTime: Record<string, Config>;
@@ -543,14 +505,7 @@ function resolveFlow(
         } else {
           authored = resolveCarried(carried, node, parentConfig, { path: key, label, inputs });
         }
-        const config = resolveAgentConfig(authored, {
-          defaults: scope.defaults,
-          providerModels: scope.providerModels,
-          strayModel: scope.strayModel,
-          defaultError: scope.defaultError,
-          path: key,
-          label,
-        });
+        const config = resolveAgentConfig(authored, { view: scope.view, path: key, label });
         node.llmConfig = copied(config);
         setField(scope.effective as ValueRecord, key, copied(config) as Value);
       }
@@ -620,69 +575,39 @@ function resolveCarried(
 }
 
 /**
- * Return a call-time agent's provider when run start already knows it.
- *
- * It is known when a literal sets it and no value in a higher layer can override it: the first
- * provider set walking down the node layer, the own-flow layer (unless `inherit: false`), `base`
- * and `defaults`, with no provider or whole-record value above it.
- *
- * @param node The agent.
- * @param flow The flow `node` is in, whose layer is its own-flow layer.
- * @param base The agent's call-time base.
- * @param defaults The host defaults.
- * @returns The provider, or `null` when a value may set it or nothing does.
- */
-export function knownProvider(
-  node: AgentNode,
-  flow: CascadeFlow,
-  base: Readonly<Config>,
-  defaults: Readonly<Config>,
-): string | null {
-  for (const layer of ownLayers(node, flow)) {
-    if (valueLeaves(layer).some(([path]) => path.length === 0 || path[0] === "provider")) return null;
-    const literal = literalFields(layer, flow);
-    if (literal["provider"] !== undefined && literal["provider"] !== null) return literal["provider"] as string;
-  }
-  return (base["provider"] || defaults["provider"] || null) as string | null;
-}
-
-/** Return a call-time agent's node layer and, unless it opts out, its own-flow layer. */
-function ownLayers(node: AgentNode, flow: CascadeFlow): unknown[] {
-  const layers: unknown[] = [node.ownLlmConfig];
-  if (node.llmInherit) layers.push(flow.flowLlmConfig ?? {});
-  return layers;
-}
-
-/** Return a layer's literal fields, dropping every value in it. */
-function literalFields(layer: unknown, flow: CascadeFlow): Readonly<Config> {
-  if (isRecord(layer)) return layer;
-  return resolveLayer(keepValues(layer, () => false), new VariablePool(flow.startId));
-}
-
-/**
- * Return each call-time agent's `knownProvider`, keyed by static agent path.
+ * Return the `connection` and `provider` each call-time agent requests its connection by, keyed by static agent
+ * path, where run start knows them: no value in the agent's layers can set either.
  *
  * @param flow The run's flow; its static call tree is walked, unchanged.
- * @param callTime Each call-time agent's base, keyed by static agent path.
- * @param defaults The host defaults.
- * @returns The provider, or `null` when not known, per path in `callTime`.
+ * @param callTime Each call-time agent's base, keyed by static agent path (`RunLLM.callTime`).
  */
-export function knownCallTimeProviders(
+export function knownCallTimeRequests(
   flow: CascadeFlow,
   callTime: Readonly<Record<string, Readonly<Config>>>,
-  defaults: Readonly<Config>,
-): Map<string, string | null> {
-  const known = new Map<string, string | null>();
+): Record<string, Config> {
+  const known: Record<string, Config> = {};
+  const selects = (field: ValuePath) => field.length === 0 || field[0] === "connection" || field[0] === "provider";
+  // What a layer's literals set, every value in it dropped.
+  const literal = (layer: unknown) =>
+    isRecord(layer) ? layer : resolveLayer(keepValues(layer, () => false), new VariablePool(flow.startId));
   for (const [path, node, owner] of staticAgents(flow)) {
-    if (Object.hasOwn(callTime, path)) known.set(path, knownProvider(node, owner, callTime[path]!, defaults));
+    if (!Object.hasOwn(callTime, path)) continue;
+    const own = node.llmInherit ? [owner.flowLlmConfig ?? {}, node.ownLlmConfig] : [node.ownLlmConfig];
+    if (own.some((layer) => valueLeaves(layer).some(([field]) => selects(field)))) continue;
+    const merged = own.reduce<Readonly<Config>>((base, layer) => mergeLlmConfig(literal(layer), base), callTime[path]!);
+    setField(known as ValueRecord, path, {
+      connection: (merged["connection"] ?? null) as Value,
+      provider: (merged["provider"] ?? null) as Value,
+    });
   }
   return known;
 }
 
 /**
- * Return the config each started call-time agent recorded in its steps.
+ * Return the config the last start of each unsettled agent recorded (`AgentNode.recordedLlmConfig`), with
+ * the connection it bound.
  *
- * An agent that has not started records nothing; its config is checked when it resolves.
+ * An agent that has not started records nothing; its config is checked when it starts.
  *
  * @param nodes The run's live nodes, keyed by node id.
  * @param steps The steps of each unsettled node, keyed by node id.
@@ -695,33 +620,12 @@ export function inFlightLlmConfigs(
   const configs: Record<string, Config> = {};
   for (const [nodeId, nodeSteps] of steps) {
     const node = nodes.get(nodeId);
-    if (node instanceof AgentNode && node.callTime !== null) {
+    if (node instanceof AgentNode) {
       const recorded = node.recordedLlmConfig(nodeSteps);
       if (recorded !== null) setField(configs as ValueRecord, nodeId, recorded as Value);
     }
   }
   return configs;
-}
-
-/**
- * Record the connection selection the call-time agents may need.
- *
- * When every call-time agent's provider is known (`knownProvider`), only those providers'
- * connections are recorded; otherwise every connection is.
- *
- * @param snapshot The run's selection snapshot.
- * @param known Each call-time agent's `knownCallTimeProviders` entry, keyed by static
- *   agent path.
- * @returns The `recordSelection` record.
- */
-export function callTimeSelection(
-  snapshot: ConnectionSnapshot,
-  known: ReadonlyMap<string, string | null>,
-): SelectionRecord {
-  const named = [...known.values()];
-  return recordSelection(snapshot, {
-    providers: named.includes(null) ? null : new Set(named.filter((provider) => provider) as string[]),
-  });
 }
 
 /**
@@ -813,7 +717,6 @@ function applyFlow(
   flow: CascadeFlow,
   effective: Readonly<Record<string, Config>>,
   callTime: Readonly<Record<string, Config>>,
-  selection: ConnectionSnapshot | null,
   path: readonly string[],
 ): void {
   for (const [nodeId, node] of flow.nodes) {
@@ -822,16 +725,15 @@ function applyFlow(
       const key = pathKey(nodePath);
       if (Object.hasOwn(callTime, key)) {
         node.llmConfig = null;
-        // The selection is frozen, so the node may share it. A call-time base is only ever recorded
-        // with its selection, so it is set here.
-        node.callTime = new CallTimeLLM({ path: key, base: copied(callTime[key]!), selection: selection! });
+        const template = flow.wiring.get(nodeId)!.get(LLM_CONFIG_KEY) as Binding;
+        node.callTime = new CallTimeLLM({ path: key, base: copied(callTime[key]!), template });
       } else {
         node.llmConfig = copied(effective[key]!);
         node.callTime = null;
       }
     }
 
-    for (const child of setChildren(node)) applyFlow(child.flow, effective, callTime, selection, childPath(nodePath, child));
+    for (const child of setChildren(node)) applyFlow(child.flow, effective, callTime, childPath(nodePath, child));
   }
 }
 

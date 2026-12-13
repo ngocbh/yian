@@ -17,6 +17,7 @@ import type { AgentNode } from "../src/nodes/agent/node.ts";
 import { Parameter } from "../src/nodes/contracts.ts";
 import { VERSION } from "../src/platform.ts";
 import { runFlow, type RunFlowOptions, runStartInputs } from "../src/run.ts";
+import { ConnectionStore } from "../src/llm_clients/auth/index.ts";
 import { SCHEMA_VERSION } from "../src/runtime/log.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
 import { rejected, serving, textReply } from "./helpers/run_state_fixtures.ts";
@@ -25,7 +26,12 @@ import { seedLogin } from "./helpers/seed_login.ts";
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-values-run-start-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 // The default provider and model.
-const CONFTEST = { YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-5.5" };
+const CONFTEST = {
+  ANTHROPIC_API_KEY: "sk-test",
+  OPENAI_API_KEY: "sk-test",
+  YIAN_DEFAULT_CONNECTION: "env:OPENAI_API_KEY",
+  YIAN_DEFAULT_MODEL: "gpt-5.5",
+};
 const env = hostEnv(dir, CONFTEST);
 
 let files = 0;
@@ -53,7 +59,7 @@ const BAD_LLM_ERROR = /llm_config has unknown field\(s\) \["bogus"\]/;
 /** A model answering every call with `ok`, served under `runEnv`; `requests` holds each call. */
 function fakeModel(runEnv = env) {
   const model = new ScriptedModel(Array.from({ length: 4 }, () => textReply("ok")));
-  return { model, models: serving(model, runEnv) };
+  return { model, models: { ...serving(model, runEnv), connections: new ConnectionStore(null, { env: runEnv }) } };
 }
 
 /** Run `text` on `inputs` in the file's environment with a scripted model unless `options` gives one. */
@@ -128,13 +134,6 @@ const GOLDEN_RUN_STARTED = {
     defaults: {},
     effective_llm_by_static_path: {
       agent: {
-        _connection: {
-          credential_id: null,
-          endpoint: "https://api.openai.com/v1",
-          method: "api_key",
-          source: "missing",
-          store_path: null,
-        },
         model: "gpt-5.5",
         provider: "openai",
       },
@@ -459,7 +458,7 @@ const UNUSED_ASK = { ask: { handler: () => "unused", inputs: { proj: { type: "st
 test("a composer value from an input resolves at run start", async () => {
   const flow = (await loadFlow(COMPOSER, { env })).compiled;
   const composer = [...flow.nodes].find(([, node]) => ((node as AgentNode).llmConfigLabel ?? null) !== null)![0];
-  const resolved = resolveRunLlm(flow, {}, { defaults: {}, runInputs: { proj: "x", m: "claude-c", p: "anthropic" } });
+  const resolved = resolveRunLlm(flow, {}, { view: null, runInputs: { proj: "x", m: "claude-c", p: "anthropic" } });
   expect(resolved.effective[composer]!["provider"]).toBe("anthropic");
   expect(resolved.effective[composer]!["model"]).toBe("claude-c");
 });
@@ -516,14 +515,6 @@ test.each(CREDENTIAL_FIELDS)("a flow whole record from an input may not set a cr
   const cfg = { provider: "azure", model: "dep", [field]: value };
   const message = await failsBeforeAnyNode(FLOW_RECORD, { cfg }, new RegExp(`^flow llm_config\\.${field}: ${CREDENTIAL}$`));
   expect(message).not.toContain(secretOf(value));
-});
-
-test("a literal azure base url beside a literal azure provider still resolves", async () => {
-  const text = values("  m: !str", "{provider: azure, base_url: 'https://res.openai.azure.com', model: '${input.m}'}");
-  const flow = (await loadFlow(text, { env })).compiled;
-  const resolved = resolveRunLlm(flow, {}, { defaults: {}, runInputs: { m: "dep" } });
-  expect(resolved.effective["chat"]!["base_url"]).toBe("https://res.openai.azure.com");
-  expect(resolved.effective["chat"]!["model"]).toBe("dep");
 });
 
 const INHERITED_BLOCK = `id: f

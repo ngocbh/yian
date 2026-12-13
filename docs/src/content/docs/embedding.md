@@ -230,10 +230,13 @@ await runFlow(flow, { cases }, { log, env, connections });
 - `null` and `undefined` are a `TypeError`, so a host that looks up a store and finds none doesn't
   run on the user's. To use the user's, leave `connections` out.
 - A path with no file is an empty store: a mistyped one runs on the keys in `env`.
-- The log doesn't hold your store, only that you gave one, so pass it to `advance` again: without it,
-  an unfinished run is refused with a `RangeError` and its log is left as it was. So is its
-  `yian run --resume`, which would run on the user's logins. The run finds its logins there by their ids,
-  wherever the file is now.
+- The log doesn't hold your store, only that `runFlow` was given one, or an `advance` that moved the run. So
+  pass it to each later `advance`: without it, an unfinished run is refused with a `RangeError` and its log
+  is left as it was. So is its `yian run --resume`, which would run on the user's logins. The run finds its
+  logins there by their ids, wherever the file is now.
+- `yian run --resume` knows a program's run only by `connections`, [`allowConnections`](#limit-the-connections)
+  or [`beforeToolCall`](#gate-tool-calls). A host that gives logins by its own `env` or `models` alone
+  should pass `connections` too: otherwise a user who resumes the run goes on with the user's logins.
 - Pass it to `defaultEmbed(env, { connections })` too. A run given `connections` refuses a memory
   whose `defaultEmbed` was made without them. An embed function of your own isn't checked.
 - [`ChildFlows`](#child-flows) requires `connections`, for every child. For the user's store, pass

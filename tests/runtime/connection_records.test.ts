@@ -267,25 +267,26 @@ describe.each([
   });
 });
 
-describe("limited_connections of a resume", () => {
-  test("is recorded for one held to a list, left out for any other, and read as true alone", () => {
-    const held = new RunResumedRecord([], 0, [], { limitedConnections: true });
+describe.each([
+  ["own_connections", "ownConnections", "a resume on the environment's saved connections"],
+  ["limited_connections", "limitedConnections", "a resume that may use any connection"],
+] as const)("%s of a resume", (key, field, absent) => {
+  test("is recorded for one whose host gave it that, left out for any other, and read as true alone", () => {
+    const given = new RunResumedRecord([], 0, [], { [field]: true });
     const not = new RunResumedRecord([], 0);
-    expect([payloadOf(held)["limited_connections"], decoded(held).limitedConnections]).toEqual([true, true]);
-    expect(payloadOf(not)).not.toHaveProperty("limited_connections");
-    expect(decoded(not).limitedConnections).toBe(false);
-    expect(() => decoded(not, (payload) => void (payload["limited_connections"] = false))).toThrow(
-      "limited_connections must be true; a resume that may use any connection leaves it out",
-    );
-    expect(() => new RunResumedRecord([], 0, [], { limitedConnections: 1 as never })).toThrow("limited_connections must be a boolean");
+    expect([payloadOf(given)[key], decoded(given)[field]]).toEqual([true, true]);
+    expect(payloadOf(not)).not.toHaveProperty(key);
+    expect(decoded(not)[field]).toBe(false);
+    expect(() => decoded(not, (payload) => void (payload[key] = false))).toThrow(`${key} must be true; ${absent} leaves it out`);
+    expect(() => new RunResumedRecord([], 0, [], { [field]: 1 as never })).toThrow(`${key} must be a boolean`);
   });
 
-  test("holds the run for good: a later resume without a list doesn't undo it", () => {
+  test("holds for the rest of the run: a later resume without it doesn't undo it", () => {
     const { log, state } = running();
-    expect(state.limitedConnections).toBe(false);
-    for (const limitedConnections of [true, false]) {
-      commitPrepared(log, state, prepareRunResumed(state, { numWorkers: 0, limitedConnections }));
-      expect(state.limitedConnections).toBe(true);
+    expect(state[field]).toBe(false);
+    for (const given of [true, false]) {
+      commitPrepared(log, state, prepareRunResumed(state, { numWorkers: 0, [field]: given }));
+      expect(state[field]).toBe(true);
     }
   });
 });

@@ -92,7 +92,7 @@ import {
   staticNodes,
   updateRunIndex,
 } from "../run.ts";
-import { iterRunRecords, type NodeStepRecord, type RunResumedRecord, RunStartedRecord } from "../runtime/log.ts";
+import { iterRunRecords, type NodeStepRecord, type RunResumedRecord, type RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
@@ -937,7 +937,7 @@ export function programRunRefusal(log: string): string | null {
   for (const { envelope } of iterRunRecords(log, { kinds: ["run_started", "run_resumed"] })) {
     const record = envelope.record as RunStartedRecord | RunResumedRecord;
     if (record.gated) does.add("checks its tool calls");
-    if (record instanceof RunStartedRecord && record.ownConnections) does.add("gave it its own connections");
+    if (record.ownConnections) does.add("gave it its own connections");
     if (record.limitedConnections) does.add("limits the connections it may use");
   }
   if (does.size === 0 || ["succeeded", "failed", "cancelled"].includes(inspectRun(log).status)) return null;

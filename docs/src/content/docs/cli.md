@@ -184,6 +184,7 @@ that matches the run's flow id.
   [its own connections](/embedding/#pass-your-own-connections) or
   [limits the ones](/embedding/#limit-the-connections) it may use. `--resume` stops with exit 1, also when it
   would resume as a terminal chat, and leaves the log as it was. Once the run has ended, it prints the result.
+  A program's run with none of the three can't be told from yours, so it goes on with your logins.
 
 ### Waiting runs
 

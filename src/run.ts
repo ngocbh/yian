@@ -2634,10 +2634,15 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         // A re-attach alone moves nothing.
         if (still()) return resultFromState(state, log, [], reopened.drift, key);
       }
-      // A hooked segment of a run not gated yet records that it is from now on, as does the first one held to a list.
-      const limitedConnections = (models.allow ?? null) !== null;
-      const resume = forced || (gate !== null && !state.gated) || (limitedConnections && !state.limitedConnections);
-      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null, rebound, limitedConnections }) : null;
+      // A hooked segment of a run not gated yet records that it is from now on, as does the first one given its
+      // own connections or held to a list.
+      const marks = {
+        gated: gate !== null,
+        ownConnections: isOwnStore(models.connections, env),
+        limitedConnections: (models.allow ?? null) !== null,
+      };
+      const marked = (Object.keys(marks) as (keyof typeof marks)[]).some((mark) => marks[mark] && !state[mark]);
+      const prepared = forced || marked ? prepareRunResumed(state, { numWorkers, rebound, ...marks }) : null;
       const observers = prepared === null ? [] : commitPrepared(appender, state, prepared);
       const lead =
         prepared === null ? [] : [...observers, ...resumedAttemptEvents(state, prepared.record as RunResumedRecord)];

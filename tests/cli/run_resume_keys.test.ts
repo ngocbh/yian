@@ -1234,20 +1234,24 @@ describe("a run that belongs to a program", () => {
     expect(readFileSync(log)).toEqual(before);
   });
 
-  test("isn't resumed either once a program's advance has limited it, and gives its result once it has ended", async () => {
+  test.each<[string, string, () => Pick<Partial<RunFlowOptions>, "connections" | "allowConnections">]>([
+    ["limited it", "limits the connections it may use", () => ({ allowConnections: ["work"] })],
+    ["given it its own connections", "gave it its own connections", () => ({ connections: own() })],
+  ])("isn't resumed either once a program's advance has %s, and gives its result once it has ended", async (_, what, given) => {
     await saveNamed("work");
+    await saveNamed("work", "openai", own());
     const log = join(tmp, "program.jsonl");
     await runFlow(await loadFlow(HEARS), {}, { log, env });
     expect(readFileSync(log, "utf8")).not.toMatch(MARKS);
     await send(log, "lines", "a", { env });
-    const lost = { log, env, allowConnections: ["work"], onEvent: (event: RunEvent) => {
+    const lost = { log, env, ...given(), onEvent: (event: RunEvent) => {
       if (event instanceof ModelCallStarted) throw new Error("host interruption");
     } };
     await expect(withFetch(fakeModel, () => advance(lost))).rejects.toThrow("host interruption");
     const refused = await withFetch(noModel, () => resume(log));
-    expect([refused.code, refused.output]).toEqual([1, expect.stringContaining("which limits the connections it may use;")]);
+    expect([refused.code, refused.output]).toEqual([1, expect.stringContaining(`which ${what};`)]);
 
-    expect((await withFetch(fakeModel, () => advance({ log, env, allowConnections: ["work"] }))).status).toBe("succeeded");
+    expect((await withFetch(fakeModel, () => advance({ log, env, ...given() }))).status).toBe("succeeded");
     const ended = await withFetch(noModel, () => resume(log));
     expect([ended.code, ended.stdout]).toEqual([0, "written offline\n"]);
   });

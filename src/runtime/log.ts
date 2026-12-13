@@ -629,30 +629,39 @@ export class RunResumedRecord {
   readonly gated: boolean;
   /** The frozen connections the host put in place of those the run bound, by requested name; possibly none. */
   readonly rebound: Readonly<Record<string, Connection>>;
+  /** Whether the segment's host gave the run the saved connections it binds. Once one did, each later one must. */
+  readonly ownConnections: boolean;
   /** Whether the segment's host held the run to a list of connections. Once one did, no later one may forget it. */
   readonly limitedConnections: boolean;
 
   /**
    * @param options.gated Whether the segment's host checks each agent tool call (default `false`).
    * @param options.rebound The connections that replace the run's, by requested name (default none).
+   * @param options.ownConnections Whether the segment's host gave the run its saved connections (default `false`).
    * @param options.limitedConnections Whether the segment's host held the run to a list (default `false`).
    * @throws RangeError when `retryNodeIds` or `closedCalls` isn't an array of unique non-empty
    *   strings, `numWorkers` is negative, or `rebound` has a name no run can request or a value that
    *   isn't a recorded connection (`connectionForm`).
-   * @throws TypeError when `numWorkers` isn't a safe integer, `gated` or `limitedConnections` isn't a
-   *   boolean, or `rebound` isn't a plain object.
+   * @throws TypeError when `numWorkers` isn't a safe integer, `gated`, `ownConnections` or
+   *   `limitedConnections` isn't a boolean, or `rebound` isn't a plain object.
    */
   constructor(
     retryNodeIds: readonly string[],
     numWorkers: number,
     closedCalls: readonly string[] = [],
-    options: { gated?: boolean; rebound?: Readonly<Record<string, Connection>>; limitedConnections?: boolean } = {},
+    options: {
+      gated?: boolean;
+      rebound?: Readonly<Record<string, Connection>>;
+      ownConnections?: boolean;
+      limitedConnections?: boolean;
+    } = {},
   ) {
     this.retryNodeIds = validatedIdArray(retryNodeIds, "retry_node_ids");
     this.numWorkers = validatedCount(numWorkers, "num_workers");
     this.closedCalls = validatedIdArray(closedCalls, "closed_calls");
     this.gated = wireBool(options.gated ?? false, "RunResumed gated");
     this.rebound = validatedRebound(options.rebound ?? {});
+    this.ownConnections = wireBool(options.ownConnections ?? false, "RunResumed own_connections");
     this.limitedConnections = wireBool(options.limitedConnections ?? false, "RunResumed limited_connections");
     Object.freeze(this);
   }
@@ -3686,11 +3695,13 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       closed_calls: [...record.closedCalls],
       ...(record.gated ? { gated: true } : {}),
       ...(Object.keys(record.rebound).length === 0 ? {} : { rebound: record.rebound as unknown as JsonObject }),
+      ...(record.ownConnections ? { own_connections: true } : {}),
       ...(record.limitedConnections ? { limited_connections: true } : {}),
     }),
     decode: (payload, label) => {
       const fields = ["retry_node_ids", "num_workers", "closed_calls"];
-      requireFields(payload, presentFields(payload, fields, ["gated", "rebound", "limited_connections"]), label);
+      const marks = ["gated", "rebound", "own_connections", "limited_connections"];
+      requireFields(payload, presentFields(payload, fields, marks), label);
       const rebound = Object.hasOwn(payload, "rebound") ? wireObject(payload["rebound"], `${label} rebound`) : null;
       if (rebound !== null && Object.keys(rebound).length === 0) {
         throw new YianRangeError(`${label} rebound must name a connection; a resume that rebinds none leaves it out`);
@@ -3702,6 +3713,7 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         {
           gated: gatedFromPayload(payload, label),
           rebound: (rebound ?? {}) as unknown as Record<string, Connection>,
+          ownConnections: flagFromPayload(payload, "own_connections", label, "a resume on the environment's saved connections"),
           limitedConnections: flagFromPayload(payload, "limited_connections", label, "a resume that may use any connection"),
         },
       );

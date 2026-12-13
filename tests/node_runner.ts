@@ -110,7 +110,8 @@ function chainable(define: Define): Chain {
 // Test bodies and hooks are called with no arguments: Node passes a test context to a function
 // that declares a parameter, and with two it also passes a `done` callback and waits for it.
 export const test = chainable((name, body, settings) => {
-  nodeTest.test(name, settings, async () => {
+  // Node's `--test-timeout` limits a whole file, so a test that sets no limit of its own gets one here.
+  nodeTest.test(name, { timeout: 60_000, ...settings }, async () => {
     await body();
   });
 });

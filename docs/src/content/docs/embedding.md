@@ -560,6 +560,18 @@ To show a run live to a viewer, pass a `LiveChannel` as `live`. `live.subscribe(
 log line as it is written and each model call's text chunks, as plain JSON frames you can send
 anywhere; `live.follow(fn)` starts with a snapshot, for a viewer that joins late.
 
+`fn` may make [host calls](#inbox-calls), and abort the run's `signal`. After an abort on a `record`
+frame, no tool or model call starts. A host call lands a moment after that record:
+
+- Make each call once: its promise gives the result, and a second `send` without a `key` is a second
+  message.
+- Calls made in one callback land in order. One made on another frame, from `onEvent` or in a
+  microtask can pass an earlier one, so await the first where order matters.
+- Other records may land first. `interrupt(log, inbox, { seen: frame.seq })` then still stops only the
+  turn the frame showed (see [Interrupt and cancel](#interrupt-and-cancel)).
+- A `cancel` or `interrupt` may land after a tool has started, such as a TOOL node's on its
+  `node_started`.
+
 ## Waiting runs
 
 A run stops with `status: "waiting"` when every node that can still run waits on something: a

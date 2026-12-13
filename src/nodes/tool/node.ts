@@ -762,11 +762,13 @@ export class ToolNode extends Node {
     // Computed before the handler runs so the request carries it; recorded only on pending().
     const deadline = seconds === null ? null : deadlineAfter(caps, seconds, ASK, "timeout", timeout);
     const answerSchema = this.answerSchema.length > 0 ? this.answerSchema : null;
-    const answer = await tools.invokeTrusted(
-      ASK,
-      { prompt, questions: parsed, ...extra, answerSchema, title: this.title, nodeId: this.id, deadline },
-      { node: this.id, ...(callId === null ? {} : { callId }), attempt: caps.steps?.starts ?? 1, signal: caps.signal },
-    );
+    const { signal } = caps;
+    const asked = { prompt, questions: parsed, ...extra, answerSchema, title: this.title, nodeId: this.id, deadline };
+    const call = await tools.validateTrusted(ASK, asked, { signal });
+    // The run may have stopped while the call was checked.
+    signal?.throwIfAborted();
+    const attempt = caps.steps?.starts ?? 1;
+    const answer = await tools.invoke(call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
     if (isPending(answer)) {
       // The handler's request as the ask tool builds it, so a host can show the question again.
       const request = askRequestData({ question: prompt ?? "", questions: parsed, answerSchema, title: this.title });
@@ -916,6 +918,8 @@ export class ToolNode extends Node {
           ready = await checked(this.groupToolSet(tools, group!, listed));
           checking = false;
         }
+        // The run may have stopped while the call was checked, or at the record of this attempt.
+        signal?.throwIfAborted();
         result = await ready.set.invoke(ready.call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
         break;
       } catch (thrown) {

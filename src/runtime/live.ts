@@ -69,7 +69,9 @@ export interface LiveChannelOptions {
  * producer methods (`wrap`, `start`, `chunk`, `end`, `settle`) are for the engine and the run
  * boundary. Each updates the calls, then calls each subscriber synchronously, in subscription order.
  * A subscriber that throws is dropped and reported through `onSubscriberError`; the frame still
- * reaches the others, and nothing is thrown to the run.
+ * reaches the others, and nothing is thrown to the run. An abort that a subscriber makes on a
+ * `record` frame stops the run before anything else starts, and a host call lands once that record's
+ * append has ended, in a later microtask.
  */
 export class LiveChannel {
   readonly #subscribers = new Set<(frame: LiveFrame) => void>();

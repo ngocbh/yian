@@ -590,6 +590,14 @@ export class FlowEngine {
     return this.#looping;
   }
 
+  /**
+   * @internal Whether a record is being appended: the log holds it, and the state not yet. A live
+   * follower's callback runs then, and what it makes of the run waits for the append to end.
+   */
+  get appending(): boolean {
+    return this.log.nextSequence !== this.state.nextSequence;
+  }
+
   /** @internal The run signal: aborted when the run fails, stops, or a host fault ends it. */
   get signal(): AbortSignal {
     return this.#controller.signal;
@@ -679,7 +687,11 @@ export class FlowEngine {
     if (this.state.inFlight.size > 0) {
       throw new YianRangeError("FlowEngine requires unfinished starts to be requeued with RunResumed before execution");
     }
-    const onHostAbort = (): void => this.#stop("signal", host!.reason);
+    // Once the loop has ended, as at a wait, there is no run to stop.
+    const stop = (): void => {
+      if (this.#looping) this.#stop("signal", host!.reason);
+    };
+    const onHostAbort = (): void => (this.appending ? queueMicrotask(stop) : stop());
     host?.addEventListener("abort", onHostAbort, { once: true });
     this.#looping = true;
     try {
@@ -691,14 +703,29 @@ export class FlowEngine {
     }
   }
 
+  /**
+   * Stop the run when the host aborted its signal from a live follower's callback, while the last
+   * record was being appended. `run` leaves such an abort to the next microtask, and nothing may
+   * start before it lands.
+   */
+  #stopIfAborted(): void {
+    const host = this.#hostSignal;
+    if (host?.aborted) this.#stop("signal", host.reason);
+  }
+
+  /** Throw what stopped the run, when something did. */
+  #throwIfStopped(): void {
+    this.#stopIfAborted();
+    this.#controller.signal.throwIfAborted();
+  }
+
   /** Execute each durably started node inline. */
   async #runSerial(): Promise<void> {
     const { state, log } = this;
-    const signal = this.#controller.signal;
     const events = this.#events;
     try {
       while (state.result === null) {
-        signal.throwIfAborted();
+        this.#throwIfStopped();
         // A resume's retries were running before any node now waking, so they go first, as they
         // would have without the crash.
         const woken = retryIsNext(state) ? null : this.#nextWake();
@@ -713,14 +740,14 @@ export class FlowEngine {
           if (this.#quiesceEnds(events)) break;
           continue;
         }
-        signal.throwIfAborted();
+        this.#throwIfStopped();
         // Settled to a value, so a node whose flow call's scope ended while it ran (it rejects with
         // `ScopeEnded`) has its outcome dropped as the pooled loop drops it, not thrown as the run's.
         const evaluated = await this.#startEvaluation(nodeId).then(
           (outcome) => ({ outcome }),
           (error: unknown) => ({ error }),
         );
-        signal.throwIfAborted();
+        this.#throwIfStopped();
         if (this.#retired(nodeId)) continue;
         if ("error" in evaluated) throw evaluated.error;
         const settled = this.#commitOutcome(nodeId, evaluated.outcome);
@@ -750,7 +777,6 @@ export class FlowEngine {
    */
   async #runPooled(): Promise<void> {
     const { state, log } = this;
-    const signal = this.#controller.signal;
     const events = this.#events;
     const completions = new CompletionQueue();
     const active = new Map<string, Promise<void>>();
@@ -766,17 +792,17 @@ export class FlowEngine {
     };
     const startReady = (): void => {
       // A callback failing during the previous node's synchronous start stops the run.
-      signal.throwIfAborted();
+      this.#throwIfStopped();
       const nodeId = state.ready[0]!;
       const started = commitPrepared(log, state, prepareNodeStarted(state, nodeId));
       // The start is durable and published before its worker starts.
       this.#publish(started, events);
-      signal.throwIfAborted();
+      this.#throwIfStopped();
       startWorker(nodeId);
     };
     try {
       while (state.result === null) {
-        signal.throwIfAborted();
+        this.#throwIfStopped();
         // A resume's retries held their workers before any node now waking, so they start first,
         // and nothing wakes while one waits for a worker.
         while (retryIsNext(state) && active.size - wakes.size < this.numWorkers) startReady();
@@ -791,7 +817,7 @@ export class FlowEngine {
             break;
           }
           this.#publish(commitPrepared(log, state, prepareNodeWoken(state, nodeId, woken.timedOut)), events);
-          signal.throwIfAborted();
+          this.#throwIfStopped();
           startWorker(nodeId);
           if (free) wakes.add(nodeId);
         }
@@ -806,7 +832,7 @@ export class FlowEngine {
         active.delete(completion.nodeId);
         wakes.delete(completion.nodeId);
         // An entry taken after the abort is discarded; the abort's error is the run's.
-        signal.throwIfAborted();
+        this.#throwIfStopped();
         if (this.#retired(completion.nodeId)) continue;
         if ("error" in completion) throw completion.error;
         const settled = this.#commitOutcome(completion.nodeId, completion.outcome);
@@ -895,6 +921,8 @@ export class FlowEngine {
       // A held pending step announces its hold; one on a node an interrupt names registers its call
       // closed, and the host dismisses it.
       this.#publish(observers, this.#events);
+      // The node may start a tool with no await after this.
+      this.#stopIfAborted();
       return (prepared.record as NodeStepRecord).n;
     };
     // The node reads its calls on every evaluation, so a node holding a call reuses it instead of

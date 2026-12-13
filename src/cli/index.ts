@@ -498,6 +498,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       name: "models",
       summary: "List the models a saved connection or a provider's key is offered.",
       positionals: [],
+      hidesExtra: true,
       options: [
         { name: "connection", type: "string", metavar: "NAME", help: "Saved connection whose models are listed." },
         { name: "provider", type: "string", help: "Provider whose host is listed, with the key on stdin." },

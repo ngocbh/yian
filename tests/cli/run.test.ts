@@ -562,20 +562,23 @@ describe("main", () => {
     }
   });
 
-  test("yian connection never shows what it refuses, which may be a pasted key", async () => {
+  test("yian connection and yian models never show what they refuse, which may be a pasted key", async () => {
     const key = "sk-Pasted-SECRET";
     const extra = "Got an unexpected extra argument; a key is never read from the command line";
     for (const [argv, message] of [
-      [[key], "No such command."],
-      [[`--api-key=${key}`], "No such option: --api-key"],
-      [["add", "work", key], extra],
-      [["list", key], extra],
-      [["remove", "work", key], extra],
-      [["default", "work", key], extra],
-      [["default", "work", `--api-key=${key}`], "No such option: --api-key"],
+      [["connection", key], "No such command."],
+      [["connection", `--api-key=${key}`], "No such option: --api-key"],
+      [["connection", "add", "work", key], extra],
+      [["connection", "list", key], extra],
+      [["connection", "remove", "work", key], extra],
+      [["connection", "default", "work", key], extra],
+      [["connection", "default", "work", `--api-key=${key}`], "No such option: --api-key"],
+      [["models", "--provider", "openai", key], extra],
+      [["models", "--connection", "work", key], extra],
+      [["models", `--api-key=${key}`], "No such option: --api-key"],
     ] as const) {
       const { io, stdout, stderr } = testIo();
-      expect(await main(["connection", ...argv], io)).toBe(2);
+      expect(await main(argv, io)).toBe(2);
       expect(stdout()).toBe("");
       expect(stderr()).toContain(`Error: ${message}\n`);
       expect(stderr()).not.toContain(key);

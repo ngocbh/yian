@@ -832,8 +832,9 @@ function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
  * and host, the scheme's own port, slashes at the end and Azure's OpenAI suffix don't count.
  */
 function calledEndpoint({ provider, endpoint }: SavedConnection): string {
-  const url = URL.canParse(endpoint) ? new URL(endpoint).href : endpoint;
-  return provider === "azure" ? azureResourceEndpoint(url) : stripTrailingSlashes(url);
+  // As a call does: the route drops those from the endpoint as written, and only then is it parsed.
+  const base = `${provider === "azure" ? azureResourceEndpoint(endpoint) : stripTrailingSlashes(endpoint)}/`;
+  return URL.canParse(base) ? new URL(base).href : base;
 }
 
 /**

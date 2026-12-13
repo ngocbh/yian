@@ -856,6 +856,7 @@ describe("ConnectionStore", () => {
   const key = (apiKey: string, headers: Record<string, string> = { "X-Team": "t1" }) =>
     new ApiKeyCredentials(apiKey, headers);
   const first = { ...base, credentials: key("sk-1") };
+  const at = (endpoint: string) => ({ ...first, endpoint });
   const idRows: [string, ConnectionFields, ConnectionFields, "kept" | "rotated" | "new"][] = [
     ["another model", first, { ...first, model: "gpt-2" }, "kept"],
     ["a rotated key", first, { ...base, credentials: key("sk-2") }, "rotated"],
@@ -863,6 +864,16 @@ describe("ConnectionStore", () => {
     ["another endpoint", first, { ...first, endpoint: "https://gateway.example/v1" }, "new"],
     ["another path at the endpoint", first, { ...first, endpoint: "https://api.openai.com/v1/v1" }, "new"],
     ["another port at the endpoint", first, { ...first, endpoint: "https://api.openai.com:8443/v1" }, "new"],
+    ["the endpoint's path in another case", first, { ...first, endpoint: "https://api.openai.com/V1" }, "new"],
+    ["an inner // in the endpoint's path", at("https://gw.example/a/b"), at("https://gw.example/a//b"), "new"],
+    ["an inner // that ends the path once .. is read", at("https://gw.example/a"), at("https://gw.example/a//b/.."), "new"],
+    ["https instead of http", at("http://127.0.0.1/v1"), at("https://127.0.0.1/v1"), "new"],
+    [
+      "an azure suffix that shows only once .. is read",
+      { provider: "azure", credentials: key("sk-1"), model: "d", endpoint: "https://gw.example/team-a" },
+      { provider: "azure", credentials: key("sk-1"), model: "d", endpoint: "https://gw.example/team-a/openai/v1/../v1" },
+      "new",
+    ],
     ["another organization", first, { ...first, organization: "org-2" }, "new"],
     ["another project", first, { ...first, project: "proj-2" }, "new"],
     ["other header names", first, { ...base, credentials: key("sk-1", { "X-Other": "t1" }) }, "new"],

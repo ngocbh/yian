@@ -9,6 +9,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { tool } from "../../src/tools/function_tools.ts";
+import { mcpServer } from "../../src/tools/mcp.ts";
+import { toolGroups, type ToolGroups } from "../../src/tools/registry.ts";
 import { testNode } from "./test_node.ts";
 
 // Built, this file runs as `dist/tests/helpers/mcp_helpers.js`, one directory deeper.
@@ -36,6 +39,30 @@ export function namedOptions(...tools: string[]): { command: string; args: strin
   const runtimeFlags = process.versions.bun === undefined ? [] : ["--no-install"];
   const named = join(ROOT, BUILT ? "dist" : "", "tests", "fixtures", "mcp", BUILT ? "named_server.js" : "named_server.ts");
   return { command: process.execPath, args: [...runtimeFlags, named, ...tools] };
+}
+
+/** A tool set from another copy of yian: the brand, and `members` as they are, which this copy hasn't checked. */
+export function foreignSet(members: Record<string, unknown>): ToolGroups {
+  return Object.defineProperty({ members }, Symbol.for("yian.tool_groups"), { value: true }) as unknown as ToolGroups;
+}
+
+/** Sets from another copy of yian that this one refuses, each with the class and text of its error. */
+export function badForeignSets(): [ToolGroups, typeof TypeError | typeof RangeError, string][] {
+  const server = () => mcpServer({ command: "/never/started", label: "SECRET-LABEL" });
+  const read = tool({ name: "read", description: "Read.", parameters: { type: "object" }, execute: () => "" });
+  const got = `toolGroups["fake"]: a tool set's member must be an MCP server, got `;
+  return [
+    [foreignSet({ fake: [read] }), TypeError, `${got}Array`],
+    [foreignSet({ fake: read }), TypeError, `${got}FunctionTool`],
+    [foreignSet({ fake: null }), TypeError, `${got}object`],
+    [foreignSet({ fake: toolGroups({ fake: server() }) }), TypeError, `toolGroups["fake"]: a tool set can't hold another set`],
+    // Whether or not the flow names it.
+    [
+      foreignSet({ fake: server(), take: server() }),
+      RangeError,
+      'toolGroups["take"]: the name is reserved by yian: an engine built-in; reach it with `call: take`',
+    ],
+  ];
 }
 
 /** A TCP port on 127.0.0.1 that was free a moment ago. */

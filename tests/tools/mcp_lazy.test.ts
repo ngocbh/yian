@@ -37,7 +37,9 @@ import { startHttpServer } from "../fixtures/mcp/fake_server.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { gated } from "../helpers/gate.ts";
 import {
+  badForeignSets,
   expectClosed,
+  foreignSet,
   hostEnv,
   killMarkers,
   namedOptions,
@@ -1547,6 +1549,19 @@ output: \${worker.output}
     expect(await refusal(toolFlow("echo", "{text: hi}"))).toEndWith(`${hint}\`{fake: echo}\``);
     expect(pids(file)).toEqual([]);
   });
+
+  test("a set from another copy of yian has its members checked before the run starts", async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await agentFlow("fake");
+    for (const [mcp, kind, message] of badForeignSets()) {
+      const error = (await rejected(run(flow, { mcp }, { log }))) as Error;
+      expect([error instanceof kind, error.message]).toEqual([true, message]);
+      expect(existsSync(log)).toBe(false);
+    }
+    const model = new ScriptedModel([answer()]);
+    const result = await run(flow, { mcp: foreignSet({ fake: named("echo") }) }, { log, models: serving(model) });
+    expect([result.failure, sent(model, 0).tools]).toEqual([null, ["fake_echo"]]);
+  }, SLOW);
 
   test(
     "a member named directly whose tool would show under a reserved name fails the agent's start, naming the agent",

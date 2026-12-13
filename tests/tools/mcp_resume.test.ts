@@ -43,7 +43,7 @@ import { PreservedThinkingApi, signedThinking, textBlock, thinkingIn, toolUse } 
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { NodeStartedRecord, NodeStepRecord, readRunLog, type RunRecord } from "../../src/runtime/log.ts";
 import { gated } from "../helpers/gate.ts";
-import { expectClosed, hostEnv, killMarkers, namedOptions, pids, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
+import { badForeignSets, expectClosed, hostEnv, killMarkers, namedOptions, pids, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
 import { Crash, rejected, userText } from "../helpers/run_state_fixtures.ts";
 
 const SLOW = 30_000;
@@ -173,6 +173,11 @@ test(
 
     expect(error).toBeInstanceOf(TypeError);
     expect((error as Error).message).toStartWith('tools["g"][0] must be a FunctionTool');
+    // Nor does a set from another copy of yian, whose members this one hasn't checked.
+    for (const [mcp, kind, message] of badForeignSets()) {
+      const refused = (await rejected(resume(flow, { log, tools: { mcp } }))) as Error;
+      expect([refused instanceof kind, refused.message]).toEqual([true, message]);
+    }
     expect([readFileSync(log), statSync(log, { bigint: true }).mtimeNs]).toEqual(before);
     expect(existsSync(marker)).toBe(false);
     await expectClosed(server);

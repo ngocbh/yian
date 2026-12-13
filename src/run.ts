@@ -279,6 +279,7 @@ import {
   RESERVED_TOOL_NAMES,
   reservedShownError,
   type ToolEntry,
+  toolGroups,
   type ToolRef,
   ToolSet,
 } from "./tools/registry.ts";
@@ -5870,7 +5871,8 @@ interface SplitTools {
  * @returns `tools` without its unopened `McpServer` entries, and those servers by key, in key
  *   order; and each tool set's servers, with whether each is its key's holder: no top-level entry
  *   and no earlier set's member has its key. One server may sit under several keys.
- * @throws RangeError when a server is open because another run in progress opened it.
+ * @throws RangeError when a server is open because another run in progress opened it; or what
+ *   `toolGroups` throws for a set's members.
  */
 function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): SplitTools {
   if (!isRecord(tools)) return { others: tools, servers: [], members: [] };
@@ -5883,7 +5885,8 @@ function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): Spl
     const entry = tools[key]!;
     if (isToolGroups(entry)) {
       others[key] = entry;
-      for (const [member, server] of Object.entries(entry.members)) {
+      // Another copy of yian's set is known by its brand, with members this one hasn't checked.
+      for (const [member, server] of Object.entries(toolGroups(entry.members).members)) {
         if (server.openedByRun) throw otherRunError(member, key);
         members.push({ key: member, place: key, server, holder: !held.has(member), hostOpened: server.isOpen });
         held.add(member);

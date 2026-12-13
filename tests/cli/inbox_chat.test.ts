@@ -1595,6 +1595,8 @@ describe("runOrChat", () => {
 
         waited(result);
         expect(result.stderr).toMatch(/\nchat not opened: .*(echo|fake|pack).*\n$/);
+        // Nothing it says to do is a change to the run's flow, which can't be made any more.
+        expect(result.stderr).not.toContain("name its group");
         expect(readFileSync(log)).toEqual(before);
         expect(existsSync(pid)).toBe(false);
       },

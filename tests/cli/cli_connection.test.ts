@@ -4538,7 +4538,7 @@ describe("a stop while a token is refreshed", () => {
     const child = spawn(process.execPath, [...flags, bin, ...args], {
       cwd: tmp,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       timeout: 25_000,
       detached: true,
     });
@@ -4629,6 +4629,79 @@ describe("a stop while a token is refreshed", () => {
       await waits;
       answer();
       expect(await ended).toEqual([130, null]);
+      expect(await savedToken(store)).toBe("private-2");
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test("a second signal ends a run --json whose process never says the token is saved, once the parent has waited its time", async () => {
+    const store = await expired();
+    // Its loop blocked with the refresh out, and the parent's 35 s cut to 1.5 s.
+    const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};
+      const later = globalThis.setTimeout;
+      onRefreshes((out) => out && later(() => { for (;;); }, 50));
+      globalThis.setTimeout = (run, ms, ...rest) => later(run, ms === 35_000 ? 1_500 : ms, ...rest);`;
+    const { child, ended, asked, close } = await refreshedBy(store, runOf("--json"), preload);
+    try {
+      await asked;
+      child.kill("SIGTERM");
+      await soon();
+      child.kill("SIGTERM");
+      const stopped = performance.now();
+      expect(await ended).toEqual([130, null]);
+      expect(performance.now() - stopped).toBeGreaterThan(1_400);
+      // The run's process is gone too: only the kill ends it.
+      const alive = () => {
+        try {
+          return process.kill(-child.pid!, 0);
+        } catch {
+          return false;
+        }
+      };
+      for (let i = 0; i < 100 && alive(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(alive()).toBe(false);
+    } finally {
+      close();
+    }
+  }, 30_000);
+
+  test("Ctrl-C keys at a terminal end yian run's chat once the new token is saved, and the chat says what it waits for", async () => {
+    const store = new ConnectionStore(join(tmp, "auth.json"));
+    await store.add("me", { provider: "openai", credentials: tokens(1, Date.now() / 1000 + 3600), model: "gpt-a" });
+    const flow = join(tmp, "chat.yaml");
+    writeFileSync(
+      flow,
+      "id: f\nname: f\ninput:\n  inbox: !Inbox(str)\nnodes:\n" +
+        "  heard: {kind: call, call: take, input: {from: \"${input.inbox}\", take: all}}\n" +
+        "  reply: {kind: agent, depends_on: [heard], prompt: hi, steer_inbox: \"${input.inbox}\", output: !Optional(str)}\n" +
+        "output: ${reply.output}\n",
+    );
+    // Its pipes read as a terminal's, and an hour passes once `due` exists: after the chat's own key check.
+    const due = join(tmp, "due");
+    const preload = `import { existsSync } from "node:fs";
+      Object.assign(process.stdin, { isTTY: true, setRawMode: () => process.stdin });
+      Object.assign(process.stderr, { isTTY: true, columns: 100 });
+      const { now } = Date;
+      Date.now = () => now() + (existsSync(${JSON.stringify(due)}) ? 3_600_000 : 0);`;
+    const { child, ended, streams, asked, waits, answer, close } = await refreshedBy(store, ["run", flow, "--log", join(tmp, "log.jsonl")], preload);
+    try {
+      await Promise.race([ended, (async () => {
+        while (!streams.err.includes("You:")) await soon();
+      })()]);
+      writeFileSync(due, "");
+      child.stdin!.write("hi\r");
+      await asked;
+      child.stdin!.write("\x03");
+      await soon();
+      child.stdin!.write("\x03");
+      // Before any signal could have it said, as the one that ends a child that runs too long.
+      await Promise.race([waits, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+      expect([child.exitCode, streams.err.split(WAITING).length], streams.err).toEqual([null, 2]);
+      expect(streams.err).not.toContain("chat cancelled");
+      answer();
+      expect(await ended).toEqual([130, null]);
+      expect(streams.err).toContain("chat cancelled");
       expect(await savedToken(store)).toBe("private-2");
     } finally {
       close();

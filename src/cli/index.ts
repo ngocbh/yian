@@ -1016,8 +1016,8 @@ export async function runEntry(): Promise<never> {
   // The explicit exits end a run whose tool left a timer pending.
   if (args[0] === JSON_CHILD) process.exit(await runJsonChild(args.slice(1)));
   if (isRunJson(args)) await runJsonParent(args);
-  const { saved } = holdForRefresh();
-  const io = processIo();
+  const { saved, refreshWait } = holdForRefresh();
+  const io = { ...processIo(), refreshWait };
   const code = await main(args, io);
   await flush(io);
   // A chat that stops at once leaves its flows' runs, which may be refreshing a token.

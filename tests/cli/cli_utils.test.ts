@@ -647,7 +647,7 @@ describe("holdForRefresh", () => {
       sleeps.push(slept);
       return slept.promise;
     };
-    const { saved, off } = holdForRefresh({
+    const { saved, refreshWait, off } = holdForRefresh({
       target,
       end: (signal) => void ends.push(signal),
       say: (line) => void lines.push(line),
@@ -658,7 +658,7 @@ describe("holdForRefresh", () => {
       await Promise.resolve();
       await new Promise((resolve) => setTimeout(resolve, 0));
     };
-    return { target, ends, lines, saved, off, second, sleeps };
+    return { target, ends, lines, saved, refreshWait, off, second, sleeps };
   }
   const names = (target: EventEmitter) => target.eventNames().length;
 
@@ -716,6 +716,41 @@ describe("holdForRefresh", () => {
       expect(lines).toEqual([]);
       target.emit("SIGINT");
       expect(sleeps).toEqual([]);
+    } finally {
+      off();
+    }
+  });
+
+  test("a command prints the line its own way until it is over, and says it is ending", async () => {
+    const { target, lines, saved, refreshWait, second, off, sleeps } = guarded();
+    try {
+      target.on("SIGINT", () => {});
+      const drawn: string[] = [];
+      const ending = refreshWait((line) => void drawn.push(line));
+      const first = refreshSent();
+      expect(sleeps).toEqual([]);
+      target.emit("SIGINT");
+      await second();
+      ending();
+      await second();
+      expect([lines.length, drawn.length]).toEqual([0, 1]);
+      first();
+      // A refresh sent while it ends counts as well.
+      const next = refreshSent();
+      await second();
+      expect([lines.length, drawn.length]).toEqual([0, 2]);
+      next();
+      ending();
+      expect(sleeps).toEqual([]);
+      // A chat that goes on from another calls it again: it isn't ending yet.
+      refreshWait((line) => void drawn.push(line));
+      const last = refreshSent();
+      expect(sleeps).toEqual([]);
+      const waited = saved();
+      await second();
+      expect([lines.length, drawn.length]).toEqual([1, 2]);
+      last();
+      await waited;
     } finally {
       off();
     }

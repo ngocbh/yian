@@ -71,6 +71,12 @@ export interface CliIo {
    * `HOME`'s; `accountHome` when absent. For tests.
    */
   accountHome?: () => string | null;
+  /**
+   * Have `say` print, from now on, the line that says the process waits for a token's refresh
+   * (`holdForRefresh`): for a command that draws on the terminal. Returns what to call once the command is
+   * ending, which a signal doesn't always tell: a chat reads Ctrl-C as a key.
+   */
+  refreshWait?: (say: (line: string) => void) => () => void;
 }
 
 // An escape sequence, matched whole: the CSI, OSC and DCS (SOS, PM, APC) sequences `sanitize`
@@ -254,9 +260,11 @@ export function stopOnSignals(
  *
  * A stop signal still goes to the command that listens for it. One that nobody takes, as the second that ends
  * a run at once, waits for the save, then ends the process as it would have (`end`). When a refresh isn't over a
- * second after a signal of `signals`, or after `saved` was called, a line (`say`) says what the process waits for.
+ * second after a signal of `signals`, or while the command is ending (`refreshWait`, `saved`), a line (`say`) says
+ * what the process waits for.
  *
- * @returns `saved`, to await before the process exits by itself, and `off`, which ends the holding.
+ * @returns `saved`, to await before the process exits by itself; `refreshWait`, the command's `CliIo.refreshWait`,
+ *   which holds until `saved` is called or it is called again; and `off`, which ends the holding.
  */
 export function holdForRefresh({
   target = process,
@@ -271,14 +279,16 @@ export function holdForRefresh({
   end?: (signal: NodeJS.Signals) => void;
   say?: (line: string) => void;
   scheduler?: Scheduler;
-} = {}): { saved(): Promise<void>; off(): void } {
+} = {}): { saved(): Promise<void>; refreshWait: NonNullable<CliIo["refreshWait"]>; off(): void } {
   let held: NodeJS.Signals | null = null;
+  let print = say;
+  let ending = false;
   let waiting: AbortController | null = null;
   const wait = () => {
     if (waiting !== null) return;
     waiting = new AbortController();
     const line = "Waiting for a token's refresh, so the new token is saved; it can take up to 30 s";
-    void scheduler.sleep(1_000, waiting.signal).then(() => say(line), () => {});
+    void scheduler.sleep(1_000, waiting.signal).then(() => print(line), () => {});
   };
   const listeners = signals.map((signal) => {
     const listener = () => {
@@ -296,6 +306,7 @@ export function holdForRefresh({
   const unwatch = onRefreshes((out) => {
     if (out) {
       for (const [signal, listener] of listeners) target.prependListener(signal, listener);
+      if (ending) wait();
       return;
     }
     release();
@@ -305,10 +316,20 @@ export function holdForRefresh({
   });
   return {
     saved: async () => {
+      // The command is over, and what it drew.
+      print = say;
       const saved = refreshSaved();
       if (saved === null) return;
       wait();
       await saved;
+    },
+    refreshWait: (by) => {
+      print = by;
+      ending = false;
+      return () => {
+        ending = true;
+        if (refreshSaved() !== null) wait();
+      };
     },
     off: () => {
       unwatch();

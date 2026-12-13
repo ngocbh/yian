@@ -4437,6 +4437,8 @@ describe("connection default", () => {
 
   test("--provider-only leaves the overall default, and says what that does to a run", async () => {
     const { store, call } = await threeConnections();
+    // The overall default still works, so nothing is said of it.
+    expect((await call("default", "claude", "--provider-only")).out).toBe("Default anthropic connection: claude\n");
     expect(await call("default", "work", "--provider-only")).toEqual({
       code: 0,
       out:
@@ -4650,6 +4652,15 @@ describe("what yian connection says runs use", () => {
     await c.add(["d", "--provider", "anthropic", "--api-key-env", "KEY", "--model", "m1"]);
     expect(await call("remove", "b")).toEndWith("No default connection is saved; choose one with `yian connection default <name>`\n");
     expect(await call("list")).toContain("No default connection is saved; choose one with `yian connection default <name>`\n");
+  });
+
+  test("a removal of the default says what the variable names; of another connection, nothing", async () => {
+    const { call } = await threeConnections({ YIAN_DEFAULT_PROVIDER: "anthropic" });
+    expect((await call("remove", "work")).out).toBe("Removed connection work\n");
+    expect((await call("remove", "me")).out).toBe(
+      "Removed connection me\nRuns on openai now have no connection\n" +
+        "YIAN_DEFAULT_PROVIDER is set, so runs that name no provider use 'claude'\n",
+    );
   });
 
   test("a default variable that overrides the saved default is named, never its invalid value", async () => {

@@ -137,8 +137,9 @@ test("only the final log-only runtime and run API remain", () => {
     models: true,
     background: true,
     checkLlmConfigs: true,
+    checkOnly: true,
   };
-  expect(Object.keys(advanceOptions)).toHaveLength(22);
+  expect(Object.keys(advanceOptions)).toHaveLength(23);
   expect(run.advance.length).toBe(1);
 
   const result = new run.RunResult({ input: {}, status: "succeeded", runId: "r1", log: null });

@@ -32,7 +32,7 @@ import { defaultEmbedding } from "../llm_clients/connection.ts";
 import { defaultEmbed, type ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
 import { isActionMessage } from "../nodes/base.ts";
-import { homeDir, realScheduler, removeEmptyDir, type Scheduler, sleepUntil, warn } from "../platform.ts";
+import { homeDir, realScheduler, removeEmptyDir, type Scheduler, sleepUntil, warn, withWarnings } from "../platform.ts";
 import {
   advance,
   cancel,
@@ -82,6 +82,7 @@ import {
   indexRun,
   isSetupError,
   mergeInputs,
+  needsMcp,
   readGrantedSkills,
   renderRunError,
   reportRunLog,
@@ -1546,7 +1547,8 @@ export async function inboxChat(
  *
  * With `resume`, the chat a stop left in that log goes on (`inboxChat` with `resume`) under the
  * same conditions, judged on the flow the log recorded, and when no fresh-run flag is given;
- * a run that has ended or never started, or a log that can't be read, goes to `run` to report.
+ * a run that has ended or never started, one that would refuse to go on with the tools `run` gives
+ * it (`goesOn`), or a log that can't be read, goes to `run` to report.
  *
  * The chat's start-up comes before `run` sets anything up, so the two never share the terminal,
  * the signals or stderr.
@@ -1597,7 +1599,39 @@ async function chatsOnResume(flowPath: string | undefined, options: RunOrChatOpt
   }
   if (flow === null) return false;
   const count = lineInboxes(flow).length;
-  return options.inbox !== undefined ? count > 0 : count === 1;
+  if (options.inbox !== undefined ? count === 0 : count !== 1) return false;
+  return !needsMcp(flow) || (await goesOn(flow, options, io));
+}
+
+/**
+ * Whether the run recorded at `options.resume`, whose `flow` names tools yian doesn't have, takes the
+ * tools `run` would give it, by the checks `advance` makes before it moves a run. They may be a
+ * program's, which no command has: a line typed to such a run would be in its log, and the run then
+ * refused. A configured server that is missing is no refusal here: the chat names it. Writes nothing.
+ */
+async function goesOn(flow: ComposedFlow, options: RunOrChatOptions, io: CliIo): Promise<boolean> {
+  const log = options.resume!;
+  const { env } = io;
+  // What is wrong is reported by what comes next, the chat or `run`.
+  const silent: CliIo = { ...io, stderr: { write: async () => {} } };
+  const check = async () => {
+    const servers = runServers(flow, options.mcpConfig, env, silent, log);
+    const memory = resumeMemories(flow, log, options.memory ?? [], {
+      home: homeDir(env),
+      note: () => {},
+      embed: io.embed ?? defaultEmbed(env),
+      accountHome: io.accountHome ?? accountHome,
+    });
+    const skills = await readGrantedSkills(flow, env, silent);
+    const tools = { ...registeredTools(), ...servers.entries(), ask: () => null };
+    await advance({ log, tools, skills, env, memory, checkOnly: true });
+  };
+  try {
+    await withWarnings(() => {}, check);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -793,7 +793,7 @@ export function isSetupError(error: unknown): error is Error {
  * Whether a static node of `flow` names a tool or tool group neither yian nor the registry
  * has, so one of an MCP server. A TOOL node calling a tool module's tool names none.
  */
-function needsMcp(flow: ComposedFlow): boolean {
+export function needsMcp(flow: ComposedFlow): boolean {
   const known = new Set([...Object.keys(registeredTools()), ...BUILTIN_TOOL_IDS, ASK_USER, LOAD_SKILL]);
   return staticNodes(flow.compiled).some(([, node]) => {
     const call = node.hostToolCall();

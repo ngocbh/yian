@@ -59,7 +59,7 @@ import { defaultIdentity, defaultLocation } from "../../src/cli/memory_bind.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { mcpServer } from "../../src/tools/mcp.ts";
-import { toolGroups } from "../../src/tools/registry.ts";
+import { type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
 import { ToolModuleThread } from "../../src/tools/module_thread.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { backgroundModule } from "../helpers/background_module.ts";
@@ -1475,6 +1475,32 @@ describe("runOrChat", () => {
         expect([result.code, result.stdout]).toEqual([1, ""]);
         expect(result.stderr).toContain("chat failed: this run was started with MCP server 'fake', which no MCP config");
         expect(readFileSync(log)).toEqual(before);
+      },
+      TIMEOUT,
+    );
+
+    const lookup = new FunctionTool({ name: "echo", description: "The program's.", parametersJsonSchema: { type: "object" }, execute: () => "x" });
+    // Each row: what only a program has, the node that uses it, and the tools it ran with. The
+    // server `fake`, whose tool is `echo`, is configured each time.
+    test.each<[string, string, () => Record<string, ToolEntry>]>([
+      ["a tool a TOOL node calls", "{kind: call, call: echo, input: {text: hi}}", () => ({ echo: lookup })],
+      ["a tool an agent grants", "{kind: agent, prompt: go, tools: [echo]}", () => ({ echo: lookup })],
+      ["a group named as a server is", "{kind: agent, prompt: go, tools: [fake]}", () => ({ fake: [lookup] })],
+      ["a tool set", "{kind: agent, prompt: go, tools: [pack]}", () => ({ pack: toolGroups({ fake: mcpServer(fake().fake) }) })],
+    ])(
+      "--resume of a program's run with %s opens no chat: it waits on, the log as it was",
+      async (_what, node, tools) => {
+        const log = join(tmp, "program.jsonl");
+        const env = (name: string) => (Object.hasOwn(XAI, name) ? XAI[name as keyof typeof XAI] : NO_ENV(name));
+        const flow = CALLS_ONCE.replace("{kind: call, call: {fake: echo}, runs_after: [heard], input: {text: hi}}", node.replace("{kind", "{runs_after: [heard], kind"));
+        expect((await runFlow(await loadFlow(flow), {}, { log, tools: tools(), env })).status).toBe("waiting");
+        const before = readFileSync(log);
+
+        const result = await runOn(undefined, { resume: log, typed: `go${ENTER}`, env: XAI, mcpConfig: [config(fake())] });
+
+        waited(result);
+        expect(readFileSync(log)).toEqual(before);
+        expect(existsSync(pid)).toBe(false);
       },
       TIMEOUT,
     );

@@ -467,19 +467,20 @@ test("chunks carry their model_call step's n and a dense index from 0", async ()
   const { log, result, chunks, events } = await streamedRun(chat, { tools: { lookup: lookupTool() }, flow });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(loggedSteps(log)).toEqual([
-    [1, "model_call"],
-    [2, "tool_result"],
-    [3, "model_call"],
+    [1, "llm_config"],
+    [2, "model_call"],
+    [3, "tool_result"],
+    [4, "model_call"],
   ]);
   expect(chunks.map((item) => [item.n, item.index, item.chunk, item.final])).toEqual([
-    [1, 0, "let", false],
-    [1, 1, " me", false],
-    [1, 2, " check", false],
-    [1, 3, "", true],
-    [3, 0, "acme", false],
-    [3, 1, " is", false],
-    [3, 2, " fine", false],
-    [3, 3, "", true],
+    [2, 0, "let", false],
+    [2, 1, " me", false],
+    [2, 2, " check", false],
+    [2, 3, "", true],
+    [4, 0, "acme", false],
+    [4, 1, " is", false],
+    [4, 2, " fine", false],
+    [4, 3, "", true],
   ]);
   // The call events name the same step, and a tool call names its reply's step.
   const named = events.flatMap((event) =>
@@ -488,11 +489,11 @@ test("chunks carry their model_call step's n and a dense index from 0", async ()
       : [],
   );
   expect(named).toEqual([
-    ["ModelCallStarted", "agent", 1],
-    ["ModelCallFinished", "agent", 1],
-    ["ToolCallStarted", "agent", 1],
-    ["ModelCallStarted", "agent", 3],
-    ["ModelCallFinished", "agent", 3],
+    ["ModelCallStarted", "agent", 2],
+    ["ModelCallFinished", "agent", 2],
+    ["ToolCallStarted", "agent", 2],
+    ["ModelCallStarted", "agent", 4],
+    ["ModelCallFinished", "agent", 4],
   ]);
 });
 
@@ -501,22 +502,23 @@ test("a retried attempt streams under the next n, its index restarting at 0", as
   const { log, result, chunks, events } = await streamedRun(model(cut, streamed("whole", " reply")), { modelRetries: 1 });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(loggedSteps(log)).toEqual([
-    [1, "model_call"],
+    [1, "llm_config"],
     [2, "model_call"],
+    [3, "model_call"],
   ]);
   expect(chunks.map((item) => [item.n, item.index, item.chunk, item.final])).toEqual([
-    [1, 0, "par", false],
-    [1, 1, "tial", false],
-    [2, 0, "whole", false],
-    [2, 1, " reply", false],
-    [2, 2, "", true],
+    [2, 0, "par", false],
+    [2, 1, "tial", false],
+    [3, 0, "whole", false],
+    [3, 1, " reply", false],
+    [3, 2, "", true],
   ]);
   const calls = events.filter((event) => event instanceof ModelCallStarted || event instanceof ModelCallFinished);
   expect(calls.map((event) => [event.type, event.n, event instanceof ModelCallFinished ? event.error : null])).toEqual([
-    ["ModelCallStarted", 1, null],
-    ["ModelCallFinished", 1, "ProviderError"],
     ["ModelCallStarted", 2, null],
-    ["ModelCallFinished", 2, null],
+    ["ModelCallFinished", 2, "ProviderError"],
+    ["ModelCallStarted", 3, null],
+    ["ModelCallFinished", 3, null],
   ]);
 });
 

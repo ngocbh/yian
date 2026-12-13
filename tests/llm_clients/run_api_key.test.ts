@@ -1,11 +1,10 @@
 /**
  * The provider key a run reads from its environment authenticates its agents and stays out of every
- * record, and a recorded run whose host passed its key replays but never runs on another one.
- * Provider calls go through the real `chatModelFromConfig` with a recording `send`, and
+ * record. Provider calls go through the real `chatModelFromConfig` with a recording `send`, and
  * `expectHidden` scans each value as `inspect` shows it and as `plain`'s JSON.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,7 +15,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { NodeStarted, type RunEvent } from "../../src/events.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
-import { advance, agentCall, runFlow } from "../../src/run.ts";
+import { advance, runFlow } from "../../src/run.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
   chatText,
@@ -46,7 +45,18 @@ output: \${agent.output}
 `;
 
 const VLLM = { provider: "vllm", model: "served-model" };
-const ENVIRONMENT = { method: "api_key", source: "environment", credential_id: null, endpoint: null, store_path: null };
+
+/** The identity an agent records of the environment's connection on `variable`, which reaches `endpoint`. */
+const identity = (variable: string, provider: string, endpoint: string) => ({
+  name: `env:${variable}`,
+  id: expect.stringMatching(/^env_[0-9a-f]{32}$/),
+  provider,
+  method: "api_key",
+  endpoint,
+  organization: null,
+  project: null,
+  header_names: [],
+});
 
 let files = 0;
 
@@ -70,8 +80,13 @@ function records(path: string): { kind: string; payload: Record<string, any> }[]
     .map((line) => JSON.parse(line));
 }
 
-/** The effective LLM configs the log at `path` records at the run's start. */
-const effective = (path: string): Record<string, any> => records(path)[0]!.payload["effective_llm_by_static_path"];
+/** The config each agent start of the log at `path` recorded, by node id. */
+const configs = (path: string): Record<string, any> =>
+  Object.fromEntries(
+    records(path)
+      .filter(({ kind, payload }) => kind === "node_step" && payload["step"]["kind"] === "llm_config")
+      .map(({ payload }) => [payload["node_id"], payload["step"]["effective_llm_config"]]),
+  );
 
 /** The `authorization` header of each request. */
 const auth = (requests: Sent[]) => requests.map((request) => request.headers.get("authorization"));
@@ -89,15 +104,9 @@ async function interruptedRun(path: string, llmConfig: Record<string, unknown> =
 }
 
 test.each([
-  ["vllm", VLLM, "VLLM_API_KEY", chatText("ok"), ENVIRONMENT],
-  [
-    "openai",
-    { provider: "openai", model: "gpt-5.5" },
-    "OPENAI_API_KEY",
-    responsesText("ok"),
-    { ...ENVIRONMENT, credential_id: expect.stringMatching(/^[0-9a-f]{64}$/), endpoint: "https://api.openai.com/v1" },
-  ],
-] as const)("%s run sends the key and records none of it", async (_provider, llmConfig, variable, reply, connection) => {
+  ["vllm", VLLM, "VLLM_API_KEY", chatText("ok"), "http://localhost:8000/v1"],
+  ["openai", { provider: "openai", model: "gpt-5.5" }, "OPENAI_API_KEY", responsesText("ok"), "https://api.openai.com/v1"],
+] as const)("%s run sends the key and records none of it", async (provider, llmConfig, variable, reply, endpoint) => {
   const events: RunEvent[] = [];
   const path = join(fresh(), "run.jsonl");
   const runEnv = envWith({ [variable]: SENTINEL });
@@ -111,8 +120,9 @@ test.each([
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(auth(models.requests)).toEqual([`Bearer ${SENTINEL}`]);
-  // The connection says where the key came from, and for OpenAI which one, hashed.
-  expect(effective(path)).toEqual({ agent: { ...llmConfig, _connection: connection } });
+  // The connection says where the key came from, and which one, hashed.
+  const _connection = identity(variable, provider, endpoint);
+  expect(configs(path)).toEqual({ agent: { ...llmConfig, connection: `env:${variable}`, _connection } });
   expectHidden(path, [events, result], [SENTINEL]);
 });
 
@@ -186,8 +196,7 @@ output: \${optout.output}
     { env },
   );
   const models = serving(new ScriptedModel(Array.from({ length: 4 }, () => textReply("ok"))), keyed);
-  const path = join(fresh(), "run.jsonl");
-  const result = await runFlow(flow, {}, { log: path, llmConfig: VLLM, models, env: keyed });
+  const result = await runFlow(flow, {}, { llmConfig: VLLM, models, env: keyed });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(models.configs.map((config) => [config["provider"], config["model"]])).toEqual([
     ["vllm", "served-model"],
@@ -195,7 +204,6 @@ output: \${optout.output}
     ["vllm", "nested-model"],
     ["vllm", "other-model"],
   ]);
-  for (const config of Object.values(effective(path))) expect(config["_connection"]).toEqual(ENVIRONMENT);
 });
 
 test("authored key is rejected without echoing it", async () => {
@@ -317,98 +325,5 @@ describe("grown agents resume with the key and record none of it", () => {
     expect(models.requests).toHaveLength(2);
     expect(new Set(auth(models.requests))).toEqual(new Set([`Bearer ${SENTINEL}`]));
     expectHidden(path, [events, result], [SENTINEL]);
-  });
-});
-
-// ---- runs recorded when a host could still pass its key ----
-
-const HEADER_NAMES = { _header_names: ["X-Gateway"], _host_key: true };
-/** What each agent recorded beside its provider and model when its key came from the host. */
-const HOST_KEYED: [string, Record<string, unknown>, Record<string, string>, Record<string, unknown>][] = [
-  ["vllm", VLLM, { VLLM_API_KEY: SENTINEL }, { base_url: "https://gateway.example.com/v1", _host_key: true }],
-  [
-    "openai",
-    { provider: "openai", model: "gpt-5.5" },
-    { OPENAI_API_KEY: SENTINEL },
-    {
-      organization: "org-abc",
-      project: "proj-abc",
-      ...HEADER_NAMES,
-      _connection: { ...ENVIRONMENT, source: "host", endpoint: "https://api.openai.com/v1" },
-    },
-  ],
-];
-const HOST_KEY_RUN = "this run used a provider key its host passed (llm_config.api_key), which yian no longer takes; start a new run";
-
-/** Apply `change` to the `RunStarted` payload of the log at `path`. */
-function rewriteStart(path: string, change: (payload: Record<string, any>) => void): void {
-  const [first, ...rest] = readFileSync(path, "utf8").split("\n");
-  const start = JSON.parse(first!);
-  change(start.payload);
-  writeFileSync(path, [JSON.stringify(start), ...rest].join("\n"));
-}
-
-describe("a recorded run whose host passed its key", () => {
-  test.each(HOST_KEYED)("finished, it replays (%s)", async (_provider, llmConfig, vars, recorded) => {
-    const path = join(fresh(), "run.jsonl");
-    const runEnv = envWith(vars);
-    const models = serving(new ScriptedModel([textReply("ok")]), runEnv);
-    const first = await runFlow(await loadFlow(FLOW, { env: runEnv }), {}, { log: path, llmConfig, models, env: runEnv });
-    expect(first.status, first.failure?.message).toBe("succeeded");
-    rewriteStart(path, (payload) => void (payload["effective_llm_by_static_path"] = { agent: { ...llmConfig, ...recorded } }));
-    const before = readFileSync(path);
-    const replayed = await advance({ log: path, env });
-    expect([replayed.status, replayed.output]).toEqual(["succeeded", first.output]);
-    expect(readFileSync(path)).toEqual(before);
-    const view = await agentCall(path, { nodeId: "agent", n: 1 }, { env });
-    expect(view.request!.params).toMatchObject(llmConfig);
-    expect(Object.keys(view.request!.params).filter((name) => name.startsWith("_"))).toEqual([]);
-  });
-
-  test.each(HOST_KEYED)("unfinished, it never runs on another key (%s)", async (_provider, llmConfig, vars, recorded) => {
-    const path = join(fresh(), "run.jsonl");
-    const runEnv = envWith(vars);
-    await interruptedRun(path, llmConfig, runEnv);
-    rewriteStart(path, (payload) => void (payload["effective_llm_by_static_path"] = { agent: { ...llmConfig, ...recorded } }));
-    const before = readFileSync(path);
-    const models = serving(new ScriptedModel([textReply("ok")]), runEnv);
-    const error = (await rejected(advance({ log: path, models, env: runEnv }))) as Error;
-    expect(error).toBeInstanceOf(RangeError);
-    expect(error.message).toBe(`Agent 'agent': ${HOST_KEY_RUN}`);
-    expect(models.configs).toEqual([]);
-    expect(readFileSync(path)).toEqual(before);
-  });
-
-  test("nor when only an agent that hasn't started could use it", async () => {
-    const path = join(fresh(), "run.jsonl");
-    // The call-time agent's provider comes from a node that runs before it.
-    const source = `id: later
-name: later
-nodes:
-  pick: {kind: code, output: !str, code: "return 'vllm'"}
-  agent: {kind: agent, prompt: hi, llm_config: {provider: "\${pick.output}", model: served-model}}
-output: \${agent.output}
-`;
-    const stopped = await rejected(
-      runFlow(await loadFlow(source, { env: keyed }), {}, {
-        log: path,
-        onEvent: (event) => {
-          if (event instanceof NodeStarted && event.nodeId === "pick") throw new Error("host stopped");
-        },
-        env: keyed,
-      }),
-    );
-    expect((stopped as Error).message).toContain("host stopped");
-    rewriteStart(path, (payload) => {
-      expect(payload["call_time_llm"]["selection"]["host"]).toBeNull();
-      payload["call_time_llm"]["selection"]["host"] = { provider: "vllm" };
-    });
-    const before = readFileSync(path);
-    const models = serving(new ScriptedModel([textReply("ok")]), keyed);
-    const error = (await rejected(advance({ log: path, models, env: keyed }))) as Error;
-    expect(error).toBeInstanceOf(RangeError);
-    expect(error.message).toBe(HOST_KEY_RUN);
-    expect(models.configs).toEqual([]);
-    expect(readFileSync(path)).toEqual(before);
   });
 });

@@ -99,13 +99,13 @@ const sentResults = (model: ScriptedModel, index: number) =>
     .flatMap((message) => (message.role === "tool" ? [message.parts[0] as ToolResultPart] : []))
     .map((part) => [part.callId, part.content, part.isError]);
 
-/** The agent `helper`'s steps in the log at `log`, in order. */
+/** The agent `helper`'s steps in the log at `log`, in order, after its config's. */
 const helperSteps = (log: string) =>
   readFileSync(log, "utf8")
     .split("\n")
     .filter(Boolean)
     .map((line) => decodeRecord(line).record)
-    .flatMap((record) => (record instanceof NodeStepRecord && record.nodeId === "helper" ? [record.step] : []));
+    .flatMap((record) => (record instanceof NodeStepRecord && record.nodeId === "helper" && record.step["kind"] !== "llm_config" ? [record.step] : []));
 
 test("a flow call runs without a log, and the model reads the flow's output", async () => {
   const model = new ScriptedModel([callReply(["shout", { text: "hi" }, "c1"]), textReply("done")]);
@@ -123,11 +123,11 @@ test("a flow call's pending step holds its arguments and scope; the agent record
   const [, pendingStep, answer] = helperSteps(log);
   expect(pendingStep).toEqual({
     arguments: { text: "hi" },
-    call_id: "r1/helper/1/0",
+    call_id: "r1/helper/2/0",
     flow: true,
     index: 0n,
     kind: "pending",
-    reply: 1n,
+    reply: 2n,
     scope: "helper/shout#0",
     tool: "shout",
     tool_call_id: "c1",
@@ -386,7 +386,7 @@ output: \${helper.output}
   expect(first.status).toBe("waiting");
   expect(first.waits.map((wait) => [wait.node, wait.callId])).toEqual([["helper/approve#0/sign", "r1/helper/approve#0/sign"]]);
   expect(pendingCalls(log).map((call) => call.callId)).toEqual(["r1/helper/approve#0/sign"]);
-  const refused = await complete(log, "r1/helper/1/0", { output: "x" }).catch((error) => error);
+  const refused = await complete(log, "r1/helper/2/0", { output: "x" }).catch((error) => error);
   expect(refused).toBeInstanceOf(DeliveryRefused);
   expect((refused as DeliveryRefused).reason).toBe("not_host_call");
 
@@ -775,14 +775,14 @@ test("a flow call's NodeExpanded names the call its node_expanded record names, 
   expect(result.status).toBe("succeeded");
   const expanded = eventsOf(events, NodeExpanded).map(({ nodeId, callId, grow }) => [nodeId, callId, (grow.seed as { scope: string }).scope]);
   const [, pendingStep] = helperSteps(log);
-  expect(expanded).toEqual([["helper", "r1/helper/1/0", "helper/shout#0"]]);
-  expect(recordsOf(log, NodeExpandedRecord).map(({ spawnerId, callId }) => [spawnerId, callId])).toEqual([["helper", "r1/helper/1/0"]]);
-  expect([pendingStep!["call_id"], pendingStep!["scope"]]).toEqual(["r1/helper/1/0", "helper/shout#0"]);
+  expect(expanded).toEqual([["helper", "r1/helper/2/0", "helper/shout#0"]]);
+  expect(recordsOf(log, NodeExpandedRecord).map(({ spawnerId, callId }) => [spawnerId, callId])).toEqual([["helper", "r1/helper/2/0"]]);
+  expect([pendingStep!["call_id"], pendingStep!["scope"]]).toEqual(["r1/helper/2/0", "helper/shout#0"]);
 });
 
 test("a failure inside a flow call: NodeFailed names the call and scope its node_failed record names, live and after a resume", async () => {
   const flow = await loadFlow(shoutFlow('throw new Error("bad text")'));
-  const failing = [["helper/shout#0/loud", "r1/helper/1/0", "helper/shout#0"]];
+  const failing = [["helper/shout#0/loud", "r1/helper/2/0", "helper/shout#0"]];
   const log = freshLog();
   const events: RunEvent[] = [];
   const onEvent = (event: RunEvent) => void events.push(event);
@@ -941,8 +941,8 @@ output: \${helper.output}
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(result.output).toBeNull();
     expect(eventsOf(events, Interrupted).map(({ nodes, scopes }) => [nodes, scopes])).toEqual([[["helper"], ["helper/review#0"]]]);
-    // The inner agent ended with its scope: it records no outcome.
+    // The inner agent ended with its scope: it records its config, and no outcome.
     const ended = readRunLog(log).filter(({ record }) => "nodeId" in record && record.nodeId === "helper/review#0/sub");
-    expect(ended.map(({ record }) => record.constructor.name)).toEqual(["NodeStartedRecord"]);
+    expect(ended.map(({ record }) => record.constructor.name)).toEqual(["NodeStartedRecord", "NodeStepRecord"]);
   });
 }

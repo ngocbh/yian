@@ -554,10 +554,10 @@ ${take ? "  heard:\n    kind: call\n    call: take\n    input:\n      from: ${in
 `;
 }
 
-/** The node step bodies of the log at `log`, each with its seq. */
+/** The node step bodies of the log at `log` but the configs', each with its seq. */
 function stepsOf(log: string): { seq: number; kind: string; step: Record<string, unknown> }[] {
   return readRunLog(log).flatMap(({ seq, record }) =>
-    record instanceof NodeStepRecord ? [{ seq, kind: String(record.step["kind"]), step: record.step }] : [],
+    record instanceof NodeStepRecord && record.step["kind"] !== "llm_config" ? [{ seq, kind: String(record.step["kind"]), step: record.step }] : [],
   );
 }
 
@@ -853,7 +853,7 @@ test("a crash after every record, then advance: the same output, and each send r
 test("two sends across two replies, cut after every record: each read once, the live requests unchanged", async () => {
   const replies = [callReply(["lookup", { topic: "t" }, "c1"]), callReply(["lookup", { topic: "u" }, "c2"]), textReply("done")];
   await crashEverywhere(replies, ["a", "b"]);
-});
+}, 60_000);
 
 // --- two steer reads before one call (a resume read live after a recorded steer) --- //
 

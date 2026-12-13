@@ -15,8 +15,9 @@
  * `run_failed` once END can't be reached) and `run()` resolves. A host's send, complete, close or
  * cancel lands synchronously between two awaits through `deliver`.
  *
- * Knows about: compile/model, diagnostics, events, llm_clients (types), nodes, platform (the
- *              scheduler), runtime eval_node, live, log, state and waits, skills, tools, typesys.
+ * Knows about: compile/model, diagnostics, events, llm_clients (connection faults, types), nodes,
+ *              platform (the scheduler), runtime eval_node, live, log, state and waits, skills,
+ *              tools, typesys.
  */
 
 import { AsyncResource } from "node:async_hooks";
@@ -34,6 +35,7 @@ import {
   type StreamChunk,
   ToolCallFinished,
 } from "../events.ts";
+import { ConnectionFault } from "../llm_clients/auth/common.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
 import {
@@ -50,7 +52,7 @@ import {
   type SteerInbox,
 } from "../nodes/base.ts";
 import { copyValue, type SourceResolver } from "../nodes/binding.ts";
-import { type CallView, isExactly, NodeSteps } from "../nodes/contracts.ts";
+import { type CallView, isExactly, LLM_CONFIG_STEP, NodeSteps } from "../nodes/contracts.ts";
 import { realScheduler, type Scheduler, warn } from "../platform.ts";
 import type { Skill } from "../skills/catalog.ts";
 import { toolCallId } from "../tools/context.ts";
@@ -370,6 +372,20 @@ function interruptedSince(state: RunState, nodeId: string): number | null {
   // An evaluation a resume ended before the record (a node it queued to run again) never took it.
   if (state.resumeSequences.some((seq) => began < seq && seq < by)) return by;
   return Math.min(stop, began - 1);
+}
+
+/**
+ * Return the starts and wakes of agent `nodeId` before its latest that a crash, a stop or a fault ended
+ * before they recorded their config, by seq: each ended before it could call a model or a tool, so no later
+ * evaluation counts it as one that may have. A node that records no config has none.
+ */
+function idleEvaluations(state: RunState, nodeId: string): ReadonlySet<number> {
+  const began = [...(state.nodeStartSeqs.get(nodeId) ?? []), ...(state.nodeWakeSeqs.get(nodeId) ?? [])];
+  began.sort((a, b) => a - b);
+  const seqs = state.nodeStepSeqs.get(nodeId) ?? [];
+  const configs = (state.nodeSteps.get(nodeId) ?? []).flatMap((step, index) => (step["kind"] === LLM_CONFIG_STEP ? [seqs[index]!] : []));
+  if (configs.length === 0) return new Set();
+  return new Set(began.filter((at, index) => index + 1 < began.length && !configs.some((seq) => seq > at && seq < began[index + 1]!)));
 }
 
 /** The node's calls as its evaluation sees them, each answer a copy the state doesn't hold. */
@@ -824,10 +840,10 @@ export class FlowEngine {
     // The node reads its calls on every evaluation, so a node holding a call reuses it instead of
     // calling its handler again after a wake or a crash.
     const calls = callViews(state, nodeId);
-    const evaluationsAfter = (seq: number): number => {
-      const after = (seqs: readonly number[] | undefined) => (seqs ?? []).filter((at) => at > seq).length;
-      return after(state.nodeStartSeqs.get(nodeId)) + after(state.nodeWakeSeqs.get(nodeId));
-    };
+    const idle = idleEvaluations(state, nodeId);
+    const after = (seqs: ReadonlyMap<string, readonly number[]>, seq: number): number =>
+      (seqs.get(nodeId) ?? []).filter((at) => at > seq && !idle.has(at)).length;
+    const evaluationsAfter = (seq: number): number => after(state.nodeStartSeqs, seq) + after(state.nodeWakeSeqs, seq);
     const stepSeq = (n: number): number => {
       const seq = state.nodeStepSeqs.get(nodeId)?.[n - 1];
       if (seq === undefined) throw new YianRangeError(`node ${reprText(nodeId)} has no step ${String(n)}`);
@@ -846,10 +862,7 @@ export class FlowEngine {
         nextStep: () => (state.nodeSteps.get(nodeId)?.length ?? 0) + 1,
         // Only a resume that found the node cut off (by a crash or a stop) starts it again; a wake
         // records no start.
-        resumesSince: (n) => {
-          const seq = stepSeq(n);
-          return (state.nodeStartSeqs.get(nodeId) ?? []).filter((start) => start > seq).length;
-        },
+        resumesSince: (n) => after(state.nodeStartSeqs, stepSeq(n)),
         seqOf: stepSeq,
         evaluationsSince: (n) => evaluationsAfter(stepSeq(n)),
         evaluationsAfter,
@@ -1191,6 +1204,7 @@ export class FlowEngine {
         runDir: this.runDir,
         codeRoot: this.codeRoot,
         models: this.models,
+        boundConnections: state.connections,
         steps: this.#nodeSteps(nodeId, nodeController.signal),
         steerInbox: this.#steerInbox(nodeId, nodeController.signal),
         background: this.background,
@@ -1199,6 +1213,11 @@ export class FlowEngine {
         // engine's callback wrapper records the `callback` stop before the fault reaches here.
         onFault: (original) => void this.#fail(original),
       });
+    } catch (error) {
+      // Recorded as it is raised, while its node is in flight; one whose flow call's scope ended has
+      // its outcome dropped.
+      if (error instanceof ConnectionFault && state.inFlight.has(nodeId)) this.#stop("connection", error, nodeId);
+      throw error;
     } finally {
       runSignal.removeEventListener("abort", relay);
       this.#controllers.delete(nodeId);
@@ -1314,20 +1333,25 @@ export class FlowEngine {
   }
 
   /**
-   * Stop the run for a host abort or a failing host callback: keep `error` as the initiating
-   * error, append one `RunStopped` naming the in-flight nodes unless this segment recorded one
-   * already, then abort the run signal with `error`. Does nothing once the run signal is aborted,
-   * for any cause, or once the run has a result. Never throws: a refused record is noted on
-   * `error`.
+   * Stop the run for a host abort, a failing host callback or the connection fault of node `faulted`:
+   * keep `error` as the initiating error, append one `RunStopped` naming the in-flight nodes unless
+   * this segment recorded one already, then abort the run signal with `error`. Does nothing once the
+   * run signal is aborted, for any cause, or once the run has a result. Never throws: a refused
+   * record is noted on `error`.
    */
-  #stop(reason: RunStopReason, error: unknown): void {
+  #stop(reason: Exclude<RunStopReason, "connection">, error: unknown): void;
+  #stop(reason: "connection", error: ConnectionFault, faulted: string): void;
+  #stop(reason: RunStopReason, error: unknown, faulted: string | null = null): void {
     const { state } = this;
     if (this.#failure !== null || this.#controller.signal.aborted || state.result !== null) return;
     // Kept before the append, so the error is first-wins and a call re-entering during it is a no-op.
     this.#failure = { error };
     if (state.lastStopSequence === null) {
+      const fault = faulted === null ? null : (error as ConnectionFault);
+      const connection =
+        fault === null ? null : { name: fault.connection, code: fault.code, provider: fault.provider, nodeId: faulted! };
       try {
-        commitPrepared(this.log, state, prepareRunStopped(state, reason, markerMessage(error)));
+        commitPrepared(this.log, state, prepareRunStopped(state, reason, markerMessage(error), connection));
       } catch (refusal) {
         addNote(error, () => `RunStopped was not recorded: ${markerMessage(refusal)}`);
       }

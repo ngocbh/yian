@@ -203,9 +203,11 @@ function unread(): unknown[] {
   return (unreadEvents(running!.state.waits).get("notes") ?? []).map((seq) => running!.state.inboxEvents.get(seq)!.toObject());
 }
 
-/** The steps node `node` recorded in the last run. */
+/** The steps node `node` recorded in the last run, without the config step that begins each start. */
 function steps(node = "chat"): ValueRecord[] {
-  return running!.log.records().flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === node ? [record.step] : []));
+  return running!.log.records().flatMap(({ record }) =>
+    record instanceof NodeStepRecord && record.nodeId === node && record.step["kind"] !== "llm_config" ? [record.step] : [],
+  );
 }
 
 /** The last run's step kinds of `node`, a closer or skipped result as its `closed` word, a cut call as `cut`. */
@@ -637,7 +639,7 @@ test("skipped tool calls reach the host as interrupted tool events", async () =>
   const model = new ScriptedModel([twoCalls()], CONFIG);
   await run(chatFlow({ tools: ["lookup"] }), model, { tools: new ToolSet({ lookup }), onEvent: (event) => void events.push(event) });
   const brackets = events.filter((event) => event instanceof ToolCallStarted || event instanceof ToolCallFinished);
-  const ids = (callIndex: number) => ({ nodeId: "chat", n: 1, callIndex, toolCallId: `call-${callIndex + 1}`, name: "lookup" });
+  const ids = (callIndex: number) => ({ nodeId: "chat", n: 2, callIndex, toolCallId: `call-${callIndex + 1}`, name: "lookup" });
   expect(brackets).toEqual([
     new ToolCallStarted({ ...ids(0), arguments: { topic: "a" } }),
     new ToolCallFinished({ ...ids(0), result: "found a" }),
@@ -814,7 +816,7 @@ test("an interrupt mid-stream records the partial text and ends the stream", asy
   ]);
   const finished = events.filter((event) => event instanceof ModelCallFinished);
   expect(finished).toHaveLength(1);
-  expect([finished[0]!.error, finished[0]!.usage, finished[0]!.n]).toEqual([null, null, 1]);
+  expect([finished[0]!.error, finished[0]!.usage, finished[0]!.n]).toEqual([null, null, 2]);
   expect(toolEvents(events)).toEqual([]);
   expect(shape()).toEqual(["cut", "interrupted"]);
 });
@@ -913,7 +915,7 @@ test("an interrupt while a model call waits for its first event aborts the reque
   expect(steps()[0]!["usage"]).toBeNull();
   expect(chunked(chunks)).toEqual([["", true]]);
   const finished = events.filter((event) => event instanceof ModelCallFinished);
-  expect(finished.map((event) => [event.error, event.usage, event.n])).toEqual([[null, null, 1]]);
+  expect(finished.map((event) => [event.error, event.usage, event.n])).toEqual([[null, null, 2]]);
 });
 
 test("an interrupt while the model streams reasoning aborts the request at once: the cut drops the reasoning", async () => {
@@ -1122,12 +1124,12 @@ test("an interrupt while a sibling runs closes the pending call: its closer, the
   expect(steps()[3]).toMatchObject({ call_id: "c-hold", closed: "interrupted", output: TOOL_INTERRUPTED_OUTCOME, is_error: true });
   expect(running!.log.records().some(({ record }) => record instanceof NodeWaitingRecord)).toBe(false);
   expect(events.filter((event) => event instanceof CallClosed)).toEqual([
-    new CallClosed({ callId: `${running!.state.runId}/chat/1/0`, reason: "interrupted" }),
+    new CallClosed({ callId: `${running!.state.runId}/chat/2/0`, reason: "interrupted" }),
   ]);
 });
 
 test("a pending call the host answered before the interrupt keeps its answer: no closer", async () => {
-  const callId = () => `${running!.state.runId}/chat/1/0`;
+  const callId = () => `${running!.state.runId}/chat/2/0`;
   const tools = holdAndSave(() => {
     running!.deliver({ kind: "complete", callId: callId(), result: { output: "held" } });
     interruptNow();
@@ -1151,7 +1153,7 @@ test("a call that pends after the record is registered closed; its closer, then 
   expect(await run(chatFlow({ tools: ["hold", "save"] }), model, { tools: safe, onEvent: (event) => void events.push(event) })).toBeNull();
   expect(shape()).toEqual(["model_call", "tool_result", "pending", "interrupted", "interrupted"]);
   expect(events.filter((event) => event instanceof CallClosed)).toEqual([
-    new CallClosed({ callId: `${running!.state.runId}/chat/1/1`, reason: "interrupted" }),
+    new CallClosed({ callId: `${running!.state.runId}/chat/2/1`, reason: "interrupted" }),
   ]);
 });
 

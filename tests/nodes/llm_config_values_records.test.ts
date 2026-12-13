@@ -11,6 +11,7 @@ import type { CliIo } from "../../src/cli/utils.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { Node } from "../../src/nodes/base.ts";
 import { BindingError } from "../../src/nodes/binding.ts";
@@ -30,8 +31,12 @@ import { seedLogin } from "../helpers/seed_login.ts";
 const dir = mkdtempSync(join(tmpdir(), "yian-llm-values-records-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-// The default provider and model.
-const CONFTEST = { YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-5.5" };
+// The default connection and model.
+const CONFTEST = {
+  OPENAI_API_KEY: "sk-test",
+  YIAN_DEFAULT_CONNECTION: "env:OPENAI_API_KEY",
+  YIAN_DEFAULT_MODEL: "gpt-5.5",
+};
 const env = hostEnv(dir, CONFTEST);
 
 let files = 0;
@@ -54,7 +59,8 @@ output: \${chat.output}
 /** A model answering `texts` in order (one `ok` by default), served under `runEnv`. */
 function fakeModel(texts: string[] = ["ok"], runEnv: Env = env) {
   const model = new ScriptedModel(texts.map(textReply));
-  return { model, models: serving(model, runEnv) };
+  const connections = new ConnectionStore(null, { env: runEnv });
+  return { model, models: { ...serving(model, runEnv), connections } };
 }
 
 /** Run `text` with no inputs in the file's environment and a model answering `ok` unless `options` says otherwise. */
@@ -121,9 +127,12 @@ test("each call time start binds and logs its config without secrets", async () 
   expect(all).toHaveLength(1);
   const config = all[0]!["effective_llm_config"];
   expect([config["provider"], config["model"]]).toEqual(["openai", "gpt-picked"]);
-  expect(config["_connection"]).toMatchObject({ source: "store", header_names: ["X-Tenant"] });
+  expect(config["connection"]).toBe("openai");
+  expect(config["_connection"]).toMatchObject({ name: "openai", method: "api_key", header_names: ["X-Tenant"] });
   const nonEmpty = bound.filter((entry) => Object.keys(entry).length > 0);
-  expect(nonEmpty).toEqual([{ __llm_config: config }]);
+  // Its merged layers, before it binds: the step records both.
+  expect(nonEmpty).toEqual([{ __llm_config: { provider: "openai", model: "gpt-picked" } }]);
+  expect(all[0]!["layered_llm_config"]).toEqual(nonEmpty[0]!["__llm_config"]);
   for (const text of [JSON.stringify(nonEmpty[0]), readFileSync(log, "utf8")]) {
     expect(text).not.toContain("sk-saved-secret");
     expect(text).not.toContain("tenant-secret");
@@ -131,7 +140,7 @@ test("each call time start binds and logs its config without secrets", async () 
   expect(models.configs.map((built) => built["model"])).toEqual(["gpt-picked"]);
 });
 
-test("an agent resolved at run start logs no llm_config step", async () => {
+test("an agent resolved at run start logs its config with no layers", async () => {
   const text = `id: f
 name: f
 input: {m: !str }
@@ -145,7 +154,9 @@ output: \${chat.output}
   const log = fresh("run.jsonl");
   const flow = await loadFlow(text, { env });
   expect((await runFlow(flow, { m: "gpt-x" }, { log, env, models: fakeModel().models })).status).toBe("succeeded");
-  expect(records(log).filter(isConfigStep)).toEqual([]);
+  const [step, ...more] = steps(log);
+  expect(more).toEqual([]);
+  expect(step).toMatchObject({ effective_llm_config: { provider: "openai", model: "gpt-x" }, layered_llm_config: null });
 });
 
 /**
@@ -223,7 +234,7 @@ test("resume refuses a recorded config that differs", async () => {
   for (const [index, line] of lines.entries()) {
     const record = JSON.parse(line);
     if (isConfigStep(record)) {
-      record.payload.step.effective_llm_config.model = "gpt-tampered";
+      record.payload.step.layered_llm_config.model = "gpt-tampered";
       lines[index] = JSON.stringify(record);
     }
   }
@@ -388,7 +399,7 @@ test("resume recomputes the config of each defs call instance", async () => {
   expect(models.configs.map((config) => config["model"])).toEqual(["ok"]);
 });
 
-test("resume refuses a defs call instance whose recorded config differs", async () => {
+test("resume refuses a defs call instance whose recorded layers differ", async () => {
   const log = await crashedInSecondCall();
   const lines = readFileSync(log, "utf8").split("\n").filter((line) => line !== "");
   let edited = 0;
@@ -396,7 +407,7 @@ test("resume refuses a defs call instance whose recorded config differs", async 
     const record = JSON.parse(line);
     const step = isConfigStep(record) ? record.payload.step : null;
     if (step && step.effective_llm_config.model === "ok") {
-      step.effective_llm_config.model = "gpt-tampered";
+      step.layered_llm_config.model = "gpt-tampered";
       lines[index] = JSON.stringify(record);
       edited += 1;
     }

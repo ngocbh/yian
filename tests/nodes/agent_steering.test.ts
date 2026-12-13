@@ -280,7 +280,7 @@ test("steers are sent as one user message per read at the top of each iteration"
   ]);
   expect(model.requests[1]!.messages.at(-2)!.parts[0]).toMatchObject({ content: "found a" });
   const steps = running!.log.records().flatMap(({ record }) => (record instanceof NodeStepRecord ? [record.step["kind"]] : []));
-  expect(steps).toEqual(["steer", "model_call", "tool_result", "steer", "model_call"]);
+  expect(steps).toEqual(["llm_config", "steer", "model_call", "tool_result", "steer", "model_call"]);
   expect(unread()).toEqual([]);
 });
 
@@ -372,13 +372,14 @@ test("after a steer read, the next call's live frames carry its model_call step'
   expect(result.status, result.failure?.message).toBe("succeeded");
   const steps = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord ? [[record.step["kind"], record.n]] : []));
   expect(steps).toEqual([
-    ["steer", 1],
-    ["model_call", 2],
+    ["llm_config", 1],
+    ["steer", 2],
+    ["model_call", 3],
   ]);
   expect(frames.map((frame) => [frame.type, (frame as { n: number }).n])).toEqual([
-    ["start", 2],
-    ["chunk", 2],
-    ["end", 2],
+    ["start", 3],
+    ["chunk", 3],
+    ["end", 3],
   ]);
   expect(gaps).toBe(0);
   expect(view.calls()).toEqual([]);
@@ -437,10 +438,10 @@ const waitTools = (seen: ToolContext[], body: (ctx: ToolContext, id: string) => 
 /** A model that calls `wait`, then answers `done`. */
 const waitThenDone = () => new ScriptedModel([reply("", ["wait", {}, "call-1"]), reply("done")], CONFIG);
 
-/** The last run's `chat` steps, each as its kind, a tool result as its output. */
+/** The last run's `chat` steps after its config's, each as its kind, a tool result as its output. */
 function trail(): unknown[] {
   return running!.log.records().flatMap(({ record }) => {
-    if (!(record instanceof NodeStepRecord) || record.nodeId !== "chat") return [];
+    if (!(record instanceof NodeStepRecord) || record.nodeId !== "chat" || record.step["kind"] === "llm_config") return [];
     return [record.step["kind"] === "tool_result" ? record.step["output"] : record.step["kind"]];
   });
 }
@@ -449,7 +450,7 @@ test("a steer queued during the model call has ctx.steered fired at the tool's s
   const seen: ToolContext[] = [];
   const atStart: boolean[] = [];
   const tools = waitTools(seen, async (ctx) => (atStart.push(ctx.steered.aborted), await aborted(ctx.steered), "partial"));
-  const onEvent = (event: unknown) => void (event instanceof ModelCallStarted && event.n === 1 && steer("hurry"));
+  const onEvent = (event: unknown) => void (event instanceof ModelCallStarted && event.n === 2 && steer("hurry"));
   const model = waitThenDone();
 
   expect(await run(chatFlow({ tools: ["wait"] }), model, { tools, onEvent })).toBe("done");

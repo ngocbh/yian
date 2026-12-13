@@ -1217,7 +1217,7 @@ describe("run", () => {
       "        - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: done}]}\n" +
       `  crash_after_record: 5\nresume: {sets: {one: {a: ${stub("{return: one}")}}}}\n` +
       "expect:\n  output: {status: succeeded, output: done}\n  tool_calls:\n" +
-      "    a_read: [{args: {}, attempt: 1, call_id: r1/n/4/0, node: n}]\n    b_read: [{args: {}, attempt: 1, call_id: r1/n/4/1, node: n}]\n";
+      "    a_read: [{args: {}, attempt: 1, call_id: r1/n/5/0, node: n}]\n    b_read: [{args: {}, attempt: 1, call_id: r1/n/5/1, node: n}]\n";
     const case_ = prepare(checkCase(readCase(text)));
     const ctx = setUp(case_, join(tmpdir(), "none"));
     made.push(ctx.dir);

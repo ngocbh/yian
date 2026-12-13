@@ -34,8 +34,6 @@ beforeEach(() => install({ ...BUILTIN, modelRetries: 0 }));
 afterEach(forget);
 
 const CONFIG = { provider: "openai", model: "gpt-5.5" };
-/** The default model for an agent without `llmConfig`. */
-const DEFAULT_ENV: Readonly<Record<string, string>> = { YIAN_DEFAULT_PROVIDER: "openai", YIAN_DEFAULT_MODEL: "gpt-5.5" };
 
 /** Read an agent's `variables:` declarations from their YAML body. */
 function variables(body: string, registry: TypeRegistry = new Map()): Parameter[] {
@@ -52,7 +50,7 @@ function echo(onCreate: (config: Readonly<Record<string, unknown>>) => void = ()
   const prompts: string[] = [];
   const access: ModelAccess & { prompts: string[] } = {
     prompts,
-    env: (name) => DEFAULT_ENV[name] ?? NO_ENV(name),
+    env: NO_ENV,
     createModel: (config): ChatModel => {
       onCreate(config);
       return {
@@ -140,7 +138,7 @@ test("declared variable inventory preserves canonical declarations", () => {
 });
 
 test("an evaluation whose binding fails resolves no variables", async () => {
-  const node = new AgentNode("writer", { prompt: "${topic}", variables: variables("tone: !str concise\n") });
+  const node = new AgentNode("writer", { llmConfig: CONFIG, prompt: "${topic}", variables: variables("tone: !str concise\n") });
   node.params = [new Parameter("topic", { required: true })];
   const resolved = spyResolve(node);
   const models = echo();
@@ -156,6 +154,7 @@ test("an evaluation whose binding fails resolves no variables", async () => {
 
 test("an agent renders inputs and variable defaults", async () => {
   const node = new AgentNode("writer", {
+    llmConfig: CONFIG,
     prompt: "${instruction}: ${topic}, ${num_sentences} sentences, ${tone}.",
     variables: variables(
       'num_sentences: !int(1..12) 4\ntone: !Tone concise\ninstruction: !str "Summarize clearly"\n',
@@ -173,6 +172,7 @@ test("an agent renders inputs and variable defaults", async () => {
 
 test("an agent resolves and renders once with repeated literal default references", async () => {
   const node = new AgentNode("writer", {
+    llmConfig: CONFIG,
     prompt: "${count}/${count}: ${instruction}/${empty}",
     variables: variables('count: !float(0..4) 4\ninstruction: !str ${input.topic}\nempty: !str ""\n'),
   });
@@ -186,6 +186,7 @@ test("an agent resolves and renders once with repeated literal default reference
 
 test("mutable variable defaults are detached between invocations", async () => {
   const node = new AgentNode("writer", {
+    llmConfig: CONFIG,
     prompt: "${settings}",
     variables: variables("settings: !object {nested: {items: [a, b]}}\n"),
   });
@@ -205,6 +206,7 @@ test("mutable variable defaults are detached between invocations", async () => {
 
 test("nullable variable defaults follow the existing strict prompt rules", async () => {
   const node = new AgentNode("writer", {
+    llmConfig: CONFIG,
     prompt: "${null | 'fallback'}",
     variables: variables("note: !Optional(str) null\n"),
   });
@@ -247,7 +249,7 @@ test.each([
   ["a delivered input", [], { tone: "input" }],
   ["a declared input", [new Parameter("tone")], {}],
 ] as const)("a direct variable and input overlap is rejected before render or run: %s", async (_label, declared, inputs) => {
-  const node = new AgentNode("writer", { prompt: "${tone}", variables: variables("tone: !str concise\n") });
+  const node = new AgentNode("writer", { llmConfig: CONFIG, prompt: "${tone}", variables: variables("tone: !str concise\n") });
   node.params = [...declared];
   const resolved = spyResolve(node);
   const models = echo();
@@ -281,6 +283,7 @@ output: \${writer.output}
   expect([...flow.wiring.get("writer")!.keys()]).toEqual(["topic"]);
   expect(flow.nodes.get("writer")!.params!.map((parameter) => parameter.name)).toEqual(["topic"]);
   expect(flow.edges.every((edge) => edge.from !== "absent")).toBe(true);
+  (flow.nodes.get("writer") as AgentNode).llmConfig = CONFIG;
   const built = engine(flow, { inputs: { topic: "reefs" }, models: echo() });
   await built.run();
 
@@ -323,7 +326,7 @@ output: \${writer.output}
 
     expect(result.status, result.failure?.message).toBe("succeeded");
     expect(result.output).toBe("answer");
-    expect(configurations).toEqual([{ provider: "ollama", model: "test", ollama: { options: { temperature: 0.8 } } }]);
+    expect(configurations).toEqual([{ provider: "ollama", model: "test", ollama: { options: { temperature: 0.8 } }, _connection: null }]);
     expect(model.requests.at(-1)!.messages.at(-1)!.text()).toBe("reefs: 0.4");
     expect(model.requests.length).toBe(1);
   } finally {

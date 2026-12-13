@@ -124,7 +124,7 @@ test("a composer model from an input resolves at run start", async () => {
   const started = records[0].payload;
   expect(selection(started["effective_llm_by_static_path"][COMPOSER])).toEqual(["openai", "gpt-input"]);
   expect(started["call_time_llm"]).toBeNull();
-  expect(composerSteps(records)).toEqual([]);
+  expect(composerSteps(records).map((step) => step["layered_llm_config"])).toEqual([null]);
   expect(models.configs.map(selection)).toEqual([["openai", "gpt-input"]]);
 });
 
@@ -138,7 +138,7 @@ test("a composer model from an upstream node resolves at call time", async () =>
   expect(questionsOf(requests[0]!)[0]!.question).toBe("Which database?");
   const started = records[0].payload;
   expect(COMPOSER in started["effective_llm_by_static_path"]).toBe(false);
-  expect(COMPOSER in started["call_time_llm"]["agents"]).toBe(true);
+  expect(COMPOSER in started["call_time_llm"]).toBe(true);
   const steps = composerSteps(records);
   expect(steps).toHaveLength(1);
   expect(selection(steps[0]!["effective_llm_config"])).toEqual(["openai", "gpt-picked"]);

@@ -86,9 +86,11 @@ const kinds = (log: string) =>
     .map((line) => decodeRecord(line))
     .map(({ kind, record }) => (record instanceof NodeStepRecord ? String(record.step["kind"]) : kind));
 
-/** The steps of node `node` in the log, in order. */
+/** The steps of node `node` in the log, in order, but the config each start records. */
 const stepsOf = (log: string, node: string) =>
-  readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.nodeId === node ? [record.step] : []));
+  readRunLog(log).flatMap(({ record }) =>
+    record instanceof NodeStepRecord && record.nodeId === node && record.step["kind"] !== "llm_config" ? [record.step] : [],
+  );
 
 /** A waiting run whose agent pends `hold`. */
 async function waitingReply(model: ScriptedModel, output: string | null = "Optional(str)") {
@@ -171,7 +173,7 @@ test("advance after an idle interrupt: the wake, the interrupted closer, the hon
   const done = await advance(options);
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(done.output).toBeNull();
-  expect(kinds(log).slice(-9, -5)).toEqual(["node_woken", "tool_result", "interrupted", "pool_commit"]);
+  expect(kinds(log).slice(-10, -5)).toEqual(["node_woken", "llm_config", "tool_result", "interrupted", "pool_commit"]);
   const steps = stepsOf(log, "reply");
   expect(steps.at(-2)).toMatchObject({ call_id: "c1", closed: "interrupted", is_error: true });
   const record = readRunLog(log).find(({ record }) => record instanceof InterruptedRecord)!;
@@ -1181,7 +1183,7 @@ test.each([1, 0])(
     expect(stopsAt(uncut.log)).toEqual([["p", "q"]]);
     expect((readRunLog(uncut.log).find(({ record }) => record instanceof InterruptedRecord)!.record as InterruptedRecord).unopened).toEqual([]);
     // q's call the crash cut is sent again under the interrupt, as a resumable call is, and sees it.
-    expect([uncut.done.status, uncut.done.output, uncut.after, uncut.requests]).toEqual(["succeeded", "-/-", ["resend r/q/1/0"], 0]);
+    expect([uncut.done.status, uncut.done.output, uncut.after, uncut.requests]).toEqual(["succeeded", "-/-", ["resend r/q/2/0"], 0]);
     const records = readRunLog(uncut.log).length;
     const pressAt = readRunLog(uncut.log).findIndex(({ record }) => record instanceof InterruptedRecord);
     for (let k = pressAt + 1; k <= records; k++) {

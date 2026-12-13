@@ -1,5 +1,6 @@
 /**
- * An AGENT's model calls and tool results are `node_step` records, written as the agent runs. Each
+ * An AGENT's model calls and tool results are `node_step` records, written as the agent runs, after the
+ * step that records its config (`llm_config_records.test.ts`). Each
  * successful or failed model call is a `model_call` step, written once the call returns and before
  * any of its tools runs; each tool result is a `tool_result` step, written as that call finishes
  * (in finish order) and before the next model call. A `model_call`'s output holds media as files
@@ -121,10 +122,12 @@ function records(path: string): RecordEnvelope[] {
     .map((line) => decodeRecord(line));
 }
 
-/** The steps the log at `path` holds for `nodeId`, in order, each as `{n, ...step}`. */
+/** The steps the log at `path` holds for `nodeId`, in order, each as `{n, ...step}`, without its config's. */
 function steps(path: string, nodeId = "writer"): ValueRecord[] {
   return records(path).flatMap(({ record }) =>
-    record instanceof NodeStepRecord && record.nodeId === nodeId ? [{ n: record.n, ...record.step }] : [],
+    record instanceof NodeStepRecord && record.nodeId === nodeId && record.step["kind"] !== "llm_config"
+      ? [{ n: record.n, ...record.step }]
+      : [],
   );
 }
 
@@ -199,14 +202,15 @@ test("an AGENT writes each model call, then each of its tool results, before the
 
   expect(shape(log)).toEqual([
     "NodeStartedRecord",
-    "model_call 1",
-    "tool_result 2",
+    "llm_config 1",
+    "model_call 2",
     "tool_result 3",
-    "model_call 4",
-    "tool_result 5",
+    "tool_result 4",
+    "model_call 5",
     "tool_result 6",
     "tool_result 7",
-    "model_call 8",
+    "tool_result 8",
+    "model_call 9",
     "PoolCommitRecord",
     "PoolCommitRecord",
     "NodeSucceededRecord",
@@ -270,8 +274,8 @@ test("safe calls write their results in finish order; the next request lists the
   expect(result.status, result.failure?.message).toBe("succeeded");
   const results = steps(log).filter((step) => step["kind"] === "tool_result");
   expect(results.map((step) => [step["n"], step["call_id"]])).toEqual([
-    [2, "call-y"],
-    [3, "call-x"],
+    [3, "call-y"],
+    [4, "call-x"],
   ]);
   expect(sentResults(model, 1).map((part) => part.callId)).toEqual(["call-x", "call-y"]);
 });
@@ -311,7 +315,7 @@ test("a resumed AGENT's tool call gets an idempotency key no earlier start used"
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { tools: { save }, flow, runId: "r" });
   keys.length = 0;
   const log = runLog();
-  // Cut at the second model_call: the first start wrote its reply (n 1) and the tool's result (n 2).
+  // Cut at the second model_call: the first start wrote its config (n 1), its reply (n 2) and the tool's result (n 3).
   const cut = seqOf(uncut.log, "tool_result") + 1;
   await crashAfter(cut, () => run(new ScriptedModel(replies(), CONFIG), { log, tools: { save }, flow, runId: "r" }));
   const resumed = await advance({
@@ -323,8 +327,8 @@ test("a resumed AGENT's tool call gets an idempotency key no earlier start used"
     models: serving(new ScriptedModel([calls(["call-b", "save", "b"]), textReply("done")], CONFIG)),
   });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
-  // Steps outlive the first start, so the live reply is step 3 and its key is new.
-  expect(keys).toEqual(["r/writer/1/0", "r/writer/3/0"]);
+  // Steps outlive the first start, so the live reply is step 5, after this start's config, and its key is new.
+  expect(keys).toEqual(["r/writer/2/0", "r/writer/5/0"]);
 });
 
 test("a reply whose arguments nest too deep still writes its model_call before the node fails", async () => {
@@ -336,7 +340,7 @@ test("a reply whose arguments nest too deep still writes its model_call before t
   );
   const { log, result } = await run(model, { tools: { save: topicTool("save") }, flow: flowText(["save"]) });
   expect(result.status).toBe("failed");
-  expect(shape(log)).toEqual(["NodeStartedRecord", "model_call 1", "NodeFailedRecord"]);
+  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2", "NodeFailedRecord"]);
 });
 
 test("a reply that repeats a tool call id fails the node after its model_call, running no tool", async () => {
@@ -348,7 +352,7 @@ test("a reply that repeats a tool call id fails the node after its model_call, r
     "the reply has two tool calls with id 'call-1' (lookup and lookup); each tool call in a reply needs its own id",
   );
   expect(seen).toEqual([]);
-  expect(shape(log)).toEqual(["NodeStartedRecord", "model_call 1", "NodeFailedRecord"]);
+  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2", "NodeFailedRecord"]);
 });
 
 // --- failures --- //
@@ -360,7 +364,7 @@ test("a retried call writes a failed model_call with its wait, then the successf
   const [failed, succeeded, ...rest] = steps(log);
   expect(rest).toEqual([]);
   expect(failed).toEqual({
-    n: 1,
+    n: 2,
     kind: "model_call",
     purpose: "chat",
     model: "claude-test",
@@ -371,8 +375,9 @@ test("a retried call writes a failed model_call with its wait, then the successf
     usage: null,
     error: { kind: "rate_limit", message: "slow down" },
     retry_in: 0.375,
+    connection: null,
   });
-  expect(succeeded).toMatchObject({ n: 2, kind: "model_call", finish: "stop" });
+  expect(succeeded).toMatchObject({ n: 3, kind: "model_call", finish: "stop" });
   expect(readFileSync(log, "utf8")).not.toContain("model_attempt");
 });
 
@@ -393,8 +398,8 @@ test("a key in a failed call's error is scrubbed from both failed model_calls", 
   expect(result.status).toBe("failed");
   const failed = steps(log);
   expect(failed.map((step) => [step["n"], step["error"], step["retry_in"]])).toEqual([
-    [1, { kind: "server", message: "upstream saw [REDACTED]" }, 0.375],
-    [2, { kind: "server", message: "upstream saw [REDACTED]" }, null],
+    [2, { kind: "server", message: "upstream saw [REDACTED]" }, 0.375],
+    [3, { kind: "server", message: "upstream saw [REDACTED]" }, null],
   ]);
   expect(readFileSync(log, "utf8")).not.toContain(key);
 });
@@ -418,7 +423,7 @@ test("a failure with no retry left writes a failed model_call before node_failed
   const model = new ScriptedModel([new ProviderError("server", "boom", { status: 500 })], CONFIG);
   const { log, result } = await run(model, { flow: flowText([]) });
   expect(result.status).toBe("failed");
-  expect(shape(log)).toEqual(["NodeStartedRecord", "model_call 1", "NodeFailedRecord"]);
+  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2", "NodeFailedRecord"]);
   expect(steps(log)[0]).toMatchObject({ error: { kind: "server", message: "boom" }, retry_in: null, output: null });
 });
 
@@ -432,7 +437,7 @@ test("a reply whose media can't be stored writes a failed model_call and ends it
   };
   const { log, result } = await run(model, { flow: flowText([]), onEvent });
   expect([result.status, result.failure?.code]).toEqual(["failed", "node.execute"]);
-  expect(shape(log)).toEqual(["NodeStartedRecord", "model_call 1", "NodeFailedRecord"]);
+  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2", "NodeFailedRecord"]);
   expect(steps(log)[0]).toMatchObject({
     error: { kind: "RangeError", message: "image/png media data isn't base64" },
     retry_in: null,
@@ -490,12 +495,12 @@ test("a host interrupt that cuts a reply writes it with finish interrupted, then
   expect(result.output).toBeNull();
   expect(steps(log)).toEqual([
     expect.objectContaining({
-      n: 1,
+      n: 2,
       kind: "model_call",
       finish: "interrupted",
       output: new Message({ role: "assistant", parts: [new TextPart("hel")] }).toJSON(),
     }),
-    { n: 2, kind: "interrupted", by: BigInt(interruptSeq(log)) },
+    { n: 3, kind: "interrupted", by: BigInt(interruptSeq(log)) },
   ]);
 });
 
@@ -511,9 +516,9 @@ test("calls a host interrupt skips each write a skipped result", async () => {
   expect(ran).toEqual([]);
   const skipped = { kind: "tool_result", started_at: null, output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" };
   expect(steps(log).slice(1)).toEqual([
-    { n: 2, call_id: "call-a", ...skipped },
-    { n: 3, call_id: "call-b", ...skipped },
-    { n: 4, kind: "interrupted", by: BigInt(interruptSeq(log)) },
+    { n: 3, call_id: "call-a", ...skipped },
+    { n: 4, call_id: "call-b", ...skipped },
+    { n: 5, kind: "interrupted", by: BigInt(interruptSeq(log)) },
   ]);
 });
 
@@ -528,7 +533,7 @@ test("a stop after a call's reply arrived still writes its model_call, and nothi
   const tools = { save: topicTool("save", { log: ran }) };
   expect(await rejected(run(model, { log, signal: stop.signal, tools, flow: flowText(["save"]) }))).toBe(reason);
   expect(ran).toEqual([]);
-  expect(shape(log)).toEqual(["NodeStartedRecord", "model_call 1"]);
+  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2"]);
 });
 
 test("a stop during a call writes nothing for it", async () => {
@@ -823,6 +828,7 @@ test("AgentSteps writes model_call and tool_result payloads and returns each n",
         response_id: "resp-1",
         finish: "stop",
         usage: { input_tokens: 5n, output_tokens: 1n, cache_read_tokens: null, cache_creation_tokens: 4n, reasoning_tokens: 0n },
+        connection: null,
       },
       { settled: true },
     ],

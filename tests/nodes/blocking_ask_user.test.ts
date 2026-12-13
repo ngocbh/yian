@@ -254,7 +254,7 @@ test("a stop during a structured attempt prevents the retry", async () => {
       );
     },
   };
-  const node = new AgentNode("agent", { prompt: "go", llmConfig: prompted, retries: 2 });
+  const node = new AgentNode("agent", { prompt: "go", llmConfig: { provider: "vllm", model: "m" }, retries: 2 });
   node.outputContract = new ValueContract(
     new Type({
       kind: ValueKind.OBJECT,

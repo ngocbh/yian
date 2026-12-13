@@ -25,6 +25,7 @@ import { directReferenceParts, loneSpanTree } from "../compile/output_contracts.
 import { Tree } from "../expr/grammar.ts";
 import type { CompiledFlow, Flow } from "../compile/model.ts";
 import { Failure, type FailureCode, type OriginRef, reprText } from "../diagnostics.ts";
+import type { Connection } from "../llm_clients/connection.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import {
   AssertionStageError,
@@ -285,6 +286,8 @@ export interface EvalNodeOptions {
   memories?: NodeMemories | null;
   /** The run's environment and model builder, delivered only to a node declaring `needsModels`. */
   models?: ModelAccess | null;
+  /** The connections the run has bound, by requested name, delivered beside `models`. */
+  boundConnections?: ReadonlyMap<string, Connection> | null;
   /**
    * This start's steps from the engine, delivered only to a node declaring `needsSteps` as a
    * `NodeSteps` over the same `starts`, `prior`, `calls` and `maxEventBytes`; a `CapabilityFault`
@@ -344,6 +347,7 @@ export async function evalNode(
     tools = null,
     memories = null,
     models = null,
+    boundConnections = null,
     steps = null,
     steerInbox = null,
     background = null,
@@ -371,6 +375,7 @@ export async function evalNode(
     tools,
     memories,
     models,
+    boundConnections,
     steps,
     steerInbox,
     background,
@@ -399,6 +404,7 @@ async function evaluateNode(
     tools: ToolSet | null;
     memories: NodeMemories | null;
     models: ModelAccess | null;
+    boundConnections: ReadonlyMap<string, Connection> | null;
     steps: NodeSteps | null;
     steerInbox: ((inbox: string) => SteerInbox) | null;
     background: NodeBackground | null;
@@ -480,7 +486,10 @@ async function evaluateNode(
     if (emitEvent !== null) caps.emitEvent = observerSink(emitEvent, onFault, isClosed);
   }
   if (skills !== null && node.needsSkills === true) caps.skills = skills;
-  if (models !== null && node.needsModels === true) caps.models = models;
+  if (models !== null && node.needsModels === true) {
+    caps.models = models;
+    if (context.boundConnections !== null) caps.boundConnections = context.boundConnections;
+  }
   if (steps !== null && node.needsSteps === true) {
     // The engine's recorder throws its faults as capability faults; a node can catch one, so the
     // evaluator keeps it as it keeps the other capabilities' faults.

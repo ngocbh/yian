@@ -1413,10 +1413,14 @@ leave out a server the run opens on first use, such as one a person turned off, 
   `MCP server 'github' doesn't offer the tool 'x' now`.
 - In both cases the call is refused before its arguments are checked and before `beforeToolCall`
   is asked, and no server starts for it.
-- A call that a crash cut off may have run, so it never gets these texts: the model reads that its
-  outcome is unknown, and a TOOL node's failure says the same.
-- Pass a server an agent grants unopened each time. An open server, a tool or an array under its
-  key is a `RangeError`, and the log stays as it was.
+- A call that a crash cut off may have run: the model reads that its outcome is unknown, and a TOOL
+  node's failure says the same, with why the call can't run again.
+- Pass a server an agent grants unopened each time. An `advance` that has work to do refuses an open
+  server, a tool or an array under its key with a `RangeError`, and the log stays as it was.
+- For a TOOL node that calls a bare name, a static tool passed at a resume answers before a server
+  of the same name, unless the run started with that server.
+- `yian run --resume` leaves no server out: it [stops](/cli/#run-logs-and-resuming) when no MCP
+  config has one the run started with.
 - When the tools differ from an earlier start's, some Claude models get the history
   [without its thinking](/agents/#a-list-prompt).
 

@@ -211,9 +211,15 @@ test("the adopted call's end is the agent's rendering: a value, an error, a back
     { outcome: "done", text: "n", result: "n" },
     { outcome: "failed", text: "a call in the background can't pend", result: "a call in the background can't pend" },
   ]);
-  // The model reads a call's end, so it isn't told where a store that can't be read is.
+  // The model reads a call's end, so it isn't told where a store that can't be read is: the host is.
   const store = new StorageError("Credential storage at /secret/auth.json is malformed");
-  expect(callEnd("a", { error: store }).text).toBe("The host's saved connections can't be read; only the host can fix that");
+  const warnings: string[] = [];
+  const ends = withWarnings(
+    (text) => void warnings.push(text),
+    () => [store, new Error("boom")].map((error) => callEnd("a", { error }).text),
+  );
+  expect(ends).toEqual(["The host's saved connections can't be read; only the host can fix that", "boom"]);
+  expect(warnings).toEqual([`tool \`a\` failed in the background: ${store.message}`]);
   background.adopted[0]!.abort(new Error("stop it"));
   expect(a!.calls[0]!.ctx.signal.reason).toEqual(new Error("stop it"));
 

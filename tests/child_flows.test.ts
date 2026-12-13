@@ -4948,13 +4948,27 @@ describe("reports", () => {
           await call(tools, "message", { run: "r1", inbox: "messages", text: "hi" });
           expect((await settled(children, "r1", seq)).note).toBe(`couldn't move the run: ${unread}`);
           await until(() => reports(log).length > 0);
+
+          const { start } = starting({ echo: await flow(ECHO) });
+          // A host may leave the target's name out.
+          const unnamed = { ...start, resolve: async () => ({ flow: await flow(ECHO) }) };
+          for (const given of [start, unnamed]) {
+            const failing = childFlows(chat(childRuns({ preflight: down })), { start: given });
+            expect<unknown>(await call(failing, "start", { flow: "echo", inputs: {} })).toBe(`not started: ${unread}`);
+          }
+          // A reason the model reads whole needs no warning.
+          const full = () => Promise.reject(new Error("disk full"));
+          const refused = childFlows(chat(childRuns({ preflight: full })), { start });
+          expect<unknown>(await call(refused, "start", { flow: "echo", inputs: {} })).toBe("not started: disk full");
         },
       );
-      expect(warnings).toContain(`run r1 stopped: ${store.message}`);
+      expect(warnings.join("\n")).not.toContain("disk full");
+      expect(warnings.filter((text) => text.includes("/secret"))).toEqual([
+        `run r1 stopped: ${store.message}`,
+        `flow echo.yaml not started: ${store.message}`,
+        `flow echo not started: ${store.message}`,
+      ]);
       expect(readFileSync(log, "utf8")).not.toContain("/secret");
-
-      const failing = childFlows(chat(childRuns({ preflight: down })), { start: starting({ echo: await flow(ECHO) }).start });
-      expect<unknown>(await call(failing, "start", { flow: "echo", inputs: {} })).toBe(`not started: ${unread}`);
     },
     TIMEOUT,
   );

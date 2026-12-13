@@ -19,6 +19,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { current } from "../../defaults.ts";
 import { realScheduler, type Scheduler, warn } from "../../platform.ts";
 import type { ToolSpec } from "../../llm/messages.ts";
+import { isStorageError } from "../../llm_clients/auth/store.ts";
 import {
   BACKGROUND_CANCEL,
   BACKGROUND_LIST,
@@ -585,12 +586,17 @@ type Outcome = { readonly value: unknown } | { readonly error: unknown };
 /**
  * Return the end of a moved call of `tool` that ended as `outcome`, as its note reads it: a value
  * as the model would read it (`toolText`), a `backgroundEnd`'s `note`, or what it threw. A value only
- * the foreground can honour, `pending()` or a flow call, fails it. Never throws.
+ * the foreground can honour, `pending()` or a flow call, fails it. An auth store's error, whose file only
+ * the host may read, is also a warning. Never throws.
  */
 export function callEnd(tool: string, outcome: Outcome): CallEnd {
   const failed = (text: string): CallEnd => ({ outcome: "failed", text, result: text });
   try {
-    if ("error" in outcome) return failed(reportedText(tool, outcome.error));
+    if ("error" in outcome) {
+      const { error } = outcome;
+      if (isStorageError(error)) warn(`tool \`${tool}\` failed in the background: ${error.message}`);
+      return failed(reportedText(tool, error));
+    }
     const { value } = outcome;
     if (isPending(value)) return failed("a call in the background can't pend");
     if (isFlowCall(value)) return failed("a call in the background can't run a flow");

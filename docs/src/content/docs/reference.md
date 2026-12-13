@@ -229,8 +229,10 @@ code, and a `times:` loop never raises it.
 ## Host faults
 
 A fault only you can put right doesn't fail the run. `runFlow` or `advance` rejects with it,
-`yian run` prints it and exits 1, and the log records nothing of it: the run reads `crashed`. Once you put it
-right, resume the run; the nodes it cut run again and reuse their recorded steps.
+`yian run` prints it and exits 1, and the log records nothing of it: the run reads `crashed`. Once you
+put it right, resume the run; the nodes it cut run again and reuse their recorded steps. A TOOL node
+whose tool was running beside the fault calls it again at the next `advance`,
+[as after a crash](/how-it-works/#crash-recovery).
 
 | Error | When | What to do |
 |---|---|---|

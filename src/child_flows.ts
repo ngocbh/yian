@@ -841,6 +841,11 @@ function readableText(error: unknown): string {
   return isStorageError(error) ? modelText(error) : ((error as Error | null)?.message ?? String(error));
 }
 
+/** What `live` lists a child of `flow` by: the `name` its start gave, else the flow's. */
+function listedName(flow: ComposedFlow, name: string | undefined): string {
+  return name ?? flow.name ?? flow.compiled.flowId ?? "flow";
+}
+
 /** The terminal statuses: no pass follows them. */
 const ENDED: ReadonlySet<ChildStatus["status"]> = new Set(["succeeded", "failed", "cancelled"]);
 
@@ -1381,7 +1386,7 @@ export class ChildFlows {
     inputs: Readonly<Record<string, unknown>>,
     options: ChildStartOptions,
   ): Promise<StartedChild> {
-    const name = options.name ?? flow.name ?? flow.compiled.flowId ?? "flow";
+    const name = listedName(flow, options.name);
     const tools = options.tools ?? {};
     const skills = options.skills ?? null;
     const signal = options.signal ?? null;
@@ -3404,8 +3409,10 @@ export function childFlows<T extends ChildFlowTarget>(
         try {
           ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, name, project }));
         } catch (error) {
-          if (error instanceof Error) return `not started: ${readableText(error)}`;
-          throw error;
+          if (!(error instanceof Error)) throw error;
+          // As for a run that stopped: only the host may read where the store is.
+          if (isStorageError(error)) warn(`flow ${listedName(flow, name)} not started: ${error.message}`);
+          return `not started: ${readableText(error)}`;
         }
         return show(owner.status(id), ctx);
       },

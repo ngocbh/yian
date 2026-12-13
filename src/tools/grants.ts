@@ -20,6 +20,11 @@ export type ToolGrant =
   | { readonly kind: "name"; readonly name: string }
   | { readonly kind: "group"; readonly group: string; readonly tools: readonly string[] };
 
+/** The name a grant gives: a tool or group's name, or the group of a group grant. */
+export function grantName(grant: ToolGrant): string {
+  return grant.kind === "name" ? grant.name : grant.group;
+}
+
 /**
  * A grant of a memory's tools, by the memory input of the node's own flow: `lessons` grants all
  * its tools (`tools: null`), `{lessons: [read]}` some of them.
@@ -167,6 +172,11 @@ export interface NodeScope<T extends { readonly name: string } = { readonly name
    * call sees it. The scope an agent's calls go through names one for every entry.
    */
   readonly sources?: ReadonlyMap<string, ToolSource>;
+  /**
+   * The entries an agent was offered that this call of the run can't reach, by `nodeScopeKey`: the
+   * text the model reads for a call of each, in yian's words.
+   */
+  readonly unavailable?: ReadonlyMap<string, string>;
 }
 
 /** A node scope that names every entry's source, as one an agent's calls go through does. */
@@ -174,7 +184,7 @@ export type SourcedNodeScope<T extends { readonly name: string }> = NodeScope<T>
   readonly sources: ReadonlyMap<string, ToolSource>;
 };
 
-/** The key a node scope's `identities` and `sources` name an entry by: `group` is `null` for a top-level tool. */
+/** The key a node scope's `identities`, `sources` and `unavailable` name an entry by: `group` is `null` for a top-level tool. */
 export function nodeScopeKey(group: string | null, name: string): string {
   return JSON.stringify([group, name]);
 }

@@ -11,10 +11,12 @@ import { join } from "node:path";
 
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import type { Failure } from "../../src/diagnostics.ts";
+import { ReplayDegraded, type RunEvent } from "../../src/events.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
-import { TOOL_OUTCOME_UNKNOWN } from "../../src/nodes/agent/results.ts";
+import { SKIPPED_TOOL_RESULT, TOOL_OUTCOME_UNKNOWN } from "../../src/nodes/agent/results.ts";
 import { bindToolGroups } from "../../src/nodes/agent/servers.ts";
 import { CapabilityFault } from "../../src/nodes/base.ts";
 import { NodeSteps } from "../../src/nodes/contracts.ts";
@@ -24,6 +26,8 @@ import {
   advance,
   agentCall,
   agentCalls,
+  complete,
+  interrupt,
   pendingCalls,
   release,
   runFlow,
@@ -31,14 +35,15 @@ import {
 } from "../../src/run.ts";
 import { pending, type ToolContext } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
-import { listingDigest, type McpServer, mcpServer } from "../../src/tools/mcp.ts";
+import { listingDigest, type McpServer, mcpServer, RunServers } from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
+import { PreservedThinkingApi, signedThinking, textBlock, thinkingIn, toolUse } from "../helpers/anthropic_stub.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
-import { NodeStepRecord, readRunLog, type RunRecord } from "../../src/runtime/log.ts";
+import { NodeStartedRecord, NodeStepRecord, readRunLog, type RunRecord } from "../../src/runtime/log.ts";
 import { gated } from "../helpers/gate.ts";
 import { expectClosed, hostEnv, killMarkers, namedOptions, pids, stdioOptions, strayProcesses } from "../helpers/mcp_helpers.ts";
-import { Crash, rejected } from "../helpers/run_state_fixtures.ts";
+import { Crash, rejected, userText } from "../helpers/run_state_fixtures.ts";
 
 const SLOW = 30_000;
 const markers: string[] = [];
@@ -250,18 +255,18 @@ test(
   SLOW,
 );
 
-/** A flow whose AGENT `worker` is granted `grants`. */
-function agentFlow(grants: string): Promise<ComposedFlow> {
+/** A flow whose AGENT `worker` is granted `grants`; `steered` gives it the steer inbox `m`. */
+function agentFlow(grants: string, steered = false): Promise<ComposedFlow> {
   return loadFlow(`
 id: mcp_resume_agent
 name: mcp_resume_agent
 llm_config: {provider: openai, model: test-model}
-nodes:
+${steered ? "input:\n  m: !Inbox(str)\n" : ""}nodes:
   worker:
     kind: agent
     prompt: go
     tools: [${grants}]
-output: \${worker.output}
+${steered ? "    steer_inbox: \${input.m}\n    output: !Optional(str)\n" : ""}output: \${worker.output}
 `);
 }
 
@@ -430,7 +435,7 @@ for (const [what, stop, results] of [
   ["a held call was released", releasedCall, [["hi", false]]],
 ] as const) {
   test(
-    `${what}, then the offered server isn't passed, or passed open: the resume is refused and appends nothing`,
+    `${what}, then the offered server is passed open: the resume is refused and appends nothing`,
     async () => {
       const log = join(dir, "run.jsonl");
       await stop(log);
@@ -438,14 +443,11 @@ for (const [what, stop, results] of [
       const before = readFileSync(log, "utf8");
       const resumeWith = (tools: RunFlowOptions["tools"], model = new ScriptedModel([])) =>
         resume(flow, gated({ log, tools, models: serving(model) }, stop === releasedCall ? () => undefined : null));
-      const missing = (await rejected(resumeWith({}))) as Error;
-      expect(missing).toBeInstanceOf(RangeError);
-      expect(missing.message).toContain("grants unknown tool or group 'one'");
       const [opened] = fake();
       await opened.open();
       try {
         const error = (await rejected(resumeWith({ one: opened }))) as Error;
-        expect(error.message).toContain("isn't recorded; the run started without it");
+        expect(error.message).toBe(KIND.replace("fake", "one"));
       } finally {
         await opened.close();
       }
@@ -737,16 +739,798 @@ test(
   SLOW,
 );
 
-test.each([
-  ["a server the call doesn't pass", "mcp", "agent node 'worker' was offered MCP server 'one', which this call doesn't pass"],
-  ["a group of the host's", "host", HOST_GROUP],
-])("a start whose recorded offer names %s rejects the run, and records nothing", async (_what, source, message) => {
-  const digest = listingDigest([]);
-  const offer = { kind: "tools_offered", sets: {}, groups: [{ group: "one", place: null, source, digest }], left_out: [] };
+/** Bind the one group `one` of a recorded offer, of `place` and `source`, with `tools`; nothing is recorded. */
+async function bindOffer(tools: ToolSet, source: "mcp" | "host", place: string | null = null) {
+  const digest = listingDigest(ONE_TOOLS);
+  const offer = { kind: "tools_offered", sets: {}, groups: [{ group: "one", place, source, digest }], left_out: [] };
   const recorded: unknown[] = [];
   const steps = new NodeSteps(2, [offer], (step) => recorded.push(step));
-  const error = await rejected(bindToolGroups([{ kind: "name", name: "one" }], new ToolSet({}), steps, { nodeId: "worker" }));
+  try {
+    return await bindToolGroups([{ kind: "name", name: "one" }], tools, steps, { nodeId: "worker" });
+  } finally {
+    expect(recorded).toEqual([]);
+  }
+}
+
+const ONE_TOOLS = [{ name: "echo", description: "Echo.", parameters: { type: "object", properties: {} }, resumable: false, background: null }];
+
+/** The run's servers `servers`, with `one`'s listing of `ONE_TOOLS` recorded. */
+function listedServers(servers: Record<string, McpServer>): ToolSet {
+  const run = new RunServers(Object.entries(servers), "r");
+  const listing = { group: "one", source: "mcp", version: null, allow: null, deny: null, digest: listingDigest(ONE_TOOLS), tools: ONE_TOOLS } as const;
+  run.noteListing(listing);
+  return new ToolSet({}).withServers(run, ["one"]);
+}
+
+test("a start whose recorded offer names a group of the host's rejects the run, and records nothing", async () => {
+  const error = await rejected(bindOffer(listedServers({}), "host"));
   expect(error).toBeInstanceOf(CapabilityFault);
-  expect((error as Error).message).toContain(message);
-  expect(recorded).toEqual([]);
+  expect((error as Error).message).toContain(HOST_GROUP);
 });
+
+test("an offered group the call passes at another place keeps its tools, each unavailable", async () => {
+  const [one, marker] = fake();
+  const gone = new Map([['["one","echo"]', "MCP server 'one' isn't available now"]]);
+  for (const [servers, place, unavailable] of [
+    [{ one }, null, new Map()],
+    [{ one }, "set", gone],
+    [{}, null, gone],
+  ] as const) {
+    const bound = await bindOffer(listedServers(servers), "mcp", place);
+    expect([bound.groups.get("one")!.map((each) => each.name), bound.unavailable]).toEqual([["echo"], unavailable]);
+    expect(bound.sources.get('["one","echo"]')).toEqual({ kind: "mcp", server: "one", tool: "echo" });
+  }
+  expect(pids(marker)).toEqual([]);
+});
+
+/**
+ * A chat granting its agent `reply` `grants`: each message `m` holds starts `reply` on the
+ * conversation so far, which holds its earlier calls and their results.
+ */
+function chatFlow(grants: string, llm = "provider: openai, model: test-model"): Promise<ComposedFlow> {
+  return loadFlow(`
+id: mcp_resume_chat
+name: mcp_resume_chat
+llm_config: {${llm}}
+input:
+  m: !Inbox(Message)
+defs:
+  turn:
+    input:
+      history: !list(Message)
+      closed: !bool
+      m: !Inbox(Message)
+    nodes:
+      heard:
+        kind: call
+        call: take
+        input: {from: "\${input.m}", take: all}
+      reply:
+        kind: agent
+        input: {talk: "\${input.history + heard.output.events}"}
+        tools: [${grants}]
+        system_prompt: Be exact.
+        prompt:
+          - \${talk}
+        output: !str
+    output:
+      history: \${input.history + heard.output.events + reply.new_messages}
+      closed: \${heard.output.closed}
+nodes:
+  chat:
+    kind: loop
+    call: turn
+    input: {history: [], closed: false, m: "\${input.m}"}
+    while: not closed
+output: \${chat.output.closed}
+`);
+}
+
+/** Send `text` to the chat `flow` runs in `log`, then `advance` it with `options`; it waits for the next message. */
+async function say(log: string, flow: ComposedFlow, text: string, options: Omit<AdvanceOptions, "log">): Promise<void> {
+  await send(log, "m", userText(text), { env: hostEnv(dir) });
+  const result = await resume(flow, { log, ...options });
+  expect([result.failure, result.status]).toEqual([null, "waiting"]);
+}
+
+/** The names of the tools each request `model` was sent offers. */
+const toolsOf = (model: ScriptedModel) => model.requests.map((request) => request.tools.map((spec) => spec.name));
+
+/** The offer's one group left out because the call didn't pass it. */
+const notPassed = (group: string, source: "mcp" | null = "mcp") => ({ group, place: null, source, reason: "not_passed", error: null });
+
+test(
+  "advance without a server the flow names isn't refused: a fresh start reads that it isn't available now and gets none of its tools, until a call passes it again",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await chatFlow("fake, other");
+    const servers: McpServer[] = [];
+    const at = () => {
+      servers.push(mcpServer({ ...namedOptions("echo"), label: "SECRET-LABEL" }));
+      return servers.at(-1)!;
+    };
+    expect((await run(flow, {}, { log, tools: { fake: at(), other: at() } })).status).toBe("waiting");
+
+    const first = new ScriptedModel([calling(["fake_echo", {}]), answer()]);
+    await say(log, flow, "one", { tools: { fake: at() }, models: serving(first) });
+    expect(toolsOf(first)).toEqual([["fake_echo"], ["fake_echo"]]);
+    // `other` was never listed, so its kind isn't known.
+    const [system] = first.requests[0]!.messages;
+    expect(system!.text()).toEndWith("Be exact.\n\nThe tools of tool group 'other' aren't offered: it isn't available now.");
+
+    const second = new ScriptedModel([answer()]);
+    await say(log, flow, "two", { tools: {}, models: serving(second) });
+    expect(toolsOf(second)).toEqual([[]]);
+    expect(second.requests[0]!.messages[0]!.text()).toEndWith(
+      "Be exact.\n\nThe tools of MCP server 'fake' aren't offered: it isn't available now.\n\n" +
+        "The tools of tool group 'other' aren't offered: it isn't available now.",
+    );
+
+    const third = new ScriptedModel([answer()]);
+    await say(log, flow, "three", { tools: { other: at(), fake: at() }, models: serving(third) });
+    expect(toolsOf(third)).toEqual([["fake_echo", "other_echo"]]);
+    expect(third.requests[0]!.messages[0]!.text()).toBe("Be exact.");
+
+    expect(stepsOf(log, "tools_offered").map((offer) => offer["left_out"])).toEqual([
+      [notPassed("other", null)],
+      [notPassed("fake"), notPassed("other", null)],
+      [],
+    ]);
+    expect(stepsOf(log, "tools_listed").map((step) => step["group"])).toEqual(["fake", "other"]);
+    await expectRebuilt(log);
+    expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
+    for (const server of servers) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test("run start still refuses a name the call doesn't pass, an agent's or a TOOL node's", async () => {
+  const log = join(dir, "run.jsonl");
+  for (const [flow, message] of [
+    [await agentFlow("fake"), "AGENT node 'worker' grants unknown tool or group 'fake'"],
+    [await agentFlow("{fake: [echo]}"), "AGENT node 'worker' grants unknown tool group 'fake'"],
+    [await loadFlow(WHOAMI_FLOW), "TOOL node 'call' names {fake: whoami}: unknown tool group 'fake'"],
+  ] as const) {
+    const error = (await rejected(run(flow, {}, { log, tools: {} }))) as Error;
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error.message).toContain(message);
+    expect(existsSync(log)).toBe(false);
+  }
+});
+
+const KIND = "resume refused: 'fake' was given as an MCP server the run opens on first use when the run started; pass it the same way, or leave it out";
+
+for (const grant of ["fake", "{fake: [echo]}"]) {
+  test(
+    `a key keeps its kind: a server an agent grants (${grant}), passed at advance as a group, a tool or an open server, is refused before any server is claimed, and nothing is appended`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const chat = await chatFlow(grant);
+      const [server, marker] = fake();
+      expect((await run(chat, {}, { log, tools: { fake: server } })).status).toBe("waiting");
+      await send(log, "m", userText("go"), { env: hostEnv(dir) });
+      const before = readFileSync(log, "utf8");
+      const last = readRunLog(log).at(-1)!.seq;
+      const [opened] = fake();
+      await opened.open();
+      // Another run holds it, so a claim would be refused, with another message.
+      const [held] = fake();
+      expect(held.claimForRun("another run")).toBeNull();
+      try {
+        for (const entry of [[staticTool("echo")], [], staticTool("fake"), opened]) {
+          const options = { log, tools: { fake: entry, held }, models: serving(new ScriptedModel([])) };
+          const error = (await rejected(resume(chat, options))) as Error;
+          expect(error).toBeInstanceOf(RangeError);
+          expect(error.message).toBe(KIND);
+        }
+      } finally {
+        await opened.close();
+      }
+      expect(readFileSync(log, "utf8")).toBe(before);
+      expect(readRunLog(log).at(-1)!.seq).toBe(last);
+      expect(pids(marker)).toEqual([]);
+    },
+    SLOW,
+  );
+}
+
+test(
+  "a server only a TOOL node calls may be passed at advance as a group or an open server, which the node calls",
+  async () => {
+    const flow = await toolChat("{fake: echo}");
+    const echo = tool({
+      name: "echo",
+      description: "Echo.",
+      parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      execute: ({ text }) => `static ${String(text)}`,
+    });
+    const [opened] = fake();
+    await opened.open();
+    try {
+      for (const [entry, output] of [[[echo], "static hi"], [opened, "hi"]] as const) {
+        const log = join(dir, `${output}.jsonl`);
+        expect((await run(flow, {}, { log, tools: { fake: fake()[0] } })).status).toBe("waiting");
+        await send(log, "m", userText("go"), { env: hostEnv(dir) });
+        const result = await resume(flow, { log, tools: { fake: entry } });
+        expect([result.failure, result.output]).toEqual([null, output]);
+      }
+    } finally {
+      await opened.close();
+    }
+  },
+  SLOW,
+);
+
+test("a TOOL node's call a host completes keeps its answer when its group is left out since", async () => {
+  const log = join(dir, "run.jsonl");
+  const flow = await toolChat("{fake: echo}");
+  const [server, marker] = fake();
+  expect((await run(flow, {}, { log, tools: { fake: server } })).status).toBe("waiting");
+  await send(log, "m", userText("go"), { env: hostEnv(dir) });
+  const parameters = { type: "object", properties: { text: { type: "string" } } };
+  const echo = tool({ name: "echo", description: "Answer later.", parameters, execute: () => pending() });
+  expect((await resume(flow, { log, tools: { fake: [echo] } })).status).toBe("waiting");
+  await complete(log, pendingCalls(log)[0]!.callId, { output: "the host's answer" }, { env: hostEnv(dir) });
+  const result = await resume(flow, { log, tools: {} });
+  expect([result.failure, result.output]).toEqual([null, "the host's answer"]);
+  expect(pids(marker)).toEqual([]);
+});
+
+test(
+  "a server passed at advance under a group's name a TOOL node calls answers, whatever static tool has that name",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    // Started with a static group `fake`, so the run recorded no group to resolve per start.
+    await crashedRun(log);
+    const [server, marker] = fake();
+    const resumed = await resume(await loadFlow(WHOAMI_FLOW), { log, tools: { fake: server, toolbox: [staticTool("fake")] } });
+    expect([resumed.failure, resumed.output]).toEqual([null, "run-5c2e/call 2"]);
+    await expectClosed(server, marker);
+  },
+  SLOW,
+);
+
+/** A flow that takes a message from `m`, then calls the tool `call` with `input`, with `retries:`. */
+function toolChat(call: string, input = "text: hi", retries = 3): Promise<ComposedFlow> {
+  return loadFlow(`
+id: mcp_resume_tool
+name: mcp_resume_tool
+input:
+  m: !Inbox(Message)
+nodes:
+  heard:
+    kind: call
+    call: take
+    input: {from: "\${input.m}"}
+  call:
+    kind: call
+    call: ${call}
+    runs_after: [heard]
+    input: {${input}}
+    retries: ${retries}
+output: \${call.output}
+`);
+}
+
+/** A host tool `name` that takes nothing and answers `static`. */
+const staticTool = (name: string) =>
+  tool({ name, description: "A host tool.", parameters: { type: "object", properties: {} }, execute: () => "static" });
+
+for (const call of ["{fake: echo}", "fake"]) {
+  test(
+    `a TOOL node calling ${call} of a server the call no longer passes fails once, saying it isn't available now, and no static tool answers it`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const flow = await toolChat(call);
+      const [server, marker] = fake();
+      expect((await run(flow, {}, { log, tools: { fake: server } })).status).toBe("waiting");
+      await send(log, "m", userText("go"), { env: hostEnv(dir) });
+      // The static `fake` takes no `text`, so a check of the node's inputs against it would refuse the resume.
+      const result = await resume(flow, { log, tools: { toolbox: [staticTool("fake")] } });
+      expect([result.status, result.failure!.message, result.failure!.causeType]).toEqual([
+        "failed",
+        "tool group 'fake' isn't available now",
+        "PermanentToolError",
+      ]);
+      expect(stepsOf(log, "tool_attempt")).toEqual([]);
+      expect(startsOf(log, "call")).toBe(1);
+      expect(pids(marker)).toEqual([]);
+    },
+    SLOW,
+  );
+}
+
+/** How many times the log at `log` starts node `node`. */
+function startsOf(log: string, node: string): number {
+  return readRunLog(log).filter(({ record }) => record instanceof NodeStartedRecord && record.nodeId === node).length;
+}
+
+/**
+ * Where a run of `toolChat` is cut before its call ends: as it starts, once its first attempt has
+ * failed, or as its second one starts. At `nowhere`, before the call starts, none has run.
+ */
+const CUTS: Readonly<Record<string, (record: RunRecord) => boolean>> = {
+  nowhere: () => false,
+  "its start": (record) => record instanceof NodeStartedRecord && record.nodeId === "call",
+  "a failed attempt": (record) => stepOf("tool_attempt")(record) && (record as NodeStepRecord).step["event"] === "failed",
+  "a retry": (record) => stepOf("tool_attempt")(record) && (record as NodeStepRecord).step["event"] === "started",
+};
+
+/**
+ * Run `toolChat(call, input)` with the servers `first` gives, cut it at `cut` and resume it with
+ * those `then` gives; return the failure.
+ */
+async function cutCall(
+  call: string,
+  input: string,
+  cut: string,
+  first: () => Record<string, McpServer>,
+  then: () => Record<string, McpServer>,
+  retries = 3,
+): Promise<Failure> {
+  const log = join(dir, `${cut}.jsonl`);
+  const flow = await toolChat(call, input, retries);
+  const passed: McpServer[] = [];
+  const pass = (servers: Record<string, McpServer>) => (passed.push(...Object.values(servers)), servers);
+  expect((await run(flow, {}, { log, tools: pass(first()) })).status).toBe("waiting");
+  await send(log, "m", userText("go"), { env: hostEnv(dir) });
+  if (cut !== "nowhere") {
+    const crash = new Crash("cut in the call");
+    const tools = pass(first());
+    expect(await rejected(withAppendHook(cutAfter(CUTS[cut]!, crash), () => resume(flow, { log, tools })))).toBe(crash);
+  }
+  const result = await resume(flow, { log, tools: pass(then()) });
+  expect([result.status, startsOf(log, "call")]).toEqual(["failed", cut === "nowhere" ? 1 : 2]);
+  for (const server of passed) await expectClosed(server);
+  return result.failure!;
+}
+
+/** The failure of a call a cut may have left running, which `why` keeps from running again. */
+const cutShort = (why: string) =>
+  `the call was interrupted and its outcome is unknown; it can't run again: ${why}. Check its effect before retrying`;
+
+// Each row: what changed, the call, what the resume passes, and why the call can't run again (or, where
+// none may have run, the whole text).
+for (const [what, then, why, text = why] of [
+  ["its server removed", () => ({}), "tool group 'fake' isn't passed", "tool group 'fake' isn't available now"],
+  [
+    "its tool dropped by the server's filter",
+    () => ({ fake: mcpServer({ ...stdioOptions("--only", "fail,add"), tools: { deny: ["fail"] }, label: "SECRET-LABEL" }) }),
+    "`fake` has no tool `fail`; it has add",
+  ],
+  [
+    "its server replaced by one without the tool",
+    () => ({ fake: mcpServer({ ...namedOptions("other"), label: "SECRET-LABEL" }) }),
+    "`fake` has no tool `fail`; it has other",
+  ],
+  [
+    "its tool's arguments changed",
+    () => ({ fake: mcpServer({ ...namedOptions("fail"), label: "SECRET-LABEL" }) }),
+    "tool 'fail' received unsupported argument(s) [\"message\"]; allowed: []",
+  ],
+] as [string, () => Record<string, McpServer>, string, string?][]) {
+  test(
+    `a TOOL node's call a crash cut, ${what} since, fails with its outcome unknown, also after a failed attempt; one known to have ended isn't`,
+    async () => {
+      const texts: Record<string, string> = {};
+      for (const cut of Object.keys(CUTS)) {
+        texts[cut] = (await cutCall("{fake: fail}", "message: it failed", cut, () => ({ fake: fake()[0] }), then)).message;
+      }
+      const known = what === "its server removed" ? "PermanentToolError" : "RangeError";
+      const failed = "attempt 1: McpToolError: it failed";
+      expect(texts).toEqual({
+        nowhere: text,
+        "its start": cutShort(why),
+        "a failed attempt": `tool 'fake_fail' failed after 2 attempts: ${failed}; attempt 2: ${known}: ${text}`,
+        "a retry": `tool 'fake_fail' failed after 3 attempts: ${failed}; attempt 2: unfinished; attempt 3: PermanentToolError: ${cutShort(why)}`,
+      });
+      expect(JSON.stringify(texts)).not.toContain("SECRET-LABEL");
+    },
+    SLOW,
+  );
+}
+
+test(
+  "a bare call a crash cut, its server then without the tool of its name, fails with its outcome unknown",
+  async () => {
+    const texts: string[] = [];
+    for (const cut of ["nowhere", "its start"]) {
+      const first = () => ({ fake: mcpServer({ ...namedOptions("fake"), label: "SECRET-LABEL" }) });
+      const then = () => ({ fake: mcpServer({ ...namedOptions("fake"), label: "SECRET-LABEL", tools: { deny: ["fake"] } }) });
+      texts.push((await cutCall("fake", "", cut, first, then)).message);
+    }
+    const why = "MCP server 'fake' doesn't offer the tool 'fake' now";
+    expect(texts).toEqual([why, cutShort(why)]);
+  },
+  SLOW,
+);
+
+test(
+  "a TOOL node's call a crash cut, its server then failing to start, lists the cut attempt as unfinished, without retries: too",
+  async () => {
+    const broken = () => ({
+      fake: mcpServer({ command: process.execPath, args: ["-e", "console.error('SECRET-STDERR'); process.exit(3)"], label: "SECRET-LABEL" }),
+    });
+    const start = "MCP server 'fake' didn't start (McpConnectError)";
+    const read = async (cut: string) => {
+      const failure = await cutCall("{fake: echo}", "text: hi", cut, () => ({ fake: fake()[0] }), broken, 0);
+      expect(failure.message).not.toContain("SECRET-LABEL");
+      // The host reads what the server wrote; the caller of a flow tool reads `modelText`.
+      expect(failure.message).toContain("SECRET-STDERR");
+      return failure.modelText;
+    };
+    expect(await read("nowhere")).toBe(start);
+    expect(await read("its start")).toBe(`tool 'fake_echo' failed after 2 attempts: attempt 1: unfinished; attempt 2: McpConnectError: ${start}`);
+  },
+  SLOW,
+);
+
+test(
+  "a bare grant of a name the run recorded per start isn't answered by a static group's tool once its server is removed",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await chatFlow("github");
+    const github = () => mcpServer({ ...namedOptions("search"), label: "github" });
+    const toolbox = [staticTool("github")];
+    const servers = [github(), github()];
+    expect((await run(flow, {}, { log, tools: { github: servers[0]!, toolbox } })).status).toBe("waiting");
+    const first = new ScriptedModel([answer()]);
+    await say(log, flow, "one", { tools: { github: servers[1]!, toolbox }, models: serving(first) });
+    const second = new ScriptedModel([calling(["github", {}], ["toolbox_github", {}]), answer()]);
+    await say(log, flow, "two", { tools: { toolbox }, models: serving(second) });
+    expect([toolsOf(first), toolsOf(second)]).toEqual([[["github_search"]], [[], []]]);
+    expect(stepsOf(log, "tool_result").map((step) => step["output"])).toEqual(["Unavailable tool: github", "Unavailable tool: toolbox_github"]);
+    expect(stepsOf(log, "tools_offered").at(-1)!["left_out"]).toEqual([notPassed("github")]);
+    await expectRebuilt(log);
+    for (const server of servers) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test("a server passed at advance under a name one of the run's own tools answered at the start doesn't take it", async () => {
+  const marker = join(dir, "marker-search");
+  markers.push(marker);
+  const server = () => mcpServer({ ...stdioOptions("--marker", marker), label: "whoami" });
+  const toolbox = [staticTool("whoami")];
+  const log = join(dir, "agent.jsonl");
+  const chat = await chatFlow("whoami");
+  expect((await run(chat, {}, { log, tools: { toolbox } })).status).toBe("waiting");
+  const model = new ScriptedModel([calling(["whoami", {}]), answer()]);
+  await say(log, chat, "go", { tools: { whoami: server(), toolbox }, models: serving(model) });
+  expect([toolsOf(model), stepsOf(log, "tool_result").map((step) => step["output"])]).toEqual([[["whoami"], ["whoami"]], ["static"]]);
+
+  const toolLog = join(dir, "tool.jsonl");
+  const flow = await loadFlow(WHOAMI_FLOW.replace("{fake: whoami}", "whoami\n    input: {text: hi}"));
+  const parameters = { type: "object", properties: { text: { type: "string" } } };
+  const taking = [tool({ name: "whoami", description: "A host tool.", parameters, execute: () => "static" })];
+  const crash = new Crash("cut as the call starts");
+  const started = cutAfter((record) => record instanceof NodeStartedRecord && record.nodeId === "call", crash);
+  expect(await rejected(withAppendHook(started, () => run(flow, {}, { log: toolLog, tools: { toolbox: taking } })))).toBe(crash);
+  // The node's inputs are checked against the static tool, before anything moves.
+  const error = (await rejected(resume(flow, { log: toolLog, tools: { whoami: server(), toolbox } }))) as Error;
+  expect(error.message).toContain("input 'text': tool 'whoami' takes no such input");
+  expect((await resume(flow, { log: toolLog, tools: { whoami: server(), toolbox: taking } })).output).toBe("static");
+  expect(pids(marker)).toEqual([]);
+});
+
+/** What a later call passes as its tools when `one`'s `echo` and `add` are gone, and what a call of `one_echo` then reads. */
+const GONE = [
+  ["a server the call doesn't pass", () => ({}), "MCP server 'one' isn't available now"],
+  [
+    "a tool its server's filter drops",
+    (marker: string) => ({
+      one: mcpServer({ ...stdioOptions("--marker", marker), label: "SECRET-LABEL", concurrencySafe: true, tools: { deny: ["echo", "add"] } }),
+    }),
+    "MCP server 'one' doesn't offer the tool 'echo' now",
+  ],
+] as const;
+
+/** A fresh marker file, and the tools `pass` gives a call with it. */
+function gone(pass: (marker: string) => Record<string, McpServer>): { tools: Record<string, McpServer>; marker: string } {
+  const marker = join(dir, `marker-${markers.length + 1}`);
+  markers.push(marker);
+  return { tools: pass(marker), marker };
+}
+
+/** Check that the servers a call was passed as `gone` gave never started, and that no record names one by its label. */
+async function expectNeverStarted(log: string, { tools, marker }: ReturnType<typeof gone>): Promise<void> {
+  expect(pids(marker)).toEqual([]);
+  for (const server of Object.values(tools)) await expectClosed(server);
+  expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
+}
+
+for (const [what, pass, text] of GONE) {
+  test(
+    `an invocation in progress keeps its offer, and a call of ${what} is refused before its arguments are read or the host is asked`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const flow = await agentFlow("ask_user, one");
+      const [one] = fake();
+      const ask_user = () => pending();
+      const first = new ScriptedModel([calling(["ask_user", { question: "Go on?" }])]);
+      expect((await run(flow, {}, { log, tools: { ask_user, one }, models: serving(first) })).status).toBe("waiting");
+      await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
+
+      const now = gone(pass);
+      const asked: string[] = [];
+      const model = new ScriptedModel([calling(["one_echo", { text: "hi" }], ["one_echo", { wrong: 1 }]), answer()]);
+      const options = { log, tools: { ask_user, ...now.tools }, models: serving(model) };
+      const result = await resume(
+        flow,
+        gated(options, (call) => {
+          asked.push(call.tool);
+          return undefined;
+        }),
+      );
+      expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+      expect(asked).toEqual([]);
+      const offered = first.requests[0]!.tools;
+      expect(offered.map((spec) => spec.name)).toContain("one_echo");
+      expect(model.requests.map((request) => request.tools)).toEqual([offered, offered]);
+      expect(stepsOf(log, "tool_result").slice(1).map((step) => [step["output"], step["is_error"]])).toEqual([
+        [text, true],
+        [text, true],
+      ]);
+      await expectRebuilt(log);
+      await expectNeverStarted(log, now);
+      await expectClosed(one);
+    },
+    SLOW,
+  );
+
+  test(
+    `a call cut after it started, then found to be of ${what}, ends crashed: no text says it isn't available`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const flow = await agentFlow("one");
+      const crash = new Crash("cut in the call");
+      let started = false;
+      const freeze = () => {
+        if (started) throw crash;
+      };
+      const [one] = fake();
+      const reply = calling(["one_echo", { text: "hi" }]);
+      const options = gated({ log, tools: { one }, models: serving(new ScriptedModel([reply])) }, () => {
+        started = true;
+        return undefined;
+      });
+      expect(await rejected(withAppendHook(freeze, () => run(flow, {}, options)))).toBe(crash);
+
+      const now = gone(pass);
+      const model = new ScriptedModel([answer()]);
+      const result = await resume(flow, gated({ log, tools: now.tools, models: serving(model) }, () => undefined));
+      expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+      expect(firstResults(model)).toEqual([[TOOL_OUTCOME_UNKNOWN, true]]);
+      expect(stepsOf(log, "tool_result").map((step) => step["closed"])).toEqual(["crashed"]);
+      expect(readFileSync(log, "utf8")).not.toContain(" now\"");
+      await expectRebuilt(log);
+      await expectNeverStarted(log, now);
+      await expectClosed(one);
+    },
+    SLOW,
+  );
+
+  test(
+    `a held call released when it is of ${what} ends with the same text, and nothing starts`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      await releasedCall(log);
+      const now = gone(pass);
+      const model = new ScriptedModel([answer()]);
+      const result = await resume(await agentFlow("one"), gated({ log, tools: now.tools, models: serving(model) }, () => undefined));
+      expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+      expect(firstResults(model)).toEqual([[text, true]]);
+      await expectRebuilt(log);
+      await expectNeverStarted(log, now);
+    },
+    SLOW,
+  );
+
+  test(
+    `with an interrupt pending, calls of ${what} that a cut may have left running together end crashed, and only those after them read as not run`,
+    async () => {
+      const log = join(dir, "run.jsonl");
+      const flow = await agentFlow("one, note", true);
+      const crash = new Crash("cut in the calls");
+      const [, marker] = fake();
+      const one = mcpServer({ ...stdioOptions("--marker", marker), concurrencySafe: true });
+      const note = staticTool("note");
+      const reply = calling(["one_echo", { text: "hi" }], ["one_add", { a: 1, b: 2 }], ["note", {}]);
+      const atResult = (_log: unknown, record: RunRecord) => {
+        if (stepOf("tool_result")(record)) throw crash;
+      };
+      const options = { log, tools: { one, note }, models: serving(new ScriptedModel([reply])) };
+      expect(await rejected(withAppendHook(atResult, () => run(flow, {}, options)))).toBe(crash);
+      await interrupt(log, "m", { env: hostEnv(dir) });
+
+      const now = gone(pass);
+      const result = await resume(flow, { log, tools: { note, ...now.tools }, models: serving(new ScriptedModel([])) });
+      expect([result.failure, result.status, result.output]).toEqual([null, "succeeded", null]);
+      expect(stepsOf(log, "tool_result").map((step) => [step["call_id"], step["output"]])).toEqual([
+        ["c0", TOOL_OUTCOME_UNKNOWN],
+        ["c1", TOOL_OUTCOME_UNKNOWN],
+        ["c2", SKIPPED_TOOL_RESULT],
+      ]);
+      await expectNeverStarted(log, now);
+      await expectClosed(one);
+    },
+    SLOW,
+  );
+}
+
+for (const [what, pass] of GONE) {
+  test(
+    `a call of ${what}, checked again after a cut, leaves no background call counted open that isn't`,
+    async () => {
+      const env = hostEnv(dir, { YIAN_BACKGROUND_MAX_OPEN: "1" });
+      const flow = await loadFlow(`
+id: mcp_resume_background
+name: mcp_resume_background
+llm_config: {provider: openai, model: test-model}
+input:
+  m: !Inbox(Message)
+nodes:
+  worker:
+    kind: agent
+    prompt: go
+    tools: [job, one]
+    steer_inbox: \${input.m}
+    background_tools: true
+    output: !str
+output: \${worker.output}
+`);
+      const texts: Record<string, unknown[]> = {};
+      for (const resumable of [true, false]) {
+        const log = join(dir, `${resumable}.jsonl`);
+        const crash = new Crash("cut as the first job ends");
+        let cut = false;
+        // The server's call runs alone between the jobs, so the cut at the first one leaves both others unstarted.
+        const job = (cuts: boolean) =>
+          tool({
+            name: "job",
+            description: "Do job `n`.",
+            parameters: { type: "object", properties: { n: { type: "integer" } } },
+            resumable,
+            isConcurrencySafe: () => true,
+            background: {},
+            execute: ({ n }) => {
+              cut = cuts;
+              return `job ${String(n)} done`;
+            },
+          });
+        const hook = () => {
+          if (cut) throw crash;
+        };
+        const [one] = fake();
+        const reply = calling(["job", { n: 1 }], ["one_echo", { text: "hi" }], ["job", { n: 2 }]);
+        const first = { env, log, tools: { job: job(true), one }, models: serving(new ScriptedModel([reply])) };
+        expect(await rejected(withAppendHook(hook, () => runFlow(flow, {}, first)))).toBe(crash);
+
+        const now = gone(pass);
+        const model = new ScriptedModel([answer()]);
+        const result = await advance({ env, log, tools: { job: job(false), ...now.tools }, models: serving(model) });
+        expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+        texts[String(resumable)] = firstResults(model).map(([text]) => text);
+        await expectNeverStarted(log, now);
+        await expectClosed(one);
+      }
+      expect(texts).toEqual({
+        true: ["job 1 done", TOOL_OUTCOME_UNKNOWN, "job 2 done"],
+        false: [TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN],
+      });
+    },
+    SLOW,
+  );
+}
+
+/** Cut `worker`, granted `one`, right after the record `cut` picks, before it answers its reply's one call. */
+async function cutWorker(log: string, cut: (record: RunRecord) => boolean): Promise<void> {
+  const crash = new Crash("cut in the invocation");
+  const [one] = fake();
+  const models = serving(new ScriptedModel([calling(["one_echo", { text: "hi" }])]));
+  const flow = await agentFlow("one");
+  expect(await rejected(withAppendHook(cutAfter(cut, crash), () => run(flow, {}, { log, tools: { one }, models })))).toBe(crash);
+  await expectClosed(one);
+}
+
+for (const [what, stop, results] of [
+  ["after the offer", (log: string) => cutWorker(log, stepOf("tools_offered")), [[], []]],
+  [
+    "after a reply whose call has no result",
+    (log: string) => cutWorker(log, stepOf("model_call")),
+    [[[TOOL_OUTCOME_UNKNOWN, true]], [[TOOL_OUTCOME_UNKNOWN, true]]],
+  ],
+  ["at a held call", releasedCall, [[["hi", false]], [["MCP server 'one' isn't available now", true]]]],
+] as const) {
+  test(
+    `an invocation cut ${what}, then its server removed, sends the requests it sends with the server, its call's result apart`,
+    async () => {
+      const kept = join(dir, "kept.jsonl");
+      const removed = join(dir, "removed.jsonl");
+      await stop(kept);
+      writeFileSync(removed, readFileSync(kept));
+      const [one] = fake();
+      const flow = await agentFlow("one");
+      const models = [new ScriptedModel([answer()]), new ScriptedModel([answer()])];
+      for (const [index, [log, tools]] of ([[kept, { one }], [removed, {}]] as const).entries()) {
+        const result = await resume(flow, gated({ log, tools, models: serving(models[index]!) }, () => undefined));
+        expect([result.failure, result.status]).toEqual([null, "succeeded"]);
+        await expectRebuilt(log);
+      }
+      expect(models.map(firstResults)).toEqual(results.map((each) => each.map(([text, isError]) => [text, isError])));
+      const requests = models.map((model) => model.requests.map(withoutResults));
+      expect(requests[0]!.length).toBe(1);
+      expect(requests[0]![0]!.tools.map((spec) => spec.name)).toContain("one_echo");
+      expect(requests[1]).toEqual(requests[0]!);
+      await expectClosed(one);
+    },
+    SLOW,
+  );
+}
+
+/** The tools `request` offers, and its messages as JSON but the tool results. */
+function withoutResults({ tools, messages }: ScriptedModel["requests"][number]) {
+  return { tools, messages: messages.filter((message) => message.role !== "tool").map((message) => message.toJSON()) };
+}
+
+const OPUS = "provider: anthropic, model: claude-opus-5-5";
+
+/** `options` with every agent's Claude model on `api`, and `left`, why each request left thinking out. */
+function thinkingOn<T extends object>(api: PreservedThinkingApi, options: T) {
+  const left: string[] = [];
+  const models: ModelAccess = {
+    env: hostEnv(dir),
+    createModel: (_, { onReplayDegraded }) => api.model("claude-opus-5-5", { onReplayDegraded }),
+  };
+  const onEvent = (event: RunEvent) => {
+    if (event instanceof ReplayDegraded) left.push(event.reason);
+  };
+  return { options: { ...options, models, onEvent }, left };
+}
+
+test(
+  "a Claude model's earlier thinking is left out of a start whose server is gone or back, and sent by a start with the same tools",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await chatFlow("fake", OPUS);
+    const api = new PreservedThinkingApi(["S1", "S2", "S3", "S4"].map((each) => ["end_turn", signedThinking(each), textBlock(each)] as const));
+    const servers = [1, 2, 3, 4].map(() => mcpServer(namedOptions("echo")));
+    expect((await run(flow, {}, { log, tools: { fake: servers[0]! } })).status).toBe("waiting");
+    const lefts: string[][] = [];
+    for (const fake of [servers[1]!, null, servers[2]!, servers[3]!]) {
+      const { options, left } = thinkingOn(api, { tools: fake === null ? {} : ({ fake } as Record<string, McpServer>) });
+      await say(log, flow, "go", options);
+      lefts.push(left);
+    }
+    expect(api.sent.map((body) => (body.tools ?? []).map((each) => each.name))).toEqual([["fake_echo"], [], ["fake_echo"], ["fake_echo"]]);
+    expect(api.sent.map(thinkingIn)).toEqual([[], [], [], ["S3"]]);
+    expect(lefts).toEqual([[], ["other_prefix"], ["other_prefix"], ["other_prefix"]]);
+    expect(api.refused).toEqual([]);
+    await expectRebuilt(log);
+    for (const server of servers) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test(
+  "a running agent whose server is gone keeps its offer, so its Claude model's thinking goes back",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await agentFlow("ask_user, one");
+    const api = new PreservedThinkingApi([
+      ["tool_use", signedThinking("S1"), toolUse("c0", "ask_user", { question: "Go on?" })],
+      ["tool_use", signedThinking("S2"), toolUse("c1", "one_echo", { text: "hi" })],
+      ["end_turn", textBlock("done")],
+    ]);
+    const [one] = fake();
+    const ask_user = () => pending();
+    expect((await run(flow, {}, { log, ...thinkingOn(api, { tools: { ask_user, one } }).options })).status).toBe("waiting");
+    await complete(log, pendingCalls(log)[0]!.callId, { output: "yes" }, { env: hostEnv(dir) });
+    const { options, left } = thinkingOn(api, { tools: { ask_user } });
+    expect((await resume(flow, { log, ...options })).output).toBe("done");
+    expect(api.sent.map(thinkingIn)).toEqual([[], ["S1"], ["S1", "S2"]]);
+    expect([left, api.refused]).toEqual([[], []]);
+    await expectClosed(one);
+  },
+  SLOW,
+);

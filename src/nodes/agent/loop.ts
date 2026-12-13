@@ -619,7 +619,10 @@ interface ToolTurn {
   /** The calls this start saw move to the background, and end without moving, by index. */
   readonly moved: Set<number>;
   readonly ended: Set<number>;
-  /** The calls this start's checks planned to run alone, by index. */
+  /**
+   * The calls this start's checks planned to run alone, by index, and those of a tool that is gone,
+   * which may have (`planCall`).
+   */
   readonly unsafe: Set<number>;
   readonly skills: ReadonlyMap<string, Skill>;
   readonly live: LiveSinks | null;
@@ -1342,6 +1345,14 @@ async function planCall(
   if (grant === undefined) return refused(call, index, new ReportedToolError(unavailableText(call.name)), true);
   // The call names the tool as the model saw it; the grant names it in its group.
   const ref = { group: grant.group, name: grant.tool };
+  const gone = toolset.unavailable(ref);
+  if (gone !== null) {
+    // A check made again can't tell whether the call started before its tool was gone, beside others or
+    // alone. It counts as safe, so neither it nor a call after it that may have started reads as not
+    // run; and for the cap as one that ran alone, so no call before it that ended counts as open.
+    turn.unsafe.add(index);
+    return refused(call, index, new ReportedToolError(gone), turn.resumable.has(call.name), mode === "again");
+  }
   const resolved = toolset.resolve([ref])[0]!;
   // `??`: a tool built by an older copy of yian has no `refuseUngated` field.
   const refusal = resolved.refuseUngated ?? null;
@@ -1454,9 +1465,10 @@ function builtinCall(turn: ToolTurn, call: ToolCallPart, index: number): CallChe
  * agent's steer inbox at the reply's `model_call` step, and the reply's earlier calls of tools it
  * may move that moved or are in the call's own group, which hasn't run. A first check (`fresh`)
  * reads this start's results. One made again reads an earlier start's, and counts a call without
- * one unless a call from it to this one ran alone (`ToolTurn.unsafe`), so ran before the first
- * check: a cut before a refusal comes before its group starts. A call of an earlier group whose
- * result the crash lost counts only once it moves again.
+ * one unless a call from it to this one ran alone, so ran before the first check, or may have
+ * (`ToolTurn.unsafe`): a cut before a refusal comes before its group starts, so a call the first
+ * check refused and this one doesn't never ran. A call of an earlier group whose result the crash
+ * lost counts only once it moves again.
  */
 function openAtCheck(turn: ToolTurn, index: number, fresh: boolean): number {
   const { background, steerInbox, steps } = turn.ctx;
@@ -1482,17 +1494,17 @@ function asksUser(source: ToolSource): boolean {
 }
 
 /**
- * Plan a call refused before it reaches its tool: an unsafe call, so it runs alone, that rejects
- * with `error`, a reported error the model reads as the call's error result. `resumable` says
+ * Plan a call refused before it reaches its tool: one that rejects with `error`, a reported error
+ * the model reads as the call's error result, and runs alone unless `safe`. `resumable` says
  * whether a replay that finds no result for it answers it again: `true` when the refusal follows
  * from the recorded reply alone (unparsed arguments, an ungranted name, the schema check), else
  * as its tool is.
  */
-function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean): CallCheck {
+function refused(call: ToolCallPart, index: number, error: unknown, resumable: boolean, safe = false): CallCheck {
   const invoke = () => Promise.reject(error);
   const planned = { call, index, callId: undefined, deadline: null, resumable, refused: true, window: null };
   const gate = { source: null, target: null, attempt: 1, interrupted: new AbortController(), steered: new AbortController() };
-  return { planned: { ...planned, ...gate, invoke }, safe: false };
+  return { planned: { ...planned, ...gate, invoke }, safe };
 }
 
 /**

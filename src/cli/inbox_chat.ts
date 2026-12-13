@@ -85,6 +85,7 @@ import {
   readGrantedSkills,
   renderRunError,
   reportRunLog,
+  resumeCommand,
   ResumeKeyError,
   resumeKeyCheck,
   run,
@@ -123,6 +124,8 @@ export interface InboxChatOptions {
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
+  /** The `--mcp-config` files, which only the command to go on with names: the chat opens no server. */
+  mcpConfig?: readonly string[] | undefined;
   /** The `--memory NAME=PATH` flags; absent binds no input by flag. */
   memory?: readonly string[] | undefined;
   /** The `--embedding provider/model` a new VectorDB memory is made with. */
@@ -439,12 +442,13 @@ async function recordedFlow(
 }
 
 /**
- * Return what a stopped chat prints: where its run is, and the `yian run --resume` that continues
- * it, naming the inbox when the flow has several (the log doesn't record which one the chat used).
+ * Return what a stopped chat prints: where its run is, and the command that continues it
+ * (`resumeCommand`), naming the inbox when the flow has several (the log doesn't record which one
+ * the chat used).
  */
-function stoppedText(log: string, inbox: LineInbox): string {
+function stoppedText(log: string, inbox: LineInbox, mcpConfig: readonly string[]): string {
   const named = inbox.several ? ` --inbox ${shellQuote(inbox.name)}` : "";
-  return `chat stopped; the run is in ${log}\ncontinue with: yian run --resume ${shellQuote(log)}${named}\n`;
+  return `chat stopped; the run is in ${log}\ncontinue with: ${resumeCommand(log, mcpConfig)}${named}\n`;
 }
 
 /** Whether the run log at `log` records that the top-level inbox `inbox` was closed. */
@@ -1354,7 +1358,7 @@ export async function inboxChat(
       if (closed) {
         // Nothing more will be typed: only a deadline can move the run now.
         if (wake === null) {
-          await io.stderr.write(waitingText(result));
+          await io.stderr.write(waitingText(result, options.mcpConfig));
           return 0;
         }
         const nap = new AbortController();
@@ -1470,7 +1474,7 @@ export async function inboxChat(
   } catch (error) {
     releaseRaw();
     if (error instanceof HostStop || (error instanceof TerminalStopped && error.reason === "eof")) {
-      const stopped = host.stopped ?? ((path: string) => stoppedText(path, inbox));
+      const stopped = host.stopped ?? ((path: string) => stoppedText(path, inbox, options.mcpConfig ?? []));
       await note(log === null ? "chat cancelled\n" : stopped(log));
       return error instanceof HostStop ? 130 : 1;
     }
@@ -1532,16 +1536,16 @@ export async function runOrChat(
 ): Promise<number> {
   if (options.resume !== undefined) {
     if (!(await chatsOnResume(flowPath, options, io))) return run(flowPath, options, io);
-    const { inbox, numWorkers, engineTrace, resume, memory, fillId } = options;
-    const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, memory, fillId };
+    const { inbox, numWorkers, engineTrace, resume, mcpConfig, memory, fillId } = options;
+    const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, mcpConfig, memory, fillId };
     return inboxChat(undefined, resumeOptions, io, deps, { by: TYPIST });
   }
   const flow = await chatFlow(flowPath, options, io);
   if (flow === null) return run(flowPath, options, io);
   const { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding } = options;
   const chatOptions = { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding };
-  const { fill, fillFile, fillId } = options;
-  return inboxChat(flowPath!, { ...chatOptions, fill, fillFile, fillId }, io, deps, { flow, by: TYPIST });
+  const { mcpConfig, fill, fillFile, fillId } = options;
+  return inboxChat(flowPath!, { ...chatOptions, mcpConfig, fill, fillFile, fillId }, io, deps, { flow, by: TYPIST });
 }
 
 /** Who types `yian run`'s chat lines: Esc takes back only their sends, never a tool's note. */

@@ -429,7 +429,9 @@ output: ${place.output}
   or an MCP server's `{github: search}`). The run's tools are looked up when it starts, so a
   misspelled name fails then, before anything runs. The error offers the closest name the file
   defines (`gret` gets the def `greet`), and [`yian check`](/cli/#yian-check) lists every name
-  left for run start.
+  left for run start. Of an MCP server the run opens on first use, only the name is looked up then,
+  and the tool at the call. If a resume [leaves the server out](/embedding/#leave-a-server-out),
+  the node fails, and `retries:` doesn't call it again.
 - A name the file defines means the file's own: a def or alias hides a run's tool of that name.
   `call: {clean: x}` on a flow `clean` is a load error; rename the def or alias to reach a tool
   group `clean`. A memory input named alone, `call: lessons`, is a load error too.

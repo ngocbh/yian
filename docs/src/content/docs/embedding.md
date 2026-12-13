@@ -1345,6 +1345,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     start records what it was offered (`tools_offered`), which a resume and `agentCall` read. A
     call to a tool the server passed now doesn't list, or its `tools` drops, reads `MCP server
     'github' doesn't offer the tool 'x' now` and is never sent.
+  - Each `advance` may [leave out a server](#leave-a-server-out) the run started with, or pass it
+    again.
   - Change a server's `version` to have the run list it again: the next agent start lists a server
     whose `version` or `tools` filter is new to the run, and an agent already running keeps its
     tools. It is a token you choose, 1 to 64 letters, digits, `.`, `_`, `:` or `-`. The log holds
@@ -1394,6 +1396,34 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     in its group isn't watched.
 - **Skills.** `loadSkills(defaultSkillRoots())` reads the Claude Code and Codex skill folders
   into the `Map` that `skills` takes.
+
+### Leave a server out
+
+`runFlow` refuses a flow that names an MCP server it isn't passed. An `advance` doesn't: it may
+leave out a server the run opens on first use, such as one a person turned off, and a later
+`advance` may pass it again. Without `github`:
+
+| Who needs it | What happens |
+|---|---|
+| An agent that starts | It gets none of the server's tools, and a line of its system prompt says the server isn't available now. Its `tools_offered` step lists the server in `left_out`, with the `reason` `not_passed` |
+| An agent already running | It keeps the tools it was offered, so its requests don't change. A call to one reads `MCP server 'github' isn't available now` |
+| A TOOL node that calls it | It fails with `tool group 'github' isn't available now`, and `retries:` doesn't call it again |
+
+- A running agent also keeps a tool that the server's `tools` filter drops. A call to it reads
+  `MCP server 'github' doesn't offer the tool 'x' now`.
+- In both cases the call is refused before its arguments are checked and before `beforeToolCall`
+  is asked, and no server starts for it.
+- A call that a crash cut off may have run. The model reads that its outcome is unknown. A TOOL
+  node's failure says the same when the server no longer takes the call, with why. When the server
+  doesn't start again, the failure lists the cut attempt as `unfinished`.
+- Pass a server an agent grants unopened each time. An `advance` that has work to do refuses an open
+  server, a tool or an array under its key with a `RangeError`, and the log stays as it was.
+- For a TOOL node that calls a bare name, a static tool passed at a resume answers before a server
+  of the same name, unless the run started with that server.
+- `yian run --resume` leaves no server out: it [stops](/cli/#run-logs-and-resuming) when no MCP
+  config has one the run started with.
+- When the tools differ from an earlier start's, some Claude models get the history
+  [without its thinking](/agents/#a-list-prompt).
 
 ## Inspect runs
 

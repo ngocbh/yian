@@ -615,6 +615,8 @@ export class ToolSet {
   private gateHook: BeforeToolCall | null;
   // The MCP servers the run opens on first use (`withServers`), or `null`.
   private serverSet: RunServers | null;
+  // The groups the run recorded as resolved per agent start (`withServers`); `null` before run start.
+  private recordedPerStart: ReadonlySet<string> | null;
 
   /**
    * Return a copy of `set` of its own class, holding its fields. Static: a copy made this way has
@@ -633,6 +635,7 @@ export class ToolSet {
     this.hostCompletesCalls = false;
     this.gateHook = null;
     this.serverSet = null;
+    this.recordedPerStart = null;
     this.recordNames = new Map();
     this.boundRunId = "";
     this.boundSignal = undefined;
@@ -837,6 +840,14 @@ export class ToolSet {
     return Object.freeze(source);
   }
 
+  /**
+   * @internal The text the model reads for a call of `ref`, a tool an agent was offered that this
+   * call of the run can't reach (`NodeScope.unavailable`); `null` for any other.
+   */
+  unavailable({ group, name }: ToolRef): string | null {
+    return this.ownTools?.unavailable?.get(nodeScopeKey(group, name)) ?? null;
+  }
+
   /** The group tools named `name`, one per distinct tool, each under the first group holding it. */
   private holders(name: string): { group: string; tool: FunctionTool }[] {
     const found: { group: string; tool: FunctionTool }[] = [];
@@ -893,11 +904,11 @@ export class ToolSet {
 
   /**
    * @internal Return a copy that also holds one node's own tools (`NodeScope`), such as its
-   * memories' groups, the flows it grants and its tool modules' stand-ins, with their identities
-   * and sources, in place of any this set held. A ref `{group, name}` to a group of them, and a
-   * bare name of a top-level one, resolve to it before any tool of this set; a bare name never
-   * reaches a group's tool. `scopes()` tries them first. The copy keeps this set's run, signal,
-   * context, tools and modules.
+   * memories' groups, the flows it grants and its tool modules' stand-ins, with their identities,
+   * sources and the ones unavailable, in place of any this set held. A ref `{group, name}` to a
+   * group of them, and a bare name of a top-level one, resolve to it before any tool of this set; a
+   * bare name never reaches a group's tool. `scopes()` tries them first. The copy keeps this set's
+   * run, signal, context, tools and modules.
    *
    * @throws {RangeError} A group holds two tools of one name, two top-level tools share a name, a
    *   name is both a group and a top-level tool, or the scope names sources but none for an entry.
@@ -927,7 +938,8 @@ export class ToolSet {
       names.add(name);
     }
     const copy = ToolSet.#copy(this);
-    const own = { groups, tools: [...scope.tools], identities: scope.identities, sources: scope.sources };
+    const { identities, unavailable } = scope;
+    const own = { groups, tools: [...scope.tools], identities, sources, unavailable };
     copy.ownTools = groups.size === 0 && names.size === 0 ? null : own;
     return copy;
   }
@@ -970,16 +982,37 @@ export class ToolSet {
    * of any this set held; `null` holds none. They are no groups of this set: an agent that grants
    * one, or a TOOL node that calls one, puts its tools in its node scope. The copy keeps
    * everything else.
+   *
+   * @param recorded The groups the run recorded as resolved per agent start
+   *   (`run_started.per_start.groups`), for a resume; `null` at run start, before they are recorded.
    */
-  withServers(servers: RunServers | null): this {
+  withServers(servers: RunServers | null, recorded: readonly string[] | null = null): this {
     const copy = ToolSet.#copy(this);
     copy.serverSet = servers;
+    copy.recordedPerStart = recorded === null ? null : new Set(recorded);
     return copy;
   }
 
   /** @internal The MCP servers the run opens on first use (`withServers`), or `null`. */
   get servers(): RunServers | null {
     return this.serverSet;
+  }
+
+  /**
+   * @internal Whether `name`, which a grant or a TOOL node's call names, is a tool group the run
+   * resolves at each agent start or call: `"passed"` for a server this call passes (`servers`),
+   * `"absent"` for a group it stopped passing, and `null` for any other name, which this set's own
+   * tools answer. At run start it is any server the call passes. After it, a name the run recorded
+   * decides, so none of this set's tools ever answers it; a server passed under a name the run
+   * didn't record takes it only when none of them does.
+   *
+   * @param bare Whether the name stands alone, so a tool of one of this set's groups may answer it.
+   */
+  perStart(name: string, bare: boolean): "passed" | "absent" | null {
+    const passed = this.serverSet?.has(name) === true;
+    if (this.recordedPerStart?.has(name) === true) return passed ? "passed" : "absent";
+    if (!passed || (this.recordedPerStart !== null && bare && this.holders(name).length > 0)) return null;
+    return "passed";
   }
 
   /** @internal Return the started tool module at real path `path` (`withModules`), or `null`. */

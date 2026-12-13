@@ -58,6 +58,9 @@ test("the command to continue quotes a log path the shell would split", () => {
   const log = "/my runs/l.jsonl";
   const spaced = new RunResult({ input: {}, status: "waiting", runId: "r", log, waits: waiting.waits });
   expect(waitingText(spaced)).toEndWith("continue with: yian run --resume '/my runs/l.jsonl'\n");
+  expect(waitingText(waiting, ["mcp.json", "it's.json"])).toEndWith(
+    "continue with: yian run --resume /l.jsonl --mcp-config mcp.json --mcp-config 'it'\\''s.json'\n",
+  );
 });
 
 const NAP = `id: nap

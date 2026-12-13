@@ -234,7 +234,8 @@ in the run log, so a resumed run keeps counting from where it stopped.
 The default is 0, so a tool runs once unless you opt in: a retried call repeats any side effect
 the failed attempt already had. `YIAN_TOOL_RETRIES` changes the default;
 `YIAN_TOOL_RETRY_DELAY_SECONDS` (1) and `YIAN_TOOL_RETRY_MAX_DELAY_SECONDS` (30) change the waits.
-When every attempt fails, the error lists each attempt.
+When a retried call fails for good, the error lists each attempt, and one that a crash cut off shows
+as `unfinished`.
 
 ## Tool modules
 

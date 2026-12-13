@@ -162,6 +162,9 @@ matches the run's flow id.
 - Give the same `--memory` flags again: an input without one is bound to the default memory the run
   recorded. A missing memory, or another one, stops the resume. A crash resume that finds a memory
   changed since the run started says so, and the run keeps the recall it started with.
+- Give the same `--mcp-config` flags again, or keep the servers in `~/.yian/mcp.json`. When a run
+  with work left was started with an MCP server that no config enables now, the resume names it,
+  stops with exit 1 and leaves the log as it was.
 - A run a host gated with [`beforeToolCall`](/embedding/#gate-tool-calls) resumes only with that
   hook, which `yian run` doesn't have: `--resume` stops with exit 1, also when it resumes as a
   terminal chat, and leaves the log as it was.
@@ -176,10 +179,10 @@ run waiting: review (take)
 continue with: yian run --resume /home/ada/.yian/runs/4f1c/log.jsonl
 ```
 
-`--resume` moves a waiting run on once a call it waits on is answered or past its deadline;
-otherwise it appends nothing and prints the same lines again. It doesn't wait for a deadline
-itself. An `ask` never waits in `yian run`: it prompts at the terminal. See
-[Inboxes and waiting](/inboxes/).
+The command repeats the `--mcp-config` flags you gave. `--resume` moves a waiting run on once a
+call it waits on is answered or past its deadline; otherwise it appends nothing and prints the same
+lines again. It doesn't wait for a deadline itself. An `ask` never waits in `yian run`: it prompts
+at the terminal. See [Inboxes and waiting](/inboxes/).
 
 ### Chatting on a terminal
 

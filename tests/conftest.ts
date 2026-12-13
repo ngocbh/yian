@@ -17,6 +17,9 @@
  * store and the run log do, fails. A child process doesn't load this module, so it needs a `HOME`
  * or a `YIAN_AUTH_FILE` in the environment it gives yian.
  *
+ * On Bun it also gives every test and hook a limit of 60 s, as `node_runner.ts` does for tests on
+ * Node: Bun's own 5 s is too short for a test that waits on a busy network disk.
+ *
  * Node also loads `--import` preloads in each worker thread, such as a CODE body's, which shares
  * the test's environment; there this module does nothing, since a reset would change the
  * environment under the running test and a hook would start a `node:test` run in the worker,
@@ -107,6 +110,19 @@ function removeRoot(): void {
 // so there removal waits for `exit`.
 // A killed run, or a Bun run stopped by `--bail` (which runs neither hook), leaves that one dir.
 if (isMainThread) {
+  // Bun keeps a limit only for the file that sets it, and loads this module for the first file
+  // alone, so each test file sets it at its head: on its first line, so that line numbers stay.
+  if (runtime === "bun") {
+    Bun.plugin({
+      name: "test limit",
+      setup: (build) =>
+        void build.onLoad({ filter: /\.test\.ts$/ }, ({ path }) => ({
+          contents: `import { setDefaultTimeout as limitTests } from "bun:test"; limitTests(60_000); ${fs.readFileSync(path, "utf8")}`,
+          loader: "ts",
+        })),
+    });
+  }
+
   const folders = accountFolders();
   const { userInfo } = os;
   const { openSync } = fs;
@@ -118,7 +134,7 @@ if (isMainThread) {
     }
     return openSync(path, ...rest);
   };
-  // A full run's dirs can take longer to remove than Bun's default 5 s hook timeout.
+  // A full run's dirs can take long to remove.
   if (runtime === "bun") afterAll(removeRoot, 600_000);
   else process.on("exit", removeRoot);
 

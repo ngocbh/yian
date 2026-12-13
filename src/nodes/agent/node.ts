@@ -71,6 +71,7 @@ import {
   Output,
   type Pending,
   type SteerInbox,
+  type UnrebuiltReason,
   type WaitResultOptions,
 } from "../base.ts";
 import { applyDefaults, BindingError, copyValue, type ReservedReads, resolveSource, sourceOrigin } from "../binding.ts";
@@ -321,14 +322,6 @@ export interface AgentPrompt {
 function collidingVariable(node: AgentNode, inputs: Readonly<Record<string, unknown>>): string | null {
   const inputNames = new Set([...Object.keys(inputs), ...(node.params ?? []).map((parameter) => parameter.name)]);
   return node.variables.find((variable) => inputNames.has(variable.name))?.name ?? null;
-}
-
-/**
- * Whether `error` is a render's refusal (a template error, a missing skill), which leaves an
- * invocation's prompt unrebuilt; any other error is a fault and escapes.
- */
-function isRebuildRefusal(error: unknown): boolean {
-  return error instanceof ExpressionError || error instanceof SkillError;
 }
 
 /** An AGENT a host interrupted whose declared output doesn't allow null; its failure is `agent.interrupted`. */
@@ -1303,23 +1296,29 @@ export class AgentNode extends Node {
    * checked against the recorded digest.
    *
    * An invocation with no `model_call` step sent no request. One whose render now fails (the run
-   * rendered it before its first model call) has no requests either, and fails the digest check.
+   * rendered it before its first model call) can rebuild none, and fails the digest check.
    */
   override async rebuildRequests(
     inputs: Readonly<Record<string, unknown>> | null,
     steps: readonly ValueRecord[],
     caps: RebuildCaps,
   ): Promise<RebuiltRequests> {
-    const none = { requests: new Map(), digestOk: true };
-    if (inputs === null || !steps.some((step) => step["kind"] === "model_call")) return none;
+    const calls = steps.flatMap((step, index) => (step["kind"] === "model_call" ? [index] : []));
+    if (inputs === null || calls.length === 0) return { requests: new Map(), digestOk: true };
+    const none = (unrebuilt: UnrebuiltReason) => {
+      const requests = new Map(calls.map((index) => [index, { request: null, unrebuilt, digestOk: false }]));
+      return { requests, digestOk: false };
+    };
     // The run refused this render; any other RangeError while rebuilding is a fault.
-    if (collidingVariable(this, inputs) !== null) return { ...none, digestOk: false };
+    if (collidingVariable(this, inputs) !== null) return none("prompt");
     let rendered: AgentPrompt;
     try {
       rendered = this.renderPrompt(inputs, caps.skills, { localTypes: caps.localTypes });
     } catch (error) {
-      if (!isRebuildRefusal(error)) throw error;
-      return { ...none, digestOk: false };
+      // A template error or a missing skill; any other error is a fault.
+      if (error instanceof ExpressionError) return none("prompt");
+      if (error instanceof SkillError) return none("skill");
+      throw error;
     }
     // This node's own tools as the live loop built them: its memories' from the values the run
     // recorded, the flows it grants, its tool modules' tools as the run recorded them, and each
@@ -1353,7 +1352,9 @@ export class AgentNode extends Node {
       identities: modules.identities,
     };
     const loadSkill = rendered.skills.length > 0 ? loadSkillTool() : null;
-    const tools = caps.toolSpecs(offeredGrants(grants, bound), loadSkill, own, this.backgroundTools);
+    const unoffered = offer === null && grants.some((grant) => caps.perStart?.has(grantName(grant)));
+    const tools =
+      caps.toolSpecs(offeredGrants(grants, bound), loadSkill, own, this.backgroundTools) ?? (unoffered ? "offer" : "tool");
     const contract = this.outputContract;
     const structured = async () => {
       const models = caps.models;

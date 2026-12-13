@@ -193,6 +193,7 @@ export {
   type ToolSource,
   TypedValue,
   type UnreadSend,
+  type UnrebuiltReason,
   updateRunIndex,
   type Value,
   type ValueRecord,

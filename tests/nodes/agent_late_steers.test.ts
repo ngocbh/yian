@@ -15,7 +15,7 @@ import { ModelCallFinished } from "../../src/events.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
 
 import { type ChatModel, EventStream } from "../../src/llm/events.ts";
-import { Message, type Request, TextPart } from "../../src/llm/messages.ts";
+import { Message, type Request, TextPart, ToolCallPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { type AgentRunContext, DEFAULT_SYSTEM, requestSha256 } from "../../src/nodes/agent/context.ts";
 import { Interrupted } from "../../src/nodes/agent/interrupts.ts";
@@ -274,6 +274,16 @@ test("rebuildStepRequests rebuilds a late-steered occurrence with a matching dig
   expect(digestOk).toBe(true);
   expect([...requests.keys()]).toEqual([0, 2]);
   expect((await rebuildStepRequests([recorded[0]!, recorded[1]!], options)).digestOk).toBe(false);
+
+  // Steps that don't lead to the second call: a steer without its events, and a reply that failed the node.
+  const { values: _, ...unread } = occurrence[1]!;
+  const twice = [1, 2].map(() => new ToolCallPart({ id: "c", name: "lookup", arguments: {} }));
+  const refused = { ...recorded[0]!, output: new Message({ role: "assistant", parts: twice }).toJSON() };
+  for (const broken of [[recorded[0]!, unread, recorded[1]!], [refused, recorded[1]!]] as ValueRecord[][]) {
+    const rebuilt = await rebuildStepRequests(broken, options);
+    expect([...rebuilt.requests.values()].map(({ unrebuilt }) => unrebuilt)).toEqual([null, "steps"]);
+    expect([rebuilt.requests.get(broken.length - 1)!.request, rebuilt.digestOk]).toEqual([null, false]);
+  }
 });
 
 // --- through the engine, and across a crash --- //

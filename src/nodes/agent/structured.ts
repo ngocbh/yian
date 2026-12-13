@@ -700,7 +700,7 @@ export function rebuildStructuredRequests(
   for (const step of steps) {
     const request = conversation.request();
     const digest = digests.digest(request);
-    requests.push({ request, digestOk: step["purpose"] === purpose && step["request_sha256"] === digest });
+    requests.push({ request, unrebuilt: null, digestOk: step["purpose"] === purpose && step["request_sha256"] === digest });
     // A cut reply was never output, so the next request carries no correction for it.
     if (Object.hasOwn(step, "error") || step["finish"] === "interrupted") continue;
     conversation.check(recordedResponse(step));

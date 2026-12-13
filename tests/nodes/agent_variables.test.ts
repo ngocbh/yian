@@ -239,7 +239,7 @@ test("a variable colliding with an input refuses the request rebuild", async () 
   const steps = [{ kind: "model_call" }];
 
   const refused = await node.rebuildRequests({ tone: "input" }, steps, REBUILD_CAPS);
-  expect(refused.requests.size).toBe(0);
+  expect([...refused.requests]).toEqual([[0, { request: null, unrebuilt: "prompt", digestOk: false }]]);
   expect(refused.digestOk).toBe(false);
 });
 

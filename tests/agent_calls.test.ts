@@ -47,6 +47,7 @@ import {
   type RunFlowOptions,
   runFlow,
   send,
+  type UnrebuiltReason,
 } from "../src/run.ts";
 import { iterRunRecords, type NodeStepRecord } from "../src/runtime/log.ts";
 import { pending, type ToolContext } from "../src/tools/context.ts";
@@ -137,7 +138,7 @@ function sentView(sent: Request) {
 
 /** `view`'s request, which must have been rebuilt. */
 function requestOf(view: AgentCallView) {
-  expect(view.request).not.toBeNull();
+  expect([view.request === null, view.unrebuilt]).toEqual([false, null]);
   return view.request!;
 }
 
@@ -582,7 +583,7 @@ test("a structured call's request is null when its model can't be built", async 
     },
   };
   const view = await agentCall(log, entry!, { env: NO_ENV, models });
-  expect([view.request, view.digestMismatch]).toEqual([null, false]);
+  expect([view.request, view.unrebuilt, view.digestMismatch]).toEqual([null, "settings", false]);
   expect(view.reply).not.toBeNull();
 
   // Nor can the model of a run recorded with its host's key, which yian no longer takes.
@@ -883,7 +884,7 @@ test("a structured call after chat calls without their tools has no request on a
   const rebuild = (target: StructuredTarget) =>
     rebuildStepRequests(steps, {
       messages: model.requests[0]!.messages,
-      tools: null,
+      tools: "tool",
       structured: async () => ({ target, typ: Type.scalar(ValueKind.INTEGER) }),
     });
   // The structured call is the fourth `model_call` step, after the two chat calls and a tool result.
@@ -895,7 +896,7 @@ test("a structured call after chat calls without their tools has no request on a
     subscription: false,
   });
   expect(kept.digestOk).toBe(false);
-  expect(kept.requests.get(3)).toEqual({ request: null, digestOk: false });
+  expect(kept.requests.get(3)).toEqual({ request: null, unrebuilt: "tool", digestOk: false });
   // A model that doesn't keep them sends none, so its request still rebuilds.
   const other = await rebuild(structuredTarget(model));
   expect(other.requests.get(3)!.request).not.toBeNull();
@@ -1240,16 +1241,58 @@ test(
     const rebuild = spyOn(AgentNode.prototype, "rebuildRequests");
     try {
       const view = await agentCall(doctored, entry!, { env: NO_ENV });
-      expect([view.request, view.digestMismatch]).toEqual([null, false]);
+      expect([view.request, view.unrebuilt, view.digestMismatch]).toEqual([null, "offer", false]);
       const material = (await rebuild.mock.results[0]!.value) as RebuiltRequests;
       expect(material.digestOk).toBe(false);
-      expect([...material.requests.values()]).toEqual([{ request: null, digestOk: false }]);
+      expect([...material.requests.values()]).toEqual([{ request: null, unrebuilt: "offer", digestOk: false }]);
     } finally {
       rebuild.mockRestore();
     }
   },
   30_000,
 );
+
+/** The log at `log` with `change` made to its `run_started` payload. */
+function withStart(log: string, change: (payload: Record<string, any>) => void): string {
+  const [first, ...rest] = readFileSync(log, "utf8").split("\n");
+  const envelope = JSON.parse(first!) as { payload: Record<string, any> };
+  change(envelope.payload);
+  const changed = runLog();
+  writeFileSync(changed, [JSON.stringify(envelope), ...rest].join("\n"));
+  return changed;
+}
+
+test("a call has no request, and says why, when the log lacks a tool or a skill its agent is granted", async () => {
+  const flow = `
+id: both
+name: both
+llm_config: {provider: anthropic, model: claude-test}
+nodes:
+  writer: {kind: agent, prompt: go, tools: [lookup], skills: [style], output: !str}
+output: \${writer.output}
+`;
+  const model = new ScriptedModel([callReply(["lookup", { topic: "a" }, "c1"]), textReply("done")], {
+    provider: "anthropic",
+    model: "claude-test",
+  });
+  const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") }, skills: STYLE });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const whole = await Promise.all(agentCalls(log).map((entry) => agentCall(log, entry, { env: NO_ENV })));
+  expect(whole.map(({ unrebuilt }) => unrebuilt)).toEqual([null, null]);
+
+  const lacking: [UnrebuiltReason, string][] = [
+    ["tool", withStart(log, (payload) => (payload["tools"] = {}))],
+    ["skill", withStart(log, (payload) => (payload["skills"] = {}))],
+  ];
+  for (const [why, doctored] of lacking) {
+    for (const [index, entry] of agentCalls(doctored).entries()) {
+      const view = await agentCall(doctored, entry, { env: NO_ENV });
+      expect([view.request, view.unrebuilt, view.digestMismatch]).toEqual([null, why, false]);
+      // What the log holds of the call still reads.
+      expect([view.reply, view.usage, view.toolResults]).toEqual([whole[index]!.reply, whole[index]!.usage, whole[index]!.toolResults]);
+    }
+  }
+});
 
 test("an agent's rebuildRequests returns each request and whether all digests matched", async () => {
   const node = new AgentNode("writer", { prompt: "hi" });

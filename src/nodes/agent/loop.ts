@@ -108,6 +108,7 @@ import {
   Pending,
   type RebuiltRequest,
   type RebuiltRequests,
+  type UnrebuiltReason,
   type ShownEnd,
   type SteerInbox,
   storageFault,
@@ -529,24 +530,25 @@ function steerReads(steps: AgentSteps, inbox: SteerInbox | undefined): (readonly
  *
  * @param steps The invocation's steps across its starts.
  * @param options `messages` are the system message and the prompt's messages; `tools` the specs
- *   every chat request carries, `null` when they can't be rebuilt (no chat request then matches,
+ *   every chat request carries, or why they can't be rebuilt (no chat request then matches,
  *   nor a structured one after them on a model that keeps them, `keepsSentTools`);
  *   `structured` gives what the structured calls read their plan off (`structuredTarget`) and the
  *   output type, or `null` when it can't (no structured request then matches); `renderSteer` is the
  *   agent's steer render, which steer steps render through as the live loop did.
- * @returns Each `model_call` step's rebuilt request, by its index in `steps` (a step after a reply
- *   that failed the node, or after a steer step without its values, has none; with no `tools` or
- *   `structured` model, a step's request is `null`); and whether every recorded request matched.
+ * @returns Each `model_call` step's rebuilt request, or why it has none, by its index in `steps` (one
+ *   after a reply that failed the node, or after a steer step without its values, has none); and
+ *   whether every recorded request matched.
  */
 export async function rebuildStepRequests(
   steps: readonly ValueRecord[],
   options: {
     messages: readonly Message[];
-    tools: readonly ToolSpec[] | null;
+    tools: readonly ToolSpec[] | "tool" | "offer";
     structured: () => Promise<{ target: StructuredTarget; typ: Type } | null>;
     renderSteer?: SteerRender | null;
   },
 ): Promise<RebuiltRequests> {
+  const { tools } = options;
   const messages = [...options.messages];
   const digests = new RequestDigest();
   const requests = new Map<number, RebuiltRequest>();
@@ -555,6 +557,12 @@ export async function rebuildStepRequests(
   const turns = [...exchanges, open];
   // Whether a chat call came before: the structured call then sent its tools.
   let chatted = false;
+  /** Give no request to the attempts from `at` of the turn `turn` on. */
+  const stopAt = (turn: number, at: number, why: UnrebuiltReason): RebuiltRequests => {
+    const rest = turns.slice(turn).flatMap(({ attempts }, index) => (index === 0 ? attempts.slice(at) : attempts));
+    for (const { n } of rest) requests.set(n - 1, { request: null, unrebuilt: why, digestOk: false });
+    return { requests, digestOk: digestOk && rest.length === 0 };
+  };
   for (const [turn, exchange] of turns.entries()) {
     for (const { step } of exchange.steers) {
       let values: readonly unknown[];
@@ -562,7 +570,7 @@ export async function rebuildStepRequests(
         values = steerValues(step);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
-        return { requests, digestOk: false };
+        return { ...stopAt(turn, 0, "steps"), digestOk: false };
       }
       messages.push(...steerMessages(values, { render: options.renderSteer ?? null }));
     }
@@ -572,13 +580,12 @@ export async function rebuildStepRequests(
       if (step["purpose"] !== "chat") {
         const rest = [...exchange.attempts.slice(at), ...turns.slice(turn + 1).flatMap((later) => later.attempts)];
         const structured = await options.structured();
+        if (structured === null) return stopAt(turn, at, "settings");
         // A structured call after chat calls sent their tools on a model that keeps them, so it
         // can't be rebuilt without them; an agent with only a structured call sent none.
-        if (structured === null || (chatted && options.tools === null && keepsSentTools(structured.target))) {
-          for (const later of rest) requests.set(later.n - 1, { request: null, digestOk: false });
-          return { requests, digestOk: false };
-        }
-        const sent = chatted ? (options.tools ?? []) : [];
+        const unknown = typeof tools === "string";
+        if (chatted && unknown && keepsSentTools(structured.target)) return stopAt(turn, at, tools);
+        const sent = chatted && !unknown ? tools : [];
         const rebuilt = rebuildStructuredRequests(
           structured.target,
           messages,
@@ -590,10 +597,13 @@ export async function rebuildStepRequests(
         return { requests, digestOk: digestOk && rebuilt.digestOk };
       }
       chatted = true;
-      const request = options.tools === null ? null : new Request({ messages, tools: options.tools });
-      const digest = request === null ? null : digests.digest(request);
-      const matched = digest !== null && step["request_sha256"] === digest;
-      requests.set(n - 1, { request, digestOk: matched });
+      let matched = false;
+      if (typeof tools === "string") requests.set(n - 1, { request: null, unrebuilt: tools, digestOk: false });
+      else {
+        const request = new Request({ messages, tools });
+        matched = step["request_sha256"] === digests.digest(request);
+        requests.set(n - 1, { request, unrebuilt: null, digestOk: matched });
+      }
       if (!matched) digestOk = false;
       if (Object.hasOwn(step, "error")) continue;
       const reply = recordedResponse(step).message;
@@ -603,7 +613,7 @@ export async function rebuildStepRequests(
         rejectInvalidReply(reply);
       } catch (error) {
         // The run failed the node at this reply before acting on it.
-        if (error instanceof TypeCheckError) return { requests, digestOk };
+        if (error instanceof TypeCheckError) return stopAt(turn, at + 1, "steps");
         throw error;
       }
       calls = reply.parts.filter((part): part is ToolCallPart => part instanceof ToolCallPart);

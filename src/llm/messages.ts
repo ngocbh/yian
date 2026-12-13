@@ -1007,7 +1007,10 @@ export interface ReplayKey {
   account?: string | null;
 }
 
-/** Why a replay record can't be replayed, so the adapter sends the turn without it. */
+/**
+ * Why a replay record can't be replayed, so the adapter sends the turn without it. `nothing_after` is
+ * reasoning with nothing after it in its reply, which the Responses API refuses.
+ */
 export type ReplayDegradedReason =
   | "missing"
   | "malformed"
@@ -1017,7 +1020,8 @@ export type ReplayDegradedReason =
   | "other_model"
   | "other_account"
   | "other_prefix"
-  | "unknown_field";
+  | "unknown_field"
+  | "nothing_after";
 
 const REPLAY_ENVELOPE: ReadonlySet<string> = new Set(["kind", "v", "provider", "model", "account"]);
 

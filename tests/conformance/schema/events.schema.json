@@ -354,7 +354,7 @@
         "reason": {
           "description": "Why the replay state was left out.",
           "type": "string",
-          "enum": ["missing", "malformed", "unknown_version", "other_protocol", "other_provider", "other_model", "other_account", "other_prefix", "unknown_field"]
+          "enum": ["missing", "malformed", "unknown_version", "other_protocol", "other_provider", "other_model", "other_account", "other_prefix", "unknown_field", "nothing_after"]
         }
       }
     },

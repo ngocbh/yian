@@ -303,8 +303,8 @@ function reasoning(item: JsonObject = REASONING_ITEM): ReasoningPart {
   return new ReasoningPart("Thinking about it.", record({ item }));
 }
 
-function call(id: string, args: JsonObject, item: JsonObject | null = null): ToolCallPart {
-  return new ToolCallPart({ id, name: "double", arguments: args, providerPayload: item ? record({ item }) : null });
+function call(id: string, args: JsonObject, item: JsonObject | null = null, key: ReplayKey = KEY): ToolCallPart {
+  return new ToolCallPart({ id, name: "double", arguments: args, providerPayload: item ? record({ item }, key) : null });
 }
 
 /** A text part with a record of `fields`, or no payload when `fields` is absent. */
@@ -336,6 +336,12 @@ function withoutStatus(item: JsonObject): JsonObject {
   return rest;
 }
 
+/** `item` as a reply without reasoning sends it. */
+function withoutId(item: JsonObject): JsonObject {
+  const { id: _, ...rest } = item;
+  return rest;
+}
+
 /** Return the input items after the leading user message. */
 function replayed(messages: Message[], options: BodyOptions = {}): JsonValue[] {
   return (bodyOf([user("Hi."), ...messages], options)["input"] as JsonValue[]).slice(1);
@@ -348,7 +354,8 @@ describe("assistant messages: reasoning", () => {
       status: null,
       summary: [{ type: "summary_text", text: "Thinking about it.", extra: null }],
     };
-    expect(replayed([assistant(reasoning(item))])).toEqual([REASONING_ITEM]);
+    const items = replayed([assistant(reasoning(item), text("Hi.", { id: "msg_1" }))]);
+    expect(items).toEqual([REASONING_ITEM, assistantItem([outputText("Hi.")], "msg_1")]);
   });
 
   test("reasoning without payload is dropped", () => {
@@ -357,8 +364,10 @@ describe("assistant messages: reasoning", () => {
 });
 
 describe("assistant messages: tool calls", () => {
-  test("a call item is replayed", () => {
-    expect(replayed([assistant(call("call_1", { value: 3n }, CALL_ITEM))])).toEqual([CALL_ITEM]);
+  test("a call item is replayed, with its id when its reply's reasoning goes with it", () => {
+    const part = call("call_1", { value: 3n }, CALL_ITEM);
+    expect(replayed([assistant(reasoning(), part)])).toEqual([REASONING_ITEM, CALL_ITEM]);
+    expect(replayed([assistant(part)])).toEqual([withoutId(CALL_ITEM)]);
   });
 
   test("a call without payload uses the fallback shape with compact non-ASCII arguments", () => {
@@ -383,9 +392,9 @@ describe("assistant messages: tool calls", () => {
   test("a fallback call whose call id is already in input is skipped", () => {
     const sent = call("call_1", { value: 3n }, CALL_ITEM);
     const duplicate = call("call_1", { value: 3n });
-    expect(replayed([assistant(sent, duplicate)])).toEqual([CALL_ITEM]);
+    expect(replayed([assistant(sent, duplicate)])).toEqual([withoutId(CALL_ITEM)]);
     // An earlier message's replayed call counts too.
-    expect(replayed([assistant(sent), assistant(duplicate)])).toEqual([CALL_ITEM]);
+    expect(replayed([assistant(sent), assistant(duplicate)])).toEqual([withoutId(CALL_ITEM)]);
   });
 
   test("only the first of two fallback calls sharing a call id is sent", () => {
@@ -397,17 +406,19 @@ describe("assistant messages: tool calls", () => {
 });
 
 describe("assistant messages: message items", () => {
-  test("a text part becomes a message item with its id and annotations", () => {
+  test("a text part becomes a message item with its annotations, and its id when its reply's reasoning goes with it", () => {
     const annotation: JsonObject = { type: "url_citation", url: "https://x.test", start_index: 0n };
     const part = text("Hello there.", { id: "msg_1", annotations: [annotation] });
-    expect(replayed([assistant(part)])).toEqual([assistantItem([outputText("Hello there.", [annotation])], "msg_1")]);
+    const content = [outputText("Hello there.", [annotation])];
+    expect(replayed([assistant(reasoning(), part)])).toEqual([REASONING_ITEM, assistantItem(content, "msg_1")]);
+    expect(replayed([assistant(part)])).toEqual([assistantItem(content)]);
   });
 
   test("annotations are sent without null members", () => {
     const annotation: JsonObject = { type: "url_citation", title: null, url: "https://x.test" };
     const part = text("Hello.", { id: "msg_1", annotations: [annotation] });
     expect(replayed([assistant(part)])).toEqual([
-      assistantItem([outputText("Hello.", [{ type: "url_citation", url: "https://x.test" }])], "msg_1"),
+      assistantItem([outputText("Hello.", [{ type: "url_citation", url: "https://x.test" }])]),
     ]);
   });
 
@@ -416,38 +427,46 @@ describe("assistant messages: message items", () => {
   });
 
   test("an empty text part is rendered like any other", () => {
-    expect(replayed([assistant(text("", { id: "msg_1" }))])).toEqual([assistantItem([outputText("")], "msg_1")]);
+    expect(replayed([assistant(text("", { id: "msg_1" }))])).toEqual([assistantItem([outputText("")])]);
   });
 
   test("parts sharing a message id merge and phase takes the last non-null value", () => {
-    const items = replayed([
-      assistant(
-        text("Let me check.", { id: "msg_1", phase: "commentary" }),
-        text("Part A.", { id: "msg_2", phase: "final_answer" }),
-        text("Part B.", { id: "msg_2" }),
-      ),
-    ]);
-    expect(items).toEqual([
+    const parts = [
+      text("Let me check.", { id: "msg_1", phase: "commentary" }),
+      text("Part A.", { id: "msg_2", phase: "final_answer" }),
+      text("Part B.", { id: "msg_2" }),
+    ];
+    const items = [
       assistantItem([outputText("Let me check.")], "msg_1", "commentary"),
       assistantItem([outputText("Part A."), outputText("Part B.")], "msg_2", "final_answer"),
-    ]);
+    ];
+    expect(replayed([assistant(reasoning(), ...parts)])).toEqual([REASONING_ITEM, ...items]);
+    // They merge by their records' ids also when none is sent.
+    expect(replayed([assistant(...parts)])).toEqual(items.map(withoutId));
   });
 
   test("a merge scans all earlier items and updates phase", () => {
     const later = text("B.", { id: "msg_1", phase: "final_answer" });
-    const message = assistant(text("A.", { id: "msg_1" }), reasoning(), later);
+    const message = assistant(reasoning(), text("A.", { id: "msg_1" }), call("call_1", { value: 3n }, CALL_ITEM), later);
     expect(replayed([message])).toEqual([
-      assistantItem([outputText("A."), outputText("B.")], "msg_1", "final_answer"),
       REASONING_ITEM,
+      assistantItem([outputText("A."), outputText("B.")], "msg_1", "final_answer"),
+      CALL_ITEM,
     ]);
   });
 
-  test("a merge reaches an earlier assistant message", () => {
-    const [first, second] = [assistant(text("A.", { id: "msg_1" })), assistant(text("B.", { id: "msg_1" }))];
-    const items = replayed([first, user("More."), second]);
-    expect(items).toEqual([
+  test("a merge reaches an earlier assistant message whose item has the id", () => {
+    const [first, second] = [text("A.", { id: "msg_1" }), assistant(text("B.", { id: "msg_1" }))];
+    const more: JsonObject = { type: "message", role: "user", content: "More." };
+    expect(replayed([assistant(reasoning(), first), user("More."), second])).toEqual([
+      REASONING_ITEM,
       assistantItem([outputText("A."), outputText("B.")], "msg_1"),
-      { type: "message", role: "user", content: "More." },
+      more,
+    ]);
+    expect(replayed([assistant(first), user("More."), second])).toEqual([
+      assistantItem([outputText("A.")]),
+      more,
+      assistantItem([outputText("B.")]),
     ]);
   });
 
@@ -459,14 +478,14 @@ describe("assistant messages: message items", () => {
 
   test("a refusal round-trips inside its message item", () => {
     const part = new RefusalPart("I can't help with that.", record({ id: "msg_1", phase: "final_answer" }));
-    expect(replayed([assistant(part)])).toEqual([
-      assistantItem([refusal("I can't help with that.")], "msg_1", "final_answer"),
-    ]);
+    const item = assistantItem([refusal("I can't help with that.")], "msg_1", "final_answer");
+    expect(replayed([assistant(reasoning(), part)])).toEqual([REASONING_ITEM, item]);
+    expect(replayed([assistant(part)])).toEqual([withoutId(item)]);
   });
 
   test("a refusal merges with text of the same message", () => {
     const message = assistant(text("Partly.", { id: "msg_1" }), new RefusalPart("No more.", record({ id: "msg_1" })));
-    expect(replayed([message])).toEqual([assistantItem([outputText("Partly."), refusal("No more.")], "msg_1")]);
+    expect(replayed([message])).toEqual([assistantItem([outputText("Partly."), refusal("No more.")])]);
   });
 
   test("reasoning and a call round-trip into input", () => {
@@ -523,6 +542,11 @@ const OWN: JsonValue[] = [
   REASONING_ITEM,
   assistantItem([outputText("Hello.", [{ type: "x" }]), refusal("No.")], "msg_1", "final_answer"),
   CALL_ITEM,
+];
+/** `OWN` without its reasoning: no item has its id. */
+const UNPAIRED: JsonValue[] = [
+  assistantItem([outputText("Hello.", [{ type: "x" }]), refusal("No.")], undefined, "final_answer"),
+  withoutId(CALL_ITEM),
 ];
 const NEUTRAL: JsonValue[] = [
   assistantItem([outputText("Hello.")]),
@@ -601,19 +625,6 @@ describe("assistant messages: replay records", () => {
     expect(degraded([bare])).toEqual([NEUTRAL, []]);
   });
 
-  for (const subscription of [false, true]) {
-    const route = subscription ? "subscription" : "api key";
-    test(`reasoning without a payload renders the whole message neutrally without a signal (${route})`, () => {
-      const message = assistant(
-        new ReasoningPart("r"),
-        new TextPart("Hello.", record(TEXT_FIELDS)),
-        new RefusalPart("No.", record({ id: "msg_1" })),
-        call("call_1", { value: 3n }, CALL_ITEM),
-      );
-      expect(degraded([message], { subscription })).toEqual([NEUTRAL, []]);
-    });
-  }
-
   test("without a callback an unusable record still renders neutrally", () => {
     expect(replayed([mixed({ text: record(TEXT_FIELDS, { ...KEY, model: "gpt-5" }) })])).toEqual(NEUTRAL);
   });
@@ -633,6 +644,93 @@ describe("assistant messages: replay records", () => {
   });
 });
 
+/**
+ * The API pairs a reply's reasoning with the items after it: it refuses reasoning with nothing after
+ * it, and an item it knows by its id without the reasoning it gave it with.
+ */
+describe("reasoning and the items it goes with", () => {
+  const ROUTES: [string, BodyOptions][] = [
+    ["api key", {}],
+    ["subscription", { subscription: true }],
+    ["store false", { block: { store: false } }],
+    ["vLLM", { provider: "vllm" }],
+  ];
+  const second = { ...CALL_ITEM, id: "fc_2", call_id: "call_2" };
+  const replies: [string, (key: ReplayKey) => Part[]][] = [
+    ["text", (key) => [new TextPart("Hello.", record(TEXT_FIELDS, key))]],
+    ["a text in two parts", (key) => [new TextPart("A.", record(TEXT_FIELDS, key)), new TextPart("B.", record({ id: "msg_1" }, key))]],
+    ["a refusal", (key) => [new RefusalPart("No.", record({ id: "msg_1", phase: "final_answer" }, key))]],
+    ["one call", (key) => [call("call_1", { value: 3n }, CALL_ITEM, key)]],
+    ["parallel calls", (key) => [call("call_1", { value: 3n }, CALL_ITEM, key), call("call_2", { value: 3n }, second, key)]],
+    ["text and a call without a record", (key) => [call("call_1", { value: 3n }), new TextPart("Hello.", record(TEXT_FIELDS, key))]],
+    ["one part of each kind", (key) => mixed({}, key).parts.slice(1)],
+  ];
+  for (const [route, options] of ROUTES) {
+    const key = { ...KEY, provider: options.provider ?? KEY.provider };
+    test.each(replies)(`a reply of %s is sent the same without its reasoning as with it cleared (${route})`, (_kind, rest) => {
+      const parts = rest(key);
+      const sent = (...reasoning: Part[]) => encodeBody(bodyOf([user("Hi."), assistant(...reasoning, ...parts)], options));
+      const removed = sent();
+      expect(sent(new ReasoningPart("r"))).toBe(removed);
+      // Two of them, the second one cleared: neither can go.
+      expect(sent(new ReasoningPart("r", record({ item: REASONING_ITEM }, key)), new ReasoningPart("r"))).toBe(removed);
+      expect(removed).not.toContain('"id":');
+      expect(sent(new ReasoningPart("r", record({ item: REASONING_ITEM }, key)))).toContain('"id":"rs_1"');
+    });
+  }
+
+  test("without its reasoning a reply keeps its phase, its annotations and its call ids", () => {
+    expect(degraded([assistant(...mixed().parts.slice(1))])).toEqual([UNPAIRED, []]);
+  });
+
+  // Their published schemas ask for an id, or nobody has checked them.
+  test.each(["azure", "openrouter", "xai"])("%s gets a reply's ids with or without its reasoning, and none once it is cleared", (provider) => {
+    const parts = mixed({}, { ...KEY, provider }).parts;
+    expect(degraded([assistant(...parts)], { provider })).toEqual([OWN, []]);
+    expect(degraded([assistant(...parts.slice(1))], { provider })).toEqual([OWN.slice(1), []]);
+    expect(degraded([assistant(new ReasoningPart("r"), ...parts.slice(1))], { provider })).toEqual([NEUTRAL, []]);
+    expect(degraded([assistant(...parts.slice(1), parts[0]!)], { provider })).toEqual([OWN.slice(1), ["nothing_after"]]);
+  });
+
+  test("a reply built again from its parts, without the message's own record, is sent the same", () => {
+    const { parts } = mixed();
+    const given = new Message({ role: "assistant", parts, providerPayload: record({ response_id: "resp_1" }) });
+    const built = new Message({ role: "assistant", parts: [...parts] });
+    expect(degraded([given])).toEqual([OWN, []]);
+    expect(degraded([built])).toEqual([OWN, []]);
+  });
+
+  test("reasoning with nothing after it in its reply isn't sent, and is signalled", () => {
+    const sent = mixed().parts.slice(1);
+    // All a cut reply got to, before the next user message.
+    expect(degraded([assistant(reasoning()), user("Go on.")])).toEqual([
+      [{ type: "message", role: "user", content: "Go on." }],
+      ["nothing_after"],
+    ]);
+    expect(degraded([assistant(reasoning(), reasoning())])).toEqual([[], ["nothing_after"]]);
+    // With no reasoning before them either, the other items go without their ids.
+    expect(degraded([assistant(...sent, reasoning())])).toEqual([UNPAIRED, ["nothing_after"]]);
+    // Reasoning that has its items stays, with their ids.
+    expect(degraded([assistant(reasoning(), ...sent, reasoning())])).toEqual([OWN, ["nothing_after"]]);
+  });
+
+  test("each reply goes by its own reasoning", () => {
+    const bare = assistant(...mixed().parts.slice(1));
+    const later = assistant(text("Later.", { id: "msg_2" }));
+    expect(degraded([mixed(), later])).toEqual([[...OWN, assistantItem([outputText("Later.")])], []]);
+    expect(degraded([bare, assistant(reasoning()), mixed()])).toEqual([[...UNPAIRED, ...OWN], ["nothing_after"]]);
+  });
+
+  test("cleared reasoning with nothing after it isn't sent, without a signal", () => {
+    expect(degraded([assistant(new ReasoningPart("r"))])).toEqual([[], []]);
+  });
+
+  test("a message with a bad record signals only that", () => {
+    const bad = new TextPart("Hello.", record(TEXT_FIELDS, { ...KEY, model: "gpt-5" }));
+    expect(degraded([assistant(bad, reasoning())])).toEqual([[assistantItem([outputText("Hello.")])], ["other_model"]]);
+  });
+});
+
 describe("subscription assistant messages", () => {
   test("message ids are omitted, so parts never merge", () => {
     const message = assistant(
@@ -647,7 +745,7 @@ describe("subscription assistant messages", () => {
 
   test("status is dropped from replayed calls", () => {
     const items = replayed([assistant(call("call_1", { value: 3n }, CALL_ITEM))], { subscription: true });
-    expect(items).toEqual([withoutStatus(CALL_ITEM)]);
+    expect(items).toEqual([withoutId(withoutStatus(CALL_ITEM))]);
   });
 
   test("encrypted reasoning is replayed", () => {
@@ -662,12 +760,18 @@ describe("subscription assistant messages", () => {
     ]);
   });
 
+  /** `UNPAIRED` as the subscription gets it. */
+  const bare = [
+    assistantItem([outputText("Hello.", [{ type: "x" }])], undefined, "final_answer"),
+    assistantItem([refusal("No.")]),
+    withoutId(withoutStatus(CALL_ITEM)),
+  ];
   const { encrypted_content: _, ...plain } = REASONING_ITEM;
   const unencrypted = [plain, { ...plain, encrypted_content: "" }, { ...plain, encrypted_content: null }];
   for (const item of unencrypted) {
     const shown = JSON.stringify(item["encrypted_content"]);
-    test(`reasoning without encrypted content renders the message neutrally without a signal (${shown})`, () => {
-      expect(degraded([mixed({ reasoning: record({ item }) })], { subscription: true })).toEqual([NEUTRAL, []]);
+    test(`reasoning without encrypted content isn't sent, nor its items' ids, without a signal (${shown})`, () => {
+      expect(degraded([mixed({ reasoning: record({ item }) })], { subscription: true })).toEqual([bare, []]);
     });
   }
 
@@ -1203,9 +1307,9 @@ describe("stateless requests", () => {
   });
 
   const { encrypted_content: _, ...plain } = REASONING_ITEM;
-  test("reasoning without encrypted content renders the message neutrally without a signal", () => {
+  test("reasoning without encrypted content isn't sent, nor its items' ids, without a signal", () => {
     for (const item of [plain, { ...plain, encrypted_content: "" }, { ...plain, encrypted_content: null }]) {
-      expect(degraded([mixed({ reasoning: record({ item }) })], { block: { store: false } })).toEqual([NEUTRAL, []]);
+      expect(degraded([mixed({ reasoning: record({ item }) })], { block: { store: false } })).toEqual([UNPAIRED, []]);
     }
   });
 

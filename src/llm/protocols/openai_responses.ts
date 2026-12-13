@@ -132,6 +132,10 @@ export class OpenAIResponses implements SseProtocol {
   readonly #block: JsonObject | null;
   // Whether no state is kept between turns: on the subscription, or with a block's `store: false`.
   readonly #stateless: boolean;
+  // Whether the API takes an assistant message or a call without its id. OpenAI does, and vLLM makes up
+  // the missing one. OpenRouter's and Azure's published schemas ask for an id, and nobody has tried
+  // them, nor the other vendors, without it.
+  readonly #idsOptional: boolean;
   readonly #key: ReplayKey;
   readonly #onReplayDegraded: ((reason: ReplayDegradedReason) => void) | null;
 
@@ -142,6 +146,7 @@ export class OpenAIResponses implements SseProtocol {
     this.#block = options.block ? copyJson(options.block) : null;
     this.subscription = options.subscription ?? false;
     this.#stateless = this.subscription || this.#block?.["store"] === false;
+    this.#idsOptional = this.provider === "openai" || this.provider === "vllm";
     this.#key = { protocol: PROTOCOL, provider: this.provider, model: this.model, account: this.account };
     this.#onReplayDegraded = options.onReplayDegraded ?? null;
   }
@@ -477,10 +482,16 @@ export class OpenAIResponses implements SseProtocol {
    * Calls without a record go after the message's other items, and are skipped when their call
    * id was already sent.
    *
+   * The API pairs reasoning with the items after it in its reply, by the items' ids: it refuses
+   * reasoning with no item after it, and an item with an id whose reasoning isn't there. So such
+   * reasoning isn't sent, `onReplayDegraded` being called with `nothing_after`, and a message that
+   * sends no reasoning sends its items without their ids, where the API takes them so.
+   *
    * @param callIds The call ids of the function calls in `items`; updated as calls are appended.
    */
   #assistant(message: Message, items: JsonObject[], callIds: Set<string>): void {
     const records = this.#records(message);
+    const start = items.length;
     const fallbackCalls: ToolCallPart[] = [];
     for (const [index, part] of message.parts.entries()) {
       const record = records[index] ?? null;
@@ -506,17 +517,25 @@ export class OpenAIResponses implements SseProtocol {
       const args = call.arguments !== null ? encodeBody(call.arguments, "tool call arguments") : call.rawArguments!;
       items.push({ type: "function_call", name: call.name, arguments: args, call_id: call.id });
     }
+    const isReasoning = (item: JsonObject) => item["type"] === "reasoning";
+    const sent = items.splice(start);
+    const end = sent.findLastIndex((item) => !isReasoning(item)) + 1;
+    const own = sent.slice(0, end);
+    if (this.#idsOptional && !own.some(isReasoning)) for (const item of own) delete item["id"];
+    items.push(...own);
+    if (end < sent.length) this.#onReplayDegraded?.("nothing_after");
   }
 
   /**
    * Read an assistant message's replay records, calling `onReplayDegraded` when one can't be used.
    *
-   * The whole message falls back to its neutral fields because the API refuses a replayed call
-   * or message item whose paired reasoning item is missing; so does a message holding reasoning
-   * without a payload, or (when stateless) without encrypted content.
+   * The whole message then falls back to its neutral fields, as the API refuses a replayed item
+   * whose reasoning is missing. For the same reason no reasoning is replayed when some of it can't
+   * be: it has no payload, or (when stateless) no encrypted content. The message then renders
+   * neutrally too, unless its items can go without their ids.
    *
-   * @returns Each part's record fields, `null` for a part without a payload; all `null` when the
-   *   message renders neutrally.
+   * @returns Each part's record fields, `null` for a part without a payload, and for reasoning that
+   *   isn't replayed; all `null` when the message renders neutrally.
    * @throws {TypeError} If the message holds a media part or a tool result.
    */
   #records(message: Message): (JsonObject | null)[] {
@@ -545,20 +564,17 @@ export class OpenAIResponses implements SseProtocol {
         unpaired = true;
       }
     }
-    const neutral = message.parts.map(() => null);
-    if (reason !== null) {
-      this.#onReplayDegraded?.(reason);
-      return neutral;
-    }
-    // Reasoning without a payload can't be replayed, nor (without stored state) can unencrypted
-    // reasoning; that is no record mismatch, so nothing is signalled.
-    return unpaired ? neutral : records;
+    // Reasoning that can't be replayed is no record mismatch, so nothing is signalled for it.
+    if (reason !== null) this.#onReplayDegraded?.(reason);
+    if (reason === null && !unpaired) return records;
+    const neutral = reason !== null || !this.#idsOptional;
+    return message.parts.map((part, i) => (neutral || part instanceof ReasoningPart ? null : records[i]!));
   }
 
   /**
    * Add a text or refusal part to its message item, opening one when needed.
    *
-   * A part joins an earlier message item only when its id is sent and that item carries it.
+   * A part joins an earlier message item only when that item carries its id.
    *
    * @param record The part's record fields, or `null` to render it without an id or phase.
    */

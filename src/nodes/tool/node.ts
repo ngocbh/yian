@@ -145,16 +145,12 @@ function attemptsOf({ steps }: NodeCaps): { attempt: number; failures: number; c
 
 /**
  * Return the error of a call that `refused` keeps from running again, when an earlier attempt was
- * cut off: its text, like the one an AGENT's model reads in its place when `refused` has one, says
- * the outcome is unknown.
+ * cut off: its text says the outcome is unknown, as the caller of a flow tool may read it.
  */
 function cutOffError(refused: unknown): PermanentToolError {
-  const text = (why: string) =>
-    `the call was interrupted and its outcome is unknown; it can't run again: ${why}. Check its effect before retrying`;
-  const { message, model_text: model } = errorStep(refused);
-  const error: PermanentToolError & { [MODEL_TEXT]?: string } = new PermanentToolError(text(message), { cause: refused });
-  if (model !== undefined) error[MODEL_TEXT] = text(model);
-  return error;
+  const why = errorStep(refused).message;
+  const text = "the call was interrupted and its outcome is unknown; it can't run again";
+  return new PermanentToolError(`${text}: ${why}. Check its effect before retrying`, { cause: refused });
 }
 
 /**
@@ -550,8 +546,9 @@ export class ToolNode extends Node {
    *   unknown or an argument doesn't fit, before any attempt.
    * @throws ToolCheckError, before any attempt, for a tool that refuses to run unchecked
    *   (`FunctionTool.refuseUngated`).
-   * @throws ToolAttemptsFailed when the call fails for good after more than one attempt, counting
-   *   one a crash or a stop cut off. The tool's own error after its only attempt propagates unchanged.
+   * @throws ToolAttemptsFailed when the call fails for good after at least one retry, or when its
+   *   server doesn't start after a crash or a stop cut an attempt off. When no retry happened, the
+   *   tool's own error propagates unchanged.
    * @throws HostOutputError when the result isn't a yian value; never retried.
    * @throws The reason of `caps.signal` once it aborts during a wait; a tool's error after a stop
    *   propagates unchanged, unretried and unrecorded.
@@ -560,9 +557,9 @@ export class ToolNode extends Node {
    * @throws QuestionSpecError when an `ask`'s question list is invalid, before the handler runs.
    * @throws ToolCheckError when a pending call's arguments are over the run's event size limit.
    * @throws CompletedError when the host completed the held call with an error.
-   * @throws PermanentToolError when the call names a tool group the run stopped passing, or when a
-   *   check refuses a call an earlier attempt may have run; ToolAttemptsFailed ending with it when an
-   *   earlier attempt failed.
+   * @throws PermanentToolError when the call names a tool group the run stopped passing, or when its
+   *   server's tools no longer take a call an earlier attempt may have run; ToolAttemptsFailed
+   *   ending with it when an earlier attempt failed.
    * @throws ToolTimeoutError when an `ask` timed out and the declared output doesn't allow null.
    */
   override async forward(inputs: Record<string, unknown>, caps: NodeCaps): Promise<Output | Pending> {
@@ -860,8 +857,9 @@ export class ToolNode extends Node {
    * records the call and waits. The tool of `server`, an MCP server the run opens on first use,
    * opens it in each attempt until it starts, so `retries:` covers its start, even when an agent's
    * start in the segment found it failed; its arguments are checked once it has. Its errors name
-   * the server by its key, never its label. When a check refuses a call an earlier attempt may have
-   * run, the error says so (`cutOffError`); when the call fails again, it lists that attempt.
+   * the server by its key, never its label. When that check refuses a call an earlier attempt may
+   * have run, the error says so (`cutOffError`); when the server doesn't start again, it lists that
+   * attempt. A tool that fails again gives the error it would have without the cut.
    */
   private async callTool(
     inputs: Record<string, unknown>,
@@ -890,16 +888,7 @@ export class ToolNode extends Node {
       }
       return { set, call: await set.validate(this.toolRef, inputs, { signal }) };
     };
-    let ready: Awaited<ReturnType<typeof checked>> | null = null;
-    if (server === null) {
-      try {
-        ready = await checked(tools);
-      } catch (thrown) {
-        if (!cutOff || signal?.aborted || thrown instanceof CapabilityFault) throw thrown;
-        const error = cutOffError(thrown);
-        throw failures === 0 ? error : attemptsFailed(this.toolId, history, attempt, error);
-      }
-    }
+    let ready = server === null ? await checked(tools) : null;
     const last = history.at(-1);
     // The previous start recorded a failure and stopped before the retry finished: wait again.
     if (last?.event === "failed") await scheduler.sleep(Number(last.retry_in) * 1000, signal);
@@ -922,15 +911,15 @@ export class ToolNode extends Node {
         // The server's errors name it by its label; the steps, the failure and the text a flow
         // tool's caller reads name it by its key.
         const named = server === null ? thrown : tools.servers!.keyed(server, thrown);
-        const refusedAfterCut = checking && cutOff;
-        const error = refusedAfterCut ? cutOffError(named) : named;
+        const error = checking && cutOff ? cutOffError(named) : named;
         // A failed check of the call is never retried, as one yian runs on its arguments.
         const retryable = !checking && !isPermanentToolError(error) && !isToolCheckError(error);
         if (retryable) failures += 1;
         if (!retryable || failures > this.retries) {
-          // `cutOffError`'s text says itself that an attempt was cut off.
-          const alone = !history.some((step) => step.event === "failed") && (!cutOff || refusedAfterCut);
-          throw alone ? error : attemptsFailed(this.toolId, history, attempt, error);
+          // A server that started for the cut attempt may not start now, so its failure says that one may
+          // have run. The tool's own failure is the one the run would end with had nothing cut it.
+          const listed = history.some((step) => step.event === "failed") || (cutOff && ready === null && !checking);
+          throw listed ? attemptsFailed(this.toolId, history, attempt, error) : error;
         }
         const delay = backoff(failures, error, random);
         record({ kind: STEP_KIND, event: "failed", attempt: BigInt(attempt), error: errorStep(error), retry_in: delay });

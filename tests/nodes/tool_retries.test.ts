@@ -17,8 +17,6 @@ import { type Scheduler, virtualScheduler } from "../../src/platform.ts";
 import { NodeStepRecord } from "../../src/runtime/log.ts";
 import type { ToolContext } from "../../src/tools/context.ts";
 import {
-  MODEL_TEXT,
-  ownModelText,
   PermanentToolError,
   TOOL_ERROR,
   ToolCheckError,
@@ -338,79 +336,35 @@ async function failedStart(flaky: FunctionTool, retries: number, starts: number,
   return (await rejected(node.run({}, { tools: new ToolSet({ flaky }), scheduler, random: () => 1, steps }))) as Error;
 }
 
-test("a start after one that was cut off lists it as unfinished when its call fails, whatever retries: is", async () => {
-  const cut = "attempt 1: unfinished; attempt 2";
-  for (const thrown of [new TimeoutError("b"), new PermanentToolError("b"), new ToolCheckError("b")]) {
-    const error = await failedStart(new FlakyTool([thrown]).tool, 0, 2);
-    expect(error).toBeInstanceOf(ToolAttemptsFailed);
-    expect([error.message, error.cause]).toEqual([`tool 'flaky' failed after 2 attempts: ${cut}: ${thrown.name}: b`, thrown]);
+test("a start after one that was cut off fails as it would have without the cut", async () => {
+  for (const retries of [0, 3]) {
+    for (const thrown of [new PermanentToolError("b"), new ToolCheckError("b")]) {
+      expect(await failedStart(new FlakyTool([thrown]).tool, retries, 2)).toBe(thrown);
+    }
   }
-  const permanent = await failedStart(new FlakyTool([new PermanentToolError("b")]).tool, 3, 2);
-  expect(permanent.message).toBe(`tool 'flaky' failed after 2 attempts: ${cut}: PermanentToolError: b`);
+  const timeout = new TimeoutError("b");
+  expect(await failedStart(new FlakyTool([timeout]).tool, 0, 2)).toBe(timeout);
+  // Once an attempt failed, the list shows the one a cut left unfinished too.
+  const listed = await failedStart(new FlakyTool([timeout]).tool, 1, 2, FAILED_ONCE);
+  expect([listed.name, listed.message, listed.cause]).toEqual([
+    "ToolAttemptsFailed",
+    "tool 'flaky' failed after 3 attempts: attempt 1: TimeoutError: a; attempt 2: unfinished; attempt 3: TimeoutError: b",
+    timeout,
+  ]);
 });
 
-test("a cut-off call whose arguments the tool's validator then refuses fails with its outcome unknown", async () => {
-  let calls = 0;
-  const refusing = (refusal: () => { issues: { message: string }[] }) =>
-    new FunctionTool({
-      name: "flaky",
-      description: "Take nothing any more.",
-      parametersJsonSchema: { type: "object", properties: {} },
-      parametersValidator: { "~standard": { version: 1, vendor: "test", validate: refusal } },
-      execute: () => ++calls,
-    });
-  const closed = refusing(() => ({ issues: [{ message: "the window is closed" }] }));
-  const why = "tool 'flaky' arguments failed its validator: the window is closed";
-  const cutShort = (reason: string) =>
-    `the call was interrupted and its outcome is unknown; it can't run again: ${reason}. Check its effect before retrying`;
-  for (const retries of [0, 2]) {
-    expect((await failedStart(closed, retries, 1)).message).toBe(why);
-    const cut = await failedStart(closed, retries, 2);
-    expect([cut.name, cut.message, (cut.cause as Error).message]).toEqual(["PermanentToolError", cutShort(why), why]);
-    // Cut in its second attempt, after one that failed; then in none, as it waited to retry.
-    expect((await failedStart(closed, retries, 2, FAILED_ONCE)).message).toBe(
-      `tool 'flaky' failed after 3 attempts: attempt 1: TimeoutError: a; attempt 2: unfinished; attempt 3: PermanentToolError: ${cutShort(why)}`,
-    );
-    expect((await failedStart(closed, retries, 2, FAILED_ONCE.slice(0, 1))).message).toBe(why);
-  }
-  // What a model may read of the refusal, in place of its message, is what it reads of the failure.
-  const secret = refusing(() => {
-    throw Object.assign(new Error("SECRET"), { [MODEL_TEXT]: "the check failed" });
+test("a cut-off call whose arguments the tool's validator refuses fails as it would have without the cut", async () => {
+  const refusing = new FunctionTool({
+    name: "flaky",
+    description: "Take nothing any more.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    parametersValidator: { "~standard": { version: 1, vendor: "test", validate: () => ({ issues: [{ message: "the window is closed" }] }) } },
+    execute: () => "never called",
   });
-  const hidden = await failedStart(secret, 0, 2);
-  expect([hidden.message, ownModelText(hidden)]).toEqual([cutShort("SECRET"), cutShort("the check failed")]);
-  const listed = await failedStart(secret, 0, 2, FAILED_ONCE);
-  expect(listed.message).toContain("SECRET");
-  expect(ownModelText(listed)).toEndWith(`attempt 3: PermanentToolError: ${cutShort("the check failed")}`);
-  expect(calls).toBe(0);
-});
-
-test("a stop or a host fault while a cut-off call's arguments are checked is itself, not a refusal", async () => {
-  const stop = new AbortController();
-  const reason = new Error("stopped");
-  const fault = new CapabilityFault(new Error("fault"));
-  const checks: [unknown, AbortSignal | undefined, (value: unknown) => { value: unknown }][] = [
-    [reason, stop.signal, (value) => (stop.abort(reason), { value })],
-    [
-      fault,
-      undefined,
-      () => {
-        throw fault;
-      },
-    ],
-  ];
-  for (const [thrown, signal, validate] of checks) {
-    const flaky = new FunctionTool({
-      name: "flaky",
-      description: "End the run as its arguments are checked.",
-      parametersJsonSchema: { type: "object", properties: {} },
-      parametersValidator: { "~standard": { version: 1, vendor: "test", validate } },
-      execute: () => "never called",
-    });
-    const node = new ToolNode("call", { toolId: "flaky", retries: 0 });
-    const steps = new NodeSteps(2, [], () => 0);
-    expect(await rejected(node.run({}, { tools: new ToolSet({ flaky }), signal, steps }))).toBe(thrown);
-  }
+  const errors = await Promise.all([1, 2].map((starts) => failedStart(refusing, 2, starts)));
+  expect(errors.map(({ name, message }) => [name, message])).toEqual(
+    Array(2).fill([errors[0]!.name, "tool 'flaky' arguments failed its validator: the window is closed"]),
+  );
 });
 
 test("a permanent error on the first attempt fails unchanged", async () => {

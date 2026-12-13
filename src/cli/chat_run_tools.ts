@@ -28,6 +28,7 @@ import {
   type ChildFlowTarget,
   type ChildStatus,
   cutStatusText,
+  notStarted,
   shownStatus,
 } from "../child_flows.ts";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
@@ -43,7 +44,7 @@ import { isSystemError } from "../platform.ts";
 import { type ConsoleHook, skillGrants, staticNodes } from "../run.ts";
 import type { Skill } from "../skills/catalog.ts";
 import type { ToolContext } from "../tools/context.ts";
-import { ReportedToolError } from "../tools/errors.ts";
+import { modelText, ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
 import { grantName, grantText, visibleToolName } from "../tools/grants.ts";
 import { type ToolEntry, toolGroups } from "../tools/registry.ts";
@@ -394,7 +395,7 @@ function chatStart(
       try {
         memories = runs.defaultMemories(flow, project);
       } catch (error) {
-        if (error instanceof Error) return error.message;
+        if (error instanceof Error) return modelText(error);
         throw error;
       }
       const can = capabilities(flow, files.map((each) => slashed(relative(root, each))), runs.servers);
@@ -510,8 +511,7 @@ export function chatRunTools(
         const flow = await load();
         ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, tools, skills: options.skills }));
       } catch (error) {
-        if (error instanceof Error) return `not started: ${error.message}`;
-        throw error;
+        return notStarted(error, name);
       }
       // A failure here leaves the child's runs to the chat's end, which cancels them too. A run with
       // no group of its own starts none.
@@ -597,8 +597,7 @@ export function chatRunTools(
           const tools = { file_issue: options.fileIssue };
           ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, tools }));
         } catch (error) {
-          if (error instanceof Error) return `not started: ${error.message}`;
-          throw error;
+          return notStarted(error, "report_issue");
         }
         return show(id);
       },

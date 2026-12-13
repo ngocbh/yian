@@ -39,7 +39,7 @@ import { ConnectionStore } from "../../src/llm_clients/index.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
-import { lockFile, realScheduler } from "../../src/platform.ts";
+import { lockFile, realScheduler, withWarnings } from "../../src/platform.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { ToolContext } from "../../src/tools/context.ts";
 import { toolText } from "../../src/nodes/agent/results.ts";
@@ -941,17 +941,18 @@ output: \${hi.output}
 
   /**
    * The run tools with the authoring tools, over runs whose agents `replies` answer and whose
-   * approvals `answer` answers; `requests` holds each approval asked.
+   * approvals `answer` answers; `requests` holds each approval asked. With `logins`, the runs use
+   * the saved logins that environment names instead.
    */
-  function authoringTools(replies: Response[], answer: string | null = "Approve") {
+  function authoringTools(replies: Response[], answer: string | null = "Approve", logins: Env | null = null) {
     const model = new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" });
     runs = new ChatRuns({
       root,
       logDir: join(tmp, "runs"),
       home: join(tmp, "home"),
-      env,
+      env: logins ?? env,
       llmConfig: { provider: "xai", model: "grok-4.3" },
-      models: serving(model, env),
+      ...(logins === null ? { models: serving(model, env) } : { connections: new ConnectionStore(null, { env: logins }) }),
       scheduler: heldScheduler().scheduler,
       skillsFor: () => null,
     });
@@ -1516,6 +1517,29 @@ output: \${said.output}
         status = seenAs("flows_wait", await call("flows_wait", { run: "r2", seconds: 60 }));
       }
       expect(status).toMatchObject({ status: "succeeded", output: "hi ada" });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a start that can't read the saved logins tells the model only that, whichever tool made it; the host is warned of the rest",
+    async () => {
+      writeFileSync(join(root, "greet.yaml"), GREET.replace("kind: code", "kind: agent\n    prompt: hi").replace(/ {4}code: \|\n.*\n/, ""));
+      const auth = join(tmp, "home", ".yian", "auth.json");
+      mkdirSync(dirname(auth), { recursive: true, mode: 0o700 });
+      writeFileSync(auth, "{", { mode: 0o600 });
+      const { invoke } = authoringTools([], "Approve", (name) => (name === "YIAN_AUTH_FILE" ? auth : NO_ENV(name)));
+      const warned: string[] = [];
+      const starts: [string, Record<string, unknown>, string][] = [
+        ["flows_start", { flow: "greet.yaml", inputs: { who: "a" } }, "flow greet.yaml"],
+        ["review_flow", { path: "greet.yaml" }, "review_flow"],
+        ["author_flow", { goal: "greet", path: "greet.yaml" }, "author_flow"],
+      ];
+      for (const [tool, args, what] of starts) {
+        const said = await withWarnings((text) => void warned.push(text), () => invoke(tool, args));
+        expect<unknown>(said).toBe("not started: The host's saved connections can't be read; only the host can fix that");
+        expect(warned.splice(0)).toEqual([expect.stringMatching(new RegExp(`^${what} not started: .*~/\\.yian/auth\\.json`))]);
+      }
     },
     TIMEOUT,
   );

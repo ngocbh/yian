@@ -28,6 +28,7 @@ import type { Parameter } from "../nodes/contracts.ts";
 import { homeDir, isSystemError, leavesRoot, runtime } from "../platform.ts";
 import type { MemoryDrift } from "../run.ts";
 import { iterRunRecords, type PoolCommitRecord } from "../runtime/log.ts";
+import { MODEL_TEXT, ownModelText } from "../tools/errors.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import { isMemoryType, isRecord, type MemoryRef, TypedValue } from "../typesys/values.ts";
@@ -224,8 +225,8 @@ export function createdLine(created: CreatedMemory, location: boolean): string {
  * its message, for a host whose messages reach a model or a run log, which never hold a location: a
  * root becomes `the memory's folder` (`the memory's store` for a `.db`), and `~/.yian/memory`,
  * `~/.yian` and the home are written from `~`, each by its real path too, since `~/.yian/memory`
- * may point out of the home. A home of `/` stays, or every path would. The class, name and a system
- * error's code are kept.
+ * may point out of the home. A home of `/` stays, or every path would. The class, name, a system
+ * error's code and the text a model reads in its place (`MODEL_TEXT`) are kept.
  */
 export function withoutLocations(error: unknown, home: string, roots: Iterable<string>): unknown {
   if (!(error instanceof Error)) return error;
@@ -246,13 +247,15 @@ export function withoutLocations(error: unknown, home: string, roots: Iterable<s
   const message = replacePaths(error.message, names);
   if (message === error.message) return error;
   const Class = error instanceof RangeError ? RangeError : error instanceof TypeError ? TypeError : Error;
-  const copy: Error & { code?: unknown; syscall?: unknown; errno?: unknown } = new Class(message);
+  const copy: Error & { code?: unknown; syscall?: unknown; errno?: unknown; [MODEL_TEXT]?: string } = new Class(message);
   copy.name = error.name;
   // Not `path`, `dest` or `cause`, which hold the location too.
   const { code, syscall, errno } = error as NodeJS.ErrnoException;
   if (code !== undefined) copy.code = code;
   if (syscall !== undefined) copy.syscall = syscall;
   if (errno !== undefined) copy.errno = errno;
+  const model = ownModelText(error);
+  if (model !== null) copy[MODEL_TEXT] = model;
   return copy;
 }
 

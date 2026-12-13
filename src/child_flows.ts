@@ -73,7 +73,7 @@ import {
   type SigningRefusal,
 } from "./flow_inputs.ts";
 import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
-import { type ConnectionStore, isStorageError } from "./llm_clients/auth/store.ts";
+import type { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
 import { givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
@@ -130,7 +130,7 @@ import { seqList, wakeAt } from "./runtime/waits.ts";
 import type { Skill } from "./skills/catalog.ts";
 import { DEFAULT_PEOPLE } from "./tools/background.ts";
 import { pending, TAKE, type ToolContext } from "./tools/context.ts";
-import { modelText, ReportedToolError } from "./tools/errors.ts";
+import { modelText, ownModelText, ReportedToolError } from "./tools/errors.ts";
 import { checkGateText } from "./tools/gate.ts";
 import {
   type FunctionTool,
@@ -222,9 +222,10 @@ export interface ChildStatus {
   /** The flow's output, once it succeeded. */
   readonly output?: unknown;
   /**
-   * Why it failed, once the run failed. A child whose driver a host fault stopped (the log
-   * unreadable, another writer holding it) is `failed` with only a `note`: such a fault has no
-   * failure code, the codes being the run's closed list.
+   * Why it failed, once the run failed, as a model may read it (`Failure.modelText`): the log holds
+   * what only the host may, such as what an MCP server wrote. A child whose driver a host fault
+   * stopped (the log unreadable, another writer holding it) is `failed` with only a `note`: such a
+   * fault has no failure code, the codes being the run's closed list.
    */
   readonly failure?: { readonly code: string; readonly message: string; readonly node: string | null };
   /** What a waiting child waits on (`WaitInfo`s). */
@@ -844,11 +845,16 @@ interface Owned {
 const LANDED: ReadonlySet<DeliveryRefusal> = new Set(["ended", "unknown_call", "call_settled"]);
 
 /**
- * Return what an owner's model may read of `error`, why a child didn't start or move: its message, but not
- * an auth store's (`isStorageError`), which may name the store's file.
+ * @internal What an owner's model reads of `error`, why `what` didn't start: its own text for a model
+ * (`MODEL_TEXT`) when it has one, such as an auth store's, whose message, which only the host may
+ * read, is then warned.
+ *
+ * @throws `error` when it is no `Error`.
  */
-function readableText(error: unknown): string {
-  return isStorageError(error) ? modelText(error) : ((error as Error | null)?.message ?? String(error));
+export function notStarted(error: unknown, what: string): string {
+  if (!(error instanceof Error)) throw error;
+  if (ownModelText(error) !== null) warn(`${what} not started: ${error.message}`);
+  return `not started: ${modelText(error)}`;
 }
 
 /** What `live` lists a child of `flow` by: the `name` its start gave, else the flow's. */
@@ -2061,12 +2067,12 @@ export class ChildFlows {
       started.reject(error);
       // A halted driver leaves the run as it is, and a child that never started has no status.
       if (child.halt.signal.aborted || !child.started) return;
-      // Its note leaves out where the store is, which only the host may read.
-      if (isStorageError(error)) warn(`run ${child.id} stopped: ${error.message}`);
+      // Its note leaves out what only the host may read, such as where the auth store is.
+      if (ownModelText(error) !== null) warn(`run ${child.id} stopped: ${(error as Error).message}`);
       this.#publish(child, {
         run: child.id,
         status: "failed",
-        note: `couldn't move the run: ${readableText(error)}`,
+        note: `couldn't move the run: ${modelText(error)}`,
         log: child.log,
       });
       this.#settled(child);
@@ -2120,7 +2126,8 @@ export class ChildFlows {
     if (result.status === "succeeded") return { ...base, status: "succeeded", output: result.output };
     if (result.status === "failed") {
       const failure = result.failure!;
-      return { ...base, status: "failed", failure: { code: failure.code, message: failure.message, node: failure.nodeId } };
+      const message = failure.modelText ?? failure.message;
+      return { ...base, status: "failed", failure: { code: failure.code, message, node: failure.nodeId } };
     }
     if (result.status === "cancelled") return { ...base, status: "cancelled" };
     // A pass over the whole log, once per settled pass: the asks are what the log says is open.
@@ -3425,10 +3432,7 @@ export function childFlows<T extends ChildFlowTarget>(
         try {
           ({ id } = await owner.start(flow, inputs, { signal: ctx.signal, name, project }));
         } catch (error) {
-          if (!(error instanceof Error)) throw error;
-          // As for a run that stopped: only the host may read where the store is.
-          if (isStorageError(error)) warn(`flow ${listedName(flow, name)} not started: ${error.message}`);
-          return `not started: ${readableText(error)}`;
+          return notStarted(error, `flow ${listedName(flow, name)}`);
         }
         return show(owner.status(id), ctx);
       },

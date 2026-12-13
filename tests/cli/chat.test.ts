@@ -27,6 +27,7 @@ import { type ChatModel, EventStream, TextDelta } from "../../src/llm/events.ts"
 import { MediaPart, type Message, type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
@@ -1508,6 +1509,94 @@ test(
     );
     expect(shown(again.requests[0]!)).toContain("remember 7");
     expect(builtWith(resumed.access)).toEqual(["xai/grok-4"]);
+  },
+  TIMEOUT,
+);
+
+/** Save the xai connection `own`, its provider's default, then `work`, each with a model named after it. */
+async function saveOwnAndWork(): Promise<void> {
+  const store = new ConnectionStore(null, { env });
+  for (const name of ["own", "work"]) {
+    await store.add(name, { provider: "xai", credentials: new ApiKeyCredentials(`key-of-${name}`), model: `grok-${name}` });
+  }
+}
+
+/** The connection and model of each agent a chat built a model for. */
+const builtOn = (access: ReturnType<typeof serving>) =>
+  access.configs.map((config) => [(config["_connection"] as { name: string }).name, config["model"]]);
+
+test(
+  "--connection is the assistant's and its runs', also once /model picks another model of its provider",
+  async () => {
+    await saveOwnAndWork();
+    writeFileSync(join(root, "ask.yaml"), "id: ask\nname: ask\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n");
+    const { io, stdin, stdout, screen } = chatIo({ tty: true });
+    const started = (id: string) => callReply(["flows_start", { flow: "ask.yaml", inputs: {} }, id]);
+    const script = [
+      ...[started("c1"), callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"]), textReply("one done")],
+      ...[started("c3"), callReply(["flows_wait", { run: "r2", seconds: 30 }, "c4"]), textReply("two done")],
+    ];
+    let next = 0;
+    // A run's own agent is asked with no tools.
+    const model = new AnsweringModel((request) => (request.tools.length === 0 ? textReply("child") : (script[next++] ?? textReply("noted"))));
+    const cards = () => screen().split("Run ask.yaml").length - 1;
+    const chatting = homeChat(io, model, { connection: "work" });
+    await until(() => screen().includes("You:"));
+    stdin.write(`go${ENTER}`);
+    await until(() => cards() === 1);
+    stdin.write(ENTER);
+    await until(() => stdout().includes("one done"));
+    stdin.write(`/model${ENTER}2${ENTER}go${ENTER}`);
+    await until(() => cards() === 2);
+    stdin.write(ENTER);
+    await until(() => stdout().includes("two done"));
+    stdin.write(`/exit${ENTER}`);
+    const { code, access } = await chatting;
+    expect(code).toBe(0);
+    expect(builtOn(access)).toEqual([["work", "grok-work"], ["work", "grok-work"], ["work", "grok-4"], ["work", "grok-4"]]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "--connection wins over the model an earlier chat chose, which is of another login",
+  async () => {
+    await saveOwnAndWork();
+    const first = chatIo();
+    first.stdin.write("/model\n2\nremember 7\n/exit\n");
+    const before = await homeChat(first.io, new AnsweringModel(() => textReply("noted")));
+    expect(builtOn(before.access)).toEqual([["own", "grok-4"]]);
+
+    const next = chatIo();
+    next.stdin.write("what did I say?\n/exit\n");
+    const again = await homeChat(next.io, new AnsweringModel(() => textReply("7")), { continue: true, connection: "work" });
+    expect(next.stderr()).toStartWith("yian chat · xai/grok-work\n(going on from an earlier chat: 2 messages)\n");
+    expect(builtOn(again.access)).toEqual([["work", "grok-work"]]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "a --connection that is missing, or is another provider's than --provider, is refused before the chat's first call",
+  async () => {
+    await saveOwnAndWork();
+    for (const [options, says] of [
+      [{ connection: "ghost" }, "chat failed: there is no connection 'ghost' to use; add it with `yian connection add ghost`"],
+      [{ connection: "work", provider: "openai" }, "connection 'work' is a connection of provider xai, not openai"],
+    ] as const) {
+      const { io, stdin, stderr } = chatIo();
+      stdin.write("hi\n/exit\n");
+      const model = new AnsweringModel(() => textReply("noted"));
+      const { code, access } = await homeChat(io, model, options);
+      expect([code, model.requests, access.configs]).toEqual([1, [], []]);
+      expect(stderr()).toContain(says);
+    }
+    const pasted = "sk-proj-0123456789abcdef0123456789abcdef";
+    const refused = (await homeChat(chatIo().io, new AnsweringModel(() => textReply("")), { connection: pasted }).catch(
+      (error: unknown) => error,
+    )) as Error;
+    expect(refused).toBeInstanceOf(UsageError);
+    expect(refused.message).not.toContain(pasted);
   },
   TIMEOUT,
 );

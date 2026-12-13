@@ -59,6 +59,7 @@ yian run --resume ~/.yian/runs/4f1c/log.jsonl
 | `-q`, `--quiet` | | Print no banner, no per-node progress, and no line for an [MCP server that doesn't start](#skills-and-mcp-servers) |
 | `-v`, `--verbose` | | Also print each node's output as it finishes |
 | `-w`, `--num-workers` | int | How many nodes may run at once. Default 8 for a fresh run; `0` runs nodes one at a time |
+| `--connection` | name | [Connection](/models/#connections) for agents that set no connection or provider: a saved one's name, or `env:` and a key variable's, such as `env:OPENAI_API_KEY` |
 | `--provider` | name | Provider for agents that set none |
 | `--model` | name | Model for agents that set none |
 | `--mcp-config` | file | Read MCP servers from this file too. Repeat it for more |
@@ -67,8 +68,10 @@ yian run --resume ~/.yian/runs/4f1c/log.jsonl
 | `--engine-trace` | | On a failure, also print the engine's stack trace |
 | `--json` | | Print one JSON document on stdout (see [Machine-readable output](#machine-readable-output)) |
 
-`--provider` and `--model` fill a gap: an agent's own `llm_config` and the flow's win over them.
-See [Models and providers](/models/) for the whole order.
+`--connection`, `--provider` and `--model` fill a gap: an agent's own `llm_config` and the flow's win
+over them. `--connection` brings its provider with it, so an agent set to another provider keeps its own;
+a `--provider` that disagrees stops the run before it starts. See [Models and providers](/models/) for the
+whole order.
 
 ### Inputs
 
@@ -145,8 +148,8 @@ yian creates `~/.yian` and the run folders with mode `0700` and the log with mod
 
 `--resume PATH` continues the run recorded in that log. It runs the flow files the run started
 with, not the files on disk now, so an edited flow needs a new run. It takes no `FLOW`, `--input`,
-`--inputs`, `--fill`, `--fill-file`, `--provider`, `--model`, `--embedding` or `--log`: the log
-holds all of those. It does take `-w`, `--mcp-config` and `--memory`, and a `--fill-id` that
+`--inputs`, `--fill`, `--fill-file`, `--connection`, `--provider`, `--model`, `--embedding` or `--log`:
+the log holds all of those. It does take `-w`, `--mcp-config` and `--memory`, and a `--fill-id` that
 matches the run's flow id.
 
 - A finished run prints its recorded result again and runs nothing.
@@ -325,15 +328,17 @@ yian chat hello.yaml
 |---|---|---|
 | `FLOW` | path | A flow `.yaml` you want help with |
 | `--log` | path | Where to write the chat's run log. The path must not exist, and its folder must |
+| `--connection` | name | [Connection](/models/#connections) for the assistant and its flows, when they set no connection or provider |
 | `--provider` | name | Provider for the assistant and its flows, when they set none |
 | `--model` | name | Model for the assistant and its flows, when they set none |
 | `--resume` | | Picks an earlier chat in this folder and goes on from it |
 | `--continue` | | Goes on from the latest chat in this folder |
 | `--engine-trace` | | On a failure, also print the engine's stack trace |
 
-It needs a model: set one with `yian connection add`, or pass `--provider` and `--model`. A chat going on from
-an earlier one keeps the model that chat chose with `/model`, unless you pass `--provider` or
-`--model`. It also keeps that chat's images: yian copies them into the new chat's run folder, and
+It needs a model: set one with `yian connection add`, or pass `--connection`, or `--provider` and `--model`.
+A chat going on from an earlier one keeps the model that chat chose with `/model`, unless you pass one of
+those flags. With `--connection`, another model of its provider that you pick with `/model` stays on that
+connection. A resumed chat also keeps that chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
 outside `~/.yian/runs` can't be resumed. After its first
 reply, a new chat names itself in a few words with one more call to the reply's model, its input

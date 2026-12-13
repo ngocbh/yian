@@ -302,8 +302,8 @@ any unfinished gated run.
 ### What comes from the log, and what you give again
 
 A resume takes the run's inputs, run id, model settings and worker count from the log. With
-`--resume`, a flow file, `--input`, `--inputs`, `--provider`, `--model`, `--embedding` and `--log`
-are refused. `--num-workers` is allowed and changes the worker count from then on.
+`--resume`, a flow file, `--input`, `--inputs`, `--connection`, `--provider`, `--model`, `--embedding` and
+`--log` are refused. `--num-workers` is allowed and changes the worker count from then on.
 
 You give these again, since the log doesn't hold them:
 

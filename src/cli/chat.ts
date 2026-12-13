@@ -22,7 +22,7 @@ import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
 import { AuthError, ConnectionStore } from "../llm_clients/auth/index.ts";
 import { absentConnection, connectionView, defaultsView, resolveRequested } from "../llm_clients/connection.ts";
-import { SUPPORTED_LLM_PROVIDERS } from "../llm_clients/config.ts";
+import { mergeLlmConfig, SUPPORTED_LLM_PROVIDERS } from "../llm_clients/config.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import {
   homeDir,
@@ -111,6 +111,7 @@ const PERSON = CHAT_PERSON;
 /** The options `chat` reads; an absent option is `undefined`, an absent flag `false`. */
 export interface ChatOptions {
   log?: string | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
@@ -182,10 +183,10 @@ export async function loadChatFlow(env: Env, root: string): Promise<ComposedFlow
 }
 
 /**
- * The provider and model the chat's agents use under `layer` (`--provider`, `--model`), and the
- * defaults of `env` and `store`, or `null` when nothing gives them.
+ * The provider and model the chat's agents use under `layer` (`cliLayer`), and the defaults of `env` and
+ * `store`, or `null` when nothing gives them.
  *
- * @throws {RangeError} When a default is bad, or the default connection is missing.
+ * @throws {RangeError} When a default is bad, or the connection of `layer` or the default one is missing.
  * @throws {AuthError} When the saved logins can't be read.
  */
 function defaultModel(
@@ -199,7 +200,7 @@ function defaultModel(
   const model = requested === null ? (layer["model"] ?? view.defaultModel) : requested.model;
   if (provider !== null && model !== null) return { provider, model };
   if (requested === null || requested.connection !== null) return null;
-  throw new YianRangeError(absentConnection(view, requested.name, { provider, isDefault: true }));
+  throw new YianRangeError(absentConnection(view, requested.name, { provider, isDefault: layer["connection"] === undefined }));
 }
 
 /**
@@ -515,6 +516,8 @@ interface ModelPickerOptions {
     choices: readonly PickChoice[],
     initial?: number,
   ) => Promise<number | null>;
+  /** The flags' layer (`cliLayer`), whose connection a chosen model of its provider keeps. */
+  readonly layer: Readonly<Record<string, string>>;
   /** The chat's child runs, which start with the model chosen. */
   readonly runs: ChildFlows;
   /** The chat's view, whose banner and spinner name the model; `null` off a terminal. */
@@ -578,7 +581,8 @@ class ModelPicker {
     // Taken once the run has the choice: a refused send changes nothing.
     const sent = () => {
       this.current = chosen;
-      this.options.runs.setLlmConfig({ ...chosen });
+      // As the flow's agents merge it over the layer, so a run the chat starts is on the same connection.
+      this.options.runs.setLlmConfig(mergeLlmConfig({ ...chosen }, this.options.layer) as Record<string, string>);
       const name = `${chosen.provider}/${chosen.model}`;
       this.options.view?.model(name);
       void this.options.note(`(model: ${sanitize(name)}, from the next reply)\n`).catch(() => {});
@@ -742,7 +746,7 @@ async function chatServers(env: Env, io: CliIo, checkSdk: () => Promise<void>): 
  * (`chatSessions`) the same way and ends this one (as `/exit` does) to go on from the one picked
  * in a new chat: its transcript and model are the new run's inputs (`sessionSeed`), the media
  * files its messages hold are copied into the new run (`seedMedia`), and its children left waiting
- * are listed, not restarted; the model it chose carries over unless `--provider` or `--model` is
+ * are listed, not restarted; the model it chose carries over unless `--connection`, `--provider` or `--model` is
  * given, and a chat that chose none goes on with the defaults; the compactions follow the model as
  * the replies do. `options.continue` starts from the folder's
  * latest chat, and `options.resume` from one picked at the start; with none, they print
@@ -797,9 +801,11 @@ export async function chat(
   }
   // One store for the chat's choice of model, its run and its child runs.
   const connections = new ConnectionStore(null, { env });
+  let layer: Record<string, string>;
   let defaults: ModelChoice | null;
   try {
-    defaults = defaultModel(cliLayer(options), env, connections);
+    layer = cliLayer(options, env, connections);
+    defaults = defaultModel(layer, env, connections);
   } catch (error) {
     if (!(error instanceof RangeError || error instanceof AuthError)) throw error;
     await printStyled(io, `chat failed: ${error.message}`, "red");
@@ -831,9 +837,9 @@ export async function chat(
       if (seed === null) return 1;
     } else picking = sessions;
   }
-  // `--provider` and `--model` win over the model an earlier chat chose.
+  // `--connection`, `--provider` and `--model` win over the model an earlier chat chose.
   const seededModel = (from: SessionSeed | null): ModelChoice | null =>
-    options.provider || options.model ? null : (from?.model ?? null);
+    Object.keys(layer).length > 0 ? null : (from?.model ?? null);
   // On a terminal, everything the chat prints from here on goes through its view, which holds
   // nothing to release until a turn starts.
   const ticker = deps.ticker ?? realScheduler;
@@ -852,7 +858,7 @@ export async function chat(
     if (view !== null) {
       const home = env("HOME");
       const cwd = homePath(reachedAs(root, env("PWD")), home, realHome(home));
-      const login = loginOf(model === defaults ? cliLayer(options) : model, env, connections);
+      const login = loginOf(model === defaults ? layer : model, env, connections);
       const info = { model: name, login, cwd, focus };
       const box = chatBanner(info, out.stderrStream, env);
       await out.stderr.write(`${box}${view.note(sanitize(hint))}`);
@@ -906,7 +912,7 @@ export async function chat(
       logDir: runsDir,
       env,
       home: homeDir(env),
-      llmConfig: seeded === null ? cliLayer(options) : { ...seeded },
+      llmConfig: seeded === null ? layer : { ...seeded },
       // A test's models have their own connections.
       ...(deps.models ? { models: deps.models } : { connections }),
       scheduler,
@@ -967,6 +973,7 @@ export async function chat(
       pickOne(terminal, view === null, note, label, choices, { initial, width: titleCells(label) });
     const models = new ModelPicker(seeded, {
       defaults,
+      layer,
       choices,
       note,
       pick,
@@ -982,7 +989,7 @@ export async function chat(
       sessionInputs["model"] = current;
       sessionInputs["transcript"] = from.transcript;
       sessionInputs["title"] = from.title;
-      runs.setLlmConfig(current === null ? cliLayer(options) : { ...current });
+      runs.setLlmConfig(current === null ? layer : { ...current });
     };
     const start = async (terminal: Terminal): Promise<number | null> => {
       if (picking !== null) {
@@ -1028,6 +1035,7 @@ export async function chat(
           inbox: CHAT_INBOX,
           inputValues: [],
           log: fresh.path,
+          connection: options.connection,
           provider: options.provider,
           model: options.model,
           engineTrace: options.engineTrace,

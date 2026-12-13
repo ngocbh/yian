@@ -53,6 +53,7 @@ describe("validateRunLogOptions", () => {
     for (const [conflict, extra] of [
       ["--input", { inputValues: ["topic=new"] }],
       ["--inputs", { inputs: "inputs.json" }],
+      ["--connection", { connection: "work" }],
       ["--provider", { provider: "openai" }],
       ["--model", { model: "gpt-5.5" }],
       ["--log", { log: "new.jsonl" }],
@@ -61,9 +62,11 @@ describe("validateRunLogOptions", () => {
         new UsageError(`Invalid value: --resume cannot be combined with ${conflict}`),
       );
     }
-    const all = { inputValues: ["a=1"], inputs: "i.json", provider: "", model: "m", log: "l.jsonl", resume };
+    const all = { inputValues: ["a=1"], inputs: "i.json", connection: "", provider: "", model: "m", log: "l.jsonl", resume };
     expect(check(all)).toThrow(
-      new UsageError("Invalid value: --resume cannot be combined with --input, --inputs, --provider, --model, --log"),
+      new UsageError(
+        "Invalid value: --resume cannot be combined with --input, --inputs, --connection, --provider, --model, --log",
+      ),
     );
     expect(check({ inputValues: [], resume })).not.toThrow();
   });
@@ -264,6 +267,7 @@ describe("resumed runs", () => {
   test.each([
     ["--input", ["--input", "topic=new"]],
     ["--inputs", ["--inputs", "inputs.json"]],
+    ["--connection", ["--connection", "work"]],
     ["--provider", ["--provider", "openai"]],
     ["--model", ["--model", "gpt-5.5"]],
     ["--log", ["--log", "new.jsonl"]],

@@ -163,7 +163,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           path: { exists: true, dir: false, readable: true, writable: true },
           help:
             "Recover the run recorded at PATH with the flow it recorded; FLOW and fresh input, " +
-            "--fill/--fill-file, provider/model, and log flags are forbidden.",
+            "--fill/--fill-file, connection/provider/model, and log flags are forbidden.",
         },
         { name: "quiet", short: "q", type: "boolean", help: "Suppress per-node progress." },
         { name: "verbose", short: "v", type: "boolean", help: "Also print each node's output as it finishes." },
@@ -175,6 +175,14 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           help:
             "Worker pool size. Omitted means 8 for a fresh run and preserves the recorded value on " +
             "resume. Use 0 for serial execution.",
+        },
+        {
+          name: "connection",
+          type: "string",
+          metavar: "NAME",
+          help:
+            "The connection of agents that set no connection or provider: a saved one's name, or env: and the " +
+            "name of a key variable (cascade).",
         },
         {
           name: "provider",
@@ -233,6 +241,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
             quiet: o["quiet"] === true,
             verbose: o["verbose"] === true,
             numWorkers: o["num-workers"] as number | undefined,
+            connection: o["connection"] as string | undefined,
             provider: o["provider"] as string | undefined,
             model: o["model"] as string | undefined,
             engineTrace: o["engine-trace"] === true,
@@ -269,6 +278,14 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           path: { dir: false },
           help: "Create the chat's run log at PATH instead of the default location.",
         },
+        {
+          name: "connection",
+          type: "string",
+          metavar: "NAME",
+          help:
+            "Connection for the assistant and the flows it runs: a saved one's name, or env: and the name of a key " +
+            "variable (cascade).",
+        },
         { name: "provider", type: "string", help: "Provider for the assistant and the flows it runs (cascade)." },
         { name: "model", type: "string", help: "Model for the assistant and the flows it runs (cascade)." },
         { name: "resume", type: "boolean", help: "Pick an earlier chat here to go on from." },
@@ -283,6 +300,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           args["flow"] as string | undefined,
           {
             log: o["log"] as string | undefined,
+            connection: o["connection"] as string | undefined,
             provider: o["provider"] as string | undefined,
             model: o["model"] as string | undefined,
             resume: o["resume"] === true,

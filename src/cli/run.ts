@@ -642,8 +642,8 @@ export const CHAT_QUEUE = "queued";
  * Run before input files are read, prompts are shown, or provider configuration is resolved.
  *
  * @throws {UsageError} When `resume` is given with `flow` (the resume runs the flow the log
- *   recorded), or with `--input`, `--inputs`, `--fill`, `--fill-file`, `--provider`, `--model`,
- *   `--embedding` or `--log` (each one given is named, in that order); when neither `flow` nor
+ *   recorded), or with `--input`, `--inputs`, `--fill`, `--fill-file`, `--connection`, `--provider`,
+ *   `--model`, `--embedding` or `--log` (each one given is named, in that order); when neither `flow` nor
  *   `resume` is given; when a directory entry, even a dangling symlink, exists at `log`; or when
  *   `log`'s folder is missing (`folder does not exist: <folder>`) or isn't a folder (`not a
  *   folder: <folder>`). A folder that can't be checked for another reason is left to the log's
@@ -653,6 +653,7 @@ export function validateRunLogOptions(options: {
   flow?: string | undefined;
   inputValues: readonly string[];
   inputs?: string | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   embedding?: string | undefined;
@@ -661,7 +662,7 @@ export function validateRunLogOptions(options: {
   fill?: readonly string[] | undefined;
   fillFile?: string | undefined;
 }): void {
-  const { flow, inputValues, inputs, provider, model, embedding, log, resume, fill = [], fillFile } = options;
+  const { flow, inputValues, inputs, connection, provider, model, embedding, log, resume, fill = [], fillFile } = options;
   if (resume === undefined && flow === undefined) throw new UsageError("Missing argument 'FLOW'.");
   if (resume !== undefined) {
     // An edited flow file means a new run, so a resume never reads one.
@@ -673,6 +674,7 @@ export function validateRunLogOptions(options: {
     if (inputs !== undefined) conflicts.push("--inputs");
     if (fill.length > 0) conflicts.push("--fill");
     if (fillFile !== undefined) conflicts.push("--fill-file");
+    if (connection !== undefined) conflicts.push("--connection");
     if (provider !== undefined) conflicts.push("--provider");
     if (model !== undefined) conflicts.push("--model");
     if (embedding !== undefined) conflicts.push("--embedding");
@@ -752,6 +754,7 @@ export interface RunOptions {
   quiet: boolean;
   verbose: boolean;
   numWorkers?: number | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
@@ -1048,8 +1051,8 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * (`leftOutServers`) go to stderr; the log path always does. A warning raised during the run prints
  * as a `warning:` line on stderr, above the spinners. On a TTY stdin, each input not supplied is prompted for on stderr, and a cancelled
  * prompt prints `run cancelled` and exits 1. Off a terminal (stdin or stderr isn't a TTY), each
- * prompt, an `ask` node's included, is written once, with no escape codes. `provider` and `model`,
- * those given, are the run's outermost `llmConfig` layer. Before the log exists, every key the
+ * prompt, an `ask` node's included, is written once, with no escape codes. `connection`, `provider` and
+ * `model`, those given, are the run's outermost `llmConfig` layer (`cliLayer`). Before the log exists, every key the
  * agents need is checked (`ensureProviderKeys`), prompted for on a TTY stdin; a missing one is
  * printed and exits 1. The log is `log`, else `~/.yian/runs/<run id>/log.jsonl` in a fresh folder.
  * A succeeded run prints its output on stdout, as text; a failed one prints its diagnostic on
@@ -1063,7 +1066,7 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  *
  * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`),
  * never a file on disk, and its skills and MCP config are read as for a fresh run; then the log
- * path is printed and `advance` recovers the run, with no input prompts, no `provider`/`model`
+ * path is printed and `advance` recovers the run, with no input prompts, no `llmConfig`
  * layer and no key preflight; `numWorkers` absent keeps the recorded count. A log whose flow was
  * built in code, or that `yian chat` wrote (its flow's id `CHAT_FLOW_ID` and its file
  * `CHAT_FLOW_FILE`), can't be resumed here and prints `resume failed: ...`. Before anything is
@@ -1278,7 +1281,7 @@ async function startRun(
           if (runDir !== null) removeEmptyDir(runDir);
         }
       };
-      // Recovery takes no inputs, `--provider`/`--model` or key preflight: the log holds the run's
+      // Recovery takes no inputs, `cliLayer` or key preflight: the log holds the run's
       // configuration, and its recorded keys are checked once it is replayed.
       if (options.resume !== undefined) {
         const log = options.resume;
@@ -1317,6 +1320,7 @@ async function startRun(
           }),
         );
       }
+      const cliCfg = cliLayer(options, commandEnv.read, connections);
       const supplied = mergeInputs(options.inputs, options.inputValues);
       // Before prompting, so a typo'd name fails instead of prompting for the real one.
       checkSuppliedInputs(flow.input, supplied);
@@ -1338,7 +1342,6 @@ async function startRun(
       if (gathered === null) return cancelled();
       Object.assign(supplied, gathered);
 
-      const cliCfg = cliLayer(options);
       // Any required key is asked for before the run creates its log.
       const keyRefusal = await preflightKeys(flow, cliCfg, supplied, io, {
         env: commandEnv,

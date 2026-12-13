@@ -126,6 +126,7 @@ export interface InboxChatOptions {
   log?: string | undefined;
   resume?: string | undefined;
   numWorkers?: number | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
@@ -980,7 +981,7 @@ export async function inboxChat(
     }
     const perCall = callTools;
     const prompter = io.stdin.isTTY === true ? terminal : null;
-    const cliCfg = cliLayer(options);
+    const cliCfg = cliLayer(options, env.read, connections);
     let path: string;
     // A fresh chat's run id; a resumed one keeps the id its log recorded.
     let runId: string | null = null;
@@ -1590,10 +1591,10 @@ export async function runOrChat(
   }
   const flow = await chatFlow(flowPath, options, io);
   if (flow === null) return run(flowPath, options, io);
-  const { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding } = options;
-  const chatOptions = { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding };
-  const { mcpConfig, quiet, fill, fillFile, fillId } = options;
-  const all = { ...chatOptions, mcpConfig, quiet, fill, fillFile, fillId };
+  const { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding } = options;
+  const chatOptions = { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding };
+  const { connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId } = options;
+  const all = { ...chatOptions, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId };
   return inboxChat(flowPath!, all, io, deps, { flow, by: TYPIST });
 }
 
@@ -1611,7 +1612,8 @@ async function resumedChatFlow(
   io: CliIo,
 ): Promise<ComposedFlow | null> {
   if (flowPath !== undefined || options.json || !atTerminal(io)) return null;
-  const fresh = [options.inputs, options.log, options.provider, options.model, options.embedding, options.fillFile];
+  const { inputs, log, connection, provider, model, embedding, fillFile } = options;
+  const fresh = [inputs, log, connection, provider, model, embedding, fillFile];
   const lists = [options.inputValues, options.fill ?? []];
   if (fresh.some((value) => value !== undefined) || lists.some((list) => list.length > 0)) return null;
   let flow: ComposedFlow | null;

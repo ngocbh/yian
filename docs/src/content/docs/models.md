@@ -68,7 +68,7 @@ the first value set in this order:
 
 1. the agent's own `llm_config:`;
 2. the enclosing flow's top-level `llm_config:`, then each parent flow's, outward;
-3. `yian run --provider/--model`, or the `llm_config` a host passes to the run;
+3. `yian run --connection/--provider/--model`, or the `llm_config` a host passes to the run;
 4. the connection: that of the provider (its default saved login, else its key variable), and with no
    provider either, the one `YIAN_DEFAULT_CONNECTION` names, else the saved default;
 5. the provider: its connection's;
@@ -110,7 +110,8 @@ Approved.
 - `draft` takes both fields from the flow. `grade` sets its own, and `inherit: false` makes it
   skip the flow, parent flows and CLI layers; only its own config and the defaults apply.
   `inherit:` goes only in an agent's `llm_config:`, written as `true` or `false`.
-- `--provider` and `--model` fill gaps only. They never override a value the flow sets.
+- `--connection`, `--provider` and `--model` fill gaps only. They never override a value the flow sets.
+  `--connection` also gives its provider, so it reaches no agent that sets another.
 - Each field resolves on its own, except that a layer that sets `connection:` drops the provider and
   model of the layers outside it, and one that sets another `provider:` drops their connection and
   model. A model from outer layers that name no provider, such as `--model` alone, is kept beside a

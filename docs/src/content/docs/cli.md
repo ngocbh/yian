@@ -695,7 +695,9 @@ A name is 1 to 32 lowercase letters, digits and hyphens.
 
 - No flag takes a key or a header's value: they come from a variable or a hidden prompt.
 - The model is checked before anything is saved: the endpoint lists it, or it answers one short
-  prompt. During the check the login is in a private folder in `$TMPDIR`, which is then removed.
+  prompt. Until then the login is in a private folder beside the saved file, which is removed even
+  when the check fails or is stopped. If the process is killed, a sign-in an hour later removes it,
+  or `yian connection remove --all` at once.
 - An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
   `[::1]`. No endpoint can have a user name, a query or a fragment.
 - Adding a name again replaces its connection, if the provider is the same. It keeps its id, so

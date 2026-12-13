@@ -617,8 +617,30 @@ class PrivateFile {
   }
 
   /**
-   * Delete the file under its lock, keeping the lock file, and the temporaries that crashed
-   * writes left, an older yian's included.
+   * Remove from `directory` the folders that sign-ins made (`makeLoginFolder`), with `age` only those at
+   * least that many milliseconds old. Only this user's folders go, never what a link of such a name points to, and
+   * one that can't go stays.
+   */
+  sweepLogins(directory: Directory, age?: number): void {
+    this.checkSameDirectory(directory);
+    const folder = dirname(this.path);
+    for (const name of access(() => fs.readdirSync(folder))) {
+      if (!/^\.login-[A-Za-z0-9]{6}$/.test(name)) continue;
+      const path = join(folder, name);
+      try {
+        const info = fs.lstatSync(path);
+        if (!info.isDirectory() || info.uid !== process.getuid!()) continue;
+        if (age !== undefined && this.scheduler.now() - info.mtimeMs < age) continue;
+        fs.rmSync(path, { recursive: true, force: true });
+      } catch {
+        // A leftover that can't go stops nothing.
+      }
+    }
+  }
+
+  /**
+   * Delete the file under its lock, keeping the lock file, the temporaries that crashed writes
+   * left, an older yian's included, and the folders of sign-ins.
    *
    * Creates nothing when neither the file nor its lock file exists. A symbolic link at the path
    * is removed, never followed.
@@ -637,6 +659,8 @@ class PrivateFile {
           throw accessError();
         }
       };
+      // Without the lock, which a sign-in doesn't hold either.
+      this.sweepLogins(directory);
       if (!exists(this.path) && !exists(`${this.path}.lock`)) {
         // Missing files in a swapped-in directory say nothing about the checked one.
         this.checkSameDirectory(directory);
@@ -867,6 +891,25 @@ export function checkReplaces(saved: SavedConnection, provider: string): void {
   throw new AuthError(
     `'${saved.name}' is a connection of ${saved.provider}; remove it first, or save this one under another name`,
   );
+}
+
+/**
+ * Make an empty private folder beside the file of `store`, for a store that holds a login until it is
+ * checked and copied to `store` (`addFrom`), and return its path. The caller removes it; first the ones
+ * that killed sign-ins left at least an hour ago are removed.
+ *
+ * @throws AuthError The folder of `store` isn't private, or storage fails.
+ */
+export function makeLoginFolder(store: ConnectionStore): string {
+  const file = new PrivateFile(store.path, {});
+  const directory = file.openDirectory(true)!;
+  try {
+    // A check takes a minute or two, and writes to its folder, so an hour-old one is a killed sign-in's.
+    file.sweepLogins(directory, 3_600_000);
+    return access(() => fs.mkdtempSync(join(dirname(file.path), ".login-")));
+  } finally {
+    closeFd(directory.fd);
+  }
 }
 
 /** What `ConnectionStore.add` saves. */
@@ -1191,9 +1234,10 @@ export class ConnectionStore {
   }
 
   /**
-   * Delete the whole store, and the temporaries that crashed writes left, without reading it: the
-   * way out of a version 1 or damaged file. Every lock file stays, so a waiter and a newcomer
-   * never lock different files. Creates nothing when there is no store.
+   * Delete the whole store, the temporaries that crashed writes left, and any login a sign-in holds
+   * beside it until it is checked, without reading them: the way out of a version 1 or damaged file.
+   * Every lock file stays, so a waiter and a newcomer never lock different files. Creates nothing
+   * when there is no store.
    *
    * @throws AuthError The folder is not private, the lock wait times out, or storage fails.
    */

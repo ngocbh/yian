@@ -24,7 +24,7 @@ import fs, {
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -100,6 +100,12 @@ afterEach(() => {
 function filesWith(folder: string, text: string): string[] {
   const found = readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
   return found.map((entry) => join(entry.parentPath, entry.name)).filter((path) => readFileSync(path).includes(text));
+}
+
+/** The folders sign-ins hold a login in beside the store at `path`. */
+function loginFolders(path: string): string[] {
+  const folder = dirname(path);
+  return existsSync(folder) ? readdirSync(folder).filter((name) => name.startsWith(".login-")) : [];
 }
 
 /** A writer collecting what it is given. */
@@ -3163,31 +3169,30 @@ describe("auth provider setup", () => {
 });
 
 describe("a login checked before it is saved", () => {
-  /** `checks` with an empty `TMPDIR` of its own, and a signal source. */
+  /** `checks` with a key, a `TMPDIR` that isn't there, and a signal source. */
   function staged() {
     const setup = checks();
-    const temporary = join(tmp, "temporary");
-    mkdirSync(temporary);
     const signals = new EventEmitter();
-    Object.assign(setup.env, { TMPDIR: temporary, ANTHROPIC_API_KEY: "private-key" });
+    Object.assign(setup.env, { TMPDIR: join(tmp, "missing"), ANTHROPIC_API_KEY: "private-key" });
     /** Sign in to anthropic with a model it doesn't list, so the model must answer. */
     const signIn = (io = fakeIo({ env: setup.env })) =>
       run(auth, authArgs("anthropic", { model: "unlisted" }), io, { ...setup.deps, signals });
-    return { ...setup, temporary, signals, signIn };
+    return { ...setup, signals, signIn };
   }
 
-  test("is held in a private temporary folder while its model answers, then saved and the folder removed", async () => {
+  test("is held in a private folder beside the store while its model answers, then saved and the folder removed", async () => {
     const setup = staged();
     const seen: unknown[] = [];
+    let path = "";
     setup.chat.build = async () => {
-      const [folder, ...others] = readdirSync(setup.temporary);
-      const path = join(setup.temporary, folder!);
+      const [folder, ...others] = loginFolders(setup.path);
+      path = join(dirname(setup.path), folder!);
       seen.push(others, statSync(path).mode & 0o777, statSync(join(path, "auth.json")).mode & 0o777, existsSync(setup.path));
     };
     expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
     expect(seen).toEqual([[], 0o700, 0o600, false]);
-    expect(setup.chat.built[0]!.path.startsWith(setup.temporary)).toBe(true);
-    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(setup.chat.built[0]!.path).toBe(join(path, "auth.json"));
+    expect(loginFolders(setup.path)).toEqual([]);
     expect(((await savedSecret(setup.store, "anthropic")) as ApiKeyCredentials).apiKey).toBe("private-key");
   });
 
@@ -3196,7 +3201,7 @@ describe("a login checked before it is saved", () => {
     setup.fake.models = ["unlisted"];
     expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
     expect(setup.chat.built).toEqual([]);
-    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(loginFolders(setup.path)).toEqual([]);
   });
 
   test("a failed check leaves the store as it was and removes the folder", async () => {
@@ -3210,7 +3215,7 @@ describe("a login checked before it is saved", () => {
       err: "The model didn't answer: ProviderError: refused; the previous login is unchanged\n",
     });
     expect(readFileSync(setup.path)).toEqual(before);
-    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(loginFolders(setup.path)).toEqual([]);
   });
 
   test.each(["SIGINT", "SIGTERM", "SIGHUP"])("%s during the check leaves the store as it was and removes the folder", async (name) => {
@@ -3220,11 +3225,11 @@ describe("a login checked before it is saved", () => {
     setup.chat.hang = true;
     const running = setup.signIn();
     while (setup.chat.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-    expect(readdirSync(setup.temporary)).toHaveLength(1);
+    expect(loginFolders(setup.path)).toHaveLength(1);
     setup.signals.emit(name);
     expect(await running).toEqual({ code: 1, out: "", err: `${CANCELLED}\n` });
     expect(readFileSync(setup.path)).toEqual(before);
-    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(loginFolders(setup.path)).toEqual([]);
     expect(setup.signals.eventNames()).toEqual([]);
   });
 
@@ -3323,20 +3328,57 @@ describe("a login checked before it is saved", () => {
     } finally {
       spy.mockRestore();
     }
-    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(loginFolders(setup.path)).toEqual([]);
   });
 
-  test("a temporary folder that can't be made fails the sign-in, naming where, and saves nothing", async () => {
+  test("a folder that can't be made fails the sign-in before anything is asked or sent", async () => {
     const setup = staged();
-    rmSync(setup.temporary, { recursive: true });
-    expect(await setup.signIn()).toEqual({
-      code: 1,
-      out: "",
-      err:
-        `Couldn't make a temporary folder in ${setup.temporary} to check the login in (No such file or directory); ` +
-        "set TMPDIR to a folder you can write to\n",
+    const spy = spyOn(fs, "mkdtempSync").mockImplementation(() => {
+      throw Object.assign(new Error("ENOSPC: no space left on device, mkdtemp"), { code: "ENOSPC" });
     });
-    expect(existsSync(setup.path)).toBe(false);
+    const device = { method: "subscription", login: "device" };
+    const err = "Could not access private credential storage\n";
+    try {
+      expect(await setup.signIn()).toEqual({ code: 1, out: "", err });
+      const io = fakeIo({ env: setup.env });
+      expect(await run(auth, authArgs("openai", device), io, setup.deps)).toEqual({ code: 1, out: "", err });
+      const lines = await run(auth, authArgs("openai", { ...device, json: true }), fakeIo({ env: setup.env }), setup.deps);
+      expect(lines.code).toBe(1);
+      expect(JSON.parse(lines.out)).toMatchObject({ event: "error", error: { message: err.trimEnd() } });
+    } finally {
+      spy.mockRestore();
+    }
+    expect([setup.fake.listings, setup.service.calls, existsSync(setup.path)]).toEqual([[], [], false]);
+  });
+
+  test("a sign-in removes the folder a killed one left an hour ago, and leaves one in use", async () => {
+    const setup = staged();
+    const [old, recent] = [".login-aB3xY9", ".login-aB3xY8"].map((name) => join(dirname(setup.path), name));
+    for (const folder of [old!, recent!]) {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      writeFileSync(join(folder, "auth.json"), "private-old");
+    }
+    const hourAgo = (Date.now() - 61 * 60_000) / 1000;
+    fs.utimesSync(old!, hourAgo, hourAgo);
+    // Removed first, so a sign-in that fails has removed it too.
+    setup.chat.failure = named("ProviderError", "refused");
+    expect((await setup.signIn()).code).toBe(1);
+    expect(loginFolders(setup.path)).toEqual([".login-aB3xY8"]);
+  });
+
+  test("a folder removed while the sign-in waits is made again, private, and removed", async () => {
+    const setup = staged();
+    const modes: number[] = [];
+    const { listModels } = setup.deps;
+    setup.deps.listModels = async (...args) => {
+      const path = join(dirname(setup.path), loginFolders(setup.path)[0]!);
+      rmSync(path, { recursive: true });
+      setup.chat.build = async () => void modes.push(statSync(path).mode & 0o777);
+      return listModels!(...args);
+    };
+    expect(await setup.signIn()).toMatchObject({ code: 0, err: "" });
+    expect(modes).toEqual([0o700]);
+    expect(loginFolders(setup.path)).toEqual([]);
   });
 
   test("a folder that can't be removed is named, and the login is saved", async () => {
@@ -3350,7 +3392,7 @@ describe("a login checked before it is saved", () => {
     } finally {
       spy.mockRestore();
     }
-    const folder = join(setup.temporary, readdirSync(setup.temporary)[0]!);
+    const folder = join(dirname(setup.path), loginFolders(setup.path)[0]!);
     expect(result).toMatchObject({
       code: 0,
       err: `Couldn't remove ${folder}, which may hold the login (Directory not empty); delete it\n`,
@@ -3376,7 +3418,7 @@ describe("a login checked before it is saved", () => {
     };
     expect(await setup.signIn()).toEqual({ code: 1, out: "", err: TAKEN });
     expect(setup.store.get("anthropic")?.provider).toBe("openai");
-    expect(readdirSync(setup.temporary)).toEqual([]);
+    expect(loginFolders(setup.path)).toEqual([]);
   });
 
   test("a save says so when runs on the provider use another connection, its default", async () => {
@@ -3404,16 +3446,14 @@ async function connection(argv: string[], io: ReturnType<typeof fakeIo>, deps?: 
   return run(parsed, jsonArgs(false), io);
 }
 
-/** `checks` without its environment's keys and defaults, an empty `TMPDIR`, and `add`, `yian connection add` on it. */
+/** `checks` without its environment's keys and defaults, and `add`, `yian connection add` on it. */
 function adding(env: Record<string, string> = {}) {
   const setup = checks();
-  const temporary = join(tmp, "temporary");
-  mkdirSync(temporary);
   for (const name of Object.keys(setup.env)) delete setup.env[name];
-  Object.assign(setup.env, { YIAN_AUTH_FILE: setup.path, TMPDIR: temporary, ...env });
+  Object.assign(setup.env, { YIAN_AUTH_FILE: setup.path, ...env });
   const add = (argv: string[], deps: AuthDeps = {}) =>
     connection(["add", ...argv], fakeIo({ env: setup.env }), { ...setup.deps, ...deps });
-  return { ...setup, temporary, add };
+  return { ...setup, add };
 }
 
 /** A secret no output may show, in the shape a key is pasted. */
@@ -3465,7 +3505,7 @@ describe("connection add", () => {
       default: "work",
       provider_defaults: { openai: "work" },
     });
-    expect(readdirSync(c.temporary)).toEqual([]);
+    expect(loginFolders(c.path)).toEqual([]);
   });
 
   test("the provider is NAME when NAME is one, else asked for", async () => {
@@ -3601,7 +3641,7 @@ describe("connection add", () => {
       expect(out + err).not.toContain("private-");
     }
     expect([c.fake.listings, c.service.calls, c.chat.built]).toEqual([[], [], []]);
-    expect([existsSync(c.path), readdirSync(c.temporary)]).toEqual([false, []]);
+    expect([existsSync(c.path), loginFolders(c.path)]).toEqual([false, []]);
   });
 
   test("no option takes a secret, and one put where it doesn't belong is never shown", async () => {
@@ -3635,7 +3675,6 @@ describe("connection add", () => {
         expect([argv, code === 1 || code === 2]).toEqual([argv, true]);
         expect(out + err).not.toContain(PASTED);
         expect(existsSync(c.path)).toBe(false);
-        rmSync(c.temporary, { recursive: true });
         rmSync(join(tmp, "auth"), { recursive: true });
       }
     }
@@ -3835,10 +3874,10 @@ describe("connection add", () => {
     const signals = new EventEmitter();
     const running = c.add(["anthropic", "--model", "unlisted", ...(json ? ["--json"] : [])], { signals });
     while (c.chat.requests.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-    expect(readdirSync(c.temporary)).toHaveLength(1);
+    expect(loginFolders(c.path)).toHaveLength(1);
     signals.emit("SIGTERM");
     expect(await running).toMatchObject(json ? { code: 130, out: "" } : { code: 1, err: `${CANCELLED}\n` });
-    expect([existsSync(c.path), readdirSync(c.temporary)]).toEqual([false, []]);
+    expect([existsSync(c.path), loginFolders(c.path)]).toEqual([false, []]);
   });
 
   test("a failed check saves nothing, and its message is scrubbed", async () => {
@@ -3850,7 +3889,7 @@ describe("connection add", () => {
       code: "connection.failed",
       message: "The model didn't answer: ProviderError: refused [REDACTED] and [REDACTED]; the previous login is unchanged",
     });
-    expect([existsSync(c.path), readdirSync(c.temporary)]).toEqual([false, []]);
+    expect([existsSync(c.path), loginFolders(c.path)]).toEqual([false, []]);
   });
 });
 

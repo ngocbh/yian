@@ -17,7 +17,6 @@ import { spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 // The default import keeps calls patchable by test spies.
 import fs from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { current } from "../defaults.ts";
@@ -40,7 +39,7 @@ import {
   type SavedConnection,
   type StoreState,
 } from "../llm_clients/auth/index.ts";
-import { checkReplaces } from "../llm_clients/auth/store.ts";
+import { checkReplaces, makeLoginFolder } from "../llm_clients/auth/store.ts";
 import {
   isProvider,
   LLM_CONFIG_KEYS,
@@ -747,24 +746,22 @@ async function signInLines(
 ): Promise<void> {
   checkName(store, name, "openai");
   const { stdout } = ctx.io;
-  const service = (ctx.deps.openAIAuth ?? newOpenAIAuth)({ signal: ctx.signal });
-  const credentials = await service.deviceLogin(async (url, code) => {
-    await printJson({ event: "code", user_code: code, verification_uri: url }, stdout);
-    await printJson({ event: "waiting" }, stdout);
+  const done = await withUnsaved(store, ctx, async (unsaved) => {
+    const service = (ctx.deps.openAIAuth ?? newOpenAIAuth)({ signal: ctx.signal });
+    const credentials = await service.deviceLogin(async (url, code) => {
+      await printJson({ event: "code", user_code: code, verification_uri: url }, stdout);
+      await printJson({ event: "waiting" }, stdout);
+    });
+    const models = await service.subscriptionModels(credentials);
+    const chosen = model ?? models[0];
+    if (chosen === undefined || !models.includes(chosen)) {
+      throw new AuthError("The selected model is not available for this connection");
+    }
+    const login = { fields: { provider: "openai", credentials, model: chosen }, models };
+    const added = await checkAndSave(store, unsaved, name, login, makeDefault, ctx);
+    return { models: [...models], model: chosen, ...saved(added) };
   });
-  const models = await service.subscriptionModels(credentials);
-  const chosen = model ?? models[0];
-  if (chosen === undefined || !models.includes(chosen)) {
-    throw new AuthError("The selected model is not available for this connection");
-  }
-  const added = await checkAndSave(
-    store,
-    name,
-    { fields: { provider: "openai", credentials, model: chosen }, models },
-    makeDefault,
-    ctx,
-  );
-  await printJson({ event: "done", models: [...models], model: chosen, ...saved(added) }, stdout);
+  await printJson({ event: "done", ...done }, stdout);
 }
 
 // The texts the reply check's other warnings have emitted, so each shows once per process.
@@ -932,34 +929,17 @@ function checkName(store: ConnectionStore, name: string, provider: string): void
 }
 
 /**
- * Check `login` and save it in `store` as the connection `name`, in two steps: it goes first to a store
- * of its own, in a private temporary folder, where its model is checked, then from there to
- * `store`. A failed or stopped check leaves `store` as it was, and the folder is always removed.
+ * Run `work` with an empty store of its own, in a private folder beside `store`: where a login stays until
+ * it is checked. The folder is removed when `work` ends, or at once when the command is stopped.
  *
- * A model its endpoint lists is accepted as is. Any other, and every Azure deployment, must answer
- * one short prompt.
- *
- * @throws {AuthError} The model didn't answer, `name` is another provider's, or storage fails.
+ * @throws {AuthError} The folder can't be made.
  */
-async function checkAndSave(
+async function withUnsaved<T>(
   store: ConnectionStore,
-  name: string,
-  { fields, models }: Login,
-  makeDefault: boolean,
-  ctx: SetupContext,
-): Promise<AddedConnection> {
-  const { io, deps, signal } = ctx;
-  const parent = io.env("TMPDIR") || tmpdir();
-  let folder: string;
-  try {
-    // Made 0700.
-    folder = fs.mkdtempSync(join(parent, "yian-login-"));
-  } catch (error) {
-    throw new AuthError(
-      `Couldn't make a temporary folder in ${parent} to check the login in (${osReason(error as NodeJS.ErrnoException)}); set TMPDIR to ` +
-        "a folder you can write to",
-    );
-  }
+  { io, signal }: SetupContext,
+  work: (unsaved: ConnectionStore) => Promise<T>,
+): Promise<T> {
+  const folder = makeLoginFolder(store);
   const remove = () => fs.rmSync(folder, { recursive: true, force: true });
   // At once on a stop: a second signal can end the process before the `finally`.
   const onStop = () => {
@@ -971,13 +951,7 @@ async function checkAndSave(
   };
   signal.addEventListener("abort", onStop, { once: true });
   try {
-    const unsaved = new ConnectionStore(join(folder, "auth.json"), { env: io.env, signal });
-    await unsaved.add(name, fields);
-    if (models === null || !models.includes(fields.model)) {
-      const problem = await modelAnswers(unsaved, name, io, deps, signal);
-      if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
-    }
-    return await store.addFrom(unsaved, name, { makeDefault });
+    return await work(new ConnectionStore(join(folder, "auth.json"), { env: io.env, signal }));
   } finally {
     signal.removeEventListener("abort", onStop);
     try {
@@ -989,10 +963,36 @@ async function checkAndSave(
 }
 
 /**
+ * Check `login` and save it in `store` as the connection `name`, in two steps: it goes first to
+ * `unsaved` (`withUnsaved`), where its model is checked, then from there to `store`. A failed or
+ * stopped check leaves `store` as it was.
+ *
+ * A model its endpoint lists is accepted as is. Any other, and every Azure deployment, must answer
+ * one short prompt.
+ *
+ * @throws {AuthError} The model didn't answer, `name` is another provider's, or storage fails.
+ */
+async function checkAndSave(
+  store: ConnectionStore,
+  unsaved: ConnectionStore,
+  name: string,
+  { fields, models }: Login,
+  makeDefault: boolean,
+  { io, deps, signal }: SetupContext,
+): Promise<AddedConnection> {
+  await unsaved.add(name, fields);
+  if (models === null || !models.includes(fields.model)) {
+    const problem = await modelAnswers(unsaved, name, io, deps, signal);
+    if (problem !== null) throw new AuthError(`The model didn't answer: ${problem}; the previous login is unchanged`);
+  }
+  return store.addFrom(unsaved, name, { makeDefault });
+}
+
+/**
  * Sign in to `provider` with `options` (`checkLogin` checked them) and save the login in `store` as the
  * connection `name`.
  *
- * @throws {AuthError} As `checkName`, `openaiLogin`, `providerLogin` and `checkAndSave` do.
+ * @throws {AuthError} As `checkName`, `withUnsaved`, `openaiLogin`, `providerLogin` and `checkAndSave` do.
  */
 async function saveLogin(
   store: ConnectionStore,
@@ -1004,11 +1004,14 @@ async function saveLogin(
   ctx: SetupContext,
 ): Promise<AddedConnection> {
   checkName(store, name, provider);
-  const login =
-    provider === "openai"
-      ? await openaiLogin(options, sources, ctx)
-      : await providerLogin(provider, options, sources, ctx);
-  return checkAndSave(store, name, login, makeDefault, ctx);
+  // Made before the sign-in, so a folder that can't be used never costs the user the login it gave.
+  return withUnsaved(store, ctx, async (unsaved) => {
+    const login =
+      provider === "openai"
+        ? await openaiLogin(options, sources, ctx)
+        : await providerLogin(provider, options, sources, ctx);
+    return checkAndSave(store, unsaved, name, login, makeDefault, ctx);
+  });
 }
 
 /**

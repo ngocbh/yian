@@ -10,7 +10,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 
@@ -40,6 +40,7 @@ import {
   type ConnectionStoreOptions,
   StorageError,
   type StoredConnection,
+  makeLoginFolder,
 } from "../../src/llm_clients/auth/store.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
 import { lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
@@ -1119,6 +1120,67 @@ describe("ConnectionStore", () => {
     const left = [fresh, `${ours}${"1".repeat(32)}`, `auth.json.${connection.id}.lock`, "auth.json.lock"];
     expect(fs.readdirSync(folder).sort()).toEqual(left.sort());
     expect(store.read().connections).toEqual([]);
+  });
+
+  /** Lay out beside the store what `.login-` sweeps meet, and return the names that stay whatever their age. */
+  function loginLeftovers() {
+    const folder = join(tmp, "auth");
+    const outside = join(tmp, "outside");
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(join(outside, "keep"), "keep");
+    const hold = (name: string) => {
+      fs.mkdirSync(join(folder, name), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(join(folder, name, "auth.json"), "sk-old");
+    };
+    const kept = [".login-aaaaa", ".login-aaaaaaa", ".login-aaa.aa", "x.login-aaaaaa", ".login-aaaaaa.json"];
+    for (const name of [".login-aaaaaa", ".login-Zz09Zz", ...kept]) hold(name);
+    fs.symlinkSync(outside, join(folder, ".login-bbbbbb"));
+    fs.writeFileSync(join(folder, ".login-cccccc"), "a file");
+    const hourAgo = (Date.now() - 61 * 60_000) / 1000;
+    for (const name of fs.readdirSync(folder)) if (name !== ".login-Zz09Zz") fs.lutimesSync(join(folder, name), hourAgo, hourAgo);
+    return { folder, outside, kept: [...kept, ".login-bbbbbb", ".login-cccccc"] };
+  }
+
+  test("makeLoginFolder makes a private folder, after removing killed sign-ins' ones an hour old", () => {
+    const store = new ConnectionStore(file);
+    const { folder, outside, kept } = loginLeftovers();
+    const made = makeLoginFolder(store);
+    expect(dirname(made)).toBe(folder);
+    expect(basename(made)).toMatch(/^\.login-[A-Za-z0-9]{6}$/);
+    expect(fs.statSync(made).mode & 0o777).toBe(0o700);
+    expect(fs.readdirSync(folder).sort()).toEqual([...kept, ".login-Zz09Zz", basename(made)].sort());
+    expect(fs.readdirSync(outside)).toEqual(["keep"]);
+  });
+
+  test("makeLoginFolder leaves another user's folder, and refuses a store folder that isn't private", () => {
+    const store = new ConnectionStore(file);
+    const { folder } = loginLeftovers();
+    const uid = process.getuid!();
+    const lstat = fs.lstatSync;
+    const spy = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: fs.StatSyncOptions) => {
+      const info = lstat(path, options)!;
+      return basename(path) === ".login-aaaaaa" ? Object.assign(info, { uid: uid + 1 }) : info;
+    }) as typeof fs.lstatSync);
+    try {
+      makeLoginFolder(store);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.existsSync(join(folder, ".login-aaaaaa", "auth.json"))).toBe(true);
+    const names = fs.readdirSync(folder);
+    fs.chmodSync(folder, 0o755);
+    expect(() => makeLoginFolder(store)).toThrow(AuthError);
+    expect(fs.readdirSync(folder)).toEqual(names);
+  });
+
+  test("delete removes every sign-in's folder, with no store too, as nothing of it may stay", async () => {
+    const { folder, outside, kept } = loginLeftovers();
+    // The clock of a network file system can be ahead.
+    const ahead = Date.now() / 1000 + 3600;
+    fs.utimesSync(join(folder, ".login-Zz09Zz"), ahead, ahead);
+    await new ConnectionStore(file).delete();
+    expect(fs.readdirSync(folder).sort()).toEqual([...kept].sort());
+    expect(fs.readdirSync(outside)).toEqual(["keep"]);
   });
 
   test("an edit removes the temporaries a crashed write of this store left, and nothing else", async () => {

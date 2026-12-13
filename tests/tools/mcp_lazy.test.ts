@@ -1034,6 +1034,16 @@ output: \${four.output}
   SLOW,
 );
 
+test("the tools a flow names of a server that doesn't start take no room from the others", async () => {
+  const few = listingServer("few", [listedAs("a"), listedAs("b")]);
+  const model = new ScriptedModel([answer()]);
+  const env = hostEnv(dir, { YIAN_MAX_AGENT_TOOLS: "2" });
+  const result = await run(await agentFlow("{gone: [x]}, few"), { gone: broken("gone"), few }, { env, models: serving(model) });
+  expect(result.failure).toBeNull();
+  expect(sent(model, 0).tools).toEqual(["few_a", "few_b"]);
+  await expectClosed(few);
+}, SLOW);
+
 test(
   "a name is too long for a model under one key and not under another, and a key that leaves no room for a name leaves its server out",
   async () => {

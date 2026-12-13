@@ -1166,11 +1166,16 @@ describe("McpServer open and close", () => {
   );
 
   test(
-    "a tool listed twice is left out, both of it, and the server opens without it",
+    "a tool listed twice is left out, both of it, and the server opens without it, and reconnects so",
     async () => {
       const s = await server(["--twins"], { label: "listing" }).open();
-      expect(s.tools).toEqual([]);
-      expect(s.refused).toEqual([{ tool: "twin", error: "the server lists it twice" }]);
+      const twice = [["echo", "exit_now"], [{ tool: "twin", error: "the server lists it twice" }]];
+      const listed = () => [s.tools.map(({ name }) => name), s.refused];
+      expect(listed()).toEqual(twice);
+      const tools = new ToolSet({ fake: s });
+      expect(await tools.invoke({ group: "fake", name: "exit_now" }, {}).catch((error: unknown) => error)).toBeInstanceOf(McpServerClosed);
+      expect(await tools.invoke({ group: "fake", name: "echo" }, {})).toBe("echo");
+      expect(listed()).toEqual(twice);
       await s.close();
       expect(() => s.refused).toThrow(McpServerClosed);
     },

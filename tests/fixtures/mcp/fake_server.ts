@@ -566,12 +566,12 @@ function loneSurrogateServer(): Server {
   return server;
 }
 
-/** A low-level server listing the tool `twin` twice. */
+/** A low-level server listing the tool `twin` twice, beside `echo` and `exit_now`, which exits. */
 function twinsServer(): Server {
   const server = new Server({ name: "twins", version: "0" }, { capabilities: { tools: {} } });
-  const twin: Tool = { name: "twin", inputSchema: { type: "object", properties: {} } };
-  server.setRequestHandler("tools/list", () => ({ tools: [twin, twin] }));
-  server.setRequestHandler("tools/call", () => text("twin"));
+  const tool = (name: string): Tool => ({ name, inputSchema: { type: "object", properties: {} } });
+  server.setRequestHandler("tools/list", () => ({ tools: ["twin", "echo", "twin", "exit_now"].map(tool) }));
+  server.setRequestHandler("tools/call", ({ params }) => (params.name === "exit_now" ? process.exit(3) : text(params.name)));
   return server;
 }
 

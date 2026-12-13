@@ -11,6 +11,7 @@ import { join } from "node:path";
 
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import type { Failure } from "../../src/diagnostics.ts";
 import { ReplayDegraded, type RunEvent } from "../../src/events.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
@@ -989,8 +990,8 @@ test(
   SLOW,
 );
 
-/** A flow that takes a message from `m`, then calls the tool `call` with `input`, with `retries: 3`. */
-function toolChat(call: string, input = "text: hi"): Promise<ComposedFlow> {
+/** A flow that takes a message from `m`, then calls the tool `call` with `input`, with `retries:`. */
+function toolChat(call: string, input = "text: hi", retries = 3): Promise<ComposedFlow> {
   return loadFlow(`
 id: mcp_resume_tool
 name: mcp_resume_tool
@@ -1006,7 +1007,7 @@ nodes:
     call: ${call}
     runs_after: [heard]
     input: {${input}}
-    retries: 3
+    retries: ${retries}
 output: \${call.output}
 `);
 }
@@ -1057,7 +1058,7 @@ const CUTS: Readonly<Record<string, (record: RunRecord) => boolean>> = {
 
 /**
  * Run `toolChat(call, input)` with the servers `first` gives, cut it at `cut` and resume it with
- * those `then` gives; return the failure's message.
+ * those `then` gives; return the failure.
  */
 async function cutCall(
   call: string,
@@ -1065,9 +1066,10 @@ async function cutCall(
   cut: string,
   first: () => Record<string, McpServer>,
   then: () => Record<string, McpServer>,
-): Promise<string> {
+  retries = 3,
+): Promise<Failure> {
   const log = join(dir, `${cut}.jsonl`);
-  const flow = await toolChat(call, input);
+  const flow = await toolChat(call, input, retries);
   const passed: McpServer[] = [];
   const pass = (servers: Record<string, McpServer>) => (passed.push(...Object.values(servers)), servers);
   expect((await run(flow, {}, { log, tools: pass(first()) })).status).toBe("waiting");
@@ -1080,7 +1082,7 @@ async function cutCall(
   const result = await resume(flow, { log, tools: pass(then()) });
   expect([result.status, startsOf(log, "call")]).toEqual(["failed", cut === "nowhere" ? 1 : 2]);
   for (const server of passed) await expectClosed(server);
-  return result.failure!.message;
+  return result.failure!;
 }
 
 /** The failure of a call a cut may have left running, which `why` keeps from running again. */
@@ -1112,7 +1114,7 @@ for (const [what, then, why, text = why] of [
     async () => {
       const texts: Record<string, string> = {};
       for (const cut of Object.keys(CUTS)) {
-        texts[cut] = await cutCall("{fake: fail}", "message: it failed", cut, () => ({ fake: fake()[0] }), then);
+        texts[cut] = (await cutCall("{fake: fail}", "message: it failed", cut, () => ({ fake: fake()[0] }), then)).message;
       }
       const known = what === "its server removed" ? "PermanentToolError" : "RangeError";
       const failed = "attempt 1: McpToolError: it failed";
@@ -1135,10 +1137,30 @@ test(
     for (const cut of ["nowhere", "its start"]) {
       const first = () => ({ fake: mcpServer({ ...namedOptions("fake"), label: "SECRET-LABEL" }) });
       const then = () => ({ fake: mcpServer({ ...namedOptions("fake"), label: "SECRET-LABEL", tools: { deny: ["fake"] } }) });
-      texts.push(await cutCall("fake", "", cut, first, then));
+      texts.push((await cutCall("fake", "", cut, first, then)).message);
     }
     const why = "MCP server 'fake' doesn't offer the tool 'fake' now";
     expect(texts).toEqual([why, cutShort(why)]);
+  },
+  SLOW,
+);
+
+test(
+  "a TOOL node's call a crash cut, its server then failing to start, lists the cut attempt as unfinished, without retries: too",
+  async () => {
+    const broken = () => ({
+      fake: mcpServer({ command: process.execPath, args: ["-e", "console.error('SECRET-STDERR'); process.exit(3)"], label: "SECRET-LABEL" }),
+    });
+    const start = "MCP server 'fake' didn't start (McpConnectError)";
+    const read = async (cut: string) => {
+      const failure = await cutCall("{fake: echo}", "text: hi", cut, () => ({ fake: fake()[0] }), broken, 0);
+      expect(failure.message).not.toContain("SECRET-LABEL");
+      // The host reads what the server wrote; the caller of a flow tool reads `modelText`.
+      expect(failure.message).toContain("SECRET-STDERR");
+      return failure.modelText;
+    };
+    expect(await read("nowhere")).toBe(start);
+    expect(await read("its start")).toBe(`tool 'fake_echo' failed after 2 attempts: attempt 1: unfinished; attempt 2: McpConnectError: ${start}`);
   },
   SLOW,
 );

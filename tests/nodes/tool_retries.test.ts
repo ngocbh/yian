@@ -17,6 +17,8 @@ import { type Scheduler, virtualScheduler } from "../../src/platform.ts";
 import { NodeStepRecord } from "../../src/runtime/log.ts";
 import type { ToolContext } from "../../src/tools/context.ts";
 import {
+  MODEL_TEXT,
+  ownModelText,
   PermanentToolError,
   TOOL_ERROR,
   ToolCheckError,
@@ -320,6 +322,82 @@ test("a resumed start continues the numbering and re-waits", async () => {
       "attempt 2: TimeoutError: b; attempt 3: unfinished; attempt 4: TimeoutError: d",
   );
   expect((error as Error).cause).toBe(timeout);
+});
+
+/** The recorded steps of attempt 1's failure with `TimeoutError: a`, then attempt 2's start. */
+const FAILED_ONCE: readonly ValueRecord[] = [
+  { kind: "tool_attempt", event: "failed", attempt: 1n, error: { type: "TimeoutError", message: "a" }, retry_in: 1 },
+  { kind: "tool_attempt", event: "started", attempt: 2n },
+];
+
+/** Run a TOOL node calling `flaky` as start number `starts`, after the recorded `prior`; return what it threw. */
+async function failedStart(flaky: FunctionTool, retries: number, starts: number, prior: readonly ValueRecord[] = []): Promise<Error> {
+  const node = new ToolNode("call", { toolId: "flaky", retries });
+  const steps = new NodeSteps(starts, [...prior], () => 0);
+  const { scheduler } = recordingScheduler();
+  return (await rejected(node.run({}, { tools: new ToolSet({ flaky }), scheduler, random: () => 1, steps }))) as Error;
+}
+
+test("a start after one that was cut off lists it as unfinished when its call fails, whatever retries: is", async () => {
+  const cut = "attempt 1: unfinished; attempt 2";
+  for (const thrown of [new TimeoutError("b"), new PermanentToolError("b"), new ToolCheckError("b")]) {
+    const error = await failedStart(new FlakyTool([thrown]).tool, 0, 2);
+    expect(error).toBeInstanceOf(ToolAttemptsFailed);
+    expect([error.message, error.cause]).toEqual([`tool 'flaky' failed after 2 attempts: ${cut}: ${thrown.name}: b`, thrown]);
+  }
+  const permanent = await failedStart(new FlakyTool([new PermanentToolError("b")]).tool, 3, 2);
+  expect(permanent.message).toBe(`tool 'flaky' failed after 2 attempts: ${cut}: PermanentToolError: b`);
+});
+
+test("a cut-off call whose arguments the tool's validator then refuses fails with its outcome unknown", async () => {
+  let calls = 0;
+  const refusing = (refusal: () => { issues: { message: string }[] }) =>
+    new FunctionTool({
+      name: "flaky",
+      description: "Take nothing any more.",
+      parametersJsonSchema: { type: "object", properties: {} },
+      parametersValidator: { "~standard": { version: 1, vendor: "test", validate: refusal } },
+      execute: () => ++calls,
+    });
+  const closed = refusing(() => ({ issues: [{ message: "the window is closed" }] }));
+  const why = "tool 'flaky' arguments failed its validator: the window is closed";
+  const cutShort = (reason: string) =>
+    `the call was interrupted and its outcome is unknown; it can't run again: ${reason}. Check its effect before retrying`;
+  for (const retries of [0, 2]) {
+    expect((await failedStart(closed, retries, 1)).message).toBe(why);
+    const cut = await failedStart(closed, retries, 2);
+    expect([cut.name, cut.message, (cut.cause as Error).message]).toEqual(["PermanentToolError", cutShort(why), why]);
+    // Cut in its second attempt, after one that failed; then in none, as it waited to retry.
+    expect((await failedStart(closed, retries, 2, FAILED_ONCE)).message).toBe(
+      `tool 'flaky' failed after 3 attempts: attempt 1: TimeoutError: a; attempt 2: unfinished; attempt 3: PermanentToolError: ${cutShort(why)}`,
+    );
+    expect((await failedStart(closed, retries, 2, FAILED_ONCE.slice(0, 1))).message).toBe(why);
+  }
+  // What a model may read of the refusal, in place of its message, is what it reads of the failure.
+  const secret = refusing(() => {
+    throw Object.assign(new Error("SECRET"), { [MODEL_TEXT]: "the check failed" });
+  });
+  const hidden = await failedStart(secret, 0, 2);
+  expect([hidden.message, ownModelText(hidden)]).toEqual([cutShort("SECRET"), cutShort("the check failed")]);
+  const listed = await failedStart(secret, 0, 2, FAILED_ONCE);
+  expect(listed.message).toContain("SECRET");
+  expect(ownModelText(listed)).toEndWith(`attempt 3: PermanentToolError: ${cutShort("the check failed")}`);
+  expect(calls).toBe(0);
+});
+
+test("a stop while a cut-off call's arguments are checked is the stop, not a refusal", async () => {
+  const stop = new AbortController();
+  const reason = new Error("stopped");
+  const flaky = new FunctionTool({
+    name: "flaky",
+    description: "Stop the run as its arguments are checked.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    parametersValidator: { "~standard": { version: 1, vendor: "test", validate: (value) => (stop.abort(reason), { value }) } },
+    execute: () => "never called",
+  });
+  const node = new ToolNode("call", { toolId: "flaky", retries: 0 });
+  const steps = new NodeSteps(2, [], () => 0);
+  expect(await rejected(node.run({}, { tools: new ToolSet({ flaky }), signal: stop.signal, steps }))).toBe(reason);
 });
 
 test("a permanent error on the first attempt fails unchanged", async () => {

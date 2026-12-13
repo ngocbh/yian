@@ -14,7 +14,7 @@
 
 import fs from "node:fs";
 import os from "node:os";
-import { dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { compareCodeUnits, Failure, OriginRef, reprText } from "../diagnostics.ts";
 import { AUTHOR_KINDS, type Author, isAuthorKind } from "../memory/base.ts";
@@ -2176,29 +2176,42 @@ export class JsonlRunLog implements RunLog {
   }
 
   /**
-   * Create a new owner-only (0600) log at `path`, lock it, and sync its folder so the new file
-   * survives a power loss. An existing path is never replaced. A failure after the file is created
-   * closes it and releases the lock; the empty file stays.
+   * Lock and create a new owner-only (0600) log at `path`, and sync its folder so the new file
+   * survives a power loss. An existing path is never replaced. The lock is taken first, so a busy
+   * one makes no log, and no process sees the new log without its writer. A failure after the file
+   * is created closes it and releases the lock; the empty file stays, as its path may name another
+   * by then.
    *
    * @param options.clock The clock appends read their times from (default `Date.now`).
    * @throws RangeError when `runId` isn't a non-empty string or holds a lone surrogate; nothing
    *   is created then.
    * @throws TypeError when the clock isn't a function; nothing is created then.
    * @throws Error `run log <path> is locked by another writer (is the run still active?)`, with
-   *   the busy `FileLockError` as `cause`.
+   *   the busy `FileLockError` as `cause`; `run log <path> was replaced while being opened` when
+   *   its folder was moved or replaced meanwhile.
    * @throws the `fs` error (`code` `EEXIST` for an existing path, or the folder sync's), and other
    *   `lockFile` errors.
    */
   static create(path: string, runId: string, options: RunLogOptions = {}): JsonlRunLog {
     const canonicalRunId = validatedRunId(runId);
     const clock = logClock(options);
-    const { O_CREAT, O_EXCL, O_RDWR } = fs.constants;
-    const fd = fs.openSync(path, O_RDWR | O_CREAT | O_EXCL, 0o600);
-    let lock: FileLock | undefined;
+    // Checked before the lock, so an existing file gets no lock file beside it.
+    if (fs.lstatSync(path, { throwIfNoEntry: false }) !== undefined) throw alreadyExists(path);
+    const folder = fs.realpathSync(dirname(path));
+    const real = join(folder, basename(path));
+    const before = fs.statSync(folder, { bigint: true });
+    const lock = lockRunLog(path, real);
+    let fd: number | undefined;
     try {
+      const { O_CREAT, O_EXCL, O_RDWR } = fs.constants;
+      fd = fs.openSync(path, O_RDWR | O_CREAT | O_EXCL, 0o600);
       // The open's mode is masked by the umask.
       fs.fchmodSync(fd, 0o600);
-      lock = lockRunLog(path, fd);
+      // In a folder put in this one's place since the lock was taken, the log would have no lock
+      // beside it: a second writer could take one there. The empty file stays in that folder.
+      const after = fs.statSync(folder, { bigint: true, throwIfNoEntry: false });
+      if (after?.dev !== before.dev || after.ino !== before.ino) throw replacedWhileOpened(path);
+      checkOpened(path, real, fd);
       syncFolder(dirname(path));
       return new JsonlRunLog(path, canonicalRunId, fd, lock, clock, [], 0);
     } catch (error) {
@@ -2240,7 +2253,9 @@ export class JsonlRunLog implements RunLog {
     const fd = openRegular(path, fs.constants.O_RDWR);
     let lock: FileLock | undefined;
     try {
-      lock = lockRunLog(path, fd);
+      const real = fs.realpathSync(path);
+      lock = lockRunLog(path, real);
+      checkOpened(path, real, fd);
       const known = options.known ?? null;
       if (known !== null) {
         const stat = fs.fstatSync(fd, { bigint: true });
@@ -2274,6 +2289,11 @@ export class JsonlRunLog implements RunLog {
   /** The log's first record, read without reading the others. */
   first(): RecordEnvelope | undefined {
     return this.#unread?.first ?? this.#records[0];
+  }
+
+  /** The opened file's stats, whatever its path names by now; the log must not be closed. */
+  stat(): fs.BigIntStats {
+    return fs.fstatSync(this.#fd, { bigint: true });
   }
 
   /** Iterate the records retained when the iteration starts. */
@@ -4166,41 +4186,41 @@ function decodeCompletePrefix(data: Uint8Array, path: string): RecordEnvelope[] 
 }
 
 /**
- * Take the writer's lock on the log at `path`, opened as `fd`, waiting only `lockFile`'s brief
- * busy wait. The lock is the sibling `<real>.lock` of the log's resolved path, so every path to the
- * log through linked folders shares it.
+ * Take the writer's lock on the log at `path`, whose real path is `real`, waiting only `lockFile`'s
+ * brief busy wait. The lock is the sibling `<real>.lock`, so every path to the log through linked
+ * folders shares it.
  *
  * @throws Error naming the log and the likely cause when another writer holds it, with the busy
- *   `FileLockError` as `cause`; `run log <path> was replaced while being opened` when the
- *   resolved path no longer names `fd`'s file once locked (the lock is released then). The `fs`
- *   errors and other `lockFile` errors propagate.
+ *   `FileLockError` as `cause`. Other `lockFile` errors propagate.
  */
-function lockRunLog(path: string, fd: number): FileLock {
-  const real = fs.realpathSync(path);
-  let lock: FileLock;
+function lockRunLog(path: string, real: string): FileLock {
   try {
-    lock = lockFile(`${real}.lock`);
+    return lockFile(`${real}.lock`);
   } catch (error) {
     if (error instanceof FileLockError && error.reason === "busy") {
       throw new Error(`run log ${path} is locked by another writer (is the run still active?)`, { cause: error });
     }
     throw error;
   }
-  try {
-    const opened = fs.fstatSync(fd, { bigint: true });
-    const resolved = fs.statSync(real, { bigint: true });
-    if (opened.dev !== resolved.dev || opened.ino !== resolved.ino) {
-      throw new Error(`run log ${path} was replaced while being opened`);
-    }
-    return lock;
-  } catch (error) {
-    try {
-      lock.release();
-    } catch {
-      // The identity error explains the failure; a release error would mask it.
-    }
-    throw error;
+}
+
+/**
+ * Check, once locked, that the log at `path`, opened as `fd`, is the file at `real`, whose lock is
+ * held: a folder or file moved meanwhile would leave the log with another lock.
+ *
+ * @throws Error `run log <path> was replaced while being opened` when it isn't.
+ */
+function checkOpened(path: string, real: string, fd: number): void {
+  const opened = fs.fstatSync(fd, { bigint: true });
+  const resolved = fs.statSync(real, { bigint: true, throwIfNoEntry: false });
+  if (opened.dev !== resolved?.dev || opened.ino !== resolved.ino) {
+    throw replacedWhileOpened(path);
   }
+}
+
+/** The error of a log at `path` whose file or folder another took the place of while it was opened. */
+function replacedWhileOpened(path: string): Error {
+  return new Error(`run log ${path} was replaced while being opened`);
 }
 
 /**
@@ -4264,6 +4284,16 @@ export function hardLinked(path: string): NodeJS.ErrnoException {
   });
 }
 
+/** The `EEXIST` error for a new run log whose `path` is taken, shaped as Node's own. */
+function alreadyExists(path: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`EEXIST: file already exists, open '${path}'`), {
+    code: "EEXIST",
+    errno: -os.constants.errno.EEXIST,
+    syscall: "open",
+    path,
+  });
+}
+
 /**
  * Open the run log at `path` with `flags` and return its descriptor. A symlink at `path` itself is
  * never followed; folders on the way to it may be links.
@@ -4300,8 +4330,8 @@ function openRegular(path: string, flags: number): number {
   return fd;
 }
 
-/** Release `fd` and `lock` after a failed `create` or `resume`, ignoring release errors. */
-function releaseAfterFailure(fd: number, lock: FileLock | undefined): void {
+/** Release `fd` and `lock`, each when taken, after a failed `create` or `resume`, ignoring release errors. */
+function releaseAfterFailure(fd: number | undefined, lock: FileLock | undefined): void {
   try {
     release(fd, lock);
   } catch {
@@ -4309,10 +4339,10 @@ function releaseAfterFailure(fd: number, lock: FileLock | undefined): void {
   }
 }
 
-/** Close `fd` and release `lock` (when taken); the release runs even when the close throws. */
-function release(fd: number, lock: FileLock | undefined): void {
+/** Close `fd` and release `lock`, each when taken; the release runs even when the close throws. */
+function release(fd: number | undefined, lock: FileLock | undefined): void {
   try {
-    fs.closeSync(fd);
+    if (fd !== undefined) fs.closeSync(fd);
   } finally {
     lock?.release();
   }

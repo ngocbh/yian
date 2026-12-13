@@ -304,8 +304,9 @@ const SQLITE_CANTOPEN = 14;
 const SQLITE_NOTADB = 26;
 
 /**
- * How long `lockFile` lets SQLite retry before it reports busy. A probe's shared lock lasts
- * microseconds, so this rides it out; a real holder keeps the lock and is still reported busy.
+ * How long `lockFile` lets SQLite retry before it reports busy, blocking its thread. A probe's
+ * shared lock lasts microseconds on a local disk, so this rides it out; on a network disk it can
+ * last longer, and `retryBusy` tries again.
  */
 const LOCK_BUSY_WAIT_MS = 50;
 
@@ -316,9 +317,9 @@ function primaryCode(error: unknown): number {
 
 /**
  * Take the exclusive lock on the file at `path`, creating it empty with mode 0600
- * when missing. It waits up to 50 ms for the lock, so a probe (`isLocked`) or another
- * contender mid-attempt never makes it fail; a holder that keeps the lock past that
- * is reported busy.
+ * when missing. It blocks for up to 50 ms while the lock is busy, which rides out most probes
+ * (`isLocked`) and other contenders mid-attempt; a lock still busy then is reported so. Take it
+ * through `retryBusy` or `waitForLock`, which try again, unless the caller tries again itself.
  *
  * The lock is a SQLite exclusive transaction, so the kernel frees it when the
  * process dies; the file stays 0 bytes, no sibling file appears, and the file is
@@ -401,7 +402,7 @@ export function lockFile(path: string, { private: isPrivate = false }: { private
  * A missing path or one that isn't a regular file is `false`, and is never opened
  * or created. Otherwise this reads the schema under a shared lock, without waiting,
  * so two probes never see each other as held; a `lockFile` racing that brief read
- * waits it out. A foreign file is `false`. When SQLite can't open the file, a path that has
+ * waits for it. A foreign file is `false`. When SQLite can't open the file, a path that has
  * since vanished is `false`; any other cause (such as no read permission) rethrows
  * the driver error, so a held lock is never reported free. Other errors propagate.
  */
@@ -1070,6 +1071,32 @@ export async function waitForLock(
       await scheduler.sleep(step, signal);
       remaining -= step;
     }
+  }
+}
+
+/** How many more times `retryBusy` tries a busy lock, and how long it sleeps before each, in milliseconds. */
+const BUSY_RETRIES = 3;
+const BUSY_RETRY_MS = 50;
+
+/**
+ * @internal Return what `take` returns, which takes a lock with `lockFile`, calling it again up to 3 more
+ * times, 50 ms apart, while it throws the lock's busy error or an error over it. For a caller that
+ * must hear soon of a lock another holder keeps, about a third of a second, but not of one that a
+ * probe from another process keeps busy for a moment, as it can on a network disk. `take` must leave
+ * nothing behind when it fails busy, and read again what it reads under the lock.
+ *
+ * Every other error is thrown at once. Once `signal` aborts, a sleep rejects with its reason and
+ * `take` isn't called again. The sleeps are the system clock's, as the other holder's time is.
+ */
+export async function retryBusy<T>(take: () => T, signal: AbortSignal | null = null): Promise<T> {
+  for (let left = BUSY_RETRIES; ; left -= 1) {
+    try {
+      return take();
+    } catch (error) {
+      const lock = error instanceof Error && error.cause instanceof FileLockError ? error.cause : error;
+      if (left === 0 || !(lock instanceof FileLockError) || lock.reason !== "busy") throw error;
+    }
+    await realScheduler.sleep(BUSY_RETRY_MS, signal ?? undefined);
   }
 }
 

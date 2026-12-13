@@ -49,7 +49,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, realpathSync, rmdirSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { types } from "node:util";
 
@@ -148,7 +148,7 @@ import {
   type OutputContract,
   type Parameter,
 } from "./nodes/contracts.ts";
-import { FileLockError, isLocked, isMissingPath, processWarn, realScheduler, type Scheduler, syncFolder, VERSION, warn } from "./platform.ts";
+import { FileLockError, isLocked, isMissingPath, processWarn, realScheduler, retryBusy, type Scheduler, syncFolder, VERSION, warn } from "./platform.ts";
 import {
   type BackgroundCall,
   type BackgroundDelivery,
@@ -646,10 +646,13 @@ export class RunBusyError extends Error {
  */
 const BACKGROUND = new BackgroundOwners({ deliver: deliverNote, warn: processWarn });
 
-/** Deliver a background call's note `op` with `delivery`, keeping the note's own `by`; a busy log reads as busy. */
+/**
+ * Deliver a background call's note `op` with `delivery`, keeping the note's own `by`; a busy log reads
+ * as busy at the first try, since the owner waits and tries again, and stops as this process detaches.
+ */
 async function deliverNote(log: string, op: DeliveryOp, delivery: unknown): Promise<DeliverResult> {
   try {
-    const { seq, record } = await deliverTo(log, op, { ...(delivery as DeliveryOptions), by: op.by ?? null });
+    const { seq, record } = await deliverTo(log, op, { ...(delivery as DeliveryOptions), by: op.by ?? null }, { tryOnce: true });
     return { seq, record };
   } catch (error) {
     if (error instanceof RunBusyError) return { busy: true };
@@ -934,13 +937,19 @@ function settledResult(log: string, call: BackgroundCall | undefined): string | 
 
 /**
  * Open the log at `locator` under its lock; while the file is the one `idle` left, without reading
- * it.
+ * it. Each call opens the file again and reads it only under the lock, so it can be tried again
+ * (`retryBusy`).
  *
  * @throws RunBusyError when another writer holds the lock; the log's other open errors.
  */
 function openLog(locator: string, clock: () => number, idle: IdleRun | null): JsonlRunLog {
+  return locked(locator, () => JsonlRunLog.resume(locator, { clock, known: idle }));
+}
+
+/** Return the log at `locator` that `open` takes the lock of, its busy error as a `RunBusyError`. */
+function locked(locator: string, open: () => JsonlRunLog): JsonlRunLog {
   try {
-    return JsonlRunLog.resume(locator, { clock, known: idle });
+    return open();
   } catch (error) {
     const cause = (error as Error | null)?.cause;
     if (cause instanceof FileLockError && cause.reason === "busy") throw new RunBusyError(locator, { cause });
@@ -992,17 +1001,13 @@ async function liveOrHold<T>(
 }
 
 /**
- * Return `idle` when the log is the same file, ends where it left it, and this call would rebuild
- * the same state (with `hostFlow`, the code-built flow it was given, or `null`); else `null`.
+ * Return `idle` when `authority` opened the file it left, ends where it left it, and this call would
+ * rebuild the same state (with `hostFlow`, the code-built flow it was given, or `null`); else `null`.
+ * The opened file counts, not what its path names: a folder can move while a call waits.
  */
-function reusable(
-  idle: IdleRun | null,
-  authority: JsonlRunLog,
-  key: string,
-  hostFlow: ComposedFlow | null,
-): IdleRun | null {
+function reusable(idle: IdleRun | null, authority: JsonlRunLog, hostFlow: ComposedFlow | null): IdleRun | null {
   if (idle === null) return null;
-  const stat = statSync(key, { bigint: true });
+  const stat = authority.stat();
   if (idle.state.runId !== authority.runId || idle.lastSeq !== authority.nextSequence - 1) return null;
   if (idle.size !== stat.size || idle.dev !== stat.dev || idle.ino !== stat.ino || idle.mtimeNs !== stat.mtimeNs) {
     return null;
@@ -1010,16 +1015,18 @@ function reusable(
   return idle.hostFlow === hostFlow ? idle : null;
 }
 
-/** The idle entry for a waiting `state`, read while the lock is held; `null` for any other state. */
+/**
+ * The idle entry for a waiting `state` of the file `authority` opened, read while the lock is held;
+ * `null` for any other state.
+ */
 function idleRun(
   state: RunState,
   flow: ComposedFlow,
-  key: string,
   authority: JsonlRunLog,
   hostFlow: ComposedFlow | null,
 ): IdleRun | null {
   if (state.result !== null || state.waits.waiting.size === 0) return null;
-  const stat = statSync(key, { bigint: true });
+  const stat = authority.stat();
   return {
     kind: "idle",
     state,
@@ -1275,6 +1282,8 @@ export interface BackgroundRunOptions {
  * @throws RangeError naming the input when a memory refuses to open or snapshot, or an Error with
  *   the OS error's code when that failed (`RunMemories.open`).
  * @throws The signal's reason when it aborts.
+ * @throws RunBusyError when another holder has the lock of the new `log`; nothing is created, so the
+ *   run can be started again.
  * @throws Error (code `EEXIST`) when `log` names an existing path, and the `fs` error when the log
  *   can't be created, locked, written or synced. Once the run's result is in, a failure to close
  *   the log is a warning (`warn`), not an error, so the host never makes the run again.
@@ -1885,21 +1894,25 @@ async function startRun(
     const clock = () => scheduler.now();
     // Preparation precedes durable-file creation, so invalid initialization cannot leave an empty
     // path behind.
-    authority =
-      locator === null
-        ? new MemoryRunLog(canonicalRunId, { clock })
-        : JsonlRunLog.create(locator, canonicalRunId, { clock });
     let segment: (() => SegmentBackground | null) | null = null;
-    if (locator !== null) {
-      // The file's real path, as `advance` resolves it: `create` made a new regular file, so only
-      // its folder can be a link.
-      const key = join(realpathSync(dirname(locator)), basename(locator));
+    if (locator === null) authority = new MemoryRunLog(canonicalRunId, { clock });
+    else {
+      const { opened, key } = await retryBusy(() => {
+        // The file's real path, as `advance` resolves it: `create` makes a new regular file, so only
+        // its folder can be a link.
+        const real = join(realpathSync(dirname(locator)), basename(locator));
+        const created = locked(locator, () => JsonlRunLog.create(locator, canonicalRunId, { clock }));
+        // In the tick that makes the file, so no other call here finds it unheld. `create` is
+        // exclusive, so an entry under this path is of a log that is gone: an idle run's, or a
+        // call's that still waits for that log's lock. Such a call finds this log when it tries
+        // again, and lands in this run if the lock is free by then.
+        runHold = hold(real, null);
+        return { opened: created, key: real };
+      }, signal);
+      authority = opened;
       logKey = { key, runId: canonicalRunId };
-      // `create` was exclusive, so an entry under this path is stale.
-      runHold = hold(key, null);
-      const opened = authority as JsonlRunLog;
       const hostFlow = flow.source === null ? flow : null;
-      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      keep = () => idleRun(state, flow, opened, hostFlow);
       const delivery = { env, flow: hostFlow };
       // Once the run start is committed: the owner reads the run's id and recorded limits.
       segment = () => segmentBackground(state, key, { log: log!, delivery, scheduler, options: options.background ?? null });
@@ -2411,17 +2424,17 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
     // The run log, once the segment opens its modules.
     let identity: RunLogIdentity | null = null;
     try {
-      authority = openLog(locator, clock, runHold.idle);
+      authority = await retryBusy(() => openLog(locator, clock, runHold.idle), signal);
       const opened = authority;
       const start = startRecord(authority.first());
       // Values like AGENT_RETRIES change the loaded flow, so they are checked before it loads.
       checkRecorded(start.defaults);
       checkCodeRoot(log, start, root);
-      const kept = reusable(runHold.idle, authority, key, hostFlow);
+      const kept = reusable(runHold.idle, authority, hostFlow);
       const flow = kept?.flow ?? (await resumedFlow(log, start, hostFlow));
       const state = kept?.state ?? replayRunLog(flow, authority);
       settingUp = state;
-      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      keep = () => idleRun(state, flow, opened, hostFlow);
       // Checked before any early return, so a bad binding is never silently ignored.
       const recordedMemories = startMemories(flow.input, state);
       const memoryBound = resumeBindings(flow.input, options.memory ?? null, recordedMemories);
@@ -2776,6 +2789,8 @@ export interface SendOptions extends DeliveryOptions {
    * appends nothing and returns this send's seq, so a host that lost the reply can send again.
    */
   key?: string | null;
+  /** @internal Try a busy log's lock once, for a caller that waits and sends again itself. */
+  tryOnce?: boolean;
 }
 
 /**
@@ -2788,16 +2803,25 @@ interface Delivered {
   readonly record: RunRecord | null;
 }
 
+/** How `deliverTo` makes one delivery. */
+interface DeliverHow {
+  /** Sees the state just before the delivery, synchronously, when there is one. */
+  before?: (state: RunState) => void;
+  /** Delivers from the opened log alone, when no state of the run is kept. */
+  fromRecords?: (authority: JsonlRunLog, by: Author | null) => Delivered;
+  /** Try a busy lock once, for a caller that waits and tries the whole delivery again itself. */
+  tryOnce?: boolean;
+}
+
 /**
  * Deliver `op` to the run at `log`: through this process's engine when it is moving the run,
- * else under the log's lock, which is taken without blocking and released before this returns,
- * telling this process's owner of the run's background calls what it appended. A cancel of
- * background calls is followed, the same way, by the quiet notes it owes (`sendCancelNotes`).
- * Offline, a waiting run's registry entry is reused while the log is the file it left; otherwise
- * `fromRecords`, when given, delivers from the opened log alone, else the recorded flow is
- * compiled and the log replayed, as `advance` does. A refused delivery keeps the entry. `before`
- * sees the state just before the delivery, synchronously, when there is one. `options.by` is
- * checked first and goes with `op`, and to `fromRecords`.
+ * else under the log's lock, which is tried again while busy (`retryBusy`) unless `how.tryOnce`,
+ * and released before this returns, telling this process's owner of the run's background calls what
+ * it appended. A cancel of background calls is followed, the same way, by the quiet notes it owes
+ * (`sendCancelNotes`). Offline, a waiting run's registry entry is reused while the log is the file
+ * it left; otherwise `how.fromRecords`, when given, delivers, else the recorded flow is compiled and
+ * the log replayed, as `advance` does. A refused delivery keeps the entry. `options.by` is checked
+ * first and goes with `op`, and to `how.fromRecords`.
  *
  * @throws RangeError when `options` holds `apiKey` or `headers` (`refuseCredentials`).
  * @throws TypeError, RangeError when `options.by` isn't an author or null (`validatedBy`).
@@ -2806,8 +2830,7 @@ async function deliverTo(
   log: string,
   bare: DeliveryOp,
   options: DeliveryOptions,
-  before: (state: RunState) => void = () => {},
-  fromRecords: ((authority: JsonlRunLog, by: Author | null) => Delivered) | null = null,
+  { before = () => {}, fromRecords, tryOnce = false }: DeliverHow = {},
 ): Promise<Delivered> {
   refuseCredentials(options);
   const by = validatedBy(options.by, "a host call's by");
@@ -2843,12 +2866,15 @@ async function deliverTo(
     let appended = false;
     try {
       // A delivery carries no deadline, so its record time is the wall clock's.
-      authority = openLog(locator, () => Date.now(), runHold.idle);
+      const open = () => openLog(locator, () => Date.now(), runHold.idle);
+      authority = tryOnce ? open() : await retryBusy(open);
       const opened = authority;
       const start = startRecord(authority.first());
       checkRecorded(start.defaults);
-      const kept = reusable(runHold.idle, authority, key, hostFlow);
-      if (kept === null && fromRecords !== null) {
+      // Again under the lock: the log may have been replaced while this call waited for it.
+      checkCodeRoot(log, start, root);
+      const kept = reusable(runHold.idle, authority, hostFlow);
+      if (kept === null && fromRecords !== undefined) {
         const delivered = fromRecords(opened, by);
         appended = delivered.record !== null;
         // Only a run's cancel delivers from the records alone.
@@ -2858,7 +2884,7 @@ async function deliverTo(
       const flow = kept?.flow ?? (await resumedFlow(log, start, hostFlow));
       const state = kept?.state ?? replayRunLog(flow, authority);
       // Set before preparing: a refused delivery changes nothing, so the state stays reusable.
-      keep = () => idleRun(state, flow, key, opened, hostFlow);
+      keep = () => idleRun(state, flow, opened, hostFlow);
       before(state);
       const prepared = prepareDelivery(state, op);
       if (prepared === null) return { seq: null, events: [], record: null };
@@ -2892,10 +2918,10 @@ async function deliverTo(
  * it next takes from the inbox.
  *
  * Through this process's engine when it is moving the run (the options are ignored then, though a
- * `codeRoot` other than the recorded one is still refused); else under the log's lock, taken without
- * blocking, reusing the state of a waiting run this process left while the log is unchanged, or
- * compiling the recorded flow and replaying the log as `advance` does. A send doesn't move the run:
- * `advance` does (or the live engine).
+ * `codeRoot` other than the recorded one is still refused); else under the log's lock, reusing the
+ * state of a waiting run this process left while the log is unchanged, or compiling the recorded flow
+ * and replaying the log as `advance` does. A lock another process holds is tried again a few times,
+ * for about a third of a second. A send doesn't move the run: `advance` does (or the live engine).
  *
  * @param log The run's JSONL log.
  * @param inbox The name of one of the flow's `Inbox(T)` inputs.
@@ -2927,7 +2953,7 @@ export async function send(log: string, inbox: string, event: unknown, options: 
   const key = options.key ?? null;
   if (key !== null && typeof key !== "string") throw new YianTypeError("a send's key must be a string or null");
   if (key === "") throw new YianRangeError("a send's key must be a non-empty string");
-  return (await deliverTo(log, { kind: "send", inbox, event, key }, options)).seq!;
+  return (await deliverTo(log, { kind: "send", inbox, event, key }, options, { tryOnce: options.tryOnce })).seq!;
 }
 
 /**
@@ -3135,14 +3161,16 @@ export async function withdraw(
   const by = validatedBy(options.by, "a host call's by");
   let taken: WithdrawnEvent[] = [];
   let earlier: number[] = [];
-  const { seq } = await deliverTo(log, { kind: "withdraw", inbox, events }, options, (state) => {
-    // Read before the record drops the values, in the delivery's synchronous section.
-    taken = withdrawnSends(state, inbox, by, events).map((event) => ({
-      seq: event,
-      value: copyValue(state.inboxEvents.get(event)!.toObject()),
-      by: state.sendBy.get(event) ?? null,
-    }));
-    earlier = (events ?? []).filter((event) => wasWithdrawn(state, event));
+  const { seq } = await deliverTo(log, { kind: "withdraw", inbox, events }, options, {
+    before: (state) => {
+      // Read before the record drops the values, in the delivery's synchronous section.
+      taken = withdrawnSends(state, inbox, by, events).map((event) => ({
+        seq: event,
+        value: copyValue(state.inboxEvents.get(event)!.toObject()),
+        by: state.sendBy.get(event) ?? null,
+      }));
+      earlier = (events ?? []).filter((event) => wasWithdrawn(state, event));
+    },
   });
   const withdrawn = seq === null ? [] : taken;
   if (events === null) return withdrawn;
@@ -3193,15 +3221,12 @@ export async function cancel(log: string, options: DeliveryOptions = {}): Promis
     const events = [new RunCancelled(), ...closed.map((call) => new CallClosed({ callId: call.callId, reason: "cancelled" }))];
     return { seq: envelope.seq, events, record: envelope.record };
   };
-  await deliverTo(
-    log,
-    { kind: "cancel" },
-    options,
-    (state) => {
+  await deliverTo(log, { kind: "cancel" }, options, {
+    before: (state) => {
       open = openHostCalls(state.waits, (call) => stateArguments(state, call));
     },
     fromRecords,
-  );
+  });
   return open;
 }
 
@@ -3343,11 +3368,13 @@ export async function interrupt(log: string, inbox: string, options: InterruptOp
   let inBackground: string[] = [];
   let over = false;
   const op: DeliveryOp = { kind: "interrupt", inbox, until, seen, cancelBackground };
-  const { seq, events, record } = await deliverTo(log, op, options, (state) => {
-    over = pickedUpSince(state, seen);
-    open = openHostCalls(state.waits, (call) => stateArguments(state, call));
-    released = [...state.waits.calls.values()].filter((call) => call.state === "released").map((call) => call.callId);
-    inBackground = openOnInbox(state.background, inbox).map((call) => call.handle);
+  const { seq, events, record } = await deliverTo(log, op, options, {
+    before: (state) => {
+      over = pickedUpSince(state, seen);
+      open = openHostCalls(state.waits, (call) => stateArguments(state, call));
+      released = [...state.waits.calls.values()].filter((call) => call.state === "released").map((call) => call.callId);
+      inBackground = openOnInbox(state.background, inbox).map((call) => call.handle);
+    },
   });
   const closed = new Set(events.flatMap((event) => (event instanceof CallClosed ? [event.callId] : [])));
   const nodes = record instanceof InterruptedRecord ? [...record.nodes] : [];

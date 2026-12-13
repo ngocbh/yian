@@ -5,7 +5,7 @@
  * temp logs, with scripted models.
  */
 
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15,7 +15,7 @@ import { ToolCallStarted } from "../src/events.ts";
 import type { ChatModel } from "../src/llm/events.ts";
 import { type ScriptedReply, ScriptedModel } from "../src/llm/testing.ts";
 import { toolLimitText } from "../src/nodes/agent/results.ts";
-import { isLocked, virtualScheduler, withWarnings } from "../src/platform.ts";
+import { isLocked, lockFile, virtualScheduler, withWarnings } from "../src/platform.ts";
 import { isActionMessage } from "../src/nodes/base.ts";
 import {
   advance,
@@ -1791,6 +1791,29 @@ test("disposeBackground detaches: the calls abort with BackgroundDetached and th
   await settleTicks();
   expect(sendsOf(log).filter((send) => send.key?.startsWith("background:"))).toEqual([]);
   await disposeBackground(); // every log; nothing left, no throw
+});
+
+test("disposeBackground waits for one try at a busy log at most, not for a send's further ones", async () => {
+  const { log, build } = await movedCallWithNotes();
+  const { resume } = JsonlRunLog;
+  let tries = 0;
+  let detached: Promise<void> | null = null;
+  const spy = spyOn(JsonlRunLog, "resume").mockImplementation((...args) => {
+    tries += 1;
+    detached ??= disposeBackground(log);
+    return Reflect.apply(resume, JsonlRunLog, args);
+  });
+  const holder = lockFile(`${realpathSync(log)}.lock`);
+  try {
+    build.finish("built");
+    await until(() => detached !== null);
+    await detached;
+    expect(tries).toBe(1);
+  } finally {
+    spy.mockRestore();
+    holder.release();
+  }
+  expect(backgroundSends(log)).toEqual([]);
 });
 
 test("an owner learns of a cancel made by another process and aborts its call", async () => {

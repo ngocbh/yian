@@ -173,6 +173,8 @@ const ALLOWED: Record<string, string> = {
   "cli/memory_bind.ts: ENTRY_TIMEOUT_MS": "wait for the system to look up the account's entry",
   "platform.ts: LOCK_POLL_MS": "sleep between tries on a busy file lock",
   "platform.ts: LOCK_BUSY_WAIT_MS": "wait a file lock attempt gives another connection's brief lock",
+  "platform.ts: BUSY_RETRIES": "how many more times a call tries a busy file lock",
+  "platform.ts: BUSY_RETRY_MS": "sleep between a call's few tries on a busy file lock",
   "cli/index.ts: ORPHAN_EXIT_MS":
     "fixed wait before a run --json child whose parent died exits, standing in for the second signal",
   // Provider contracts.

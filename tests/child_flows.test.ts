@@ -3,7 +3,7 @@
  * driver over a held clock, from flows loaded with a temporary folder as their code root, with host
  * hooks that do nothing unless a test gives its own.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5054,6 +5054,39 @@ describe("reports", () => {
           ),
       );
       expect(reports(log).map((each) => each.text)).toEqual(['run r1 waits for a message on inbox "messages"; said "echo: hi"']);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a report to a busy log tries its lock once before each wait on the driver's scheduler",
+    async () => {
+      const log = await boss();
+      const { resume } = JsonlRunLog;
+      let tries = 0;
+      const spy = spyOn(JsonlRunLog, "resume").mockImplementation((path, options) => {
+        if (path === log) tries += 1;
+        return Reflect.apply(resume, JsonlRunLog, [path, options]);
+      });
+      const { scheduler, open } = heldScheduler();
+      const before: number[] = [];
+      const children = childRuns({
+        scheduler: { now: () => scheduler.now(), sleep: (ms, signal) => (tries > 0 && before.push(tries), scheduler.sleep(ms, signal)) },
+      });
+      const owner = reporting(children, log);
+      const tools = childFlows(owner);
+      const holder = lockFile(`${log}.lock`);
+      try {
+        await owner.start(await flow(ECHO), {});
+        await settled(children, "r1");
+        await call(tools, "message", { run: "r1", inbox: "messages", text: "hi" });
+        open();
+        await until(() => before.length >= 3);
+        expect(before.slice(0, 3)).toEqual([1, 2, 3]);
+      } finally {
+        spy.mockRestore();
+        holder.release();
+      }
     },
     TIMEOUT,
   );

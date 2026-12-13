@@ -390,14 +390,15 @@ test("resume goes on with the saved login's new key", async () => {
 });
 
 test.each([
-  ["a login of its own", "other-key"],
-  ["no login", null],
-])("resume under another auth file, with %s, says to use the run's, and the run goes on there", async (_, key) => {
+  ["in another folder, with a login of its own", join("other", "auth.json"), "other-key"],
+  ["in another folder, with no login", join("other", "auth.json"), null],
+  ["in the same folder", "other.json", "other-key"],
+])("resume under another auth file, %s, says to use the run's, and the run goes on there", async (_, other, key) => {
   const flow = flowFile();
   await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
   const log = await unfinishedLog(flow, { envVar: null });
   const own = vars["YIAN_AUTH_FILE"]!;
-  vars["YIAN_AUTH_FILE"] = join(tmp, "other", "auth.json");
+  vars["YIAN_AUTH_FILE"] = join(own, "..", other);
   if (key !== null) await seedLogin(env, { provider: "openai", key, model: "gpt-5.5" });
   const before = readFileSync(log);
 
@@ -405,8 +406,8 @@ test.each([
 
   expect(result.code, result.output).toBe(1);
   expect(result.output).toContain(
-    "This run started with another auth file, which has the saved openai connection it uses; a resume needs that file, " +
-      "as YIAN_AUTH_FILE or `connections`",
+    "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or `connections`; " +
+      "if its login is gone, start a new run",
   );
   expect(result.output).not.toContain("yian auth");
   expect(result.output).not.toContain(own);

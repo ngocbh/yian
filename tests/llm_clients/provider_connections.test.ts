@@ -898,8 +898,8 @@ test("a pinned connection is read from the store given, never from the file its 
   expect(recorded).toEqual(storeConnection(id));
   // It says what a resume needs, without the path.
   const elsewhere =
-    "This run started with another auth file, which has the saved anthropic connection it uses; a resume needs that " +
-    "file, as YIAN_AUTH_FILE or `connections`";
+    "This run started with another auth file. Resume it with that file, as YIAN_AUTH_FILE or `connections`; " +
+    "if its login is gone, start a new run";
 
   // The same store at another path: the id finds its connection, whatever path was recorded.
   mkdirSync(join(home, "moved"), { mode: 0o700 });

@@ -146,6 +146,8 @@ export {
   nodeView,
   type NoteEvent,
   type NoteHold,
+  type OwedNote,
+  owedNotes,
   parseJson,
   type PendingCall,
   pendingCalls,

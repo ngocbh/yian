@@ -159,30 +159,35 @@ function settleWith(
 }
 
 /**
+ * Return the note `call` owes under `seq`, read from the log at `log`, and whether it says how the call
+ * ended: a send a hold took back, an end it held, written again with no time, since when it ended is
+ * unknown here, or the cancel note a cancel owes, timed by the cancel's record.
+ */
+export function owedNote(log: string, call: BackgroundCall, seq: number, limits: NoteLimits): { readonly event: object; readonly end: boolean } {
+  const envelope = runRecordAt(log, seq)?.envelope;
+  const record = envelope?.record;
+  const end = seq === (call.endSent ?? call.settledAt);
+  if (record instanceof PoolCommitRecord && record.value !== null) return { event: TypedValue.fromWire(record.value).toObject() as object, end };
+  // A call that owes ended as an end note, a lost note or a cancel note says.
+  const outcome = call.outcome as BackgroundSettledOutcome;
+  if (outcome === "lost") return { event: lostNote(call, limits), end };
+  if (outcome === "cancelled") return { event: cancelNote(call, call.why!, envelope?.at == null ? null : recordTimeMs(envelope.at), limits), end };
+  const result = record instanceof BackgroundSettledRecord ? (record.result ?? "") : "";
+  return { event: endNote(call, { outcome: outcome as CallEnd["outcome"], text: result, result }, { ...limits, now: null }).message, end };
+}
+
+/**
  * Send again each note `call` owes (a settled call, or an open one before its pick-up), whose owner
- * is gone, in the order owed, read from the log: a send a hold took back, an end it held, written
- * again with no time, since when it ended is unknown here, or the cancel note a cancel owes, timed
- * by the cancel's record. While a hold stands they are owed here instead, under the dead owner's
- * lease, and go at its release. A refused one follows `refusedNote`: an end that can never go
+ * is gone, in the order owed (`owedNote`). While a hold stands they are owed here instead, under the dead
+ * owner's lease, and go at its release. A refused one follows `refusedNote`: an end that can never go
  * settles the call `refused`, which drops what it owes; any other is dropped.
  */
 function sendOwed(call: BackgroundCall, ports: ReconcilePorts, owner: ReconcileOwner): void {
-  // A call that owes ended as an end note, a lost note or a cancel note says.
   const outcome = call.outcome as BackgroundSettledOutcome;
   const held = owner.held();
   if (held && !owner.borrow(call.owner)) return;
   for (const seq of call.owed) {
-    const envelope = runRecordAt(owner.key, seq)?.envelope;
-    const record = envelope?.record;
-    const end = seq === (call.endSent ?? call.settledAt);
-    let event: object;
-    if (record instanceof PoolCommitRecord && record.value !== null) event = TypedValue.fromWire(record.value).toObject() as object;
-    else if (outcome === "lost") event = lostNote(call, owner.limits());
-    else if (outcome === "cancelled") event = cancelNote(call, call.why!, envelope?.at == null ? null : recordTimeMs(envelope.at), owner.limits());
-    else {
-      const result = record instanceof BackgroundSettledRecord ? (record.result ?? "") : "";
-      event = endNote(call, { outcome: outcome as CallEnd["outcome"], text: result, result }, { ...owner.limits(), now: null }).message;
-    }
+    const { event, end } = owedNote(owner.key, call, seq, owner.limits());
     const sent: Sent = { call, event, kind: end ? "end" : "note", quiet: isActionMessage(event), outcome: end ? outcome : null, first: seq };
     if (held) {
       owner.notes.owe(seq, sent);

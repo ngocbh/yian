@@ -2011,6 +2011,20 @@ output: \${worker.output}
     }, SLOW);
   });
 
+  test("a key the agent is offered gets no note, though another set's member of that key is left out", async () => {
+    const log = join(dir, "run.jsonl");
+    const tools = { org: toolGroups({ gh: named("q") }), me: toolGroups({ gh: named("q"), bad: broken("bad") }) };
+    const model = new ScriptedModel([answer()]);
+    expect((await run(await agentFlow("org, me"), tools, { log, models: serving(model) })).failure).toBeNull();
+    expect(offerOf(log).left).toEqual([["me/gh", "mcp", "name_clash", true], ["me/bad", "mcp", "didnt_start", false]]);
+    expect([sent(model, 0).tools, sent(model, 0).system.split("\n\n").slice(1)]).toEqual([
+      ["gh_q"],
+      ["The tools of MCP server 'bad' aren't offered: it didn't start."],
+    ]);
+    const [call] = agentCalls(log);
+    expect((await agentCall(log, call!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+  }, SLOW);
+
   test(
     "a set grant reaches only the members this call passes: not the user's MCP servers, nor a registered tool",
     async () => {

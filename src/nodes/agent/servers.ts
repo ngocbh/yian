@@ -136,11 +136,15 @@ export function offeredGrants(
 }
 
 /**
- * `prompt` followed by a paragraph for each group `leftOut` holds, in yian's words only: its tools
- * aren't offered, and why in short. The rest of why stays in the step, for the host.
+ * `prompt` followed by a paragraph for each group left out, in yian's words only: its tools aren't
+ * offered, and why in short. The rest of why stays in the step, for the host, as does a member whose
+ * key names a group that is offered: a note would say that group isn't.
  */
-export function offerNotes(prompt: string, leftOut: readonly LeftOutGroup[]): string {
-  const notes = leftOut.map(({ group, source, reason }) => {
+export function offerNotes(
+  prompt: string,
+  { groups, leftOut }: Pick<BoundGroups, "leftOut"> & { readonly groups: { has(key: string): boolean } },
+): string {
+  const notes = leftOut.filter(({ group }) => !groups.has(group)).map(({ group, source, reason }) => {
     const what = source === "mcp" ? `MCP server ${reprText(group)}` : `tool group ${reprText(group)}`;
     return `The tools of ${what} aren't offered: ${NOTES[reason]}.`;
   });

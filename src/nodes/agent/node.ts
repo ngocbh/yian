@@ -1192,7 +1192,7 @@ export class AgentNode extends Node {
         sources: new Map([...own.sources, ...bound.sources]),
         unavailable: bound.unavailable,
       }),
-      systemPrompt: offerNotes(rendered.systemPrompt, bound.leftOut),
+      systemPrompt: offerNotes(rendered.systemPrompt, bound),
       skills: rendered.skills,
       models,
       steerInbox,
@@ -1340,7 +1340,7 @@ export class AgentNode extends Node {
     };
     const system = new ModelMessage({
       role: "system",
-      parts: [new TextPart(offerNotes(rendered.systemPrompt, bound.leftOut))],
+      parts: [new TextPart(offerNotes(rendered.systemPrompt, bound))],
     });
     const groups = new Map(
       [...memories].map(([input, value]) => [input, grantedMemorySpecs(value, { input, tools: this.grantedMemoryTools(input) })]),

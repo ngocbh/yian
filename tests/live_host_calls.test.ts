@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { setTimeout as sleepMs } from "node:timers/promises";
 
 import { loadFlow } from "../src/compose/loader.ts";
-import type { RunEvent } from "../src/events.ts";
+import { type RunEvent, ToolCallStarted } from "../src/events.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import {
   advance,
@@ -31,7 +31,14 @@ import {
   withdraw,
 } from "../src/run.ts";
 import { LiveChannel, type LiveFrame } from "../src/runtime/live.ts";
-import { decodeRecord, JsonlRunLog, NodeStepRecord, NodeSucceededRecord, readRunLog, type RecordEnvelope } from "../src/runtime/log.ts";
+import {
+  decodeRecord,
+  JsonlRunLog,
+  NodeStepRecord,
+  NodeSucceededRecord,
+  readRunLog,
+  type RecordEnvelope,
+} from "../src/runtime/log.ts";
 import { pending, type ToolContext } from "../src/tools/context.ts";
 import { TransientToolError } from "../src/tools/errors.ts";
 import { tool } from "../src/tools/function_tools.ts";
@@ -218,6 +225,23 @@ output: \${reply.output}
 `;
 
 /**
+ * TOOL nodes side by side, then an agent that calls the same two tools in one reply: `CALL` makes a host call on
+ * `m` as it starts. The agent reads what is sent, or finds that an interrupt of the node's stands.
+ */
+const HOST_CALLS = `
+id: host_calls
+name: host_calls
+llm_config: {provider: openai, model: test-model}
+input:
+  m: !Inbox(str)
+nodes:
+  first: {kind: call, call: CALL, input: {}}
+  second: {kind: call, call: order, input: {}}
+  reply: {kind: agent, prompt: go, depends_on: [first, second], tools: [CALL, order], steer_inbox: "\${input.m}", output: !Optional(str)}
+output: \${reply.output}
+`;
+
+/**
  * Run `source` to its end, answering its waits, with an abort from its follower at record `at`; `goOn`
  * then runs the rest of it. `starts` are the nodes whose tools started, in order.
  */
@@ -242,11 +266,26 @@ async function abortedAt(at: number, source: string, numWorkers: number) {
     starts.push("asked");
     return "yes";
   };
-  const tools = { ask, order: named("order"), flaky: named("flaky", true), refused: named("refused"), held: named("held") };
-  const model = new ScriptedModel(
-    [callReply(["order", {}, "c0"], ["refused", {}, "c1"], ["held", {}, "c2"], ["order", {}, "c3"]), textReply("done"), textReply("done")],
-    CONFIG,
-  );
+  const calling = (name: string, call: HostCall) =>
+    tool({
+      name,
+      description: name,
+      parameters,
+      isConcurrencySafe: () => true,
+      execute: async (_args: unknown, ctx: ToolContext) => {
+        starts.push(ctx.node);
+        await call(log, []);
+        return "done";
+      },
+    });
+  const tools = {
+    ask, order: named("order"), flaky: named("flaky", true), refused: named("refused"), held: named("held"),
+    tell: calling("tell", (path) => send(path, "m", "look here", { env })), halt: calling("halt", stopReply),
+  };
+  const gated = callReply(["order", {}, "c0"], ["refused", {}, "c1"], ["held", {}, "c2"], ["order", {}, "c3"]);
+  const call = /tell|halt/.exec(source)?.[0];
+  const first = call === undefined ? gated : callReply([call, {}, "c0"], ["order", {}, "c1"]);
+  const model = new ScriptedModel([first, ...Array.from({ length: 4 }, () => textReply("done"))], CONFIG);
   const live = new LiveChannel();
   /** How many tools and model calls had started at the abort. */
   let started: { tools: number; models: number } | null = null;
@@ -258,7 +297,10 @@ async function abortedAt(at: number, source: string, numWorkers: number) {
   });
   const options: RunFlowOptions & { log: string } = {
     env, log, tools, numWorkers, models: serving(model), runId: "r",
-    beforeToolCall: (call) => (call.tool === "held" ? pending() : call.tool === "refused" ? { refuse: "no" } : undefined),
+    // Only there, as a gate changes when a call starts.
+    ...(source === GATED_CALLS && {
+      beforeToolCall: (call) => (call.tool === "held" ? pending() : call.tool === "refused" ? { refuse: "no" } : undefined),
+    }),
   };
   const toEnd = async (result: RunResult, more: { live?: LiveChannel; signal?: AbortSignal }): Promise<string> => {
     if (result.status !== "waiting" || more.signal?.aborted) return result.status;
@@ -284,6 +326,8 @@ test.each([
   ["TOOL nodes", 3, TOOL_NODES, ["asked", "first", "last", "left"]],
   ["an agent's calls", 0, GATED_CALLS, []],
   ["an agent's calls", 2, GATED_CALLS, []],
+  ["tools that send", 2, HOST_CALLS.replaceAll("CALL", "tell"), ["first", "second"]],
+  ["tools that interrupt", 2, HOST_CALLS.replaceAll("CALL", "halt"), ["first", "second"]],
 ])("nothing starts after an abort from a follower, at each record of a run of %s with %i workers", async (_, numWorkers, source, once) => {
   const { kinds, ...plain } = await abortedAt(-1, source, numWorkers);
   expect(plain.end).toBe("succeeded");
@@ -304,6 +348,66 @@ test.each([
     expect([at, kind, again]).toEqual([at, kind, once.filter((node) => !done.includes(node))]);
   }
 }, EACH_RECORD);
+
+test("an abort from a follower at an agent's read of its steer inbox starts no tool beside it, whenever that would start", async () => {
+  // `order` is checked `turns` microtasks after `tell` has ended. At one of them it starts right after the read.
+  const placed: [before: number, after: number][] = [];
+  let late = 0;
+  for (let turns = 0; late < 5 && turns < 40; turns++) {
+    const log = freshLog();
+    const host = new AbortController();
+    const told = Promise.withResolvers<void>();
+    let orders = 0;
+    let before = -1;
+    const checkedLate = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        jsonSchema: { input: () => parameters, output: () => ({}) },
+        validate: async (value: unknown) => {
+          await told.promise;
+          for (let turn = 0; turn < turns; turn++) await null;
+          return { value };
+        },
+      },
+    } as const;
+    const tell = async () => {
+      await send(log, "m", "look here", { env });
+      told.resolve();
+      return "done";
+    };
+    const tools = {
+      tell: tool({ name: "tell", description: "Tell.", parameters, execute: tell }),
+      order: tool({ name: "order", description: "Order.", parameters: checkedLate, execute: () => `order ${++orders}` }),
+    };
+    const live = new LiveChannel();
+    onRecord(live, (envelope) => {
+      if (kindOf(envelope) !== "steer") return;
+      before = orders;
+      host.abort(new Error("host stop"));
+    });
+    const flow = await loadFlow(HOST_CALLS.replace("[first, second], tools: [CALL, order]", "[first]").replace("CALL", "tell"));
+    const model = new ScriptedModel([textReply("done")], CONFIG);
+    const options = { env, log, tools, live, models: serving(model), numWorkers: 2, signal: host.signal, runId: "r" };
+    expect(await rejected(runFlow(flow, {}, options))).toMatchObject({ message: "host stop" });
+    placed.push([before, orders]);
+    if (before === 0) late++;
+  }
+  // The first starts before the read, and the last five would start well after it.
+  expect([placed[0], late]).toEqual([[1, 1], 5]);
+  expect(placed.filter(([before, after]) => after !== before)).toEqual([]);
+});
+
+test("an abort from `onEvent` as a tool call starts doesn't run that tool", async () => {
+  const host = new AbortController();
+  const onEvent = (event: RunEvent) => {
+    if (event instanceof ToolCallStarted) host.abort(new Error("host stop"));
+  };
+  let looked = false;
+  const { run } = await lookedUp(new LiveChannel(), () => void (looked = true), { onEvent, signal: host.signal });
+  expect(await rejected(run)).toMatchObject({ message: "host stop" });
+  expect(looked).toBe(false);
+});
 
 test("an abort from the callback of a background call's re-attach doesn't start it again, and ends it", async () => {
   const build = slowTool({ wait: 0 }, {}, { resumable: true });

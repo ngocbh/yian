@@ -644,6 +644,8 @@ export class FlowEngine {
     this.#queue?.nudge();
     if (this.#looping) {
       this.#publish(observers, this.#events);
+      // The call may come from a tool as it starts, and the next one starts with no await after it.
+      this.#stopIfAborted();
     } else {
       // Nothing reads the run's events once the loop has ended; only the host sees these.
       for (const observer of observers) {
@@ -706,7 +708,8 @@ export class FlowEngine {
   /**
    * Stop the run when the host aborted its signal from a live follower's callback, while the last
    * record was being appended. `run` leaves such an abort to the next microtask, and nothing may
-   * start before it lands.
+   * start before it lands. So call this after each record that is committed while a node may go on
+   * with no await; the loops call it through `#throwIfStopped`.
    */
   #stopIfAborted(): void {
     const host = this.#hostSignal;
@@ -1013,6 +1016,7 @@ export class FlowEngine {
             // A refused or unrecorded step is a host fault, never the node's failure.
             throw new CapabilityFault(error);
           }
+          this.#stopIfAborted();
           return { n, from, values: from.map((seq) => copyValue(state.inboxEvents.get(seq)!.toObject())) };
         },
       };
@@ -1056,6 +1060,7 @@ export class FlowEngine {
       throw new CapabilityFault(error);
     }
     this.#publish(observers, this.#events);
+    this.#stopIfAborted();
     // A waiting reader it named is wakeable now.
     this.#queue?.nudge();
   }

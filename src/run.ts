@@ -2638,7 +2638,8 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // own connections or held to a list.
       const marks = {
         gated: gate !== null,
-        ownConnections: isOwnStore(models.connections, env),
+        // Of those given only: `models` finds the default ones when an agent first needs them, if any does.
+        ownConnections: isOwnStore(options.models ? options.models.connections : connections, env),
         limitedConnections: (models.allow ?? null) !== null,
       };
       const marked = (Object.keys(marks) as (keyof typeof marks)[]).some((mark) => marks[mark] && !state[mark]);

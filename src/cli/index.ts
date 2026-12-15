@@ -21,7 +21,7 @@ import type { Socket } from "node:net";
 import { constants } from "node:os";
 
 import { DefaultsError, type Env, read, withEnv } from "../defaults.ts";
-import { onRefreshes, REFRESH_LIMIT_MS } from "../llm_clients/auth/refreshes.ts";
+import { REFRESH_LIMIT_MS, watchRefreshes } from "../llm_clients/auth/refreshes.ts";
 import { compiled, onPipeEnd, VERSION, withWarnings } from "../platform.ts";
 import { showForTerminal } from "./sanitize.ts";
 import {
@@ -1085,7 +1085,7 @@ async function runJsonChild(args: readonly string[]): Promise<number> {
   // First, so a stop during start-up is kept until `run` links it.
   const forwarded = abortOnSignal("SIGUSR2", new HostStop("SIGINT"));
   const { saved } = holdForRefresh({ signals: [...STOP_SIGNALS, "SIGUSR2"] });
-  onRefreshes((out) => {
+  watchRefreshes((out) => {
     try {
       writeSync(LIFELINE_FD, Uint8Array.of(out ? REFRESHING : SAVED));
     } catch {

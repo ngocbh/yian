@@ -4804,7 +4804,7 @@ describe("connection check", () => {
 });
 
 describe("a stop while a token is refreshed", () => {
-  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
+  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute after the last one goes out\n";
   const tokens = (turn: number, expiresAt = 1) =>
     new OAuthCredentials({ accessToken: `private-${turn}`, refreshToken: `private-r${turn}`, expiresAt, accountId: "private-acct" });
 
@@ -4954,8 +4954,8 @@ describe("a stop while a token is refreshed", () => {
 
   test.each(["before", "after"])("a second signal ends a run --json whose loop is blocked, as by a synchronous tool, once its token is saved: signals %s the save", async (when) => {
     const store = await expired();
-    const block = "onRefreshes((out) => out || queueMicrotask(() => { for (;;); }));";
-    const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};\n${block}`;
+    const block = "watchRefreshes((out) => out || queueMicrotask(() => { for (;;); }));";
+    const preload = `import { watchRefreshes } from ${JSON.stringify(REFRESHES)};\n${block}`;
     const { child, ended, asked, waits, answer, close } = await refreshedBy(store, runOf("--json"), preload);
     try {
       await asked;
@@ -4980,9 +4980,9 @@ describe("a stop while a token is refreshed", () => {
     const store = await expired();
     // Its loop blocked with the refresh out, and the parent's wait, longer than the answer's 30 s and the
     // file lock's 30 s, cut to 1.5 s.
-    const preload = `import { onRefreshes } from ${JSON.stringify(REFRESHES)};
+    const preload = `import { watchRefreshes } from ${JSON.stringify(REFRESHES)};
       const later = globalThis.setTimeout;
-      onRefreshes((out) => out && later(() => { for (;;); }, 50));
+      watchRefreshes((out) => out && later(() => { for (;;); }, 50));
       globalThis.setTimeout = (run, ms, ...rest) => later(run, ms > 60_000 ? 1_500 : ms, ...rest);`;
     const { child, ended, asked, close } = await refreshedBy(store, runOf("--json"), preload);
     try {

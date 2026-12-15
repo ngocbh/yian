@@ -4118,7 +4118,7 @@ output: done
 });
 
 describe("a chat that closes while a token is refreshed", () => {
-  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
+  const WAITING = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute after the last one goes out\n";
   /** Once a line comes, an agent answers it while the flow asks the user a question. */
   const ASK_BESIDE_REPLY = `id: beside
 name: beside

@@ -43,7 +43,7 @@ import {
   OAuthCredentials,
   SavedConnection,
 } from "./common.ts";
-import { LOCK_TIMEOUT_MS, REFRESH_LIMIT_MS, refreshSaved, refreshSent } from "./refreshes.ts";
+import { LOCK_TIMEOUT_MS, REFRESH_LIMIT_MS, refreshSaved, refreshSent, watchRefreshes } from "./refreshes.ts";
 
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
@@ -186,6 +186,18 @@ export async function waitForRefreshes({ scheduler = realScheduler }: { schedule
   }
   over.abort();
   return failure === undefined ? { status: "saved", error: null } : { status: "failed", error: refreshFailure(failure) };
+}
+
+/**
+ * Call `watcher` with `true` as each token refresh this process sends goes out, for any store, and at once when
+ * one is out already. Call it with `false` once none is, with `error`: why the first that failed did, as
+ * `waitForRefreshes` says it, else `null`. None is out later than `REFRESH_LIMIT_MS` after the last `true`, so a
+ * host can ask its supervisor to wait that long before it ends the process. A watcher that throws is skipped.
+ *
+ * @returns What removes the watcher.
+ */
+export function onRefreshes(watcher: (out: boolean, error: string | null) => void): () => void {
+  return watchRefreshes((out, failure) => watcher(out, failure === undefined ? null : refreshFailure(failure)));
 }
 
 /** Why a refresh failed with `error`, with no path, which a storage fault may name, and no text yian didn't write. */

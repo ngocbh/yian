@@ -21,15 +21,15 @@ const watchers = new Set<(out: boolean, failure?: unknown) => void>();
 
 /**
  * Count a refresh as out, just before its request is sent. Call what it returns once the new token is saved,
- * or with the error when it failed; a later call does nothing.
+ * or with the error when it failed; a later call does nothing. Watchers are told once the count is right.
  */
 export function refreshSent(): (error?: unknown) => void {
   unsaved += 1;
   if (unsaved === 1) {
     saved = Promise.withResolvers<unknown>();
     failure = undefined;
-    for (const watcher of watchers) watcher(true);
   }
+  tell(true);
   let over = false;
   return (error) => {
     if (over) return;
@@ -37,9 +37,22 @@ export function refreshSent(): (error?: unknown) => void {
     failure ??= error;
     unsaved -= 1;
     if (unsaved > 0) return;
-    for (const watcher of watchers) watcher(false, failure);
     saved.resolve(failure);
+    tell(false, failure);
   };
+}
+
+/** Call the watchers there are now. One that throws is skipped: its fault is its own, and the others go on. */
+function tell(out: boolean, failure?: unknown): void {
+  for (const watcher of [...watchers]) call(watcher, out, failure);
+}
+
+function call(watcher: (out: boolean, failure?: unknown) => void, out: boolean, failure?: unknown): void {
+  try {
+    watcher(out, failure);
+  } catch {
+    // Nothing of the refresh depends on it.
+  }
 }
 
 /** Resolves once no refresh is out, to the error of the first that failed, if any; `null` when none is out. */
@@ -48,12 +61,12 @@ export function refreshSaved(): Promise<unknown> | null {
 }
 
 /**
- * Call `watcher` with `true` as a refresh goes out with none before it, and at once when one is out already, so it
- * misses none. Call it with `false` once none is, with the error the first that failed threw, if one did. Each is
- * over within `REFRESH_LIMIT_MS`. Returns its remover.
+ * Call `watcher` with `true` as each refresh goes out, and at once when one is out already, so it misses none.
+ * Call it with `false` once none is, with the error the first that failed threw, if one did. None is out later
+ * than `REFRESH_LIMIT_MS` after the last `true`. Returns its remover, even when the first call throws.
  */
-export function onRefreshes(watcher: (out: boolean, failure?: unknown) => void): () => void {
+export function watchRefreshes(watcher: (out: boolean, failure?: unknown) => void): () => void {
   watchers.add(watcher);
-  if (unsaved > 0) watcher(true);
+  if (unsaved > 0) call(watcher, true);
   return () => void watchers.delete(watcher);
 }

@@ -1344,7 +1344,7 @@ test.each<[string, string, number]>([
     const byEntry: string[] = [];
     // Its second passes at once.
     const entry = holdForRefresh({ target: signals, say: (line) => void byEntry.push(line), scheduler: { now: () => 0, sleep: async () => {} } });
-    const waiting = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute\n";
+    const waiting = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute after the last one goes out\n";
     try {
       const chatting = runChat({ ...io, refreshWait: entry.refreshWait }, model, undefined, { deps: { signals } });
       await until(() => screen().includes("You:"));

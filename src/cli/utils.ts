@@ -27,7 +27,7 @@ import { current, type Env, processEnv } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
 import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES, envKeys, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
-import { onRefreshes, refreshSaved } from "../llm_clients/auth/refreshes.ts";
+import { refreshSaved, watchRefreshes } from "../llm_clients/auth/refreshes.ts";
 import { holdsKey, looksLikeKey } from "../llm_clients/connection_settings.ts";
 import { realScheduler, type Scheduler } from "../platform.ts";
 import { logJson } from "../typesys/json.ts";
@@ -288,7 +288,7 @@ export function holdForRefresh({
   const wait = () => {
     if (waiting !== null) return;
     waiting = new AbortController();
-    const line = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute";
+    const line = "Waiting for a token's refresh, so the new token is saved; it can take up to a minute after the last one goes out";
     void scheduler.sleep(1_000, waiting.signal).then(() => print(line), () => {});
   };
   const listeners = signals.map((signal) => {
@@ -299,14 +299,18 @@ export function holdForRefresh({
     };
     return [signal, listener] as const;
   });
+  let holding = false;
   const release = () => {
     for (const [signal, listener] of listeners) target.off(signal, listener);
+    holding = false;
     waiting?.abort();
     waiting = null;
   };
-  const unwatch = onRefreshes((out, failure) => {
+  const unwatch = watchRefreshes((out, failure) => {
     if (out) {
-      for (const [signal, listener] of listeners) target.prependListener(signal, listener);
+      // Once, however many go out together.
+      if (!holding) for (const [signal, listener] of listeners) target.prependListener(signal, listener);
+      holding = true;
       if (ending) wait();
       return;
     }

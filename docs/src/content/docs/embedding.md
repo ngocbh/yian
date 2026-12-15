@@ -1983,9 +1983,10 @@ is being refreshed, and after a minute at most, so give the process that long. `
 - `timed_out`: a refresh isn't over yet.
 
 To know while a refresh is out, as a supervisor that must not end the process then, pass a watcher to
-`onRefreshes(watcher)`, which returns its remover. It is called with `true` as a refresh goes out, at once
-if one is out already, and with `false` once none is, with the error the first that failed threw, if one
-did; that error may name the login file. `REFRESH_LIMIT_MS`, a minute, is the longest a refresh takes.
+`onRefreshes(watcher)`, which returns its remover. It is called with `true` as each refresh goes out, and
+at once if one is out already. It is called with `false` once none is, with `error` as `waitForRefreshes`
+gives it, else `null`. None is out later than `REFRESH_LIMIT_MS`, a minute, after the last `true`. A
+watcher that throws is skipped.
 
 ## Label speakers for an outside agent
 

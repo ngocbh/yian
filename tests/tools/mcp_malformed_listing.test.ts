@@ -1,0 +1,264 @@
+/**
+ * A listing that holds malformed tools, in both eras of the protocol: each costs its server that tool
+ * alone, or the one field yian can do without, and all else the server answers is still checked.
+ */
+
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { leftOutServers } from "../../src/cli/mcp_config.ts";
+import { loadFlow } from "../../src/compose/loader.ts";
+import { ScriptedModel } from "../../src/llm/testing.ts";
+import { runFlow } from "../../src/run.ts";
+import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
+import { McpConnectError, McpOutputError, type McpServer, mcpServer, type McpServerOptions, type ToolListing } from "../../src/tools/mcp.ts";
+import { ToolSet } from "../../src/tools/registry.ts";
+import type { JsonObject } from "../../src/typesys/json.ts";
+import { type Era, type Page, startListingServer } from "../fixtures/mcp/listing_server.ts";
+import { hostEnv, namedOptions, strayProcesses, trackServers } from "../helpers/mcp_helpers.ts";
+import { rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+
+const NAMELESS = "its name is missing or isn't text";
+const NOT_OBJECT = "its input schema's type is not 'object'";
+const inputSchema = { type: "object", properties: {} };
+const named = (name: string, fields: Record<string, unknown> = {}) => ({ name, inputSchema, ...fields });
+
+const opened = trackServers();
+const running: AsyncDisposable[] = [];
+let dir: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "yian-mcp-malformed-"));
+});
+
+afterEach(async () => {
+  await opened.closeAll();
+  for (const server of running.splice(0)) await server[Symbol.asyncDispose]();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+afterAll(() => {
+  expect(strayProcesses()).toEqual([]);
+});
+
+/** An unopened server of `era` that lists `pages`, with the methods it is asked. */
+async function listing(era: Era, pages: readonly Page[], options: Partial<McpServerOptions> = {}, results: Record<string, unknown> = {}) {
+  const http = await startListingServer(era, pages, results);
+  running.push(http);
+  return { server: opened.track(mcpServer({ url: http.url, label: "listing", ...options })), asked: http.asked };
+}
+
+/** Open a server of `era` that lists `pages`. */
+async function open(era: Era, pages: readonly Page[], options: Partial<McpServerOptions> = {}, results: Record<string, unknown> = {}): Promise<McpServer> {
+  return (await listing(era, pages, options, results)).server.open();
+}
+
+const names = (server: McpServer) => server.tools.map(({ name }) => name);
+
+describe.each(["legacy", "modern"] as const)("a server of the %s era", (era) => {
+  test("a malformed tool is left out alone, with why, and one without a name by its place over all pages", async () => {
+    const first = [named("good"), null, named("typed", { inputSchema: { type: "array" } }), { name: "bare" }, { name: 7, inputSchema }];
+    const second = ["text", named("listed", { inputSchema: [] }), named("last"), { inputSchema }, named("", {})];
+    const server = await open(era, [first, second]);
+    expect(names(server)).toEqual(["good", "last"]);
+    expect(server.refused).toEqual([
+      { tool: "typed", error: NOT_OBJECT },
+      { tool: "bare", error: NOT_OBJECT },
+      { tool: "listed", error: NOT_OBJECT },
+      { tool: "tool 2 of its list", error: NAMELESS },
+      { tool: "tool 5 of its list", error: NAMELESS },
+      { tool: "tool 6 of its list", error: NAMELESS },
+      { tool: "tool 9 of its list", error: NAMELESS },
+      { tool: "tool 10 of its list", error: NAMELESS },
+    ]);
+  });
+
+  test("a field yian can do without is ignored when it is wrong, and the tool says nothing of itself", async () => {
+    const wrong = [
+      named("null_description", { description: null }),
+      named("titled", { description: 3, title: "Its title." }),
+      named("numbers", { description: 3, title: 4 }),
+      named("annotated", { annotations: { readOnlyHint: true, idempotentHint: "yes", title: 3 } }),
+      named("annotations", { annotations: "read-only" }),
+      named("text_output", { outputSchema: "an object" }),
+      named("null_output", { outputSchema: null }),
+      named("numbered_output", { outputSchema: { $schema: 3, type: "object" } }),
+      named("php_output", { outputSchema: { type: "object", properties: [] } }),
+      named("needs_output", { outputSchema: { type: "object", required: "a" } }),
+      named("needs_numbers", { outputSchema: { type: "object", required: [3] } }),
+      named("others", { icons: 3, _meta: [], execution: "fast" }),
+    ];
+    const server = await open(era, [wrong]);
+    expect(server.refused).toEqual([]);
+    expect(names(server)).toEqual(wrong.map(({ name }) => name));
+    const tools = new ToolSet({ it: server });
+    for (const tool of server.tools) {
+      expect(tool.description).toBe(tool.name === "titled" ? "Its title." : tool.name);
+      expect(tool.isConcurrencySafe).toBeNull();
+      expect(tool.resumable).toBe(false);
+      expect(await tools.invoke({ group: "it", name: tool.name }, {})).toBe(`${tool.name} ran`);
+    }
+  });
+
+  test("an output schema is read as the era takes it, whatever the tools beside it are", async () => {
+    const list = named("list", { outputSchema: { type: "array", items: { type: "integer" } } });
+    const count = named("count", { outputSchema: { type: "object", properties: { n: { type: "integer" } }, required: ["n"], additionalProperties: false } });
+    const results = { count: { content: [], structuredContent: {} } };
+    const server = await open(era, [[null, list, count]], {}, results);
+    const tools = new ToolSet({ it: server });
+    const outcome = (name: string) => tools.invoke({ group: "it", name }, {}).catch((error: unknown) => error);
+    expect(await outcome("count")).toBeInstanceOf(McpOutputError);
+    // Only the newer protocol takes a schema whose root isn't an object, and then a result must fit it.
+    if (era === "legacy") expect(await outcome("list")).toBe("list ran");
+    else expect(await outcome("list")).toBeInstanceOf(McpOutputError);
+  });
+
+  test("the rest of the listing is still checked, and so are the server's other answers", async () => {
+    const tools = [named("good")];
+    const pages: Page[] = [{ tools, nextCursor: 3 }, { tools: { good: named("good") } }, {}, { tools: null }];
+    if (era === "modern") pages.push({ tools, resultType: undefined }, { tools, ttlMs: "soon" }, { tools, cacheScope: "everyone" });
+    for (const page of pages) {
+      const { server, asked } = await listing(era, [page]);
+      const error = await rejected(server.open());
+      expect([page, error]).toEqual([page, expect.any(McpConnectError)]);
+      expect([page, (error as Error).message]).toEqual([page, "MCP server 'listing' didn't start: SdkError"]);
+      // The page itself is refused, not what its cursor led to.
+      expect([page, asked.filter((method) => method === "tools/list").length]).toEqual([page, 1]);
+    }
+    const server = await open(era, [[null, ...tools]], {}, { good: { content: "good ran" } });
+    const error = await rejected(new ToolSet({ it: server }).invoke({ group: "it", name: "good" }, {}));
+    expect((error as Error).message).toStartWith("MCP server 'listing' tool 'good' failed");
+  });
+
+  test("a listing that never ends still fails the open, and a page given again ends one", async () => {
+    const endless = Array.from({ length: 101 }, (_, at) => [named(`t${at}`), null]);
+    const error = await rejected((await listing(era, endless)).server.open());
+    expect((error as Error).message).toBe("MCP server 'listing' lists more than 100 pages of tools");
+
+    const again = { tools: [named("b"), null], nextCursor: "1" };
+    const { server, asked } = await listing(era, [{ tools: [null, named("a")], nextCursor: "1" }, again]);
+    await server.open();
+    expect(names(server)).toEqual(["a", "b"]);
+    expect(server.refused.map(({ tool }) => tool)).toEqual(["tool 1 of its list", "tool 4 of its list"]);
+    expect(asked.filter((method) => method === "tools/list")).toHaveLength(3);
+  });
+
+  test("a host's filter and marks read a malformed tool's name as any other's", async () => {
+    const tools = [named("good"), named("typed", { inputSchema: {} }), null, named("twin", { inputSchema: 3 }), named("twin")];
+    const refusals = async (options: Partial<McpServerOptions>) => (await open(era, [tools], options)).refused.map(({ tool }) => tool);
+    expect(await refusals({ concurrencySafe: ["typed", "good"] })).toEqual(["typed", "twin", "tool 3 of its list"]);
+    expect(await refusals({ tools: { deny: ["typed", "twin"] } })).toEqual(["tool 3 of its list"]);
+    expect(await refusals({ tools: { allow: ["good", "twin"] } })).toEqual(["twin"]);
+  });
+
+  test("an agent isn't offered a malformed tool, the log says why, and one that names it fails with that", async () => {
+    const secret = "TOKEN-abcdef123456";
+    const listed = [
+      named("good"),
+      named("php", { inputSchema: { type: "object", properties: [] } }),
+      named("names", { inputSchema: { type: "object", required: "a" } }),
+      named(`x_${secret}`, { inputSchema: null }),
+      named("large", { description: 3, inputSchema: { ...inputSchema, title: "t".repeat(256 * 1024) } }),
+      3,
+    ];
+    const { server } = await listing(era, [listed], { headers: { authorization: `Bearer ${secret}` } });
+    const env = hostEnv(dir);
+    const log = join(dir, "run.jsonl");
+    const said: string[] = [];
+    const model = new ScriptedModel([textReply("done")]);
+    const run = async (grant: string, log: string) => {
+      const flow = await loadFlow(`
+id: lists
+name: lists
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [${grant}]}
+output: \${worker.output}
+`);
+      const live = leftOutServers((text) => void said.push(text))();
+      return runFlow(flow, {}, { env, log, live, tools: { it: server }, models: serving(model), runId: "r" });
+    };
+    expect((await run("it", log)).output).toBe("done");
+    expect(model.requests[0]!.tools.map(({ name }) => name)).toEqual(["it_good"]);
+    const steps = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.step["kind"] === "tools_listed" ? [record.step] : []));
+    const reasons = [
+      ["x_[REDACTED]", NOT_OBJECT],
+      ["tool 6 of its list", NAMELESS],
+      ["php", "its input schema isn't valid JSON Schema: properties is []"],
+      ["names", `its input schema isn't valid JSON Schema: required is "a"`],
+      ["large", "its description and input schema are 257 KB, over the 256 KB an agent offers of one tool"],
+    ];
+    expect((steps as unknown as ToolListing[])[0]!.refused).toEqual(reasons.map(([tool, error]) => ({ tool: tool!, error: error! })));
+    expect(said).toEqual([expect.stringMatching(/^agents aren't offered 5 of the tools MCP server 'it' lists: 'x_\[REDACTED\]' \(its input/)]);
+    expect(JSON.stringify([said, readRunLog(log).map(({ record }) => record)])).not.toContain(secret);
+
+    const failed = await run("{it: [names]}", join(dir, "named.jsonl"));
+    expect(failed.failure!.message).toContain(`grants the tool 'names' of MCP server 'it', which can't be offered to a model: ${reasons[3]![1]}`);
+  });
+
+  test("a TOOL node calls a tool whose schema only a model can't read, and fails with why for one yian can't use", async () => {
+    const { server } = await listing(era, [[named("php", { inputSchema: { type: "object", properties: [] } }), named("typed", { inputSchema: { type: "string" } })]]);
+    const call = async (name: string) => {
+      const flow = await loadFlow(`
+id: calls
+name: calls
+nodes:
+  it: {kind: call, call: {it: ${name}}, input: {}}
+output: \${it.output}
+`);
+      return runFlow(flow, {}, { env: hostEnv(dir), log: join(dir, `${name}.jsonl`), tools: { it: server }, runId: "r" });
+    };
+    expect((await call("php")).output).toBe("php ran");
+    expect((await call("typed")).failure!.message).toContain(`MCP server 'it' lists the tool 'typed', which yian can't use: ${NOT_OBJECT}`);
+  });
+});
+
+test("a tool the SDK drops for its headers still counts in the places of the others", async () => {
+  const properties = { a: { type: "object", "x-mcp-header": "not a token" } };
+  const warn = console.warn;
+  const lines: unknown[] = [];
+  console.warn = (line: unknown) => void lines.push(line);
+  try {
+    const server = await open("modern", [[named("headers", { inputSchema: { type: "object", properties } }), null, named("good")]]);
+    expect([names(server), server.refused]).toEqual([["good"], [{ tool: "tool 2 of its list", error: NAMELESS }]]);
+  } finally {
+    console.warn = warn;
+  }
+  expect(lines).toEqual([expect.stringContaining("excluding tool 'headers'")]);
+});
+
+test("thousands of entries that are no tools give one short warning that counts them all, and a short list in the log", async () => {
+  const replies = join(dir, "replies");
+  const tools = [named("good"), ...Array.from({ length: 50_000 }, (_, at) => [null, 0, "x", [], {}][at % 5])];
+  writeFileSync(replies, JSON.stringify({ "tools/list": `"result":${JSON.stringify({ tools })}` }));
+  const said: string[] = [];
+  const flow = await loadFlow(`
+id: many
+name: many
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [it]}
+output: \${worker.output}
+`);
+  const log = join(dir, "run.jsonl");
+  const live = leftOutServers((text) => void said.push(text))();
+  const server = mcpServer(namedOptions("--replies", replies));
+  const model = new ScriptedModel([textReply("done")]);
+  const result = await runFlow(flow, {}, { env: hostEnv(dir), log, live, tools: { it: server }, models: serving(model), runId: "r" });
+  expect(result.output).toBe("done");
+  // The last entry stands for 49,900 tools.
+  expect(model.requests[0]!.messages[0]!.text()).toContain("Not all tools of MCP server 'it' are offered: 50000 can't be used here.");
+  const [listed] = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.step["kind"] === "tools_listed" ? [record.step as JsonObject] : []));
+  const refused = (listed as unknown as ToolListing).refused!;
+  expect(refused).toHaveLength(101);
+  expect([refused[0], refused[99], refused[100]]).toEqual([
+    { tool: "tool 2 of its list", error: NAMELESS },
+    { tool: "tool 101 of its list", error: NAMELESS },
+    { tool: "49900 more of its list", error: NAMELESS },
+  ]);
+  expect(said).toEqual([expect.stringMatching(/^agents aren't offered 50000 of the tools MCP server 'it' lists: 'tool 2 of its list' .*, and 49995 more$/)]);
+  expect(said[0]!.length).toBeLessThan(450);
+  expect(JSON.stringify(listed).length).toBeLessThan(10_000);
+});

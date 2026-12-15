@@ -842,7 +842,8 @@ export class McpServer {
 
   /**
    * The tools the server listed that yian can't use, each with why, which `tools` leaves out: one
-   * listed twice, with half a character in its name, or with a schema a `FunctionTool` refuses.
+   * listed twice, without a name, with half a character in it, whose schema's type isn't `object`,
+   * or with a schema a `FunctionTool` refuses. One without a name is `tool 3 of its list`.
    *
    * @throws {McpServerClosed} The server is not open.
    */
@@ -1021,6 +1022,7 @@ export class McpServer {
         { capabilities: {}, versionNegotiation: http ? { mode: this.mode } : undefined, listMaxPages: MAX_PAGES },
       );
       generation.client = client;
+      readToolsUnchecked(client);
       client.onclose = () => {
         generation.gone = true;
       };
@@ -1032,6 +1034,7 @@ export class McpServer {
           {
             listTools: (params, options) => client.listTools(params, options),
             getServerCapabilities: () => client.getServerCapabilities(),
+            getProtocolEra: () => client.getProtocolEra(),
           },
           {
             label,
@@ -1634,8 +1637,9 @@ export function isMcpServer(value: unknown): value is McpServer {
 /** A tool a server lists that yian leaves out, and why. */
 export interface RefusedTool {
   /**
-   * Its name, each lone surrogate in it as U+FFFD. In a listing the run records, also without the
-   * server's secrets and cut (`McpServer.hostText`).
+   * Its name, each lone surrogate in it as U+FFFD; or, for one without a name, its place: `tool 3
+   * of its list`. In a listing the run records, also without the server's secrets and cut
+   * (`McpServer.hostText`).
    */
   readonly tool: string;
   /**
@@ -2278,15 +2282,94 @@ function describeError(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : `${jsTypeName(error)}: ${String(error)}`;
 }
 
+/** What yian uses of the SDK's codec for a protocol version, which the SDK's types don't export. */
+interface ResultCodec {
+  decodeResult(method: string, raw: unknown): { readonly kind: string; readonly result?: unknown };
+  validateResult(method: string, raw: unknown): { readonly ok: boolean; readonly value?: unknown };
+}
+
+/** Whether `value` is text, and not empty. */
+const isFilled = (value: unknown): value is string => typeof value === "string" && value !== "";
+
+/** The key of a nameless tool's place in its server's list, counted from 1 over all pages. */
+const PLACE = Symbol("place");
+
+/**
+ * Have `client` check each page a server's `tools/list` answers without its tools, which `listAll`
+ * checks one by one: the SDK refuses the whole listing for one malformed tool. All else of the page
+ * is still checked, and the paging, its cap and the rule for `x-mcp-header` stay the SDK's. A tool
+ * comes as the server lists it, but one that is no object, or has no text for a name, comes as its
+ * `PLACE` alone.
+ *
+ * `client.request` with a schema of yian's own wouldn't do: for protocol 2026-07-28, the SDK checks
+ * the page before it reads that schema. So this wraps the codec the SDK picks for the method, which
+ * is private to it. In an SDK without one, the listing is checked as that SDK does.
+ */
+function readToolsUnchecked(client: Sdk.Client): void {
+  const inner = client as unknown as { _resolveOutboundCodec?: (method: string) => ResultCodec };
+  const resolve = inner._resolveOutboundCodec?.bind(client);
+  if (resolve === undefined) return;
+  const isPage = (value: unknown): value is { readonly tools: readonly unknown[] } =>
+    isRecord(value) && Array.isArray(value["tools"]);
+  let place = 0;
+  inner._resolveOutboundCodec = (method) => {
+    const codec = resolve(method);
+    if (method !== "tools/list") return codec;
+    return {
+      ...codec,
+      decodeResult: (_, raw) => {
+        if (!isPage(raw)) return codec.decodeResult(method, raw);
+        const decoded = codec.decodeResult(method, { ...raw, tools: [] });
+        if (decoded.kind !== "complete") return decoded;
+        const tools = raw.tools.map((tool) => {
+          place += 1;
+          return isRecord(tool) && isFilled(tool["name"]) ? tool : { [PLACE]: place };
+        });
+        return { ...decoded, result: { ...(decoded.result as object), tools } };
+      },
+      validateResult: (_, value) => {
+        if (!isPage(value)) return codec.validateResult(method, value);
+        const checked = codec.validateResult(method, { ...value, tools: [] });
+        return checked.ok ? { ...checked, value: { ...(checked.value as object), tools: value.tools } } : checked;
+      },
+    };
+  };
+}
+
+/** A tool as a server lists it, its fields but `name` unchecked; or a nameless one's `PLACE` alone. */
+type Listed = { readonly name: string; readonly [key: string]: unknown; readonly [PLACE]?: undefined } | { readonly [PLACE]: number };
+
+/**
+ * The most nameless tools of a listing that are each `refused`; one entry stands for the others, as
+ * a server may list millions.
+ */
+const NAMELESS_REFUSED = 100;
+
+/** Why a nameless tool is refused, and the entry that stands for those past `NAMELESS_REFUSED`. */
+const NAMELESS_ERROR = "its name is missing or isn't text";
+const NAMELESS_MORE = /^(\d+) more of its list$/;
+
+/**
+ * Return how many tools `refused` names: one for each entry, but the one that stands for the nameless tools past
+ * the first hundred counts them all.
+ */
+export function refusedCount(refused: readonly RefusedTool[]): number {
+  let count = 0;
+  for (const { tool, error } of refused) count += error === NAMELESS_ERROR ? Number(NAMELESS_MORE.exec(tool)?.[1] ?? 1) : 1;
+  return count;
+}
+
 /** What `listAll` reads from a connected MCP client. */
 export interface ToolLister {
-  /** List every page of the server's tools. */
+  /** List every page of the server's tools, as `readToolsUnchecked` has the SDK give them. */
   listTools(
     params: undefined,
     options: { signal?: AbortSignal; timeout?: number },
   ): Promise<{ readonly tools: readonly unknown[] }>;
   /** The capabilities the server declared, or `undefined`. */
   getServerCapabilities(): { readonly tools?: unknown } | undefined;
+  /** Which of the protocol the server speaks: `legacy` before its version 2026-07-28, else `modern`. */
+  getProtocolEra?(): "legacy" | "modern" | undefined;
 }
 
 /** A listed tool as a call needs it: its name and its input schema. */
@@ -2320,7 +2403,9 @@ export interface ListOptions {
  *   `outputSchema` read open (`null` when too deep or unsupported), by tool name; and the tools
  *   `refused`, once each, with why: one the server lists twice, of which neither is kept; one with a
  *   lone surrogate in its name, which a call must give as the server does; one with an input schema
- *   whose type is not `"object"`; and one `FunctionTool` refuses.
+ *   whose type is not `"object"`; one `FunctionTool` refuses; and, last, those without a name, by
+ *   their places. A `title` or `description` that isn't text, or a malformed `outputSchema`
+ *   (`isOutputSchema`), is ignored.
  * @throws {McpConnectError} The server lists more than 100 pages; or `concurrencySafe` names a tool
  *   the server doesn't list, kept or not.
  */
@@ -2336,7 +2421,7 @@ export async function listAll(
   const times = new Map<string, number>();
   // As OpenCode does: the SDK would answer for such a server itself, with a `console.debug` line.
   if (lister.getServerCapabilities()?.tools) {
-    let listed: readonly { readonly name: string; readonly [key: string]: unknown }[];
+    let listed: readonly Listed[];
     try {
       ({ tools: listed } = (await lister.listTools(undefined, { signal, timeout })) as { tools: typeof listed });
     } catch (error) {
@@ -2346,12 +2431,17 @@ export async function listAll(
       throw error;
     }
     // Every listed name counts for `concurrencySafe`, so a host may drop a tool it marks.
-    for (const { name } of listed) times.set(name, (times.get(name) ?? 0) + 1);
+    for (const each of listed) if (each[PLACE] === undefined) times.set(each.name, (times.get(each.name) ?? 0) + 1);
     const repeated = new Set<string>();
-    for (const { name, title, description, inputSchema, outputSchema } of listed) {
-      // Dropped before yian's checks, so a host can drop a tool yian refuses. The SDK has checked
-      // the whole listing's shape already, so a denied tool without an object schema still fails
-      // the open.
+    const nameless: number[] = [];
+    const anyRoot = lister.getProtocolEra?.() !== "legacy";
+    for (const each of listed) {
+      if (each[PLACE] !== undefined) {
+        nameless.push(each[PLACE]);
+        continue;
+      }
+      const { name, title, description, inputSchema, outputSchema } = each;
+      // Dropped before yian's checks, so a host can drop a tool yian refuses.
       if (!filterKeeps(toolFilter, name) || repeated.has(name)) continue;
       const refuse = (error: string) => refused.push({ tool: name.toWellFormed(), error });
       if (times.get(name)! > 1) {
@@ -2374,7 +2464,7 @@ export async function listAll(
           new FunctionTool({
             name,
             // Only a model reads it, so half an emoji, which the run log can't hold, is repaired.
-            description: ((description || title || name) as string).toWellFormed(),
+            description: ([description, title].find(isFilled) ?? name).toWellFormed(),
             parametersJsonSchema: inputSchema as JsonObject,
             isConcurrencySafe: marked ? () => true : null,
             execute: (args, ctx) => call(tool, args, ctx),
@@ -2384,7 +2474,14 @@ export async function listAll(
         refuse(`yian can't use it: ${(error as Error).message}`);
         continue;
       }
-      if (isRecord(outputSchema)) outputTypes.set(name, inputTypeFromJsonSchema(outputSchema));
+      if (isOutputSchema(outputSchema, anyRoot)) outputTypes.set(name, inputTypeFromJsonSchema(outputSchema));
+    }
+    // An `allow` list keeps only the tools it names.
+    if (toolFilter.allow === null) {
+      const error = NAMELESS_ERROR;
+      for (const place of nameless.slice(0, NAMELESS_REFUSED)) refused.push({ tool: `tool ${place} of its list`, error });
+      const others = nameless.length - NAMELESS_REFUSED;
+      if (others > 0) refused.push({ tool: `${others} more of its list`, error });
     }
   }
   if (typeof concurrencySafe !== "boolean") {
@@ -2396,6 +2493,18 @@ export async function listAll(
     }
   }
   return { tools: Object.freeze(tools), refused: Object.freeze(refused), outputTypes };
+}
+
+/**
+ * Whether the `outputSchema` a server lists for a tool is well-formed, as the SDK reads one, so a
+ * result can be held to it. Its root is an object's, but for a server of the protocol from version
+ * 2026-07-28 on (`anyRoot`).
+ */
+function isOutputSchema(schema: unknown, anyRoot: boolean): schema is JsonObject {
+  if (!isRecord(schema) || !(anyRoot || schema["type"] === "object")) return false;
+  const { $schema = "", properties = {}, required = [] } = schema;
+  const isText = (value: unknown) => typeof value === "string";
+  return isText($schema) && isRecord(properties) && Array.isArray(required) && required.every(isText);
 }
 
 /** What `resultValue` reads from a `tools/call` result. */

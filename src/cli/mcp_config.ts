@@ -18,7 +18,15 @@ import { type LeftOutReason, type ToolOffer, TOOLS_LISTED_STEP, TOOLS_OFFERED_ST
 import { homeDir, isSystemError, warn as platformWarn } from "../platform.ts";
 import { LiveChannel, type LiveFrame } from "../runtime/live.ts";
 import { decodeRecord, NodeStepRecord } from "../runtime/log.ts";
-import { groupText, type McpServer, type McpServerOptions, mcpServer, type RefusedTool, type ToolListing } from "../tools/mcp.ts";
+import {
+  groupText,
+  type McpServer,
+  type McpServerOptions,
+  mcpServer,
+  type RefusedTool,
+  refusedCount,
+  type ToolListing,
+} from "../tools/mcp.ts";
 import { registeredTools, RESERVED_TOOL_NAMES } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../typesys/json.ts";
@@ -82,9 +90,9 @@ const REFUSED_SHOWN = 5;
 /** Return the line that says which of the tools of the server `key` no agent is offered, and why. */
 function refusedLine(key: string, refused: readonly RefusedTool[]): string {
   const shown = refused.slice(0, REFUSED_SHOWN).map(({ tool, error }) => `${reprText(tool)} (${error})`);
-  const more = refused.length - shown.length;
+  const more = refusedCount(refused.slice(shown.length));
   const rest = more > 0 ? `, and ${more} more` : "";
-  return `agents aren't offered ${refused.length} of the tools ${groupText("mcp", key)} lists: ${shown.join(", ")}${rest}`;
+  return `agents aren't offered ${refusedCount(refused)} of the tools ${groupText("mcp", key)} lists: ${shown.join(", ")}${rest}`;
 }
 
 /** The most characters a line shows of what a server's failure says, half from its start and half from its end. */

@@ -91,6 +91,7 @@ import {
   validateHeaderName,
   validateOrganization,
 } from "../../src/llm_clients/connection_settings.ts";
+import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { type ListModelsOptions, listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
 import { collect, type Event, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
@@ -2240,6 +2241,18 @@ describe("connection add: other providers", () => {
       code: 1,
       err: "The model didn't answer: NotFoundError: model not found; the previous login is unchanged\n",
     });
+    expect(readFileSync(c.path)).toEqual(before);
+  });
+
+  test("a storage fault as the model is asked is said as the store says it, and saves nothing", async () => {
+    const c = checks();
+    c.env["ANTHROPIC_API_KEY"] = "private-key";
+    c.fake.models = ["claude-x-20250101"];
+    expect((await runAdd(c, "anthropic", { model: "claude-x" })).code).toBe(0);
+    const before = readFileSync(c.path);
+    const fault = new StorageError(`Credential storage lock ${c.path}.lock is busy; try again`, { retryable: true });
+    c.chat.failure = fault;
+    expect(await runAdd(c, "anthropic", { model: "claude-y" })).toMatchObject({ code: 1, err: `${fault.message}\n` });
     expect(readFileSync(c.path)).toEqual(before);
   });
 
@@ -4466,6 +4479,20 @@ describe("connection rename", () => {
     expect(readFileSync(path, "utf8")).toBe(before);
   });
 
+  test("a name a store given by --auth-file hasn't says how to list that store's", async () => {
+    const { path: saved, call } = await threeConnections();
+    // In a folder whose name the hint must quote.
+    const path = join(tmp, "other auth", "auth.json");
+    mkdirSync(dirname(path), { mode: 0o700 });
+    fs.copyFileSync(saved, path);
+    const missing = `There is no connection 'gone'; run \`yian connection list --auth-file '${path}'\` to list them`;
+    for (const argv of [["remove", "gone"], ["rename", "gone", "other"], ["default", "gone"], ["check", "gone"]]) {
+      expect([argv[0], await call(...argv, "--auth-file", path)]).toEqual([argv[0], { code: 1, out: "", err: `${missing}\n` }]);
+    }
+    const { code, out } = await call("remove", "gone", "--auth-file", path, "--json");
+    expect([code, JSON.parse(out).error]).toEqual([1, { code: "connection.failed", message: missing }]);
+  });
+
   test("a login an earlier yian saved under a name like a key is listed, and checked once it has another", async () => {
     const c = adding();
     await c.store.add("work", { provider: "openai", credentials: new ApiKeyCredentials("private-key"), model: "m1" });
@@ -4538,6 +4565,15 @@ describe("connection check", () => {
     c.fake.models = ["gpt-z"];
     expect((await c.call(["work", "--model", "gpt-z"])).out).toBe("Connection work: its endpoint lists 1 model, gpt-z among them\n");
     expect([c.chat.built, c.service.calls, c.saved()]).toEqual([[], [], before]);
+  });
+
+  test("a storage fault as the model is asked is said as the store says it, not as the model's answer", async () => {
+    const c = await checking();
+    const fault = new StorageError(`Credential storage lock ${c.path}.lock is busy; try again`, { retryable: true });
+    c.chat.failure = fault;
+    expect(await c.call(["work"])).toEqual({ code: 1, out: "", err: `${fault.message}\n` });
+    const { code, out } = await c.call(["work", "--json"]);
+    expect([code, JSON.parse(out).error]).toEqual([1, { code: "connection.failed", message: fault.message }]);
   });
 
   test("asks a model that isn't listed, or whose endpoint has no listing, on the connection's own key", async () => {

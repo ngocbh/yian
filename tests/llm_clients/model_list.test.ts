@@ -917,9 +917,7 @@ describe("a saved connection's models", () => {
       expect(error).toBeInstanceOf(AuthError);
       return error.message;
     };
-    expect(await refusal("gone")).toBe(
-      `There is no connection 'gone'; run \`yian connection list --auth-file ${store.path}\` to list them`,
-    );
+    expect(await refusal("gone")).toBe("There is no connection 'gone'");
     expect(await refusal(KEY)).not.toContain(KEY);
     expect(await refusal("env:OPENAI_API_KEY")).toContain("env:");
     expect(readdirSync(folder)).toEqual([]);

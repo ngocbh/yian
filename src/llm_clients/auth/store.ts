@@ -1369,15 +1369,12 @@ export class ConnectionStore {
   /** The store file's absolute path. */
   readonly path: string;
   readonly #file: PrivateFile;
-  // Whether it is at the path the environment gives, so a command finds it without `--auth-file`.
-  readonly #isDefault: boolean;
   readonly #env: Env;
   readonly #parse = (text: string) => parseStore(text, this.path);
 
   constructor(path?: string | null, options: ConnectionStoreOptions = {}) {
     this.#file = new PrivateFile(path, options);
     this.path = this.#file.path;
-    this.#isDefault = path === undefined || path === null;
     this.#env = options.env ?? processEnv;
   }
 
@@ -1427,8 +1424,8 @@ export class ConnectionStore {
     const entry = saved.entries.get(name);
     if (entry !== undefined) return entry;
     this.#checkNotKey(saved, newName(name));
-    const at = this.#isDefault ? "" : ` --auth-file ${shellQuote(this.path)}`;
-    throw new AuthError(`There is no connection '${name}'; run \`yian connection list${at}\` to list them`);
+    // Without the store's path, which only a storage error names.
+    throw new AuthError(`There is no connection '${name}'`);
   }
 
   /**

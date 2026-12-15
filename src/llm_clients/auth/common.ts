@@ -18,7 +18,8 @@ import {
 import { SUBSCRIPTION_ENDPOINT } from "../endpoints.ts";
 
 /**
- * An authentication or credential-storage failure safe to show to a user.
+ * An authentication or credential-storage failure safe to show to a user. Its message names no file;
+ * only a `StorageError`'s may name the auth file.
  *
  * `status` is the HTTP status when an authentication request failed with one, else `null`.
  */

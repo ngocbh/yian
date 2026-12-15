@@ -4241,6 +4241,7 @@ describe("connection remove", () => {
   test.each([
     ["a version 1", '{"version": 1, "default_provider": null, "providers": {}}'],
     ["a damaged", "{"],
+    ["a newer yian's", '{"version": 3, "connections": {}}'],
     ["a good", null],
   ])("--all removes %s store", async (_, contents) => {
     const { path, call } = await threeConnections();

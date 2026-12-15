@@ -515,6 +515,8 @@ The file uses the `mcpServers` format other MCP clients use:
   a JSON-RPC error's message. What its process writes goes to the run log only: its stderr, its
   exit status, and why it didn't start or couldn't be reached. The model reads only that the
   server didn't start, stopped or failed to answer.
+- A result whose structured content nests deeper than `YIAN_MAX_VALUE_NESTING` is a failed call,
+  which the model reads; the run goes on.
 - yian scrubs the server's secrets of 8 or more characters from everything it writes about it:
   its `env` and `headers` values, the `url`'s username, password and query values, and each of
   its `args` with a value inside one (after `=`, after a flag, or in a URL). So an arg such as a

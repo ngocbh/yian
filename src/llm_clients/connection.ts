@@ -322,7 +322,7 @@ export function connectionForm(value: unknown): Connection {
     id: typeof id === "string" && CONNECTION_ID.test(id) && id.startsWith("env_") === env,
     provider: text(provider),
     method: METHODS.has(method),
-    endpoint: text(endpoint),
+    endpoint: text(endpoint) && plainEndpoint(endpoint as string),
     organization: organization === null || text(organization),
     project: project === null || text(project),
     header_names: isList(headerNames) && headerNames.every(text),
@@ -331,6 +331,16 @@ export function connectionForm(value: unknown): Connection {
     if (!ok) throw new YianRangeError(`Invalid recorded connection ${field}`);
   }
   return value as unknown as Connection;
+}
+
+/**
+ * Whether `endpoint` is a URL with no user, password, query or fragment, where only a secret could be: no
+ * saved or environment connection's endpoint has one.
+ */
+function plainEndpoint(endpoint: string): boolean {
+  if (/[?#]/.test(endpoint) || !URL.canParse(endpoint)) return false;
+  const { username, password } = new URL(endpoint);
+  return username === "" && password === "";
 }
 
 /**

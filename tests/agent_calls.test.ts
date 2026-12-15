@@ -214,7 +214,7 @@ test("a tool loop: each call's request is the one sent, its reply and its two re
   });
   const time = expect.any(String);
   expect(first.attempts).toEqual([
-    { n: 2, startedAt: time, firstTokenAt: time, finishedAt: time, error: null, retryIn: null, usage: null },
+    { n: 2, connection: null, startedAt: time, firstTokenAt: time, finishedAt: time, error: null, retryIn: null, usage: null },
   ]);
 
   const second = await agentCall(log, { nodeId: "writer", n: 7 }, { env: NO_ENV });

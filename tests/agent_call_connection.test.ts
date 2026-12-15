@@ -113,14 +113,46 @@ test.each([
   expect(await connections(rig)).toEqual([shown, shown]);
 });
 
-test("a field a log's connection record shouldn't hold isn't shown", async () => {
+test.each([
+  ["a field of its own", (text: string) => text.replace('"_connection":{', '"_connection":{"api_key":"sk-planted-0e4b",')],
+  ["header names that aren't text", (text: string) => text.replace('"header_names":["X-Gateway"]', '"header_names":[{"X-Gateway":"sk-planted-0e4b"}]')],
+  ["an organization that isn't text", (text: string) => text.replace('"organization":"org-a"', '"organization":{"api_key":"sk-planted-0e4b"}')],
+  ["an endpoint with a password", (text: string) => text.replace('"endpoint":"https://a.example/v1"', '"endpoint":"https://u:sk-planted-0e4b@a.example/v1"')],
+  ["an endpoint with a query", (text: string) => text.replace('"endpoint":"https://a.example/v1"', '"endpoint":"https://a.example/v1?key=sk-planted-0e4b"')],
+])("a log whose connection record holds %s shows none, and agentCall refuses it as a replay does", async (_, edit) => {
   const rig = newRig();
   await saveFull(rig, "work", "https://a.example/v1");
   await runFlow(await flowOn("{connection: work}"), {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("done")) });
-  const edited = rig.text().replace('"_connection":{', '"_connection":{"api_key":"sk-planted-0e4b",');
+  const edited = edit(rig.text());
   expect(edited).toContain("sk-planted-0e4b");
   writeFileSync(rig.log, edited);
   const [entry] = agentCalls(rig.log);
-  expect(Object.keys(entry!.connection!).sort()).toEqual(["endpoint", "headerNames", "id", "method", "name", "organization", "project", "provider"]);
+  expect(entry!.connection).toBeNull();
   expect(JSON.stringify(entry)).not.toContain("sk-planted-0e4b");
+  const refused = await agentCall(rig.log, entry!, { env: rig.env }).catch((error) => error);
+  expect(refused).toBeInstanceOf(RangeError);
+  expect(refused.message).toMatch(/Invalid recorded connection \w+$/);
+  expect(refused.message).not.toContain("sk-planted-0e4b");
+});
+
+test("each attempt of a call says its own connection: one that failed, then one after a resume rebound its name", async () => {
+  const rig = newRig({ YIAN_MODEL_RETRIES: "1" });
+  const first = await saveFull(rig, "work", "https://a.example/v1");
+  const spare = await saveFull(rig, "spare", "https://b.example/v1");
+  const busy = () => new Response('{"error": {"message": "slow down"}}', { status: 429, headers: { "retry-after": "0" } });
+  const models = recording(rig.env, (sent, count) => (count === 1 ? busy() : answers("done")(sent, 1)));
+  await runFlow(await flowOn("{connection: work}"), {}, { log: rig.log, env: rig.env, models });
+  // Cut right after the failed attempt's step, as a crash there leaves the log.
+  const lines = rig.text().split("\n").filter(Boolean);
+  const failed = lines.findIndex((line) => line.includes('"kind":"model_call"') && line.includes('"retry_in"'));
+  expect(failed).toBeGreaterThan(0);
+  writeFileSync(rig.log, `${lines.slice(0, failed + 1).join("\n")}\n`);
+
+  const result = await advance({ log: rig.log, env: rig.env, models: recording(rig.env, answers("done")), rebind: { work: "spare" } });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const [entry] = agentCalls(rig.log);
+  const view = await agentCall(rig.log, entry!, { env: rig.env });
+  const [before, after] = [fullView("work", first, "https://a.example/v1"), fullView("spare", spare, "https://b.example/v1")];
+  expect([entry!.attempts, entry!.connection, view.connection]).toEqual([2, after, after]);
+  expect(view.attempts.map(({ error, connection }) => [error === null, connection])).toEqual([[false, before], [true, after]]);
 });

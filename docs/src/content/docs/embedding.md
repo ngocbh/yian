@@ -1808,8 +1808,12 @@ keeps its outcome until its agent records the closer, which a cancelled run's ag
 
 Each entry, and `agentCall`'s view, has the `connection` the call's last attempt used, as its agent's
 start recorded it: `name`, `id`, `provider`, `method`, `endpoint`, `organization`, `project` and
-`headerNames`, never a key or a header's value. It is the one the run used, even when the saved
-connection has changed or is gone since. It is `null` for a call on your own `models`, which bind none.
+`headerNames`, never a key or a header's value. Each of the view's `attempts` has its own, which differs
+after a resume [rebinds](#rebind-a-connection) the name. It is the one the run used, even when the saved
+connection has changed or is gone since. It is `null` for a call on your own `models`, which bind none,
+and, in `agentCalls`, for a record an edited log spoiled, which `agentCall` refuses. An environment
+connection's `id` is a hash of its variable, endpoint and key, the same on every machine, so whoever sees
+it can check a guess of the key.
 
 | `outcome` | The call |
 |---|---|

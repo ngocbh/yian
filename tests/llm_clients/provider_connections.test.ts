@@ -205,7 +205,8 @@ describe("a recorded connection", () => {
     ["id", [null, "", "abc", `c_${ID.slice(1)}`, `C_${ID}`, `env_${ID}`]],
     ["provider", [null, "", ["openai"]]],
     ["method", [null, "", "oauth"]],
-    ["endpoint", [null, "", 5]],
+    // Only a secret could be in a user, a password, a query or a fragment, which no saved or environment one has.
+    ["endpoint", [null, "", 5, "https://u:p@a.example/v1", "https://:p@a.example/v1", "https://u@a.example/v1", "https://a.example/v1?key=k", "https://a.example/v1?", "https://a.example/v1#k", "a.example/v1"]],
     ["organization", ["", 5]],
     ["project", ["", 5]],
     ["header_names", [null, "X-Gateway", [""], [5]]],

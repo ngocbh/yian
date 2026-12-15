@@ -115,6 +115,7 @@ import {
   blockProblem,
   checkModelConfig,
   type Connection,
+  connectionForm,
   type Connections,
   connectionsOption,
   type ConnectionView,
@@ -4197,7 +4198,10 @@ export interface AgentCallEntry {
   readonly attempts: number;
   /** The last attempt's finish reason (`interrupted` for a reply a host interrupt cut), `null` when it failed. */
   readonly finish: string | null;
-  /** The connection the last attempt used (`AgentCallConnection`); `null` for none, as on a host's own models. */
+  /**
+   * The connection the last attempt used (`AgentCallConnection`); `null` for none, as on a host's own models, or
+   * when the log's record of it isn't a recorded connection, which `agentCall` refuses.
+   */
   readonly connection: AgentCallConnection | null;
   /**
    * The reply's tool calls, in call order. None for a reply that asked for none; for a structured
@@ -4259,6 +4263,8 @@ export interface AgentCallUsage {
 /** One attempt of an AGENT model call, as its `model_call` step records it. */
 export interface AgentCallAttempt {
   readonly n: number;
+  /** The connection it used, as `AgentCallEntry.connection` gives the last attempt's. */
+  readonly connection: AgentCallConnection | null;
   readonly startedAt: string;
   /** When its first event arrived; `null` when none did. */
   readonly firstTokenAt: string | null;
@@ -4594,7 +4600,7 @@ export async function agentCall(
     request: request === null ? null : requestView(request, last.step, publicConfig(config)),
     unrebuilt,
     digestMismatch: request !== null && attempts.some((attempt) => rebuilt(attempt)?.digestOk !== true),
-    attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!)),
+    attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!, callConnection(steps, attempt.n))),
     reply: output == null ? null : fromModelMessage(Message.fromJSON(output)),
     toolResults: output == null ? [] : toolResults(Message.fromJSON(output), last.n, exchange.results, steps, steps.map((_, i) => appended.get(i + 1)!)),
     usage: usageView(last.step["usage"]),
@@ -5015,25 +5021,22 @@ function recordedScope(state: RunState): GrantScope {
 
 /**
  * The connection that step `n` of a node's `steps` used: the one the last `llm_config` step before it
- * recorded, its fields read one by one, so nothing else a record may hold is shown; `null` for none.
+ * recorded, checked as a replay checks it (`connectionForm`); `null` for none, or for a record that fails
+ * that check, as only an edited log's can.
  */
 function callConnection(steps: readonly ValueRecord[], n: number): AgentCallConnection | null {
   const config = steps.slice(0, n - 1).findLast((step) => step["kind"] === LLM_CONFIG_STEP)?.["effective_llm_config"];
   const bound = isRecord(config) ? config["_connection"] : null;
-  if (!isRecord(bound)) return null;
-  const text = (key: string) => bound[key] as string;
-  const optional = (key: string) => (bound[key] as string | null | undefined) ?? null;
-  const headerNames = Array.isArray(bound["header_names"]) ? (bound["header_names"] as string[]) : [];
-  return {
-    name: text("name"),
-    id: text("id"),
-    provider: text("provider"),
-    method: text("method"),
-    endpoint: text("endpoint"),
-    organization: optional("organization"),
-    project: optional("project"),
-    headerNames: [...headerNames],
-  };
+  if (bound == null) return null;
+  let record: Connection;
+  try {
+    record = connectionForm(bound);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return null;
+  }
+  const { name, id, provider, method, endpoint, organization, project, header_names: headerNames } = record;
+  return { name, id, provider, method, endpoint, organization, project, headerNames: [...headerNames] };
 }
 
 /** `config` without the `_`-prefixed keys yian records, such as `_connection`. */
@@ -5067,10 +5070,11 @@ function requestView(request: Request, step: ValueRecord, params: JsonObject): A
 }
 
 /** One attempt's `model_call` step, its record appended `at`, as an `AgentCallAttempt`. */
-function attemptView({ n, step }: NumberedStep, at: string): AgentCallAttempt {
+function attemptView({ n, step }: NumberedStep, at: string, connection: AgentCallConnection | null): AgentCallAttempt {
   const error = step["error"] as { kind: string; message: string } | undefined;
   return {
     n,
+    connection,
     startedAt: step["started_at"] as string,
     firstTokenAt: (step["first_token_at"] as string | null) ?? null,
     finishedAt: at,

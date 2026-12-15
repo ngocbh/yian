@@ -278,12 +278,14 @@ export function labelStem(label: string): string {
 
 /**
  * Return why tool `tool` (the name the model sees) can't sign its calls `label`, or `null` when it
- * can: the label or its stem is refused alone (`labelRefusal`) or reads as one of `labels.people`,
- * or the stem reads as a stem `labels.reserved` keeps for other tools.
+ * can: the label holds a backtick, as the handle beside it is quoted with them; the label or its
+ * stem is refused alone (`labelRefusal`) or reads as one of `labels.people`; or the stem reads as a
+ * stem `labels.reserved` keeps for other tools.
  */
 export function toolLabelRefusal(label: string, tool: string, labels: BackgroundLabels): string | null {
   const stem = labelStem(label);
   const head = `tool \`${tool}\`'s label \`${label}\``;
+  if (label.includes("`")) return `tool \`${tool}\`'s label ${reprText(label)} holds a backtick`;
   for (const text of new Set([label, stem])) {
     const of = text === label ? head : `${head}, whose stem \`${stem}\``;
     const refused = labelRefusal(text);

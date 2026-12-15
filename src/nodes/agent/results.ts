@@ -6,9 +6,9 @@
  * Knows about: diagnostics, typesys, and the peer AGENT module `live`.
  */
 
-import { reprText } from "../../diagnostics.ts";
+import { escapeText, reprText } from "../../diagnostics.ts";
 import { modelText } from "../../tools/errors.ts";
-import { fromHost, writeAsText } from "../../typesys/values.ts";
+import { fromHost, quoteAsText } from "../../typesys/values.ts";
 import { errorName } from "./live.ts";
 
 /** The result the model reads for a tool call a host interrupt skipped. */
@@ -34,12 +34,12 @@ export const TOOL_STEERED_OUTCOME =
  * parser's message, so it reads the same on every runtime.
  */
 export function unparsedText(name: string): string {
-  return `Arguments for ${name} are not valid JSON; send them as one JSON object.`;
+  return `Arguments for ${escapeText(name)} are not valid JSON; send them as one JSON object.`;
 }
 
 /** The result the model reads for a call to a tool it wasn't granted, or that doesn't exist. */
 export function unavailableText(name: string): string {
-  return `Unavailable tool: ${name}`;
+  return `Unavailable tool: ${escapeText(name)}`;
 }
 
 /** The result the model reads for a call that may have started before a cut, whose tool `gone` says is gone since. */
@@ -76,16 +76,16 @@ export function closerResult(reason: CloserReason): { readonly output: string; r
 }
 
 /**
- * Return a tool result as the text the model reads: text as itself, any other value in the text
- * form, `null` as `null`.
+ * Return a tool result as the text the model reads: text as itself, any other value as compact JSON,
+ * in which no text starts a line (`quoteAsText`), `null` as `null`.
  *
  * Example: `toolText("lookup", {a: 1})` gives `{"a":1}`.
  *
  * @throws TypeCheckError when the result is not a yian value, read as `tool '<name>' result`.
- * @throws TypeError as `writeAsText` does.
+ * @throws TypeError as `quoteAsText` does.
  */
 export function toolText(name: string, result: unknown): string {
-  return writeAsText(fromHost(result, `tool ${reprText(name)} result`));
+  return quoteAsText(fromHost(result, `tool ${reprText(name)} result`));
 }
 
 /**

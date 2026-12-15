@@ -18,6 +18,7 @@ import { join } from "node:path";
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { loadFlow } from "../compose/loader.ts";
 import type { Env } from "../defaults.ts";
+import { onOneLine } from "../diagnostics.ts";
 import {
   homeDir,
   hostPlatform,
@@ -190,9 +191,9 @@ async function ghReady(run: Runner, signal: AbortSignal): Promise<boolean> {
   }
 }
 
-/** The last line of `text` that isn't blank, or `fallback`. */
+/** The last line of `text` that isn't blank, on one line (`onOneLine`), or `fallback`. */
 function lastLine(text: string, fallback: string): string {
-  return text.split("\n").map((line) => line.trim()).filter(Boolean).at(-1) ?? fallback;
+  return text.split("\n").map(onOneLine).filter(Boolean).at(-1) ?? fallback;
 }
 
 /**
@@ -281,9 +282,9 @@ async function fileWithToken(
     message?: unknown;
   };
   if (response.status === 201 && typeof answer.html_url === "string") {
-    return `filed with GITHUB_TOKEN: ${answer.html_url}`;
+    return `filed with GITHUB_TOKEN: ${onOneLine(answer.html_url)}`;
   }
-  const message = typeof answer.message === "string" ? `: ${answer.message}` : "";
+  const message = typeof answer.message === "string" ? `: ${onOneLine(answer.message)}` : "";
   return `not filed: GitHub answered ${response.status}${message}`;
 }
 

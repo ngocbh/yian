@@ -167,11 +167,11 @@ describe("confine", () => {
     expect(isReportedToolError(thrown(() => confine(root, "loop.yaml")))).toBe(true);
   });
 
-  test("refuses a path with a control character, naming it", () => {
-    for (const path of ["a\x00.yaml", "a\x1b[2J.yaml", "a\x7f.yaml", "a\x9b.yaml", "a\n.yaml"]) {
+  test("refuses a path with a control character or a line break, naming it", () => {
+    for (const path of ["a\x00.yaml", "a\x1b[2J.yaml", "a\x7f.yaml", "a\x9b.yaml", "a\n.yaml", "a\u2028.yaml", "a\u2029.yaml"]) {
       const error = thrown(() => confine(root, path));
       expect(error).toBeInstanceOf(ToolRefused);
-      expect((error as Error).message).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+      expect((error as Error).message).not.toMatch(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/);
     }
     expect((thrown(() => confine(root, "a\x00.yaml")) as Error).message).toContain("'a\\x00.yaml'");
   });
@@ -238,6 +238,14 @@ describe("list_flows", () => {
     expect(listFlows(root, root, { flows: 10, entries: 2 })).toBe("sub/a.yaml");
     mkdirSync(join(root, "empty"));
     expect(listFlows(root, join(root, "empty"), { flows: 10, entries: 0 })).toBe("no flows");
+  });
+
+  test("keeps a name with a line break on its line", () => {
+    writeFileSync(join(root, "a\nb.yaml"), "");
+    expect(listFlows(root, root, { flows: 10, entries: 100 }).split("\n")).toContain("'a\\nb.yaml'");
+    // A path may lead there through a symlink, which `confine` takes.
+    symlinkSync(join(root, "a\nb.yaml"), join(root, "link"));
+    expect((thrown(() => listFlows(root, confine(root, "link"))) as Error).message).toStartWith("can't read 'a\\nb.yaml': ");
   });
 
   test("stops walking after the entry limit, with a note", () => {

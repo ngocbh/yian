@@ -42,6 +42,7 @@ import {
   firstChars,
   type Held,
   isObject,
+  LINE_BREAK,
   listed,
   locked,
   lstatOrNull,
@@ -428,7 +429,7 @@ function recallOf(
   const lines: string[] = [];
   let used = 0;
   for (const file of members.files) {
-    const first = (linesOf(file.text)[0] ?? "").replace(/\r$/, "");
+    const first = file.text.split(LINE_BREAK, 1)[0]!;
     // A whole first line, or else the path alone: a line cut short would misquote its file, and
     // one long line mustn't hide the files after it.
     for (const line of first === "" ? [file.path] : [`${file.path}: ${first}`, file.path]) {

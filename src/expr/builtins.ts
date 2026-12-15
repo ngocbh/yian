@@ -43,10 +43,10 @@ import {
   isListKind,
   isRecord,
   listKindForElement,
+  quoteAsJson,
   rejectDeepNesting,
   renderValuePath,
   valueRepr,
-  writeAsJson,
   writeAsText,
   writtenJsonChars,
 } from "../typesys/values.ts";
@@ -224,10 +224,10 @@ function firstInfinite(
 }
 
 /**
- * Pretty-print `value` as JSON (`writeAsJson`): the headline builtin. A file renders as its
- * mapping `{"uri", "mime", "name"}`. A null `value` is an error; a null nested inside it renders
- * as `null`. An infinite float is an error naming its path, since JSON has no infinity. The
- * indent is at most `YIAN_MAX_JSON_INDENT`.
+ * Pretty-print `value` as JSON for a prompt, where no text in it can start a line (`quoteAsJson`):
+ * the headline builtin. A file renders as its mapping `{"uri", "mime", "name"}`. A null `value` is
+ * an error; a null nested inside it renders as `null`. An infinite float is an error naming its
+ * path, since JSON has no infinity. The indent is at most `YIAN_MAX_JSON_INDENT`.
  */
 function renderAsJson(value: Value, indent: Value): string {
   rejectNull("render_as_json", value);
@@ -244,9 +244,9 @@ function renderAsJson(value: Value, indent: Value): string {
     const shown = infinite.x > 0 ? "inf" : "-inf";
     throw new YianTypeError(`render_as_json() can't write ${shown}${where}: JSON has no infinity`);
   }
-  const chars = writtenJsonChars(value, Number(indent));
+  const chars = writtenJsonChars(value, Number(indent), true);
   checkTextSize("render_as_json", chars, () => chars);
-  return writeAsJson(value, Number(indent));
+  return quoteAsJson(value, Number(indent));
 }
 
 /**

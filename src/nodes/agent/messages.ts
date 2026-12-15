@@ -15,7 +15,7 @@
  * Knows about: llm (messages), diagnostics, typesys.
  */
 
-import { reprText } from "../../diagnostics.ts";
+import { escapeText, reprText } from "../../diagnostics.ts";
 import {
   ActionPart,
   MediaPart,
@@ -36,12 +36,12 @@ import {
   FileRef,
   fromHost,
   isRecord,
+  quoteAsJson,
+  quoteAsText,
   TypeCheckError,
   type TypedValue,
   type Value,
   type ValueRecord,
-  writeAsJson,
-  writeAsText,
 } from "../../typesys/values.ts";
 
 /** One part of a `Message`, told apart by `type`; `provider_payload` is opaque provider data, kept untouched. */
@@ -266,10 +266,10 @@ function steerParts(message: Message): Part[] {
   message.parts.forEach((part) => {
     if (part.type === "media") parts.push(mediaPart(part));
     else if (part.type === "text" || part.type === "reasoning" || part.type === "refusal") parts.push(new TextPart(part.text));
-    else if (part.type === "action") parts.push(actionPart(part) ?? new TextPart(writeAsText(part as Value)));
+    else if (part.type === "action") parts.push(actionPart(part) ?? new TextPart(quoteAsText(part as Value)));
     else {
       const { provider_payload: _payload, ...rest } = part;
-      parts.push(new TextPart(writeAsText(rest as Value)));
+      parts.push(new TextPart(quoteAsText(rest as Value)));
     }
   });
   return parts;
@@ -316,16 +316,16 @@ export interface SteerMessageOptions {
 /** The parts an event's default rendering gives inside one message. */
 function defaultParts(value: unknown): Part[] {
   const message = typeof value === "string" ? null : asMessage(value);
-  if (message === null) return [new TextPart(writeAsText(value as Value))];
+  if (message === null) return [new TextPart(quoteAsText(value as Value))];
   const parts = steerParts(message);
-  return parts.length > 0 ? parts : [new TextPart(writeAsText(value as Value))];
+  return parts.length > 0 ? parts : [new TextPart(quoteAsText(value as Value))];
 }
 
 /**
  * Return the model messages one steer read sends. Without a render: each `Message` event (a value
  * `checkMessage` accepts) as a user message keeping its author, its media kept and other parts a
  * user message can't carry turned into text; each run of other events as one user message with a
- * text part per event (a `str` as is, anything else in its text form, `writeAsText`). A `Message`
+ * text part per event (a `str` as is, anything else as compact JSON, `quoteAsText`). A `Message`
  * left with no part holds its event's text form. With a render, an event's parts are
  * `render(event)` followed by a `Message` event's media, or its default rendering's parts when the
  * render throws (`onFallback(event, error)` hears it). A `Message` event with an author is still a
@@ -360,7 +360,7 @@ export function steerMessages(values: readonly unknown[], options: SteerMessageO
         return;
       }
     } else if (message === null) {
-      run.push(new TextPart(writeAsText(value as Value)));
+      run.push(new TextPart(quoteAsText(value as Value)));
       return;
     } else {
       parts = defaultParts(value);
@@ -449,7 +449,7 @@ export function checkModelConversation(messages: readonly ConversationMessage[])
   const open = new Map<string, { name: string; index: number }>();
   const unanswered = (before: string): ConversationError => {
     const [id, call] = open.entries().next().value!;
-    return new ConversationError(call.index, `tool call ${reprText(id)} (${call.name}) has no result before ${before}`);
+    return new ConversationError(call.index, `tool call ${reprText(id)} (${escapeText(call.name)}) has no result before ${before}`);
   };
   messages.forEach((message, index) => {
     const allowed = ROLE_PARTS.get(message.role);
@@ -639,7 +639,7 @@ export function rebuildMessages(
       if (isStructured(step["purpose"])) {
         // The final value as the flow reads it, not the lowered reply that produced it.
         if (output === null) throw new YianRangeError("the accepted structured call of an AGENT needs its output value");
-        const text = new TextPart(writeAsJson(output.toObject()));
+        const text = new TextPart(quoteAsJson(output.toObject()));
         messages.push(fromModelMessage(new ModelMessage({ role: "assistant", parts: [text] })));
       } else {
         reply = ModelMessage.fromJSON(step["output"]);

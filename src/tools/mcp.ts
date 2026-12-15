@@ -30,13 +30,14 @@ import { encodeBody } from "../llm/body.ts";
 import { parseReceivedJson, receivedBound, scrubError } from "../llm/errors.ts";
 import { LOOPBACK_HOSTS, processWarn, RedirectError, safeFetch, VERSION } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
-import { freezeParsed, type JsonObject, logJson, parseJson } from "../typesys/json.ts";
+import { freezeParsed, type JsonObject, logJson, oneLineName, parseJson } from "../typesys/json.ts";
 import {
   buildValueAs,
   fromHost,
   isRecord,
   jsonPart,
   jsTypeName,
+  quoteAsJson,
   renderValuePath,
   type Type,
   TypeCheckError,
@@ -2300,19 +2301,21 @@ export function resultValue(result: CallResult): unknown {
  *
  * Text blocks and embedded text resources give their text. Images, audio, embedded blob resources
  * and resource links give a one-line marker with the mime type, when known, and the decoded size;
- * their bytes are dropped. Empty content renders as `""`. A lone surrogate, as a server that cuts
- * text inside an emoji sends, becomes U+FFFD.
+ * their bytes are dropped. What the server wrote in a marker is quoted, so it stays on its line.
+ * Empty content renders as `""`. A lone surrogate, as a server that cuts text inside an emoji sends,
+ * becomes U+FFFD.
  */
 function renderContent(content: readonly unknown[]): string {
   const parts: string[] = [];
-  const head = (uri: unknown, mimeType: unknown) => [uri, mimeType].filter(Boolean).map(String).join(" ");
+  const quoted = (value: unknown) => quoteAsJson(String(value).toWellFormed());
+  const head = (uri: unknown, mimeType: unknown) => [uri, mimeType].filter(Boolean).map(quoted).join(" ");
   for (const item of content) {
     const block = (isRecord(item) ? item : {}) as Record<string, unknown>;
     const kind = block.type;
     if (kind === "text") {
       parts.push(String(block.text));
     } else if (kind === "image" || kind === "audio") {
-      parts.push(`[${kind} ${String(block.mimeType)}, ${size(String(block.data))}]`);
+      parts.push(`[${kind} ${quoted(block.mimeType)}, ${size(String(block.data))}]`);
     } else if (kind === "resource") {
       const resource = (isRecord(block.resource) ? block.resource : {}) as Record<string, unknown>;
       if (typeof resource.text === "string") parts.push(resource.text);
@@ -2320,7 +2323,7 @@ function renderContent(content: readonly unknown[]): string {
     } else if (kind === "resource_link") {
       parts.push(`[resource ${head(block.uri, block.mimeType)}]`);
     } else {
-      parts.push(`[${String(kind)}]`);
+      parts.push(`[${oneLineName(String(kind))}]`);
     }
   }
   // The rendering is already a lossy view for the model, so half an emoji is repaired, not refused.

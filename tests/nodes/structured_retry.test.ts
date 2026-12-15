@@ -433,6 +433,9 @@ describe("TS-only", () => {
     };
     expect(await rebuild(scripted([text('{"value": 3}')]), 0)).toBe(true);
     expect(await rebuild(scripted([text("x"), text('{"value": 4}')], PROMPTED), 1)).toBe(true);
+    // A correction is in no step: the rebuild quotes the reply's value, line breaks too, as the run did.
+    const breaks = text(JSON.stringify({ value: "a\n\r\u0085\u2028\u2029b" }));
+    expect(await rebuild(scripted([breaks, text('{"value": 4}')], PROMPTED), 1)).toBe(true);
   });
 
   test("a structured reply a host interrupt cut still rebuilds its request", async () => {

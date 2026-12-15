@@ -22,7 +22,7 @@ import { types } from "node:util";
 import { current } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import { EmptyFieldNameError, YianRangeError, YianTypeError } from "./errors.ts";
-import { freezeParsed, type JsonObject, logJson, parseJson } from "./json.ts";
+import { freezeParsed, type JsonObject, logJson, oneLineJson, parseJson } from "./json.ts";
 import type { Recall, RecordedMemoryTool } from "./memory.ts";
 import { parseDate, parseDatetime } from "./temporal.ts";
 
@@ -108,7 +108,7 @@ export function cutText(text: string, cap: number): string {
  * `["f0","f1",…,"f34"…] (4965 more)`.
  */
 export function shownNames(names: readonly string[]): string {
-  const quoted = names.map((name) => JSON.stringify(name));
+  const quoted = names.map((name) => quoteAsJson(name));
   const joined = quoted.join(",");
   const shown = shownText(joined);
   if (shown === joined) return `[${joined}]`;
@@ -238,7 +238,7 @@ function textForm(root: unknown, budget: number, spellFloat: (x: number) => stri
 /** Return `text` JSON-quoted, quoting only its first `budget` code units when it is longer. */
 function quoteHead(text: string, budget: number): string {
   // The rendering is cut far before `budget` code units, so the rest can't show.
-  return JSON.stringify(text.length > budget ? text.slice(0, budget) : text);
+  return quoteAsJson(text.length > budget ? text.slice(0, budget) : text);
 }
 
 /** Return an int's digits, or a placeholder when the runtime can't stringify it. */
@@ -306,6 +306,26 @@ export function writeAsJson(value: Value, indent: number | null = null): string 
   }
 }
 
+/**
+ * Return `writeAsJson(value, indent)` for a message or a prompt, where no text in the value may
+ * start a line: the line breaks JSON leaves as they are in a string are escaped too (`oneLineJson`).
+ * It reads back as the same value.
+ *
+ * @throws TypeError as `writeAsJson` does.
+ */
+export function quoteAsJson(value: Value, indent: number | null = null): string {
+  return oneLineJson(writeAsJson(value, indent));
+}
+
+/**
+ * Return `value` as text for a model: text as itself, anything else as `quoteAsJson`'s compact JSON.
+ *
+ * @throws TypeError as `writeAsJson` does.
+ */
+export function quoteAsText(value: Value): string {
+  return typeof value === "string" ? value : quoteAsJson(value);
+}
+
 /** Write `value` at nesting `level` (see `writeAsJson`). */
 function jsonText(value: Value, indent: number | null, level: number): string {
   if (value === null || typeof value === "boolean" || typeof value === "number") return String(value);
@@ -341,21 +361,28 @@ function jsonText(value: Value, indent: number | null, level: number): string {
 }
 
 /**
- * Return how many characters (code points) `writeAsJson(value, indent)` writes, without writing
- * them, so a caller can refuse a text too long to build. A part the value holds more than once
- * is counted once per nesting level it sits at, so a value that shares its parts is counted in
- * time linear in its distinct parts, however long its text.
+ * Return how many characters (code points) `writeAsJson(value, indent)` writes, or with `quoted`
+ * what `quoteAsJson` writes, without writing them, so a caller can refuse a text too long to build.
+ * A part the value holds more than once is counted once per nesting level it sits at, so a value
+ * that shares its parts is counted in time linear in its distinct parts, however long its text.
  */
-export function writtenJsonChars(value: Value, indent: number | null = null): number {
-  return jsonChars(value, indent, 0, new Map());
+export function writtenJsonChars(value: Value, indent: number | null = null, quoted = false): number {
+  return jsonChars(value, indent, 0, { seen: new Map(), lineBreak: quoted ? 6 : 1 });
 }
 
-/** Count `value` at nesting `level` as `jsonText` writes it; `seen` holds each container's count by level. */
-function jsonChars(value: Value, indent: number | null, level: number, seen: Map<object, Map<number, number>>): number {
+/** One count of a value's JSON text: each container's count by level, and how many characters one of `oneLineJson`'s line breaks takes. */
+interface JsonCount {
+  readonly seen: Map<object, Map<number, number>>;
+  readonly lineBreak: number;
+}
+
+/** Count `value` at nesting `level` as `jsonText` writes it. */
+function jsonChars(value: Value, indent: number | null, level: number, counted: JsonCount): number {
   if (value === null || typeof value === "boolean" || typeof value === "number") return String(value).length;
   if (typeof value === "bigint") return value.toString().length;
-  if (typeof value === "string") return quotedChars(value);
-  if (MemoryRef.isMemoryRef(value)) return jsonChars(memoryForm(value), indent, level, seen);
+  if (typeof value === "string") return quotedChars(value, counted.lineBreak);
+  if (MemoryRef.isMemoryRef(value)) return jsonChars(memoryForm(value), indent, level, counted);
+  const { seen, lineBreak } = counted;
   // A compact text doesn't depend on the level.
   const at = indent === null ? 0 : level;
   const known = seen.get(value)?.get(at);
@@ -363,7 +390,7 @@ function jsonChars(value: Value, indent: number | null, level: number, seen: Map
   let total = 0;
   let count: number;
   if (Array.isArray(value)) {
-    for (const item of value) total += jsonChars(item, indent, level + 1, seen);
+    for (const item of value) total += jsonChars(item, indent, level + 1, counted);
     count = value.length;
   } else {
     const record = value as ValueRecord;
@@ -373,7 +400,9 @@ function jsonChars(value: Value, indent: number | null, level: number, seen: Map
         ? INBOX_FIELDS
         : Object.keys(record);
     const colon = indent === null ? 1 : 2;
-    for (const key of keys) total += quotedChars(key) + colon + jsonChars(record[key] as Value, indent, level + 1, seen);
+    for (const key of keys) {
+      total += quotedChars(key, lineBreak) + colon + jsonChars(record[key] as Value, indent, level + 1, counted);
+    }
     count = keys.length;
   }
   // The brackets and the commas, and with an indent each item's line and the closing line.
@@ -384,8 +413,11 @@ function jsonChars(value: Value, indent: number | null, level: number, seen: Map
   return chars;
 }
 
-/** Count the characters `JSON.stringify(text)` writes: the quotes, two for a short escape, six for `\u` ones. */
-function quotedChars(text: string): number {
+/**
+ * Count the characters `JSON.stringify(text)` writes: the quotes, two for a short escape, six for
+ * `\u` ones; with U+0085, U+2028 and U+2029 as `lineBreak` characters each.
+ */
+function quotedChars(text: string, lineBreak: number): number {
   let chars = 2;
   for (let index = 0; index < text.length; index++) {
     const unit = text.charCodeAt(index);
@@ -397,6 +429,8 @@ function quotedChars(text: string): number {
       // A surrogate pair is one character.
       chars += 1;
       index += 1;
+    } else if (unit === 0x85 || unit === 0x2028 || unit === 0x2029) {
+      chars += lineBreak;
     } else {
       // A lone surrogate is escaped as `\uXXXX`.
       chars += unit >= 0xd800 && unit <= 0xdfff ? 6 : 1;
@@ -420,7 +454,7 @@ export function renderValuePath(path: readonly (string | number)[]): string {
       const shown = shownText(segment);
       parts.push(parts.length > 0 ? `.${shown}` : shown);
     } else {
-      parts.push(`[${shownText(JSON.stringify(segment))}]`);
+      parts.push(`[${shownText(quoteAsJson(segment))}]`);
     }
   }
   const text = parts.join("");
@@ -1626,7 +1660,7 @@ function validateTypeShape(typ: unknown, active: Set<Type>, validated: Set<Type>
       }
       const unknown = [...required].filter((name) => !fields.has(name)).sort(compareCodeUnits);
       if (unknown.length > 0) {
-        throw new YianRangeError(`type requires unknown record fields: ${JSON.stringify(unknown)}`);
+        throw new YianRangeError(`type requires unknown record fields: ${quoteAsJson(unknown)}`);
       }
     }
 
@@ -1853,10 +1887,10 @@ function boundEquals(a: Bound, b: Bound): boolean {
  * Render one deterministic, unambiguous label for a structural type.
  *
  * Record keys use compact JSON quoting; variant tags print bare when they read back as
- * names, else JSON-quoted (`Literal(go, "no go")`). Structurally refined lists and dicts
- * render from their element (`dict(str,int)`); a valid flat-list type renders from its storage kind
- * (`list(str)`), and a `LIST_ANY` with no element as `list(Optional(Any))`. A union
- * lists its members in canonical order.
+ * names, else JSON-quoted (`Literal(go, "no go")`). No key or tag starts a line (`oneLineJson`).
+ * Structurally refined lists and dicts render from their element (`dict(str,int)`); a valid
+ * flat-list type renders from its storage kind (`list(str)`), and a `LIST_ANY` with no element as
+ * `list(Optional(Any))`. A union lists its members in canonical order.
  *
  * Example: `Optional(int(1..12))`.
  *
@@ -1896,7 +1930,7 @@ function canonicalNonnullableLabel(typ: Type): [string, string] {
       .sort(compareCodeUnits)
       .map((name) => [JSON.stringify(name), labels(fields.get(name)!)] as const);
     return [
-      "{" + pairs.map(([name, [label]]) => `${name}:${label}`).join(",") + "}",
+      "{" + pairs.map(([name, [label]]) => `${oneLineJson(name)}:${label}`).join(",") + "}",
       "{" + pairs.map(([name, [, key]]) => `${name}:${key}`).join(",") + "}",
     ];
   }
@@ -2024,7 +2058,7 @@ function literalMember(tag: string): string {
   if (NAME_TOKEN.test(tag) && IDENTIFIER.test(tag) && !BUILTIN_CONSTANTS.has(tag)) {
     return tag;
   }
-  return JSON.stringify(tag);
+  return oneLineJson(JSON.stringify(tag));
 }
 
 // --------------------------------------------------------------------------------------- //
@@ -2946,14 +2980,14 @@ function buildForUnion(typ: Type, value: unknown, path: ValuePath): TypedValue {
   if (tagged !== null) {
     const [field, member] = tagged;
     if (!Object.hasOwn(value, field)) {
-      const expected = writeAsText(tagValues(members, field));
+      const expected = quoteAsJson(tagValues(members, field));
       throw new TypeCheckError(
         `missing tag field ${reprText(field)} (expected one of ${expected})`,
         { path: [...path, field] },
       );
     }
     if (member === null) {
-      const expected = writeAsText(tagValues(members, field));
+      const expected = quoteAsJson(tagValues(members, field));
       throw new TypeCheckError(
         `${floatSpelledRepr(value[field])} is not a tag of the union (expected one of ${expected})`,
         { path: [...path, field] },

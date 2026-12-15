@@ -14,7 +14,6 @@ import { join, resolve, sep } from "node:path";
 
 import { reprText } from "../../diagnostics.ts";
 import type { CalledConnection, ModelCallPurpose } from "../../events.ts";
-import { oneLineJson } from "../../llm/body.ts";
 import { modelProfile } from "../../llm/capabilities.ts";
 import { ProviderError } from "../../llm/errors.ts";
 import type { ChatModel } from "../../llm/events.ts";
@@ -28,7 +27,7 @@ import type { ToolSource } from "../../tools/gate.ts";
 import type { ToolGrant } from "../../tools/grants.ts";
 import type { ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
-import { eventBytes, type JsonObject, logJson } from "../../typesys/json.ts";
+import { eventBytes, type JsonObject, logJson, oneLineJson } from "../../typesys/json.ts";
 import { FileRef, jsonSafeText, type Type, type ValueRecord } from "../../typesys/values.ts";
 import { type BackgroundMove, CapabilityFault, type NodeBackground, type NodeCaps, type ShownEnd, type SteerInbox } from "../base.ts";
 import type { NodeSteps } from "../contracts.ts";

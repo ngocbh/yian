@@ -17,6 +17,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { current } from "../../defaults.ts";
+import { escapeText, onOneLine } from "../../diagnostics.ts";
 import { realScheduler, type Scheduler, warn } from "../../platform.ts";
 import type { ToolSpec } from "../../llm/messages.ts";
 import { isStorageError } from "../../llm_clients/auth/store.ts";
@@ -102,7 +103,7 @@ interface OwnCalls {
 /** The call of `calls` whose handle is `handle`, given by the model. @throws ReportedToolError when none is. */
 function yours(calls: readonly BackgroundCallFacts[], handle: string): BackgroundCallFacts {
   const call = calls.find((each) => each.handle === handle);
-  if (call === undefined) throw new ReportedToolError(`${handle} is not one of your background calls.`);
+  if (call === undefined) throw new ReportedToolError(`${escapeText(handle)} is not one of your background calls.`);
   return call;
 }
 
@@ -209,12 +210,13 @@ const NONE_OPEN = "No background calls are open.";
 /** A call as the built-ins name it: its label and handle. */
 const nameOf = (call: BackgroundCallFacts) => `${call.label} (handle \`${call.handle}\`)`;
 
-/** What `background_list` reads: each `open` call, how long it has run by `now`, where it runs, and its last output. */
-function listText(open: readonly BackgroundCallFacts[], now: number): string {
+/** @internal What `background_list` reads: each `open` call, how long it has run by `now`, where it runs, and its last output. */
+export function listText(open: readonly BackgroundCallFacts[], now: number): string {
   if (open.length === 0) return NONE_OPEN;
   const lines = open.map((call) => {
     const seconds = Math.max(0, Math.round((now - call.startedAt) / 1000));
-    const output = call.progress === null || call.progress === "" ? "" : `, last output: ${call.progress}`;
+    const last = call.progress === null ? "" : onOneLine(call.progress);
+    const output = last === "" ? "" : `, last output: ${last}`;
     const where = call.here ? `here${call.held ? " (its note held)" : ""}${output}` : "in another process";
     return `- ${nameOf(call)}, ${call.tool}, running ${seconds} s, ${where}`;
   });

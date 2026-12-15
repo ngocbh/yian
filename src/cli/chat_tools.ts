@@ -33,7 +33,7 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
 import type { TemplateReport } from "../compose/loader.ts";
 import type { Env } from "../defaults.ts";
-import { compareCodeUnits, type Diagnostic, reprText } from "../diagnostics.ts";
+import { compareCodeUnits, type Diagnostic, escapeText, reprText } from "../diagnostics.ts";
 import { isSystemError, leavesRoot, resolvedPath } from "../platform.ts";
 import { type RunStartTool, runStartTools } from "../run.ts";
 import { isReportedToolError, ReportedToolError } from "../tools/errors.ts";
@@ -71,8 +71,8 @@ export interface ChatToolHost {
   docs: ReadonlyMap<string, string>;
 }
 
-/** A C0 or C1 control character, or DEL. */
-const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
+/** A C0 or C1 control character, DEL, or a line break that is none of these. */
+const CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 
 /** A tool refused a call, for a path outside the root say; the model reads the message. */
 export class ToolRefused extends ReportedToolError {
@@ -83,14 +83,14 @@ export class ToolRefused extends ReportedToolError {
  * Return the real path `path` (relative to `root`, or absolute) names, which must be inside
  * `root`. A path that doesn't exist yet resolves through its nearest existing folder.
  *
- * @throws {ToolRefused} When the path has a control character, leaves `root`, goes through a
- *   file, or is or goes through a symlink whose target doesn't exist.
+ * @throws {ToolRefused} When the path has a control character or a line break, leaves `root`, goes
+ *   through a file, or is or goes through a symlink whose target doesn't exist.
  * @throws {ReportedToolError} When the path can't be resolved, through a symlink loop say.
  */
 export function confine(root: string, path: string): string {
-  // A NUL makes the file system calls throw, and any control character could forge what the
-  // approval card shows.
-  if (CONTROL.test(path)) throw new ToolRefused(`${reprText(path)} has a control character, which a path can't`);
+  // A NUL makes the file system calls throw, and any other could forge what the approval card
+  // shows, or a line of what the model reads.
+  if (CONTROL.test(path)) throw new ToolRefused(`${reprText(path)} has a control character or a line break, which a path can't`);
   const realRoot = resolveRoot(root);
   const target = resolve(realRoot, path);
   let real: string;
@@ -119,7 +119,7 @@ export function resolveRoot(root: string): string {
     return realpathSync(root);
   } catch (error) {
     if (!isSystemError(error)) throw error;
-    throw new ReportedToolError(`the chat's folder ${root} can't be used: ${osReason(error)}`);
+    throw new ReportedToolError(`the chat's folder ${shownPath(root)} can't be used: ${osReason(error)}`);
   }
 }
 
@@ -187,11 +187,15 @@ function isFlowFile(path: string): boolean {
   return extension === ".yaml" || extension === ".yml";
 }
 
+/** Return `path`, found on disk, as a line the model reads shows it: quoted when `confine` would refuse its characters. */
+export const shownPath = (path: string): string => (CONTROL.test(path) ? reprText(path) : path);
+
 /**
  * @internal The flow files under `dir`, relative to `root` and sorted, skipping `node_modules`
  * and dot-folders and not following symlinks: the first `limits.flows` of them in that order,
- * then a note when there were more. The walk stops, with a note, after `limits.entries` files and
- * folders, so a huge tree stays quick.
+ * then a note when there were more. A path `confine` refuses is shown quoted, so it stays on its
+ * line. The walk stops, with a note, after `limits.entries` files and folders, so a huge tree stays
+ * quick.
  */
 export function listFlows(
   root: string,
@@ -209,7 +213,7 @@ export function listFlows(
     } catch (error) {
       // A folder inside that can't be read (no permission, say) leaves only its flows out.
       if (folder !== dir && isSystemError(error)) return;
-      throw toReadFailure(slashed(relative(root, folder)) || ".", error);
+      throw toReadFailure(shownPath(slashed(relative(root, folder))) || ".", error);
     }
     entries.sort((a, b) => compareCodeUnits(a.name, b.name));
     for (const entry of entries) {
@@ -229,7 +233,7 @@ export function listFlows(
   walk(dir);
   if (found.length === 0 && !truncated) return "no flows";
   found.sort(compareCodeUnits);
-  const lines = found.slice(0, limits.flows);
+  const lines = found.slice(0, limits.flows).map(shownPath);
   if (found.length > limits.flows) {
     lines.push(`(${found.length - limits.flows} more not shown; pass dir to list one folder)`);
   }
@@ -294,7 +298,8 @@ export function confineFlow(root: string, path: string): string {
 export async function renderedDiagnostic(diag: Diagnostic, env: Env): Promise<string> {
   let text = "";
   await renderDiagnostic(diag, { write: async (chunk) => void (text += chunk), isTTY: false }, env);
-  return text.trimEnd();
+  // The renderer's own lines end in `\n`; any other line break is in a file's line or its name.
+  return text.trimEnd().replace(/[\v\f\r\x85\u2028\u2029]/g, escapeText);
 }
 
 /**

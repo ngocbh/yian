@@ -14,7 +14,7 @@
  */
 
 import { YianTypeError } from "../typesys/errors.ts";
-import type { JsonObject, JsonValue } from "../typesys/json.ts";
+import { type JsonObject, type JsonValue, oneLineJson } from "../typesys/json.ts";
 import {
   ActionPart,
   copyJson,
@@ -165,14 +165,6 @@ function quote(text: string, at: number, what: string): string {
   throw new YianTypeError(`${what} has an unpaired surrogate at position ${position}`);
 }
 
-/**
- * Return JSON `text` as one line, for a message a model reads: the line breaks JSON leaves as they
- * are in a string, U+0085, U+2028 and U+2029, as `\u` escapes. It reads back as the same value.
- */
-export function oneLineJson(text: string): string {
-  return text.replace(/[\u0085\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
-
 /** The tag name of the wrapper that carries a user message's author. */
 export const AUTHOR_TAG = "authored_message";
 
@@ -200,8 +192,8 @@ export function escapeAuthorTags(text: string): string {
 }
 
 /**
- * Return `value` escaped for an XML attribute: `&`, `<`, `>`, `"` and line breaks, U+0085, U+2028 and
- * U+2029 included.
+ * Return `value` escaped for an XML attribute: `&`, `<`, `>`, `"` and every line break, U+0085, U+2028
+ * and U+2029 included.
  */
 function attr(value: string): string {
   return value
@@ -209,7 +201,7 @@ function attr(value: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
-    .replace(/[\n\r\u0085\u2028\u2029]/g, (c) => `&#${c.charCodeAt(0)};`);
+    .replace(/[\n\v\f\r\u0085\u2028\u2029]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 /** Return the wrapper's opening tag naming `author`. */

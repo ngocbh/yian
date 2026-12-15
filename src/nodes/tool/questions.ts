@@ -13,7 +13,7 @@ import { current } from "../../defaults.ts";
 import { compareCodeUnits } from "../../diagnostics.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import { typeName } from "../../typesys/types.ts";
-import { isList, isRecord, Type, ValueKind, valueRepr, writeAsText } from "../../typesys/values.ts";
+import { isList, isRecord, quoteAsJson, Type, ValueKind, valueRepr } from "../../typesys/values.ts";
 
 /** One selectable choice within a question. */
 export interface OptionSpec {
@@ -82,7 +82,7 @@ export function parseQuestions(raw: unknown): QuestionSpec[] {
   });
   const headers = questions.map((q) => q.header);
   if (new Set(headers).size !== headers.length) {
-    throw new QuestionSpecError(`question headers must be unique, got ${writeAsText(headers)}`);
+    throw new QuestionSpecError(`question headers must be unique, got ${quoteAsJson(headers)}`);
   }
   return questions;
 }
@@ -126,7 +126,7 @@ function parseQuestion(item: unknown): QuestionSpec {
     // The answer is the chosen label, so two options with one label can't be told apart.
     const labels = options.map((option) => option.label);
     if (new Set(labels).size !== labels.length) {
-      throw new QuestionSpecError(`option labels must be unique, got ${writeAsText(labels)}`);
+      throw new QuestionSpecError(`option labels must be unique, got ${quoteAsJson(labels)}`);
     }
   }
   let multiSelect = false;
@@ -159,9 +159,9 @@ function checkKeys(
   const unknown = Object.keys(record)
     .filter((key) => !allowed.includes(key))
     .sort(compareCodeUnits);
-  if (unknown.length > 0) throw new QuestionSpecError(`${prefix}unknown key(s) ${writeAsText(unknown)}`);
+  if (unknown.length > 0) throw new QuestionSpecError(`${prefix}unknown key(s) ${quoteAsJson(unknown)}`);
   const missing = required.filter((key) => !Object.hasOwn(record, key));
-  if (missing.length > 0) throw new QuestionSpecError(`${prefix}missing key(s) ${writeAsText(missing)}`);
+  if (missing.length > 0) throw new QuestionSpecError(`${prefix}missing key(s) ${quoteAsJson(missing)}`);
 }
 
 /** The text at `key`; `prefix` leads the message when it is not text. */

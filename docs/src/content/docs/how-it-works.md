@@ -290,7 +290,7 @@ A resume does this:
 |---|---|---|
 | `succeeded`, `failed`, `cancelled` | The run ended | Returns the recorded result and writes nothing |
 | `waiting` | Every unfinished node is waiting | Wakes the nodes whose answer or deadline has arrived; if none has, no background call is left to reconcile and `--num-workers` is unchanged, writes nothing and returns `waiting` |
-| `stopped` | The host stopped the run, or an agent's connection was missing or another one (`run_stopped`) | Runs the stopped nodes again, once their agents' connections are right: until then it changes nothing |
+| `stopped` | The host stopped the run, or an agent's connection was missing or another one (`run_stopped`) | Runs the stopped nodes again, once their agents' connections are right or [rebound](/embedding/#rebind-a-connection): until then it changes nothing |
 | `crashed` | The process ended without a stop, or any other [host fault](/reference/#host-faults), such as an unreadable login file, cut the run | Runs the unfinished nodes again, each counted as a crashed attempt |
 | `unstarted` | The process ended before the run's inputs were recorded | Refuses; delete the log and start the run again |
 | `running` | Another process holds the lock | Refuses |

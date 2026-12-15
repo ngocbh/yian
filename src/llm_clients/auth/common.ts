@@ -9,6 +9,7 @@ import { SUPPORTED_LLM_PROVIDERS, validateBaseUrl, validateEndpoint } from "../c
 import {
   checkRequestedName,
   checkSavedName,
+  isRequestedName,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -286,16 +287,22 @@ export const CONNECTION_FAULT_CODES = Object.freeze([
 /** One of `CONNECTION_FAULT_CODES`. */
 export type ConnectionFaultCode = (typeof CONNECTION_FAULT_CODES)[number];
 
-/** The message of a fault of `code` on the name `connection` that a run bound: what happened, and what helps. */
-function faultMessage(code: ConnectionFaultCode, connection: string): string {
+/**
+ * The message of a fault of `code` on the name `connection` that a run bound, to the one named `standsFor` if it
+ * has a name of its own: what happened, and what helps.
+ */
+function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: string | null): string {
   const what = code === "provider.connection_changed" ? "changed since the run bound it" : "is gone";
-  const variable = connection.startsWith("env:") ? connection.slice("env:".length) : null;
+  const lost = standsFor ?? connection;
+  const variable = lost.startsWith("env:") ? lost.slice("env:".length) : null;
   // A keyless server's variable is its endpoint.
   const values = variable?.endsWith("_BASE_URL") ? "as it was" : "and its endpoint as they were";
   const fix = variable !== null
     ? `set ${variable} ${values}`
     : "put back the login file that held it (a login added again is another connection)";
-  return `connection '${connection}' this run uses ${what}; ${fix}, or start a new run`;
+  const key = /^[A-Za-z_]\w*$/.test(connection) ? connection : JSON.stringify(connection);
+  const named = `connection '${connection}'${standsFor === null ? " this run uses" : `, which stands for '${standsFor}',`}`;
+  return `${named} ${what}; ${fix}, or rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
 }
 
 /**
@@ -303,10 +310,12 @@ function faultMessage(code: ConnectionFaultCode, connection: string): string {
  * out.
  *
  * It is a host fault, not a failure: the run stays resumable, and goes on once the host restores
- * the connection. `connection` is the name the run requested it by; `provider` the faulted start's
- * provider, when known; `recordedId` the id the run bound, if any; `currentId` the id the name has
- * now, if any. `message` defaults to one for a name the run bound, which says what puts that connection
- * back; like any given, it never holds a path or a secret. Throws
+ * the connection or rebinds its name (`advance`'s `rebind`). `connection` is the name the run
+ * requested it by; `standsFor` the connection's own name, when it is another, as after a rebind;
+ * `provider` the faulted start's provider, when known; `recordedId` the id the run bound, if any;
+ * `currentId` the id the connection's name has now, if any. `message` defaults to one for a name
+ * the run bound, which says what puts that connection back; like any given, it never holds a path
+ * or a secret. Throws
  * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
  * (`checkRequestedName`), so a value pasted by mistake never shows.
  */
@@ -314,6 +323,7 @@ export class ConnectionFault extends AuthError {
   override name = "ConnectionFault";
   readonly code: ConnectionFaultCode;
   readonly connection: string;
+  readonly standsFor: string | null;
   readonly provider: string | null;
   readonly recordedId: string | null;
   readonly currentId: string | null;
@@ -321,6 +331,7 @@ export class ConnectionFault extends AuthError {
   constructor(fields: {
     code: ConnectionFaultCode;
     connection: string;
+    standsFor?: string | null;
     provider?: string | null;
     recordedId?: string | null;
     currentId?: string | null;
@@ -331,9 +342,13 @@ export class ConnectionFault extends AuthError {
       throw new YianRangeError(`A connection fault's code is ${CONNECTION_FAULT_CODES.join(" or ")}`);
     }
     checkRequestedName(connection);
-    super(fields.message ?? faultMessage(code, connection));
+    const { standsFor = null } = fields;
+    // A login an older yian saved under a name like a key keeps it, and it never shows.
+    const own = standsFor !== connection && isRequestedName(standsFor) ? standsFor : null;
+    super(fields.message ?? faultMessage(code, connection, own));
     this.code = code;
     this.connection = connection;
+    this.standsFor = own;
     this.provider = provider;
     this.recordedId = recordedId;
     this.currentId = currentId;

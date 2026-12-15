@@ -1,0 +1,161 @@
+# A run whose connection was removed and added again resumes on the new one once the host rebinds its name
+# to it: the resume records the rebind, and the agent starts again on the new connection.
+kind: resume
+flow: |
+  id: saved
+  name: saved
+  nodes:
+    chat: {kind: agent, prompt: hi}
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    openai: {id: 1, provider: openai, model: gpt-5.5, key: <key:1>}
+  models:
+    chat:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: lost}]}
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: ok}]}
+  # Record 9 is chat's llm_config step: the run is cut once chat bound its connection, and its first
+  # model call runs, its result refused.
+  crash_after_record: 9
+resume:
+  connections:
+    openai: {id: 2, provider: openai, model: gpt-5.5, key: <key:2>}
+  rebind: {openai: openai}
+expect:
+  output: {status: succeeded, output: ok}
+  trace:
+  - - run_started
+    - null
+    - effective_llm_by_static_path:
+        chat:
+          model: gpt-5.5
+          provider: openai
+          connection: openai
+      num_workers: 0
+  - - pool_commit
+    - __start__
+    - {key: system.now}
+  - - pool_commit
+    - __start__
+    - {key: system.run_id, value: r1}
+  - - pool_commit
+    - __start__
+    - {key: system.today}
+  - - pool_commit
+    - __start__
+    - value: {}
+  - [node_started, __start__]
+  - - pool_commit
+    - __start__
+    - value: {}
+  - - node_succeeded
+    - __start__
+    - {commit: 6}
+  - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        kind: llm_config
+        effective_llm_config:
+          _connection:
+            endpoint: https://api.openai.com/v1
+            header_names: []
+            id: c_00000000000000000000000000000001
+            method: api_key
+            name: openai
+            organization: null
+            project: null
+            provider: openai
+          connection: openai
+          model: gpt-5.5
+          provider: openai
+        layered_llm_config: null
+  - - run_resumed
+    - null
+    - num_workers: 0
+      rebound:
+        openai:
+          endpoint: https://api.openai.com/v1
+          header_names: []
+          id: c_00000000000000000000000000000002
+          method: api_key
+          name: openai
+          organization: null
+          project: null
+          provider: openai
+      retry_node_ids: [chat]
+  - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 2
+      step:
+        effective_llm_config:
+          _connection:
+            endpoint: https://api.openai.com/v1
+            header_names: []
+            id: c_00000000000000000000000000000002
+            method: api_key
+            name: openai
+            organization: null
+            project: null
+            provider: openai
+          connection: openai
+          model: gpt-5.5
+          provider: openai
+        kind: llm_config
+        layered_llm_config: null
+  - - node_step
+    - chat
+    - n: 3
+      step:
+        connection: {id: c_00000000000000000000000000000002, name: openai}
+        finish: null
+        kind: model_call
+        model: gpt-5.5
+        output:
+          format: yian.message.v1
+          parts:
+          - {text: ok, type: text}
+          role: assistant
+        purpose: chat
+        request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06
+        response_id: null
+        usage: null
+  - - pool_commit
+    - chat
+    - {value: ok}
+  - - pool_commit
+    - chat
+    - key: chat.new_messages
+      steps: [13]
+  - - node_succeeded
+    - chat
+    - {commit: 14, messages: 15}
+  - [node_started, __end__]
+  - - pool_commit
+    - __end__
+    - {value: ok}
+  - - node_succeeded
+    - __end__
+    - {commit: 18}
+  events:
+  - [RunResumed]
+  - - NodeAttemptResumed
+    - {node_id: chat, crashed: 1}
+  - - NodeStarted
+    - {node_id: chat}
+  - - ModelCallStarted
+    - {node_id: chat, n: 3, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: openai, id: c_00000000000000000000000000000002}}
+  - - ModelCallFinished
+    - {node_id: chat, n: 3, purpose: chat, provider: openai, model: gpt-5.5, connection: {name: openai, id: c_00000000000000000000000000000002}}
+  - - NodeSucceeded
+    - {node_id: chat, output: ok, interrupted: false}
+  - - NodeStarted
+    - {node_id: __end__}
+  - - NodeSucceeded
+    - {node_id: __end__, output: ok, interrupted: false}
+  - - RunSucceeded
+    - {output: ok}

@@ -74,6 +74,7 @@ import {
 import {
   checkRequestedName,
   holdsKey,
+  isRequestedName,
   keyNameError,
   renameText,
   validateHeaderName,
@@ -255,7 +256,7 @@ export function connectionRecord(connection: NamedConnection): Connection {
  * Whether `connection` is still the one `bound` records, whatever it is named and however its endpoint
  * is written now.
  */
-function isBound(connection: NamedConnection, bound: Connection): boolean {
+export function isBound(connection: NamedConnection, bound: Connection): boolean {
   const now = { ...connectionRecord(connection), name: bound.name, endpoint: calledEndpoint(connection) };
   return isDeepStrictEqual(now, { ...bound, endpoint: calledEndpoint(bound) });
 }
@@ -294,17 +295,6 @@ export function connectionForm(value: unknown): Connection {
     if (!ok) throw new YianRangeError(`Invalid recorded connection ${field}`);
   }
   return value as unknown as Connection;
-}
-
-/** Whether `name` is one a run can request (`checkRequestedName`). */
-export function isRequestedName(name: unknown): name is string {
-  try {
-    checkRequestedName(name);
-    return true;
-  } catch (error) {
-    if (error instanceof RangeError) return false;
-    throw error;
-  }
 }
 
 /**
@@ -454,6 +444,18 @@ function blockErrorText(provider: string, issue: Issue): string {
 }
 
 /**
+ * Return the name an agent start that asks for `config` requests of `view`: the one `bindConnection` binds.
+ * `null` when it requests none.
+ *
+ * @throws {RangeError} As `requestedName` does.
+ */
+export function startName(view: ConnectionView, config: Readonly<AgentConfig>): string | null {
+  const { connection = null, provider = null } = config as Partial<Record<string, string | null>>;
+  // A provider with no connection at all requests its key variable's, which then is missing.
+  return requestedName(view, { connection, provider }) ?? (provider === null ? null : firstVariable(provider));
+}
+
+/**
  * Return `config`, the merged layers of an agent start, bound to the connection it requests: with the
  * requested name as `connection`, the identity it has now as `_connection`, and the provider and model
  * the connection gives where `config` sets none (`resolveRequested`).
@@ -478,8 +480,7 @@ export function bindConnection(
   agent: { path: string | null; label: string | null } = { path: null, label: null },
 ): AgentConfig {
   const { connection: named = null, provider = null, model = null } = config as Partial<Record<string, string | null>>;
-  // A provider with no connection at all requests its key variable's, which then is missing.
-  const name = requestedName(view, { connection: named, provider }) ?? (provider === null ? null : firstVariable(provider));
+  const name = startName(view, config);
   if (name === null) {
     const strayModel = view.defaultModel !== null;
     throw new YianRangeError(missingModelMessage(agent.path, null, { strayModel, label: agent.label }));
@@ -489,6 +490,7 @@ export function bindConnection(
     new ConnectionFault({
       code,
       connection: name,
+      standsFor: bound?.name,
       provider: bound?.provider ?? provider,
       recordedId: bound?.id ?? null,
       currentId,
@@ -500,7 +502,7 @@ export function bindConnection(
     // Its variables are set, but refused.
     let refused: string | null = null;
     try {
-      now = view.byName(name);
+      now = view.byName(bound?.name ?? name);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       refused = error.message;
@@ -670,7 +672,7 @@ export async function connectionCredentials(
   const { name = connection.name, env = processEnv, refresh, signal, scheduler } = options;
   const { id, provider } = connection;
   const fault = (code: ConnectionFaultCode, currentId: string | null = null, message?: string) =>
-    new ConnectionFault({ code, connection: name, provider, recordedId: id, currentId, message });
+    new ConnectionFault({ code, connection: name, standsFor: connection.name, provider, recordedId: id, currentId, message });
   if (connection.name.startsWith("env:")) {
     const { connections, refused } = envConnections(env);
     const current = connections.get(connection.name);
@@ -688,7 +690,7 @@ export async function connectionCredentials(
   let stored: StoredConnection;
   try {
     stored = await store.credentials(id, {
-      name,
+      name: connection.name,
       // Without `signal`: a request cut short may have replaced the saved token with one never seen.
       refresh:
         provider === "openai" ? (refresh ?? ((current) => new OpenAIAuth({ scheduler }).refresh(current))) : undefined,

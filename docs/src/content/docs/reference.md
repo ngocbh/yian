@@ -244,8 +244,8 @@ tool is resumable. Background calls go on. Of any other fault the log records no
 
 | Error | When | What to do |
 |---|---|---|
-| A `ConnectionFault` with `code` `provider.connection_missing` | The connection an agent asks for isn't there: its saved login was removed, its key variable isn't set, or its endpoint variable can't be used | Put back the login's file, or fix the variable. Before any agent used that name, adding a login under it works too |
-| A `ConnectionFault` with `code` `provider.connection_changed` | The name an agent asks for is another [connection](/models/#connections) than the run bound it to: a login removed and added again, or saved with another provider, endpoint, organization, project, account or header names; or another value of a key variable or its endpoint variable | Put back the login's file or the variable, or start a new run |
+| A `ConnectionFault` with `code` `provider.connection_missing` | The connection an agent asks for isn't there: its saved login was removed, its key variable isn't set, or its endpoint variable can't be used | Put back the login's file, fix the variable, or [rebind the name](/embedding/#rebind-a-connection). Before any agent used that name, adding a login under it works too |
+| A `ConnectionFault` with `code` `provider.connection_changed` | The name an agent asks for is another [connection](/models/#connections) than the run bound it to: a login removed and added again, or saved with another provider, endpoint, organization, project, account or header names; or another value of a key variable or its endpoint variable | Put back the login's file or the variable, or [rebind the name](/embedding/#rebind-a-connection) |
 | An error `isStorageError` recognizes | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
 
 An agent meets them as it starts, or, on a ChatGPT subscription, at any model call.
@@ -294,7 +294,7 @@ compact JSON with its keys sorted:
 | Kind | What it records |
 |---|---|
 | `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs. `per_start` names the tool sets agents grant (`sets`), and the MCP servers the run opens on first use and the groups in a tool set that agents grant or TOOL nodes call (`groups`), when there are any. `own_connections: true` when the host gave the run its [own connections](/embedding/#pass-your-own-connections) |
-| `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is |
+| `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is. `rebound` holds the connections a host put in place of the run's ([rebind](/embedding/#rebind-a-connection)), by the name agents ask for |
 | `run_stopped` | The run stopped while nodes were running, and can be resumed. `reason` is `signal`, `callback` (a host's callback threw) or `connection`. For the last, `connection` holds the `name` an agent asked for, the [fault's](#host-faults) `code`, the `provider`, when known, and the agent's `node_id` |
 | `run_waiting` | Every unfinished node waits, and the run holds no worker |
 | `run_cancelled` | The host cancelled the run. It is over |

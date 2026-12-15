@@ -1,0 +1,76 @@
+# A name can be rebound only to a connection of the same provider that logs in the same way. One that sends
+# no key doesn't take the place of one with a key: the resume is refused, and the log isn't changed.
+kind: resume
+flow: |
+  id: saved
+  name: saved
+  nodes:
+    chat: {kind: agent, prompt: hi}
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    server: {id: 1, provider: vllm, model: m, endpoint: "https://gpu.example/v1", key: <key:1>}
+  models:
+    chat:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: lost}]}
+  # Record 9 is chat's llm_config step: the run is cut once chat bound its connection, and its first
+  # model call runs, its result refused.
+  crash_after_record: 9
+resume:
+  connections:
+    server: {id: 2, provider: vllm, model: m, endpoint: "https://gpu.example/v1"}
+  rebind: {server: server}
+expect:
+  raises:
+    class: RebindRefused
+    message: 'the run can''t rebind ''server'' there: it bound a connection whose method is api_key, and that one''s is none'
+  trace:
+  - - run_started
+    - null
+    - effective_llm_by_static_path:
+        chat:
+          model: m
+          provider: vllm
+          connection: server
+      num_workers: 0
+  - - pool_commit
+    - __start__
+    - {key: system.now}
+  - - pool_commit
+    - __start__
+    - {key: system.run_id, value: r1}
+  - - pool_commit
+    - __start__
+    - {key: system.today}
+  - - pool_commit
+    - __start__
+    - value: {}
+  - [node_started, __start__]
+  - - pool_commit
+    - __start__
+    - value: {}
+  - - node_succeeded
+    - __start__
+    - {commit: 6}
+  - [node_started, chat]
+  - - node_step
+    - chat
+    - n: 1
+      step:
+        effective_llm_config:
+          _connection:
+            endpoint: https://gpu.example/v1
+            header_names: []
+            id: c_00000000000000000000000000000001
+            method: api_key
+            name: server
+            organization: null
+            project: null
+            provider: vllm
+          connection: server
+          model: m
+          provider: vllm
+        kind: llm_config
+        layered_llm_config: null

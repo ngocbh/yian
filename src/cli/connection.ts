@@ -62,6 +62,7 @@ import {
 import {
   checkConnectionName,
   holdsKey,
+  isRequestedName,
   KEY_IN_ENDPOINT,
   keyNameError,
   renameText,
@@ -75,7 +76,6 @@ import {
   type ConnectionView,
   defaultsView,
   embeddingModel,
-  isRequestedName,
   envConnections,
   keyedEndpoint,
   keylessEndpoint,

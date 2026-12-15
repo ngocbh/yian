@@ -678,9 +678,10 @@ test("connection credentials per provider", async () => {
     message: changed("anthropic"),
     currentId: authStore().read().connections[0]!.id,
   });
-  // A fault says the name the run requests it by, which nothing has here.
+  // A fault says the name the run requests it by too, as after a rebind.
   const asked = await faultOf(connectionCredentials(pinned, { env, name: "lead" }));
-  expect([asked.connection, asked.message]).toEqual(["lead", gone("lead")]);
+  const both = { code: "provider.connection_changed", connection: "lead", standsFor: "anthropic" } as const;
+  expect(asked).toMatchObject({ code: both.code, connection: "lead", message: new ConnectionFault(both).message });
   await authStore().remove("anthropic");
   expect(await faultOf(read(pinned))).toEqual({
     ...names,

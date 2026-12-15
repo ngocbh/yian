@@ -492,7 +492,7 @@ describe("ConnectionFault", () => {
       .toEqual(["ConnectionFault", "provider.connection_missing", "work", "openai", ID_A, null]);
     expect(missing.message).toBe(
       "connection 'work' this run uses is gone; put back the login file that held it (a login added again is another " +
-        "connection), or start a new run",
+        'connection), or rebind it: advance({ rebind: { work: "<connection>" } })',
     );
     const changed = new ConnectionFault({
       code: "provider.connection_changed",
@@ -503,15 +503,32 @@ describe("ConnectionFault", () => {
     expect([changed.provider, changed.recordedId, changed.currentId]).toEqual([null, ID_A, ID_B]);
     expect(changed.message).toBe(
       "connection 'work-2' this run uses changed since the run bound it; put back the login file that held it (a login " +
-        "added again is another connection), or start a new run",
+        'added again is another connection), or rebind it: advance({ rebind: { "work-2": "<connection>" } })',
     );
     const environment = new ConnectionFault({ code: "provider.connection_missing", connection: "env:OPENAI_API_KEY" });
     expect(environment.message).toBe(
-      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY and its endpoint as they were, or start " +
-        "a new run",
+      "connection 'env:OPENAI_API_KEY' this run uses is gone; set OPENAI_API_KEY and its endpoint as they were, or rebind " +
+        'it: advance({ rebind: { "env:OPENAI_API_KEY": "<connection>" } })',
     );
     const server = new ConnectionFault({ code: "provider.connection_missing", connection: "env:VLLM_BASE_URL" });
-    expect(server.message).toBe("connection 'env:VLLM_BASE_URL' this run uses is gone; set VLLM_BASE_URL as it was, or start a new run");
+    expect(server.message).toBe(
+      "connection 'env:VLLM_BASE_URL' this run uses is gone; set VLLM_BASE_URL as it was, or rebind " +
+        'it: advance({ rebind: { "env:VLLM_BASE_URL": "<connection>" } })',
+    );
+  });
+
+  test("names the connection a rebound name stands for, and what puts that one back", () => {
+    const of = (connection: string, standsFor: string) =>
+      new ConnectionFault({ code: "provider.connection_missing", connection, standsFor });
+    expect(of("work", "env:OPENAI_API_KEY").message).toBe(
+      "connection 'work', which stands for 'env:OPENAI_API_KEY', is gone; set OPENAI_API_KEY and its endpoint as they were, " +
+        'or rebind it: advance({ rebind: { work: "<connection>" } })',
+    );
+    expect(of("env:OPENAI_API_KEY", "work").message).toContain("which stands for 'work', is gone; put back the login file");
+    expect([of("work", "work").standsFor, of("work", "work").message]).toEqual([null, expect.stringContaining("'work' this run uses is gone")]);
+    // Saved by an older yian under a name like a key.
+    const kept = of("work", "sk-proj-DO-NOT-ECHO");
+    expect([kept.standsFor, kept.message]).toEqual([null, expect.not.stringContaining("DO-NOT-ECHO")]);
   });
 
   test("refuses a name that isn't a connection's and an unknown code, echoing neither", () => {

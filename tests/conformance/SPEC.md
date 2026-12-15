@@ -163,6 +163,7 @@ made before the resume.
 `resume.connections`, in the form of `host.connections`, which it needs, saves these connections
 in place of those ones before the resume (`{}`: none is left). A connection that keeps its `id` is
 the same one, whatever its name or key; another `id` under the same name is a connection added again.
+`resume.rebind`, `{<name>: <connection>}`, is `advance`'s `rebind`.
 
 ### `expr`
 
@@ -602,7 +603,7 @@ they are, except as the rules below say), and an empty payload is left out.
 | Record | Node | Payload fields |
 |---|---|---|
 | `run_started` | null | `num_workers`, `defaults`, `effective_llm_by_static_path`, `call_time_llm`, `gated` |
-| `run_resumed` | null | `retry_node_ids`, `num_workers`, `closed_calls`, `gated` |
+| `run_resumed` | null | `retry_node_ids`, `num_workers`, `closed_calls`, `gated`, `rebound` |
 | `run_stopped` | null | `reason` (the reason's kind), `node_ids`, `connection` (a connection fault's) |
 | `node_waiting` | `node_id` | `call_ids`, `waits`, `steer_inbox` |
 | `node_woken` | `node_id` | `timed_out` |

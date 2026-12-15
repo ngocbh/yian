@@ -16,12 +16,12 @@ import { collect } from "../../src/llm/events.ts";
 import { callWithRetries, type RetryInfo, RouteModel } from "../../src/llm/executor.ts";
 import { iterSse } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   NamedTool,
   type Part,
   ReasoningPart,
   RefusalPart,
-  type ReplayDegradedReason,
   Request,
   type Response,
   TextPart,
@@ -193,7 +193,7 @@ interface Scenario {
   /** The `onRetry` calls: the error kind, the partial message's text (`null` for no partial), the wait. */
   retried?: { kind: ErrorKind; partial: string | null; retryIn: number }[];
   /** The `onReplayDegraded` calls. */
-  degraded?: ReplayDegradedReason[];
+  degraded?: LeftOutReason[];
 }
 
 const call = (id: string, name: string, args: JsonObject | null, rawArguments: string | null = null): Call => ({
@@ -250,7 +250,7 @@ const SCENARIOS: Record<string, Scenario> = {
     replies: [hello()],
   },
   xai_tools: { turns: [TOOLS_TURN], replies: [toolCall([doubleCall], ["reasoning", "tool_call"])] },
-  xai_turn2: { turns: [toolsTurn2("xai_tools")], replies: [itIs6] },
+  xai_turn2: { turns: [toolsTurn2("xai_tools")], replies: [itIs6], degraded: ["unsupported"] },
   xai_turn2_mixed_calls: {
     turns: [
       () => {
@@ -573,7 +573,7 @@ async function runScenario(name: string, scenario: Scenario): Promise<void> {
   const replay = new CassetteReplay(cassette);
   const provider = scenario.provider ?? "xai";
   const modelName = scenario.model ?? DEFAULT_MODELS[provider]!;
-  const degraded: ReplayDegradedReason[] = [];
+  const degraded: LeftOutReason[] = [];
   const protocol = new OpenAIChat({
     model: modelName,
     provider,

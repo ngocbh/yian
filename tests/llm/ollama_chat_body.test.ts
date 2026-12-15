@@ -10,6 +10,7 @@ import { describe, expect, test } from "bun:test";
 
 import { authoredText, encodeBody } from "../../src/llm/body.ts";
 import {
+  type LeftOutReason,
   MediaPart,
   Message,
   NamedTool,
@@ -17,7 +18,6 @@ import {
   type Part,
   ReasoningPart,
   RefusalPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -78,7 +78,7 @@ function ollama(block: JsonObject | null = null): OllamaChat {
 interface BodyOptions {
   account?: string | null;
   block?: JsonObject | null;
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  onReplayDegraded?: (reason: LeftOutReason) => void;
   tools?: ToolSpec[];
   toolChoice?: ToolChoice;
   parallelToolCalls?: boolean | null;
@@ -234,8 +234,8 @@ function thought(value: string, key: ReplayKey = KEY): ReasoningPart {
 }
 
 /** Build a body from `messages`; return its messages and the reasons passed to `onReplayDegraded`. */
-function sendWithReasons(messages: Message[], options: BodyOptions = {}): [JsonValue, ReplayDegradedReason[]] {
-  const reasons: ReplayDegradedReason[] = [];
+function sendWithReasons(messages: Message[], options: BodyOptions = {}): [JsonValue, LeftOutReason[]] {
+  const reasons: LeftOutReason[] = [];
   const body = bodyOf(messages, { ...options, onReplayDegraded: (reason) => reasons.push(reason) });
   return [body["messages"]!, reasons];
 }
@@ -267,7 +267,7 @@ describe("thinking sent back", () => {
   });
 
   const own = replayRecord(KEY, {});
-  const unusable: [string, JsonObject, ReplayDegradedReason][] = [
+  const unusable: [string, JsonObject, LeftOutReason][] = [
     ["another model", replayRecord({ ...KEY, model: "llama3" }, {}), "other_model"],
     ["another provider", replayRecord({ ...KEY, provider: "ollama-cloud" }, {}), "other_provider"],
     ["another account", replayRecord({ ...KEY, account: "acct-2" }, {}), "other_account"],
@@ -302,15 +302,15 @@ describe("thinking sent back", () => {
     expect(sendWithReasons([assistant(...parts)])).toEqual([[{ role: "assistant", content: "T." }], ["other_model"]]);
   });
 
-  test("reasoning without a payload is not sent and signals nothing", () => {
+  test("reasoning without a payload is not sent, as unusable", () => {
     expect(sendWithReasons([assistant(new ReasoningPart("Hmm."), text("T."))])).toEqual([
       [{ role: "assistant", content: "T." }],
-      [],
+      ["unusable"],
     ]);
     // Skipped, so it neither blocks nor joins an own record's thinking.
     expect(sendWithReasons([assistant(new ReasoningPart("X"), thought("A"))])).toEqual([
       [{ role: "assistant", thinking: "A" }],
-      [],
+      ["unusable"],
     ]);
   });
 
@@ -341,7 +341,7 @@ describe("thinking sent back", () => {
   });
 
   test("a tool result is refused before an unusable record is signalled", () => {
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     refuses(
       () =>
         bodyOf([assistant(thought("A", { ...KEY, model: "llama3" }), result("call_1", "6"))], {

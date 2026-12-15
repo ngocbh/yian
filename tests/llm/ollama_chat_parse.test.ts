@@ -22,10 +22,10 @@ import {
   UsageReport,
 } from "../../src/llm/events.ts";
 import {
+  type LeftOutReason,
   Message,
   type Part,
   ReasoningPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -691,7 +691,7 @@ describe("round trip", () => {
   ];
 
   /** Return a protocol for `model`, pushing each degraded reason to `reasons`. */
-  function protocolFor(model: string, reasons: ReplayDegradedReason[] = []): OllamaChat {
+  function protocolFor(model: string, reasons: LeftOutReason[] = []): OllamaChat {
     return new OllamaChat({ model, provider: "ollama", onReplayDegraded: (reason) => reasons.push(reason) });
   }
 
@@ -712,7 +712,7 @@ describe("round trip", () => {
   ];
 
   test("a reply with thinking, text and two calls goes back whole, with the same call ids", async () => {
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     expect(await sent(protocolFor(MODEL, reasons), protocolFor(MODEL))).toEqual([
       SENT_ASK,
       { role: "assistant", content: "Sure.", thinking: "Two calls.", tool_calls: SENT_CALLS },
@@ -722,7 +722,7 @@ describe("round trip", () => {
   });
 
   test("a reply parsed for another model goes back with no thinking and reports other_model", async () => {
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     expect(await sent(protocolFor(MODEL, reasons), protocolFor("llama3.2"))).toEqual([
       SENT_ASK,
       { role: "assistant", content: "Sure.", tool_calls: SENT_CALLS },

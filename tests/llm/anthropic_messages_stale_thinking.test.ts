@@ -11,10 +11,10 @@ import { describe, expect, test } from "bun:test";
 import { collect } from "../../src/llm/events.ts";
 import { SSEEvent } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   type Part,
   ReasoningPart,
-  type ReplayDegradedReason,
   Request,
   TextPart,
   ToolCallPart,
@@ -71,7 +71,7 @@ interface Ask {
 /** A conversation on a `PreservedThinkingApi`, whose `history` grows by each message and reply. */
 class Conversation {
   readonly api: PreservedThinkingApi;
-  readonly reasons: ReplayDegradedReason[] = [];
+  readonly reasons: LeftOutReason[] = [];
   history: Message[] = [];
 
   constructor(...replies: StubReply[]) {
@@ -319,8 +319,8 @@ describe("a reply whose own blocks don't all go back as written", () => {
       expect(await chat.answer()).toEqual(["S1", "S2"]);
       expect(await chat.ask("And?")).toEqual(["S1", "S2", "S3"]);
       expect(chat.api.refused).toEqual([]);
-      // Nothing changed, and the host can do nothing about it.
-      expect(chat.reasons).toEqual([]);
+      // Once in each request after that reply. Nothing changed since it, so no prefix is at fault.
+      expect(chat.reasons).toEqual(["unusable", "unusable"]);
     });
   }
 
@@ -330,7 +330,7 @@ describe("a reply whose own blocks don't all go back as written", () => {
     expect(await chat.answer()).toEqual([]);
     expect(chat.assistantTurns()).toEqual([[{ type: "tool_use", id: "toolu_1", name: "lookup", input: { x: "a" } }]]);
     expect(chat.api.refused).toEqual([]);
-    expect(chat.reasons).toEqual([]);
+    expect(chat.reasons).toEqual(["unusable"]);
   });
 
   test("fields that hold their default don't count", async () => {
@@ -627,8 +627,8 @@ describe("the key a thinking record holds", () => {
 
   test("a key that is neither a string nor null makes the record malformed, like any field that can't be read", () => {
     const envelope = { kind: "anthropic_messages", v: 1n, provider: "anthropic", model: OPUS };
-    const sent = (record: JsonObject): [JsonValue, ReplayDegradedReason[]] => {
-      const reasons: ReplayDegradedReason[] = [];
+    const sent = (record: JsonObject): [JsonValue, LeftOutReason[]] => {
+      const reasons: LeftOutReason[] = [];
       const reply = new Message({ role: "assistant", parts: [new ReasoningPart("", record), new TextPart("Fine.")] });
       const protocol = new AnthropicMessages({ model: OPUS, provider: "anthropic", onReplayDegraded: (reason) => reasons.push(reason) });
       const body = protocol.buildBody(new Request({ messages: [user("Hi."), reply, user("Go on.")] }));

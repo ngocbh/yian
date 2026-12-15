@@ -41,6 +41,7 @@ import {
   type Message,
   MessageFormatError,
   NamedTool,
+  type OnReplayDegraded,
   type OutputFormat,
   type Part,
   put,
@@ -109,8 +110,8 @@ export interface OpenAIResponsesOptions {
   block?: JsonObject | null;
   /** Apply the ChatGPT subscription's rules. */
   subscription?: boolean;
-  /** Called once per assistant message whose replay records can't be used. */
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  /** Called once per assistant message whose replay records can't be used, or that goes without its reasoning. */
+  onReplayDegraded?: OnReplayDegraded;
 }
 
 /** The Responses wire protocol for one model. */
@@ -137,7 +138,7 @@ export class OpenAIResponses implements SseProtocol {
   // them, nor the other vendors, without it.
   readonly #idsOptional: boolean;
   readonly #key: ReplayKey;
-  readonly #onReplayDegraded: ((reason: ReplayDegradedReason) => void) | null;
+  readonly #onReplayDegraded: OnReplayDegraded | null;
 
   constructor(options: OpenAIResponsesOptions) {
     this.model = options.model;
@@ -165,7 +166,8 @@ export class OpenAIResponses implements SseProtocol {
    * author tag is escaped in user text and tool output.
    *
    * An assistant message whose replay records can't be used is sent from its neutral fields,
-   * and `onReplayDegraded` is called once for it; a throw from the callback propagates.
+   * and `onReplayDegraded` is called once for it, as for one that goes without its reasoning; a throw
+   * from the callback propagates.
    *
    * @throws {TypeError} If a message holds a media part this route can't send (outside a user
    *   message, not inline, or not a JPEG, PNG, GIF or WebP image) or a part its role cannot carry.
@@ -456,7 +458,7 @@ export class OpenAIResponses implements SseProtocol {
     // The call ids of every function call sent so far, kept as items are appended.
     const callIds = new Set<string>();
     checkMedia(PROTOCOL, messages);
-    for (const message of messages.map((each) => withAuthorWrapper(each))) {
+    for (const [place, message] of messages.map((each) => withAuthorWrapper(each)).entries()) {
       if (message.role === "system" && this.#stateless) {
         const text = instructionText(message, this.subscription);
         if (text) instructions.push(text);
@@ -464,7 +466,7 @@ export class OpenAIResponses implements SseProtocol {
         const item = inputMessage(message);
         if (item !== null) items.push(item);
       } else if (message.role === "assistant") {
-        this.#assistant(message, items, callIds);
+        this.#assistant(message, place, items, callIds);
       } else {
         for (const part of message.parts) {
           if (!(part instanceof ToolResultPart)) throw new YianTypeError(wrongPart(PROTOCOL, part, message.role));
@@ -487,10 +489,11 @@ export class OpenAIResponses implements SseProtocol {
    * reasoning isn't sent, `onReplayDegraded` being called with `nothing_after`, and a message that
    * sends no reasoning sends its items without their ids, where the API takes them so.
    *
+   * @param place The message's place in the request, for `onReplayDegraded`.
    * @param callIds The call ids of the function calls in `items`; updated as calls are appended.
    */
-  #assistant(message: Message, items: JsonObject[], callIds: Set<string>): void {
-    const records = this.#records(message);
+  #assistant(message: Message, place: number, items: JsonObject[], callIds: Set<string>): void {
+    const records = this.#records(message, place);
     const start = items.length;
     const fallbackCalls: ToolCallPart[] = [];
     for (const [index, part] of message.parts.entries()) {
@@ -523,11 +526,12 @@ export class OpenAIResponses implements SseProtocol {
     const own = sent.slice(0, end);
     if (this.#idsOptional && !own.some(isReasoning)) for (const item of own) delete item["id"];
     items.push(...own);
-    if (end < sent.length) this.#onReplayDegraded?.("nothing_after");
+    if (end < sent.length) this.#onReplayDegraded?.("nothing_after", place);
   }
 
   /**
-   * Read an assistant message's replay records, calling `onReplayDegraded` when one can't be used.
+   * Read an assistant message's replay records, calling `onReplayDegraded` when one can't be used, or
+   * with `unusable` when reasoning isn't replayed with no record at fault.
    *
    * The whole message then falls back to its neutral fields, as the API refuses a replayed item
    * whose reasoning is missing. For the same reason no reasoning is replayed when some of it can't
@@ -538,7 +542,7 @@ export class OpenAIResponses implements SseProtocol {
    *   isn't replayed; all `null` when the message renders neutrally.
    * @throws {TypeError} If the message holds a media part or a tool result.
    */
-  #records(message: Message): (JsonObject | null)[] {
+  #records(message: Message, place: number): (JsonObject | null)[] {
     const records: (JsonObject | null)[] = [];
     let reason: ReplayDegradedReason | null = null;
     // Set by reasoning that can't be replayed with no record at fault: no payload, or (when
@@ -564,9 +568,8 @@ export class OpenAIResponses implements SseProtocol {
         unpaired = true;
       }
     }
-    // Reasoning that can't be replayed is no record mismatch, so nothing is signalled for it.
-    if (reason !== null) this.#onReplayDegraded?.(reason);
     if (reason === null && !unpaired) return records;
+    this.#onReplayDegraded?.(reason ?? "unusable", place);
     const neutral = reason !== null || !this.#idsOptional;
     return message.parts.map((part, i) => (neutral || part instanceof ReasoningPart ? null : records[i]!));
   }

@@ -22,11 +22,11 @@ import {
 } from "../../src/llm/events.ts";
 import { SSEEvent } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   type Part,
   ReasoningPart,
   readReplayRecord,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -973,7 +973,7 @@ describe("round trips", () => {
   const SENT_CALL: JsonObject = { id: "yian_call_0", name: "double", args: { value: 3n } };
 
   /** Return a protocol for `model`, pushing each degraded reason to `reasons`. */
-  function protocolFor(model: string, reasons: ReplayDegradedReason[] = []): Gemini {
+  function protocolFor(model: string, reasons: LeftOutReason[] = []): Gemini {
     return new Gemini({ model, provider: "google", onReplayDegraded: (reason) => reasons.push(reason) });
   }
 
@@ -985,19 +985,20 @@ describe("round trips", () => {
   test("a [THOUGHT_SIGNED, TEXT, CALL] reply goes back with its call signature and the result's id", async () => {
     const protocol = protocolFor(FLASH);
     const reply = (await collected(sseChunks([THOUGHT_SIGNED, TEXT, CALL]), protocol)).message;
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     expect(sentBy(protocolFor(FLASH, reasons), [ASK, reply, RESULT])).toEqual([
       SENT_ASK,
       { role: "model", parts: [{ text: "Hello there." }, { functionCall: SENT_CALL, thoughtSignature: SIG }] },
       SENT_RESULT,
     ]);
-    expect(reasons).toEqual([]);
+    // Its thought stays behind, as on every request.
+    expect(reasons).toEqual(["unsupported"]);
   });
 
   test("a gemini-3-pro-preview reply sent to gemini-2.5-flash drops its signature for the placeholder", async () => {
     const reply = (await collected(sseChunks([THOUGHT_SIGNED, TEXT, CALL]), protocolFor("gemini-3-pro-preview")))
       .message;
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     expect(sentBy(protocolFor(FLASH, reasons), [ASK, reply, RESULT])).toEqual([
       SENT_ASK,
       {
@@ -1009,7 +1010,7 @@ describe("round trips", () => {
       },
       SENT_RESULT,
     ]);
-    expect(reasons).toEqual(["other_model"]);
+    expect(reasons).toEqual(["other_model", "unsupported"]);
   });
 
   test("a reply with no response id or model and an unsigned call goes back with no placeholder", async () => {

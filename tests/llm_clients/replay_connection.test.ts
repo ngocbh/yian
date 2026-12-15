@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, test } from "bun:test";
 
 import { collect } from "../../src/llm/events.ts";
-import { Message, type ReplayDegradedReason, Request, TextPart } from "../../src/llm/messages.ts";
+import { type LeftOutReason, Message, Request, TextPart } from "../../src/llm/messages.ts";
 import {
   ApiKeyCredentials,
   ConnectionStore,
@@ -101,10 +101,10 @@ describe.each(ROUTES)("$provider $api $method", ({ provider, api, method }) => {
       await store.add(name, { provider, model, endpoint, credentials: credentials[method] });
     }
     const { requests, send } = recorder(reply);
-    const degraded: ReplayDegradedReason[] = [];
+    const degraded: LeftOutReason[] = [];
     const ask = async (connection: string, messages: Message[]) => {
       const config = { connection, provider, model, ...(api !== undefined && { api }) };
-      const onReplayDegraded = (reason: ReplayDegradedReason) => void degraded.push(reason);
+      const onReplayDegraded = (reason: LeftOutReason) => void degraded.push(reason);
       const built = await chatModelFromConfig(config, { env, connections: store, send, onReplayDegraded, onWarning: () => {} });
       return collect(built.stream(new Request({ messages })));
     };
@@ -117,13 +117,13 @@ describe.each(ROUTES)("$provider $api $method", ({ provider, api, method }) => {
   test("its own connection gets its reasoning back", async () => {
     const { degraded, body } = await replayed("work");
     expect(body.includes(REASONING)).toBe(echoes);
-    expect(degraded).toEqual([]);
+    expect(degraded).toEqual(echoes ? [] : ["unsupported"]);
   });
 
   test("another one never does", async () => {
     const { degraded, body } = await replayed("home");
     expect(body).toContain("Hi.");
     expect(body).not.toContain(REASONING);
-    expect(degraded).toEqual(echoes ? ["other_account"] : []);
+    expect(degraded).toEqual(echoes ? ["other_account"] : ["unsupported"]);
   });
 });

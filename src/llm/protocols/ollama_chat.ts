@@ -49,6 +49,7 @@ import {
   isPlainObject,
   MediaPart,
   type Message,
+  type OnReplayDegraded,
   type Part,
   readReplayRecord,
   ReasoningPart,
@@ -93,8 +94,8 @@ export interface OllamaChatOptions {
   account?: string | null;
   /** The provider block, merged into every body after yian's fields; copied. */
   block?: JsonObject | null;
-  /** Called once per assistant message holding a replay record that can't be used. */
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  /** Called once per assistant message holding reasoning that can't go back. */
+  onReplayDegraded?: OnReplayDegraded;
 }
 
 /** The Ollama `/api/chat` wire protocol for one model. */
@@ -110,7 +111,7 @@ export class OllamaChat implements NdjsonProtocol {
   // Copied so later changes to the caller's block cannot change future bodies.
   readonly #block: JsonObject | null;
   readonly #key: ReplayKey;
-  readonly #onReplayDegraded: ((reason: ReplayDegradedReason) => void) | null;
+  readonly #onReplayDegraded: OnReplayDegraded | null;
 
   constructor(options: OllamaChatOptions) {
     this.model = options.model;
@@ -135,10 +136,11 @@ export class OllamaChat implements NdjsonProtocol {
    * the arguments copied (`{}` for an invalid call); refusal parts are not sent. Reasoning goes
    * back only when every reasoning record on the message reads back for this protocol, provider,
    * model and account; otherwise none of it is sent and `onReplayDegraded` is called once for the
-   * message with the first reason in part order. A reasoning part without a payload is never sent
-   * and signals nothing. A tool message is one `{role: "tool", content, tool_name, tool_call_id}`
-   * per result; `isError` is not sent. An empty `content`, `thinking` and call list are left out,
-   * so an empty assistant message is `{role: "assistant"}`.
+   * message with the first reason in part order. A reasoning part without a payload is never sent,
+   * and alone calls it with `unusable`. A tool message is one
+   * `{role: "tool", content, tool_name, tool_call_id}` per result; `isError` is not sent. An empty
+   * `content`, `thinking` and call list are left out, so an empty assistant message is
+   * `{role: "assistant"}`.
    *
    * Each tool is `{type: "function", function: {name, description, parameters}}`, the parameters
    * copied as written; `strict`, the tool choice and `parallelToolCalls` are not sent. The block
@@ -152,9 +154,9 @@ export class OllamaChat implements NdjsonProtocol {
   buildBody(request: Request): JsonObject {
     checkMedia(PROTOCOL, request.messages);
     const messages: JsonObject[] = [];
-    for (const message of request.messages.map((each) => withAuthorWrapper(each))) {
+    for (const [place, message] of request.messages.map((each) => withAuthorWrapper(each)).entries()) {
       if (message.role === "tool") messages.push(...message.parts.map(toolMessage));
-      else if (message.role === "assistant") messages.push(this.#assistant(message));
+      else if (message.role === "assistant") messages.push(this.#assistant(message, place));
       else messages.push(inputMessage(message));
     }
     const body: JsonObject = { model: this.model, stream: true, options: {} };
@@ -171,7 +173,7 @@ export class OllamaChat implements NdjsonProtocol {
    *
    * @throws {TypeError} If the message holds a tool result.
    */
-  #assistant(message: Message): JsonObject {
+  #assistant(message: Message, place: number): JsonObject {
     const texts: string[] = [];
     const calls: JsonObject[] = [];
     for (const part of message.parts) {
@@ -185,7 +187,7 @@ export class OllamaChat implements NdjsonProtocol {
       }
     }
     // Read after the loop above, so a message it refuses never fires onReplayDegraded first.
-    const thinking = this.#thinking(message);
+    const thinking = this.#thinking(message, place);
     const rendered = withContent({ role: "assistant" }, texts.join("\n"));
     if (thinking !== "") rendered["thinking"] = thinking;
     if (calls.length > 0) rendered["tool_calls"] = calls;
@@ -197,20 +199,21 @@ export class OllamaChat implements NdjsonProtocol {
    * record can't be used, calling `onReplayDegraded` once with the first reason.
    *
    * A reply's thinking comes from one model, so a mismatch on one part means all of them. A
-   * reasoning part without a payload is skipped and signals nothing.
+   * reasoning part without a payload is skipped, and is `unusable` when no record is at fault.
    */
-  #thinking(message: Message): string {
+  #thinking(message: Message, place: number): string {
     const texts: string[] = [];
     let reason: ReplayDegradedReason | null = null;
+    let unusable = false;
     for (const part of message.parts) {
-      if (!(part instanceof ReasoningPart) || part.providerPayload === null) continue;
-      const read = readReplayRecord(part.providerPayload, this.#key, []);
-      if (!read.ok) reason ??= read.reason;
+      if (!(part instanceof ReasoningPart)) continue;
+      const read = part.providerPayload === null ? null : readReplayRecord(part.providerPayload, this.#key, []);
+      if (read === null) unusable = true;
+      else if (!read.ok) reason ??= read.reason;
       else texts.push(part.text);
     }
-    if (reason === null) return texts.join("");
-    this.#onReplayDegraded?.(reason);
-    return "";
+    if (reason !== null || unusable) this.#onReplayDegraded?.(reason ?? "unusable", place);
+    return reason === null ? texts.join("") : "";
   }
 
   /**

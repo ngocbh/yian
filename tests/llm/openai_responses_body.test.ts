@@ -7,6 +7,7 @@ import { describe, expect, test } from "bun:test";
 
 import { encodeBody } from "../../src/llm/body.ts";
 import {
+  type LeftOutReason,
   MediaPart,
   Message,
   NamedTool,
@@ -14,7 +15,6 @@ import {
   type Part,
   ReasoningPart,
   RefusalPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -54,7 +54,7 @@ interface BodyOptions {
   model?: string;
   provider?: string;
   account?: string | null;
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  onReplayDegraded?: (reason: LeftOutReason) => void;
   subscription?: boolean;
   block?: JsonObject | null;
   tools?: ToolSpec[];
@@ -555,8 +555,8 @@ const NEUTRAL: JsonValue[] = [
 ];
 
 /** Render `messages` and return the items and the reasons passed to `onReplayDegraded`. */
-function degraded(messages: Message[], options: BodyOptions = {}): [JsonValue[], ReplayDegradedReason[]] {
-  const reasons: ReplayDegradedReason[] = [];
+function degraded(messages: Message[], options: BodyOptions = {}): [JsonValue[], LeftOutReason[]] {
+  const reasons: LeftOutReason[] = [];
   const items = replayed(messages, { ...options, onReplayDegraded: (reason) => reasons.push(reason) });
   return [items, reasons];
 }
@@ -567,7 +567,7 @@ describe("assistant messages: replay records", () => {
   });
 
   const other = (change: Partial<ReplayKey>) => record(TEXT_FIELDS, { ...KEY, ...change });
-  const unusable: [string, MixedPayloads, ReplayDegradedReason][] = [
+  const unusable: [string, MixedPayloads, LeftOutReason][] = [
     ["another protocol", { text: other({ protocol: "anthropic_messages" }) }, "other_protocol"],
     ["another provider", { text: other({ provider: "azure" }) }, "other_provider"],
     ["another model", { text: other({ model: "gpt-5" }) }, "other_model"],
@@ -619,10 +619,11 @@ describe("assistant messages: replay records", () => {
     expect(reasons).toEqual(["other_model", "other_model"]);
   });
 
-  test("parts without payloads render neutrally and signal nothing", () => {
+  test("parts without payloads render neutrally, and only their reasoning is left out", () => {
     const calls = call("call_1", { value: 3n });
     const bare = assistant(new ReasoningPart("r"), text("Hello."), new RefusalPart("No."), calls);
-    expect(degraded([bare])).toEqual([NEUTRAL, []]);
+    expect(degraded([bare])).toEqual([NEUTRAL, ["unusable"]]);
+    expect(degraded([assistant(...bare.parts.slice(1))])).toEqual([NEUTRAL, []]);
   });
 
   test("without a callback an unusable record still renders neutrally", () => {
@@ -688,7 +689,7 @@ describe("reasoning and the items it goes with", () => {
     const parts = mixed({}, { ...KEY, provider }).parts;
     expect(degraded([assistant(...parts)], { provider })).toEqual([OWN, []]);
     expect(degraded([assistant(...parts.slice(1))], { provider })).toEqual([OWN.slice(1), []]);
-    expect(degraded([assistant(new ReasoningPart("r"), ...parts.slice(1))], { provider })).toEqual([NEUTRAL, []]);
+    expect(degraded([assistant(new ReasoningPart("r"), ...parts.slice(1))], { provider })).toEqual([NEUTRAL, ["unusable"]]);
     expect(degraded([assistant(...parts.slice(1), parts[0]!)], { provider })).toEqual([OWN.slice(1), ["nothing_after"]]);
   });
 
@@ -721,8 +722,8 @@ describe("reasoning and the items it goes with", () => {
     expect(degraded([bare, assistant(reasoning()), mixed()])).toEqual([[...UNPAIRED, ...OWN], ["nothing_after"]]);
   });
 
-  test("cleared reasoning with nothing after it isn't sent, without a signal", () => {
-    expect(degraded([assistant(new ReasoningPart("r"))])).toEqual([[], []]);
+  test("cleared reasoning with nothing after it isn't sent either, and is signalled once", () => {
+    expect(degraded([assistant(new ReasoningPart("r"))])).toEqual([[], ["unusable"]]);
   });
 
   test("a message with a bad record signals only that", () => {
@@ -770,8 +771,8 @@ describe("subscription assistant messages", () => {
   const unencrypted = [plain, { ...plain, encrypted_content: "" }, { ...plain, encrypted_content: null }];
   for (const item of unencrypted) {
     const shown = JSON.stringify(item["encrypted_content"]);
-    test(`reasoning without encrypted content isn't sent, nor its items' ids, without a signal (${shown})`, () => {
-      expect(degraded([mixed({ reasoning: record({ item }) })], { subscription: true })).toEqual([bare, []]);
+    test(`reasoning without encrypted content isn't sent, nor its items' ids (${shown})`, () => {
+      expect(degraded([mixed({ reasoning: record({ item }) })], { subscription: true })).toEqual([bare, ["unusable"]]);
     });
   }
 
@@ -1307,9 +1308,9 @@ describe("stateless requests", () => {
   });
 
   const { encrypted_content: _, ...plain } = REASONING_ITEM;
-  test("reasoning without encrypted content isn't sent, nor its items' ids, without a signal", () => {
+  test("reasoning without encrypted content isn't sent, nor its items' ids", () => {
     for (const item of [plain, { ...plain, encrypted_content: "" }, { ...plain, encrypted_content: null }]) {
-      expect(degraded([mixed({ reasoning: record({ item }) })], { block: { store: false } })).toEqual([UNPAIRED, []]);
+      expect(degraded([mixed({ reasoning: record({ item }) })], { block: { store: false } })).toEqual([UNPAIRED, ["unusable"]]);
     }
   });
 

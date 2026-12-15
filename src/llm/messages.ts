@@ -1023,6 +1023,20 @@ export type ReplayDegradedReason =
   | "unknown_field"
   | "nothing_after";
 
+/**
+ * Why a message goes without its reasoning, or without other replay state: a `ReplayDegradedReason`, or
+ * `unusable`, when nothing on the reasoning can go back to this provider (it came unsigned, or a flow
+ * cleared its payload), or `unsupported`, when the provider never takes reasoning back.
+ */
+export type LeftOutReason = ReplayDegradedReason | "unusable" | "unsupported";
+
+/**
+ * What a protocol calls for each assistant message of a request that it sends without its reasoning or
+ * other replay state: why, and the message's place in the request's messages. For `unsupported` it is
+ * called once, with `null` for every message that holds reasoning.
+ */
+export type OnReplayDegraded = (reason: LeftOutReason, message: number | null) => void;
+
 const REPLAY_ENVELOPE: ReadonlySet<string> = new Set(["kind", "v", "provider", "model", "account"]);
 
 /**

@@ -21,11 +21,11 @@ import {
 } from "../../src/llm/events.ts";
 import { SSEEvent } from "../../src/llm/framing.ts";
 import {
+  type LeftOutReason,
   Message,
   type Part,
   ReasoningPart,
   readReplayRecord,
-  type ReplayDegradedReason,
   type ReplayKey,
   replayRecord,
   Request,
@@ -1155,10 +1155,10 @@ describe("round trips", () => {
   function protocolFor(
     model: string,
     block: JsonObject | null,
-    reasons: ReplayDegradedReason[] = [],
+    reasons: LeftOutReason[] = [],
     account: string | null = null,
   ) {
-    const onReplayDegraded = (reason: ReplayDegradedReason) => reasons.push(reason);
+    const onReplayDegraded = (reason: LeftOutReason) => reasons.push(reason);
     return new AnthropicMessages({ model, provider: "anthropic", account, block, onReplayDegraded });
   }
 
@@ -1178,7 +1178,7 @@ describe("round trips", () => {
 
   test("a thinking, redacted, text and tool_use reply goes back in order with its signature and data", async () => {
     const first = await replyOf([THINKING, REDACTED, TEXT, TOOL_USE]);
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     expect(sentBy(protocolFor(SONNET, ENABLED, reasons), [ASK, first, RESULT])).toEqual([
       { role: "user", content: "Double 3." },
       { role: "assistant", content: FIRST_BLOCKS },
@@ -1206,7 +1206,7 @@ describe("round trips", () => {
   test("a reply replays to claude-opus-4-5, thinking enabled or not; another account leaves its reasoning out", async () => {
     const first = await replyOf([THINKING, REDACTED, TEXT, TOOL_USE]);
     for (const block of [ENABLED, null]) {
-      const reasons: ReplayDegradedReason[] = [];
+      const reasons: LeftOutReason[] = [];
       expect(sentBy(protocolFor("claude-opus-4-5", block, reasons), [ASK, first, RESULT])).toEqual([
         { role: "user", content: "Double 3." },
         { role: "assistant", content: FIRST_BLOCKS },
@@ -1215,7 +1215,7 @@ describe("round trips", () => {
       expect(reasons).toEqual([]);
     }
 
-    const other: ReplayDegradedReason[] = [];
+    const other: LeftOutReason[] = [];
     expect(sentBy(protocolFor(SONNET, ENABLED, other, "acct"), [ASK, first, RESULT])).toEqual([
       { role: "user", content: "Double 3." },
       { role: "assistant", content: FIRST_BLOCKS.slice(2) },

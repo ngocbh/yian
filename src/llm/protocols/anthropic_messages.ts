@@ -53,6 +53,7 @@ import {
   MediaPart,
   type Message,
   NamedTool,
+  type OnReplayDegraded,
   type Part,
   put,
   ReasoningPart,
@@ -121,11 +122,19 @@ type Block =
   | { kind: "redacted"; index: number | null; data: string; prefix?: Prefix }
   | { kind: "call"; index: number | null; id: string; name: string; args: string | null; input: JsonValue | undefined };
 
-/** A turn after merging: consecutive system texts, a user turn's blocks, or an assistant message. */
+/** A turn after merging: consecutive system texts, a user turn's blocks, or an assistant message and its place. */
 type Turn =
   | { role: "system"; texts: string[] }
   | { role: "user"; blocks: JsonObject[] }
-  | { role: "assistant"; message: Message };
+  | { role: "assistant"; message: Message; place: number };
+
+/** What `#leaveOutStale` needs to know of the reasoning in a body's messages. */
+interface SentReasoning {
+  /** The prefix each thinking block was written after, for those whose record holds it. */
+  readonly written: Map<JsonObject, string>;
+  /** The place in the request of the message each rendered assistant message came from. */
+  readonly places: Map<JsonObject, number>;
+}
 
 /** What `AnthropicMessages` is built from. */
 export interface AnthropicMessagesOptions {
@@ -137,8 +146,8 @@ export interface AnthropicMessagesOptions {
   account?: string | null;
   /** The provider block, merged into every body after yian's fields; copied. */
   block?: JsonObject | null;
-  /** Called once per assistant message whose reasoning is left out for a record that can't be used. */
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  /** Called once per assistant message and reason that some of its reasoning is left out. */
+  onReplayDegraded?: OnReplayDegraded;
 }
 
 /** The Anthropic Messages wire protocol for one model. */
@@ -154,7 +163,7 @@ export class AnthropicMessages implements SseProtocol {
   // Copied so later changes to the caller's block cannot change future bodies.
   readonly #block: JsonObject | null;
   readonly #key: ReplayKey;
-  readonly #onReplayDegraded: ((reason: ReplayDegradedReason) => void) | null;
+  readonly #onReplayDegraded: OnReplayDegraded | null;
   // The hoist and empty-user warnings are shown once, not on every call.
   #hoistWarned = false;
   #emptyUserWarned = false;
@@ -198,9 +207,9 @@ export class AnthropicMessages implements SseProtocol {
    * `input`), one lone text as a string; refusals are not sent. Its reasoning goes back from its
    * replay records to the provider and account that wrote it, from any Claude model, only with a
    * text or call, and is all left out when any reasoning part is unsigned or has a record that
-   * can't be used, `onReplayDegraded` being called once for the latter (a throw from the callback
-   * propagates). The final assistant message is stripped at the end, and an empty assistant
-   * message is skipped unless it is the final one.
+   * can't be used. `onReplayDegraded` is called once for such a message, and for one with no text or call
+   * to send (a throw from the callback propagates). The final assistant message is stripped at the end,
+   * and an empty assistant message is skipped unless it is the final one.
    *
    * On a model with preserved thinking, when what comes before a history block isn't what its
    * record's prefix was taken of, all thinking up to and including the last such block is left out,
@@ -222,8 +231,8 @@ export class AnthropicMessages implements SseProtocol {
    */
   buildBody(request: Request): JsonObject {
     const authored = request.messages.map((message) => withAuthorWrapper(message));
-    const written = new Map<JsonObject, string>();
-    const [system, messages] = this.#messages(authored, request.tools.length === 0, written);
+    const sent: SentReasoning = { written: new Map(), places: new Map() };
+    const [system, messages] = this.#messages(authored, request.tools.length === 0, sent);
     const { maxTokens, preservedThinking } = modelProfile(PROTOCOL, this.model);
     const body: JsonObject = { model: this.model, max_tokens: maxTokens, messages };
     if (system !== null) body["system"] = system;
@@ -238,7 +247,7 @@ export class AnthropicMessages implements SseProtocol {
     body["stream"] = true;
     if (this.#block) mergeRequestBody(body, this.#block);
     // Last, so the prefix is what goes on the wire.
-    if (preservedThinking && written.size > 0) this.#leaveOutStale(body, written);
+    if (preservedThinking && sent.written.size > 0) this.#leaveOutStale(body, sent);
     return body;
   }
 
@@ -251,9 +260,9 @@ export class AnthropicMessages implements SseProtocol {
    * the blocks after it were written with these same blocks out, unless a flow edits its own
    * history.
    *
-   * @param written The prefix each thinking block was written after, for those whose record holds it.
+   * @param sent What `#messages` noted of the reasoning in `body`.
    */
-  #leaveOutStale(body: JsonObject, written: ReadonlyMap<JsonObject, string>): void {
+  #leaveOutStale(body: JsonObject, { written, places }: SentReasoning): void {
     const messages = body["messages"] as JsonObject[];
     const now = prefixes(body);
     const last = messages.findLastIndex(({ content }, i) => {
@@ -270,7 +279,7 @@ export class AnthropicMessages implements SseProtocol {
       const kept = blocks.filter((block) => !isThinking(block));
       if (kept.length === blocks.length) continue;
       message["content"] = loneText(kept) ?? kept;
-      this.#onReplayDegraded?.("other_prefix");
+      this.#onReplayDegraded?.("other_prefix", places.get(message)!);
     }
   }
 
@@ -473,12 +482,12 @@ export class AnthropicMessages implements SseProtocol {
 
   /**
    * Return the `system` field (or `null`) and the rendered turns, as LangChain formats them; with
-   * `lower`, calls and tool results as text. Each thinking block's recorded prefix goes to `written`.
+   * `lower`, calls and tool results as text. Fills `sent` for `#leaveOutStale`.
    */
   #messages(
     messages: readonly Message[],
     lower: boolean,
-    written: Map<JsonObject, string>,
+    sent: SentReasoning,
   ): [JsonValue | null, JsonObject[]] {
     checkMedia(PROTOCOL, messages);
     const turns = merge(messages, lower);
@@ -501,7 +510,9 @@ export class AnthropicMessages implements SseProtocol {
       }
       let content: JsonValue;
       if (turn.role === "assistant") {
-        content = assistantContent(turn.message, i === lastNonSystem, this.#reasoning(turn.message, written), lower);
+        const reasoning = this.#reasoning(turn.message, turn.place, sent.written);
+        content = assistantContent(turn.message, i === lastNonSystem, reasoning, lower);
+        if (content === "" && reasoning.some((block) => block !== null)) this.#onReplayDegraded?.("nothing_after", turn.place);
         // The API refuses empty content on every message but the final assistant one.
         if (content === "" && i !== lastNonSystem) continue;
         for (const each of pending) rendered.push({ role: "system", content: each });
@@ -514,32 +525,35 @@ export class AnthropicMessages implements SseProtocol {
         for (const each of pending) system = this.#hoist(system, each);
       }
       pending = [];
-      rendered.push({ role: turn.role, content });
+      const message: JsonObject = { role: turn.role, content };
+      if (turn.role === "assistant") sent.places.set(message, turn.place);
+      rendered.push(message);
     }
     for (const each of pending) rendered.push({ role: "system", content: each });
     return [system, rendered];
   }
 
   /**
-   * Read an assistant message's reasoning records, calling `onReplayDegraded` once with the first
-   * reason when one can't be used.
+   * Read an assistant message's reasoning records, calling `onReplayDegraded` once when some of its
+   * reasoning is left out: with the first reason a record can't be used, else with `unusable`.
    *
    * All of the message's reasoning is left out when any reasoning part is unsigned (no record, or
    * this route's envelope-only record) or has an unusable record: with preserved thinking a
    * signature binds every block before it, so sending part of a turn's reasoning risks a refusal.
    * On a model with preserved thinking, a block whose prefix can't be sent again is left out alone.
-   * Neither it nor an unsigned part is signalled: nothing changed since the reply.
    *
+   * @param place The message's place in the request, for `onReplayDegraded`.
    * @param written Gets each block's recorded prefix.
    * @returns Each part's `thinking` or `redacted_thinking` block, `null` for a part that isn't
    *   reasoning, all `null` when the reasoning is left out.
    * @throws {TypeError} If the message holds a tool result.
    */
-  #reasoning(message: Message, written: Map<JsonObject, string>): (JsonObject | null)[] {
+  #reasoning(message: Message, place: number, written: Map<JsonObject, string>): (JsonObject | null)[] {
     const { preservedThinking } = modelProfile(PROTOCOL, this.model);
     const blocks: (JsonObject | null)[] = [];
     let reason: ReplayDegradedReason | null = null;
     let unsigned = false;
+    let alone = false;
     for (const part of message.parts) {
       // Refused here so a bad message never fires onReplayDegraded first.
       if (part instanceof ToolResultPart) throw new YianTypeError(wrongPart(PROTOCOL, part, message.role));
@@ -556,9 +570,11 @@ export class AnthropicMessages implements SseProtocol {
       if (!read.ok) reason ??= read.reason;
       else if (read.block === null) unsigned = true;
       else if (typeof read.prefix === "string") written.set(read.block, read.prefix);
-      blocks.push(read.ok && !(preservedThinking && read.prefix === null) ? read.block : null);
+      const unsendable = read.ok && preservedThinking && read.prefix === null;
+      alone ||= unsendable;
+      blocks.push(read.ok && !unsendable ? read.block : null);
     }
-    if (reason !== null) this.#onReplayDegraded?.(reason);
+    if (reason !== null || unsigned || alone) this.#onReplayDegraded?.(reason ?? "unusable", place);
     return reason !== null || unsigned ? message.parts.map(() => null) : blocks;
   }
 
@@ -592,9 +608,9 @@ export class AnthropicMessages implements SseProtocol {
  */
 function merge(messages: readonly Message[], lower: boolean): Turn[] {
   const turns: Turn[] = [];
-  for (const message of messages) {
+  for (const [place, message] of messages.entries()) {
     if (message.role === "assistant") {
-      turns.push({ role: "assistant", message });
+      turns.push({ role: "assistant", message, place });
       continue;
     }
     if (message.parts.length === 0) continue;

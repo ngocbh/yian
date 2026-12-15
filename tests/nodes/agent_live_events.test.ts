@@ -23,8 +23,8 @@ import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { ERROR_KINDS, type ErrorKind, ProviderError } from "../../src/llm/errors.ts";
 import { Finish, TextDelta, UsageReport } from "../../src/llm/events.ts";
 import {
+  type LeftOutReason,
   Message,
-  type ReplayDegradedReason,
   Request,
   Response,
   TextPart,
@@ -802,15 +802,15 @@ test("a steps.record fault ends the call as a host fault, unretried, with no fin
 
 test("a model's replay-degraded reasons reach the host once per reason per invocation", async () => {
   const chat = model(callReply("", [["acme", "call-1"]]), reply("acme is fine"));
-  // Each request signals what its adapter would for the turns it replays.
-  const reasons: ReplayDegradedReason[][] = [["other_account"], ["other_account", "other_provider"]];
+  // Each request signals what its adapter would for the turns it replays. The last of each isn't news to a host.
+  const reasons: LeftOutReason[][] = [["other_account", "unusable"], ["other_account", "other_provider", "unsupported"]];
   const models: ModelAccess = {
     env: NO_ENV,
     createModel: (_config, { onReplayDegraded }) => ({
       provider: chat.provider,
       model: chat.model,
       stream(request, options) {
-        for (const reason of reasons.shift() ?? []) onReplayDegraded?.(reason);
+        for (const reason of reasons.shift() ?? []) onReplayDegraded?.(reason, 1);
         return chat.stream(request, options);
       },
     }),

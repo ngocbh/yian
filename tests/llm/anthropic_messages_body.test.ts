@@ -10,6 +10,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 
 import { encodeBody } from "../../src/llm/body.ts";
 import {
+  type LeftOutReason,
   MediaPart,
   Message,
   NamedTool,
@@ -17,7 +18,6 @@ import {
   type Part,
   ReasoningPart,
   RefusalPart,
-  type ReplayDegradedReason,
   type ReplayKey,
   Request,
   replayRecord,
@@ -85,7 +85,7 @@ interface BodyOptions {
   parallelToolCalls?: boolean | null;
   outputFormat?: OutputFormat | null;
   account?: string | null;
-  onReplayDegraded?: (reason: ReplayDegradedReason) => void;
+  onReplayDegraded?: (reason: LeftOutReason) => void;
 }
 
 function bodyOf(messages: Message[], options: BodyOptions = {}): JsonObject {
@@ -1293,8 +1293,8 @@ function recorded(key: ReplayKey, ...parts: Part[]): Message {
  * Render `messages`, offering `double` as `sent` does, and return the rendered turns and the
  * reasons passed to `onReplayDegraded`.
  */
-function renderWithReasons(messages: Message[], options: BodyOptions = {}): [JsonObject[], ReplayDegradedReason[]] {
-  const reasons: ReplayDegradedReason[] = [];
+function renderWithReasons(messages: Message[], options: BodyOptions = {}): [JsonObject[], LeftOutReason[]] {
+  const reasons: LeftOutReason[] = [];
   const body = bodyOf(messages, { tools: [DOUBLE], ...options, onReplayDegraded: (reason) => reasons.push(reason) });
   return [body["messages"] as JsonObject[], reasons];
 }
@@ -1305,7 +1305,7 @@ const call1 = () => call("call_1", { value: 3n });
 
 describe("assistant messages: reasoning replay records", () => {
   /** Render `parts` as a non-final assistant turn; return its content and the degrade reasons. */
-  function nonFinal(parts: Part[], options: BodyOptions = {}): [JsonValue, ReplayDegradedReason[]] {
+  function nonFinal(parts: Part[], options: BodyOptions = {}): [JsonValue, LeftOutReason[]] {
     const [turns, reasons] = renderWithReasons([user("Hi."), assistant(...parts), user("Next.")], options);
     return [turns[1]!["content"]!, reasons];
   }
@@ -1336,7 +1336,7 @@ describe("assistant messages: reasoning replay records", () => {
       { role: "user", content: "Hi." },
       { role: "user", content: "Next." },
     ]);
-    expect(reasons).toEqual([]);
+    expect(reasons).toEqual(["nothing_after"]);
     expect(sent([user("Hi."), assistant(thinking("Hm."), redacted())])).toEqual([
       { role: "user", content: "Hi." },
       { role: "assistant", content: "" },
@@ -1345,7 +1345,7 @@ describe("assistant messages: reasoning replay records", () => {
 
   test("a tool result is refused before an unusable record is signalled", () => {
     const parts = [thinking("Bad.", "sig-1", AZURE), result("call_1", "6")];
-    const reasons: ReplayDegradedReason[] = [];
+    const reasons: LeftOutReason[] = [];
     refuses(
       () => bodyOf([user("Hi."), assistant(...parts)], { onReplayDegraded: (reason) => reasons.push(reason) }),
       "the anthropic_messages route cannot send a ToolResultPart in an assistant message",
@@ -1353,14 +1353,14 @@ describe("assistant messages: reasoning replay records", () => {
     expect(reasons).toEqual([]);
   });
 
-  test("a reasoning part without a payload leaves out all the message's reasoning, signalling nothing", () => {
+  test("a reasoning part without a payload leaves out all the message's reasoning, as unusable", () => {
     const parts = [thinking("Signed."), new ReasoningPart("Unsigned."), text("Calling."), call1()];
-    expect(nonFinal(parts)).toEqual([[CALLING, TOOL_USE], []]);
+    expect(nonFinal(parts)).toEqual([[CALLING, TOOL_USE], ["unusable"]]);
   });
 
   const signed = record({ signature: "sig-1" });
   const signedFor = (change: Partial<ReplayKey>) => record({ signature: "sig-1" }, { ...KEY, ...change });
-  const unusable: [string, JsonObject, ReplayDegradedReason, string | null][] = [
+  const unusable: [string, JsonObject, LeftOutReason, string | null][] = [
     ["another protocol", signedFor({ protocol: "openai_responses" }), "other_protocol", null],
     ["another provider", signedFor({ provider: "azure" }), "other_provider", null],
     ["a record with an account, a key without", signedFor({ account: "acct" }), "other_account", null],
@@ -1441,9 +1441,9 @@ describe("assistant messages: reasoning replay records", () => {
     ]);
   });
 
-  test("an own envelope-only record is left out silently", () => {
+  test("an own envelope-only record does too", () => {
     const parts = [thinking("Signed."), new ReasoningPart("Unsigned.", record({})), text("Calling."), call1()];
-    expect(nonFinal(parts)).toEqual([[CALLING, TOOL_USE], []]);
+    expect(nonFinal(parts)).toEqual([[CALLING, TOOL_USE], ["unusable"]]);
   });
 
   test("another route's envelope-only record is left out and signalled", () => {

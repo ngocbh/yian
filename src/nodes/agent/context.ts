@@ -18,7 +18,19 @@ import { modelProfile } from "../../llm/capabilities.ts";
 import { ProviderError } from "../../llm/errors.ts";
 import type { ChatModel } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
-import { MediaPart, Message, NamedTool, type Part, Request, Response, TextPart, Usage } from "../../llm/messages.ts";
+import {
+  type LeftOutReason,
+  MediaPart,
+  Message,
+  NamedTool,
+  type OnReplayDegraded,
+  type Part,
+  ReasoningPart,
+  Request,
+  Response,
+  TextPart,
+  Usage,
+} from "../../llm/messages.ts";
 import type { Connection } from "../../llm_clients/connection.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { isSystemError, type Scheduler, syncFolder, warn } from "../../platform.ts";
@@ -318,6 +330,8 @@ export class AgentSteps {
   readonly #honored: number | null;
   /** The connection this start's calls use (`calledConnection`). */
   readonly #connection: CalledConnection | null;
+  /** The messages of the current attempt's request, and what it went without, as `leftOut` was told. */
+  #attempt: { messages: readonly Message[]; leftOut: Parameters<OnReplayDegraded>[] } = { messages: [], leftOut: [] };
 
   /**
    * @param steps This start's engine steps, or `undefined` to record nothing.
@@ -525,6 +539,16 @@ export class AgentSteps {
     return this.#steps === undefined ? this.#count + 1 : this.#steps.next;
   }
 
+  /** Note that an attempt starts that sends `messages`, so `leftOut` is about them. */
+  attempt(messages: readonly Message[]): void {
+    this.#attempt = { messages, leftOut: [] };
+  }
+
+  /** Note what the current attempt's protocol left out of its messages, for the attempt's step. */
+  leftOut(...said: Parameters<OnReplayDegraded>): void {
+    this.#attempt.leftOut.push(said);
+  }
+
   /** Return the clock's reading, in epoch milliseconds. */
   now(): number {
     return this.#clock();
@@ -532,8 +556,8 @@ export class AgentSteps {
 
   /**
    * Write a call whose reply arrived as a `model_call` step: `purpose`, `model`, `connection`,
-   * `request_sha256`, `started_at`, `first_token_at`, `output` (`yian.message.v1`), `response_id`,
-   * `finish` and `usage`.
+   * `request_sha256`, `started_at`, `first_token_at`, `reasoning_left_out` when the request went without
+   * some, `output` (`yian.message.v1`), `response_id`, `finish` and `usage`.
    *
    * @returns The step's `n`.
    * @throws Whatever `NodeSteps.record` throws.
@@ -578,7 +602,7 @@ export class AgentSteps {
 
   /**
    * Write a failed attempt as a `model_call` step: the fields `modelCall` writes up to
-   * `first_token_at`, `output` (what arrived, media stored as run files; `null` when nothing did
+   * `reasoning_left_out`, `output` (what arrived, media stored as run files; `null` when nothing did
    * or it can't be stored), `usage`, `error` (`{kind, message}`: a `ProviderError`'s kind, else
    * the error's name; the message scrubbed) and `retry_in`.
    *
@@ -733,6 +757,7 @@ export class AgentSteps {
 
   /** The fields every `model_call` step starts with. */
   #callStep(call: CallFields): ValueRecord {
+    const leftOut = this.#reasoningLeftOut();
     return {
       kind: "model_call",
       purpose: call.purpose,
@@ -741,7 +766,27 @@ export class AgentSteps {
       request_sha256: call.requestSha256,
       started_at: recordTime(call.startedAt),
       first_token_at: call.firstTokenAt === null ? null : recordTime(call.firstTokenAt),
+      ...(leftOut.length > 0 && { reasoning_left_out: leftOut }),
     };
+  }
+
+  /**
+   * The `reasoning_left_out` of the current attempt's step: for each reason, the messages that hold
+   * `reasoning` parts and went without some, numbered from 0 after the system prompt, or `null` for
+   * every one. A message without reasoning that loses other replay state, such as a text's id, isn't listed.
+   */
+  #reasoningLeftOut(): { reason: LeftOutReason; messages: bigint[] | null }[] {
+    const { messages, leftOut } = this.#attempt;
+    const every = leftOut.find(([, place]) => place === null);
+    if (every !== undefined) return [{ reason: every[0], messages: null }];
+    const first = messages[0]?.role === "system" ? 1 : 0;
+    const listed = new Map<LeftOutReason, bigint[]>();
+    for (const [reason, place] of leftOut) {
+      if (!messages[place!]?.parts.some((part) => part instanceof ReasoningPart)) continue;
+      if (!listed.has(reason)) listed.set(reason, []);
+      listed.get(reason)!.push(BigInt(place! - first));
+    }
+    return [...listed].map(([reason, places]) => ({ reason, messages: places }));
   }
 
   #record(step: ValueRecord, options?: { settled?: boolean }): number {

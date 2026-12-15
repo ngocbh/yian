@@ -4174,7 +4174,7 @@ export interface AgentCallAttempt {
 
 /**
  * The request of an AGENT model call, rebuilt (see `agentCall`), as it was before the provider's protocol left out
- * reasoning that can't go back and before an image became a note (`callModel`).
+ * reasoning that can't go back (`reasoningLeftOut`) and before an image became a note (`callModel`).
  */
 export interface AgentCallRequest {
   /** The model the call reached, as its step records it. */
@@ -4185,6 +4185,12 @@ export interface AgentCallRequest {
   readonly system: string | null;
   /** The other messages, in order, as `Message` values. */
   readonly messages: readonly MessageValue[];
+  /**
+   * The `reasoning` parts that the call's last attempt went without, by reason: the places in `messages` of
+   * those that lost some, or `null` for every one that holds some. Empty when the provider got them all, or
+   * when a host's own `models` didn't say (`onReplayDegraded`).
+   */
+  readonly reasoningLeftOut: readonly { readonly reason: string; readonly messages: readonly number[] | null }[];
   /** The tools the model could call. */
   readonly tools: readonly {
     readonly name: string;
@@ -4352,7 +4358,8 @@ function listedToolCalls(
  * it first starts, as the run bound it, and rendered with the skills and tool specs the run
  * recorded; the steps before the call give the history, steers and tool results its request
  * carried. The model config is the one the agent's start recorded (its `llm_config` step), without
- * its connection. The reply, tool results, attempts and usage are read from the steps as recorded.
+ * its connection. The reasoning left out, the reply, tool results, attempts and usage are read from
+ * the steps as recorded.
  *
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
  * returns it with `digestMismatch: true` rather than throwing. A structured call's request needs
@@ -4454,7 +4461,7 @@ export async function agentCall(
     nodeId,
     n: last.n,
     purpose: last.step["purpose"] as string,
-    request: request === null ? null : requestView(request, last.step["model"] as string, publicConfig(config)),
+    request: request === null ? null : requestView(request, last.step, publicConfig(config)),
     unrebuilt,
     digestMismatch: request !== null && attempts.some((attempt) => rebuilt(attempt)?.digestOk !== true),
     attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!)),
@@ -4883,17 +4890,19 @@ function publicConfig(config: Readonly<Record<string, unknown>>): JsonObject {
   return Object.fromEntries(Object.entries(config).filter(([key]) => !key.startsWith("_"))) as JsonObject;
 }
 
-/** `request` as an `AgentCallRequest` of `model` with `params`. */
-function requestView(request: Request, model: string, params: JsonObject): AgentCallRequest {
+/** `request` as an `AgentCallRequest` with `params`; `step` is the `model_call` of the attempt that sent it. */
+function requestView(request: Request, step: ValueRecord, params: JsonObject): AgentCallRequest {
   const [first, ...rest] = request.messages;
   const system = first?.role === "system" ? first : null;
   const choice = request.toolChoice;
   const format = request.outputFormat;
+  const leftOut = (step["reasoning_left_out"] ?? []) as { reason: string; messages: unknown[] | null }[];
   return {
-    model,
+    model: step["model"] as string,
     params,
     system: system === null ? null : system.text(),
     messages: (system === null ? request.messages : rest).map(fromModelMessage),
+    reasoningLeftOut: leftOut.map(({ reason, messages }) => ({ reason, messages: messages?.map(Number) ?? null })),
     tools: request.tools.map(({ name, description, parameters, strict }) => ({
       name,
       description,

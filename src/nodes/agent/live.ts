@@ -340,6 +340,7 @@ export async function callModel(
       scheduler: interrupt === undefined ? scheduler : interruptible(scheduler, interrupt, () => (waiting = true)),
       onAttempt: (k) => {
         n = record === undefined ? k : record.steps.nextN();
+        record?.steps.attempt(sent.messages);
         index = 0;
         waiting = false;
         first = true;

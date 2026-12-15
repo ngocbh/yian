@@ -63,7 +63,9 @@ import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments } from "../..
 import { RouteModel } from "../../llm/executor.ts";
 import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
 import {
+  type LeftOutReason,
   Message,
+  type OnReplayDegraded,
   Request,
   type Response,
   TextPart,
@@ -215,10 +217,23 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   const system = new Message({ role: "system", parts: [new TextPart(ctx.systemPrompt)] });
   const live = liveSinks(ctx);
   checkStopped(ctx);
+  const steps = new AgentSteps(
+    ctx.steps,
+    () => (ctx.scheduler ?? realScheduler).now(),
+    ctx.runDir ?? null,
+    (error) => {
+      const { env, connections } = ctx.models;
+      return scrubCallCredentials(error, ctx.llmConfig, { ...connectionsOption(connections), env, sent: sentCredentials(ctx) });
+    },
+    ctx.nodeId,
+    calledConnection(ctx.llmConfig),
+  );
   // Each turn's request replays every earlier one, so a reason would otherwise repeat per turn.
-  const degraded = new Set<string>();
-  const onReplayDegraded = (reason: string) => {
-    if (degraded.has(reason)) return;
+  const degraded = new Set<LeftOutReason>();
+  const onReplayDegraded: OnReplayDegraded = (reason, place) => {
+    steps.leftOut(reason, place);
+    // These two are how the provider works, not something that changed.
+    if (reason === "unusable" || reason === "unsupported" || degraded.has(reason)) return;
     degraded.add(reason);
     ctx.emitEvent?.(new ReplayDegraded({ nodeId: ctx.nodeId, reason }));
   };
@@ -237,17 +252,6 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   }
   ctx.sent = () => (model instanceof RouteModel ? model.route.auth.credentials() : []);
   checkStopped(ctx);
-  const steps = new AgentSteps(
-    ctx.steps,
-    () => (ctx.scheduler ?? realScheduler).now(),
-    ctx.runDir ?? null,
-    (error) => {
-      const { env, connections } = ctx.models;
-      return scrubCallCredentials(error, ctx.llmConfig, { ...connectionsOption(connections), env, sent: sentCredentials(ctx) });
-    },
-    ctx.nodeId,
-    calledConnection(ctx.llmConfig),
-  );
   const retry = { scheduler: ctx.scheduler, random: ctx.random };
   const messages = [system, ...ctx.messages];
   const schema = ctx.outputType !== null ? typeToSchema(ctx.outputType) : null;

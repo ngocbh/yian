@@ -106,6 +106,13 @@ expect:
         request_sha256: 30f869a441bc0c613f8ed3397486487dcbbf31cd7f50c74a8d8032f5e68bc6ba
         response_id: null
         usage: null
+  - - node_step
+    - worker
+    - n: 3
+      step:
+        calls: [0]
+        kind: calls_started
+        reply: 2
   - - node_failed
     - worker
     - failure:

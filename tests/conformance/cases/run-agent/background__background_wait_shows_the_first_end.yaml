@@ -57,33 +57,35 @@ expect:
       [node_started, chat],
       [node_step, chat, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}],
       [node_step, chat, {n: 2, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {}, id: c1, name: build, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 8cb91cebd76da8f5a1b23a7d6453075e3f9aed0075a3508cd0b7d4073f130fff, response_id: null, usage: null}}],
-      [node_step, chat, {n: 3, step: {kind: tool_result, output: "Still running in the background as `build 1` (handle `r1/chat/2/0`, 0 s so far). You'll be told when it ends; don't poll it.", background: {attempt: 1, cancelled: false, handle: r1/chat/2/0, inbox: m, label: build 1, moved: at_once, owner: o1, tool: build}, call_id: c1, is_error: false}}],
-      [node_step, chat, {n: 4, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {}, id: w1, name: background_wait, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 96dd37c571b8834544820ba48b5e7f0eba58d17237840ca4d48c188ec00a989e, response_id: null, usage: null}}],
+      [node_step, chat, {n: 3, step: {kind: calls_started, calls: [0], reply: 2}}],
+      [node_step, chat, {n: 4, step: {kind: tool_result, output: "Still running in the background as `build 1` (handle `r1/chat/2/0`, 0 s so far). You'll be told when it ends; don't poll it.", background: {attempt: 1, cancelled: false, handle: r1/chat/2/0, inbox: m, label: build 1, moved: at_once, owner: o1, tool: build}, call_id: c1, is_error: false}}],
+      [node_step, chat, {n: 5, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {}, id: w1, name: background_wait, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 96dd37c571b8834544820ba48b5e7f0eba58d17237840ca4d48c188ec00a989e, response_id: null, usage: null}}],
+      [node_step, chat, {n: 6, step: {kind: calls_started, calls: [0], reply: 5}}],
       [
           node_step,
           chat,
           {
-              n: 5,
+              n: 7,
               step:
                 {
+                  call_id: w1,
+                  is_error: false,
                   kind: tool_result,
                   output: 'build 1 (handle `r1/chat/2/0`) ended after 3 s: done.
 
 
                     built',
-                  call_id: w1,
-                  is_error: false,
                   shows: [{handle: r1/chat/2/0, outcome: done}]
                 }
             }
         ],
-      [node_step, chat, {n: 6, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: it built, type: text}], role: assistant}, purpose: chat, request_sha256: 020438d521f3d1ed28f0a0c35835438a9162928ba21e6098394fdf1e62baa865, response_id: null, usage: null}}],
+      [node_step, chat, {n: 8, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: it built, type: text}], role: assistant}, purpose: chat, request_sha256: 020438d521f3d1ed28f0a0c35835438a9162928ba21e6098394fdf1e62baa865, response_id: null, usage: null}}],
       [pool_commit, chat, {value: it built}],
-      [pool_commit, chat, {key: chat.new_messages, steps: [10, 11, 12, 13, 14]}],
-      [node_succeeded, chat, {commit: 15, messages: 16}],
+      [pool_commit, chat, {key: chat.new_messages, steps: [10, 12, 13, 15, 16]}],
+      [node_succeeded, chat, {commit: 17, messages: 18}],
       [node_started, __end__],
       [pool_commit, __end__, {value: it built}],
-      [node_succeeded, __end__, {commit: 19}]
+      [node_succeeded, __end__, {commit: 21}]
     ]
   events:
     [
@@ -95,14 +97,14 @@ expect:
       [ModelCallFinished, {node_id: chat, n: 2, purpose: chat, provider: openai, model: gpt-5.5}],
       [ToolCallStarted, {node_id: chat, n: 2, call_index: 0, tool_call_id: c1, name: build, arguments: {}}],
       [ToolCallFinished, {node_id: chat, n: 2, call_index: 0, tool_call_id: c1, name: build, result: "Still running in the background as `build 1` (handle `r1/chat/2/0`, 0 s so far). You'll be told when it ends; don't poll it."}],
-      [ModelCallStarted, {node_id: chat, n: 4, purpose: chat, provider: openai, model: gpt-5.5}],
-      [ModelCallFinished, {node_id: chat, n: 4, purpose: chat, provider: openai, model: gpt-5.5}],
-      [ToolCallStarted, {node_id: chat, n: 4, call_index: 0, tool_call_id: w1, name: background_wait, arguments: {}}],
+      [ModelCallStarted, {node_id: chat, n: 5, purpose: chat, provider: openai, model: gpt-5.5}],
+      [ModelCallFinished, {node_id: chat, n: 5, purpose: chat, provider: openai, model: gpt-5.5}],
+      [ToolCallStarted, {node_id: chat, n: 5, call_index: 0, tool_call_id: w1, name: background_wait, arguments: {}}],
       [
           ToolCallFinished,
           {
               node_id: chat,
-              n: 4,
+              n: 5,
               call_index: 0,
               tool_call_id: w1,
               name: background_wait,
@@ -112,8 +114,8 @@ expect:
                 built'
             }
         ],
-      [ModelCallStarted, {node_id: chat, n: 6, purpose: chat, provider: openai, model: gpt-5.5}],
-      [ModelCallFinished, {node_id: chat, n: 6, purpose: chat, provider: openai, model: gpt-5.5}],
+      [ModelCallStarted, {node_id: chat, n: 8, purpose: chat, provider: openai, model: gpt-5.5}],
+      [ModelCallFinished, {node_id: chat, n: 8, purpose: chat, provider: openai, model: gpt-5.5}],
       [NodeSucceeded, {node_id: chat, output: it built, interrupted: false}],
       [NodeStarted, {node_id: __end__}],
       [NodeSucceeded, {node_id: __end__, output: it built, interrupted: false}],

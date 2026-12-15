@@ -160,18 +160,29 @@ expect:
     - - node_step
       - writer
       - n: 5
-        step: {call_id: c1, is_error: false, kind: tool_result, output: own:a}
+        step: {kind: calls_started, calls: [0], reply: 4}
     - - node_step
       - writer
       - n: 6
         step:
           kind: tool_result
-          output: file:b
-          call_id: c2
+          output: own:a
+          call_id: c1
           is_error: false
     - - node_step
       - writer
       - n: 7
+        step:
+          kind: calls_started
+          calls: [1]
+          reply: 4
+    - - node_step
+      - writer
+      - n: 8
+        step: {call_id: c2, is_error: false, kind: tool_result, output: file:b}
+    - - node_step
+      - writer
+      - n: 9
         step:
           connection: null
           finish: null
@@ -192,14 +203,14 @@ expect:
     - - pool_commit
       - writer
       - key: writer.new_messages
-        steps: [12, 13, 14, 15]
+        steps: [12, 14, 16, 17]
     - - node_succeeded
       - writer
-      - {commit: 16, messages: 17}
+      - {commit: 18, messages: 19}
     - [node_started, __end__]
     - - pool_commit
       - __end__
       - {value: done}
     - - node_succeeded
       - __end__
-      - {commit: 20}
+      - {commit: 22}

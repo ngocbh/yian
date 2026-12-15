@@ -149,9 +149,9 @@ for (const numWorkers of [0, 2]) {
       ModelCallStarted,
       ModelCallFinished,
     ]);
-    // The second reply follows the first reply's step and its tool result's.
+    // The second reply follows the first reply's step and its tool call's two, its start and its result.
     const [first, second] = writer.filter((event) => event instanceof ModelCallStarted).map((event) => event.n);
-    expect([first, second]).toEqual([2, 4]);
+    expect([first, second]).toEqual([2, 5]);
     expect(new Set(writer.filter((event) => event instanceof ToolCallStarted).map((event) => event.n))).toEqual(
       new Set([first!]),
     );
@@ -219,7 +219,7 @@ test("parallel agents keep their own events in pooled runs", async () => {
     expect(started).toBeLessThan(inLoop[0]!);
     expect(inLoop.at(-1)!).toBeLessThan(done);
     // Each node numbers its own steps; node id + n names the step.
-    expect(inLoop.map((i) => (timeline[i] as { n: number }).n)).toEqual([2, 2, 2, 2, 4, 4]);
+    expect(inLoop.map((i) => (timeline[i] as { n: number }).n)).toEqual([2, 2, 2, 2, 5, 5]);
   }
   // The barrier holds both tool calls open, so the two nodes' events interleave.
   const toolStarted = [...timeline.keys()].filter((i) => timeline[i] instanceof ToolCallStarted);

@@ -21,7 +21,7 @@ import { NodeSteps } from "../../src/nodes/contracts.ts";
 import { type Scheduler, virtualScheduler } from "../../src/platform.ts";
 import { advance, type RunFlowOptions, type RunResult, runFlow, send } from "../../src/run.ts";
 import type { Author } from "../../src/memory/base.ts";
-import { type BackgroundCall, BackgroundState, openOnInboxAt } from "../../src/runtime/background.ts";
+import { type BackgroundCall, BackgroundState } from "../../src/runtime/background.ts";
 import { BackgroundOwners } from "../../src/runtime/background_owner.ts";
 import {
   type BackgroundSend,
@@ -393,7 +393,6 @@ export function fakeBackground(
         const held = runs && options.held === true;
         return { handle, tool, label, node, owner, startedAt, state, outcome, delivered, here: runs, progress: runs ? progress() : null, held, claim, cancelNoteOwed: false } as const;
       }),
-    openAt: (inbox, seq) => openOnInboxAt(run, inbox, seq),
     labels,
     holdsMessages: () => options.holds ?? true,
     cancelledSince: (inbox, _node, seq) => (options.cancels?.get(inbox) ?? -1) > seq,
@@ -539,7 +538,6 @@ export function steerInbox(events: readonly SteerAt[], scheduler: Scheduler = vi
     inbox: "m",
     interrupt: interrupt.signal,
     interruptedBy: () => by,
-    interruptedSince: () => by,
     onSend: (listener) => (listeners.add(listener), () => void listeners.delete(listener)),
     queuedBesidesActions: () => queue.some((event) => !event.action),
     read: () => (queue.length === 0 ? null : { n: 0, from: queue.map((_, index) => 100 + index), values: queue.splice(0).map(({ value }) => value) }),

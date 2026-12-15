@@ -2654,7 +2654,7 @@ output: \${work.output}
   );
 
   test(
-    "a crash at any record of the owner's run from its reply on releases the held call once and asks the hook once",
+    "a crash at any record of the owner's run from its reply on releases the held call once, and the hook is asked until the approve's start is recorded",
     async () => {
       /** Run the chat's run once, cut at its record `k`, then resume it; return its log. */
       const once = async (k: number) => {
@@ -2677,20 +2677,22 @@ output: \${work.output}
         }
         await settled(children, "r1", waiting.seq);
         expect(releases(waiting.log).map((record) => record.by)).toEqual([AGENT]);
-        expect(asked).toHaveLength(1);
         await children.dispose();
-        return readRunLog(log);
+        return { records: readRunLog(log), asked: asked.length };
       };
-      const records = await once(Infinity);
+      const { records } = await once(Infinity);
       const reply = records.findIndex(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "model_call");
       const closers: unknown[] = [];
       for (let k = reply; k < records.length; k++) {
-        for (const { record } of await once(k)) {
+        const resumed = await once(k);
+        // Cut before the approve's `calls_started` step, it never ran, so the hook decides again.
+        expect(resumed.asked, `cut at ${k}`).toBe(k === reply + 1 ? 2 : 1);
+        for (const { record } of resumed.records) {
           if (record instanceof NodeStepRecord && typeof record.step["closed"] === "string") closers.push([k, record.step["closed"]]);
         }
       }
-      // Cut between the child's release and its own result, the approve isn't sent again.
-      expect(closers).toEqual([[reply + 1, "crashed"]]);
+      // Cut between its start and its own result, the approve isn't sent again.
+      expect(closers).toEqual([[reply + 2, "crashed"]]);
     },
     30_000,
   );

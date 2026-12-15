@@ -520,7 +520,7 @@ test("an interrupt moves a call in its window, never aborts its ctx.interrupted,
   expect(lookup.calls[0]!.ctx.interrupted.aborted).toBe(true);
   // The yield, the other call's result, then the honor.
   expect(steps.map((step) => [step["kind"], step["call_id"] ?? null])).toEqual([
-    ["model_call", null], ["tool_result", "c1"], ["tool_result", "c2"], ["interrupted", null],
+    ["model_call", null], ["calls_started", null], ["tool_result", "c1"], ["tool_result", "c2"], ["interrupted", null],
   ]);
 });
 
@@ -532,7 +532,7 @@ test("an interrupt during the grace of a call the window is moving keeps its rea
   const { output, steps } = await runAgentWith(agentContext({ model: oneCall("build"), tools: { build: build.tool }, background: fakeBackground(), steerInbox: inbox, scheduler }));
   expect(output).toEqual(new Interrupted(INTERRUPTED_AT));
   expect(yieldOf(steps, "c1")).toMatchObject({ moved: "window" });
-  expect(steps.map((step) => step["kind"])).toEqual(["model_call", "tool_result", "interrupted"]);
+  expect(steps.map((step) => step["kind"])).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
 });
 
 test("a call moved after an interrupt-cancel that follows its reply is cancelled at its yield, whatever moved it", async () => {

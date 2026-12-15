@@ -133,7 +133,7 @@ test("deliver(interrupt) names the opened running reader and aborts its signal i
   expect(seq).not.toBeNull();
   // Before any await.
   expect(probe.opened!.interrupt.aborted).toBe(true);
-  expect([probe.opened!.interruptedBy(), probe.opened!.interruptedSince()]).toEqual([seq, seq]);
+  expect(probe.opened!.interruptedBy()).toBe(seq);
   const record = engine.log.records().at(-1)!.record as InterruptedRecord;
   expect([record.inbox, [...record.nodes]]).toEqual(["m", ["p"]]);
   probe.release();
@@ -326,10 +326,8 @@ test("a reader that opens while a Stop stands gets an applied interrupted record
   expect([(applied.record as InterruptedRecord).inbox, [...(applied.record as InterruptedRecord).nodes]]).toEqual(["m", ["p"]]);
   expect(probe.opened!.interrupt.aborted).toBe(true);
   expect(probe.opened!.interruptedBy()).toBe(applied.seq);
-  // The reader used the Stop up and keeps its seq. It took it as it opened, before it could start a
-  // call: its start counts as one that began with the interrupt.
-  expect([engine.state.waits.stops.size, engine.state.waits._appliedStops.get("p")]).toEqual([0, host.seq!]);
-  expect(probe.opened!.interruptedSince()).toBe(host.seq!);
+  // The reader used the Stop up.
+  expect(engine.state.waits.stops.size).toBe(0);
   probe.release();
   await running;
   expect(engine.state.pool.store.get("p")!.toObject()).toBe(true);
@@ -466,7 +464,7 @@ test("a press names a waiting reader and a bound one that has started but not op
   await p.startedBeforeOpen;
   while (!engine.state.waits.waiting.has("h")) await new Promise((resolve) => setTimeout(resolve, 1));
   const press = engine.deliver({ kind: "interrupt", inbox: "m" }).record as InterruptedRecord;
-  expect([[...press.nodes], [...press.unopened]]).toEqual([["h", "p"], ["p"]]);
+  expect([...press.nodes]).toEqual(["h", "p"]);
   p.letOpen();
   await p.started;
   expect(p.opened!.interrupt.aborted).toBe(true);
@@ -491,15 +489,11 @@ test("a press while one reader has opened the inbox and another bound to it hasn
   await Promise.all([p.startedBeforeOpen, q.startedBeforeOpen]);
   p.letOpen();
   await p.started;
-  const delivered = engine.deliver({ kind: "interrupt", inbox: "m" });
-  const press = delivered.record as InterruptedRecord;
-  expect([[...press.nodes], [...press.unopened]]).toEqual([["p", "q"], ["q"]]);
-  // q took it as it opened, before it could start a call.
-  const pressSeq = delivered.seq!;
+  const press = engine.deliver({ kind: "interrupt", inbox: "m" }).record as InterruptedRecord;
+  expect([...press.nodes]).toEqual(["p", "q"]);
   q.letOpen();
   await q.started;
   expect([p.opened!.interrupt.aborted, q.opened!.interrupt.aborted]).toEqual([true, true]);
-  expect([p.opened!.interruptedSince(), q.opened!.interruptedSince()]).toEqual([pressSeq, firstStartOf(engine, "q") - 1]);
   expect(stopsOf(engine)).toEqual([["m", ["p", "q"]]]);
   p.release();
   q.release();
@@ -527,12 +521,6 @@ test("a host interrupt while the Stop stands appends nothing; a reader opening a
   probe.release();
   await running;
 });
-
-/** The seq of `nodeId`'s first start in the log of `engine`. */
-const firstStartOf = (engine: FlowEngine, nodeId: string) => engine.state.nodeStartSeqs.get(nodeId)![0]!;
-
-/** The seq of the host's `interrupted` record, the first of the log of `engine`. */
-const hostStop = (engine: FlowEngine) => engine.log.records().find(({ record }) => record instanceof InterruptedRecord)!.seq;
 
 /** A chain run of `probe` whose log, written by hand, recorded an empty Stop and then `probe`'s start, then crashed. */
 function crashedAfterStart(probe: Node) {
@@ -579,13 +567,11 @@ test("a crash before the applied record: the resumed reader opens and gets it", 
     ["m", ["p"]],
   ]);
   expect(probe.opened!.interrupt.aborted).toBe(true);
-  // The start the crash cut began after the Stop, so it could start nothing before taking it.
-  expect(probe.opened!.interruptedSince()).toBe(hostStop(engine));
   probe.release();
   await running;
 });
 
-test("two readers that started after a Stop and crashed: the first to reopen names both, and the other counts only its later start", async () => {
+test("two readers that started after a Stop and crashed: the first to reopen names both", async () => {
   const [p, q] = [new InterruptProbe("p"), new InterruptProbe("q")];
   const engine = inboxEngine(
     inboxFlow(["m"], [p, q], [
@@ -611,9 +597,6 @@ test("two readers that started after a Stop and crashed: the first to reopen nam
     ["m", ["p", "q"]],
   ]);
   expect([p.opened!.interrupt.aborted, q.opened!.interrupt.aborted]).toEqual([true, true]);
-  // q's start before the crash never took the Stop; its start after the applied record did.
-  const applied = q.opened!.interruptedBy()!;
-  expect([p.opened!.interruptedSince(), q.opened!.interruptedSince()]).toEqual([hostStop(engine), applied]);
   p.release();
   q.release();
   await running;
@@ -634,7 +617,6 @@ test("a crash after the applied record: the resumed reader holds the interrupt; 
   ]);
   expect(probe.opened!.interrupt.aborted).toBe(true);
   expect(probe.opened!.interruptedBy()).toBe(applied.expectedSequence);
-  expect(probe.opened!.interruptedSince()).toBe(hostStop(engine));
   probe.release();
   await running;
 });

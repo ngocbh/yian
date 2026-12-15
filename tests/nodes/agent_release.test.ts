@@ -530,16 +530,15 @@ test("a release that lands between its node's wake and the node reading its call
   expect(waits).toEqual([[heldId(0), heldId(1)], [heldId(1)]]);
 });
 
-test("a released call runs before a call cut beside its hold is sent again, so a crash during that resend never loses it", async () => {
+test("a crash as a call cut beside a hold is sent again never loses the released call after it, which hasn't started", async () => {
   // [keep x, once h]: one group, h held. A crash cuts x's result; h is released while the run is
-  // down; the resume runs h, then sends x again, and a crash cuts that resend's result too.
+  // down; the resume sends x again, and a crash cuts that resend's result too, before h starts.
   const calls: [string, string][] = [["keep", "x"], ["once", "h"]];
   const resultOf = (log: string) => recordWhere(log, (step) => step?.["kind"] === "tool_result" && step["call_id"] === "c0");
   const ran = resultOf((await life(calls)).log);
   const resent = resultOf((await life(calls, { cuts: [ran] })).log);
   const { starts, log, model } = await life(calls, { cuts: [ran, resent] });
-  expect(starts.map((start) => start.run)).toEqual(["keep:x@1", "once:h@1", "keep:x@2", "keep:x@3"]);
-  // The model reads the results in call order, though h ran before x was sent again.
+  expect(starts.map((start) => start.run)).toEqual(["keep:x@1", "keep:x@2", "keep:x@3", "once:h@1"]);
   expect(readIds(model)).toEqual(["c0", "c1"]);
   expect(stepsOf(log).find((step) => step["kind"] === "tool_result" && step["call_id"] === "c1")!["output"]).toBe("once:h");
 });
@@ -567,11 +566,11 @@ async function cutAtResult(callId: string, fn: () => Promise<unknown>): Promise<
 }
 
 test.each(["a crash", "a stop"])(
-  "two holds of a group released at different times: %s before the first runs, then a crash at its closer, never loses the second",
+  "two holds of a group released at different times: %s as or before the first runs, then a crash at its result, never loses the second, and runs each once",
   async (how) => {
     // [once h1, once h2], held together. h1 is released, and its first evaluation is cut by a crash
-    // as it ran, or stopped once it had its model, before it started; h2 is released meanwhile. The next start closes h1
-    // crashed and runs h2 fresh, and a crash lands on h1's closer.
+    // as it ran, or stopped once it had its model, before it started; h2 is released meanwhile. The
+    // next start closes h1 crashed, or runs both as one group, and a crash lands on h1's result.
     const log = freshLog();
     const starts: Start[] = [];
     const replies = [callReply(["once", { q: "h1" }, "c0"], ["once", { q: "h2" }, "c1"]), textReply("done")];
@@ -587,9 +586,9 @@ test.each(["a crash", "a stop"])(
     await release(log, heldId(1), { env });
     await cutAtResult("c0", () => advance(options()));
     expect((await advance(options())).status).toBe("succeeded");
-    expect(starts.map((start) => start.run)).toEqual([...(how === "a crash" ? ["once:h1@1"] : []), "once:h2@1"]);
+    expect(starts.map((start) => start.run)).toEqual(["once:h1@1", "once:h2@1"]);
     const results = stepsOf(log).flatMap((step) => (step["kind"] === "tool_result" ? [[step["call_id"], step["closed"] ?? step["output"]]] : []));
-    expect(results).toEqual([["c1", "once:h2"], ["c0", "crashed"]]);
+    expect(results).toEqual([["c0", "crashed"], ["c1", how === "a crash" ? "once:h2" : "crashed"]]);
   },
   60_000,
 );

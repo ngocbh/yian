@@ -123,7 +123,7 @@ host:
           - {name: notes_read, description: Read a note., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
           - {name: notes_write, description: Write a note., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
           - {name: files_read, description: Read a file., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
-  crash_after_record: 14
+  crash_after_record: 15
 resume:
   sets:
     mcp:
@@ -152,7 +152,7 @@ expect:
         attempt: 1
         node: writer
       - args: {name: b}
-        call_id: r1/writer/8/0
+        call_id: r1/writer/9/0
         attempt: 1
         node: writer
   gate_calls:
@@ -164,7 +164,7 @@ expect:
       attempt: 1
       scopes: []
     - tool: notes_read
-      call_id: r1/writer/8/0
+      call_id: r1/writer/9/0
       node: writer
       source: {kind: host, group: notes, tool: read}
       arguments: {name: b}
@@ -275,6 +275,10 @@ expect:
     - - node_step
       - writer
       - n: 6
+        step: {kind: calls_started, calls: [0], reply: 5}
+    - - node_step
+      - writer
+      - n: 7
         step: {call_id: c1, is_error: false, kind: tool_result, output: note:a}
     - - run_resumed
       - null
@@ -284,18 +288,25 @@ expect:
     - [node_started, writer]
     - - node_step
       - writer
-      - n: 7
+      - n: 8
         step:
           kind: llm_config
           effective_llm_config: {model: claude-test, provider: anthropic}
           layered_llm_config: null
     - - node_step
       - writer
-      - n: 8
+      - n: 9
         step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {name: b}, id: c2, name: notes_read, type: tool_call}, {arguments: {name: b}, id: c3, name: notes_write, type: tool_call}, {arguments: {name: b}, id: c4, name: files_read, type: tool_call}], role: assistant}, connection: null, finish: null, model: claude-test, purpose: chat, request_sha256: a8ce0116664b7e97488b7fdd65b4980f7cf05beaf6901bce81e3efe54b977966, response_id: null, usage: null}
     - - node_step
       - writer
-      - n: 9
+      - n: 10
+        step:
+          kind: calls_started
+          calls: [0]
+          reply: 9
+    - - node_step
+      - writer
+      - n: 11
         step:
           call_id: c2
           is_error: false
@@ -303,15 +314,15 @@ expect:
           output: note:b
     - - node_step
       - writer
-      - n: 10
+      - n: 12
         step:
-          call_id: c3
-          is_error: true
           kind: tool_result
           output: "tool 'notes_write' isn't available now: its group changed"
+          call_id: c3
+          is_error: true
     - - node_step
       - writer
-      - n: 11
+      - n: 13
         step:
           kind: tool_result
           output: tool group 'files' isn't available now
@@ -319,7 +330,7 @@ expect:
           is_error: true
     - - node_step
       - writer
-      - n: 12
+      - n: 14
         step:
           connection: null
           finish: null
@@ -340,14 +351,14 @@ expect:
     - - pool_commit
       - writer
       - key: writer.new_messages
-        steps: [13, 14, 18, 19, 20, 21, 22]
+        steps: [13, 15, 19, 21, 22, 23, 24]
     - - node_succeeded
       - writer
-      - {commit: 23, messages: 24}
+      - {commit: 25, messages: 26}
     - [node_started, __end__]
     - - pool_commit
       - __end__
       - {value: done}
     - - node_succeeded
       - __end__
-      - {commit: 27}
+      - {commit: 29}

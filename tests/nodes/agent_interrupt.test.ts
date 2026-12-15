@@ -440,12 +440,12 @@ test("the trailing structured call after tools is cut, or never starts once an i
   const outputType = recordA(true);
   const toolset = new ToolSet({ lookup: lookupTool((topic) => `found ${topic}`) });
   // The final chat answer arrives whole, then the interrupt lands before the structured call.
-  const emitEvent = (event: unknown) => void (event instanceof ModelCallFinished && event.n === 3 && host.interrupt());
+  const emitEvent = (event: unknown) => void (event instanceof ModelCallFinished && event.n === 4 && host.interrupt());
   const model = new ScriptedModel([reply("", ["lookup", { topic: "a" }, "call-1"]), reply("answer"), reply('{"a": 1}')], CONFIG);
   const ctx = agentContext(model, { steerInbox: host.steerInbox, steps: nodeSteps, outputType, toolset, tools: ["lookup"], emitEvent });
   expect(await runAgent(ctx)).toEqual(new Interrupted(7));
   expect(model.requests).toHaveLength(2);
-  expect(written.map((step) => step["kind"])).toEqual(["model_call", "tool_result", "model_call", "interrupted"]);
+  expect(written.map((step) => step["kind"])).toEqual(["model_call", "calls_started", "tool_result", "model_call", "interrupted"]);
 });
 
 test("a resumed start past the honor before the trailing structured call honors it again: no live call", async () => {
@@ -453,11 +453,11 @@ test("a resumed start past the honor before the trailing structured call honors 
   const toolset = () => new ToolSet({ lookup: lookupTool((topic) => `found ${topic}`) });
   const host = interruptible();
   const { steps: first, written } = recorded();
-  const emitEvent = (event: unknown) => void (event instanceof ModelCallFinished && event.n === 3 && host.interrupt());
+  const emitEvent = (event: unknown) => void (event instanceof ModelCallFinished && event.n === 4 && host.interrupt());
   const live = new ScriptedModel([reply("", ["lookup", { topic: "a" }, "call-1"]), reply("answer"), reply('{"a": 1}')], CONFIG);
   const tools = ["lookup"];
   await runAgent(agentContext(live, { steerInbox: host.steerInbox, steps: first, outputType, toolset: toolset(), tools, emitEvent }));
-  expect(written.map((step) => step["kind"])).toEqual(["model_call", "tool_result", "model_call", "interrupted"]);
+  expect(written.map((step) => step["kind"])).toEqual(["model_call", "calls_started", "tool_result", "model_call", "interrupted"]);
 
   // A crash before the commit: the honor step deleted the pending interrupt, so the signal is unset.
   const resumed: ValueRecord[] = [];
@@ -496,8 +496,8 @@ test("a resumed start past the honor after an invalid structured reply makes no 
 test("a resumed start past the honor after a trailing structured attempt makes no correction call", async () => {
   const toolset = new ToolSet({ lookup: lookupTool((topic) => `found ${topic}`) });
   const replies = [reply("", ["lookup", { topic: "a" }, "call-1"]), reply("answer"), reply("not json"), reply("nope"), reply("nope")];
-  const run = await resumedAfterHonor(replies, 4, { outputType: recordA(true), retries: 2, toolset, tools: ["lookup"] });
-  expect([run.live, run.written]).toEqual([new Interrupted(7), ["model_call", "tool_result", "model_call", "model_call", "interrupted"]]);
+  const run = await resumedAfterHonor(replies, 5, { outputType: recordA(true), retries: 2, toolset, tools: ["lookup"] });
+  expect([run.live, run.written]).toEqual([new Interrupted(7), ["model_call", "calls_started", "tool_result", "model_call", "model_call", "interrupted"]]);
   expect([run.result, run.requests, run.resumed]).toEqual([new Interrupted(7), 0, []]);
 });
 
@@ -630,7 +630,7 @@ test("an interrupt before a tool call skips only the remaining calls", async () 
   expect(await run(chatFlow({ tools: ["lookup"] }), model, { tools: new ToolSet({ lookup }) })).toBeNull();
   expect(ran).toEqual(["a"]);
   expect(model.requests).toHaveLength(1);
-  expect(shape()).toEqual(["model_call", "tool_result", "skipped", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "skipped", "interrupted"]);
 });
 
 test("skipped tool calls reach the host as interrupted tool events", async () => {
@@ -654,7 +654,7 @@ test("an interrupt at the top of a later iteration ends null; a steer sent with 
   expect(await run(chatFlow({ tools: ["lookup"] }), model, { tools: new ToolSet({ lookup }) })).toBeNull();
   expect(model.requests).toHaveLength(1);
   expect(unread()).toEqual(["too late"]);
-  expect(shape()).toEqual(["model_call", "tool_result", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
 });
 
 test("an interrupted Optional(str) agent succeeds null and the flow continues", async () => {
@@ -1120,8 +1120,8 @@ test("an interrupt while a sibling runs closes the pending call: its closer, the
   const model = new ScriptedModel([holdThenSave()], CONFIG);
   const flow = chatFlow({ tools: ["hold", "save"] });
   expect(await run(flow, model, { tools, onEvent: (event) => void events.push(event) })).toBeNull();
-  expect(shape()).toEqual(["model_call", "pending", "tool_result", "interrupted", "interrupted"]);
-  expect(steps()[3]).toMatchObject({ call_id: "c-hold", closed: "interrupted", output: TOOL_INTERRUPTED_OUTCOME, is_error: true });
+  expect(shape()).toEqual(["model_call", "calls_started", "pending", "calls_started", "tool_result", "interrupted", "interrupted"]);
+  expect(steps()[5]).toMatchObject({ call_id: "c-hold", closed: "interrupted", output: TOOL_INTERRUPTED_OUTCOME, is_error: true });
   expect(running!.log.records().some(({ record }) => record instanceof NodeWaitingRecord)).toBe(false);
   expect(events.filter((event) => event instanceof CallClosed)).toEqual([
     new CallClosed({ callId: `${running!.state.runId}/chat/2/0`, reason: "interrupted" }),
@@ -1137,8 +1137,8 @@ test("a pending call the host answered before the interrupt keeps its answer: no
   });
   const model = new ScriptedModel([holdThenSave()], CONFIG);
   expect(await run(chatFlow({ tools: ["hold", "save"] }), model, { tools })).toBeNull();
-  expect(shape()).toEqual(["model_call", "pending", "tool_result", "tool_result", "interrupted"]);
-  expect(steps()[2]).toMatchObject({ call_id: "c-hold", output: "held" });
+  expect(shape()).toEqual(["model_call", "calls_started", "pending", "calls_started", "tool_result", "tool_result", "interrupted"]);
+  expect(steps()[4]).toMatchObject({ call_id: "c-hold", output: "held" });
 });
 
 test("a call that pends after the record is registered closed; its closer, then the honor step", async () => {
@@ -1151,7 +1151,7 @@ test("a call that pends after the record is registered closed; its closer, then 
     save: new FunctionTool({ name: "save", description: "Save.", parametersJsonSchema: { type: "object", properties: {} }, isConcurrencySafe: () => true, execute: () => (interruptNow(), "saved") }),
   });
   expect(await run(chatFlow({ tools: ["hold", "save"] }), model, { tools: safe, onEvent: (event) => void events.push(event) })).toBeNull();
-  expect(shape()).toEqual(["model_call", "tool_result", "pending", "interrupted", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "pending", "interrupted", "interrupted"]);
   expect(events.filter((event) => event instanceof CallClosed)).toEqual([
     new CallClosed({ callId: `${running!.state.runId}/chat/2/1`, reason: "interrupted" }),
   ]);
@@ -1215,8 +1215,8 @@ test("a tool that watches ctx.interrupted returns early: its result is recorded,
 
   expect(await done).toBeNull();
   expect(model.requests).toHaveLength(1);
-  expect(shape()).toEqual(["model_call", "tool_result", "interrupted"]);
-  expect(steps()[1]).toMatchObject({ call_id: "call-1", output: "wait stopped", is_error: false });
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
+  expect(steps()[2]).toMatchObject({ call_id: "call-1", output: "wait stopped", is_error: false });
   expect(honors()).toEqual([recordSeq()]);
   expect([seen.get("wait")!.interrupted.aborted, seen.get("wait")!.signal.aborted]).toEqual([true, false]);
   // The interrupt isn't a steer.
@@ -1239,7 +1239,7 @@ test("calls running together each learn of the interrupt: one result each, and t
   interruptNow();
 
   expect(await done).toBeNull();
-  expect(shape()).toEqual(["model_call", "tool_result", "tool_result", "skipped", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "tool_result", "skipped", "interrupted"]);
   expect(results()).toEqual([
     ["call-1", "a stopped"],
     ["call-2", "b stopped"],
@@ -1259,7 +1259,7 @@ test("a call that finished as the interrupt landed keeps its one result, and its
   const model = new ScriptedModel([reply("", ["quick", {}, "call-1"], ["wait", {}, "call-2"])], CONFIG);
 
   expect(await run(chatFlow({ tools: ["quick", "wait"] }), model, { tools, onEvent })).toBeNull();
-  expect(shape()).toEqual(["model_call", "tool_result", "tool_result", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "tool_result", "interrupted"]);
   expect(results()).toEqual([
     ["call-1", "found"],
     ["call-2", "wait stopped"],
@@ -1277,7 +1277,7 @@ test("a call's ctx.interrupted is its own: an interrupt during a later call leav
   const model = new ScriptedModel([reply("", ["keep", {}, "call-1"], ["later", {}, "call-2"], ["lookup", { topic: "x" }, "call-3"])], CONFIG);
 
   expect(await run(chatFlow({ tools: ["keep", "later", "lookup"] }), model, { tools })).toBeNull();
-  expect(shape()).toEqual(["model_call", "tool_result", "tool_result", "skipped", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "calls_started", "tool_result", "skipped", "interrupted"]);
   expect([seen.get("keep")!.interrupted.aborted, seen.get("later")!.interrupted.aborted]).toEqual([false, true]);
 });
 
@@ -1304,8 +1304,8 @@ test.each<[string, (ctx: ToolContext) => Promise<unknown>]>([
   interruptNow();
 
   expect(await done).toBeNull();
-  expect(shape()).toEqual(["model_call", "tool_result", "interrupted"]);
-  expect(steps()[1]).toMatchObject({ call_id: "call-1", output: TOOL_INTERRUPTED_OUTCOME, is_error: true });
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
+  expect(steps()[2]).toMatchObject({ call_id: "call-1", output: TOOL_INTERRUPTED_OUTCOME, is_error: true });
   // The call ran, so its result is its own, not a closer yian wrote in its place.
   expect(Object.hasOwn(steps()[1]!, "closed")).toBe(false);
 });
@@ -1324,7 +1324,7 @@ test.each<[string, boolean, (ctx: ToolContext) => Promise<unknown>, string]>([
   const last = await done;
   expect(last).toBeInstanceOf(RunFailed);
   expect([(last as RunFailed).failure.code, (last as RunFailed).failure.message]).toEqual(["node.execute", expect.stringContaining(message)]);
-  expect(shape()).toEqual(["model_call"]);
+  expect(shape()).toEqual(["model_call", "calls_started"]);
 });
 
 // --- one interrupt, every reader ----------------------------------------------------------- //
@@ -1480,7 +1480,7 @@ test("an interrupt during a later model call's retry wait ends the loop null: no
   expect(events.filter((event) => event instanceof ModelCallStarted)).toHaveLength(2);
   expect(model.requests).toHaveLength(2);
   expect(scheduler.pending).toBe(0);
-  expect(shape()).toEqual(["model_call", "tool_result", "failed", "interrupted"]);
+  expect(shape()).toEqual(["model_call", "calls_started", "tool_result", "failed", "interrupted"]);
 });
 
 

@@ -384,14 +384,16 @@ test(
 );
 
 /**
- * Run `worker`, granted `one`, through a reply of two calls, cut once the first one's result is
- * recorded; return the closed server.
+ * Run `worker`, granted `one`, through a reply of two calls, cut once the second one has started;
+ * return the closed server.
  */
-async function cutBetweenCalls(log: string): Promise<McpServer> {
-  const crash = new Crash("cut between two calls");
+async function cutInSecondCall(log: string): Promise<McpServer> {
+  const crash = new Crash("cut in the second call");
+  let starts = 0;
+  const second = (record: RunRecord) => stepOf("calls_started")(record) && ++starts === 2;
   const [one] = fake();
   const reply = calling(["one_echo", { text: "hi" }], ["one_add", { a: 1, b: 2 }]);
-  const crashed = withAppendHook(cutAfter(stepOf("tool_result"), crash), async () =>
+  const crashed = withAppendHook(cutAfter(second, crash), async () =>
     run(await agentFlow("one"), {}, { log, tools: { one }, models: serving(new ScriptedModel([reply])) }),
   );
   expect(await rejected(crashed)).toBe(crash);
@@ -406,10 +408,10 @@ function firstResults(model: ScriptedModel): [string, boolean][] {
 }
 
 test(
-  "a cut after some of a reply's calls: the restart keeps their results, closes the rest crashed and matches each digest",
+  "a cut in the second of a reply's calls: the restart keeps the first's result, closes the second crashed and matches each digest",
   async () => {
     const log = join(dir, "run.jsonl");
-    await cutBetweenCalls(log);
+    await cutInSecondCall(log);
     const [one, file] = fake();
     const model = new ScriptedModel([answer()]);
     const resumed = await resume(await agentFlow("one"), { log, tools: { one }, models: serving(model) });
@@ -437,7 +439,7 @@ async function releasedCall(log: string): Promise<void> {
 }
 
 for (const [what, stop, results] of [
-  ["a cut after some of a reply's calls", cutBetweenCalls, [["hi", false], [TOOL_OUTCOME_UNKNOWN, true]]],
+  ["a cut in the second of a reply's calls", cutInSecondCall, [["hi", false], [TOOL_OUTCOME_UNKNOWN, true]]],
   ["a held call was released", releasedCall, [["hi", false]]],
 ] as const) {
   test(
@@ -1755,17 +1757,10 @@ for (const [what, pass, text] of GONE) {
       const log = join(dir, "run.jsonl");
       const flow = await agentFlow("one");
       const crash = new Crash("cut in the call");
-      let started = false;
-      const freeze = () => {
-        if (started) throw crash;
-      };
       const [one] = fake();
       const reply = calling(["one_echo", { text: "hi" }]);
-      const options = gated({ log, tools: { one }, models: serving(new ScriptedModel([reply])) }, () => {
-        started = true;
-        return undefined;
-      });
-      expect(await rejected(withAppendHook(freeze, () => run(flow, {}, options)))).toBe(crash);
+      const options = gated({ log, tools: { one }, models: serving(new ScriptedModel([reply])) }, () => undefined);
+      expect(await rejected(withAppendHook(cutAfter(stepOf("calls_started"), crash), () => run(flow, {}, options)))).toBe(crash);
 
       const now = gone(pass);
       const model = new ScriptedModel([answer()]);
@@ -1829,7 +1824,7 @@ for (const [what, pass, text] of GONE) {
   );
 }
 
-for (const [what, pass] of GONE) {
+for (const [what, pass, text] of GONE) {
   test(
     `a call of ${what}, checked again after a cut, leaves no background call counted open that isn't`,
     async () => {
@@ -1886,8 +1881,8 @@ output: \${worker.output}
         await expectClosed(one);
       }
       expect(texts).toEqual({
-        true: ["job 1 done", TOOL_OUTCOME_UNKNOWN, "job 2 done"],
-        false: [TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN, TOOL_OUTCOME_UNKNOWN],
+        true: ["job 1 done", text, "job 2 done"],
+        false: [TOOL_OUTCOME_UNKNOWN, text, "job 2 done"],
       });
     },
     SLOW,
@@ -1907,8 +1902,13 @@ async function cutWorker(log: string, cut: (record: RunRecord) => boolean): Prom
 for (const [what, stop, results] of [
   ["after the offer", (log: string) => cutWorker(log, stepOf("tools_offered")), [[], []]],
   [
-    "after a reply whose call has no result",
+    "before its reply's call starts",
     (log: string) => cutWorker(log, stepOf("model_call")),
+    [[["hi", false]], [["MCP server 'one' isn't available now", true]]],
+  ],
+  [
+    "once its reply's call has started",
+    (log: string) => cutWorker(log, stepOf("calls_started")),
     [[[TOOL_OUTCOME_UNKNOWN, true]], [[TOOL_OUTCOME_UNKNOWN, true]]],
   ],
   ["at a held call", releasedCall, [[["hi", false]], [["MCP server 'one' isn't available now", true]]]],

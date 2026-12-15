@@ -84,7 +84,7 @@ host:
           - {format: yian.message.v1, role: tool, parts: [{type: tool_result, call_id: c2, name: files_read, content: "file:b"}]}
           tools:
           - {name: files_read, description: Read a file., parameters: {type: object, properties: {name: {type: string}}, required: [name]}}
-  crash_after_record: 19
+  crash_after_record: 20
 resume:
   sets:
     mcp:
@@ -206,13 +206,20 @@ expect:
       - writer
       - n: 6
         step:
+          kind: calls_started
+          calls: [0]
+          reply: 5
+    - - node_step
+      - writer
+      - n: 7
+        step:
           kind: tool_result
           output: note:a
           call_id: c1
           is_error: false
     - - node_step
       - writer
-      - n: 7
+      - n: 8
         step:
           connection: null
           finish: null
@@ -233,10 +240,10 @@ expect:
     - - pool_commit
       - writer
       - key: writer.new_messages
-        steps: [13, 14, 15]
+        steps: [13, 15, 16]
     - - node_succeeded
       - writer
-      - {commit: 16, messages: 17}
+      - {commit: 17, messages: 18}
     - [node_started, later]
     - - run_resumed
       - null
@@ -272,13 +279,20 @@ expect:
       - later
       - n: 5
         step:
+          kind: calls_started
+          calls: [1]
+          reply: 3
+    - - node_step
+      - later
+      - n: 6
+        step:
           kind: tool_result
           output: file:b
           call_id: c2
           is_error: false
     - - node_step
       - later
-      - n: 6
+      - n: 7
         step:
           connection: null
           finish: null
@@ -299,14 +313,14 @@ expect:
     - - pool_commit
       - later
       - key: later.new_messages
-        steps: [24, 25, 26, 27]
+        steps: [25, 26, 28, 29]
     - - node_succeeded
       - later
-      - {commit: 28, messages: 29}
+      - {commit: 30, messages: 31}
     - [node_started, __end__]
     - - pool_commit
       - __end__
       - {value: done}
     - - node_succeeded
       - __end__
-      - {commit: 32}
+      - {commit: 34}

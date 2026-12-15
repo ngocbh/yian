@@ -1,7 +1,8 @@
 /**
- * Compares conformance files with their text at an older commit, up to what one change makes of
- * them: every agent start records an `llm_config` step, and runs record connections in a new form.
- * So a reviewer reads only the files that changed in some other way:
+ * Compares conformance files with their text at an older commit, up to what two changes make of
+ * them: every agent start records an `llm_config` step, and runs record connections in a new form;
+ * and an agent records a `calls_started` step right before tool calls start. So a reviewer reads only
+ * the files that changed in some other way:
  *
  *     bun tests/conformance/llm_config_steps.ts <commit> [<file>...]
  *
@@ -9,7 +10,7 @@
  * can't judge. It fails for any other that isn't the same, and for one that didn't need reading.
  *
  * It brings both texts to one form, and names the first line that still differs. In the new text it
- * checks each thing the change adds against what the rest of the run says, then leaves it out:
+ * checks each thing the changes add against what the rest of the run says, then leaves it out:
  *
  * - the `llm_config` step that comes first at each start of a static agent, which must hold the
  *   config the run start recorded for the agent. Only a start that finds an interrupt waiting has
@@ -17,13 +18,17 @@
  * - the connection fields: an `llm_config` step's `_connection` and `connection` and a call-time
  *   one's `layered_llm_config`, the run start's `connection`, and the `connection` of a `model_call`
  *   step and of its events, which must be the one its start is on;
+ * - each `calls_started` step, which must name calls of the agent's latest reply, in order, that have
+ *   no result and didn't start since the agent did. A result with a start time, or a tool's `pending`
+ *   step, must follow one that names its call;
  * - a log's schema number, which must be this yian's.
  *
  * Then it counts the steps and records the new text names (an `n`, a seq, a call id) without the
  * inserted ones. A request's digest may differ only where the request can hold a call id so
  * renumbered; the runner checks what it is. In the old text it leaves out the old `_connection`s, the
- * schema number, and all but the agents of `call_time_llm`, which are now the whole of it. A case's
- * comments and layout aren't compared.
+ * schema number, and all but the agents of `call_time_llm`, which are now the whole of it; at a
+ * commit that records the configs already (`CONFIG_SCHEMA`), it leaves out what it does in the new
+ * one. A case's comments and layout aren't compared.
  */
 
 import { execFileSync } from "node:child_process";
@@ -45,8 +50,12 @@ interface Entry {
   readonly at: string;
 }
 
+/** The first log schema whose agents record their config at each start. */
+const CONFIG_SCHEMA = 46;
+
 /** The text of one side of a comparison. */
 interface Side {
+  /** Whether its runs record a config at each start: the new text, and one at `CONFIG_SCHEMA` or later. */
   readonly isNew: boolean;
   /** The connections the new text's runs may bind, each as an `llm_config` step records it. */
   readonly connections: readonly Case[];
@@ -124,7 +133,7 @@ interface Numbers {
 /** Return `value` less how many of the `inserted` numbers are below it; a text that says so for one of them. */
 function without(inserted: readonly number[], value: Value): Value {
   if (typeof value !== "bigint") return value;
-  if (inserted.includes(Number(value))) return `${value}, an llm_config step`;
+  if (inserted.includes(Number(value))) return `${value}, an inserted step`;
   return value - BigInt(inserted.filter((number) => number < value).length);
 }
 
@@ -155,6 +164,9 @@ function normalRun(
   // Each node's last step so far, and the nodes that have recorded a model call.
   const last = new Map<string, bigint>();
   const called = new Set<string>();
+  // Each node's latest reply: its step, its calls' ids, those with a result, and those started since the
+  // node's latest start or wake.
+  const replies = new Map<string, { n: bigint; ids: Value[]; done: Set<Value>; started: Set<Value> }>();
   // Nothing more is recorded of these starts. A cut right there says why; other records after it don't.
   const ended = (starts: ReadonlyMap<string, number>, end: number) => {
     for (const [node, seq] of starts) {
@@ -191,6 +203,7 @@ function normalRun(
     if (kind === "node_started" || kind === "node_woken") {
       fresh.set(node, seq);
       bound.delete(node);
+      replies.get(node)?.started.clear();
       continue;
     }
     const startedAt = fresh.get(node);
@@ -218,6 +231,33 @@ function normalRun(
     if (step["kind"] === "model_call") called.add(node);
     if (step["kind"] === "llm_config") bound.set(node, seq);
     const where = `${at}["step"]`;
+    if (step["kind"] === "calls_started") {
+      const reply = replies.get(node);
+      const places = (step["calls"] as Value[]).map(Number);
+      const named = places.map((place) => reply?.ids[place]);
+      const wrong = named.some((id, i) => id === undefined || reply!.done.has(id) || reply!.started.has(id) || (i > 0 && places[i]! <= places[i - 1]!));
+      if (places.length === 0 || wrong) side.problems.push(`+ ${where} names calls that can't start: ${logJson(step["calls"]!)}`);
+      for (const id of named) if (id !== undefined) reply!.started.add(id);
+      take(side, at, data, "step", { kind: "calls_started", reply: reply?.n ?? null, calls: places.map(BigInt) });
+      take(side, at, data, "n", n);
+      inserted.add(seq);
+      steps.set(node, [...(steps.get(node) ?? []), Number(n)]);
+      continue;
+    }
+    if (step["kind"] === "model_call") {
+      const parts = (isRecord(step["output"]) ? (step["output"]["parts"] ?? []) : []) as Case[];
+      const ids = parts.flatMap((part) => (part["type"] === "tool_call" ? [part["id"]!] : []));
+      replies.set(node, { n, ids, done: new Set(), started: new Set() });
+    }
+    const reply = replies.get(node);
+    const starts =
+      step["kind"] === "tool_result"
+        ? (step["started_at"] ?? null) !== null && step["call_id"]
+        : step["kind"] === "pending" && step["held"] !== true && step["flow"] !== true && reply?.ids[Number(step["index"])];
+    if (typeof starts === "string" && reply?.started.has(starts) === false) {
+      side.problems.push(`+ ${where} is of a call that started, and no calls_started step names it`);
+    }
+    if (step["kind"] === "tool_result") reply?.done.add(step["call_id"]!);
     if (!side.isNew) {
       if (step["kind"] === "llm_config") delete (step["effective_llm_config"] as Case)["_connection"];
       continue;
@@ -415,8 +455,10 @@ function normalCase(text: string, side: Side): Value {
   const host = value["host"];
   const cut = isRecord(host) ? host["crash_after_record"] : undefined;
   if (isRecord(host) && typeof cut === "bigint") {
-    // A cut after an inserted step is one after the record before it.
-    host["crash_after_record"] = numbers.seq(run.inserted.has(Number(cut)) ? cut - 1n : cut);
+    // A cut after inserted steps is one after the record before them.
+    let at = cut;
+    while (run.inserted.has(Number(at))) at -= 1n;
+    host["crash_after_record"] = numbers.seq(at);
   }
   return renumberCalls(value, runId, numbers);
 }
@@ -429,18 +471,26 @@ interface Comparison {
 
 /**
  * Compare `current`, the text of the conformance file `path` (a case or a golden log), with `old`, its
- * text before the change, up to the change. A line of the first difference counts records without the
+ * text before the changes, up to them. A line of the first difference counts records without the
  * inserted ones, and a line of a check with them.
  *
- * @param connections The connections `current`'s runs may bind, each as an `llm_config` step records
- *   it (its `_connection`); by default none, so every connection it records must be `null`.
+ * @param connections The connections `current`'s runs may bind, each as an `llm_config` step
+ *   records it (its `_connection`); by default none, so every connection it records must be `null`.
+ * @param oldSchema The log schema of `old`'s commit (default: one before `CONFIG_SCHEMA`).
  * @throws Error when a text can't be read: a case's YAML, or a log whose records aren't in order.
  */
-export function compare(path: string, old: string, current: string, connections: readonly Case[] = []): Comparison {
+export function compare(
+  path: string,
+  old: string,
+  current: string,
+  connections: readonly Case[] = [],
+  oldSchema: number = CONFIG_SCHEMA - 1,
+): Comparison {
   const normal = (text: string, side: Side) => {
     return flat("", path.endsWith(".jsonl") ? normalLog(text, side, "") : normalCase(text, side));
   };
-  const before: Side = { isNew: false, connections, problems: [], unclear: [], digests: [] };
+  // What the old text's own checks find isn't a change: only the new text's count.
+  const before: Side = { isNew: oldSchema >= CONFIG_SCHEMA, connections, problems: [], unclear: [], digests: [] };
   const after: Side = { isNew: true, connections, problems: [], unclear: [], digests: [] };
   const found = firstDifference(normal(old, before), normal(current, after));
   // With nothing else different, the two texts hold the same requests.
@@ -450,6 +500,9 @@ export function compare(path: string, old: string, current: string, connections:
 
 /** The folder the command compares, from the repository's root. */
 const CASES = "tests/conformance/cases/";
+
+/** The file that says which log schema a commit writes. */
+const SCHEMA_FILE = "src/runtime/log.ts";
 
 /** What a file is that isn't a changed one, by git's letter for it. */
 const OTHER: Readonly<Record<string, string>> = { A: "is new", D: "is gone", T: "is now a link, or no longer one" };
@@ -461,7 +514,7 @@ const OTHER: Readonly<Record<string, string>> = { A: "is new", D: "is gone", T: 
  *
  * @param args The commit, then the files under `cases/` the caller read.
  * @param options.cwd A folder in the repository (default the process's).
- * @returns The exit code: 0 when every changed file is the same but for the change, or was read; 1 when one
+ * @returns The exit code: 0 when every changed file is the same but for the changes, or was read; 1 when one
  *   is neither, when nothing changed, or when the caller names a file that is the same or didn't change;
  *   2 for wrong usage.
  */
@@ -482,6 +535,7 @@ export function main(
   const fields = listed("diff", "--name-status", "--no-renames", commit);
   for (let i = 0; i < fields.length; i += 2) changed.set(fields[i + 1]!, fields[i]!);
 
+  const oldSchema = Number(/SCHEMA_VERSION = (\d+)/.exec(git(root, "show", `${commit}:${SCHEMA_FILE}`))![1]);
   const unread = new Set(read);
   const count = { same: 0, read: 0, left: 0 };
   for (const [path, status] of [...changed].sort(([a], [b]) => (a < b ? -1 : 1))) {
@@ -490,7 +544,7 @@ export function main(
     if (status !== "M") found = { differs: null, unclear: OTHER[status] ?? `has git's status ${status}` };
     else {
       try {
-        found = compare(name, git(root, "show", `${commit}:${path}`), readFileSync(join(root, path), "utf8"));
+        found = compare(name, git(root, "show", `${commit}:${path}`), readFileSync(join(root, path), "utf8"), [], oldSchema);
       } catch (error) {
         found = { differs: `can't be compared: ${(error as Error).message}`, unclear: null };
       }

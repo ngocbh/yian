@@ -345,9 +345,9 @@ test("a tool-calling agent streams each exchange between its observers", async (
   const { outcome, chunks, observed } = await evaluate(chat, { tools: lookupTools() });
 
   expect((outcome as Output).value).toBe("acme is fine");
-  // The reply is step 1, its tool result step 2, so the second reply is step 3.
+  // The reply is step 1, its tool's start and result steps 2 and 3, so the second reply is step 4.
   const [first, second] = [(observed[0] as ModelCallStarted).n, (observed[4] as ModelCallStarted).n];
-  expect([first, second]).toEqual([1, 3]);
+  expect([first, second]).toEqual([1, 4]);
   const call = { nodeId: "writer", n: first, callIndex: 0, toolCallId: "call-1", name: "lookup" };
   expect(observed[2]).toEqual(new ToolCallStarted({ ...call, arguments: { topic: "acme" } }));
   expect(chunks.map((item) => [item.n, item.index, item.chunk, item.final])).toEqual([
@@ -469,18 +469,19 @@ test("chunks carry their model_call step's n and a dense index from 0", async ()
   expect(loggedSteps(log)).toEqual([
     [1, "llm_config"],
     [2, "model_call"],
-    [3, "tool_result"],
-    [4, "model_call"],
+    [3, "calls_started"],
+    [4, "tool_result"],
+    [5, "model_call"],
   ]);
   expect(chunks.map((item) => [item.n, item.index, item.chunk, item.final])).toEqual([
     [2, 0, "let", false],
     [2, 1, " me", false],
     [2, 2, " check", false],
     [2, 3, "", true],
-    [4, 0, "acme", false],
-    [4, 1, " is", false],
-    [4, 2, " fine", false],
-    [4, 3, "", true],
+    [5, 0, "acme", false],
+    [5, 1, " is", false],
+    [5, 2, " fine", false],
+    [5, 3, "", true],
   ]);
   // The call events name the same step, and a tool call names its reply's step.
   const named = events.flatMap((event) =>
@@ -492,8 +493,8 @@ test("chunks carry their model_call step's n and a dense index from 0", async ()
     ["ModelCallStarted", "agent", 2],
     ["ModelCallFinished", "agent", 2],
     ["ToolCallStarted", "agent", 2],
-    ["ModelCallStarted", "agent", 4],
-    ["ModelCallFinished", "agent", 4],
+    ["ModelCallStarted", "agent", 5],
+    ["ModelCallFinished", "agent", 5],
   ]);
 });
 

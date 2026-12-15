@@ -1,6 +1,7 @@
 /**
  * `llm_config_steps.ts` on hand-made pairs: a file and the one it becomes once every agent start
- * records its `llm_config` step compare as the same, and each planted change is named.
+ * records its `llm_config` step, and a `calls_started` step comes before tool calls start, compare as
+ * the same, and each planted change is named.
  */
 
 import { execFileSync } from "node:child_process";
@@ -236,7 +237,7 @@ describe("a golden log", () => {
     ["a step's number", (lines) => (lines[5]![1]["n"] = 2), '[4]["payload"]["n"]'],
     ["a success's commit", (lines) => (lines[14]![1]["commit"] = 10), '["commit"]'],
     ["a success's messages", (lines) => (lines[14]![1]["messages"] = 12), '["messages"] = 10'],
-    ["the steps of a messages commit", (lines) => (lines[13]![1]["steps"] = [3, 5, 7, 11]), '["steps"][0] = "3, an llm_config step"'],
+    ["the steps of a messages commit", (lines) => (lines[13]![1]["steps"] = [3, 5, 7, 11]), '["steps"][0] = "3, an inserted step"'],
     ["a take's events", (lines) => (lines[25]![1]["events"] = [23]), '["events"][0] = 21'],
     ["a derived commit's source", (lines) => (lines[26]![1]["from"] = { chat: 11 }), '["from"]["chat"] = 9'],
     ["a steer's sends", (lines) => (stepOf(lines[7]!)["from"] = [5]), '["from"][0] = 4'],
@@ -245,7 +246,7 @@ describe("a golden log", () => {
     ["the send a note goes again for", (lines) => (lines[24]![1]["background"] = { again: 5, handle: "r1/chat/2/0" }), '["again"] = 4'],
     ["the reply of a pending call", (lines) => (stepOf(lines[18]!)["reply"] = 3), '["reply"] = 3'],
     ["a handle", (lines) => ((stepOf(lines[5]!)["background"] as Json)["handle"] = "r1/chat/3/0"), '["handle"] = "r1/chat/2/0"'],
-    ["a handle with its old number", (lines) => (stepOf(lines[5]!)["output"] = moved("r1/chat/1/0")), "an llm_config step"],
+    ["a handle with its old number", (lines) => (stepOf(lines[5]!)["output"] = moved("r1/chat/1/0")), "an inserted step"],
     ["another call's handle", (lines) => (stepOf(lines[5]!)["output"] = moved("r1/chat/2/1")), "r1/chat/1/1"],
   ])("with %s isn't", (_, change, at) => {
     expect(planted(change)).toContain(at);
@@ -385,7 +386,7 @@ describe("a golden log", () => {
       const pending = (n: number, of: number) => step("chat", n, { kind: "pending", reply: of });
       const old = [run(), started, asks(1, false), pending(2, 1)];
       expect(verdict(old, [run(), started, bind(1), asks(2), pending(3, 2)])).toBe("same");
-      expect(verdict(old, [run(), started, bind(1), asks(2), pending(3, 1)])).toContain('["reply"] = "1, an llm_config step"');
+      expect(verdict(old, [run(), started, bind(1), asks(2), pending(3, 1)])).toContain('["reply"] = "1, an inserted step"');
     });
   });
 
@@ -553,7 +554,7 @@ describe("a case", () => {
     ],
     ["an event's model", "[ModelCallStarted, {model: gpt-5.5", "[ModelCallStarted, {model: gpt-5", '["model"] = "gpt-5"'],
     ["an event's connection", "[ModelCallStarted, {model: gpt-5.5,", "[ModelCallStarted, {model: gpt-5.5, connection: {name: work, id: c_1},", '["connection"]["id"] = "c_1"'],
-    ["an event's number", "[ModelCallStarted, {model: gpt-5.5, n: 5", "[ModelCallStarted, {model: gpt-5.5, n: 4", '["n"] = "4, an llm_config step"'],
+    ["an event's number", "[ModelCallStarted, {model: gpt-5.5, n: 5", "[ModelCallStarted, {model: gpt-5.5, n: 4", '["n"] = "4, an inserted step"'],
     ["an int made a float", "final: false, index: 0,", "final: false, index: 0.0,", '["stream"][0]["index"] = 0.0'],
     ["an event's seq", "seq: 9", "seq: 10", '["seq"] = 8'],
     ["a chunk", "{chunk: ok", "{chunk: no", '["chunk"] = "no"'],
@@ -618,6 +619,57 @@ describe("a case", () => {
   });
 });
 
+/** What a run of `chat` records, whose reply calls three tools, one of which pends, with the calls' starts or without. */
+function callsLog(starts: boolean, configs = true): Line[] {
+  const calls = { parts: ["c1", "c2", "c3"].map((id) => ({ arguments: {}, id, name: "look", type: "tool_call" })), role: "assistant" };
+  const config: Json = configs ? { kind: "llm_config", effective_llm_config: { ...CHAT, _connection: null }, layered_llm_config: null } : {};
+  const on = configs ? { connection: null } : {};
+  const result = (id: string, startedAt: string | null) => ({ kind: "tool_result", call_id: id, output: id, started_at: startedAt });
+  let n = 0;
+  const own = (fields: Json, there = true) => (there ? [step("chat", ++n, fields)] : []);
+  const at = (name: number) => lines.findIndex(([kind, { step: each }]) => kind === "node_step" && (each as Json)["call_id"] === `c${name}`);
+  const lines: Line[] = [
+    ["run_started", { effective_llm_by_static_path: { chat: CHAT }, num_workers: 0 }],
+    ["node_started", { node_id: "chat" }],
+    ...own(config, configs),
+    ...own(reply("", { output: calls, ...on })),
+  ];
+  const asked = n;
+  lines.push(
+    ...own({ kind: "calls_started", calls: [0, 1], reply: asked }, starts),
+    ...own(result("c1", "<masked>")),
+    ...own({ kind: "pending", call_id: `r1/chat/${asked}/1`, index: 1, reply: asked }),
+    ...own({ kind: "calls_started", calls: [2], reply: asked }, starts),
+  );
+  lines.push(...own(result("c3", "<masked>")), ["node_waiting", { call_ids: [`r1/chat/${asked}/1`], node_id: "chat" }], ...own(result("c2", null)));
+  lines.push(["node_woken", { node_id: "chat" }], ...own(config, configs), ...own(reply("done", on)));
+  const steps = [...[1, 3, 2].map(at), lines.length - 1];
+  return [...lines, ["pool_commit", { key: "chat.new_messages", node_id: "chat", steps }]];
+}
+
+describe("a log whose calls' starts are recorded", () => {
+  const now = log(callsLog(true), SCHEMA_VERSION);
+  const before = log(callsLog(false), SCHEMA_VERSION);
+
+  test("is the same as one at a commit that records configs, and as one at a commit that records neither", () => {
+    expect(compare(LOG, before, now, [], SCHEMA_VERSION)).toEqual({ differs: null, unclear: null });
+    expect(compare(LOG, log(callsLog(false, false), 45), now)).toEqual({ differs: null, unclear: null });
+    // The commit's schema says which it is.
+    expect(difference(LOG, before, now)).not.toBeNull();
+  });
+
+  test("with any one thing in its records changed isn't", () => {
+    const left = [];
+    const all = [...changes(callsLog(true))];
+    expect(all.length).toBeGreaterThan(200);
+    for (const [what, lines] of all) {
+      const text = log((lines as Line[]).filter((line) => Array.isArray(line) && line.length === 2), SCHEMA_VERSION);
+      if (text !== now && same(LOG, before, text, [], SCHEMA_VERSION)) left.push(what);
+    }
+    expect(left).toEqual([]);
+  });
+});
+
 describe("the command", () => {
   let root: string;
   let base: string;
@@ -630,6 +682,11 @@ describe("the command", () => {
     mkdirSync(dirname(at(path)), { recursive: true });
     writeFileSync(at(path), text);
   };
+  /** Say in the repository that its logs have the schema `version`. */
+  const schema = (version: number) => {
+    mkdirSync(join(root, "src", "runtime"), { recursive: true });
+    writeFileSync(join(root, "src", "runtime", "log.ts"), `export const SCHEMA_VERSION = ${version};\n`);
+  };
   /** The exit code and the lines of the command with `read` files named, run in `cwd`. */
   const run = (read: readonly string[] = [], cwd = root): [code: number, ...lines: string[]] => {
     const lines: string[] = [];
@@ -640,6 +697,7 @@ describe("the command", () => {
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "yian-llm-config-steps-"));
     git("init", "-q");
+    schema(45);
     for (const path of [CASE, "resume/b_case.yaml", "resume/kept.yaml"]) write(path, oldCase);
     write(LOG, oldLog);
     git("add", ".");
@@ -696,6 +754,17 @@ describe("the command", () => {
     write(CASE, oldCase);
     expect(run()).toEqual([1, "0 changed: 0 same, 0 read, 0 left to read"]);
     expect(run([CASE])).toEqual([1, `${CASE} was read, but it didn't change`, "0 changed: 0 same, 0 read, 0 left to read"]);
+  });
+
+  test("reads from the commit whether its runs recorded their configs", () => {
+    schema(SCHEMA_VERSION);
+    write(CASE, oldCase);
+    write(LOG, log(callsLog(false), SCHEMA_VERSION));
+    git("add", ".");
+    git("commit", "-qm", "newer");
+    base = git("rev-parse", "HEAD").trim();
+    write(LOG, log(callsLog(true), SCHEMA_VERSION));
+    expect(run()).toEqual([0, `same ${LOG}`, "1 changed: 1 same, 0 read, 0 left to read"]);
   });
 
   test("needs a commit", () => {

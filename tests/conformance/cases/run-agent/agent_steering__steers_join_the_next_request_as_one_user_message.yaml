@@ -176,6 +176,13 @@ expect:
         request_sha256: b7d9caa4b04860d9400ab6dbcf24314a6f33bc70850cb5d4333791714d0c2ca6
         response_id: null
         usage: null
+  - - node_step
+    - chat
+    - n: 3
+      step:
+        calls: [0]
+        kind: calls_started
+        reply: 2
   - - pool_commit
     - __start__
     - {key: __start__.notes, value: only the 2024 rows}
@@ -184,18 +191,18 @@ expect:
     - {key: __start__.notes, value: and cite them}
   - - node_step
     - chat
-    - n: 3
+    - n: 4
       step: {call_id: call-1, is_error: false, kind: tool_result, output: found a}
   - - node_step
     - chat
-    - n: 4
+    - n: 5
       step:
         kind: steer
-        from: [11, 12]
+        from: [12, 13]
         inbox: notes
   - - node_step
     - chat
-    - n: 5
+    - n: 6
       step:
         finish: null
         kind: model_call
@@ -215,17 +222,17 @@ expect:
     - value: done
   - - pool_commit
     - chat
-    - {key: chat.new_messages, steps: [10, 13, 14, 15]}
+    - {key: chat.new_messages, steps: [10, 14, 15, 16]}
   - - node_succeeded
     - chat
-    - {commit: 16, messages: 17}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - value: done
   - - node_succeeded
     - __end__
-    - {commit: 20}
+    - {commit: 21}
   events:
   - [RunStarted]
   - - NodeStarted
@@ -257,10 +264,10 @@ expect:
       tool_call_id: call-1
       n: 2
   - - InboxSent
-    - {inbox: notes, seq: 11}
-  - - InboxSent
     - inbox: notes
       seq: 12
+  - - InboxSent
+    - {inbox: notes, seq: 13}
   - - ToolCallFinished
     - node_id: chat
       n: 2
@@ -273,9 +280,9 @@ expect:
       node_id: chat
       provider: openai
       purpose: chat
-      n: 5
+      n: 6
   - - ModelCallFinished
-    - {node_id: chat, n: 5, purpose: chat, provider: openai, model: gpt-5.5}
+    - {node_id: chat, n: 6, purpose: chat, provider: openai, model: gpt-5.5}
   - - NodeSucceeded
     - node_id: chat
       output: done
@@ -299,13 +306,13 @@ expect:
     final: false
     key: text
     node_id: chat
-    n: 5
+    n: 6
     index: 0
   - chunk: ''
     final: true
     key: text
     node_id: chat
-    n: 5
+    n: 6
     index: 1
   tool_calls:
     lookup:

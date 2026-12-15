@@ -129,9 +129,9 @@ test("tool calling agent in loop replays its recorded steps after process loss",
     [toolCall("ping", {}, "turn-1"), textReply("turn1"), toolCall("ping", {}, "turn-2-before-crash"), textReply("lost")],
     CONFIG,
   );
-  // Record 37 is the second turn's `loop#1/reply` output (its commit), after its four steps; the
+  // Record 39 is the second turn's `loop#1/reply` output (its commit), after its five steps; the
   // first turn's reply wrote its output, its messages and its success.
-  await crashAfter(37, async () =>
+  await crashAfter(39, async () =>
     runFlow(await loadConformanceFlow(FLOW), { seed: "s" }, {
       log: path,
       runId: "agent-loop-recovery",
@@ -146,9 +146,10 @@ test("tool calling agent in loop replays its recorded steps after process loss",
   const last = prefix.findLast((record) => record instanceof NodeStartedRecord);
   const retryId = (last as NodeStartedRecord).nodeId;
   expect(retryId).toBe("loop#1/reply");
-  // The lost start's model call, tool result and final model call were written before the crash.
-  expect(prefix.slice(-3).map((record) => [(record as NodeStepRecord).nodeId, (record as NodeStepRecord).step["kind"]])).toEqual([
+  // The lost start's model call, its tool call's start and result, and final model call were written before the crash.
+  expect(prefix.slice(-4).map((record) => [(record as NodeStepRecord).nodeId, (record as NodeStepRecord).step["kind"]])).toEqual([
     [retryId, "model_call"],
+    [retryId, "calls_started"],
     [retryId, "tool_result"],
     [retryId, "model_call"],
   ]);

@@ -90,14 +90,15 @@ expect:
     - [node_started, assistant]
     - [node_step, assistant, {n: 1, step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}}]
     - [node_step, assistant, {n: 2, step: {kind: model_call, output: {format: yian.message.v1, parts: [{arguments: {options: [2 at 7 pm, 4 at 8 pm], question: 'How many people, and at what time?'}, id: c1, name: ask_user, type: tool_call}], role: assistant}, connection: null, finish: null, model: gpt-5.5, purpose: chat, request_sha256: 2132981ff7a9e3dae86df5b9200312d3e46c0fa9f4dcccf90706e40cf8def8ea, response_id: null, usage: null}}]
-    - [node_step, assistant, {n: 3, step: {kind: tool_result, output: 2 people at 7 pm, call_id: c1, is_error: false}}]
-    - [node_step, assistant, {n: 4, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Book a table for 2 at 7 pm through the restaurant's site., type: text}], role: assistant}, purpose: chat, request_sha256: 4e8e3df26b3ff73e846bde3a462fc44ea79462b3bc8804bc1307eff872b7ebff, response_id: null, usage: null}}]
+    - [node_step, assistant, {n: 3, step: {kind: calls_started, calls: [0], reply: 2}}]
+    - [node_step, assistant, {n: 4, step: {kind: tool_result, output: 2 people at 7 pm, call_id: c1, is_error: false}}]
+    - [node_step, assistant, {n: 5, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: Book a table for 2 at 7 pm through the restaurant's site., type: text}], role: assistant}, purpose: chat, request_sha256: 4e8e3df26b3ff73e846bde3a462fc44ea79462b3bc8804bc1307eff872b7ebff, response_id: null, usage: null}}]
     - [pool_commit, assistant, {value: Book a table for 2 at 7 pm through the restaurant's site.}]
-    - [pool_commit, assistant, {key: assistant.new_messages, steps: [10, 11, 12]}]
-    - [node_succeeded, assistant, {commit: 13, messages: 14}]
+    - [pool_commit, assistant, {key: assistant.new_messages, steps: [10, 12, 13]}]
+    - [node_succeeded, assistant, {commit: 14, messages: 15}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: Book a table for 2 at 7 pm through the restaurant's site.}]
-    - [node_succeeded, __end__, {commit: 17}]
+    - [node_succeeded, __end__, {commit: 18}]
   # A model-requested call sets only `question` and `options` (the Inboxes and waiting page); the
   # other request fields are null and left out.
   tool_calls:

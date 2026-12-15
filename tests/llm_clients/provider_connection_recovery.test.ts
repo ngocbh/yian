@@ -300,7 +300,7 @@ output: \${agent.output}
     const onEvent = (event: RunEvent) => void events.push(event);
     expect(await rejected(runFlow(flow, {}, { log: path, tools, models, env, onEvent }))).toBeInstanceOf(fault);
     expect(models.requests).toHaveLength(1);
-    expect(stepsOf(path)).toEqual(["llm_config", "model_call", "tool_result"]);
+    expect(stepsOf(path)).toEqual(["llm_config", "model_call", "calls_started", "tool_result"]);
     expect(events.filter((event) => event instanceof ModelCallFinished && event.error !== null)).toEqual([]);
 
     expect(await rejected(advance({ log: path, tools, models, env }))).toBeInstanceOf(fault);
@@ -310,7 +310,7 @@ output: \${agent.output}
     // What was recorded is replayed: neither the first request nor the tool runs again.
     expect([models.requests.length, calls.count]).toEqual([2, 1]);
     // The start that found it gone recorded nothing.
-    expect(stepsOf(path)).toEqual(["llm_config", "model_call", "tool_result", "llm_config", "model_call"]);
+    expect(stepsOf(path)).toEqual(["llm_config", "model_call", "calls_started", "tool_result", "llm_config", "model_call"]);
   });
 
   test.each(["rotated", "removed"])("but an API key %s while a tool runs stops nothing: the start keeps the key it read", async (how) => {

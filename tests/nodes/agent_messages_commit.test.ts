@@ -286,7 +286,7 @@ test("the state keeps each unsettled node's step seqs beside its steps", async (
   const { log, flow } = await run(toolTurn());
   const { seq } = messagesCommits(log)[0]!;
   const state = replayed(flow, log, seq);
-  const seqs = ["llm_config", "model_call", "tool_result"].flatMap((kind) => stepSeqs(log, kind)).sort((a, b) => a - b);
+  const seqs = ["llm_config", "model_call", "calls_started", "tool_result"].flatMap((kind) => stepSeqs(log, kind)).sort((a, b) => a - b);
   expect(state.nodeStepSeqs.get("writer")).toEqual(seqs);
   expect(state.nodeSteps.get("writer")).toHaveLength(seqs.length);
   // The success forgets both.

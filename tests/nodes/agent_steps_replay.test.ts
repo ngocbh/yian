@@ -226,17 +226,19 @@ function sentResults(model: ScriptedModel, index: number): ToolResultPart[] {
 }
 
 /**
- * The log at `path` as comparable entries: run_resumed records and the later starts of `writer`, with
- * their config steps, left out, its steps numbered without those, record and step times masked, a success's commit and messages commit given as their
+ * The log at `path` as comparable entries: run_resumed records, the later starts of `writer`, with
+ * their config steps, and the `calls_started` steps, of which a resume writes one for each call it
+ * sends again, left out, its steps numbered without those, record and step times masked, a success's commit and messages commit given as their
  * entries, a messages commit's steps as the steps they name, and a capture source's
  * `execution_seq` as the kind and node of the record it names.
  */
 function comparable(path: string): unknown[] {
   const seen = new Set<string>();
-  // The numbers of the config steps left out.
+  // The numbers of the steps left out.
   const again: number[] = [];
   const kept = records(path).filter(({ kind, record }) => {
     if (kind === "run_resumed") return false;
+    if (record instanceof NodeStepRecord && record.step["kind"] === "calls_started") return again.push(record.n), false;
     const config = record instanceof NodeStepRecord && record.step["kind"] === "llm_config";
     if ((kind !== "node_started" && !config) || (record as { nodeId?: string }).nodeId !== "writer") return true;
     const first = !seen.has(kind);
@@ -353,20 +355,26 @@ test("the replay cursor takes the recorded replies in order and finds each resul
   expect(steps.replaying()).toBe(false);
   expect(steps.takeRecorded("chat", D1)).toBeNull();
   expect(steps.priorAttempts("chat", D1)).toBeNull();
-  expect(steps.recordedResult(2, "c1")).toEqual({ output: "one", isError: false, closed: null, n: 3, moved: false });
-  expect(steps.recordedResult(6, "c2")).toEqual({ output: "two", isError: false, closed: null, n: 7, moved: false });
+  expect(steps.recordedResult(2, "c1")).toEqual({ output: "one", isError: false, closed: null });
+  expect(steps.recordedResult(6, "c2")).toEqual({ output: "two", isError: false, closed: null });
   // A result belongs to the reply before it.
   expect(steps.recordedResult(6, "c1")).toBeNull();
   expect(steps.recordedResult(2, "c3")).toBeNull();
 });
 
-test("the replay cursor finds the step an earlier start pended a call in", () => {
+test("the replay cursor counts the calls_started steps of earlier starts that name a call", () => {
   const steps = replaying([
     callStep(D1, "first"),
-    { kind: "pending", call_id: "r/writer/1/0", tool: "hold", tool_call_id: "c1", reply: 1n, index: 0n },
+    { kind: "calls_started", reply: 1n, calls: [0n, 2n] },
+    { kind: "calls_started", reply: 1n, calls: [2n] },
+    callStep(D2, "second"),
+    { kind: "calls_started", reply: 4n, calls: [0n] },
   ]);
-  expect(steps.recordedPending("r/writer/1/0")).toBe(2);
-  expect(steps.recordedPending("r/writer/1/1")).toBeNull();
+  const counts = () => [1, 4].map((n) => [0, 1, 2].map((index) => steps.recordedStarts(n, index)));
+  expect(counts()).toEqual([[1, 0, 2], [1, 0, 0]]);
+  // This start's own isn't an earlier one.
+  steps.callsStarted(4, [0, 1]);
+  expect(counts()).toEqual([[1, 0, 2], [1, 0, 0]]);
 });
 
 test("a recorded reply's usage reads back its cache writes; a step written without them reads null", () => {
@@ -530,8 +538,9 @@ test("a crash mid-call makes the call again under the same n", async () => {
   expect(model.requests.length).toBe(1);
   expect(steps(log).map((step) => [step["n"], step["kind"]])).toEqual([
     [2, "model_call"],
-    [3, "tool_result"],
-    [5, "model_call"],
+    [3, "calls_started"],
+    [4, "tool_result"],
+    [6, "model_call"],
   ]);
   expect(comparable(log)).toEqual(comparable(uncut.log));
 });
@@ -555,34 +564,40 @@ test("a call of a reply made after a resume sees attempt 1", async () => {
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
   expect(seen).toEqual([
     ["r/writer/2/0", 1],
-    ["r/writer/5/0", 1],
+    ["r/writer/6/0", 1],
   ]);
 });
 
-test("a crash while tools run closes each call with no result lazily, without running it", async () => {
-  const replies = () => [calls(["call-a", "save", "a"], ["call-b", "save", "b"]), textReply("done")];
-  const uncut = await run(new ScriptedModel(replies(), CONFIG), { tools: { save: topicTool("save") } });
+test("a crash while tools run closes each call that started lazily, without running it, and runs the one that hadn't", async () => {
+  const replies = () => [calls(["call-a", "save", "a"], ["call-b", "save", "b"], ["call-c", "note", "c"]), textReply("done")];
+  const flow = flowText(["save", "note"]);
+  const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools: { save: topicTool("save", { safe: true }), note: topicTool("note") } });
   const ran: string[] = [];
-  const tools = { save: topicTool("save", { log: ran }) };
-  // Cut before the first tool_result: `save a` ran, its result was never written.
-  const log = await cutRun(seqOf(uncut.log, "tool_result"), new ScriptedModel(replies(), CONFIG), { tools });
+  const tools = { save: topicTool("save", { safe: true, log: ran }), note: topicTool("note", { log: ran }) };
+  // Cut before the first tool_result: both saves ran together, their results were never written.
+  const log = await cutRun(seqOf(uncut.log, "tool_result"), new ScriptedModel(replies(), CONFIG), { flow, tools });
+  expect(ran).toEqual(["save a", "save b"]);
   const before = records(log).length;
   const model = new ScriptedModel([textReply("done")], CONFIG);
   const resumed = await resume(log, model, { tools });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
-  expect(ran).toEqual(["save a"]);
+  expect(ran).toEqual(["save a", "save b", "note c"]);
   const closer = { kind: "tool_result", started_at: null, output: TOOL_OUTCOME_UNKNOWN, is_error: true, closed: "crashed" };
-  expect(steps(log).slice(1, 3)).toEqual([
-    { n: 4, call_id: "call-a", ...closer },
-    { n: 5, call_id: "call-b", ...closer },
+  expect(steps(log).slice(1, 5)).toEqual([
+    { n: 3, kind: "calls_started", reply: 2n, calls: [0n, 1n] },
+    { n: 5, call_id: "call-a", ...closer },
+    { n: 6, call_id: "call-b", ...closer },
+    { n: 7, kind: "calls_started", reply: 2n, calls: [2n] },
   ]);
   expect(kinds(log, before)).toEqual([
     "run_resumed",
     "node_started",
-    "llm_config 3",
-    "tool_result 4",
+    "llm_config 4",
     "tool_result 5",
-    "model_call 6",
+    "tool_result 6",
+    "calls_started 7",
+    "tool_result 8",
+    "model_call 9",
     "pool_commit",
     "pool_commit",
     "node_succeeded",
@@ -593,6 +608,7 @@ test("a crash while tools run closes each call with no result lazily, without ru
   expect(sentResults(model, 0).map((part) => [part.callId, part.content, part.isError])).toEqual([
     ["call-a", TOOL_OUTCOME_UNKNOWN, true],
     ["call-b", TOOL_OUTCOME_UNKNOWN, true],
+    ["call-c", "note:c", false],
   ]);
 });
 
@@ -770,7 +786,7 @@ test("a request that doesn't match the recorded digest is a host fault; the run 
   );
   expect(model.requests.length).toBe(0);
   // Only the resume's own start is written: no call, no failure.
-  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 4"]);
+  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 5"]);
   expect(inspectRun(log).status).toBe("crashed");
   writeFileSync(log, readFileSync(log, "utf8").replace(forged, digest));
   const resumed = await resume(log, model, { tools });
@@ -820,7 +836,7 @@ test("replay uses the recorded tool call ids, and a re-run call's idempotency ke
   const save = topicTool("save", { run: (topic, ctx) => (keys.push(ctx.callId), `saved:${topic}`) });
   const replies = () => [calls(["call-a", "save", "a"]), calls(["call-b", "save", "b"]), textReply("done")];
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { tools: { save } });
-  expect(keys).toEqual(["r/writer/2/0", "r/writer/4/0"]);
+  expect(keys).toEqual(["r/writer/2/0", "r/writer/5/0"]);
   keys.length = 0;
   // Cut before the second model_call: the second call is made again.
   const log = await cutRun(seqOf(uncut.log, "model_call", 1), new ScriptedModel(replies(), CONFIG), { tools: { save } });
@@ -830,7 +846,7 @@ test("replay uses the recorded tool call ids, and a re-run call's idempotency ke
   const model = new ScriptedModel([calls(["call-b", "save", "b"]), textReply("done")], CONFIG);
   const resumed = await resume(log, model, { tools: { save } });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
-  expect(keys).toEqual(["r/writer/5/0"]);
+  expect(keys).toEqual(["r/writer/6/0"]);
   const replayed = model.requests[0]!.messages.find((message) => message.role === "assistant")!;
   expect((replayed.parts[0] as ToolCallPart).id).toBe("call-a");
   expect(sentResults(model, 0).map((part) => part.callId)).toEqual(["call-a"]);
@@ -979,7 +995,7 @@ test("an interrupt delivered during replay is honored after it, with no live mod
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
   expect(resumed.output).toBeNull();
   expect(model.requests.length).toBe(0);
-  expect(steps(log).map((step) => step["kind"])).toEqual(["model_call", "tool_result", "interrupted"]);
+  expect(steps(log).map((step) => step["kind"])).toEqual(["model_call", "calls_started", "tool_result", "interrupted"]);
 });
 
 test("a recorded steer read before an interrupt honored on resume stays in new_messages", async () => {
@@ -1082,7 +1098,7 @@ test("calls a group committed before a host interrupt skipped the rest replay to
   const uncutLog = runLog();
   const uncut = await run(new ScriptedModel(replies(), CONFIG), options(uncutLog));
   expect(uncut.result.status, uncut.result.failure?.message).toBe("succeeded");
-  expect(steps(uncut.log).map((step) => step["closed"] ?? null)).toEqual([null, null, null, "skipped", null]);
+  expect(steps(uncut.log).map((step) => step["closed"] ?? step["kind"])).toEqual(["model_call", "calls_started", "tool_result", "tool_result", "skipped", "interrupted"]);
   // Cut after the honor step, before the node's commit.
   const log = runLog();
   await cutRun(seqOf(uncutLog, "interrupted") + 1, new ScriptedModel(replies(), CONFIG), options(log));
@@ -1261,9 +1277,10 @@ test("with save resumable, a run resumed at every cut point ends as the uncut ru
 
 // ---------- resumable calls sent again ----------
 
-/** The record count that cuts after the reply's `model_call` step and before its first `tool_result`. */
+/** The record count that cuts after the reply's first calls started, with none of their results, or, when it started none, after its `model_call` step. */
 function afterCall(uncut: string): number {
-  return seqOf(uncut, "model_call") + 1;
+  const started = steps(uncut).some((step) => step["kind"] === "calls_started");
+  return seqOf(uncut, started ? "calls_started" : "model_call") + 1;
 }
 
 test("a crash mid-call sends a resumable call again with the same call id, once, attempt 2", async () => {
@@ -1320,14 +1337,14 @@ test("a stop mid-call sends a resumable call again on the next advance, attempt 
   expect(toolResults(log)).toEqual([{ call_id: "c1", output: "saved a", is_error: false }]);
 });
 
-test("a mixed reply re-sends its resumable call and closes the other crashed, in call order", async () => {
+test("a resume closes the call that started crashed, then runs the reply's later one, in call order", async () => {
   const ran: string[] = [];
   const tools = { note: topicTool("note", { log: ran }), save: topicTool("save", { resumable: true, log: ran }) };
   const flow = flowText(["note", "save"]);
   const replies = () => [calls(["c1", "note", "a"], ["c2", "save", "b"]), textReply("done")];
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools });
   ran.length = 0;
-  // `note a` ran; the crash cut its result, and `save b` never started.
+  // `note a` ran; the crash cut its result, and `save b` never started, so it runs as live.
   const log = await cutRun(afterCall(uncut.log), new ScriptedModel(replies(), CONFIG), { flow, tools });
   expect(ran).toEqual(["note a"]);
   const model = new ScriptedModel([textReply("done")], CONFIG);
@@ -1390,7 +1407,7 @@ test("a pending interrupt is honored after the re-sent call, which still runs", 
   expect(resumed.output).toBeNull();
   expect(model.requests.length).toBe(0);
   expect(ran).toEqual(["save a", "save a"]);
-  expect(steps(log).map((step) => step["kind"])).toEqual(["model_call", "tool_result", "interrupted"]);
+  expect(steps(log).map((step) => step["kind"])).toEqual(["model_call", "calls_started", "calls_started", "tool_result", "interrupted"]);
   expect(toolResults(log)).toEqual([{ call_id: "c1", output: "save:a", is_error: false }]);
 });
 
@@ -1452,7 +1469,7 @@ test("with an interrupt pending, a resume sends again only the cut-off group, an
     { call_id: "c1", output: "save:a", is_error: false },
     { call_id: "c2", output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" },
   ]);
-  expect(steps(log).map((step) => step["kind"])).toEqual(["model_call", "tool_result", "tool_result", "interrupted"]);
+  expect(steps(log).map((step) => step["kind"])).toEqual(["model_call", "calls_started", "calls_started", "tool_result", "tool_result", "interrupted"]);
 });
 
 test("with an interrupt pending, the cut-off group's safe calls are all sent again before the skip", async () => {
@@ -1483,9 +1500,10 @@ test("with an interrupt pending, the cut-off group's safe calls are all sent aga
 /**
  * A run of the reply [c1 save (unsafe), c2 look (safe), c3 look (safe)], whose groups are [c1] and
  * [c2, c3], cut twice: the first start during c1, then a resume, which sends c1 again and records
- * it, during c2. `look` is resumable when `lookResumable`. Returns the log and what each start ran.
+ * it, right after c2 and c3 started, or, unless `started`, right before. `look` is resumable when
+ * `lookResumable`. Returns the log and what each start ran.
  */
-async function cutTwice(lookResumable: boolean, ran: string[]) {
+async function cutTwice(lookResumable: boolean, started: boolean, ran: string[]) {
   const flow = flowText(["save", "look"], { steerInbox: true, output: "Optional(str)" });
   const tools = {
     save: topicTool("save", { resumable: true, log: ran }),
@@ -1495,80 +1513,67 @@ async function cutTwice(lookResumable: boolean, ran: string[]) {
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools });
   ran.length = 0;
   const log = await cutRun(afterCall(uncut.log), new ScriptedModel(replies(), CONFIG), { flow, tools });
-  // The resume writes run_resumed, node_started, its config and c1's result, then is cut on c2's record.
+  // The resume writes run_resumed, node_started, its config, c1's start and c1's result, then c2 and c3's start.
   const before = records(log).length;
-  await crashAfter(before + 4, () => resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools }));
-  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 3", "tool_result 4"]);
+  await crashAfter(before + (started ? 6 : 5), () => resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools }));
+  const wrote = ["run_resumed", "node_started", "llm_config 4", "calls_started 5", "tool_result 6", "calls_started 7"];
+  expect(kinds(log, before)).toEqual(started ? wrote : wrote.slice(0, 5));
   return { log, tools };
 }
 
-test.each([true, false])(
-  "with an interrupt pending after two cuts, only the call the last start was sending may have started (look resumable %p)",
-  async (lookResumable) => {
+test.each([[true, true], [false, true], [true, false], [false, false]])(
+  "with an interrupt pending after two cuts, the calls the last start started may have run, and only they (look resumable %p, started %p)",
+  async (lookResumable, started) => {
     const ran: string[] = [];
-    const { log, tools } = await cutTwice(lookResumable, ran);
-    // The first start ran `save a`; the resume sent it again, then started `look b` alone.
-    expect(ran).toEqual(lookResumable ? ["save a", "save a", "look b"] : ["save a", "save a"]);
+    const { log, tools } = await cutTwice(lookResumable, started, ran);
+    // The first start ran `save a`; the resume sent it again, then ran the looks together.
+    expect(ran).toEqual(["save a", "save a", ...(started ? ["look b", "look c"] : [])]);
     ran.length = 0;
     const model = new ScriptedModel([], CONFIG);
     const resumed = await resume(log, model, { tools, models: interruptedAtResume(log, model) });
     expect(resumed.status, resumed.failure?.message).toBe("succeeded");
     expect(resumed.output).toBeNull();
     expect(model.requests.length).toBe(0);
-    // `look c` never started: no start sent it, so the interrupt skips it. A `look b` that isn't
-    // resumable never ran either, since a resume only closes such a call.
-    expect(ran).toEqual(lookResumable ? ["look b"] : []);
-    expect(toolResults(log)).toEqual([
-      { call_id: "c1", output: "save:a", is_error: false },
-      lookResumable
-        ? { call_id: "c2", output: "look:b", is_error: false }
-        : { call_id: "c2", output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" },
-      { call_id: "c3", output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" },
-    ]);
+    expect(ran).toEqual(started && lookResumable ? ["look b", "look c"] : []);
+    const look = (call_id: string, output: string) => {
+      if (!started) return { call_id, output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" };
+      return lookResumable ? { call_id, output, is_error: false } : { call_id, output: TOOL_OUTCOME_UNKNOWN, is_error: true, closed: "crashed" };
+    };
+    expect(toolResults(log)).toEqual([{ call_id: "c1", output: "save:a", is_error: false }, look("c2", "look:b"), look("c3", "look:c")]);
   },
 );
 
-test("an interrupt that arrives while a resume sends a call again still skips the calls no start sent", async () => {
-  const flow = flowText(["save", "look"], { steerInbox: true, output: "Optional(str)" });
+test("an interrupt that arrives while a resume sends a call again still skips the calls no start started", async () => {
+  const flow = flowText(["save"], { steerInbox: true, output: "Optional(str)" });
   const ran: string[] = [];
-  let armed = false;
-  let target = "";
-  const tools = {
-    save: topicTool("save", { resumable: true, log: ran }),
-    look: topicTool("look", {
-      safe: true,
-      resumable: true,
-      log: ran,
-      run: (topic) => {
-        // The interrupt lands while `look b` is sent again, after the replay placed `save a`.
-        if (armed && topic === "b") {
-          armed = false;
-          interruptAt(target);
-        }
-        return `look:${topic}`;
-      },
-    }),
-  };
-  const replies = () => [calls(["c1", "save", "a"], ["c2", "look", "b"], ["c3", "look", "c"]), textReply("done")];
-  const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools });
-  const log = await cutRun(afterCall(uncut.log), new ScriptedModel(replies(), CONFIG), { flow, tools });
-  target = log;
-  const before = records(log).length;
-  await crashAfter(before + 4, () => resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools }));
+  let target: string | null = null;
+  const save = topicTool("save", {
+    resumable: true,
+    log: ran,
+    run: (topic) => {
+      if (target !== null) interruptAt(target);
+      return `save:${topic}`;
+    },
+  });
+  const replies = () => [calls(["c1", "save", "a"], ["c2", "save", "b"], ["c3", "save", "c"]), textReply("done")];
+  const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools: { save } });
+  // Cut once c2 started: c1 has its result.
+  const log = await cutRun(seqOf(uncut.log, "calls_started", 1) + 1, new ScriptedModel(replies(), CONFIG), { flow, tools: { save } });
   ran.length = 0;
-  armed = true;
-  const resumed = await resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools });
+  // The interrupt lands while `save b` is sent again.
+  target = log;
+  const resumed = await resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools: { save } });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
   expect(resumed.output).toBeNull();
-  expect(ran).toEqual(["look b"]);
+  expect(ran).toEqual(["save b"]);
   expect(toolResults(log)).toEqual([
     { call_id: "c1", output: "save:a", is_error: false },
-    { call_id: "c2", output: "look:b", is_error: false },
+    { call_id: "c2", output: "save:b", is_error: false },
     { call_id: "c3", output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" },
   ]);
 });
 
-test("a call that pended in the reply's own start and was closed by a later one places the group as that start ran it", async () => {
+test("a call that pended and was closed by a later start leaves the calls after it, which started too, sent again under an interrupt", async () => {
   const flow = flowText(["hold", "look"], { steerInbox: true, output: "Optional(str)" });
   const ran: string[] = [];
   const tools = {
@@ -1579,8 +1584,8 @@ test("a call that pended in the reply's own start and was closed by a later one 
   const replies = () => [calls(["c1", "hold", "a"], ["c2", "look", "b"], ["c3", "look", "c"]), textReply("done")];
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools });
   ran.length = 0;
-  // Cut after c1's pending step: c2 and c3 ran together, and neither result was written.
-  const log = await cutRun(seqOf(uncut.log, "pending") + 1, new ScriptedModel(replies(), CONFIG), { flow, tools });
+  // Cut after the looks' start: c2 and c3 ran together, and neither result was written.
+  const log = await cutRun(seqOf(uncut.log, "calls_started", 1) + 1, new ScriptedModel(replies(), CONFIG), { flow, tools });
   expect(ran).toEqual(["hold a", "look b", "look c"]);
   // The resume closes c1 crashed, then is cut while it sends c2 again.
   const before = records(log).length;
@@ -1609,8 +1614,8 @@ test("a call a start skipped for a pending interrupt, cut before the skip was wr
   // The resume takes the interrupt, sends `save a` again and is cut writing c2's skip.
   const before = records(log).length;
   const first = new ScriptedModel([], CONFIG);
-  await crashAfter(before + 5, () => resume(log, first, { tools, models: interruptedAtResume(log, first) }));
-  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 3", "interrupted", "tool_result 4"]);
+  await crashAfter(before + 6, () => resume(log, first, { tools, models: interruptedAtResume(log, first) }));
+  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 4", "interrupted", "calls_started 5", "tool_result 6"]);
   ran.length = 0;
   const resumed = await resume(log, new ScriptedModel([], CONFIG), { tools });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
@@ -1631,8 +1636,8 @@ test("skips a cut left half written are finished by the next start", async () =>
   // The resume takes the interrupt, sends `save a` again, skips c2 and is cut skipping c3.
   const before = records(log).length;
   const first = new ScriptedModel([], CONFIG);
-  await crashAfter(before + 6, () => resume(log, first, { tools, models: interruptedAtResume(log, first) }));
-  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 3", "interrupted", "tool_result 4", "tool_result 5"]);
+  await crashAfter(before + 7, () => resume(log, first, { tools, models: interruptedAtResume(log, first) }));
+  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 4", "interrupted", "calls_started 5", "tool_result 6", "tool_result 7"]);
   const resumed = await resume(log, new ScriptedModel([], CONFIG), { tools });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
   expect(resumed.output).toBeNull();
@@ -1643,7 +1648,7 @@ test("skips a cut left half written are finished by the next start", async () =>
   ]);
 });
 
-test("a call a later start pended places the next call where it pended, not where it was closed", async () => {
+test("a call that started after a call that pended is sent again, whatever closed the one before it", async () => {
   const flow = flowText(["save", "hold"], { steerInbox: true, output: "Optional(str)" });
   const ran: string[] = [];
   const tools = {
@@ -1653,11 +1658,13 @@ test("a call a later start pended places the next call where it pended, not wher
   const replies = () => [calls(["c0", "save", "a"], ["c1", "hold", "b"], ["c2", "save", "c"]), textReply("done")];
   const uncut = await run(new ScriptedModel(replies(), CONFIG), { flow, tools });
   const log = await cutRun(afterCall(uncut.log), new ScriptedModel(replies(), CONFIG), { flow, tools });
-  // The resume writes c0's result and c1's pending step, runs `save c`, and is cut on its result.
+  // The resume writes c0's start and result, c1's start and pending step and c2's start, runs `save c`, and is cut on its result.
   const before = records(log).length;
   ran.length = 0;
-  await crashAfter(before + 5, () => resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools }));
-  expect(kinds(log, before)).toEqual(["run_resumed", "node_started", "llm_config 3", "tool_result 4", "pending 5"]);
+  await crashAfter(before + 8, () => resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools }));
+  expect(kinds(log, before)).toEqual([
+    "run_resumed", "node_started", "llm_config 4", "calls_started 5", "tool_result 6", "calls_started 7", "pending 8", "calls_started 9",
+  ]);
   expect(ran).toEqual(["save a", "hold b", "save c"]);
   ran.length = 0;
   // The next resume closes c1, after the interrupt; `save c` ran before it, so it is sent again.
@@ -1675,7 +1682,7 @@ test("a call a later start pended places the next call where it pended, not wher
 
 test("without an interrupt after two cuts, the resume sends the rest in order", async () => {
   const ran: string[] = [];
-  const { log, tools } = await cutTwice(true, ran);
+  const { log, tools } = await cutTwice(true, true, ran);
   ran.length = 0;
   const resumed = await resume(log, new ScriptedModel([textReply("done")], CONFIG), { tools });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
@@ -1718,7 +1725,7 @@ test("with an interrupt pending, a call past the cut-off group is skipped before
   expect(ran).toEqual(["a"]);
 });
 
-test("a skip passes over a call that has a recorded result, even when the call's group changed on resume", async () => {
+test("calls that started together are each sent again under an interrupt but the one with a result, even when their group changed on resume", async () => {
   const flow = flowText(["look"], { steerInbox: true, output: "Optional(str)" });
   const ran: string[] = [];
   // c3 finishes first, so its result is written while c1 and c2 still run.
@@ -1738,14 +1745,14 @@ test("a skip passes over a call that has a recorded result, even when the call's
   const log = await cutRun(seqOf(uncut.log, "tool_result") + 1, new ScriptedModel(replies(), CONFIG), { flow, tools: { look: look(true) } });
   ran.length = 0;
   const model = new ScriptedModel([], CONFIG);
-  // On resume `look` no longer runs beside others, so c1 is a group of its own and c2 is skipped.
+  // On resume `look` no longer runs beside others.
   const resumed = await resume(log, model, { tools: { look: look(false) }, models: interruptedAtResume(log, model) });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
-  expect(ran).toEqual(["look a"]);
+  expect(ran).toEqual(["look a", "look b"]);
   expect(toolResults(log)).toEqual([
     { call_id: "c3", output: "look:c", is_error: false },
     { call_id: "c1", output: "look:a", is_error: false },
-    { call_id: "c2", output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped" },
+    { call_id: "c2", output: "look:b", is_error: false },
   ]);
 });
 

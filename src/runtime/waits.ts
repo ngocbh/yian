@@ -194,11 +194,6 @@ export class WaitsState {
   readonly _honored = new Set<string>();
   /** @internal Each unsettled node an interrupt named: that interrupt's inbox, held through its honor. */
   readonly _interruptInboxes = new Map<string, string>();
-  /**
-   * @internal Each in-flight node a record the run applied for a Stop named, while it holds that
-   * interrupt: the Stop's seq (`StopState.seq`); or one a record listed as `unopened`: its seq.
-   */
-  readonly _appliedStops = new Map<string, number>();
 
   /** Return the plain JSON form, each map as its `[key, value]` entries in order (`fromJSON` reads it back). */
   toJSON(): WaitsJson {
@@ -216,7 +211,6 @@ export class WaitsState {
       replies: [...this._replies],
       honored: [...this._honored],
       interruptInboxes: [...this._interruptInboxes],
-      appliedStops: [...this._appliedStops],
     };
   }
 
@@ -231,7 +225,7 @@ export class WaitsState {
     const keys = Object.keys(json);
     if (keys.length !== WAITS_JSON_KEYS.length || !WAITS_JSON_KEYS.every((key) => json[key] !== undefined)) {
       throw new YianRangeError(
-        "waits JSON must hold exactly waiting, calls, inboxes, interrupts, stops, lastPickup, lastFrontier, inputsCommitted, lastWoken, pendingTakes, replies, honored, interruptInboxes and appliedStops",
+        "waits JSON must hold exactly waiting, calls, inboxes, interrupts, stops, lastPickup, lastFrontier, inputsCommitted, lastWoken, pendingTakes, replies, honored and interruptInboxes",
       );
     }
     const w = new WaitsState();
@@ -261,7 +255,6 @@ export class WaitsState {
       if (typeof inbox !== "string") throw new YianRangeError(`waits JSON interruptInboxes ${reprText(node)} must be an inbox name`);
       w._interruptInboxes.set(node, inbox);
     }
-    for (const [node, seq] of entries(json, "appliedStops")) w._appliedStops.set(node, int(seq, `appliedStops ${reprText(node)}`));
     return w;
   }
 }
@@ -281,7 +274,6 @@ const WAITS_JSON_KEYS = [
   "replies",
   "honored",
   "interruptInboxes",
-  "appliedStops",
 ] as const;
 
 /** Return whether `value` is a plain JSON object (not an array or null). */
@@ -439,7 +431,6 @@ export interface WaitsJson {
   readonly replies: readonly (readonly [string, number])[];
   readonly honored: readonly string[];
   readonly interruptInboxes: readonly (readonly [string, string])[];
-  readonly appliedStops: readonly (readonly [string, number])[];
 }
 
 /** The prefix of a send's pool key: the START's id and a dot, then the inbox's name. */
@@ -694,7 +685,6 @@ function applyStep(w: WaitsState, seq: number, record: NodeStepRecord): void {
     if (inbox !== undefined) for (const seq of seqList(step["from"]) ?? []) remove(inbox.unread, seq);
   } else if (step["kind"] === "interrupted") {
     w.interrupts.delete(record.nodeId);
-    w._appliedStops.delete(record.nodeId);
     w._honored.add(record.nodeId);
   }
 }
@@ -704,18 +694,12 @@ function applyStep(w: WaitsState, seq: number, record: NodeStepRecord): void {
  * `interrupted`, a waiting node's released calls too; the scope of each of its open flow calls
  * ends. A record naming no one remembers the Stop on its inbox. One naming an agent leaves none:
  * while a Stop stands it is the run's, applying it for the in-flight reader that opened the inbox,
- * which uses it up; the readers it names in flight remember the Stop's seq. A node it lists as
- * `unopened` remembers the record's own.
+ * which uses it up.
  */
 function applyInterrupted(w: WaitsState, seq: number, record: InterruptedRecord): void {
   const stop = w.stops.get(record.inbox);
   if (record.nodes.length === 0) w.stops.set(record.inbox, { seq: stop?.seq ?? seq, by: record.by });
-  else if (stop !== undefined) {
-    w.stops.delete(record.inbox);
-    for (const nodeId of record.nodes) if (!w.waiting.has(nodeId)) w._appliedStops.set(nodeId, stop.seq);
-  }
-  // A reader that hadn't opened the inbox takes the interrupt as it opens it, as one does a Stop.
-  for (const nodeId of record.unopened) w._appliedStops.set(nodeId, seq);
+  else w.stops.delete(record.inbox);
   for (const nodeId of record.nodes) {
     w.interrupts.set(nodeId, seq);
     w._interruptInboxes.set(nodeId, record.inbox);
@@ -947,7 +931,6 @@ function settle(w: WaitsState, nodeId: string, seq: number): void {
   w._replies.delete(nodeId);
   w._honored.delete(nodeId);
   w._interruptInboxes.delete(nodeId);
-  w._appliedStops.delete(nodeId);
 }
 
 /** Return `nodeId`'s registered calls, in registration order. */

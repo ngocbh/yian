@@ -17,7 +17,6 @@ import {
   BackgroundState,
   cancelledSince,
   openOnInbox,
-  openOnInboxAt,
   settleAtEnd,
 } from "../../src/runtime/background.ts";
 import { type BackgroundDeliver, BackgroundOwners } from "../../src/runtime/background_owner.ts";
@@ -782,20 +781,18 @@ test("an Inbox(Message) or Inbox(Any) holds a background call's notes; an Inbox(
   }
 });
 
-test("the calls open just before a seq: yielded before it, and settled after it or not at all", () => {
+test("the calls open on an inbox: those yielded to it and not settled", () => {
   const map = new BackgroundState();
-  const call = (handle: string, yieldSeq: number, settledAt: number | null, inbox = "m") => {
+  const call = (handle: string, settledAt: number | null, inbox = "m") => {
     const settled = settledAt === null ? { state: "open", outcome: null, delivered: null } : { state: "settled", outcome: "done", delivered: "note" };
-    const facts = { handle, inbox, tool: "build", label: handle, node: "chat", owner: "o1", startedAt: 0, yieldSeq, moved: "window" };
+    const facts = { handle, inbox, tool: "build", label: handle, node: "chat", owner: "o1", startedAt: 0, yieldSeq: 3, moved: "window" };
     map.calls.set(handle, { ...facts, ...settled, settledAt } as never);
   };
-  call("before, still open", 3, null);
-  call("before, settled after", 4, 12);
-  call("settled before", 5, 8);
-  call("after", 11, null);
-  call("another inbox", 3, null, "q");
-  expect(openOnInboxAt(map, "m", 10).map((each) => each.handle)).toEqual(["before, still open", "before, settled after"]);
-  expect(openOnInbox(map, "m").map((each) => each.handle)).toEqual(["before, still open", "after"]);
+  call("open", null);
+  call("settled", 12);
+  call("also open", null);
+  call("another inbox", null, "q");
+  expect(openOnInbox(map, "m").map((each) => each.handle)).toEqual(["open", "also open"]);
 });
 
 /** A claimer's `tool_result` for its call `c2`, showing `shows`. */

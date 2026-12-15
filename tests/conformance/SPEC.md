@@ -610,7 +610,7 @@ they are, except as the rules below say), and an empty payload is left out.
 | `run_waiting` | null | `node_ids` |
 | `inbox_closed` | null | `inbox`, `by` |
 | `inbox_withdrawn` | null | `inbox`, `events`, `by`, `chosen` |
-| `interrupted` | null | `inbox`, `nodes` (may be empty), `by`, `cancel_background`, `unopened` |
+| `interrupted` | null | `inbox`, `nodes` (may be empty), `by`, `cancel_background` |
 | `background_settled` | null | `handle`, `outcome`, `delivered`, `result` |
 | `background_cancelled` | null | `inbox` (left out for a stop's), `handles`, `by`, `why` |
 | `background_attached` | null | `handle`, `owner` (as a yield's), `attempt` |
@@ -763,22 +763,22 @@ inputs' commit) can't be resumed: the sweep expects `inspectRun`, with and witho
 it `unstarted`, and the resume to refuse it (`run log <path> ends inside its run start, before its
 inputs were recorded; delete it and start the run again`) and leave the log as it is. Each resume is held to
 the host scripts as the uncut run is: a model request that differs from its entry's `request`, a
-call past a script's end, or an entry left unused fails the sweep. An AGENT tool call whose reply
-is in the cut log, but not its result, and that the uncut run made (it reached a stub, or was sent
-to a tool module's thread) is closed `crashed`, not made again (`closed: crashed` above): the
-resume must close exactly those calls, by node and call id (a call the agent never makes, such as
-an ungranted tool's, has nothing to cut off). A resumable stub's or module tool's cut call (one
-`host.resumable_tools` names) is sent again instead, so it is never closed and gets none of the
-allowances below; an answer the stub gave after the cut goes back with its entry. So is a cut call of
-a background built-in (`background_list`, `background_wait`, `background_cancel`). For each closed
-call, the script it took from (`host.tools` or `host.human`) may keep one entry, since what the call took
-stays taken; its agent's `host.models` script may run out, since the agent reads the closer and
-may make a model call more; and the agent's later scripted requests are compared with that call's
-result read as the closer (`content` the closer text, `is_error: true`). An agent cut off after its
-start's `llm_config` step records another, so the resume numbers its later steps, and the call ids
-that hold them, one higher: the sweep gives the resume its scripts in its own ids, and compares it in
-the uncut run's. One cut off before that step called nothing, so a released call still runs once. A
-filled secret in the uncut run's log or in a resumed log fails the sweep too, as does a memory's folder.
+call past a script's end, or an entry left unused fails the sweep. An AGENT tool call that a
+`calls_started` step of the cut log names, with no result there, may have run, so it is closed
+`crashed`, not made again (`closed: crashed` above): the resume must close exactly those calls, by
+node and call id. A call that none names never started, and runs as in the uncut run. A resumable
+stub's or module tool's cut call (one `host.resumable_tools` names) is sent again instead, so it is
+never closed and gets none of the allowances below; an answer the stub gave after the cut goes back
+with its entry. So is a cut call of a background built-in (`background_list`, `background_wait`,
+`background_cancel`). For each closed call, what it took from its script (`host.tools` or
+`host.human`) stays taken, and an entry it never reached may be left; its agent's `host.models`
+script may run out, since the agent reads the closer and may make a model call more; and the agent's
+later scripted requests are compared with that call's result read as the closer (`content` the
+closer text, `is_error: true`). An agent cut off after its start's `llm_config` step records
+another, and a `calls_started` step for each call it sends again, so the resume numbers its later
+steps, and the call ids that hold them, higher: the sweep gives the resume its scripts in its own
+ids, and compares it in the uncut run's. A filled secret in the uncut run's log or in a resumed log
+fails the sweep too, as does a memory's folder.
 
 A cut detaches the cut run's background calls (`disposeBackground`), as a dead process would:
 they stop, and their handles stay open in the log. A hold the host took stays, as the host would
@@ -807,57 +807,30 @@ the resume the rest, in order, those of a wait the cut log already waits on (the
 `hold: true` chain) before it advances, and each later one as the run waits, as the uncut run did.
 An item that names a call the resume closed `crashed` (`complete`, `release`) is skipped. The uncut
 run must deliver every item, and the resume every item it doesn't skip, unless its course changed
-(below). `host.gate` entries taken after the cut go back with the other scripts', and a call sent
-again gets the entry it got before.
+(below). `host.gate` entries taken after the cut go back with the other scripts', and a call the
+hook is asked about again gets the entry it got before.
 
-A held call's tool hasn't run, so holds narrow the calls a cut cuts off, as the log shows them. A
-held call may have started only once the cut log holds a start or wake of its node after its
-release, and no interrupt after the hold. A call behind a hold of its reply (in a later group) may
-have started only once every such hold has its record (the host's answer, or the released call's
-result) and the cut log holds a start or wake after the last of their answers and releases. A call
-a `pending` step registered is cut off only when the cut leaves its node in flight and the step
-came after the node's last wake; else it waits for the host's answer. A call the hook was asked
-about counts as made, as does one that waited behind a hold (but `ask_user`, `load_skill`, and a
-call refused before its tool: its result has no `started_at` and no `closed`), and a memory or flow
-tool's call is sent again. A resumable call is sent again and checked again, unless the uncut run
-held it and the cut log lacks that hold: a call sent again can't be held, so the resume closes it
-`crashed`. For each call closed `crashed`, its tool's `host.gate` script may keep one entry too.
+A call a `pending` step registered is cut off only when the cut leaves its node in flight and the
+step came after the node's last wake; else it waits for the host's answer. A resumable call is sent
+again and checked again, as a memory tool's is.
 
 Four checks hold at every cut:
 - no non-resumable stub runs an AGENT call twice across the cut run and the resume;
-- a released call whose hold the cut log holds, but not its node's first start or wake after the
-  release, runs exactly once;
-- each resumable call the cut cut off, and the resume doesn't close `crashed`, is sent again: the
-  resume calls its stub or tool module with the call's id and an attempt above 1, or the hook
-  checks it so. A released memory or flow call reaches neither, so the resume's result for it must
-  not be a `skipped` closer;
+- a call that the cut log doesn't say started runs exactly once; or at most once when the run's
+  course changed (below), unless the cut log holds a hold of it;
+- each resumable call the cut cut off is sent again: the resume calls its stub or tool module with
+  the call's id and an attempt above 1, or the hook checks it so. A memory's call may reach neither,
+  so the resume's result for it must not be a closer;
 - a stub runs a held call only once the log holds a `released` step for it, which the uncut run
   must keep too.
 
-A resume reads `crashed`, or sends a resumable call again, though the call never ran, in these
-accepted windows (the design's Open list):
-
-- **A lost decision.** The hook's decisions are recorded only with the calls' first records, so a
-  cut between a reply and those records, a hold's step among them, loses them: the resume treats
-  each unrecorded call of the reply as one that may have run. When the lost record is a hold, the
-  resume may check calls the uncut run never checked (those behind it), so every `host.gate`
-  script may run out.
-- **A release's first evaluation.** Once the cut log holds a start or wake of the node after the
-  release, the resume can't tell whether it started the released call, so it closes it `crashed`
-  or sends a resumable one again, even when the cut came before the start. A stop there does the
-  same.
-- **A Stop applied at the agent's start (#1789).** An interrupt delivered while the run is down is
-  recorded after the agent's next `node_started`; a crash at that record, or before the released
-  call's skip, leaves the next start reading the call as maybe started, so a resumable one is sent
-  again after the Stop and any other reads `crashed`, not `skipped`. The sweep delivers items only
-  while the run waits, never while it is down, so no case it sweeps records such a Stop.
+A resume reads `crashed`, or sends a resumable call again, though the call never ran, only when the
+cut falls between its `calls_started` step and its start, which no log can tell from a call that
+ran.
 
 A sweep cuts each run once, so it can't reach a fault that only a second crash, inside the resume,
-shows. One such: when an evaluation runs a reply's released calls, some fresh (its first after
-their release) and some stale, it starts the fresh ones before it writes any record of that run,
-such as a stale call's `crashed` closer or a skip. An agent that wrote a record first would lose a
-fresh call to a crash at that record, since the next start would read the call as maybe started.
-`tests/nodes/agent_release.test.ts` cuts its runs twice and covers it.
+shows. `tests/nodes/agent_release.test.ts` and `tests/nodes/agent_calls_started.test.ts` cut their
+runs more than once.
 
 A closed call that the uncut run waited on after the cut changes the run's course: the cut log lacks
 the call's `pending` step (a host's `pending()` registration or a hold), or holds one still open at

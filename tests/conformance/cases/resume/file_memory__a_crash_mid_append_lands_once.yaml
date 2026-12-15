@@ -1,4 +1,4 @@
-# The crash cuts the agent after its reply's model_call (record 10), once its `lessons_append` call
+# The crash cuts the agent after its call's `calls_started` step (record 11), once the `lessons_append`
 # wrote to MEMORY.md but before its tool_result was recorded. Memory tools are resumable, so the
 # resumed agent sends the call again with the same id (r1/answer/2/0) instead of closing it
 # `crashed`; the memory knows that change id and returns its stored result, so the line lands once.
@@ -82,7 +82,7 @@ host:
                   - text
                 type: object
         reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: noted}]}
-  crash_after_record: 10
+  crash_after_record: 11
 expect:
   output: {status: succeeded, output: noted}
   memory:

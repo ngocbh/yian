@@ -553,7 +553,7 @@ describe("the steer inbox capability", () => {
         inbox,
         queuedBesidesActions: () => (calls.push("queuedBesidesActions"), false),
         read: () => (calls.push("read"), read()),
-        interrupt: new AbortController().signal, interruptedBy: () => null, interruptedSince: () => null, onSend: () => () => {},
+        interrupt: new AbortController().signal, interruptedBy: () => null, onSend: () => () => {},
       };
     };
     return { open, calls };
@@ -627,7 +627,6 @@ describe("the background capability", () => {
       owner: () => "o1",
       calls: () => [],
       result: () => null,
-      openAt: () => [],
       labels: { people: ["the user"], reserved: {} },
       holdsMessages: () => true,
       cancelledSince: () => false,

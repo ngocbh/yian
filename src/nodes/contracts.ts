@@ -1070,16 +1070,8 @@ export interface NodeStepsReaders {
    * `record`'s steps without it.
    */
   readonly nextStep?: (() => number) | null;
-  /** Counts the resumes that cut the node off since a step; `resumesSince` is 0 without it. */
-  readonly resumesSince?: ((n: number) => number) | null;
   /** Gives a step's seq; `seqOf` throws without it. */
   readonly seqOf?: ((n: number) => number) | null;
-  /** Counts the node's starts and wakes since a step; `evaluationsSince` is 1 without it. */
-  readonly evaluationsSince?: ((n: number) => number) | null;
-  /** Counts the node's starts and wakes after a record; `evaluationsAfter` is 1 without it. */
-  readonly evaluationsAfter?: ((seq: number) => number) | null;
-  /** Gives the seq of the record that answered or closed one of the node's calls; `settledAt` is `null` without it. */
-  readonly settledAt?: ((callId: string) => number | null) | null;
   /** Reads the flow calls enclosing the node; `flowCalls()` is empty without it. */
   readonly flowCalls?: (() => readonly EnclosingFlowCall[]) | null;
 }
@@ -1088,11 +1080,7 @@ export interface NodeStepsReaders {
 const NODE_STEPS_READERS = [
   "currentCalls",
   "nextStep",
-  "resumesSince",
   "seqOf",
-  "evaluationsSince",
-  "evaluationsAfter",
-  "settledAt",
   "flowCalls",
 ] as const satisfies readonly (keyof NodeStepsReaders)[];
 
@@ -1114,6 +1102,13 @@ export const TOOLS_LISTED_STEP = "tools_listed";
  * starts: each group offered, by its listing, and each one left out, with why.
  */
 export const TOOLS_OFFERED_STEP = "tools_offered";
+
+/**
+ * The AGENT step written right before tool calls of its latest reply start: the reply's `model_call`
+ * step and the calls that start together, each by its place among the reply's tool calls. A call
+ * none names never started. A flow's call has none, as its `pending` step starts the flow.
+ */
+export const CALLS_STARTED_STEP = "calls_started";
 
 /**
  * Why a `tools_offered` step leaves a group out: its server didn't start; the call doesn't pass
@@ -1225,36 +1220,12 @@ export class NodeSteps {
    */
   readonly durable: boolean;
   /**
-   * How many times, since the start that recorded step `n`, a crash or a stop cut this node off
-   * and a resume started it again; a start that ended waiting and was woken isn't counted, nor one cut
-   * off before it recorded its config, which called nothing. Outside a run it is 0.
-   *
-   * @throws RangeError in a run, when `n` isn't one of the node's recorded steps.
-   */
-  readonly resumesSince: (n: number) => number;
-  /**
-   * The seq of step `n`'s record in the run log, to order it against another record, such as the
-   * `interrupted` record of the interrupt the node holds.
+   * The seq of step `n`'s record in the run log, to order it against another record, such as an
+   * interrupt's.
    *
    * @throws RangeError when `n` isn't one of the node's recorded steps, or outside a run.
    */
   readonly seqOf: (n: number) => number;
-  /**
-   * How many of the node's evaluations began after step `n` was recorded: its `node_started` and
-   * `node_woken` records after the step's, this evaluation's own included. So 0 when the step
-   * landed after this evaluation began (the node's own, or a host's answer in flight), 1 when this
-   * is the first evaluation after it, and more when an earlier one after it may have acted on it: one
-   * cut off before it recorded its config called nothing, and isn't counted. Outside a run it is 1.
-   *
-   * @throws RangeError in a run, when `n` isn't one of the node's recorded steps.
-   */
-  readonly evaluationsSince: (n: number) => number;
-  /**
-   * How many of the node's evaluations began after the run-log record at `seq`: its
-   * `node_started` and `node_woken` records after it, this evaluation's own included, counted as
-   * `evaluationsSince` counts them. Outside a run it is 1.
-   */
-  readonly evaluationsAfter: (seq: number) => number;
   /** The `n` after the last step recorded through this object, or after `prior` before any. */
   #next: number;
   /** What the node reads from the run state, as the engine passed it; empty outside a run. */
@@ -1293,7 +1264,7 @@ export class NodeSteps {
       const reader = readers[name] ?? null;
       if (reader !== null && typeof reader !== "function") throw new YianTypeError(`${name} must be callable or null`);
     }
-    const { resumesSince = null, seqOf = null, evaluationsSince = null, evaluationsAfter = null } = readers;
+    const { seqOf = null } = readers;
     if (typeof maxEventBytes !== "number" || !Number.isSafeInteger(maxEventBytes) || maxEventBytes < 1) {
       throw new YianRangeError("maxEventBytes must be a positive int");
     }
@@ -1302,14 +1273,11 @@ export class NodeSteps {
     this.calls = Object.freeze(calls.map((call) => Object.freeze({ ...call })));
     this.maxEventBytes = maxEventBytes;
     this.durable = durable === true;
-    this.resumesSince = resumesSince ?? (() => 0);
     this.seqOf =
       seqOf ??
       ((n) => {
         throw new YianRangeError(`step ${String(n)} has no seq outside a run`);
       });
-    this.evaluationsSince = evaluationsSince ?? (() => 1);
-    this.evaluationsAfter = evaluationsAfter ?? (() => 1);
     this.#next = prior.length + 1;
     this.#readers = Object.freeze({ ...readers });
     this.record = (step, options) => {
@@ -1339,16 +1307,6 @@ export class NodeSteps {
     const current = this.#readers.currentCalls ?? null;
     if (current === null) return this.calls;
     return Object.freeze(current().map((call) => Object.freeze({ ...call })));
-  }
-
-  /**
-   * The seq of the record that settled the node's call `callId` as the run state holds it now:
-   * the host's `tool_result` step, the END of a flow call's scope, or the record that closed it
-   * (an interrupt, a wake that timed it out, a resume, its scope's failure); `null` while it is
-   * open, when the run no longer knows it, and outside a run.
-   */
-  settledAt(callId: string): number | null {
-    return this.#readers.settledAt?.(callId) ?? null;
   }
 
   /**

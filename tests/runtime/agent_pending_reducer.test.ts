@@ -63,6 +63,9 @@ const pendingOf = (node: string, n: number, index: number, toolCallId: string, t
   index: BigInt(index),
 });
 
+/** An agent's `calls_started` step naming `calls` of its reply `n`. */
+const startedOf = (n: number, ...calls: number[]) => ({ kind: "calls_started", reply: BigInt(n), calls: calls.map(BigInt) });
+
 /** An agent's `tool_result` step for provider call `toolCallId`. */
 const result = (toolCallId: string, output = "yes", extra: Record<string, unknown> = {}) => ({
   kind: "tool_result",
@@ -89,6 +92,7 @@ describe("an agent's pending step", () => {
     const { log, state } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }], ["c2", "lookup", { x: 1 }]));
+    step(log, state, "a", startedOf(1, 0, 1));
     const seq = step(log, state, "a", pendingOf("a", 1, 0, "c1"));
     step(log, state, "a", pendingOf("a", 1, 1, "c2", "lookup"));
     const registered = state.waits.calls.get(agentCall("a", 1, 0))!;
@@ -107,6 +111,7 @@ describe("an agent's pending step", () => {
     const { log, state } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q", timeout: "1m" }]));
+    step(log, state, "a", startedOf(1, 0));
     step(log, state, "a", { ...pendingOf("a", 1, 0, "c1"), deadline: "2026-10-21T00:00:00.000Z" });
     expect(state.waits.calls.get(agentCall("a", 1, 0))!.deadline).toBe("2026-10-21T00:00:00.000Z");
   });
@@ -130,6 +135,7 @@ describe("an agent's pending step", () => {
       expect(() => prepareNodeStep(state, node, body)).toThrow(RangeError);
     refuse("a", pendingOf("a", 1, 0, "c1")); // no reply yet
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     refuse("a", { ...pendingOf("a", 1, 0, "c1"), call_id: agentCall("a", 1, 1) }); // id doesn't match index
     refuse("a", { ...pendingOf("a", 1, 0, "c1"), call_id: agentCall("b", 1, 0) });
     refuse("a", { ...pendingOf("a", 1, 0, "c1"), tool_call_id: "" });
@@ -152,16 +158,18 @@ describe("an agent's pending step", () => {
     const { log, state } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     commitPrepared(log, state, prepareRunResumed(state, { numWorkers: 0 }));
     start(log, state, "a");
     step(log, state, "a", pendingOf("a", 1, 0, "c1"));
     step(log, state, "a", result("c1"));
     step(log, state, "a", reply(["c2", "ask_user", { question: "q" }]));
     expect(() => prepareNodeStep(state, "a", pendingOf("a", 1, 0, "c2"))).toThrow(
-      "an agent's pending reply must be node 'a''s latest model_call step 4, got 1",
+      "an agent's pending reply must be node 'a''s latest model_call step 5, got 1",
     );
-    step(log, state, "a", pendingOf("a", 4, 0, "c2"));
-    expect(state.waits.calls.get(agentCall("a", 4, 0))!.state).toBe("open");
+    step(log, state, "a", startedOf(5, 0));
+    step(log, state, "a", pendingOf("a", 5, 0, "c2"));
+    expect(state.waits.calls.get(agentCall("a", 5, 0))!.state).toBe("open");
   });
 });
 
@@ -171,6 +179,7 @@ describe("an agent's tool_result", () => {
     start(log, state, "a");
     start(log, state, "b");
     step(log, state, "a", reply(["c0", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     step(log, state, "a", pendingOf("a", 1, 0, "c0"));
     // Another agent's provider numbered its call c0 too: its own result, no collision.
     step(log, state, "b", reply(["c0", "lookup", {}]));
@@ -188,6 +197,7 @@ describe("an agent's tool_result", () => {
     const { log, state } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     step(log, state, "a", pendingOf("a", 1, 0, "c1"));
     const resumed = prepareRunResumed(state, { numWorkers: 0 });
     expect(resumed.record).toEqual(new RunResumedRecord(["a"], 0, [agentCall("a", 1, 0)]));
@@ -206,6 +216,7 @@ describe("an agent's tool_result", () => {
     const { log, state } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     step(log, state, "a", pendingOf("a", 1, 0, "c1"));
     expect(() => prepareNodeStep(state, "a", result("c1", "x", { closed: "crashed" }))).toThrow(/open/);
   });
@@ -216,6 +227,7 @@ describe("complete on an agent's call", () => {
     const { log, state, path } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     step(log, state, "a", pendingOf("a", 1, 0, "c1"));
     return { log, state, path, id: agentCall("a", 1, 0) };
   };
@@ -225,6 +237,7 @@ describe("complete on an agent's call", () => {
     start(log, state, "a");
     start(log, state, "t");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q" }]));
+    step(log, state, "a", startedOf(1, 0));
     step(log, state, "a", pendingOf("a", 1, 0, "c1"));
     step(log, state, "t", { kind: "pending", call_id: call("t"), tool: "ask", arguments: {} });
     // complete builds the agent call's view; its key is the provider id.
@@ -236,7 +249,7 @@ describe("complete on an agent's call", () => {
   test("an output becomes the text the model reads", () => {
     const { state, id } = waitingAgent();
     expect(prepareComplete(state, id, { output: { n: 1 } })!.record).toEqual(
-      new NodeStepRecord("a", 3, { kind: "tool_result", call_id: "c1", started_at: null, output: '{"n":1}', is_error: false }),
+      new NodeStepRecord("a", 4, { kind: "tool_result", call_id: "c1", started_at: null, output: '{"n":1}', is_error: false }),
     );
   });
 
@@ -269,6 +282,7 @@ test("pendingCalls reads an agent call's arguments from its reply", () => {
   const { log, state, path } = started(paramFlow([], agent("a")));
   start(log, state, "a");
   step(log, state, "a", reply(["c1", "ask_user", { question: "Ship?" }], ["c2", "lookup", { x: 1n }]));
+  step(log, state, "a", startedOf(1, 0, 1));
   const seq = step(log, state, "a", pendingOf("a", 1, 1, "c2", "lookup"));
   log.close();
   expect(pendingCalls(path)).toEqual([
@@ -282,6 +296,7 @@ describe("a timeout wake leaves the agent's other calls open", () => {
     const { log, state } = started(paramFlow([], agent("a")));
     start(log, state, "a");
     step(log, state, "a", reply(["c1", "ask_user", { question: "q", timeout: "1m" }], ["c2", "lookup", {}]));
+    step(log, state, "a", startedOf(1, 0, 1));
     step(log, state, "a", { ...pendingOf("a", 1, 0, "c1"), deadline: "2026-10-21T00:00:00.000Z" });
     step(log, state, "a", pendingOf("a", 1, 1, "c2", "lookup"));
     commitPrepared(log, state, prepareNodeWaiting(state, "a", { callIds: [agentCall("a", 1, 0), agentCall("a", 1, 1)] }));

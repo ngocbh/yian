@@ -54,6 +54,7 @@ import { BindingError, copyValue } from "../nodes/binding.ts";
 import { ToolNode } from "../nodes/tool/node.ts";
 import {
   type Binding,
+  CALLS_STARTED_STEP,
   type CallView,
   type EnclosingFlowCall,
   fileFieldsType,
@@ -376,12 +377,6 @@ export class RunState {
    */
   nodeStartSeqs = new Map<string, readonly number[]>();
   /**
-   * The seq of each accepted `NodeWoken` record of each unsettled node, in wake order. Appended in
-   * place, and gone with the node's start count; with `nodeStartSeqs` it orders the node's
-   * evaluations against its steps.
-   */
-  nodeWakeSeqs = new Map<string, readonly number[]>();
-  /**
    * The canonical steps each unsettled node recorded, in record order. They survive a resume and
    * go when the node's outcome is applied. The reducer appends to a node's list in place, so a
    * reader copies it to keep a snapshot.
@@ -399,8 +394,6 @@ export class RunState {
   lastStopSequence: number | null = null;
   /** That `RunStopped`, or `null` when none. */
   lastStop: RunStoppedRecord | null = null;
-  /** The sequence of each `RunResumed`, in log order. */
-  readonly resumeSequences: number[] = [];
   /** The derived terminal result, or `null` while the run is live. */
   result: RunSucceeded | RunFailed | RunCancelled | null = null;
   /** The inbox and call fold: the waiting set, registered calls, inboxes and records-only status facts. */
@@ -490,10 +483,10 @@ export class RunState {
   unadmittedCommits = new Map<string, number>();
   /**
    * @internal The nodes whose entries in `nodeState` or a per-node inventory (`inFlight`,
-   * `acceptedStarts`, `nodeStarts`, `nodeStartSeqs`, `nodeWakeSeqs`, `nodeSteps`, `nodeStepSeqs`,
-   * `pendingCommits`, `pendingMessages`, `crashedAttempts`) changed since a transition last
-   * checked them. Each write adds its node, and the next transition checks those nodes before its
-   * append (`requireTouchedInventories`).
+   * `acceptedStarts`, `nodeStarts`, `nodeStartSeqs`, `nodeSteps`, `nodeStepSeqs`, `pendingCommits`,
+   * `pendingMessages`, `crashedAttempts`) changed since a transition last checked them. Each write
+   * adds its node, and the next transition checks those nodes before its append
+   * (`requireTouchedInventories`).
    */
   readonly touched = new Set<string>();
   /**
@@ -1912,7 +1905,7 @@ export function prepareInterrupt(
   // A take since `seen` ended the turn the host meant: only its readers still there are cut.
   const over = pickedUpSince(state, seen);
   const cut = interruptNames(state, inbox, running, until, over ? seen : null);
-  if (cut !== null) return prepareRecord(state, new InterruptedRecord(inbox, cut.named, { by, cancelBackground, unopened: cut.unopened }));
+  if (cut !== null) return prepareRecord(state, new InterruptedRecord(inbox, cut, { by, cancelBackground }));
   if (!cancelBackground) return null;
   // Background calls outlive turns; only a cut of the turn the host meant would reach their moves.
   if (over) return prepareBackgroundCancelled(state, { inbox, handles: null, why: "host", by });
@@ -1934,14 +1927,13 @@ export function pickedUpSince(state: RunState, seen: number | null): boolean {
 }
 
 /**
- * The agents a host's interrupt of `inbox` names (`prepareInterrupt`), and those of them that
- * hadn't opened it, or `null` when it records nothing: the run waits for the inbox's next message,
- * is already stopping, or, with `until: "now"`, it would name no reader. It names the readers that
- * opened the inbox (`running`, live), the waiting ones, then the others bound to it
- * (`boundReaders`): live, those that haven't opened it yet, `unopened`, but none with `until:
- * "now"`; offline, those a crash or a stop left, whose evaluations are over. It leaves out those
- * already stopping. With `startedBy`, only the nodes whose first start is at or before that seq
- * count, and it leaves no Stop.
+ * The agents a host's interrupt of `inbox` names (`prepareInterrupt`), or `null` when it records
+ * nothing: the run waits for the inbox's next message, is already stopping, or, with `until:
+ * "now"`, it would name no reader. It names the readers that opened the inbox (`running`, live), the
+ * waiting ones, then the others bound to it (`boundReaders`): live, those that haven't opened it
+ * yet, but none with `until: "now"`; offline, those a crash or a stop left, whose evaluations are
+ * over. It leaves out those already stopping. With `startedBy`, only the nodes whose first start is
+ * at or before that seq count, and it leaves no Stop.
  */
 function interruptNames(
   state: RunState,
@@ -1949,7 +1941,7 @@ function interruptNames(
   running: readonly string[] | null,
   until: InterruptUntil,
   startedBy: number | null = null,
-): { readonly named: readonly string[]; readonly unopened: readonly string[] } | null {
+): readonly string[] | null {
   const w = state.waits;
   const counts = (nodeId: string): boolean => startedBy === null || firstStart(state, nodeId) <= startedBy;
   const opened = (running ?? []).filter(counts);
@@ -1976,9 +1968,7 @@ function interruptNames(
   // Leaving no Stop (until now, or for a turn that is over), an interrupt naming no one would
   // change nothing.
   if ((until === "now" || startedBy !== null) && named.length === 0) return null;
-  // A reader a resume queued again starts after the record, so it is named plainly, as offline.
-  const unopened = running === null ? [] : named.filter((nodeId) => bound.includes(nodeId) && state.inFlight.has(nodeId));
-  return { named, unopened };
+  return named;
 }
 
 /** The seq of `nodeId`'s first start, unsettled; `Infinity` when it hasn't started. */
@@ -2294,7 +2284,7 @@ export function callResultStep(state: RunState, callId: string): Readonly<JsonOb
  * `tool_result` only records that answer); `null` while it is open or released, and for a take or
  * sleep.
  */
-export function callSettledAt(state: RunState, call: Call): number | null {
+function callSettledAt(state: RunState, call: Call): number | null {
   if (call.state === "closed") return call.closedSeq;
   if (call.state !== "answered") return null;
   return call.scope === null ? call.resultSeq : (state.producers.get(`${call.scope}/${END_ID}`) ?? null);
@@ -3968,7 +3958,6 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       addCrashedAttempts(state.crashedAttempts, state.acceptedStarts, state.lastStopSequence);
       state.lastStopSequence = null;
       state.lastStop = null;
-      state.resumeSequences.push(prepared.expectedSequence);
       // Steps and start counts outlive the segment: a retried node reads them back. One `unshift`
       // per id, last first, puts the retries ahead in order without spreading a wide list.
       for (let index = delta.retryNodeIds.length - 1; index >= 0; index--) {
@@ -4019,7 +4008,6 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       state.touched.add(delta.nodeId);
       state.inFlight.add(delta.nodeId);
       state.acceptedStarts.set(delta.nodeId, prepared.expectedSequence);
-      appendTo(state.nodeWakeSeqs, delta.nodeId, prepared.expectedSequence);
       break;
     case "withdrawn":
       // Withdrawn sends get no reply; nothing reads their values again.
@@ -4370,7 +4358,6 @@ function hasReducerContainers(state: RunState): boolean {
     isExactly(state.acceptedStarts, Map) &&
     isExactly(state.nodeStarts, Map) &&
     isExactly(state.nodeStartSeqs, Map) &&
-    isExactly(state.nodeWakeSeqs, Map) &&
     isExactly(state.connections, Map) &&
     isExactly(state.nodeSteps, Map) &&
     isExactly(state.nodeStepSeqs, Map) &&
@@ -4380,7 +4367,6 @@ function hasReducerContainers(state: RunState): boolean {
     isExactly(state.touched, Set) &&
     isExactly(state.producers, Map) &&
     isExactly(state.crashedAttempts, Map) &&
-    Array.isArray(state.resumeSequences) &&
     isExactly(state.depth, Map) &&
     isExactly(state.growthOwner, Map) &&
     isExactly(state.deferredPrune, Set) &&
@@ -4466,7 +4452,6 @@ function inventoryFault(state: RunState, nodeId: string): string | null {
     (starts !== undefined && !(Number.isSafeInteger(starts) && starts >= 1)) ||
     (steps !== undefined && (starts === undefined || !Array.isArray(steps) || steps.length === 0)) ||
     state.nodeStartSeqs.get(nodeId)?.length !== starts ||
-    (state.nodeWakeSeqs.has(nodeId) && starts === undefined) ||
     state.nodeStepSeqs.get(nodeId)?.length !== steps?.length ||
     (pending !== undefined &&
       (pending.admitted
@@ -4530,7 +4515,6 @@ function requireInventories(state: RunState): void {
     ...state.acceptedStarts.keys(),
     ...state.nodeStarts.keys(),
     ...state.nodeStartSeqs.keys(),
-    ...state.nodeWakeSeqs.keys(),
     ...state.nodeSteps.keys(),
     ...state.nodeStepSeqs.keys(),
     ...state.pendingCommits.keys(),
@@ -4845,15 +4829,6 @@ function validateInterrupted(state: RunState, record: InterruptedRecord): void {
       throw new YianRangeError(`Interrupted node ${reprText(nodeId)}, queued again by a resume, has honored an interrupt`);
     }
   }
-  for (const nodeId of record.unopened) {
-    // Only a live press lists them: in flight, bound to the inbox (as checked above), not waiting.
-    if (!state.inFlight.has(nodeId)) {
-      throw new YianRangeError(`Interrupted lists node ${reprText(nodeId)} as unopened, but it isn't in flight`);
-    }
-  }
-  if (stop !== undefined && record.unopened.length > 0) {
-    throw new YianRangeError(`Interrupted while a Stop stands on ${reprText(inbox)} lists no unopened node`);
-  }
   if (stop === undefined && nodes.length > 0) return;
   const waiting = waitingReaders(state, inbox).filter((nodeId) => !w.interrupts.has(nodeId));
   const cut = [...waiting, ...freeBoundReaders(state, inbox)];
@@ -4914,8 +4889,10 @@ function validateRunWaiting(state: RunState, record: RunWaitingRecord): void {
  * by a resume (`retried`), and be its next step. A `pending` step registers a host call; a
  * `tool_result` for a registered call answers it. A node that isn't running records only a host's
  * `tool_result` answering one of its open calls, or a `released` step naming one of its holds. An
- * agent records no `model_call` or honor while one of its calls is released, and a `model_call` names
- * no connection its start didn't bind. Only a step a host call writes holds `by` (`hostWritten`).
+ * agent records no `model_call` or honor while one of its calls is released, a `model_call` names no
+ * connection its start didn't bind, and what it records of a call agrees with whether a
+ * `calls_started` step names it (`callStarted`). Only a step a host call writes holds `by`
+ * (`hostWritten`).
  */
 function validateNodeStep(state: RunState, record: NodeStepRecord): void {
   const nodeId: unknown = record.nodeId;
@@ -4952,6 +4929,8 @@ function validateNodeStep(state: RunState, record: NodeStepRecord): void {
     validatePendingStep(state, nodeId, step);
   } else if (step["kind"] === "steer") {
     validateSteerStep(state, nodeId, step);
+  } else if (step["kind"] === CALLS_STARTED_STEP) {
+    validateStartedStep(state, nodeId, step);
   } else if (step["kind"] === LLM_CONFIG_STEP) {
     validateConfigStep(state, nodeId, step);
   } else if (step["kind"] === TOOLS_LISTED_STEP) {
@@ -5436,11 +5415,79 @@ function requireHoldStep(step: Readonly<JsonObject>, index: number, calls: numbe
   }
 }
 
-/** The number of tool calls in the reply of `nodeId`'s `model_call` step `reply`. */
-function replyCallCount(state: RunState, nodeId: string, reply: number): number {
+/** The provider's id of each tool call in the reply of `nodeId`'s `model_call` step `reply`, in order. */
+function replyCallIds(state: RunState, nodeId: string, reply: number): unknown[] {
   const output = state.nodeSteps.get(nodeId)?.[reply - 1]?.["output"];
   const parts = isRecord(output) ? output["parts"] : undefined;
-  return Array.isArray(parts) ? parts.filter((part) => isRecord(part) && part["type"] === "tool_call").length : 0;
+  return Array.isArray(parts) ? parts.flatMap((part) => (isRecord(part) && part["type"] === "tool_call" ? [part["id"]] : [])) : [];
+}
+
+/**
+ * Whether a `calls_started` step names call `index` of the reply of `nodeId`'s `model_call` step
+ * `reply`, its latest.
+ */
+function callStarted(state: RunState, nodeId: string, reply: number, index: number): boolean {
+  const since = state.nodeSteps.get(nodeId)!.slice(reply);
+  return since.some((step) => step["kind"] === CALLS_STARTED_STEP && (step["calls"] as unknown[]).some((each) => stepInt(each) === index));
+}
+
+/** The keys a `calls_started` step holds. */
+const STARTED_KEYS = ["kind", "reply", "calls"] as const;
+
+/**
+ * Require an agent's `calls_started` step, written right before calls start, to hold exactly its
+ * keys: `reply`, the `n` of the node's latest `model_call` step, and `calls`, the places of some of
+ * that reply's tool calls, ascending. None has a result, and one the run registered is a hold the
+ * host released. So a call whose result the log would refuse never starts.
+ */
+function validateStartedStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
+  requireAgentStep(state, nodeId, CALLS_STARTED_STEP);
+  const what = "a calls_started step";
+  if (!holdsExactly(step, STARTED_KEYS)) throw new YianRangeError(`${what} holds only kind, reply and calls`);
+  const reply = stepInt(step["reply"]);
+  const latest = latestReply(state, nodeId);
+  if (reply === null || reply !== latest) {
+    const given = writeAsText(step["reply"] ?? null);
+    throw new YianRangeError(`${what}'s reply must be node ${reprText(nodeId)}'s latest model_call step ${latest ?? "(none)"}, got ${given}`);
+  }
+  const ids = replyCallIds(state, nodeId, reply);
+  const calls = Array.isArray(step["calls"]) ? step["calls"].map(stepInt) : [];
+  const ascending = calls.every((call, at) => call !== null && call > (at === 0 ? -1 : calls[at - 1]!) && call < ids.length);
+  if (calls.length === 0 || !ascending) {
+    throw new YianRangeError(`${what}'s calls must be places among its reply's ${ids.length} tool calls, ascending, got ${writeAsText(step["calls"] ?? null)}`);
+  }
+  const since = state.nodeSteps.get(nodeId)!.slice(reply);
+  for (const index of calls) {
+    const which = `call ${index} of node ${reprText(nodeId)}'s reply ${reply}`;
+    if (since.some((other) => other["kind"] === "tool_result" && other["call_id"] === ids[index!])) {
+      throw new YianRangeError(`${what} names ${which}, which has a result`);
+    }
+    const call = state.waits.calls.get(`${state.runId}/${nodeId}/${reply}/${index}`);
+    if (call !== undefined && call.state !== "released") {
+      throw new YianRangeError(`${what} names ${which}, which is ${call.state === "open" ? "open" : `already ${settledText(call)}`}`);
+    }
+  }
+}
+
+/**
+ * Require an AGENT's `tool_result` for a call of its latest reply to agree with whether a
+ * `calls_started` step names the call. One that none names never started, so it has no `started_at`
+ * and isn't closed `crashed`, unless its own tool or its flow pended (`call`, when it is registered
+ * and isn't a hold). One that a step names may have run, so it isn't closed `skipped` or `refused`.
+ */
+function validateResultStart(state: RunState, nodeId: string, step: Readonly<JsonObject>, call: Call | undefined): void {
+  const reply = latestReply(state, nodeId);
+  const index = reply === null ? -1 : replyCallIds(state, nodeId, reply).indexOf(step["call_id"]);
+  const started = index >= 0 && callStarted(state, nodeId, reply!, index);
+  const closed = step["closed"];
+  const which = `tool_result for call ${writeAsText(step["call_id"] ?? null)} of node ${reprText(nodeId)}`;
+  if (started) {
+    if (closed !== "skipped" && closed !== "refused") return;
+    throw new YianRangeError(`${which} closes it ${closed}, but a calls_started step names it, so it may have run`);
+  }
+  const pended = call !== undefined && !call.held;
+  if ((step["started_at"] ?? null) !== null) throw new YianRangeError(`${which} has a started_at, but no calls_started step names it`);
+  if (closed === "crashed" && !pended) throw new YianRangeError(`${which} closes it crashed, but no calls_started step names it, so it never ran`);
 }
 
 /**
@@ -5497,7 +5544,8 @@ function validatePendingStep(state: RunState, nodeId: string, step: Readonly<Jso
  * a call of a flow the node grants, which says `flow: true` and holds its `arguments` as an
  * object; a `deadline` only on `ask_user`, as a record time; a `note` (`checkGateText`) on any
  * tool but `ask_user` and `load_skill`; not yet registered, and within the run's
- * `MAX_EVENT_BYTES`. A hold's fields are `requireHoldStep`'s.
+ * `MAX_EVENT_BYTES`. A tool pended only once a `calls_started` step names its call. A hold's fields
+ * are `requireHoldStep`'s.
  */
 function validateAgentPendingStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   const { call_id: callId, tool, tool_call_id: toolCallIdOf } = step;
@@ -5522,7 +5570,7 @@ function validateAgentPendingStep(state: RunState, nodeId: string, step: Readonl
     throw new YianRangeError(`pending call_id ${writeAsText(callId ?? null)} isn't ${which}`);
   }
   if (["held", "source", "target", "group_end"].some((key) => Object.hasOwn(step, key))) {
-    requireHoldStep(step, index, replyCallCount(state, nodeId, reply));
+    requireHoldStep(step, index, replyCallIds(state, nodeId, reply).length);
   } else if (Object.hasOwn(step, "flow")) {
     const flows = state.flow.nodes.get(nodeId)!.originChildSegments();
     if (step["flow"] !== true || !flows.includes(tool)) {
@@ -5539,6 +5587,8 @@ function validateAgentPendingStep(state: RunState, nodeId: string, step: Readonl
     }
   } else if (Object.hasOwn(step, "arguments") || Object.hasOwn(step, "scope")) {
     throw new YianRangeError("an agent's pending step holds no arguments or scope; they are in its reply");
+  } else if (!callStarted(state, nodeId, reply, index)) {
+    throw new YianRangeError(`an agent's pending step registers ${reprText(callId)}, but no calls_started step names it`);
   }
   if (Object.hasOwn(step, "deadline")) {
     if (tool !== ASK_USER) throw new YianRangeError(`an agent's pending ${reprText(tool)} call has no deadline; only ask_user times out`);
@@ -5609,19 +5659,6 @@ function requireNewPendingCall(state: RunState, callId: string, step: Readonly<J
         `call ${reprText(registered.resultKey)}, with no note`,
     );
   }
-  if (releasedSince(state, registered)) {
-    throw new YianRangeError(
-      `released call ${reprText(callId)} was released after its node's latest start or wake; that evaluation never runs it`,
-    );
-  }
-}
-
-/**
- * Whether released call `call` was released after its in-flight node's latest start or wake: that
- * evaluation read the hold open, so it never runs the call.
- */
-function releasedSince(state: RunState, call: Call): boolean {
-  return call.releasedSeq! > state.acceptedStarts.get(call.nodeId)!;
 }
 
 /** A step field's int (a recorded int reads back as a bigint), or `null` when it isn't a safe int. */
@@ -5648,16 +5685,16 @@ function latestReply(state: RunState, nodeId: string): number | null {
  * latest reply (`resultCall`), since provider ids repeat across replies and nodes. A call closed
  * by record takes one more result on a running AGENT, its closer: `closed` equal to the call's
  * reason, once. A released call takes one result on its running agent: its run's, or `closed:
- * "skipped"` or `"crashed"` for one it didn't run; an evaluation that began before the release
- * writes only `skipped`, for a pending interrupt. No other result carries `closed` for a
+ * "skipped"` or `"crashed"` for one it didn't run or may have. No other result carries `closed` for a
  * registered call. A flow call its scope's END answered takes one result on its running agent:
- * exactly the answer that output gives. A refused call's result and a note are
- * `validateGateResult`'s.
+ * exactly the answer that output gives. What a result says of its call's start is
+ * `validateResultStart`'s; a refused call's result and a note are `validateGateResult`'s.
  */
 function validateToolResultStep(state: RunState, nodeId: string, step: Readonly<JsonObject>, idle: boolean): void {
   const key = typeof step["tool_call_id"] === "string" ? step["tool_call_id"] : step["call_id"];
   const call = resultCall(state, nodeId, key);
   if (step["closed"] === "refused" || Object.hasOwn(step, "note")) validateGateResult(state, nodeId, step, call);
+  if (state.flow.nodes.get(nodeId)!.kind === NodeKind.AGENT) validateResultStart(state, nodeId, step, call);
   if (call === undefined) {
     if (idle) {
       throw new YianRangeError(`${idleNode(state, nodeId)} records only a tool_result answering one of its open calls`);
@@ -5686,12 +5723,6 @@ function validateToolResultStep(state: RunState, nodeId: string, step: Readonly<
     if (closed !== undefined && closed !== "skipped" && closed !== "crashed") {
       throw new YianRangeError(
         `tool_result for released call ${reprText(call.callId)} closes it only skipped or crashed, not ${writeAsText(closed)}`,
-      );
-    }
-    if (releasedSince(state, call) && !(closed === "skipped" && state.waits.interrupts.has(nodeId))) {
-      throw new YianRangeError(
-        `tool_result for released call ${reprText(call.callId)}, released after its node's latest start or wake; ` +
-          "that evaluation pends it again, or skips it for a pending interrupt",
       );
     }
   } else if (call.state !== "open") {
@@ -5826,7 +5857,6 @@ function forgetNodeSteps(state: RunState, nodeId: string): void {
   state.touched.add(nodeId);
   if (!state.nodeStarts.delete(nodeId)) throw new YianRangeError(`node ${reprText(nodeId)} has no start count`);
   state.nodeStartSeqs.delete(nodeId);
-  state.nodeWakeSeqs.delete(nodeId);
   for (const step of state.nodeSteps.get(nodeId) ?? []) {
     if (step["kind"] === "steer") for (const seq of seqList(step["from"]) ?? []) forgetSend(state, seq);
   }
@@ -7740,7 +7770,6 @@ function requirePristine(state: RunState): void {
     state.acceptedStarts.size === 0 &&
     state.nodeStarts.size === 0 &&
     state.nodeStartSeqs.size === 0 &&
-    state.nodeWakeSeqs.size === 0 &&
     state.nodeSteps.size === 0 &&
     state.nodeStepSeqs.size === 0 &&
     state.pendingCommits.size === 0 &&
@@ -7750,7 +7779,6 @@ function requirePristine(state: RunState): void {
     state.crashedAttempts.size === 0 &&
     state.lastStopSequence === null &&
     state.lastStop === null &&
-    state.resumeSequences.length === 0 &&
     state.gated === false &&
     state.result === null &&
     state.terminalUnreachableFailure === null &&

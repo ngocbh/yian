@@ -95,18 +95,18 @@ expect:
       - research
       - n: 4
         step:
-          kind: tool_result
-          output: X1
-          call_id: c1
-          is_error: false
-    - [node_step, research, {n: 5, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: found X1, type: text}], role: assistant}, purpose: chat, request_sha256: c5c443f570114d6b2143a1e1a41a442c6fded5db5c112949a379461ee5d56fff, response_id: null, usage: null}}]
+          kind: calls_started
+          calls: [0]
+          reply: 3
+    - [node_step, research, {n: 5, step: {kind: tool_result, output: X1, call_id: c1, is_error: false}}]
+    - [node_step, research, {n: 6, step: {connection: null, finish: null, kind: model_call, model: gpt-5.5, output: {format: yian.message.v1, parts: [{text: found X1, type: text}], role: assistant}, purpose: chat, request_sha256: c5c443f570114d6b2143a1e1a41a442c6fded5db5c112949a379461ee5d56fff, response_id: null, usage: null}}]
     - [pool_commit, research, {value: found X1}]
-    - [pool_commit, research, {key: research.new_messages, steps: [13, 14, 15]}]
-    - [node_succeeded, research, {commit: 16, messages: 17}]
+    - [pool_commit, research, {key: research.new_messages, steps: [13, 15, 16]}]
+    - [node_succeeded, research, {commit: 17, messages: 18}]
     - [node_started, __end__]
     - [pool_commit, __end__, {value: found X1}]
-    - [node_succeeded, __end__, {commit: 20}]
+    - [node_succeeded, __end__, {commit: 21}]
   stream:
     - {chunk: '', final: true, key: text, node_id: research, n: 3, index: 0}
-    - {chunk: found X1, final: false, key: text, node_id: research, n: 5, index: 0}
-    - {chunk: '', final: true, key: text, node_id: research, n: 5, index: 1}
+    - {chunk: found X1, final: false, key: text, node_id: research, n: 6, index: 0}
+    - {chunk: '', final: true, key: text, node_id: research, n: 6, index: 1}

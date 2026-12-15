@@ -988,7 +988,7 @@ const first = await runFlow(flow, inputs, { log, tools, beforeToolCall });
 | `arguments` | The model's arguments, as its reply holds them |
 | `target` | What the call acts on, as its tool's `gateTarget` says (below); `null` when it says nothing |
 | `scopes` | The flow calls enclosing the agent, outermost first, each `{scope, callId}` |
-| `attempt` | 1, or more for a call sent again after a crash or a stop |
+| `attempt` | 1, or more for a call sent again: a crash or a stop cut it off after it had started |
 
 The second argument holds `runId` and a `signal` that aborts once the answer isn't wanted: the run
 or the node stops (a failing sibling, the end of a flow call's scope), or the agent is interrupted.
@@ -1004,18 +1004,22 @@ or the node stops (a failing sibling, the end of a flow call's scope), or the ag
   [Host tools](/agents/#host-tools)), and reads the model's arguments.
 - Calls that run together (see [Agents](/agents/#tools)) are all decided before any of them starts.
   A call is never started if its agent is interrupted while the hook decides.
-- The hook may return a Promise; yian sets no timeout. A stop or crash while it decides loses the
-  answer, and on resume a resumable call is checked again while any other is closed `crashed`. So
-  answer with a Promise only for quick checks, and hold with `pending()` for a classifier or a
-  person.
+- The hook may return a Promise; yian sets no timeout. A stop or crash before the calls start loses
+  its answers, and the resume asks about each again, with the same `callId` and `attempt` 1. So key
+  what you decide by `callId`, answer with a Promise only for quick checks, and hold with
+  `pending()` for a classifier or a person.
 - A hook that throws or rejects, or an answer of any other shape, refuses the call with `The
   host's permission check failed; the call didn't run.` and a warning. So does a note or refusal
   that is empty, holds a lone surrogate, or is over 4096 UTF-8 bytes.
+- A call with `attempt` above 1 may have run. So when the hook refuses it, fails or holds it, the
+  call is closed `crashed`: the model reads that its outcome is unknown, then why it isn't sent
+  again (`The host's permission check failed.` for a failure). Holding it gives a warning.
 - A `gateTarget` that throws or gives anything but `null` or a JSON object, or a target whose hold
   would be over the run's `YIAN_MAX_EVENT_BYTES`, refuses the call with a warning, and the hook
   isn't asked: the model reads the tool's `refuseUngated` text, else the text above. A target is
   never cut short.
-- A refusal publishes `ToolCallStarted`, then `ToolCallFinished` with `error: "refused"`.
+- A refusal publishes `ToolCallStarted`, then `ToolCallFinished` with `error: "refused"`. A call
+  closed `crashed` at a resume publishes neither, so a live view finds it only in the log.
 - The model never reads a note. It is stored on the call's first record, and `agentCall`'s
   `toolResults` show it as `note`; a crash before that record loses it. Notes, a release's too,
   and a held call's target are plain text in the log, so keep secrets out of them.
@@ -1043,8 +1047,8 @@ const next = await advance({ log, tools, beforeToolCall });
 ```
 
 - `complete` answers it without running the tool; the model reads that result.
-- `release` runs it once, as the model asked it, when the agent next starts or wakes: its
-  validators run again; the hook isn't asked again. A [background tool](/agents/#background-calls)'s
+- `release` runs it once, as the model asked it, as soon as its agent gets to it: its validators run
+  again; the hook isn't asked again. A [background tool](/agents/#background-calls)'s
   call gets its window and may move, an interrupt's move included, but isn't capped again. Its
   note is stored on the `released` step, and `agentCall` shows it as `releaseNote`; the model
   never reads it. A note that is empty, holds a
@@ -1057,13 +1061,12 @@ const next = await advance({ log, tools, beforeToolCall });
 - `interrupt` closes a hold, and the model reads `Not run: interrupted by the user.`; a released
   call that hasn't started is skipped the same way. `interrupt`'s `calls` lists the holds it
   closed, but not the released calls. `cancel` closes holds too.
-- A stop or crash after the agent woke for a released call and before its result is recorded,
-  where a graceful shutdown often lands, means it may have started: a resumable tool is sent again
-  with the same `ctx.callId` and its next `ctx.attempt`, and any other is closed `crashed`. An
-  interrupt sent while the run was down skips a released call that no evaluation could have
-  started yet, even when a crash cuts the agent just as it starts.
-- A call sent again after a crash can't be held, since it may have run: when the hook answers
-  `pending()` for it, it is closed `crashed`, with a warning.
+- A stop or crash before a released call starts loses nothing: the resumed agent runs it, or an
+  interrupt sent meanwhile skips it. One cut off after it started, with no result recorded, may have
+  run: a resumable tool is sent again with the same `ctx.callId` and its next `ctx.attempt`, and any
+  other is closed `crashed`.
+- In a run with this hook, a call that started and was cut off is closed `crashed` when an interrupt
+  waits, even when its tool is resumable. Nothing runs twice either way.
 
 ### Resume a gated run
 
@@ -1442,7 +1445,7 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
   sends a call to it that a crash or a stop cut off again. A handler gets `(args, ctx)`. `ctx` holds
   `callId` (the same on every retry and resume, so use it as an idempotency key), `attempt` (1
   on the first try, higher on a TOOL node's retry or when a resume makes the call again; an agent's
-  call counts from when it could run, such as its release), `runId`,
+  call counts the times it started), `runId`,
   `node`, `context` (your app object; `undefined` for a [tool module](/code-and-tools/#tool-modules)'s
   tool, which runs on its own thread), `signal` (aborted when the call must end: the run stops, a
   sibling call fails, or the [flow call](/agents/#flows-as-tools) the tool runs in ends, as when
@@ -1789,18 +1792,19 @@ leave out a server the run opens on first use, such as one a person turned off, 
 waiting calls `advance` then.
 
 Each `agentCalls` entry's `toolCalls` lists its reply's tool calls in call order (none for a
-structured call or a failed one), enough to draw a node's calls as a timeline. Each has its
-`name`, `callId`, `outcome`, `closed`, and the `n` and time of its result's step (`resultN`,
-`resultAt`). `agentCalls` reads only the node steps, so it stays cheap for a whole run;
-`agentCall` gives a call's arguments and outputs. A call that `interrupt` or `cancel` closed keeps
-its outcome until its agent records the closer, which a cancelled run's agent never does.
+structured call or a failed one), enough to draw a node's calls as a timeline. Each has its `name`,
+`callId`, `outcome`, `closed`, when it started (`startedAt`), and the `n` and time of its result's
+step (`resultN`, `resultAt`). `agentCalls` reads only the node steps, so it stays cheap for a whole
+run; `agentCall` gives a call's arguments and outputs. A call that `interrupt` or `cancel` closed
+keeps its outcome until its agent records the closer, which a cancelled run's agent never does.
 
 | `outcome` | The call |
 |---|---|
 | `ok` | Its result is recorded and isn't an error |
 | `error` | Its result is an error. When yian wrote it in place of running the call, `closed` says why: `skipped`, `refused`, `crashed`, `interrupted`, `timed_out` or `failed`. A call that an interrupt or a steer stopped while it ran has no `closed` word |
 | `held` | `beforeToolCall` holds it, and you haven't released or answered it |
-| `pending` | No result yet: it runs, waits on its answer or was released, or a crash cut it before its result and no resume has settled it |
+| `pending` | It started, or its flow did, and has no result yet: it runs or waits on its answer, or a crash or a stop cut it off and no resume has settled it |
+| `not_started` | It is being checked, waits for a call before it, or was released and hasn't run yet |
 
 More outcomes may come, so show one you don't know as it is.
 

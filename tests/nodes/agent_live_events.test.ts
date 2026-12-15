@@ -194,7 +194,7 @@ test.each([
   if (host) expect(await rejected(run)).toBe(error);
   else expect((await run).outcome).toBeInstanceOf(EvaluationFailure);
   expect(log.filter((item) => item instanceof ToolCallFinished)).toHaveLength(host ? 0 : 1);
-  expect(JSON.stringify(log)).not.toContain("auth.json");
+  expect(JSON.stringify(log, (_key, value) => (typeof value === "bigint" ? Number(value) : value))).not.toContain("auth.json");
 });
 
 test("a call without sinks still marks its error", async () => {
@@ -747,8 +747,8 @@ test("a tool loop writes its model calls and tool results in order", async () =>
   const chat = model(callReply("", [["acme", "call-1"]]), failure, reply("acme is fine"));
   const { outcome, log } = await withSteps(chat, { tools: lookupTools() });
   expect((outcome as Output).value).toBe("acme is fine");
-  expect(shape(stepsOf(log))).toEqual(["model_call", "tool_result", "model_call failed rate_limit", "model_call"]);
-  expect(stepsOf(log)[1]).toMatchObject({ call_id: "call-1", is_error: false });
+  expect(shape(stepsOf(log))).toEqual(["model_call", "calls_started", "tool_result", "model_call failed rate_limit", "model_call"]);
+  expect(stepsOf(log)[2]).toMatchObject({ call_id: "call-1", is_error: false });
 });
 
 test("the final structured pass after a chat reply writes its calls after the chat call", async () => {

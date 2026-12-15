@@ -168,12 +168,12 @@ The log is append-only:
 Every line has the same envelope. This is the record that stores `greet`'s value:
 
 ```json
-{"at":"2026-10-27T08:43:00.746Z","kind":"pool_commit","payload":{"key":"greet","kind":"str","node_id":"greet","value":"hi Ada"},"run_id":"281f84a4cdb54f26a59aaa23c0f1b593","schema":47,"seq":9}
+{"at":"2026-10-27T08:43:00.746Z","kind":"pool_commit","payload":{"key":"greet","kind":"str","node_id":"greet","value":"hi Ada"},"run_id":"281f84a4cdb54f26a59aaa23c0f1b593","schema":48,"seq":9}
 ```
 
 | Field | Meaning |
 |---|---|
-| `schema` | The log format version. This yian reads and writes only schema 47 |
+| `schema` | The log format version. This yian reads and writes only schema 48 |
 | `run_id` | The run's id; the same on every line |
 | `seq` | The record's place in the log, from 0 with no gaps |
 | `at` | When the record was written (UTC). Use `seq` for order, since clocks can move |
@@ -213,11 +213,12 @@ A [memory](/memory/) input's value, in START's inputs, holds the memory's identi
 tools, version and recall, never its location.
 
 Steps inside a node are records too. An agent writes a `node_step` for the
-[connection](/models/#connections) it uses as it starts, then for each model reply and each tool result,
-as it goes. A tool that retries writes one for each failed attempt and one as the next
-attempt starts. A call that moves to the [background](/agents/#background-calls) writes its yield,
-a tool result with a `background` field, and its end comes back later as a send to the agent's
-inbox whose `pool_commit` holds the call's `background` too.
+[connection](/models/#connections) it uses as it starts, then for each model reply, for the tool calls
+about to start (`calls_started`) and for each tool result, as it goes. A tool that retries writes one
+for each failed attempt and one as the next attempt starts. A call that moves to the
+[background](/agents/#background-calls) writes its yield, a tool result with a `background` field, and
+its end comes back later as a send to the agent's inbox whose `pool_commit` holds the call's
+`background` too.
 [Reference](/reference/) lists every record kind and its fields.
 
 To see where a run stands, give its log to `yian status`:
@@ -327,12 +328,15 @@ was running when the process died runs again, so its effect may happen twice:
 |---|---|
 | `code` | Runs from the start |
 | A tool call (`call`, `map` or `loop` naming a tool) | Runs with the same `ctx.callId` and the next `ctx.attempt`. A tool with `retries:` keeps only the retries it had left |
-| `agent` | Reuses each recorded model reply and tool result without calling them again. A tool call with no recorded result is sent again, with the same `ctx.callId` and a higher `ctx.attempt`, when its tool is resumable; otherwise it is reported to the model as "The tool call was interrupted; its outcome is unknown. Check its effect before retrying." Then the agent carries on from its first unrecorded model call |
+| `agent` | Reuses each recorded model reply and tool result without calling them again. The log says which tool calls started. One that started and has no recorded result may have run: it is sent again, with the same `ctx.callId` and a higher `ctx.attempt`, when its tool is resumable, unless an interrupt waits in a run with a `beforeToolCall` hook. Otherwise it is closed `crashed`, with no started or finished events, and the model reads "The tool call was interrupted; its outcome is unknown. Check its effect before retrying." One that hadn't started is checked and runs as usual. Then the agent carries on from its first unrecorded model call |
 | `case`, a `call`, `map` or `loop` running a flow, START, END | Computes the same result from the same inputs |
 | `take` | Reads again exactly what it had read, as if it hadn't crashed: no other take, and no `withdraw`, gets those messages first. One that hadn't read yet reads as usual |
 
 These nodes run again first, in the order they started, before any waiting node wakes. A run with
 `--num-workers 0` so writes its outcomes in the same order as if it had never crashed.
+
+A power loss on a Mac can also lose the log's last records when yian runs under Bun, whose `fsync`
+doesn't empty the drive's cache. A call whose start is lost that way runs again.
 
 Memory tools are resumable, and a memory applies each change id once, so a memory write that a
 crash cut off lands once.

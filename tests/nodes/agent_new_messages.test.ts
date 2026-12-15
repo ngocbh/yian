@@ -157,9 +157,9 @@ test("replay rebuilds the reader's value from the messages commit", async () => 
 
 test("a crash between a tool call and its result: the resumed reader's history holds the unknown result", async () => {
   const uncut = await run(toolTurn(), TOP);
-  const callSeq = records(uncut.log).find(({ record }) => (record as { step?: { kind?: string } }).step?.kind === "model_call")!.seq;
+  const startedSeq = records(uncut.log).find(({ record }) => (record as { step?: { kind?: string } }).step?.kind === "calls_started")!.seq;
   const log = join(mkdtempSync(join(root, "run-")), "log.jsonl");
-  await crashAfter(callSeq + 1, () => run(toolTurn(), TOP, { log }));
+  await crashAfter(startedSeq + 1, () => run(toolTurn(), TOP, { log }));
   const resumed = await advance({
     log,
     tools: TOOLS,

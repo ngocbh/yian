@@ -247,8 +247,8 @@ export interface InboxChatHost {
   commands?: ChatCommands | null;
   /**
    * With it, a chat at a terminal stays open when a lost connection or saved logins that can't be read stop its
-   * run (`StuckChat`), or the run refuses the rebind meant to end that; it returns what the user can do about
-   * `fault`, printed after it. Absent, the chat ends then.
+   * run (`StuckChat`), or the run refuses the rebind meant to end that, or a command's (`ChatCommandOutcome`); it
+   * returns what the user can do about `fault`, printed after it. Absent, the chat ends then.
    */
   stuck?: ((fault: StuckChat["fault"]) => string) | null;
   /** What the first prompt's box holds, read once `start` has run. */
@@ -270,8 +270,9 @@ export interface InboxChatHost {
  * chat, as `/exit` does; or nothing (`null`). An action starts no turn: the run's next take reads
  * it with the next line. `rebind` is `advance`'s: while the run is stuck (`StuckChat`), the run moves on with it
  * first, and the action is sent only if that did, a refusal noted with why; else it goes with the run's next move,
- * which reads the action, and a refusal then is noted, the move going on without it. `cancel` ends the run too,
- * for the host to go on from it in another.
+ * which reads the action, and is kept until a move takes it. A refusal then stops the chat there, as a lost
+ * connection does, the fault naming the refused name; Enter tries it again. `cancel` ends the run too, for the
+ * host to go on from it in another.
  */
 export type ChatCommandOutcome =
   | {
@@ -285,7 +286,10 @@ export type ChatCommandOutcome =
 
 /** A chat whose run can't go on, as a host's command finds it. */
 export interface StuckChat {
-  /** What stopped the run: a lost connection, or saved logins that can't be read. */
+  /**
+   * What stopped the run: a lost connection, or saved logins that can't be read; or what stopped the chat: a
+   * command's rebind that the run refused, as a fault of the name it gave.
+   */
   readonly fault: ConnectionFault | StorageError;
   /** The lines entered since, which weren't sent, and what the box holds. They go back in the box once the run goes on. */
   readonly unsent: readonly Draft[];
@@ -668,7 +672,7 @@ export async function inboxChat(
   let fault: StuckChat["fault"] | null = null;
   // The lines entered meanwhile: not sent, they go back in the box once the run goes on.
   const unsent: Draft[] = [];
-  // A host command's rebind, for the run's next move (`ChatCommandOutcome`).
+  // A host command's rebind, for the run's next move (`ChatCommandOutcome`), until a move takes it.
   let carried: Readonly<Record<string, string>> | null = null;
   // Whether a host's command runs: a stop then closes its prompt.
   let commanding = false;
@@ -1359,18 +1363,31 @@ export async function inboxChat(
             ...shared,
           })
         : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, rebind, ...shared });
-    /** Move the run on with `rebind`, else with a command's, which goes with the move that reads its action. */
+    /**
+     * Move the run on with `rebind`, else with a command's, which goes with the move that reads its action, and
+     * stays for the next move until one takes it: a move that fails is tried again with it, which a rebind already
+     * done allows. A rebind given now takes the place of the command's for its names.
+     *
+     * @throws {ConnectionFault} The run refused the command's rebind: the connections changed since the command.
+     */
     const moveRun = async (rebind: Readonly<Record<string, string>> | null = null): Promise<RunResult> => {
       const riding = rebind === null ? carried : null;
-      carried = null;
+      let result: RunResult;
       try {
-        return await move({ log: path, checkLlmConfigs, memory, rebind: rebind ?? riding, ...shared });
+        result = await move({ log: path, checkLlmConfigs, memory, rebind: rebind ?? riding, ...shared });
       } catch (error) {
-        // The connections changed since the command: the run keeps the ones it has.
-        if (riding === null || !(error instanceof RebindRefused)) throw error;
-        await note(`(${forTerminal(error.message, io.stderr)})\n`);
-        return move({ log: path, checkLlmConfigs, memory, ...shared });
+        if (riding === null || !(error instanceof RebindRefused) || error.connection === null) throw error;
+        // Stuck there, the chat's model stays the one picked, for `/model` to decide.
+        const code = error.code === "rebind.target" ? "provider.connection_missing" : "provider.connection_changed";
+        throw new ConnectionFault({ code, connection: error.connection, message: error.message });
       }
+      // One carried meanwhile goes with the next move.
+      if (riding !== null && carried === riding) carried = null;
+      if (rebind !== null && carried !== null) {
+        const left = Object.entries(carried).filter(([name]) => !Object.hasOwn(rebind, name));
+        carried = left.length === 0 ? null : Object.fromEntries(left);
+      }
+      return result;
     };
     const advanceRun = (rebind: Readonly<Record<string, string>> | null = null) =>
       settle(() => (lastSeq(path) === undefined ? begin() : moveRun(rebind)));

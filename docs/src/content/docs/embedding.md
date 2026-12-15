@@ -328,7 +328,7 @@ await advance({ log, env, connections, rebind: { work: "work-2" } });
   fails.
 
 A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
-was:
+was. Its `connection` is the name whose entry was refused, or `null` for `rebind.name` and `rebind.models`:
 
 | `code` | Why |
 |---|---|

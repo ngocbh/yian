@@ -104,13 +104,20 @@ async function answered(nodes: string[], change: (rig: Rig) => unknown = () => {
 }
 
 /** Expect `advance` with `rebind` to be refused with `code`, the log as it was and no value of `rebind` in the message; return that. */
-async function refused(rig: Rig, options: Parameters<typeof advance>[0], rebind: Record<string, string>, code: RebindRefusal): Promise<string> {
+async function refused(
+  rig: Rig,
+  options: Parameters<typeof advance>[0],
+  rebind: Record<string, string>,
+  code: RebindRefusal,
+  // The name whose entry is refused: none for a name no run can ask for, or for the whole rebind.
+  name = code === "rebind.name" || code === "rebind.models" ? null : Object.keys(rebind)[0]!,
+): Promise<string> {
   const before = rig.text();
   const error = await rejected(advance({ ...options, rebind }));
   expect(error).toBeInstanceOf(RebindRefused);
   expect(error).toBeInstanceOf(RangeError);
-  const { message, code: given } = error as RebindRefused;
-  expect([given, message]).toEqual([code, message]);
+  const { message, code: given, connection } = error as RebindRefused;
+  expect([given, message, connection]).toEqual([code, message, name]);
   expect(rig.text()).toBe(before);
   return message;
 }
@@ -491,7 +498,7 @@ describe("refused, with the log as it was", () => {
 
 test("one entry that is refused stops them all, and a lost connection no entry covers is still lost", async () => {
   const { rig, options } = await answered([asking("a", "{connection: work}")], (at) => at.save("work-2", "sk-b"));
-  await refused(rig, options, { work: "work-2", other: "work-2" }, "rebind.unknown_name");
+  await refused(rig, options, { work: "work-2", other: "work-2" }, "rebind.unknown_name", "other");
   const two = new Rig();
   for (const name of ["a", "b", "c"]) await two.save(name, `sk-${name}`);
   const models = recording(two.env, answers("ok"));

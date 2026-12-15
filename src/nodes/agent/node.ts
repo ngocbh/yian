@@ -414,7 +414,7 @@ export class AgentNode extends Node {
   wiresLlmConfig: boolean;
   /**
    * Set by Compose: whether its own `llm_config:`, or its flow's when it inherits, sets `provider`
-   * (`writesProvider`), so the provider isn't the run start's.
+   * (`writesProvider`), so a call-time agent's provider isn't the run start's.
    */
   setsProvider: boolean;
   /**

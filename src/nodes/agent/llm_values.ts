@@ -585,13 +585,15 @@ export function callTimeConfig(
  * @param agent.label The authored site of a synthesized agent's `llm_config`.
  * @param agent.callTime What run start fixed for a call-time agent; `null` for a static one, whose config
  *   run start checked.
- * @param agent.setsProvider Whether the agent's own or its flow's `llm_config:` sets `provider` (`writesProvider`).
+ * @param agent.setsProvider Whether the agent's own or its flow's `llm_config:` sets `provider` (`writesProvider`);
+ *   only a call-time agent's counts.
  * @throws {ConnectionFault} The connection is gone or changed; or a name the run hasn't bound yet reaches
- *   another provider than the run's start asks for, which a rebind can put right; or a static agent's reaches
- *   an API that refuses its provider block, though run start took it.
+ *   another provider than a static agent's config asks for, which run start checked against it, or than a
+ *   call-time agent's run start asks for: a rebind can put either right. Or a static agent's reaches an API
+ *   that refuses its provider block, though run start took it.
  * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
- *   its provider block; or the connection is another provider's than the agent's or its flow's layer, or the
- *   run bound the name to, asks for (`contract.input`, with the field's authored site when known).
+ *   its provider block; or the connection is another provider's than a call-time agent's or its flow's layer,
+ *   or the run bound the name to, asks for (`contract.input`, with the field's authored site when known).
  */
 export function bindStart(
   config: Readonly<AgentConfig>,
@@ -634,8 +636,9 @@ export function bindStart(
     const name = bound["connection"] as string;
     const why = otherProvider(name, connection.provider, bound["provider"] as string);
     const text = `${fieldWhere(site, ["connection"])}${callsite}: ${why}`;
-    // Only where a rebind can end it: the run's start asks for the provider, and no agent has bound the name yet.
-    if (!agent.setsProvider && !table.has(name)) throw changed(connection, text);
+    // Only where a rebind can end it: no agent has bound the name yet, and run start checked the static config
+    // against the login, or a call-time one's provider is the run start's.
+    if ((callTime === null || !agent.setsProvider) && !table.has(name)) throw changed(connection, text);
     throw refused(text, originOf("connection"));
   }
   try {

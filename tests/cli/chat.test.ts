@@ -2400,21 +2400,61 @@ describe("a chat whose connection is lost", () => {
   );
 
   test(
-    "a later pick whose login is saved again for another provider before the next line leaves the run its connection, saying why",
+    "a later pick whose login is saved again for another provider before the next line stops the chat there, for /model to decide",
     async () => {
       const chat = await chatOnWork();
-      const { chatting, enter, rest, logs, stdin } = chat;
+      const { chatting, enter, rest, logs, stdin, stderr } = chat;
       await onSpare(chat);
       await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
       await store().remove("work");
       await save("work", "anthropic");
-      await enter("more", "(the run can't rebind 'work' there: it bound a connection of provider xai, and that one's is anthropic)\n");
-      await until(() => chat.stdout().includes("re: more"));
+      await enter("more", HINT);
+      expect(stderr()).toContain(
+        "the chat can't go on: the run can't rebind 'work' there: it bound a connection of provider xai, and that one's is anthropic\n",
+      );
+      expect(chat.stdout()).not.toContain("re: more");
+      // The pick stays the chat's model, and the stand-in finishes the turn.
+      await enter("/model", "Model for the next replies");
+      await until(() => /\d\. spare\/grok-4\.3 · finishes this turn/.test(stderr()));
+      const row = /(\d)\. spare\/grok-4\.3 · finishes this turn/.exec(stderr().split("Model for the next replies").at(-1)!)!;
+      await enter(row[1]!, "re: more", true);
       await rest();
       stdin.write(`/exit${ENTER}`);
       const { code, access } = await chatting;
       expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3", "spare/grok-4.3"]]);
       expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }]);
+    },
+    TIMEOUT,
+  );
+
+  test.each([
+    ["its login is removed", false],
+    ["the saved logins can't be read", true],
+  ])(
+    "a later pick stops the chat when %s before the next line, and Enter takes the pick once they are back",
+    async (_, unreadable) => {
+      const chat = await chatOnWork();
+      const { chatting, enter, rest, logs, stdin, stderr } = chat;
+      await onSpare(chat);
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      const saved = readFileSync(logins());
+      if (unreadable) chmodSync(logins(), 0o644);
+      else await store().remove("work");
+      await enter("more", unreadable ? "(Enter tries again)\n" : HINT);
+      expect(stderr()).toMatch(
+        unreadable
+          ? /the chat can't go on: .* must be private to its owner/
+          : /the chat can't go on: the connection to rebind 'work' to can't be used: /,
+      );
+      writeFileSync(logins(), saved);
+      chmodSync(logins(), 0o600);
+      await enter("", "re: more", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      // Answered by the login picked, not the stand-in.
+      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3", "work/grok-4.3"]]);
+      expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }, { work: "work" }]);
     },
     TIMEOUT,
   );

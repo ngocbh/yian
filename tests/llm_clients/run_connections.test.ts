@@ -684,8 +684,13 @@ describe("a name that now gives another provider than the agent's config says", 
     return { rig, models, ended, options };
   }
 
-  test("stops the run for a static agent whose provider is the run start's, and goes on rebound to one of its own", async () => {
-    const { rig, models, ended, options } = await changedAfter(swap, ["{}"], START);
+  // Run start checked a static agent's config against the login, whichever layer asks for the provider.
+  test.each([
+    ["the run start", ["{}"], START, null],
+    ["its own layer", ["{connection: work, provider: openai}"], null, null],
+    ["its flow's layer", ["{}"], START, "{provider: openai}"],
+  ])("stops the run for a static agent whose provider is %s's, and goes on rebound to one of its own", async (_, configs, start, layer) => {
+    const { rig, models, ended, options } = await changedAfter(swap, configs, start, layer);
     expect(ended).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: null });
     expect((ended as ConnectionFault).message).toBe(`connection 'work' changed since the run started: node 'a1' ${OTHER}`);
     expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed", memory: null });
@@ -719,11 +724,11 @@ describe("a name that now gives another provider than the agent's config says", 
     expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed", memory: null });
   });
 
-  // No rebind can end these: the flow asks for the provider, or the run bound the name to another provider's.
+  // No rebind can end these: a call-time agent's flow asks for the provider, or the run bound the name to another
+  // provider's.
   test.each([
-    ["a static agent whose own layer asks for the provider", ["{connection: work, provider: openai}"], null, null, "a1"],
-    ["a static agent whose flow's does", ["{}"], START, "{provider: openai}", "a1"],
-    ["a call-time one whose own layer does", ["{connection: !str '${a0.output}', provider: openai}"], null, null, "a1"],
+    ["a call-time agent whose own layer asks for the provider", ["{connection: !str '${a0.output}', provider: openai}"], null, null, "a1"],
+    ["a call-time one whose flow's does", ["{model: !str '${a0.output}'}"], START, "{provider: openai}", "a1"],
     [
       "a static agent on a name an agent bound to another provider's connection",
       ["{connection: !str '${a0.output}'}", "{}"],

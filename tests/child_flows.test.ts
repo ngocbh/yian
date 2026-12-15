@@ -36,6 +36,7 @@ import {
   disposeBackground,
   inspectRun,
   pendingCalls,
+  RebindRefused,
   release,
   RunBusyError,
   type RunResult,
@@ -47,6 +48,7 @@ import type { ChatModel } from "../src/llm/events.ts";
 import { withAuthorWrapper } from "../src/llm/body.ts";
 import { type Response, ToolResultPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { ConnectionFault } from "../src/llm_clients/auth/common.ts";
 import { StorageError } from "../src/llm_clients/auth/store.ts";
 import { type Connections, ConnectionStore, defaultEmbed, type ModelAccess } from "../src/llm_clients/index.ts";
 import { FileMemory } from "../src/memory/file.ts";
@@ -60,6 +62,7 @@ import {
   PoolCommitRecord,
   readRunLog,
   type RunLog,
+  RunResumedRecord,
 } from "../src/runtime/log.ts";
 import { LiveChannel } from "../src/runtime/live.ts";
 import { Skill } from "../src/skills/catalog.ts";
@@ -88,8 +91,9 @@ import {
 } from "./helpers/forged_messages.ts";
 import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
+import { answers, ConnectionRig, keyOf } from "./helpers/connection_rig.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
-import { callReply, NO_ENV, responsesText, serving, textReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
+import { callReply, NO_ENV, recording, rejected, responsesText, serving, textReply, toolReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { namedOptions, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
@@ -112,7 +116,7 @@ afterEach(async () => {
 });
 
 /** The options a test gives its `ChildFlows`. */
-type Given = Partial<ChildFlowsSettings & { connections: Connections; models: ModelAccess }>;
+type Given = Partial<ChildFlowsSettings & { connections: Connections; allowConnections: readonly string[] | null; models: ModelAccess }>;
 
 /**
  * `ChildFlows` over the temporary root, its logs under `<root>/runs`, on a held clock: its preflight
@@ -128,7 +132,7 @@ function childRuns(options: Given = {}): ChildFlows {
     skillsFor: () => null,
     preflight: () => {},
     memories: { bind: () => ({}), drift: (drift) => `drift ${drift.input}`, scrub: (error) => error },
-    ...(options.models === undefined ? { connections: false } : {}),
+    ...(options.models === undefined ? { connections: false, allowConnections: null } : {}),
     ...options,
   } as ChildFlowsOptions);
   return runs;
@@ -245,6 +249,7 @@ test(
       },
       onConsole: ({ text }) => void calls.push(`console ${text}`),
       connections: false,
+      allowConnections: null,
     });
     runs = children;
     await chat(children).start(await flow(CHATTY), {}, { project: "p" });
@@ -360,7 +365,36 @@ test("a child given connections isn't started with a memory that embeds on the e
   );
 });
 
-test("the driver needs connections or models, and refuses both", () => {
+test(
+  "a child is held to the list its driver was given, and can't widen it",
+  async () => {
+    const own = join(root, "auth.json");
+    await seedLogin(own, { provider: "openai", key: "sk-own", model: "gpt-5.5" });
+    await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
+    const asks = (connection: string) =>
+      flow(
+        `id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: "return '${connection}'"}\n` +
+          '  a: {kind: agent, prompt: hi, llm_config: {connection: "${pick.output}"}}\noutput: ${a.output}\n',
+      );
+    const requests = await besideDecoys({}, (env) =>
+      withFetch(responsesText("ok"), async (sent) => {
+        const allowConnections = ["openai"];
+        const children = childRuns({ env, connections: own, allowConnections });
+        allowConnections.push("anthropic");
+        const owner = chat(children);
+        expect(await settled(children, (await owner.start(await asks("openai"), {})).id)).toMatchObject({ output: "ok" });
+        const held = await owner.start(await asks("anthropic"), {});
+        expect(await settled(children, held.id)).toMatchObject({ status: "stopped", stop: { connection: "anthropic" } });
+        expect(inspectRun(held.log).stop).toMatchObject({ connection: "anthropic", code: "provider.connection_missing" });
+        return sent;
+      }),
+    );
+    expect(requests.map(({ headers }) => headers.get("authorization"))).toEqual(["Bearer sk-own"]);
+  },
+  TIMEOUT,
+);
+
+test("the driver needs connections and what it may use of them, or models, and refuses both", () => {
   const options = {
     codeRoot: root,
     logDir: join(root, "runs"),
@@ -376,23 +410,35 @@ test("the driver needs connections or models, and refuses both", () => {
     "pass new ConnectionStore(null, { env }) for the environment's store";
   // @ts-expect-error: the type asks for one of them too.
   expect(() => new ChildFlows(options)).toThrow(new TypeError(needed));
+  const all = { allowConnections: null };
   for (const none of [null, undefined]) {
     const connections = none as unknown as false;
-    expect(() => new ChildFlows({ ...options, connections })).toThrow(new TypeError(needed));
+    expect(() => new ChildFlows({ ...options, ...all, connections })).toThrow(new TypeError(needed));
     // @ts-expect-error: no model access is neither.
     expect(() => new ChildFlows({ ...options, models: none })).toThrow(new TypeError(needed));
   }
-  expect(() => new ChildFlows({ ...options, connections: "" })).toThrow("connections must be a store's path");
+  expect(() => new ChildFlows({ ...options, ...all, connections: "" })).toThrow("connections must be a store's path");
+  // @ts-expect-error: the type asks for the list too.
+  expect(() => new ChildFlows({ ...options, connections: false })).toThrow(
+    new TypeError("ChildFlows needs `allowConnections` beside `connections`: the list its parent's run got, or null for all"),
+  );
+  const allowConnections = undefined as unknown as null;
+  expect(() => new ChildFlows({ ...options, connections: false, allowConnections })).toThrow("allowConnections must be a list");
   const models = serving(new ScriptedModel([]));
   // @ts-expect-error: one of them, not both.
-  expect(() => new ChildFlows({ ...options, connections: false, models })).toThrow(
+  expect(() => new ChildFlows({ ...options, ...all, connections: false, models })).toThrow(
     "models and connections can't be given together",
   );
   for (const none of [null, undefined]) {
     const connections = none as undefined;
     expect(() => new ChildFlows({ ...options, models, connections })).toThrow("connections must be a store's path");
   }
-  for (const given of [{ models }, { connections: false }, { connections: join(root, "auth.json") }] as const) {
+  // @ts-expect-error: a model access has its own list.
+  expect(() => new ChildFlows({ ...options, models, allowConnections: ["work"] })).toThrow(
+    "models and allowConnections can't be given together",
+  );
+  const own = join(root, "auth.json");
+  for (const given of [{ models }, { connections: false, ...all }, { connections: own, allowConnections: ["work"] }] as const) {
     expect(new ChildFlows({ ...options, ...given })).toBeInstanceOf(ChildFlows);
   }
 });
@@ -4826,6 +4872,12 @@ function reporting(children: ChildFlows, log: string, more: Partial<ChildFlowOwn
   return children.owner({ runId: CHAT, group: "flows", label: "yian-chat", people: ["the user"], log, inbox: "news", ...more });
 }
 
+/** ECHO whose turns an agent answers, on the connection `work`. */
+const TALK = ECHO.replace(
+  /      reply:\n {8}kind: code\n[^]*?"echo: "[^\n]*\n/,
+  "      reply: {kind: agent, input: {said: \"$${texts.output}\"}, prompt: \"$${said}\", llm_config: {connection: work}}\n",
+);
+
 /** The reports sent to the owner's run at `log`, oldest first: each one's author and text, and its send's `by` and key. */
 function reports(log: string) {
   return readRunLog(log).flatMap(({ record }) => {
@@ -5189,7 +5241,7 @@ describe("reports", () => {
           await settled(children, "r1");
           const { seq } = children.status("r1");
           await call(tools, "message", { run: "r1", inbox: "messages", text: "hi" });
-          expect((await settled(children, "r1", seq)).note).toBe(`couldn't move the run: ${unread}`);
+          expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", stop: { code: "storage" } });
           await until(() => reports(log).length > 0);
 
           const { start } = starting({ echo: await flow(ECHO) });
@@ -6083,6 +6135,538 @@ describe("background calls", () => {
       await expect(starting(grandOwner, "yian-chat")).rejects.toThrow("reads as `yian-chat`, one of the people");
       // Before anything is written: no child took an id.
       expect(children.live().map((child) => child.id)).toEqual(["r1"]);
+    },
+    TIMEOUT,
+  );
+});
+
+describe("a child whose connection is lost", () => {
+  const MISSING = "its connection 'work' is missing, so it can't go on. Only a person can fix that: tell the user";
+
+  /** Resolve once `log` holds `count` reports, and then no more as the event loop turns. */
+  const reported = async (log: string, count: number) => {
+    await until(() => reports(log).length >= count);
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(reports(log)).toHaveLength(count);
+    return reports(log).at(-1)!;
+  };
+
+  /**
+   * TALK started by a model's owner on the saved connection `work`, its first message answered. `lose` removes the
+   * login and returns what puts it back; `say` sends the child a message and returns the status it settles in.
+   * The child may use the connections `allow` names, by default all.
+   */
+  async function talking(allow: readonly string[] | null = null) {
+    const rig = new ConnectionRig(join(root, "host"));
+    await rig.save("work", "sk-a");
+    const log = await boss();
+    const models = { ...recording(rig.env, answers("ok")), allow };
+    const children = childRuns({ env: rig.env, models });
+    const owner = reporting(children, log);
+    const tools = childFlows(owner);
+    const started = await owner.start(await flow(TALK), {});
+    await settled(children, "r1");
+    let sent = 0;
+    const say = async (text: string) => {
+      const { seq } = children.status("r1");
+      await call(tools, "message", { run: "r1", inbox: "messages", text }, `${CHAT}/reply/${++sent}/0`);
+      return settled(children, "r1", seq);
+    };
+    const lose = async () => {
+      const saved = readFileSync(rig.auth);
+      await rig.store.remove("work");
+      return () => writeFileSync(rig.auth, saved, { mode: 0o600 });
+    };
+    expect(await say("hi")).toMatchObject({ status: "waiting", replies: ["ok"] });
+    expect((await reported(log, 1)).text).toBe('run r1 waits for a message on inbox "messages"; said "ok"');
+    return { rig, log, models, children, owner, tools, started, say, lose };
+  }
+
+  test(
+    "is stopped, not failed: the owner's model reads once why, in words it can act on, and the child goes on once it is back",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const { rig, log, children, tools, started, say, lose, models } = await talking();
+          const putBack = await lose();
+          const stop = { code: "provider.connection_missing", connection: "work" };
+          const stopped = await say("one");
+          expect(stopped).toEqual({ run: "r1", status: "stopped", stop, note: MISSING, log: started.log, seq: stopped.seq } as ChildStatus);
+          expect(await reported(log, 2)).toEqual({
+            author: "echo r1",
+            text: `run r1 stopped: ${MISSING}`,
+            by: { kind: "run", name: "echo r1", run: `${CHAT}-r1` },
+            key: null,
+          });
+          // It is refused the same way each time it is tried, which is no news, and leaves its log to go on with.
+          const { length } = readRunLog(started.log);
+          for (const text of ["two", "three"]) expect((await say(text)).stop).toEqual(stop as never);
+          children.nudge("r1");
+          await reported(log, 2);
+          expect(readRunLog(started.log)).toHaveLength(length + 2);
+          expect(inspectRun(started.log).status).toBe("stopped");
+          expect(children.live().map(({ id, status }) => [id, status.status])).toEqual([["r1", "stopped"]]);
+
+          // What its owner's model reads of it, whichever tool shows it.
+          const shown = await call(tools, "status", { run: "r1" });
+          expect(shown).toEqual({ run: "r1", status: "stopped", stop, note: MISSING, log: started.log });
+          for (const read of [shown, ...reports(log)]) {
+            const text = JSON.stringify(read).replace(started.log, "");
+            for (const hidden of ["advance(", "rebind", "sk-a", rig.auth, root]) expect(text).not.toContain(hidden);
+          }
+
+          putBack();
+          const seqs: string[] = [];
+          const { seq } = children.status("r1");
+          children.nudge("r1");
+          for (let at = seq; seqs.at(-1) !== "waiting"; ) {
+            const next = await children.next("r1", at);
+            seqs.push(next.status);
+            at = next.seq;
+          }
+          expect(seqs).toEqual(["running", "waiting"]);
+          expect(children.status("r1").replies).toEqual(["ok", "ok"]);
+          expect((await reported(log, 3)).text).toBe('run r1 waits for a message on inbox "messages"; said "ok", "ok"');
+          expect(new Set(models.requests.map(keyOf))).toEqual(new Set(["sk-a"]));
+
+          // Lost again once it moved, it is news again.
+          await lose();
+          await say("four");
+          expect((await reported(log, 4)).text).toBe(`run r1 stopped: ${MISSING}`);
+          // So is another reason, while it hasn't moved.
+          await rig.save("work", "sk-b");
+          const changed = "its connection 'work' was replaced or changed, so it can't go on. Only a person can fix that: tell the user";
+          expect(await say("five")).toMatchObject({ stop: { ...stop, code: "provider.connection_changed" }, note: changed });
+          expect((await reported(log, 5)).text).toBe(`run r1 stopped: ${changed}`);
+        },
+      );
+      // The host reads the fault itself, as often as the owner's model reads of it.
+      expect(warnings).toEqual([
+        expect.stringContaining("run r1 stopped: connection 'work' this run uses is gone; put back the login file"),
+        expect.stringContaining("run r1 stopped: connection 'work' this run uses is gone"),
+        expect.stringContaining("run r1 stopped: connection 'work' this run uses changed since the run bound it"),
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * A child of two agents on the saved connection `work`, lost as the first one woke with its answer: the child is
+   * `stopped`, while its log still waits. `goOn` puts the login back and nudges it; `asked` runs as its model is
+   * asked again, with what takes the login away.
+   */
+  async function stoppedAsItWoke(asked: (lose: () => void, children: ChildFlows) => void) {
+    const rig = new ConnectionRig(join(root, "host"));
+    await rig.save("work", "sk-a");
+    const saved = readFileSync(rig.auth);
+    const log = await boss();
+    const lose = () => writeFileSync(rig.auth, without, { mode: 0o600 });
+    const models = recording(rig.env, (_sent, count) => {
+      if (count === 1) return toolReply("ask_user", JSON.stringify({ question: "Go?" }));
+      if (count === 2) asked(lose, children);
+      return responsesText("ok");
+    });
+    const children = childRuns({ env: rig.env, models });
+    const owner = reporting(children, log);
+    const two = `id: two
+name: two
+nodes:
+  a: {kind: agent, prompt: hi, tools: [ask_user], llm_config: {connection: work}}
+  b: {kind: agent, depends_on: [a], prompt: hi, llm_config: {connection: work}}
+output: "\${b.output}"
+`;
+    const started = await owner.start(await flow(two), {});
+    const { asks, seq } = await settled(children, "r1");
+    await reported(log, 1);
+    await rig.store.remove("work");
+    const without = readFileSync(rig.auth);
+    await owner.answer("r1", asks![0]!.call, "yes");
+    expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", note: MISSING });
+    await reported(log, 2);
+    expect(inspectRun(started.log).status).toBe("waiting");
+    const goOn = () => {
+      writeFileSync(rig.auth, saved, { mode: 0o600 });
+      children.nudge("r1");
+    };
+    return { log, children, started, goOn };
+  }
+
+  test(
+    "that stopped as it woke is `running` while it goes on, and is told of again when it is lost again",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          // Lost again as the first agent goes on, before the second starts.
+          const { log, children, goOn } = await stoppedAsItWoke((lose) => lose());
+          const { seq } = children.status("r1");
+          const next = children.next("r1", seq);
+          goOn();
+          expect(await next).toMatchObject({ status: "running" });
+          expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", note: MISSING });
+          expect((await reported(log, 3)).text).toBe(`run r1 stopped: ${MISSING}`);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "that works again is cancelled by `dispose` as any working child is, not left as `stopped`",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          let left: ReturnType<ChildFlows["dispose"]> | null = null;
+          const { children, started, goOn } = await stoppedAsItWoke((_, driver) => void (left = driver.dispose()));
+          goOn();
+          await until(() => left !== null);
+          expect(await left!).toEqual([]);
+          expect([children.status("r1").status, inspectRun(started.log).status]).toEqual(["cancelled", "cancelled"]);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "isn't asked for twice: a question its owner's model was told of before the stop is no news after it",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          await rig.save("work", "sk-a");
+          const log = await boss();
+          const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")) });
+          const owner = reporting(children, log);
+          const asking = `id: asking
+name: asking
+input: {messages: !Inbox(Any)}
+nodes:
+  sure: {kind: call, call: ask, input: {prompt: "Which region?"}, output: !str}
+  go: {kind: call, call: take, input: {from: "\${input.messages}", take: all}}
+  a: {kind: agent, depends_on: [go], prompt: hi, llm_config: {connection: work}}
+output: "\${sure.output} \${a.output}"
+`;
+          await owner.start(await flow(asking), {});
+          expect((await reported(log, 1)).text).toContain("Which region?");
+          const saved = readFileSync(rig.auth);
+          await rig.store.remove("work");
+          await owner.message("r1", "messages", "go");
+          expect((await reported(log, 2)).text).toBe(`run r1 stopped: ${MISSING}`);
+          writeFileSync(rig.auth, saved, { mode: 0o600 });
+          children.nudge("r1");
+          await until(() => children.status("r1").status === "waiting");
+          expect(children.status("r1").asks).toMatchObject([{ question: "Which region?" }]);
+          await reported(log, 2);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "is stopped by saved logins that can't be read, and goes on once they can",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const { rig, log, children, say } = await talking();
+          const mend = rig.spoil();
+          const note = "the host's saved connections can't be read, so it can't go on. Only a person can fix that: tell the user";
+          const status = await say("one");
+          expect([status.status, status.stop, status.note]).toEqual(["stopped", { code: "storage" }, note]);
+          await say("two");
+          const report = await reported(log, 2);
+          expect([report.text, report.key]).toEqual([`run r1 stopped: ${note}`, null]);
+          mend();
+          const { seq } = children.status("r1");
+          children.nudge("r1");
+          expect(await children.next("r1", seq)).toMatchObject({ status: "running" });
+          expect((await settled(children, "r1")).replies).toEqual(["ok", "ok"]);
+        },
+      );
+      expect(warnings).toEqual([expect.stringContaining(join(root, "host"))]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "is stopped by a lock on the saved logins, and reads that it may go on when it is tried again",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          let busy = true;
+          const move: typeof advance = async (options) => {
+            if (busy) throw new StorageError("Timed out waiting for credential storage", { retryable: true });
+            return advance(options);
+          };
+          const children = childRuns({ advance: move });
+          const log = await boss();
+          const owner = reporting(children, log);
+          await owner.start(await flow(ASK), {});
+          const { asks, seq } = await settled(children, "r1");
+          await reported(log, 1);
+          await owner.answer("r1", asks![0]!.call, "yes");
+          const note = "the host's saved connections are in use, so it stopped. That may pass: anything you send it tries again, or tell the user";
+          const status = await settled(children, "r1", seq);
+          expect([status.status, status.stop, status.note]).toEqual(["stopped", { code: "storage", retryable: true }, note]);
+          // It rests until it is tried again, and stopped the same way it is no news.
+          children.nudge("r1");
+          expect((await reported(log, 2)).text).toBe(`run r1 stopped: ${note}`);
+          busy = false;
+          children.nudge("r1");
+          expect(await settled(children, "r1", children.status("r1").seq)).toMatchObject({ status: "succeeded" });
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "goes on with the connection the host names in its place, one its list allows, and keeps no other rebind",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const { rig, log, models, children, started, say, lose } = await talking(["work", "work-2", "grok"]);
+          const second = await rig.save("work-2", "sk-b");
+          await rig.save("other", "sk-c");
+          await rig.save("grok", "sk-d", { provider: "xai" });
+          await lose();
+          const stopped = await say("one");
+          await reported(log, 2);
+          const text = readFileSync(started.log, "utf8");
+
+          // Each is refused with `advance`'s code, and the child is as it was.
+          for (const [target, code] of [["other", "rebind.target"], ["sk-pasted", "rebind.target"], ["grok", "rebind.provider"]] as const) {
+            const refused = (await rejected(children.rebind("r1", { work: target }))) as RebindRefused;
+            expect([refused.name, refused.code]).toEqual(["RebindRefused", code]);
+            expect(refused.message).not.toContain("sk-pasted");
+          }
+          const misnamed = (await rejected(children.rebind("r1", { "sk pasted": "work-2" }))) as RebindRefused;
+          expect(misnamed.code).toBe("rebind.name");
+          expect(await rejected(children.rebind("r1", { work: 2 } as never))).toBeInstanceOf(TypeError);
+          expect({ ...children.status("r1"), seq: 0 }).toEqual({ ...stopped, seq: 0 });
+          expect(readFileSync(started.log, "utf8")).toBe(text);
+
+          const moving = await children.rebind("r1", { work: "work-2" });
+          expect([moving.status, moving.stop]).toEqual(["running", undefined]);
+          expect(await settled(children, "r1", moving.seq)).toMatchObject({ status: "waiting", replies: ["ok"] });
+          expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-b"]);
+          const { rebound } = readRunLog(started.log).flatMap(({ record }) => (record instanceof RunResumedRecord && record.rebound ? [record] : []))[0]!;
+          expect(rebound["work"]!.id).toBe(second);
+
+          // Lost in its turn, it is the one the stop names beside the run's own name for it.
+          await rig.store.remove("work-2");
+          const stop = { code: "provider.connection_missing", connection: "work", standsFor: "work-2" };
+          const note = MISSING.replace("'work'", "'work', now 'work-2',");
+          expect(await say("two")).toMatchObject({ status: "stopped", stop, note });
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rebind that leaves another name out returns the child still stopped, by that name",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")) });
+          for (const name of ["a", "b", "c"]) await rig.save(name, `sk-${name}`);
+          const asks = (name: string) => `  ${name}: {kind: agent, depends_on: [go], prompt: hi, llm_config: {connection: ${name}}}\n`;
+          const go = '  go: {kind: call, call: ask, input: {prompt: "Go?"}, output: !str}\n';
+          const { log } = await chat(children).start(await flow(`id: two\nname: two\nnodes:\n${go}${asks("a")}${asks("b")}output: "\${a.output}\${b.output}"\n`), {});
+          const { asks: asked } = await settled(children, "r1");
+          for (const name of ["a", "b"]) await rig.store.remove(name);
+          await children.answer("r1", asked![0]!.call, "yes");
+          const { stop } = await settled(children, "r1");
+          const [first, other] = stop?.code !== "storage" && stop?.connection === "a" ? ["a", "b"] : ["b", "a"];
+          const { length } = readRunLog(log);
+          expect(await children.rebind("r1", { [first!]: "c" })).toMatchObject({ status: "stopped", stop: { connection: other } });
+          expect(readRunLog(log)).toHaveLength(length);
+          expect((await children.rebind("r1", { a: "c", b: "c" })).status).toBe("running");
+          expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: "okok" });
+          expect(await children.rebind("r1", { a: "b" })).toEqual(children.status("r1"));
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rebind that is refused loses nothing else the child was to do: a message, its timer",
+    async () => {
+      const rig = new ConnectionRig(join(root, "host"));
+      for (const name of ["work", "work-2"]) await rig.save(name, `sk-${name}`);
+      const { scheduler, open } = heldScheduler();
+      const models = recording(rig.env, answers("ok"));
+      // A pass that is done stays so, unseen, while `held` is set.
+      let held: Promise<void> | null = null;
+      const move: typeof advance = async (options) => {
+        const result = await advance(options);
+        await held;
+        return result;
+      };
+      const children = childRuns({ env: rig.env, models, scheduler, advance: move });
+      const owner = chat(children);
+      const talk = await owner.start(await flow(TALK), {});
+      await settled(children, "r1");
+
+      const { promise, resolve: release } = Promise.withResolvers<void>();
+      held = promise;
+      await owner.message("r1", "messages", "one");
+      await until(() => inspectRun(talk.log).status === "waiting" && models.requests.length === 1);
+      await owner.message("r1", "messages", "two");
+      const refused = rejected(children.rebind("r1", { work: "nope" }));
+      release();
+      expect(await refused).toBeInstanceOf(RebindRefused);
+      await until(() => children.status("r1").replies?.length === 2);
+
+      // Asked together, each is made in turn.
+      const [nope, second] = [{ work: "nope" }, { work: "work-2" }];
+      const rebinds = [rejected(children.rebind("r1", nope)), children.rebind("r1", second), children.rebind("r1", second)];
+      expect(await Promise.all(rebinds)).toMatchObject([expect.any(RebindRefused), { status: "waiting" }, { status: "waiting" }]);
+      await owner.message("r1", "messages", "three");
+      await until(() => children.status("r1").replies?.length === 3);
+      expect(models.requests.map(keyOf)).toEqual(["sk-work", "sk-work", "sk-work-2"]);
+
+      const nap = `  nap: {kind: call, call: sleep, depends_on: [a], input: {for: "1m"}}\n`;
+      const start = "id: nap\nname: nap\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: {connection: work}}\n";
+      await owner.start(await flow(`${start}${nap}output: \${a.output}\n`, "nap.yaml"), {});
+      const waits = { status: "waiting", wake_at: "2026-01-01T00:01:00.000Z" };
+      expect(await settled(children, "r2")).toMatchObject(waits);
+      expect(await children.rebind("r2", { work: "work-2" })).toMatchObject(waits);
+      expect(await rejected(children.rebind("r2", { work: "nope" }))).toBeInstanceOf(RebindRefused);
+      open();
+      await until(() => children.status("r2").status === "succeeded");
+      expect(await children.rebind("r2", { work: "work" })).toEqual(children.status("r2"));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rebind that `dispose` comes before leaves the child as it is, and says so",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const { rig, children, started, say, lose } = await talking();
+          await rig.save("work-2", "sk-b");
+          await lose();
+          await say("one");
+          const text = readFileSync(started.log, "utf8");
+          const note = "the runs were disposed";
+          const pending = children.rebind("r1", { work: "work-2" });
+          const left = children.dispose();
+          expect(await pending).toMatchObject({ status: "stopped", note });
+          expect(await left).toMatchObject([{ kind: "stopped" }]);
+          expect(await children.rebind("r1", { work: "work-2" })).toMatchObject({ status: "stopped", note });
+          expect(readFileSync(started.log, "utf8")).toBe(text);
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "is neither when saved logins can't be read at its start, which the start throws",
+    async () => {
+      const rig = new ConnectionRig(join(root, "host"));
+      await rig.save("work", "sk-a");
+      rig.spoil();
+      const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")) });
+      expect(await rejected(chat(children).start(await flow(TALK), {}))).toBeInstanceOf(StorageError);
+      expect(children.live()).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "tells the host what stopped it, and why a rebind is refused, as `memories.scrub` leaves it",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          await rig.save("work", "sk-a");
+          const scrub = (error: unknown) => new Error(`scrubbed: ${(error as Error).name}`);
+          const memories = { bind: () => ({}), drift: () => "", scrub };
+          const children = childRuns({ env: rig.env, models: recording(rig.env, answers("ok")), memories });
+          await chat(children).start(await flow(TALK), {});
+          const { seq } = await settled(children, "r1");
+          await rig.store.remove("work");
+          await children.message("r1", "messages", "one");
+          expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", note: MISSING });
+          expect((await rejected(children.rebind("r1", { work: "nope" }))) as Error).toMatchObject({ message: "scrubbed: RebindRefused" });
+        },
+      );
+      expect(warnings).toEqual(["run r1 stopped: scrubbed: ConnectionFault"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "isn't stopped by a pass that ends as `dispose` halts it",
+    async () => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          let passing = false;
+          const move: typeof advance = async ({ signal }) => {
+            passing = true;
+            await until(() => signal!.aborted);
+            throw new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+          };
+          const children = childRuns({ advance: move });
+          await chat(children).start(await flow(ASK), {});
+          const waiting = await settled(children, "r1");
+          children.nudge("r1");
+          await until(() => passing);
+          expect(await children.dispose()).toMatchObject([{ run: "r1", kind: "question" }]);
+          expect(children.status("r1")).toEqual(waiting);
+        },
+      );
+      expect(warnings).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "can be cancelled, or left for a later process with its log as it was",
+    async () => {
+      await withWarnings(
+        () => {},
+        async () => {
+          const { rig, children, owner, tools, started, say, lose } = await talking();
+          const second = await owner.start(await flow(TALK, "second.yaml"), {});
+          await settled(children, "r2");
+          const putBack = await lose();
+          await say("one");
+          await owner.message("r2", "messages", "two");
+          expect(await settled(children, "r2", children.status("r2").seq)).toMatchObject({ status: "stopped" });
+
+          await call(tools, "stop", { run: "r2" });
+          expect(await settled(children, "r2")).toMatchObject({ status: "cancelled" });
+          expect(inspectRun(second.log).status).toBe("cancelled");
+
+          const text = readFileSync(started.log, "utf8");
+          expect(await children.dispose()).toEqual([{ run: "r1", kind: "stopped", log: started.log }]);
+          expect(readFileSync(started.log, "utf8")).toBe(text);
+          putBack();
+          expect((await advance({ log: started.log, env: rig.env, models: recording(rig.env, answers("later")) })).status).toBe("waiting");
+        },
+      );
     },
     TIMEOUT,
   );

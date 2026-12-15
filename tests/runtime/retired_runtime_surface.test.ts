@@ -107,12 +107,13 @@ test("only the final log-only runtime and run API remain", () => {
     signal: true,
     env: true,
     connections: true,
+    allowConnections: true,
     scheduler: true,
     random: true,
     models: true,
     background: true,
   };
-  expect(Object.keys(options)).toHaveLength(20);
+  expect(Object.keys(options)).toHaveLength(21);
   expect(run.runFlow.length).toBe(2);
   const advanceOptions: Record<keyof run.AdvanceOptions, true> = {
     log: true,
@@ -132,6 +133,7 @@ test("only the final log-only runtime and run API remain", () => {
     signal: true,
     env: true,
     connections: true,
+    allowConnections: true,
     scheduler: true,
     random: true,
     models: true,
@@ -140,7 +142,7 @@ test("only the final log-only runtime and run API remain", () => {
     checkLlmConfigs: true,
     checkOnly: true,
   };
-  expect(Object.keys(advanceOptions)).toHaveLength(24);
+  expect(Object.keys(advanceOptions)).toHaveLength(25);
   expect(run.advance.length).toBe(1);
 
   const result = new run.RunResult({ input: {}, status: "succeeded", runId: "r1", log: null });

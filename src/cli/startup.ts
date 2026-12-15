@@ -431,7 +431,7 @@ export function agentConnections(
     const requested = resolveRequested(view, config);
     const provider = requested?.provider ?? config["provider"] ?? null;
     if (requested !== null && requested.connection === null) {
-      const message = absentConnection(requested.name, { provider, isDefault: (config["connection"] ?? null) === null });
+      const message = absentConnection(view, requested.name, { provider, isDefault: (config["connection"] ?? null) === null });
       throw new ConnectionFault({ code: "provider.connection_missing", connection: requested.name, provider, message });
     }
     // A call-time agent with no provider yet: its model call says what it lacks.

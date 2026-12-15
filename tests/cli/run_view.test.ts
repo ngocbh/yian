@@ -730,6 +730,22 @@ describe("a run's view: questions and held calls", () => {
     expect(presses).toEqual([]);
   });
 
+  test("a run that is stopped says why under its name, and a picked question keeps the box until the run waits again", () => {
+    let now: ChildStatus = { ...waiting, asks: [{ call: "c1", question: "Which colour?" }] };
+    const { view, presses, rows } = viewOf(() => now, ["notes"]);
+    view.key(TAB);
+    rows();
+    const stop = { code: "provider.connection_missing", connection: "work", standsFor: "work-2" } as const;
+    now = { ...waiting, status: "stopped", stop, note: "Only a person can fix that: tell the user" };
+    expect(rows()[0]).toEndWith("● stopped");
+    expect(rows()[1]).toBe("why  its connection 'work', now 'work-2', is missing");
+    expect(rows().join("\n")).not.toContain("tell the user");
+    view.key(typed("red"));
+    view.key(ENTER);
+    expect(presses).toEqual([]);
+    expect(rows().slice(-6, -3)).toEqual(["the run is stopped; its question comes back when it waits", top("Which colour?"), boxRow("> red")]);
+  });
+
   test("a note or outcome holds a question on one line", async () => {
     let now: ChildStatus = { ...waiting, asks: [{ call: "c1", question: "Which?\napprove it?" }, { call: "c2", question: "Next\nline" }] };
     const { view, rows } = viewOf(() => now, []);
@@ -935,7 +951,7 @@ describe("a run's view over a child of the assistant's", () => {
       logDir: join(tmp, "runs"),
       env,
       llmConfig: XAI,
-      ...(model === undefined ? { connections: false } : { models: serving(model, env) }),
+      ...(model === undefined ? { connections: false, allowConnections: null } : { models: serving(model, env) }),
       scheduler: heldScheduler().scheduler,
       skillsFor: () => null,
       preflight: () => {},

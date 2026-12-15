@@ -270,6 +270,40 @@ describe("a run that waits, with nothing to start", () => {
   });
 });
 
+describe("under a host's allow-list", () => {
+  const FLOW = [asking("a", "{connection: work}")];
+
+  test("a connection the list leaves out isn't one to rebind to", async () => {
+    const { rig, models, options } = await answered(FLOW, () => {}, ["work-2"]);
+    const held = { ...options, models: { ...models, allow: ["work"] } };
+    expect(await refused(rig, held, { work: "work-2" }, "rebind.target")).not.toContain("work-2");
+  });
+
+  test("a rebind made under a wide list doesn't carry into a call whose list leaves out the new connection", async () => {
+    const { rig, models, options } = await answered(FLOW, () => {}, ["work-2"]);
+    const wide = { ...models, allow: ["work", "work-2"] };
+    // The call that rebinds ends before the agent has called its model.
+    const stop = { onEvent: stopAtCall, rebind: { work: "work-2" } };
+    await rejected(advance({ ...options, models: wide, ...stop }));
+    expect(rig.rebound().map((each) => each["work"]![0])).toEqual(["work-2"]);
+    const before = rig.text();
+    const narrow = { ...options, models: { ...models, allow: ["work"] } };
+    const error = (await rejected(advance(narrow))) as ConnectionFault;
+    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "work" });
+    expect(error.message).toContain("connection 'work', named 'work-2' now, isn't one the host allows here");
+    expect(rig.text()).toBe(before);
+    // A list is judged by the new one's name too once that one is gone, so it isn't to blame then.
+    const saved = readFileSync(rig.auth);
+    await rig.store.remove("work-2");
+    const listed = { ...options, models: { ...models, allow: ["work-2"] } };
+    expect(await rejected(advance(listed))).toMatchObject({ message: expect.stringContaining("which stands for 'work-2', is gone") });
+    writeFileSync(rig.auth, saved, { mode: 0o600 });
+    // Back to the one the list holds, or on with a list that holds the new one.
+    expect((await advance({ ...narrow, rebind: { work: "work" } })).output).toBe("done");
+    expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-a"]);
+  });
+});
+
 describe("a name no agent has bound yet", () => {
   const first = 'pick: {kind: code, output: !str , code: "return \'gone\'"}';
 

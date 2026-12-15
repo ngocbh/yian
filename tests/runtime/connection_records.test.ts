@@ -65,7 +65,7 @@ const payloadOf = (record: RunRecord) =>
   (JSON.parse(encodeRecord(new RecordEnvelope(SCHEMA_VERSION, "r", 0, record))) as { payload: Record<string, unknown> }).payload;
 
 /** The start of a run with no agent and `fields`. */
-const runStarted = (fields: { ownConnections?: boolean } = {}) =>
+const runStarted = (fields: { ownConnections?: boolean; limitedConnections?: boolean } = {}) =>
   new RunStartedRecord({
     flowFingerprint: "a".repeat(64),
     startWiringOverride: {},
@@ -249,17 +249,43 @@ describe("a resume that rebinds", () => {
   });
 });
 
-describe("own_connections", () => {
-  test("is recorded for a run whose host gave it its connections, and left out for any other", () => {
-    expect(payloadOf(runStarted({ ownConnections: true }))["own_connections"]).toBe(true);
-    expect(decoded(runStarted({ ownConnections: true })).ownConnections).toBe(true);
-    expect(payloadOf(runStarted())).not.toHaveProperty("own_connections");
-    expect(decoded(runStarted()).ownConnections).toBe(false);
+describe.each([
+  ["own_connections", "ownConnections", "a run on the environment's saved connections"],
+  ["limited_connections", "limitedConnections", "a run that may use any connection"],
+] as const)("%s", (key, field, absent) => {
+  test("is recorded for a run whose host gave it that, and left out for any other", () => {
+    expect(payloadOf(runStarted({ [field]: true }))[key]).toBe(true);
+    expect(decoded(runStarted({ [field]: true }))[field]).toBe(true);
+    expect(payloadOf(runStarted())).not.toHaveProperty(key);
+    expect(decoded(runStarted())[field]).toBe(false);
   });
 
   test("is read as true alone", () => {
-    const given = (value: unknown) => () => decoded(runStarted(), (payload) => void (payload["own_connections"] = value));
-    expect(given(false)).toThrow("own_connections must be true; a run on the environment's saved connections leaves it out");
-    expect(given("/path/auth.json")).toThrow("own_connections must be a boolean");
+    const given = (value: unknown) => () => decoded(runStarted(), (payload) => void (payload[key] = value));
+    expect(given(false)).toThrow(`${key} must be true; ${absent} leaves it out`);
+    expect(given("/path/auth.json")).toThrow(`${key} must be a boolean`);
+  });
+});
+
+describe("limited_connections of a resume", () => {
+  test("is recorded for one held to a list, left out for any other, and read as true alone", () => {
+    const held = new RunResumedRecord([], 0, [], { limitedConnections: true });
+    const not = new RunResumedRecord([], 0);
+    expect([payloadOf(held)["limited_connections"], decoded(held).limitedConnections]).toEqual([true, true]);
+    expect(payloadOf(not)).not.toHaveProperty("limited_connections");
+    expect(decoded(not).limitedConnections).toBe(false);
+    expect(() => decoded(not, (payload) => void (payload["limited_connections"] = false))).toThrow(
+      "limited_connections must be true; a resume that may use any connection leaves it out",
+    );
+    expect(() => new RunResumedRecord([], 0, [], { limitedConnections: 1 as never })).toThrow("limited_connections must be a boolean");
+  });
+
+  test("holds the run for good: a later resume without a list doesn't undo it", () => {
+    const { log, state } = running();
+    expect(state.limitedConnections).toBe(false);
+    for (const limitedConnections of [true, false]) {
+      commitPrepared(log, state, prepareRunResumed(state, { numWorkers: 0, limitedConnections }));
+      expect(state.limitedConnections).toBe(true);
+    }
   });
 });

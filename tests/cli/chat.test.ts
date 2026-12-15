@@ -26,6 +26,7 @@ import { type CliIo, holdForRefresh, UsageError, type Writer } from "../../src/c
 import { type ChatModel, EventStream, TextDelta } from "../../src/llm/events.ts";
 import { MediaPart, type Message, type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
@@ -1152,6 +1153,41 @@ test(
     );
     expect(listening).toEqual([1]);
     expect(signals.listenerCount("SIGINT")).toBe(0);
+  },
+  TIMEOUT,
+);
+
+test(
+  "/exit with a child stopped by a lost connection prints its log and how it goes on",
+  async () => {
+    writeFileSync(join(root, "ask.yaml"), ASK);
+    const { io, stdin, stderr, screen } = chatIo({ tty: true });
+    let answered = false;
+    const model = new AnsweringModel((request, count) => {
+      if (count === 1) return callReply(["flows_start", { flow: "ask.yaml", inputs: {} }, "c1"]);
+      const call = askedCall(request);
+      if (answered || call === null) return textReply("ok");
+      answered = true;
+      return callReply(["flows_answer", { run: "r1", call, answer: "eu" }, "c2"]);
+    });
+    const lost = () => {
+      throw new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+    };
+    const chatting = runChat(io, model, undefined, { deps: { runId: "chat-6", children: { advance: lost } } });
+    await until(() => screen().includes("You:"));
+    stdin.write(`run it${ENTER}`);
+    await until(() => screen().includes("Run ask.yaml"));
+    stdin.write(ENTER);
+    // The stop reaches the assistant in a turn of its own.
+    const why = "run r1 stopped: its connection 'work' is missing, so it can't go on. Only a person can fix that: tell the user";
+    await until(() => model.requests.some((request) => reportsShown(request).some((message) => message.text() === why)));
+    stdin.write(`/exit${ENTER}`);
+    expect((await chatting).code).toBe(0);
+    const child = join(home, ".yian", "runs", "chat-6-r1", "log.jsonl");
+    expect(stderr()).toContain(
+      `run r1 is stopped until its connection works again; its log: ${child}\n` +
+        `  then continue with: yian run --resume ${child}\n`,
+    );
   },
   TIMEOUT,
 );

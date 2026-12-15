@@ -446,6 +446,10 @@ no step reads it, as when the flow waits for a message there, there is nothing t
 the flow's next step runs as it would have. The flow goes on; to end it, ask the assistant to stop
 it.
 
+When a connection a flow uses is gone or was replaced, or your saved connections can't be read, the flow is
+`stopped`, and its view says why. Once that is put right, a message to the flow has it try again; for a flow
+that takes none, leave the chat and resume it from its log.
+
 ### A flow's view
 
 Enter on a flow in the list opens its view: its progress, each message sent to it and who sent it,
@@ -514,10 +518,11 @@ and the run log keeps it. If you did, revoke it.
 
 ### Leaving the chat
 
-When the chat ends, running flows are cancelled. A flow left waiting prints its log:
+When the chat ends, running flows are cancelled. A flow left waiting or stopped prints its log:
 
 - waiting on a timer (a `sleep` or a timeout): `yian run --resume LOG` continues it;
-- waiting on an answer or a message: it can't be continued outside the chat.
+- waiting on an answer or a message: it can't be continued outside the chat;
+- stopped: `yian run --resume LOG` continues it once its connection works again.
 
 The chat itself can't be resumed.
 

@@ -41,7 +41,16 @@ import * as yian from "../src/index.ts";
 import type { Embed } from "../src/llm/embeddings.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import { ENV_CONNECTION_VARIABLES, PROVIDER_BASE_URL_ENV } from "../src/llm_clients/api_key_env.ts";
-import { ConnectionStore, defaultEmbed, defaultModelAccess, isStorageError } from "../src/llm_clients/index.ts";
+import {
+  chatModelFromConfig,
+  chatModelTakesImages,
+  ConnectionStore,
+  defaultEmbed,
+  defaultModelAccess,
+  embedderFromConfig,
+  isStorageError,
+} from "../src/llm_clients/index.ts";
+import { chatModelTarget } from "../src/llm_clients/factory.ts";
 import {
   advance,
   agentCall,
@@ -1858,6 +1867,234 @@ output: \${b.output}
     });
     expect(existsSync(log)).toBe(false);
     expect(readFileSync(waiting).equals(before)).toBe(true);
+  });
+
+  describe("allowConnections: the only ones of them a run may use", () => {
+    /** The host's own store, its login `openai` the default, and `anthropic` beside it. */
+    async function ownStore(): Promise<string> {
+      const own = ownPath();
+      await seedLogin(own, { provider: "openai", key: OWN_KEY, model: "gpt-5.5" });
+      await seedLogin(own, { provider: "anthropic", key: "sk-ant-own", model: "claude-y", makeDefault: false });
+      return own;
+    }
+
+    /** A memory in a new folder, on `embed`. */
+    const memory = (embed: Embed) =>
+      new yian.VectorDBMemory({ path: join(mkdtempSync(join(ROOT, "vector-")), "cases.db"), embedding: { provider: "openai", model: "small" }, embed });
+
+    test("a run and its resume are each held to the list given then, as it was given", async () => {
+      const connections = await ownStore();
+      const requests = await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async (sent) => {
+          const allow = ["openai"];
+          const cases = memory(defaultEmbed(runEnv, { connections, allow }));
+          const flow = await loadFlow(TWO_AGENTS, { env: runEnv });
+          const options = { log: freshLog(), env: runEnv, connections, allowConnections: allow };
+          const running = runFlow(flow, { cases }, options);
+          // The host's list is its own to change.
+          allow.push("anthropic");
+          const missing = { code: "provider.connection_missing", connection: "anthropic" };
+          expect(await rejected(running)).toMatchObject(missing);
+          const before = readFileSync(options.log, "utf8");
+          expect(before).not.toMatch(/"allow\w*":/i);
+          expect(await rejected(advance({ ...options, allowConnections: ["openai"], memory: { cases } }))).toMatchObject(missing);
+          expect(readFileSync(options.log, "utf8")).toBe(before);
+          const resumed = await advance({ ...options, memory: { cases } });
+          expect(resumed.status, resumed.failure?.message).toBe("succeeded");
+          return sent;
+        }),
+      );
+      expect(requests.map(keyOf)).toEqual([OWN_KEY, "sk-ant-own", OWN_KEY]);
+    });
+
+    test("an unfinished run held to a list is refused an advance that leaves it out, before it changes", async () => {
+      const connections = await ownStore();
+      await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async () => {
+          const flow = await loadFlow(TWO_AGENTS, { env: runEnv });
+          const given = { env: runEnv, connections };
+          const list = ["openai", "anthropic"];
+          const cases = memory(defaultEmbed(runEnv, { connections, allow: list }));
+          const onEvent = (event: RunEvent) => {
+            if (event instanceof NodeStarted) throw new Error("host stopped");
+          };
+          // What each is started with, and what lets it go on.
+          for (const [allowConnections, next] of [
+            [list, { ...given, allowConnections: list }],
+            [list, { ...given, allowConnections: null }],
+            [list, { env: runEnv, models: defaultModelAccess(runEnv, { connections, allow: null }) }],
+            [null, given],
+          ] as const) {
+            const log = freshLog();
+            await rejected(runFlow(flow, { cases }, { ...given, log, allowConnections, onEvent }));
+            const before = readFileSync(log, "utf8");
+            expect(before.includes('"limited_connections":true')).toBe(allowConnections !== null);
+            const resume = { log, memory: { cases } };
+            for (const forgot of allowConnections === null ? [] : [given, { env: runEnv, models: defaultModelAccess(runEnv, { connections }) }]) {
+              const error = (await rejected(advance({ ...resume, ...forgot }))) as Error;
+              expect([error instanceof RangeError, error.message]).toEqual([
+                true,
+                `run log ${log} was held to a list of connections; pass it again, or null for all (advance({ log, allowConnections }))`,
+              ]);
+            }
+            expect(readFileSync(log, "utf8")).toBe(before);
+            const done = await advance({ ...resume, ...next });
+            expect(done.status, done.failure?.message).toBe("succeeded");
+            // A finished run gives its result without one.
+            expect((await advance({ ...resume, ...given })).output).toEqual(done.output);
+          }
+        }),
+      );
+    });
+
+    test("a run first held to a list by an advance needs one from then on", async () => {
+      const connections = await ownStore();
+      await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async () => {
+          const given = { log: freshLog(), env: runEnv, connections };
+          const access = { log: given.log, env: runEnv, models: defaultModelAccess(runEnv, { connections, allow: ["openai"] }) };
+          const ask = `id: ask
+name: ask
+nodes:
+  one: {kind: call, call: ask, input: {prompt: "One?"}, output: !str}
+  two: {kind: call, call: ask, depends_on: [one], input: {prompt: "Two?"}, output: !str}
+  three: {kind: call, call: ask, depends_on: [two], input: {prompt: "Three?"}, output: !str}
+output: "\${three.output}"
+`;
+          const tools = { ask: () => pending() };
+          const say = (text: string) => complete(given.log, pendingCalls(given.log)[0]!.callId, { output: text }, { env: runEnv });
+          const listed = () => readFileSync(given.log, "utf8").split('"limited_connections":true').length - 1;
+          for (const held of [{ ...given, allowConnections: ["openai"] }, access]) {
+            given.log = held.log = freshLog();
+            await runFlow(await loadFlow(ask, { env: runEnv }), {}, { ...given, tools });
+            // Nothing moves, so nothing is written.
+            await advance({ ...held, tools });
+            await say("a");
+            // All of them is no list.
+            await advance({ ...given, tools, allowConnections: null });
+            expect(listed()).toBe(0);
+            await say("b");
+            expect((await advance({ ...held, tools })).status).toBe("waiting");
+            expect(listed()).toBe(1);
+            await say("c");
+            const before = readFileSync(given.log, "utf8");
+            expect(((await rejected(advance({ ...given, tools }))) as Error).message).toContain("was held to a list of connections");
+            expect(readFileSync(given.log, "utf8")).toBe(before);
+            expect((await advance({ ...held, tools })).output).toBe("c");
+            expect(listed()).toBe(1);
+          }
+        }),
+      );
+    });
+
+    test("a memory embeds only on a listed connection, and one whose embed has no list is refused", async () => {
+      const connections = await ownStore();
+      const refused =
+        "memory `cases` has a defaultEmbed made without `allow`, and this run was given a list of connections: " +
+        "make it with the same list, defaultEmbed(env, { connections, allow })";
+      const requests = await besideDecoys({}, (runEnv) =>
+        withFetch(answer, async (sent) => {
+          const search = TWO_AGENTS.replace("  first: {kind: agent, prompt: hi}\n", "").replace(", depends_on: [first]", "");
+          const flow = await loadFlow(search, { env: runEnv });
+          const options = { log: freshLog(), env: runEnv, connections, allowConnections: ["anthropic"] };
+          const forgotten = memory(defaultEmbed(runEnv, { connections }));
+          expect(((await rejected(runFlow(flow, { cases: forgotten }, options))) as Error).message).toBe(refused);
+          // As it is when the list came with the host's `models`, at the start and at each advance.
+          const access = { log: options.log, env: runEnv, models: defaultModelAccess(runEnv, { connections, allow: ["anthropic"] }) };
+          expect(((await rejected(runFlow(flow, { cases: forgotten }, access))) as Error).message).toBe(refused);
+          expect(existsSync(options.log)).toBe(false);
+          // One that allows all says so.
+          const all = memory(defaultEmbed(runEnv, { connections, allow: null }));
+          expect((await runFlow(flow, { cases: all }, { ...options, log: freshLog() })).status).toBe("succeeded");
+
+          const allow = ["anthropic"];
+          const held = memory(defaultEmbed(runEnv, { connections, allow }));
+          // The host's list is its own to change.
+          allow.push("openai");
+          const result = await runFlow(flow, { cases: held }, options);
+          expect(result.status).toBe("failed");
+          expect(result.failure!.message).toContain("connection 'openai' isn't one the host allows here");
+          for (const given of [options, access]) {
+            expect(((await rejected(advance({ ...given, memory: { cases: forgotten } }))) as Error).message).toBe(refused);
+          }
+          return sent;
+        }),
+      );
+      expect(requests.map(({ url }) => new URL(url).pathname)).toEqual(["/v1/messages", "/v1/embeddings", "/v1/messages"]);
+    });
+
+    test.each<[string, unknown]>([
+      ["undefined", undefined],
+      ["a name", "work"],
+      ["no names", [1]],
+      ["a name with a space", ["two words"]],
+      ["a variable that is no key's", ["env:HOME"]],
+      ["a key", ["sk-live-4f8a1c9b7d2e"]],
+    ])("%s in its place is refused, before anything is read or written", async (_, given) => {
+      const { log: waiting, flow } = await waitingChat();
+      const before = readFileSync(waiting);
+      const log = freshLog();
+      const allow = given as string[];
+      await besideDecoys({}, async (runEnv) => {
+        const models = { ...serving(new ScriptedModel([])), allow };
+        for (const options of [{ connections: false as const, allowConnections: allow }, { models }]) {
+          const option = "models" in options ? "models.allow" : "allowConnections";
+          for (const refused of [
+            runFlow(chatFlow(), {}, { log, env: runEnv, ...options }),
+            advance({ log: waiting, flow, env: runEnv, ...options }),
+          ]) {
+            const error = (await rejected(refused)) as Error;
+            expect([error instanceof (Array.isArray(given) ? RangeError : TypeError), error.message]).toEqual([true, expect.stringContaining(option)]);
+            expect(error.message).not.toContain("4f8a1c9b7d2e");
+          }
+        }
+        const config = { provider: "openai", model: "gpt-5.5" };
+        for (const make of [
+          () => defaultModelAccess(runEnv, { connections: false, allow }),
+          () => defaultEmbed(runEnv, { connections: false, allow }),
+          () => chatModelTarget(config, { env: runEnv, connections: false, allow }),
+        ]) {
+          expect(make).toThrow(Array.isArray(given) ? "allow lists connection names" : "allow must be a list of connection names");
+        }
+      });
+      expect(existsSync(log)).toBe(false);
+      expect(readFileSync(waiting).equals(before)).toBe(true);
+    });
+
+    test("a list with models is refused: a model access has its own; null, for all, isn't", async () => {
+      const { log: waiting, flow } = await waitingChat();
+      const models = serving(new ScriptedModel([]));
+      const both =
+        "models and allowConnections can't be given together: a model access has its own " +
+        "(defaultModelAccess(env, { connections, allow }))";
+      for (const allowConnections of [["work"], []]) {
+        for (const refused of [
+          runFlow(chatFlow(), {}, { env, models, allowConnections }),
+          advance({ log: waiting, flow, env, models, allowConnections }),
+        ]) {
+          const error = (await rejected(refused)) as Error;
+          expect([error instanceof RangeError, error.message]).toEqual([true, both]);
+        }
+      }
+      expect((await advance({ log: waiting, flow, env, models, allowConnections: null })).status).toBe("waiting");
+    });
+
+    test("a model built outside a run is held to the list it is given", async () => {
+      const connections = await ownStore();
+      await besideDecoys({}, async (runEnv) => {
+        const held = { env: runEnv, connections, allow: ["anthropic"] };
+        const unlisted = "connection 'openai' isn't one the host allows here";
+        expect(() => chatModelTarget({}, held)).toThrow(unlisted);
+        expect(() => chatModelTakesImages({}, held)).toThrow(unlisted);
+        expect(String(await rejected(chatModelFromConfig({}, held)))).toContain(unlisted);
+        expect(String(await rejected(embedderFromConfig({ provider: "openai", model: "small" }, held)))).toContain(unlisted);
+        expect(chatModelTarget({ provider: "anthropic" }, held).model).toBe("claude-y");
+        const access = defaultModelAccess(runEnv, { connections, allow: held.allow });
+        const built = access.createModel({}, { nodeId: "n", signal: new AbortController().signal, onReplayDegraded: () => {} });
+        expect(String(await rejected(built))).toContain(unlisted);
+        expect(() => access.structuredTarget!({})).toThrow(unlisted);
+      });
+    });
   });
 
   test("models with connections is refused: a model access has its own", async () => {

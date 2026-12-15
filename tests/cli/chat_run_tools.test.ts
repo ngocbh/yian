@@ -35,6 +35,7 @@ import type { Embed } from "../../src/llm/embeddings.ts";
 import { type Request, type Response, ToolResultPart } from "../../src/llm/messages.ts";
 import { compareCodeUnits } from "../../src/diagnostics.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { ConnectionStore } from "../../src/llm_clients/index.ts";
 import type { ModelAccess } from "../../src/llm_clients/factory.ts";
 import { advance, inspectRun, RunResult } from "../../src/run.ts";
@@ -1029,9 +1030,14 @@ output: \${hi.output}
   /**
    * The run tools with the authoring tools, over runs whose agents `replies` answer and whose
    * approvals `answer` answers; `requests` holds each approval asked. With `logins`, the runs use
-   * the saved logins that environment names instead.
+   * the saved logins that environment names instead. `more` goes to the runs.
    */
-  function authoringTools(replies: Response[], answer: string | null = "Approve", logins: Env | null = null) {
+  function authoringTools(
+    replies: Response[],
+    answer: string | null = "Approve",
+    logins: Env | null = null,
+    more: Pick<ChatRunsOptions, "advance"> = {},
+  ) {
     const model = new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" });
     runs = new ChatRuns({
       root,
@@ -1042,6 +1048,7 @@ output: \${hi.output}
       ...(logins === null ? { models: serving(model, env) } : { connections: new ConnectionStore(null, { env: logins }) }),
       scheduler: heldScheduler().scheduler,
       skillsFor: () => null,
+      ...more,
     });
     const requests: ApproveRequest[] = [];
     const approve = async (request: ApproveRequest) => {
@@ -1545,6 +1552,48 @@ output: \${said.output}
       const { status } = await drive(runs, "r1", []);
       expect(status).toMatchObject({ status: "succeeded" });
       await until(() => runs.status("r2").status === "cancelled");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a try still waiting while author_flow is stopped is left alone until author_flow ends",
+    async () => {
+      let lost = true;
+      const move: typeof advance = (options) => {
+        if (lost) throw new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+        return advance(options);
+      };
+      const { runs, invoke } = authoringTools(
+        [
+          ...answered(BRIEF),
+          ...answered(contract("asks.yaml")),
+          textReply(ASKS),
+          ...answered({ findings: [] }),
+          callReply(["flows_start", { flow: "asks.yaml", content: ASKS, inputs: {} }, "t1"]),
+          textReply("It still waits for an answer."),
+          callReply(["ask_user", { question: "Enough?" }, "t2"]),
+          ...answered({ next: "stop", changes: "" }),
+        ],
+        "Approve",
+        null,
+        { advance: move },
+      );
+      await withWarnings(
+        () => {},
+        async () => {
+          await invoke("author_flow", { goal: "ask for a region" });
+          expect((await drive(runs, "r1", ["yes"])).status).toMatchObject({ status: "stopped", stop: { connection: "work" } });
+          for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+          expect(runs.live().map(({ id, status }) => [id, status.status])).toEqual([["r1", "stopped"], ["r2", "waiting"]]);
+          lost = false;
+          const { seq } = runs.status("r1");
+          runs.nudge("r1");
+          await runs.next("r1", seq);
+          expect((await drive(runs, "r1", [])).status).toMatchObject({ status: "succeeded" });
+          await until(() => runs.status("r2").status === "cancelled");
+        },
+      );
     },
     TIMEOUT,
   );

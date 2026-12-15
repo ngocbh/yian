@@ -221,6 +221,8 @@ export interface RunStartedFields {
   perStart?: PerStart;
   /** Whether the host gives the run the saved connections it binds; defaults to `false`. */
   ownConnections?: boolean;
+  /** Whether the host holds the run to a list of connections (`allowConnections`); defaults to `false`. */
+  limitedConnections?: boolean;
 }
 
 /**
@@ -277,6 +279,8 @@ export class RunStartedRecord {
   readonly perStart: PerStart;
   /** Whether its host gave the run the saved connections it binds; every later segment needs them too. */
   readonly ownConnections: boolean;
+  /** Whether its host held the run to a list of connections, which isn't recorded; every later segment needs one. */
+  readonly limitedConnections: boolean;
 
   /**
    * JSON fields keep `±Infinity` and read `-0` back as `0`.
@@ -285,8 +289,8 @@ export class RunStartedRecord {
    *   configuration or one agent's configuration isn't a JSON object, `numWorkers` isn't a safe
    *   integer, `defaults` isn't a plain object of `bigint`s, `callTimeLlm` or one of its parts
    *   isn't a plain object, a part of `flow`, `skills`, `tools`, `toolModules` or `yianVersion` has
-   *   the wrong type, `gated` or `ownConnections` isn't a boolean, or `perStart` or one of its lists
-   *   has the wrong type.
+   *   the wrong type, `gated`, `ownConnections` or `limitedConnections` isn't a boolean, or `perStart`
+   *   or one of its lists has the wrong type.
    * @throws RangeError when the fingerprint isn't 64 lowercase hex digits, `numWorkers` is
    *   negative, a defaults name is empty, `callTimeLlm` has no agent, an empty agent path or a
    *   non-JSON value, `flow.files`
@@ -309,6 +313,7 @@ export class RunStartedRecord {
       gated = false,
       perStart = NO_PER_START,
       ownConnections = false,
+      limitedConnections = false,
     } = fields;
     this.flowFingerprint = requireSha256(fields.flowFingerprint, "flow_fingerprint");
     const wiring = canonicalCopy(jsonPart(fields.startWiringOverride, [], "mapping"));
@@ -337,6 +342,7 @@ export class RunStartedRecord {
     this.gated = wireBool(gated, "RunStarted gated");
     this.perStart = validatedPerStart(perStart);
     this.ownConnections = wireBool(ownConnections, "RunStarted own_connections");
+    this.limitedConnections = wireBool(limitedConnections, "RunStarted limited_connections");
     Object.freeze(this);
   }
 }
@@ -623,27 +629,31 @@ export class RunResumedRecord {
   readonly gated: boolean;
   /** The frozen connections the host put in place of those the run bound, by requested name; possibly none. */
   readonly rebound: Readonly<Record<string, Connection>>;
+  /** Whether the segment's host held the run to a list of connections. Once one did, no later one may forget it. */
+  readonly limitedConnections: boolean;
 
   /**
    * @param options.gated Whether the segment's host checks each agent tool call (default `false`).
    * @param options.rebound The connections that replace the run's, by requested name (default none).
+   * @param options.limitedConnections Whether the segment's host held the run to a list (default `false`).
    * @throws RangeError when `retryNodeIds` or `closedCalls` isn't an array of unique non-empty
    *   strings, `numWorkers` is negative, or `rebound` has a name no run can request or a value that
    *   isn't a recorded connection (`connectionForm`).
-   * @throws TypeError when `numWorkers` isn't a safe integer, `gated` isn't a boolean, or `rebound`
-   *   isn't a plain object.
+   * @throws TypeError when `numWorkers` isn't a safe integer, `gated` or `limitedConnections` isn't a
+   *   boolean, or `rebound` isn't a plain object.
    */
   constructor(
     retryNodeIds: readonly string[],
     numWorkers: number,
     closedCalls: readonly string[] = [],
-    options: { gated?: boolean; rebound?: Readonly<Record<string, Connection>> } = {},
+    options: { gated?: boolean; rebound?: Readonly<Record<string, Connection>>; limitedConnections?: boolean } = {},
   ) {
     this.retryNodeIds = validatedIdArray(retryNodeIds, "retry_node_ids");
     this.numWorkers = validatedCount(numWorkers, "num_workers");
     this.closedCalls = validatedIdArray(closedCalls, "closed_calls");
     this.gated = wireBool(options.gated ?? false, "RunResumed gated");
     this.rebound = validatedRebound(options.rebound ?? {});
+    this.limitedConnections = wireBool(options.limitedConnections ?? false, "RunResumed limited_connections");
     Object.freeze(this);
   }
 }
@@ -3549,8 +3559,8 @@ function gatedFromPayload(payload: JsonObject, label: string): boolean {
 /**
  * The fields of a `run_started` payload; every `run_started` payload holds each one, `tool_modules`
  * too when the run's agents grant a tool module, `gated` when a host checks its tool calls,
- * `per_start` when the flow resolves a set or a group per agent start, and `own_connections` when its
- * host gave it the saved connections it binds.
+ * `per_start` when the flow resolves a set or a group per agent start, `own_connections` when its
+ * host gave it the saved connections it binds, and `limited_connections` when it held it to a list.
  */
 const RUN_STARTED_FIELDS = [
   "flow_fingerprint",
@@ -3635,10 +3645,12 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         : { per_start: { sets: [...record.perStart.sets], groups: [...record.perStart.groups] } }),
       // Left out for the connections of the environment's store, like gated.
       ...(record.ownConnections ? { own_connections: true } : {}),
+      // Left out for a run that may use any, like gated.
+      ...(record.limitedConnections ? { limited_connections: true } : {}),
     }),
     decode: (payload, label) => {
       const modules = Object.hasOwn(payload, "tool_modules");
-      const optional = ["tool_modules", "gated", "per_start", "own_connections"];
+      const optional = ["tool_modules", "gated", "per_start", "own_connections", "limited_connections"];
       requireFields(payload, presentFields(payload, RUN_STARTED_FIELDS, optional), label);
       // The record's constructor checks the fields cast here (the pool, the agents' configs, the
       // defaults and the call-time agents), so a bad value is named by its entry.
@@ -3661,6 +3673,7 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         gated: gatedFromPayload(payload, label),
         perStart: perStartFromPayload(payload, label),
         ownConnections: flagFromPayload(payload, "own_connections", label, "a run on the environment's saved connections"),
+        limitedConnections: flagFromPayload(payload, "limited_connections", label, "a run that may use any connection"),
       });
     },
   }),
@@ -3673,10 +3686,11 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       closed_calls: [...record.closedCalls],
       ...(record.gated ? { gated: true } : {}),
       ...(Object.keys(record.rebound).length === 0 ? {} : { rebound: record.rebound as unknown as JsonObject }),
+      ...(record.limitedConnections ? { limited_connections: true } : {}),
     }),
     decode: (payload, label) => {
       const fields = ["retry_node_ids", "num_workers", "closed_calls"];
-      requireFields(payload, presentFields(payload, fields, ["gated", "rebound"]), label);
+      requireFields(payload, presentFields(payload, fields, ["gated", "rebound", "limited_connections"]), label);
       const rebound = Object.hasOwn(payload, "rebound") ? wireObject(payload["rebound"], `${label} rebound`) : null;
       if (rebound !== null && Object.keys(rebound).length === 0) {
         throw new YianRangeError(`${label} rebound must name a connection; a resume that rebinds none leaves it out`);
@@ -3685,7 +3699,11 @@ const RECORD_CODECS: readonly RecordCodec[] = [
         wireTextArray(payload["retry_node_ids"], `${label} retry_node_ids`),
         wireInt(payload["num_workers"], `${label} num_workers`),
         wireTextArray(payload["closed_calls"], `${label} closed_calls`),
-        { gated: gatedFromPayload(payload, label), rebound: (rebound ?? {}) as unknown as Record<string, Connection> },
+        {
+          gated: gatedFromPayload(payload, label),
+          rebound: (rebound ?? {}) as unknown as Record<string, Connection>,
+          limitedConnections: flagFromPayload(payload, "limited_connections", label, "a resume that may use any connection"),
+        },
       );
     },
   }),

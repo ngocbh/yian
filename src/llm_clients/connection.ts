@@ -145,6 +145,28 @@ export function connectionsOption(
 }
 
 /**
+ * Return the allow-list `allow`, which a host gave as `option`, as a copy of its own: the names of the only
+ * connections a run may use, saved or `env:`, or `null` for all.
+ *
+ * @throws {TypeError} It is neither a list nor `null`. Set to `undefined`, the option isn't absent, so a host
+ *   whose lookup of its list finds nothing never allows all by accident.
+ * @throws {RangeError} It holds anything but names a run can request, which is never echoed.
+ */
+export function allowedConnections(allow: unknown, option = "allow"): readonly string[] | null {
+  if (allow === null) return null;
+  if (!isList(allow)) throw new YianTypeError(`${option} must be a list of connection names, or null for all`);
+  const names = [...allow].map((name) => {
+    try {
+      return checkRequestedName(name);
+    } catch (error) {
+      if (error instanceof RangeError) throw new YianRangeError(`${option} lists connection names: ${error.message}`);
+      throw error;
+    }
+  });
+  return Object.freeze(names);
+}
+
+/**
  * Say which agent has no model and the three ways to set one.
  *
  * `path` is the agent's static path, or `null` outside a flow; `provider` the selected provider,
@@ -498,19 +520,22 @@ export function bindConnection(
     });
   let connection = bound === null ? null : view.byId(bound.id);
   if (connection === null) {
+    const own = bound?.name ?? name;
+    // Said before what its name gives now, which may be another connection that the list does hold.
+    const unlisted = view.unlisted(own, bound?.id ?? null);
     let now: NamedConnection | null = null;
     // Its variables are set, but refused.
     let refused: string | null = null;
     try {
-      now = view.byName(bound?.name ?? name);
+      if (unlisted === null) now = view.byName(own);
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
       refused = error.message;
     }
     if (now === null) {
       if (bound === null) view.refuseKey(name);
-      const absent = bound === null ? absentConnection(name, { provider, isDefault: named === null }) : undefined;
-      throw fault("provider.connection_missing", null, refused ?? absent);
+      const absent = bound === null ? absentConnection(view, name, { provider, isDefault: named === null }) : undefined;
+      throw fault("provider.connection_missing", null, refused ?? (unlisted === null ? absent : unlistedText(name, unlisted)));
     }
     if (bound !== null) throw fault("provider.connection_changed", now.id);
     connection = now;
@@ -570,12 +595,26 @@ function unsetVariable(name: string): string | null {
   );
 }
 
+/** Say that the host's allow-list leaves out the connection requested as `name`, whose own name is `own` now. */
+function unlistedText(name: string, own: string): string {
+  // A login an older yian saved under a name like a key keeps it, and it never shows.
+  const now = own === name || !isRequestedName(own) ? "" : `, named '${own}' now,`;
+  return `connection '${name}'${now} isn't one the host allows here (its \`allowConnections\`)`;
+}
+
 /**
- * Say that the connection requested as `name` isn't there, or this yian can't use it, and how to add
- * it. `provider` is its provider, when known; `isDefault` says a default names it.
+ * Say that the connection requested as `name` isn't in `view`: the host's allow-list leaves it out, or there
+ * is none, or none this yian can use, and how to add it. `provider` is its provider, when known; `isDefault`
+ * says a default names it.
  */
-export function absentConnection(name: string, options: { provider?: string | null; isDefault?: boolean } = {}): string {
+export function absentConnection(
+  view: ConnectionView,
+  name: string,
+  options: { provider?: string | null; isDefault?: boolean } = {},
+): string {
   const { provider = null, isDefault = false } = options;
+  const unlisted = view.unlisted(name, null);
+  if (unlisted !== null) return unlistedText(name, unlisted);
   const unset = unsetVariable(name);
   if (unset !== null) return unset;
   if (name.startsWith("env:")) return `there is no connection '${name}'; set ${name.slice("env:".length)}`;
@@ -592,24 +631,24 @@ export function absentConnection(name: string, options: { provider?: string | nu
 /**
  * Return `config` bound as a call outside any run uses it: the connection it is bound to already, or
  * the one it requests of `store` (default the store `env` names; `false` is none) and `env` now
- * (`bindConnection`). `config` holds yian values (ints as `bigint`); host configs go through
- * `fromHost` at the host entry points.
+ * (`bindConnection`), among those `allow` lists, if given. `config` holds yian values (ints as
+ * `bigint`); host configs go through `fromHost` at the host entry points.
  *
  * Throws as `splitModelConfig` and `bindConnection` do, `RangeError` if the connection is another
  * provider's than `config`'s, and `AuthError` if the store can't be read.
  */
 export function resolveModelConfig(
   config: Readonly<AgentConfig> | LLMConfig,
-  options: { env?: Env; store?: ConnectionStore | false } = {},
+  options: { env?: Env; store?: ConnectionStore | false; allow?: readonly string[] | null } = {},
 ): AgentConfig {
-  const { env = processEnv } = options;
+  const { env = processEnv, allow = null } = options;
   const [validated, bound] = splitModelConfig(config);
   const raw = setFields(validated);
   if (bound !== null) {
     if (validated.model === null) throw new YianRangeError(missingModelMessage(null, bound.provider));
     return { ...raw, _connection: bound };
   }
-  const view = defaultsView(options.store ?? new ConnectionStore(null, { env }), env)!;
+  const view = defaultsView(options.store ?? new ConnectionStore(null, { env }), env, allow)!;
   const resolved = bindConnection(view, new Map(), raw);
   // Refuses another provider's connection.
   splitModelConfig(resolved);
@@ -623,15 +662,15 @@ export function resolveModelConfig(
  */
 export function describedModelConfig(
   config: Readonly<AgentConfig> | LLMConfig,
-  options: { env: Env; store?: ConnectionStore | false },
+  options: { env: Env; store?: ConnectionStore | false; allow?: readonly string[] | null },
 ): Readonly<AgentConfig> {
   const values = config instanceof LLMConfig ? setFields(config) : config;
   if (values["_connection"] !== undefined) return values;
-  const { env, store = new ConnectionStore(null, { env }) } = options;
+  const { env, store = new ConnectionStore(null, { env }), allow = null } = options;
   if ((values["provider"] ?? null) === null || (values["model"] ?? null) === null) {
-    return resolveModelConfig(values, { env, store });
+    return resolveModelConfig(values, { env, store, allow });
   }
-  return requestedNow(defaultsView(store, env)!, values);
+  return requestedNow(defaultsView(store, env, allow)!, values);
 }
 
 /** What a call on a connection sends, and where: read together, so one's key never goes to another's endpoint. */
@@ -1040,6 +1079,12 @@ export interface ConnectionView {
   /** The connection with `id`, under its current name, which the allow-list must hold; `null` otherwise. */
   byId(id: string): NamedConnection | null;
   /**
+   * The name the allow-list leaves out, when that is why a run can't use the connection it asks for by `name`:
+   * the current one of the connection with `id`, which the run bound, if it is still there, else `name`. `null`
+   * when the list isn't why.
+   */
+  unlisted(name: string, id: string | null): string | null;
+  /**
    * The name a call of `provider` requests when it names no connection: the store's default of
    * that provider, else its first set key variable's `env:` connection (`apiKeyEnvNames` order),
    * else its keyless local server's; `null` if none. The name may resolve to nothing in `byName`.
@@ -1069,17 +1114,16 @@ export interface ConnectionView {
  * A saved connection this yian can't run (`isUsableConnection`) is left out, as if absent, while
  * the defaults naming it stay: a call that requests it, by name or by a default, resolves to no
  * connection rather than to another. With `allow`, only the connections whose current names it
- * lists are there; `null` or absent allows all. Throws `RangeError` if `allow` isn't a list of
- * names a run can request, and the store's errors (`AuthError`) if it can't be read.
+ * lists are there; `null` or absent allows all. Throws what `allowedConnections` does for another
+ * `allow`, and the store's errors (`AuthError`) if it can't be read.
  */
 export function connectionView(
   store: ConnectionStore | false,
   env: Env = processEnv,
   options: { allow?: readonly string[] | null } = {},
 ): ConnectionView {
-  const allow = options.allow ?? null;
-  if (allow !== null && !Array.isArray(allow)) throw new YianRangeError("allow must be a list of connection names");
-  const allowed = allow === null ? null : new Set(allow.map((name) => allowedName(name)));
+  const allow = allowedConnections(options.allow ?? null);
+  const allowed = allow === null ? null : new Set(allow);
   const state = store === false ? null : store.read();
   const environment = envConnections(env, store);
   const byName = new Map<string, NamedConnection>();
@@ -1106,6 +1150,10 @@ export function connectionView(
     },
     byId(id: string): NamedConnection | null {
       return visible(byId.get(id));
+    },
+    unlisted(name: string, id: string | null): string | null {
+      const now = (id === null ? undefined : byId.get(id)?.name) ?? name;
+      return allowed === null || allowed.has(now) ? null : now;
     },
     providerDefault(provider: string): string | null {
       const saved = providerDefaults.get(provider);
@@ -1134,27 +1182,21 @@ export function connectionView(
 
 /**
  * Return the view a run's start, or a call outside a run, takes its defaults from: `connectionView`'s of
- * `store` and `env`, or `null` for a model access with no `connections` (`undefined`), which binds none.
+ * `store`, `env` and `allow`, or `null` for a model access with no `connections` (`undefined`), which binds none.
  *
  * Throws as `connectionView` does, and `RangeError` for the removed `YIAN_DEFAULT_PROVIDER`, rather than
  * run on another default than it says.
  */
-export function defaultsView(store: ConnectionStore | false | undefined, env: Env): ConnectionView | null {
+export function defaultsView(
+  store: ConnectionStore | false | undefined,
+  env: Env,
+  allow: readonly string[] | null = null,
+): ConnectionView | null {
   if (store === undefined) return null;
   if (env("YIAN_DEFAULT_PROVIDER")) {
     throw new YianRangeError("YIAN_DEFAULT_PROVIDER was removed: set YIAN_DEFAULT_CONNECTION to a connection name");
   }
-  return connectionView(store, env);
-}
-
-/** Return `name` if an allow-list may hold it; throw `RangeError` otherwise, never echoing it. */
-function allowedName(name: unknown): string {
-  try {
-    return checkRequestedName(name);
-  } catch (error) {
-    if (error instanceof RangeError) throw new YianRangeError(`allow lists connection names: ${error.message}`);
-    throw error;
-  }
+  return connectionView(store, env, { allow });
 }
 
 /** What an agent start requests, resolved against a view. */

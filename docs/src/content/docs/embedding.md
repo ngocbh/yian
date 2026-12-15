@@ -197,6 +197,7 @@ layer's.
 | `skills` | none | A `Map` of skills by name, from `loadSkills` |
 | `llmConfig` | none | The outermost `llm_config` layer (see [Models and providers](/models/)). It holds no credential: a run reads its provider keys [through `env`](/models/#keys-from-a-host) and its logins from `connections`. `advance` refuses it: a run keeps the settings its log recorded |
 | `connections` | the store `env` names | The saved logins the run may use: a `ConnectionStore`, its path, or `false` for none (see [Pass your own connections](#pass-your-own-connections)). `advance` takes it too |
+| `allowConnections` | `null`, for all | The names of the only connections the run's agents may use (see [Limit the connections](#limit-the-connections)). `advance` takes it too. Never recorded, but the run records that it was limited |
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
@@ -265,6 +266,35 @@ provider's: then they throw. `addFrom` waits for a refresh of the login in progr
 and copies the new tokens. A subscription's copies share one refresh token, so don't use the
 temporary one again.
 
+### Limit the connections
+
+A flow may ask for any connection in your store, and for any key in `env`. `allowConnections` names the only
+ones a run may use, so a flow you didn't write can't spend on the others:
+
+```ts check=fragment
+import { defaultEmbed } from "@ngocbh/yian/llm_clients";
+
+const allow = ["work", "env:OPENAI_API_KEY"];
+const cases = new VectorDBMemory({ path, embedding, embed: defaultEmbed(env, { connections, allow }) });
+await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow });
+```
+
+- An agent that asks for another one, by name or by a default, finds it missing: the run doesn't start, or it
+  stops there with a `ConnectionFault` that says the host doesn't allow it.
+- The log doesn't hold the list, only that `runFlow` was given one, or an `advance` that moved the run. So
+  give it to each later `advance`. While the run hasn't ended, an `advance` that leaves it out is refused,
+  and so is `yian run --resume`; `null` allows all.
+- A connection counts by the name it has now, so one you rename, or [rebind](#rebind-a-connection) an agent
+  to, must be on the list you pass next.
+- Give the same list to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was
+  made without one, but doesn't compare the two.
+- A memory embeds on its provider's default connection, so list that too. One that isn't listed fails the run
+  at its first embedding, and a failed run can't be resumed.
+- [`ChildFlows`](#child-flows) requires the list beside `connections`, for every child: it can't see the one
+  its owner's run got. Pass `null` for all.
+- `[]` allows none. `undefined` is a `TypeError`, so a host whose lookup of its list finds nothing doesn't
+  allow all.
+
 ### Rebind a connection
 
 A run keeps the [connections](/models/#connections) it started with. When one is gone for good, `rebind` says
@@ -298,7 +328,7 @@ was:
 |---|---|
 | `rebind.unknown_name` | No agent has used the name, and none about to start asks for it |
 | `rebind.name` | No run can ask for a name like this one, or it is a key |
-| `rebind.target` | The new connection isn't there or can't be used. The message doesn't show the name you gave, in case it was a key |
+| `rebind.target` | The new connection isn't there, can't be used, or isn't [allowed](#limit-the-connections). The message doesn't show the name you gave, in case it was a key |
 | `rebind.provider`, `rebind.method` | The new connection is another provider's, or logs in another way, such as with a key in place of a ChatGPT subscription |
 | `rebind.model` | An agent about to start sets no model, the new connection has none, as an `env:` one, and `YIAN_DEFAULT_MODEL` isn't set |
 | `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |
@@ -1038,7 +1068,7 @@ import { ChildFlows, childFlows } from "@ngocbh/yian/run";
 
 const driver = new ChildFlows({
   codeRoot, logDir, env, scheduler, llmConfig: {}, skillsFor: () => null,
-  connections,                               // the ones the owner's run got
+  connections, allowConnections: null,       // what the owner's run got
   preflight: (flow, llmConfig, inputs, signal) => {},   // throws to refuse a start
   memories: { bind: () => ({}), drift: (d) => `${d.input} changed`, scrub: (error) => error },
 });
@@ -1127,7 +1157,7 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   one owner run hold its children's reports alike. A run that a child starts through an owner with
   no inbox reports where that child does.
   - The news: what its `reply` nodes said; a question or held call the owner's model wasn't told
-    of; its end; or a send it read that neither the owner's model nor the model of the run it
+    of; its end, or what [stopped](#a-stopped-child) it; or a send it read that neither the owner's model nor the model of the run it
     reports to made, nor a person through the owner (`people`), nor one of its own children
     reporting.
   - A failed child's report and status give what a model may read of the failure: its `model_text`,
@@ -1145,8 +1175,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     `event` (the line, and a card of `status`, `verb` and `body`). A report is `sent`, `held` (below), or
     `refused` once the owner's run has ended or closed its inbox.
   - It is keyed `report:<child's run id>:<at>`, where a status's `at` is the seq of the child's
-    log when its pass settled; the tools' statuses show `at` too. A report that the driver itself
-    failed has no `at` and no key.
+    log when its pass settled; the tools' statuses show `at` too. A report that the child is stopped, or
+    that the driver itself failed, has no `at` and no key.
   - `await owner.hold()` holds the reports while a person has the floor, as after they interrupt
     the owner's agent: none is sent, each that comes due is told as `held`, and its news stays
     unread for `status` and `wait`. It resolves once a report being sent has landed and the
@@ -1365,6 +1395,26 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   readers still get every reply. An owner's reports mark what they tell.
 - **Errors.** `memories.scrub` rewrites every error the driver reports, so that no location
   leaks.
+
+### A stopped child
+
+When a connection a child uses is gone or is another one now, or your saved logins can't be read, the child
+is `stopped`, not `failed`: its run can go on once a person fixes that.
+
+- Its status has a `stop`: `{code, connection}`, the code and the name of the `ConnectionFault`, with
+  `standsFor` after a rebind; or `{code: "storage"}`, with `retryable: true` when the logins were only locked
+  for too long. The `note` tells the owner's model what happened and that only a person can fix it, or, for a
+  lock, that it may pass. How to fix it is in the fault's own message, which your process gets as a warning.
+- Once it is fixed, call `driver.nudge(id)`. Each delivery to the child tries again too.
+- `await driver.rebind(id, { work: "work-2" })` moves it on with another connection, as `advance`'s
+  [`rebind`](#rebind-a-connection) does, and returns its status. That is still `stopped` when another name is
+  lost, which its `stop` gives: rebind them all in one call. A rebind that can't be done throws a
+  `RebindRefused` and leaves the child as it was. A child that is working is rebound once its current pass
+  ends.
+- The stop is reported to the owner once, however often the child tries again, until it moves or stops for
+  another reason. The report has no key, so one whose send fails after it landed is sent twice.
+- `dispose` leaves its log to resume, and lists it as `stopped`. One that works again is `running`, so `dispose`
+  cancels it.
 
 ## Tools and skills
 

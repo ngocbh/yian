@@ -23,6 +23,7 @@ export {
   type ChildReport,
   type ChildStartOptions,
   type ChildStatus,
+  type ChildStop,
   type EventCard,
   type LiveChild,
   type MemoryHooks,

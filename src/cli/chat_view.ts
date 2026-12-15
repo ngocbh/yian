@@ -205,7 +205,7 @@ export function summary(text: string, width: number): string[] {
 
 /**
  * What a child run does now, in a word or two, and its colour: `running`, `asks` (a question
- * waits for an answer), `waits for a message`, `waits` (for a timer), or how it ended.
+ * waits for an answer), `waits for a message`, `waits` (for a timer), `stopped`, or how it ended.
  */
 export function runStatusLabel(status: ChildStatus): [string, Style] {
   if (status.status === "running") return ["running", "cyan"];
@@ -288,6 +288,7 @@ const CARD_STYLE: Readonly<Record<string, Style>> = {
   succeeded: "green",
   failed: "red",
   cancelled: "yellow",
+  stopped: "yellow",
   waiting: "cyan",
   running: "cyan",
 };

@@ -111,6 +111,7 @@ import { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
 import {
   type AgentConfig,
+  allowedConnections,
   blockProblem,
   checkModelConfig,
   type Connection,
@@ -122,7 +123,7 @@ import {
   requestedNow,
   splitModelConfig,
 } from "./llm_clients/connection.ts";
-import { accessView, defaultModelAccess, embedsOnEnvironment, givenConnections, isOwnStore, type ModelAccess } from "./llm_clients/factory.ts";
+import { accessView, defaultModelAccess, embedMadeWithout, givenAllow, givenConnections, isOwnStore, type ModelAccess } from "./llm_clients/factory.ts";
 import { Message, NamedTool, type Request, ToolCallPart, ToolSpec } from "./llm/messages.ts";
 import { type Author, isMemory, type MemoryBase } from "./memory/base.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
@@ -1221,8 +1222,16 @@ export interface RunFlowOptions {
    */
   connections?: Connections;
   /**
-   * For tests: the model builder AGENT nodes use (default `defaultModelAccess(env, { connections })`).
-   * It has its own connections, so giving both is refused.
+   * The names of the only connections the run's agents may use, saved or `env:`, whatever its flow asks for;
+   * `null` (the default) for all. An agent whose connection isn't listed under the name it has then stops the
+   * run as if it were missing. The log records only that there was a list: give it to each `advance` too, and to
+   * a memory's `defaultEmbed` as `allow`, as one made without it is refused. `undefined` is refused, so a host
+   * whose lookup of its list finds nothing doesn't allow all by accident.
+   */
+  allowConnections?: readonly string[] | null;
+  /**
+   * For tests: the model builder AGENT nodes use (default `defaultModelAccess(env, { connections, allow })`).
+   * It has its own connections and allow-list, so giving either beside it is refused.
    */
   models?: ModelAccess | null;
   /** Whom the run's background tool calls may not sign as (`BackgroundRunOptions`); never recorded. */
@@ -1275,11 +1284,12 @@ export interface BackgroundRunOptions {
  *   Proxy included), `llmConfig` is a primitive or an array, a `tools` entry is malformed, `skills`
  *   isn't a `Map` of `Skill`s each keyed by its name, `completesCalls` isn't a boolean,
  *   `beforeToolCall` isn't a function or `null`, `scheduler` lacks `now` or `sleep`, `random` isn't
- *   a function, `models` lacks `env` or `createModel`, or `connections` is set to a value it doesn't
- *   take, `null` and `undefined` included.
+ *   a function, `models` lacks `env` or `createModel`, `connections` is set to a value it doesn't
+ *   take, `null` and `undefined` included, or `allowConnections` is neither a list nor `null`.
  * @throws RangeError when `learnable`, `memory` or `parent`, a removed option, is given, or `flow`
  *   is a library (`libraryRunMessage`).
- * @throws RangeError when `models` and `connections` are both given.
+ * @throws RangeError when `models` is given with `connections` or a list of `allowConnections`, or that list
+ *   holds anything but names a run can ask for.
  * @throws ExpressionError when a condition, binding or prompt set in code can't run.
  * @throws TypeCheckError when an input holds an accessor, NaN, a lone surrogate, a cycle or
  *   another non-yian value, nests deeper than `YIAN_MAX_VALUE_NESTING` levels, or has text that
@@ -1287,8 +1297,8 @@ export interface BackgroundRunOptions {
  *   Proxy).
  * @throws RangeError when an input key names no declared input, or a memory input isn't given a
  *   `MemoryBase` instance; two instances hold one memory identity, or an instance's type isn't
- *   its input's; a memory's `defaultEmbed` was made without `connections` and the run was given
- *   them; a memory grant's input is also a host tool or group of the run, or its tool
+ *   its input's; a memory's `defaultEmbed` was made without `connections`, or `allow`, and the run
+ *   was given them; a memory grant's input is also a host tool or group of the run, or its tool
  *   shows under a name the node's host grants show; an AGENT grants a tool, group or
  *   skill this run lacks; a TOOL node names a tool this run lacks, or its inputs or output can't
  *   fit that tool's types; `llmConfig` or an agent's resolved model config is invalid or
@@ -1323,9 +1333,11 @@ export async function runFlow(
     if (flow.library !== null) throw new YianRangeError(libraryRunMessage(flow));
     const split = checkDriveOptions(options);
     const connections = givenConnections(options, env);
+    const allowConnections = givenAllow(options);
     checkStartOptions(options);
     const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
-    return await startRun(flow, inputs, { ...options, ...connectionsOption(connections), skills }, split, runDefaults, env);
+    const given = { ...options, ...connectionsOption(connections), allowConnections, skills };
+    return await startRun(flow, inputs, given, split, runDefaults, env);
   });
 }
 
@@ -1531,13 +1543,16 @@ function backgroundGrants(node: Node, tools: ToolSet, bound: BoundGroups | null 
  *
  * @throws TypeError when `models` isn't `null` and lacks a function `env` and `createModel`, or its
  *   `connections` are neither absent, a `ConnectionStore` nor `false`.
+ * @throws What `allowedConnections` throws for its `allow`.
  */
 function requireModels(models: unknown): void {
   const access = models as Partial<ModelAccess> | null | undefined;
   if (models !== null && !(typeof access?.env === "function" && typeof access.createModel === "function")) {
     throw new YianTypeError("models must provide env(name) and createModel(config, options), or be null");
   }
-  if (access == null || !("connections" in access)) return;
+  if (access == null) return;
+  if ("allow" in access) allowedConnections(access.allow, "models.allow");
+  if (!("connections" in access)) return;
   if (access.connections !== false && !(access.connections instanceof ConnectionStore)) {
     throw new YianTypeError("models.connections must be a ConnectionStore or false; without it, the environment's is used");
   }
@@ -1669,19 +1684,33 @@ function resumeBindings(
 }
 
 /**
- * Refuse a memory that would embed on the environment's saved connections in a run given its `connections`.
+ * Refuse a memory that would embed on other connections than the run may use: on the environment's saved ones
+ * in a run given its `connections`, or on any in one given an allow-list, `allow`, its `models`' included.
  *
- * @throws RangeError naming the input of a `VectorDBMemory` whose `defaultEmbed` was made without
- *   `connections`.
+ * @throws RangeError naming the input of a `VectorDBMemory` whose `defaultEmbed` was made without the one the
+ *   run was given.
  */
-function checkMemoryEmbeds(bindings: readonly MemoryBinding[], connections: Connections | undefined): void {
-  if (connections === undefined) return;
+function checkMemoryEmbeds(
+  bindings: readonly MemoryBinding[],
+  connections: Connections | undefined,
+  allow: readonly string[] | null,
+): void {
   for (const { input, instance } of bindings) {
-    if (!(instance instanceof VectorDBMemory) || !embedsOnEnvironment(instance.embed)) continue;
-    throw new YianRangeError(
-      `memory \`${input}\` has a defaultEmbed made without \`connections\`, and this run was given some: ` +
-        "make it with the same ones, defaultEmbed(env, { connections })",
-    );
+    if (!(instance instanceof VectorDBMemory)) continue;
+    const { embed } = instance;
+    const made = `memory \`${input}\` has a defaultEmbed made without`;
+    if (connections !== undefined && embedMadeWithout(embed, "connections")) {
+      throw new YianRangeError(
+        `${made} \`connections\`, and this run was given some: ` +
+          "make it with the same ones, defaultEmbed(env, { connections })",
+      );
+    }
+    if (allow !== null && embedMadeWithout(embed, "allow")) {
+      throw new YianRangeError(
+        `${made} \`allow\`, and this run was given a list of connections: ` +
+          "make it with the same list, defaultEmbed(env, { connections, allow })",
+      );
+    }
   }
 }
 
@@ -1812,7 +1841,8 @@ async function startRun(
   const live = options.live ?? null;
   const { skills = null, context, completesCalls = false, signal = null } = options;
   const scheduler = options.scheduler ?? realScheduler;
-  const models = options.models ?? defaultModelAccess(env, options);
+  const allow = options.allowConnections ?? null;
+  const models = options.models ?? defaultModelAccess(env, { ...options, allow });
   let runServers: RunServers | null = null;
   let runModules: StartedToolModule[] = [];
   let memories: RunMemories | null = null;
@@ -1844,7 +1874,7 @@ async function startRun(
     // the authority for required/default handling and contract validation.
     const coerced = boundaryInputs(flow.input, inputs);
     const memoryBound = memoryBindings(flow.input, inputs);
-    checkMemoryEmbeds(memoryBound, options.connections);
+    checkMemoryEmbeds(memoryBound, options.connections, models.allow ?? null);
 
     // With an integral number as an int.
     const runLlmConfig = fromHost(options.llmConfig ?? {}, "llm_config");
@@ -1852,7 +1882,7 @@ async function startRun(
 
     // One view gives every static agent what its layers leave out. An agent binds its connection when
     // it starts.
-    const view = defaultsView(models.connections, env);
+    const view = defaultsView(models.connections, env, models.allow);
     const { effective: effectiveLlm, callTime } = runStartLlm(privateFlow, coerced, runLlmConfig, view);
     const callTimeLlm = Object.keys(callTime).length > 0 ? callTime : null;
     applyEffectiveLlmMap(privateFlow, effectiveLlm, callTimeLlm);
@@ -1892,6 +1922,7 @@ async function startRun(
       gated: gate !== null,
       perStart: perStartNames(flow.compiled, runTools),
       ownConnections: isOwnStore(models.connections, env),
+      limitedConnections: (models.allow ?? null) !== null,
     });
 
     // Taken once, so a later directory change can't move the log.
@@ -2285,6 +2316,12 @@ export interface AdvanceOptions {
    */
   connections?: Connections;
   /**
+   * As `runFlow`'s, given again, as no record holds it: an agent whose connection the list leaves out, by the
+   * name it has now, stops the run, though an earlier call under another list bound it, or rebound it there. An
+   * unfinished run whose `runFlow` was given a list is refused without this; `null` is for all.
+   */
+  allowConnections?: readonly string[] | null;
+  /**
    * The connection each name the run asks for stands for from now on, by its name among the saved and
    * environment connections: `{ work: "work-2" }`, or `{ work: "work" }` for one added again. A name can be
    * rebound once an agent has bound it, or when one about to start asks for it; the connection must have the
@@ -2342,13 +2379,13 @@ export interface AdvanceOptions {
  * again (`LogOwner.reconcile`), unless a hold stands here.
  *
  * `RunResumed` is written only when the last segment crashed or stopped (work in flight, a
- * recorded stop, or no `run_waiting` as its last frontier record), `numWorkers` changes, or a
- * `beforeToolCall` hook first gates a run that can move (`gated: true`, kept from then on); then the
- * starts the log left unfinished are retried first, in their recorded order, after one
- * `RunResumed` observer and one `NodeAttemptResumed` per retried node. A waiting run with a node
- * that is wakeable (its calls settled by a delivery) or due (a deadline past by the scheduler's
- * clock) goes straight to `node_woken`. A waiting run with neither, and no background call to
- * reconcile, appends nothing and returns `waiting`.
+ * recorded stop, or no `run_waiting` as its last frontier record), `numWorkers` changes, `rebind` moves
+ * a name, or a `beforeToolCall` hook or a list of connections first holds a run that can move
+ * (`gated: true`, `limited_connections: true`, kept from then on); then the starts the log left
+ * unfinished are retried first, in their recorded order, after one `RunResumed` observer and one
+ * `NodeAttemptResumed` per retried node. A waiting run with a node that is wakeable (its calls settled
+ * by a delivery) or due (a deadline past by the scheduler's clock) goes straight to `node_woken`. A
+ * waiting run with neither, and no background call to reconcile, appends nothing and returns `waiting`.
  *
  * When the run ends waiting, the log's lock is released and its state stays in an in-process
  * registry keyed by the log's real path, so a later `advance` (or delivery) in this process reuses
@@ -2363,11 +2400,12 @@ export interface AdvanceOptions {
  * @throws TypeError when `flow` isn't a `ComposedFlow` or `null`, `signal` isn't an `AbortSignal`,
  *   `live` isn't a `LiveChannel`, `onEvent`, `onStream` or `onConsole` isn't a function, a `tools` entry is
  *   malformed, `completesCalls` isn't a boolean, `beforeToolCall` isn't a function or `null`,
- *   `skills`, `scheduler`, `random` or `models` is malformed, `connections` is set to a value
- *   `runFlow` refuses, a worker count isn't an integer, a recorded carrier has the wrong type, or
+ *   `skills`, `scheduler`, `random` or `models` is malformed, `connections` or `allowConnections` is set to
+ *   a value `runFlow` refuses, a worker count isn't an integer, a recorded carrier has the wrong type, or
  *   `memory` isn't a record of `MemoryBase` instances (or `null`, for an Optional memory).
  * @throws ExpressionError as `runFlow`, for an unfinished run.
- * @throws RangeError when `models` and `connections` are both given.
+ * @throws RangeError when `models` is given with `connections` or a list of `allowConnections`, or that list
+ *   holds anything but names a run can ask for.
  * @throws RangeError when the log's prefix is invalid, the run's flow was built in code and no
  *   `flow` was passed, or its flow files were recorded and one was, `codeRoot` isn't the recorded
  *   code root, the flow fingerprint differs, the worker count is negative, a recorded agent config
@@ -2381,12 +2419,13 @@ export interface AdvanceOptions {
  *   recorded (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`).
  *   Also when a removed option (`apiKey`, `headers`, `learnable`) or
  *   `llmConfig` is given; when `memory` names an input that isn't a memory input, gives an instance
- *   to one recorded null, or gives one whose `defaultEmbed` was made without `connections` when the
- *   run is given them (checked for any run, finished or not); or, for an unfinished run, a memory it
+ *   to one recorded null, or gives one whose `defaultEmbed` was made without `connections`, or `allow`,
+ *   when the run is given them (checked for any run, finished or not); or, for an unfinished run, a memory it
  *   recorded isn't bound or isn't at its location, or differs from the recorded one. Also, before
  *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked)
  *   advanced without a hook: `run log <log> is gated: a host checked its tool calls with
- *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
+ *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`; and so for one given its own
+ *   `connections`, or a list of `allowConnections`, and advanced without that option.
  * @throws ConnectionFault when the connection of an agent it would start or wake is gone or another one
  *   now, with nothing appended; or of one it starts later, recorded as a stop.
  * @throws RebindRefused (a RangeError) when `rebind` can't be done, with its `code`; nothing is appended.
@@ -2417,6 +2456,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
     const split = checkDriveOptions(options, true);
     // Like the log, before the hold is awaited.
     const connections = givenConnections(options, env);
+    const allow = givenAllow(options);
     const rebinds = rebindEntries(options.rebind);
     if ("llmConfig" in options) {
       throw new YianRangeError(
@@ -2461,7 +2501,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Checked before any early return, so a bad binding is never silently ignored.
       const recordedMemories = startMemories(flow.input, state);
       const memoryBound = resumeBindings(flow.input, options.memory ?? null, recordedMemories);
-      checkMemoryEmbeds(memoryBound, connections);
+      checkMemoryEmbeds(memoryBound, connections, allow ?? options.models?.allow ?? null);
       // A finished run opens no tools. Another process may have ended it: the calls it ran here stop.
       if (state.result !== null) {
         BACKGROUND.ownerOf(key)?.sawState(state.background, state.waits);
@@ -2481,7 +2521,14 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
           `run log ${log} was given its own saved connections; pass them again (advance({ log, connections }))`,
         );
       }
-      const models = options.models ?? defaultModelAccess(env, connectionsOption(connections));
+      // Forgotten, its agents could use every login the host has.
+      if (state.limitedConnections && !("allowConnections" in options) && !("allow" in (options.models ?? {}))) {
+        throw new YianRangeError(
+          `run log ${log} was held to a list of connections; pass it again, or null for all ` +
+            "(advance({ log, allowConnections }))",
+        );
+      }
+      const models = options.models ?? defaultModelAccess(env, { ...connectionsOption(connections), allow });
       const numWorkers = options.numWorkers ?? state.numWorkers;
       // A crash or a stop left work unfinished, or the last segment ended before its run_waiting.
       const crashed =
@@ -2570,9 +2617,10 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         // A re-attach alone moves nothing.
         if (still()) return resultFromState(state, log, [], reopened.drift, key);
       }
-      // A hooked segment of a run not gated yet records that it is from now on.
-      const resume = forced || (gate !== null && !state.gated);
-      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null, rebound }) : null;
+      // A hooked segment of a run not gated yet records that it is from now on, as does the first one held to a list.
+      const limitedConnections = (models.allow ?? null) !== null;
+      const resume = forced || (gate !== null && !state.gated) || (limitedConnections && !state.limitedConnections);
+      const prepared = resume ? prepareRunResumed(state, { numWorkers, gated: gate !== null, rebound, limitedConnections }) : null;
       const observers = prepared === null ? [] : commitPrepared(appender, state, prepared);
       const lead =
         prepared === null ? [] : [...observers, ...resumedAttemptEvents(state, prepared.record as RunResumedRecord)];

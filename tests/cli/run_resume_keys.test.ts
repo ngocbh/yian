@@ -183,6 +183,22 @@ function resume(log: string, keys?: (input: FakeInput) => void) {
   return command(["run", "--resume", log, "--quiet"], keys);
 }
 
+/**
+ * Type `answers` one a prompt, as it starts, as a person does: the keys typed ahead with a hidden prompt's Enter are
+ * dropped as it ends.
+ */
+function eachPrompt(...answers: string[]): (input: FakeInput) => void {
+  return (input) => {
+    const setRawMode = input.setRawMode!;
+    input.setRawMode = (mode) => {
+      setRawMode(mode);
+      const answer = mode ? answers.shift() : undefined;
+      if (answer !== undefined) setImmediate(() => input.write(answer));
+      return input;
+    };
+  };
+}
+
 /** Run the CLI with `args`, stdin a fake TTY given `keys` when set, until `stop`; `said` hears each text of its stderr. */
 async function command(
   args: string[],
@@ -385,7 +401,7 @@ test("resume reprompts on empty answers then gives up", async () => {
   const log = await unfinishedLog(flow);
   const before = readFileSync(log);
 
-  const result = await withFetch(noModel, () => resume(log, (keys) => keys.write("\r  \r\r")));
+  const result = await withFetch(noModel, () => resume(log, eachPrompt("\r", "  \r", "\r")));
 
   expect(result.code, result.output).toBe(1);
   expect(result.output).toContain("no API key provided for 'openai' ($OPENAI_API_KEY); set it and resume again");

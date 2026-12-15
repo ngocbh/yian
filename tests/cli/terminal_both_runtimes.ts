@@ -322,6 +322,30 @@ async function aKeyPastedIntoASecretPromptShowsOnlyStars(): Promise<void> {
   assert.ok(!output.text.includes("q7q7"));
 }
 
+async function aRefusedAnswerIsAskedForAgainClearedAndNeverShownAsTheAnswer(): Promise<void> {
+  const { input, terminal, view } = setup();
+  const validate = (text: string) => (text.startsWith("sk-") ? "Not a key" : undefined);
+  const answer = terminal.askText("Name:", { validate });
+  input.write("sk-refused" + ENTER);
+  await tick();
+  assert.deepEqual(view().rows, ["? Name:", "Not a key"]);
+  input.write("ok" + ENTER);
+  assert.equal(await answer, "ok");
+  assert.deepEqual(view().rows, ["? Name: ok"]);
+}
+
+async function aSecretPromptDropsTheKeysThatCameInOneBurstWithItsEnter(): Promise<void> {
+  const { input, terminal } = setup();
+  const validate = (text: string) => (text ? undefined : "Type the key");
+  const answer = terminal.askText("Key:", { secret: true, validate });
+  // A key pasted without bracketed paste: a line break before it, and one in it.
+  input.write(ENTER + "sk-first" + ENTER + "half" + ENTER);
+  assert.equal(await answer, "sk-first");
+  const next = terminal.askText("Name:");
+  input.write("ok" + ENTER);
+  assert.equal(await next, "ok");
+}
+
 async function ctrlCReturnsNullAndCallsOnStopOnce(): Promise<void> {
   const stops: string[] = [];
   const rawWhenStopped: boolean[] = [];
@@ -4476,6 +4500,9 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a blank answer returns an empty string": aBlankAnswerReturnsAnEmptyString,
   "a secret is masked and never echoed": aSecretIsMaskedAndNeverEchoed,
   "a key pasted into a secret prompt shows only stars": aKeyPastedIntoASecretPromptShowsOnlyStars,
+  "a refused answer is asked for again, cleared, and never shown as the answer":
+    aRefusedAnswerIsAskedForAgainClearedAndNeverShownAsTheAnswer,
+  "a secret prompt drops the keys that came in one burst with its Enter": aSecretPromptDropsTheKeysThatCameInOneBurstWithItsEnter,
   "Ctrl-C returns null and calls onStop once": ctrlCReturnsNullAndCallsOnStopOnce,
   "a cancellable text prompt ends on Esc or Ctrl-C and the terminal stays open":
     aCancellableTextPromptEndsOnEscOrCtrlCAndTheTerminalStaysOpen,

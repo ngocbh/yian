@@ -1,7 +1,8 @@
 /**
  * How deep a value may nest and which entry of a value refers back to a container enclosing
  * it (`rejectDeepNesting`, `recursiveEntryPath`), and `rejectLoneSurrogates` on the same walk.
- * The levels are arrays, records and `FileRef`s; a `TypedValue` is unwrapped.
+ * The levels are arrays, records and `FileRef`s; a `TypedValue` is unwrapped. And what
+ * `writeAsJson` says of a value too deep for the runtime to write.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -17,6 +18,7 @@ import {
   TypedValue,
   type Value,
   ValueKind,
+  writeAsJson,
 } from "../../src/typesys/values.ts";
 import { typeCheckError } from "../helpers/type_errors.ts";
 
@@ -155,6 +157,21 @@ describe("rejectDeepNesting", () => {
       "output: value nests deeper than 100 levels, " +
         "the limit for a yian value (each record and list is a level)",
     );
+  });
+});
+
+describe("writeAsJson", () => {
+  test.each([
+    ["record", asRecord],
+    ["list", asList],
+  ])("a %s chain too deep for the runtime to write says so, not that its text is too long", (_, wrap) => {
+    let error: unknown;
+    try {
+      writeAsJson(nest(1_000_000, wrap));
+    } catch (caught) {
+      error = caught;
+    }
+    expect([error, (error as Error).message]).toEqual([expect.any(TypeError), "value nests too deeply for this runtime"]);
   });
 });
 

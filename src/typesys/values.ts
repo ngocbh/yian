@@ -294,15 +294,17 @@ export function writeAsText(value: Value): string {
  * property order.
  *
  * @throws TypeError `integer is too large for this runtime` when the runtime can't stringify an
- *   int, or `text is too long for this runtime` when the text passes the engine's string limit.
+ *   int, `value nests too deeply for this runtime` when writing it overflows the call stack, or
+ *   `text is too long for this runtime` when the text passes the engine's string limit.
  */
 export function writeAsJson(value: Value, indent: number | null = null): string {
   try {
     return jsonText(value, indent, 0);
   } catch (error) {
-    // Bun and Node word an over-long string differently; both throw a RangeError.
-    if (error instanceof RangeError) throw new YianTypeError("text is too long for this runtime");
-    throw error;
+    if (!(error instanceof RangeError)) throw error;
+    // Bun and Node word an over-long string differently, and a stack overflow alike.
+    if (error.message.startsWith("Maximum call stack size exceeded")) throw new YianTypeError("value nests too deeply for this runtime");
+    throw new YianTypeError("text is too long for this runtime");
   }
 }
 

@@ -1618,10 +1618,12 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
   - Every text about a server you passed unopened, what the model reads and the log alike, names
     it by its `tools` key, never its `label`: `MCP server 'github' didn't start`.
   - What a server replies to a call goes to the model: its result, an `isError` result's content
-    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`). What its process writes
-    goes to the host only: stderr, exit status, spawn and transport errors. For those the model
-    reads only `MCP server 'github' didn't start (McpConnectError)`, `... stopped (McpServerClosed)`
-    or `... failed to answer (McpTransportError)`. The full message, which may name the command's
+    (`McpToolError`) and a JSON-RPC error's message (`McpRequestError`). Structured content that
+    isn't a yian value, such as content nested deeper than `YIAN_MAX_VALUE_NESTING`, fails the call
+    with `McpOutputError`. What its process writes goes to the host only: stderr, exit status,
+    spawn and transport errors. For those the model reads only
+    `MCP server 'github' didn't start (McpConnectError)`, `... stopped (McpServerClosed)` or
+    `... failed to answer (McpTransportError)`. The full message, which may name the command's
     path or folder, stays in fields only the host reads: a `tools_offered` `left_out` entry's
     `error`, a call's `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a
     failed node's message and traceback; a flow tool's caller reads the failure's `model_text`.

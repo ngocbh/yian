@@ -40,6 +40,7 @@ import {
   jsonPart,
   jsTypeName,
   quoteAsJson,
+  rejectDeepNesting,
   renderValuePath,
   type Type,
   TypeCheckError,
@@ -1403,12 +1404,14 @@ export class McpServer {
 
   /**
    * Check a non-error result of the tool `name`, as the registry checks a declared output: its
-   * structured content, when there is any, must be a yian value. A tool that listed an
-   * `outputSchema`, read open as `type`, must also send structured content that fits the type; a
-   * `null` type checks only that it is a yian value, and `undefined` means the tool listed none.
+   * structured content, when there is any, must be a yian value, which nests no deeper than
+   * `YIAN_MAX_VALUE_NESTING` levels. A tool that listed an `outputSchema`, read open as `type`, must
+   * also send structured content that fits the type; a `null` type checks only that it is a yian
+   * value, and `undefined` means the tool listed none.
    *
-   * @throws {McpOutputError} The structured content isn't a yian value, or for a tool with an
-   *   `outputSchema` is missing or doesn't fit the type (the `TypeCheckError` is the `cause`).
+   * @throws {McpOutputError} The structured content nests too deep or isn't a yian value, or for a
+   *   tool with an `outputSchema` is missing or doesn't fit the type (the `TypeCheckError` is the
+   *   `cause`).
    */
   private checkOutput(name: string, type: Type | null | undefined, result: CallResult): void {
     if (result.isError) return;
@@ -1417,8 +1420,19 @@ export class McpServer {
       if (type === undefined) return;
       throw new McpOutputError(`${failed} (no structured content)`);
     }
+    const where = `MCP server '${this.label}' tool '${name}' structured content`;
+    const limit = current().maxValueNesting;
     try {
-      const value = fromHost(result.structuredContent, `MCP server '${this.label}' tool '${name}' structured content`);
+      // First, and without recursion: a value of any depth stops at the limit, and isn't copied.
+      rejectDeepNesting(result.structuredContent, where, { limit });
+    } catch (error) {
+      if (error instanceof TypeCheckError) {
+        throw new McpOutputError(`${failed} (structured content nests deeper than ${limit} levels)`, { cause: error });
+      }
+      throw error;
+    }
+    try {
+      const value = fromHost(result.structuredContent, where);
       if (type !== null && type !== undefined) buildValueAs(type, value);
     } catch (error) {
       if (error instanceof TypeCheckError) throw new McpOutputError(`${failed} (TypeCheckError)`, { cause: error });

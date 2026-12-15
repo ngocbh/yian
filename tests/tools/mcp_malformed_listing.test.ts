@@ -1,6 +1,7 @@
 /**
  * A listing that holds malformed tools, in both eras of the protocol: each costs its server that tool
  * alone, or the one field yian can do without, and all else the server answers is still checked.
+ * And a call's result nested deeper than a yian value may: it costs that call alone.
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -10,9 +11,11 @@ import { join } from "node:path";
 
 import { leftOutServers } from "../../src/cli/mcp_config.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import type { ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { runFlow } from "../../src/run.ts";
 import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
+import { isPermanentToolError, isReportedToolError } from "../../src/tools/errors.ts";
 import {
   headerFault,
   McpConnectError,
@@ -20,13 +23,14 @@ import {
   type McpServer,
   mcpServer,
   type McpServerOptions,
+  McpToolError,
   type ToolListing,
 } from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { type Era, type Page, startListingServer } from "../fixtures/mcp/listing_server.ts";
 import { hostEnv, namedOptions, strayProcesses, trackServers } from "../helpers/mcp_helpers.ts";
-import { rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { callReply, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
 
 const NAMELESS = "its name is missing or isn't text";
 const NOT_OBJECT = "its input schema's type is not 'object'";
@@ -46,6 +50,15 @@ const headed = (header: unknown, type: unknown = "string") => ({ type: "object",
 
 /** The JSON text of a schema nested `levels` deep in `properties`, deeper than `JSON.stringify` writes. */
 const deepText = (levels: number) => '{"type":"object","properties":{"a":'.repeat(levels) + '{"type":"string"}' + "}}".repeat(levels);
+
+/** The JSON text of a record nested `levels` deep, deeper than `JSON.stringify` writes. */
+const nestedText = (levels: number) => '{"a":'.repeat(levels) + '"x"' + "}".repeat(levels);
+
+/** What a call to `tool` of `server` fails with when its structured content nests deeper than a yian value may. */
+const tooDeep = (tool: string, server = "listing") => `MCP server '${server}' tool '${tool}' failed (structured content nests deeper than 100 levels)`;
+
+/** A test's time limit when a server sends some 13 MB. */
+const SLOW = 30_000;
 
 /** Run `body` and return what it wrote to the console or to stderr meanwhile. */
 async function written(body: () => Promise<void>): Promise<string[]> {
@@ -266,6 +279,69 @@ output: \${it.output}
     expect((await call("php")).output).toBe("php ran");
     expect((await call("typed")).failure!.message).toContain(`MCP server 'it' lists the tool 'typed', which yian can't use: ${NOT_OBJECT}`);
   });
+
+  test("structured content at the nesting limit is the value, and one level deeper fails the call, soon however deep", async () => {
+    const structured = (levels: number) => `{"content":[],"structuredContent":${nestedText(levels)}}`;
+    const results = {
+      at: structured(100),
+      over: structured(101),
+      far: structured(2_600_000),
+      // Half an emoji, which isn't a yian value, before the depth.
+      cut: `{"content":[],"structuredContent":{"cut":"\\ud800","deep":${nestedText(101)}}}`,
+    };
+    const server = await open(era, [Object.keys(results).map((name) => named(name))], {}, results);
+    const tools = new ToolSet({ it: server });
+    expect(await tools.invoke({ group: "it", name: "at" }, {})).toEqual(JSON.parse(nestedText(100)));
+    const error = (await rejected(tools.invoke({ group: "it", name: "over" }, {}))) as Error;
+    expect([error, error.message]).toEqual([expect.any(McpOutputError), tooDeep("over")]);
+    expect([isReportedToolError(error), isPermanentToolError(error)]).toEqual([true, true]);
+    // The depth is checked before the value is copied, which for this one takes over a second.
+    const started = performance.now();
+    expect(((await rejected(tools.invoke({ group: "it", name: "far" }, {}))) as Error).message).toBe(tooDeep("far"));
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(((await rejected(tools.invoke({ group: "it", name: "cut" }, {}))) as Error).message).toBe(tooDeep("cut"));
+  }, SLOW);
+
+  test.each([100, 20_000, 2_600_000])(
+    "an agent whose call returns structured content %i levels deep reads the call's result or why it failed, and carries on",
+    async (levels) => {
+      const { server } = await listing(era, [[named("deep")]], {}, { deep: `{"content":[],"structuredContent":${nestedText(levels)}}` });
+      const model = new ScriptedModel([callReply(["it_deep", {}, "c1"]), textReply("done")]);
+      const flow = await loadFlow(`
+id: deep
+name: deep
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [it]}
+output: \${worker.output}
+`);
+      const log = join(dir, "run.jsonl");
+      const result = await runFlow(flow, {}, { env: hostEnv(dir), log, tools: { it: server }, models: serving(model), runId: "r" });
+      expect([result.status, result.output]).toEqual(["succeeded", "done"]);
+      const read = model.requests[1]!.messages.at(-1)!.parts[0] as ToolResultPart;
+      // A run names a server it opens by its key.
+      expect([read.content, read.isError]).toEqual(levels > 100 ? [tooDeep("deep", "it"), true] : [nestedText(levels), false]);
+    },
+    SLOW,
+  );
+
+  test("what else of a result is nested deep is never read, or fails its call", async () => {
+    const deep = nestedText(20_000);
+    const results = {
+      result_meta: `{"content":[{"type":"text","text":"ok"}],"_meta":${deep}}`,
+      block_meta: `{"content":[{"type":"text","text":"ok","_meta":${deep},"annotations":${deep}}]}`,
+      resource_meta: `{"content":[{"type":"resource","resource":{"uri":"x:y","text":"ok","_meta":${deep}}}]}`,
+      error_result: `{"isError":true,"content":[{"type":"text","text":"bad"}],"structuredContent":${deep}}`,
+      text_object: `{"content":[{"type":"text","text":${deep}}]}`,
+    };
+    const tools = new ToolSet({ it: await open(era, [Object.keys(results).map((name) => named(name))], {}, results) });
+    const outcome = (name: string) => tools.invoke({ group: "it", name }, {}).catch((error: Error) => error);
+    for (const name of ["result_meta", "block_meta", "resource_meta"]) expect([name, await outcome(name)]).toEqual([name, "ok"]);
+    const error = (await outcome("error_result")) as Error;
+    expect([error, error.message]).toEqual([expect.any(McpToolError), "bad"]);
+    // The SDK's check of the result refuses text that isn't text.
+    expect(await outcome("text_object")).toEqual(expect.any(McpToolError));
+  });
 });
 
 test("a tool refused for its headers counts in the places of the others", async () => {
@@ -351,6 +427,15 @@ test("the x-mcp-header check reads a schema once, however deep or wide", () => {
   expect(performance.now() - started).toBeLessThan(2_000);
   const twice = { type: "object", properties: { ...wide.properties, last: { type: "string", "x-mcp-header": "h199999" } } };
   expect(headerFault(twice)).toBe(HEADER.twice);
+});
+
+test("over stdio too, structured content deeper than a yian value may fails the call", async () => {
+  const replies = join(dir, "replies");
+  // Under the 512 levels a line over stdio may nest.
+  writeFileSync(replies, JSON.stringify({ "tools/call": `"result":{"content":[],"structuredContent":${nestedText(300)}}` }));
+  const server = await opened.track(mcpServer({ ...namedOptions("--replies", replies, "deep"), label: "listing" })).open();
+  const error = (await rejected(new ToolSet({ it: server }).invoke({ group: "it", name: "deep" }, {}))) as Error;
+  expect([error, error.message]).toEqual([expect.any(McpOutputError), tooDeep("deep")]);
 });
 
 test("thousands of entries that are no tools give one short warning that counts them all, and a short list in the log", async () => {

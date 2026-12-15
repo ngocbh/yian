@@ -1,7 +1,7 @@
 /**
  * The start-up steps `yian run` and `yian chat` share before a run begins: reading and loading
  * the flow file (`readFlowText`, also for `--inputs`), with `yian run`'s fill flags; the
- * `--provider`/`--model` layer; the key preflight (`ensureProviderKeys` over the connections
+ * `--connection`/`--provider`/`--model` layer; the key preflight (`ensureProviderKeys` over the connections
  * `agentConnections` finds); and a fresh run's log path under `defaultRunsDir`.
  *
  * Knows about: compose, the run boundary's input and LLM-cascade helpers, connections and saved
@@ -27,9 +27,11 @@ import {
   type Connection,
   connectionCredentials,
   connectionRecord,
+  connectionView,
   defaultsView,
   resolveRequested,
 } from "../llm_clients/connection.ts";
+import { checkRequestedName } from "../llm_clients/connection_settings.ts";
 import { coerceInputs } from "../nodes/binding.ts";
 import {
   homeDir,
@@ -252,15 +254,41 @@ export function layerPath(report: TemplateReport, layer: number, path: string): 
   return isAbsolute(path) ? file : relative(process.cwd(), file);
 }
 
+/** The flags for the agents that set no connection, provider or model of their own. */
+export interface ModelFlags {
+  readonly connection?: string | undefined;
+  readonly provider?: string | undefined;
+  readonly model?: string | undefined;
+}
+
 /**
- * Return the LLM config layer `--provider` and `--model` supply: only the flags that are set. It is
- * the cascade's outermost layer (it fills the gap, not an override): an agent's own `llm_config`
- * and the flow's still win.
+ * Return the LLM config layer `--connection`, `--provider` and `--model` supply: only the flags that are
+ * set, and beside a lone `--connection`, its provider, so an agent on another provider doesn't ask for it.
+ * It is the cascade's outermost layer (it fills the gap, not an override): an agent's own `llm_config`
+ * and the flow's still win. The run's start says when the connection isn't there.
+ *
+ * @param env The environment, and `store` the saved connections, the run will get; read only for a connection.
+ * @throws {UsageError} For a connection no run can ask for, or one that is or holds a key; it isn't shown.
+ * @throws {AuthError} When the saved connections can't be read.
+ * @throws {RangeError} When the environment connection's variables can't be used.
  */
-export function cliLayer(flags: { provider?: string | undefined; model?: string | undefined }): Record<string, string> {
+export function cliLayer(flags: ModelFlags, env: Env, store: ConnectionStore): Record<string, string> {
+  const { connection, model } = flags;
+  let { provider } = flags;
   const layer: Record<string, string> = {};
-  if (flags.provider) layer["provider"] = flags.provider;
-  if (flags.model) layer["model"] = flags.model;
+  if (connection !== undefined) {
+    const view = connectionView(store, env);
+    try {
+      view.refuseKey(checkRequestedName(connection));
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      throw new UsageError(`Invalid value for --connection: ${error.message}`);
+    }
+    layer["connection"] = connection;
+    provider ||= view.byName(connection)?.provider;
+  }
+  if (provider) layer["provider"] = provider;
+  if (model) layer["model"] = model;
   return layer;
 }
 
@@ -402,7 +430,7 @@ export interface AgentConnection {
  * compiled flow. An agent whose config resolves only when it runs counts when no value can change what it
  * requests (`knownCallTimeRequests`); another's key is checked at its model call.
  *
- * @param cliCfg The `--provider`/`--model` layer, possibly empty.
+ * @param cliCfg The `cliLayer`, possibly empty.
  * @param options.inputs The run's supplied inputs, before coercion; absent supplies none.
  * @param options.store The run's saved connections; absent, those of the store `env` names.
  * @returns Them, in first-seen order.
@@ -451,7 +479,7 @@ export function agentConnections(
  * key is `set` in `context.env`. Each distinct connection the agents then request (`agentConnections`)
  * resolves what its calls send (`connectionCredentials`).
  *
- * @param cliCfg The `--provider`/`--model` layer, possibly empty.
+ * @param cliCfg The `cliLayer`, possibly empty.
  * @param supplied The run's supplied inputs, which `llm_config` values may read to select a
  *   provider.
  * @throws {MissingKeyError} As `ensureEnvKey` does, for a required key that is missing.

@@ -585,6 +585,32 @@ describe("main", () => {
     }
   });
 
+  test("yian run and yian chat don't show a key that a space split off its connection", async () => {
+    // Not shaped like a key, which would be refused before it is shown.
+    const key = "my-gateway-secret-91";
+    const flow = join(tmp, "flow.yaml");
+    const log = join(tmp, "run.jsonl");
+    for (const path of [flow, log]) writeFileSync(path, "id: f\n");
+    const extra = "Got an unexpected extra argument; a key is never read from the command line";
+    const missing = "Invalid value for 'FLOW': there is no such file; a key is never read from the command line";
+    const beside = "Invalid value: --resume runs the flow recorded in the log; leave out <flow>";
+    for (const [argv, message] of [
+      [["run", flow, "--connection", "work", key], extra],
+      [["run", "--connection", "work", key, flow], extra],
+      [["run", "--connection", "work", key], missing],
+      [["run", "--resume", log, "--rebind", "home=", key], beside],
+      [["run", "--resume", log, "--rebind", "home", "=", key], extra],
+      [["run", "--rebind", "home=", key], missing],
+      [["chat", "--connection", "work", key], missing],
+      [["chat", "--connection", "work", key, flow], extra],
+    ] as const) {
+      const { io, stdout, stderr } = testIo();
+      expect([await main(argv, io), stdout()]).toEqual([2, ""]);
+      expect(stderr()).toEndWith(`Error: ${message}\n`);
+      expect(stderr()).not.toContain(key);
+    }
+  });
+
   test("an unknown command or option shows its control characters on a terminal", async () => {
     for (const [argv, message] of [
       [["n\x1b]0;T\x07ope"], "No such command 'n^[]0;T^Gope'."],
@@ -621,6 +647,9 @@ describe("main", () => {
     const nodir = join(tmp, "nodir");
     for (const [argv, message] of [
       [["run", missing], `Invalid value for 'FLOW': File '${missing}' does not exist.`],
+      [["run", tmp], `Invalid value for 'FLOW': File '${tmp}' is a directory.`],
+      [["run", "--connection", "work", tmp], `Invalid value for 'FLOW': File '${tmp}' is a directory.`],
+      [["chat", missing], `Invalid value for 'FLOW': File '${missing}' does not exist.`],
       [["run", "--resume", log], `Invalid value for '--resume': File '${log}' does not exist.`],
       [["check", "--root", nodir, "x.yaml"], `Invalid value for '--root': Directory '${nodir}' does not exist.`],
     ] as const) {

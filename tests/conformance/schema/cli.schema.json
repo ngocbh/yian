@@ -115,7 +115,7 @@
       ]
     },
     "error_document": {
-      "description": "Written by a --json command that exits 1 without its own result document.",
+      "description": "Written by a --json command that fails without its own result document. It exits 1; 2 for a rebind.* code and for the removed yian auth.",
       "type": "object",
       "required": ["format", "error"],
       "properties": {
@@ -128,7 +128,9 @@
                 "code": {
                   "enum": [
                     "compose.load", "expr.nullable_field_read", "defaults.invalid", "run.setup",
-                    "run.cancelled", "connection.failed", "models.failed", "models.timeout"
+                    "run.cancelled", "run.connection", "run.storage", "rebind.name", "rebind.unknown_name",
+                    "rebind.target", "rebind.provider", "rebind.method", "rebind.model", "rebind.block",
+                    "rebind.thinking", "connection.failed", "models.failed", "models.timeout"
                   ]
                 },
                 "status": {"type": ["integer", "null"]}

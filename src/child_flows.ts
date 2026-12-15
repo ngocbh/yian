@@ -364,7 +364,7 @@ export interface ChildFlowsSettings {
   /** The folder each child's run folder goes in. */
   logDir: string;
   env: Env;
-  /** The `--provider`/`--model` layer, possibly empty; `setLlmConfig` replaces it and checks both. */
+  /** The outermost `llm_config` layer, such as the CLI's flags, possibly empty; `setLlmConfig` replaces it and checks both. */
   llmConfig: Readonly<Record<string, string>>;
   /** The clock the children's records and waits, and the group's `wait`, run on. */
   scheduler: Scheduler;

@@ -317,7 +317,10 @@ test("resume checks the provider an in flight call time agent recorded", async (
   const before = readFileSync(log, "utf8");
   const { code, output } = await cliResume(TWO_CALL_TIME, log, env);
   expect(code, output).toBe(1);
-  expect(output).toContain("$ANTHROPIC_API_KEY is not set; set it and resume again");
+  // The run bound the key, so the agent's connection is gone, which a resume refuses before it appends.
+  expect(output).toContain("connection 'env:ANTHROPIC_API_KEY' this run uses is gone");
+  expect(output).toContain("set ANTHROPIC_API_KEY");
+  expect(output).toContain("--rebind env:ANTHROPIC_API_KEY=CONNECTION");
   expect(readFileSync(log, "utf8")).toBe(before);
 });
 

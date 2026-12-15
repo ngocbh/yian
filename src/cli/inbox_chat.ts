@@ -43,6 +43,7 @@ import {
   interrupt as interruptReply,
   loadRecordedFlow,
   type NoteEvent,
+  RebindRefused,
   RunBusyError,
   type RunResult,
   runFlow,
@@ -82,11 +83,15 @@ import {
   CHAT_PERSON,
   checkSuppliedInputs,
   gatherMissingInputs,
+  goOnText,
   indexRun,
   isSetupError,
   mergeInputs,
+  programRunRefusal,
   needsMcp,
   readGrantedSkills,
+  rebindFlags,
+  rebindRefused,
   renderRunError,
   reportRunLog,
   resumeCommand,
@@ -125,7 +130,10 @@ export interface InboxChatOptions {
   inputs?: string | undefined;
   log?: string | undefined;
   resume?: string | undefined;
+  /** With `resume`, the `--rebind NAME=CONNECTION` flags (`rebindFlags`). */
+  rebind?: readonly string[] | undefined;
   numWorkers?: number | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
@@ -455,13 +463,18 @@ async function recordedFlow(
 }
 
 /**
- * Return what a stopped chat prints: where its run is, and the command that continues it
- * (`resumeCommand`), naming the inbox when the flow has several (the log doesn't record which one
- * the chat used).
+ * Return what a chat that `error` stopped prints: where its run is, and how it goes on (`goOnText`), naming
+ * the inbox when the flow has several (the log doesn't record which one the chat used).
  */
-function stoppedText(log: string, inbox: LineInbox, mcpConfig: readonly string[]): string {
+function stoppedText(
+  error: unknown,
+  log: string,
+  inbox: LineInbox,
+  { mcpConfig = [] }: InboxChatOptions,
+  rebind: Readonly<Record<string, string>>,
+): string {
   const named = inbox.several ? ` --inbox ${shellQuote(inbox.name)}` : "";
-  return `chat stopped; the run is in ${log}\ncontinue with: ${resumeCommand(log, mcpConfig)}${named}\n`;
+  return `chat stopped; the run is in ${log}\n${goOnText(error, `${resumeCommand(log, mcpConfig)}${named}`, rebind)}`;
 }
 
 /** Whether the run log at `log` records that the top-level inbox `inbox` was closed. */
@@ -587,6 +600,7 @@ export async function inboxChat(
 ): Promise<number> {
   validateRunLogOptions({ ...options, flow: flowPath });
   validateFillOptions(options);
+  const rebind = rebindFlags(options.rebind ?? [], options.resume);
   const resumed = options.resume ?? null;
   const flow =
     resumed === null
@@ -980,7 +994,7 @@ export async function inboxChat(
     }
     const perCall = callTools;
     const prompter = io.stdin.isTTY === true ? terminal : null;
-    const cliCfg = cliLayer(options);
+    const cliCfg = cliLayer(options, env.read, connections);
     let path: string;
     // A fresh chat's run id; a resumed one keeps the id its log recorded.
     let runId: string | null = null;
@@ -1016,7 +1030,7 @@ export async function inboxChat(
     // A resume runs with the configs the log recorded: each move that can call a model first
     // checks their keys, prompting for a missing one on a terminal.
     const checkLlmConfigs =
-      resumed === null ? null : resumeKeyCheck({ env, connections, terminal: prompter, signal: stop.signal });
+      resumed === null ? null : resumeKeyCheck({ env, connections, terminal: prompter, signal: stop.signal }, memory);
     // A node named `reply`, at any depth, is what the chat says.
     const onEvent = (event: RunEvent) => {
       view?.onEvent(event);
@@ -1356,7 +1370,7 @@ export async function inboxChat(
               numWorkers: options.numWorkers,
               ...shared,
             })
-          : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, ...shared }),
+          : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, rebind, ...shared }),
       ),
     );
     let cancelled = false;
@@ -1509,7 +1523,7 @@ export async function inboxChat(
     return 1;
   } catch (error) {
     releaseRaw();
-    const stopped = host.stopped ?? ((path: string) => stoppedText(path, inbox, options.mcpConfig ?? []));
+    const stopped = host.stopped ?? ((path: string) => stoppedText(error, path, inbox, options, rebind));
     if (error instanceof HostStop || (error instanceof TerminalStopped && error.reason === "eof")) {
       await note(log === null ? "chat cancelled\n" : stopped(log));
       return error instanceof HostStop ? 130 : 1;
@@ -1518,6 +1532,7 @@ export async function inboxChat(
       await printStyled(io, error.message, "red");
       return 1;
     }
+    if (error instanceof RebindRefused) throw rebindRefused(error);
     // Another writer holding the run's log is a busy run, not a bug.
     if (!(error instanceof RunBusyError || isSetupError(error))) throw error;
     await io.stderr.write(`chat failed: ${forTerminal(error.message, io.stderr)}\n`);
@@ -1584,16 +1599,16 @@ export async function runOrChat(
       if (code === 0) await io.stderr.write(`chat not opened: ${forTerminal(refusal, io.stderr)}\n`);
       return code;
     }
-    const { inbox, numWorkers, engineTrace, resume, mcpConfig, quiet, memory, fillId } = options;
-    const resumeOptions = { inbox, inputValues: [], numWorkers, engineTrace, resume, mcpConfig, quiet, memory, fillId };
-    return inboxChat(undefined, resumeOptions, io, deps, { by: TYPIST });
+    const { inbox, numWorkers, engineTrace, resume, rebind, mcpConfig, quiet, memory, fillId } = options;
+    const given = { inbox, numWorkers, engineTrace, resume, rebind, mcpConfig, quiet, memory, fillId };
+    return inboxChat(undefined, { ...given, inputValues: [] }, io, deps, { by: TYPIST });
   }
   const flow = await chatFlow(flowPath, options, io);
   if (flow === null) return run(flowPath, options, io);
-  const { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding } = options;
-  const chatOptions = { inbox, inputValues, inputs, log, numWorkers, provider, model, engineTrace, memory, embedding };
-  const { mcpConfig, quiet, fill, fillFile, fillId } = options;
-  const all = { ...chatOptions, mcpConfig, quiet, fill, fillFile, fillId };
+  const { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding } = options;
+  const chatOptions = { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding };
+  const { rebind, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId } = options;
+  const all = { ...chatOptions, rebind, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId };
   return inboxChat(flowPath!, all, io, deps, { flow, by: TYPIST });
 }
 
@@ -1602,8 +1617,8 @@ const TYPIST: Author = Object.freeze({ kind: "user", name: CHAT_PERSON });
 
 /**
  * Return the recorded flow of the run at `options.resume` when the chat could take it, else `null`:
- * on a TTY, not under `json`, with no FLOW or fresh-run flag, for a run that started and hasn't
- * ended. Writes nothing.
+ * on a TTY, not under `json`, with no FLOW or fresh-run flag, for a run that started, hasn't
+ * ended and isn't a program's. Writes nothing.
  */
 async function resumedChatFlow(
   flowPath: string | undefined,
@@ -1611,13 +1626,15 @@ async function resumedChatFlow(
   io: CliIo,
 ): Promise<ComposedFlow | null> {
   if (flowPath !== undefined || options.json || !atTerminal(io)) return null;
-  const fresh = [options.inputs, options.log, options.provider, options.model, options.embedding, options.fillFile];
+  const { inputs, log, connection, provider, model, embedding, fillFile } = options;
+  const fresh = [inputs, log, connection, provider, model, embedding, fillFile];
   const lists = [options.inputValues, options.fill ?? []];
   if (fresh.some((value) => value !== undefined) || lists.some((list) => list.length > 0)) return null;
   let flow: ComposedFlow | null;
   try {
     const { status } = inspectRun(options.resume!);
     if (status === "succeeded" || status === "failed" || status === "cancelled" || status === "unstarted") return null;
+    if (programRunRefusal(options.resume!) !== null) return null;
     flow = await loadRecordedFlow(options.resume!, { env: io.env });
   } catch {
     return null;
@@ -1650,7 +1667,7 @@ async function resumeRefusal(flow: ComposedFlow, options: RunOrChatOptions, io: 
     });
     const skills = await readGrantedSkills(flow, env, silent);
     const tools = { ...registeredTools(), ...servers.entries(), ask: () => null };
-    await advance({ log, tools, skills, env, memory, checkOnly: true });
+    await advance({ log, tools, skills, env, memory, rebind: rebindFlags(options.rebind ?? [], log), checkOnly: true });
   };
   try {
     await withWarnings(() => {}, check);

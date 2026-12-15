@@ -515,7 +515,10 @@ export class RunState {
    * run, so every later start of the name binds the same connection.
    */
   readonly connections = new Map<string, Connection>();
-  /** Whether the run's host gave it the saved connections it binds (`RunStartedRecord.ownConnections`). */
+  /**
+   * Whether a host gave the run the saved connections it binds: set by `RunStarted.ownConnections` or any
+   * `RunResumed.ownConnections`, and never cleared, so each later `advance` must give some.
+   */
   ownConnections = false;
   /**
    * Whether a host held the run to a list of connections: set by `RunStarted.limitedConnections` or any
@@ -882,6 +885,7 @@ interface RunResumedDelta {
   readonly closedCalls: readonly string[];
   readonly gated: boolean;
   readonly rebound: Readonly<Record<string, Connection>>;
+  readonly ownConnections: boolean;
   readonly limitedConnections: boolean;
 }
 
@@ -2636,6 +2640,7 @@ function retireScope(state: RunState, scope: string): void {
  *   (default `false`); a gated run's resume must say so.
  * @param options.rebound The connections that replace those the run bound, by requested name
  *   (default none).
+ * @param options.ownConnections Whether the segment's host gives the run its saved connections (default `false`).
  * @param options.limitedConnections Whether the segment's host holds the run to a list of connections (default `false`).
  * @returns The canonical `RunResumedRecord`, whose retries keep dispatch order, and its observers:
  *   `RunResumed`, then a `CallClosed` for each closed call.
@@ -2649,6 +2654,7 @@ export function prepareRunResumed(
     numWorkers: number;
     gated?: boolean;
     rebound?: Readonly<Record<string, Connection>>;
+    ownConnections?: boolean;
     limitedConnections?: boolean;
   },
 ): PreparedTransition {
@@ -2855,6 +2861,7 @@ export function prepareRecord(
       closedCalls: canonical.closedCalls,
       gated: canonical.gated,
       rebound: canonical.rebound,
+      ownConnections: canonical.ownConnections,
       limitedConnections: canonical.limitedConnections,
     };
   } else if (isExactly(canonical, NodeStepRecord)) {
@@ -3907,6 +3914,7 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       !Number.isSafeInteger(delta.numWorkers) ||
       delta.numWorkers !== record.numWorkers ||
       delta.gated !== record.gated ||
+      delta.ownConnections !== record.ownConnections ||
       delta.limitedConnections !== record.limitedConnections
     ) {
       throw new YianRangeError("frontier resume delta disagrees with its record");
@@ -3978,6 +3986,7 @@ function commitFrontier(log: RunLog, state: RunState, prepared: PreparedTransiti
       state.pendingMessages.clear();
       state.numWorkers = delta.numWorkers;
       if (delta.gated) state.gated = true;
+      if (delta.ownConnections) state.ownConnections = true;
       if (delta.limitedConnections) state.limitedConnections = true;
       for (const [name, connection] of Object.entries(delta.rebound)) state.connections.set(name, connection);
       break;

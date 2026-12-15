@@ -1,0 +1,32 @@
+# The agent sets no connection, so it calls with the one the flag names and not with the default.
+kind: cli
+flow: |
+  id: write
+  name: write
+  nodes:
+    write: {kind: agent, prompt: hi}
+  output: ${write.output}
+files:
+  auth.json: |
+    {"version": 2, "default": "home", "provider_defaults": {}, "connections": {
+      "home": {"provider": "openai", "method": "api_key", "model": "gpt-5.5", "id": "c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "endpoint": "https://api.openai.com/v1", "credentials": {"api_key": "fake-key-a"}},
+      "spare": {"provider": "openai", "method": "api_key", "model": "gpt-5.5", "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "endpoint": "https://api.openai.com/v1", "credentials": {"api_key": "fake-key-b"}}}}
+env: {YIAN_AUTH_FILE: auth.json}
+args: [run, flow.yaml, -w, "0", --connection, spare, --log, run.jsonl, --json]
+http:
+  - request:
+      method: POST
+      url: "https://api.openai.com/v1/responses"
+      headers: {authorization: "Bearer fake-key-b"}
+    response: {status: 401, json: {error: {message: no such key, type: invalid_request_error, code: invalid_api_key}}}
+expect:
+  exit: 1
+  json:
+    format: yian.cli.v1
+    status: failed
+    failure:
+      code: provider.auth
+      node: write
+      frames: [{label: flow.yaml, range: [4, 3, 4, 8]}]

@@ -186,7 +186,7 @@ describe("a name keeps the connection it bound first", () => {
     expect(error).toMatchObject({ code, connection: "work", provider: "openai", recordedId: id });
     const message =
       `connection 'work' this run uses ${said}; put back the login file that held it (a login added again is another ` +
-      'connection), or rebind it: advance({ rebind: { work: "<connection>" } })';
+      'connection), or rebind it to another connection';
     expect(error.message).toBe(message);
     const stopped = { reason: "connection", message, node_ids: ["a1"], connection: { name: "work", code, provider: "openai", node_id: "a1" } };
     expect(rig.records().at(-1)).toMatchObject({ kind: "run_stopped", payload: stopped });

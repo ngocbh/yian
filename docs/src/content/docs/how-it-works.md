@@ -296,14 +296,15 @@ A resume does this:
 | `running` | Another process holds the lock | Refuses |
 
 A run a host gated (`gated: true` in `run_started` or `run_resumed`) resumes only with the host's
-[`beforeToolCall`](/embedding/#gate-tool-calls) hook. `yian run --resume` has none, so it refuses
-any unfinished gated run.
+[`beforeToolCall`](/embedding/#gate-tool-calls) hook, one given its own connections (`own_connections`) only
+with some, and one held to a list of them (`limited_connections`) only when told which it may use.
+`yian run --resume` gives none of these, so it refuses any such run that hasn't ended.
 
 ### What comes from the log, and what you give again
 
 A resume takes the run's inputs, run id, model settings and worker count from the log. With
-`--resume`, a flow file, `--input`, `--inputs`, `--provider`, `--model`, `--embedding` and `--log`
-are refused. `--num-workers` is allowed and changes the worker count from then on.
+`--resume`, a flow file, `--input`, `--inputs`, `--connection`, `--provider`, `--model`, `--embedding` and
+`--log` are refused. `--num-workers` is allowed and changes the worker count from then on.
 
 You give these again, since the log doesn't hold them:
 

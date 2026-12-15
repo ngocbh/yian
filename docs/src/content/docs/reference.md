@@ -263,7 +263,10 @@ A `--json` command that fails without its own result prints an error document wh
 | `expr.nullable_field_read` | The flow doesn't load because it reads a field of a value that may be null. The message names the fix |
 | `compose.outside_root` | `yian check --root`: a flow or a `uses:` import is outside the root |
 | `defaults.invalid` | A `YIAN_*` variable holds a value it doesn't take (any command) |
-| `run.setup` | The run couldn't start or resume: a library file, skills or MCP setup, a missing or changed provider key, the run log (missing, damaged, locked), or an input that fails its check. Also a log or index `yian status` can't read |
+| `run.setup` | The run couldn't start or resume: a library file, skills or MCP setup, a missing provider key, a login that no longer signs in, the run log (missing, damaged, locked), or an input that fails its check. Also a log or index `yian status` can't read |
+| `run.connection` | `yian run` stopped on a [connection](/models/#connections) that is gone or is another one now. Its log can [go on](/cli/#when-a-connection-is-lost) |
+| `run.storage` | `yian run` stopped as the saved logins can't be read. Its log can go on once they can |
+| `rebind.*` | `yian run --resume --rebind`: the rebind can't be done, for the reason [its code](/embedding/#rebind-a-connection) says. Exits 2 |
 | `run.cancelled` | You cancelled the run at a prompt, input ended there, or the host cancelled the run |
 | `connection.failed` | `yian connection` failed: options that don't go together, a name another provider's connection has, an unusable file, a connection that isn't saved, or a failed sign-in or model check |
 | `models.failed` | `yian models` couldn't list the models. `error.status` is the HTTP status, or `null` |
@@ -295,7 +298,7 @@ compact JSON with its keys sorted:
 | Kind | What it records |
 |---|---|
 | `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs. `per_start` names the tool sets agents grant (`sets`), and the MCP servers the run opens on first use and the groups in a tool set that agents grant or TOOL nodes call (`groups`), when there are any. `own_connections: true` when the host gave the run its [own connections](/embedding/#pass-your-own-connections), and `limited_connections: true` when it [held the run to a list](/embedding/#limit-the-connections), which isn't recorded |
-| `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is. `rebound` holds the connections a host put in place of the run's ([rebind](/embedding/#rebind-a-connection)), by the name agents ask for. `limited_connections: true` when the host [held it to a list](/embedding/#limit-the-connections) |
+| `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is. `rebound` holds the connections a host put in place of the run's ([rebind](/embedding/#rebind-a-connection)), by the name agents ask for. `own_connections` and `limited_connections` as in `run_started`, for the host that resumed it |
 | `run_stopped` | The run stopped while nodes were running, and can be resumed. `reason` is `signal`, `callback` (a host's callback threw) or `connection`. For the last, `connection` holds the `name` an agent asked for, the [fault's](#host-faults) `code`, the `provider`, when known, and the agent's `node_id` |
 | `run_waiting` | Every unfinished node waits, and the run holds no worker |
 | `run_cancelled` | The host cancelled the run. It is over |

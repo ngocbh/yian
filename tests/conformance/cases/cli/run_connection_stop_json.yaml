@@ -1,0 +1,21 @@
+# The agent takes its connection from a value, so the run starts before it is known to be missing.
+kind: cli
+flow: |
+  id: pick
+  name: pick
+  nodes:
+    pick: {kind: code, output: !str , code: 'return "work"'}
+    write: {kind: agent, prompt: hi, llm_config: {connection: "${pick.output}", model: gpt-5.5}}
+  output: ${write.output}
+files:
+  auth.json: |
+    {"version": 2, "default": null, "provider_defaults": {}, "connections": {
+      "spare": {"provider": "openai", "method": "api_key", "model": "gpt-5.5", "id": "c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "endpoint": "https://api.openai.com/v1", "credentials": {"api_key": "fake-key-b"}}}}
+env: {YIAN_AUTH_FILE: auth.json}
+args: [run, flow.yaml, -w, "0", --log, run.jsonl, --json]
+expect:
+  exit: 1
+  json:
+    format: yian.cli.v1
+    error: {code: run.connection}

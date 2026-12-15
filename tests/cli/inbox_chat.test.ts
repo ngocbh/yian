@@ -29,8 +29,8 @@ import { type CliIo, holdForRefresh, HostStop, UsageError, type Writer } from ".
 import { ModelCallStarted, type RunEvent } from "../../src/events.ts";
 import { type ChatModel, EventStream, Finish, PartDone, TextDelta } from "../../src/llm/events.ts";
 import { Message, type Request as ModelRequest, TextPart, ToolResultPart } from "../../src/llm/messages.ts";
+import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
-import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { FileLockError, lockFile, virtualScheduler } from "../../src/platform.ts";
 import {
   advance,
@@ -68,6 +68,7 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { backgroundModule } from "../helpers/background_module.ts";
 import {
   callReply,
+  chatServing,
   chatText,
   NO_ENV,
   recording,
@@ -624,17 +625,25 @@ output: \${add.output.path}
     TIMEOUT,
   );
 
-  test.each<[string, (auth: string) => void, string, "stopped" | "crashed"]>([
-    ["a connection gone", (auth) => rmSync(auth), "API key for provider 'anthropic' is not set", "stopped"],
-    ["a store that can't be read", (auth) => writeFileSync(auth, "not json"), "is malformed", "crashed"],
+  test.each<[string, string, (auth: string) => void, string, string, "stopped" | "crashed"]>([
+    // A login saved for it since is asked for by its own name, which needs no rebind.
+    ["a provider's only connection gone", "provider: anthropic", (auth) => rmSync(auth), "API key for provider 'anthropic' is not set", "", "stopped"],
+    [
+      ...(["a named connection gone", "connection: anthropic", (auth: string) => rmSync(auth)] as const),
+      ...(["there is no connection 'anthropic' to use", "or on another connection: RESUME --rebind anthropic=CONNECTION\n", "stopped"] as const),
+    ],
+    [
+      ...(["a store that can't be read", "provider: anthropic", (auth: string) => writeFileSync(auth, "not json")] as const),
+      ...(["is malformed", "or, after signing in again: RESUME --rebind NAME=CONNECTION\n", "crashed"] as const),
+    ],
   ])(
     "%s mid-chat ends the chat, not its run, and says how to go on",
-    async (_, spoil, says, status) => {
+    async (_, asked, spoil, says, other, status) => {
       const reply = `      reply:
         kind: agent
         depends_on: [heard]
         prompt: hi
-        llm_config: {provider: anthropic, model: claude-x}
+        llm_config: {${asked}, model: claude-x}
         output: !str
 `;
       const auth = join(tmp, "auth", "auth.json");
@@ -648,7 +657,10 @@ output: \${add.output.path}
       expect(code).toBe(1);
       expect(stderr()).toMatch(/^chat failed: /m);
       expect(stderr()).toContain(says);
-      expect(stderr()).toContain(`chat stopped; the run is in ${log}\ncontinue with: yian run --resume ${log}\n`);
+      const resumes = `yian run --resume ${log}`;
+      expect(stderr()).toEndWith(
+        `chat stopped; the run is in ${log}\ncontinue with: ${resumes}\n${other.replace("RESUME", resumes)}`,
+      );
       expect(inspectRun(log).status).toBe(status);
     },
     TIMEOUT,
@@ -1692,8 +1704,48 @@ describe("runOrChat", () => {
         const before = readFileSync(log);
         const { code, stdout, stderr } = await runOn(undefined, { ...options, typed: `again${ENTER}` });
         expect([code, stdout]).toEqual([1, ""]);
-        expect(stderr).toContain("$XAI_API_KEY is not the key this run started with; set it to that key and resume again\n");
+        expect(stderr).toContain("connection 'env:XAI_API_KEY' this run uses changed since the run bound it; set XAI_API_KEY ");
+        expect(stderr).toEndWith(
+          `continue with: yian run --resume ${log}\n` +
+            `or on another connection: yian run --resume ${log} --rebind env:XAI_API_KEY=CONNECTION\n`,
+        );
         expect(readFileSync(log)).toEqual(before);
+      },
+      TIMEOUT,
+    );
+
+    // With servers the command's own check advances the run first.
+    test.each([["with servers", "[mcp]"], ["without any", "[]"]])(
+      "--resume --rebind of a run %s goes on as a chat on the other connection, and one that is refused opens none",
+      async (_what, granted) => {
+        const log = join(tmp, "rebound.jsonl");
+        const tools: Record<string, ToolEntry> = granted === "[mcp]" ? { mcp: toolGroups({}) } : {};
+        const env = { ...XAI, HOME: join(tmp, "home"), YIAN_AUTH_FILE: join(tmp, "auth", "auth.json") };
+        const read = (name: string) => (Object.hasOwn(env, name) ? env[name as keyof typeof env] : undefined);
+        const given = { log, tools, env: read, models: recording(read, []) };
+        expect((await runFlow(await loadFlow(agentChat(granted)), {}, given)).status).toBe("waiting");
+        await send(log, "messages", "hi", { env: read });
+        const cut = (event: RunEvent) => {
+          if (event instanceof ModelCallStarted) throw new Error("cut");
+        };
+        await expect(advance({ ...given, onEvent: cut })).rejects.toThrow("cut");
+        const store = new ConnectionStore(null, { env: read });
+        await store.add("work", { provider: "xai", credentials: new ApiKeyCredentials("key-of-work"), model: "grok-work" });
+        await store.add("gpt", { provider: "openai", credentials: new ApiKeyCredentials("key-of-gpt"), model: "gpt-5.5" });
+        const before = readFileSync(log);
+        const options = { resume: log, env: { ...env, XAI_API_KEY: "" } };
+
+        for (const connection of ["gpt", "ghost"]) {
+          const refused = runOn(undefined, { ...options, rebind: [`env:XAI_API_KEY=${connection}`], typed: `again${ENTER}` });
+          await expect(refused).rejects.toThrow(/^Invalid value for --rebind: .* \(rebind\.(provider|target)\)$/);
+          expect(readFileSync(log)).toEqual(before);
+        }
+
+        const models = chatServing(new ScriptedModel([textReply("hello"), textReply("bye")]), read);
+        const typed = `/exit${ENTER}`;
+        const result = await runOn(undefined, { ...options, models, rebind: ["env:XAI_API_KEY=work"], typed });
+        expect([result.code, result.stdout], result.stderr).toEqual([0, "hello\nbye\n"]);
+        expect(models.configs.map((config) => (config["_connection"] as { name: string }).name)).toEqual(["work", "work"]);
       },
       TIMEOUT,
     );

@@ -1,6 +1,6 @@
 /**
  * The start-up steps `yian run` and `yian chat` share: reading and loading the flow file, the
- * `--provider`/`--model` layer, the key preflight and a fresh run's log path
+ * `--connection`/`--provider`/`--model` layer, the key preflight and a fresh run's log path
  * (`defaultRunLogPath`).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -27,13 +27,14 @@ import {
   freshLog,
   holeFiller,
   loadFlowFile,
+  type ModelFlags,
   preflightKeys,
 } from "../../src/cli/startup.ts";
 import { type CliIo, CommandEnv } from "../../src/cli/utils.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { inspectTemplate, type LoadOptions, loadFlow } from "../../src/compose/loader.ts";
 import { Diagnostic } from "../../src/diagnostics.ts";
-import { AuthError } from "../../src/llm_clients/auth/index.ts";
+import { ApiKeyCredentials, AuthError, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
@@ -133,10 +134,29 @@ describe("loadFlowFile", () => {
 });
 
 describe("cliLayer", () => {
-  test("holds only the flags that are set", () => {
-    expect(cliLayer({ provider: "x" })).toEqual({ provider: "x" });
-    expect(cliLayer({ provider: "x", model: "m" })).toEqual({ provider: "x", model: "m" });
-    expect(cliLayer({ provider: undefined, model: "" })).toEqual({});
+  test("holds only the flags that are set, and reads no store for them", () => {
+    const unread = new ConnectionStore(join(tmp, "auth.json"));
+    unread.read = () => {
+      throw new Error("read");
+    };
+    const layer = (flags: ModelFlags) => cliLayer(flags, NO_ENV, unread);
+    expect(layer({ provider: "x" })).toEqual({ provider: "x" });
+    expect(layer({ provider: "x", model: "m" })).toEqual({ provider: "x", model: "m" });
+    expect(layer({ provider: undefined, model: "" })).toEqual({});
+  });
+
+  test("a connection comes with its provider, when it is there and --provider gives none", async () => {
+    const store = new ConnectionStore(join(tmp, "auth.json"));
+    await store.add("work", { provider: "xai", credentials: new ApiKeyCredentials("saved-key-of-work"), model: "m" });
+    const env = (name: string) => (name === "OPENAI_API_KEY" ? "env-key-of-openai" : undefined);
+    const layer = (flags: ModelFlags) => cliLayer(flags, env, store);
+    expect(layer({ connection: "work", model: "n" })).toEqual({ connection: "work", provider: "xai", model: "n" });
+    expect(layer({ connection: "env:OPENAI_API_KEY" })).toEqual({ connection: "env:OPENAI_API_KEY", provider: "openai" });
+    expect(layer({ connection: "ghost" })).toEqual({ connection: "ghost" });
+    expect(layer({ connection: "work", provider: "openai" })).toEqual({ connection: "work", provider: "openai" });
+    for (const key of ["saved-key-of-work", "env-key-of-openai"]) {
+      expect(() => layer({ connection: key })).toThrow(/^Invalid value for --connection: A connection name can't look like an API key/);
+    }
   });
 });
 

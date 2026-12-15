@@ -300,9 +300,8 @@ function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: 
   const fix = variable !== null
     ? `set ${variable} ${values}`
     : "put back the login file that held it (a login added again is another connection)";
-  const key = /^[A-Za-z_]\w*$/.test(connection) ? connection : JSON.stringify(connection);
   const named = `connection '${connection}'${standsFor === null ? " this run uses" : `, which stands for '${standsFor}',`}`;
-  return `${named} ${what}; ${fix}, or rebind it: advance({ rebind: { ${key}: "<connection>" } })`;
+  return `${named} ${what}; ${fix}, or rebind it to another connection`;
 }
 
 /**

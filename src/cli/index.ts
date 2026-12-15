@@ -16,7 +16,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { createWriteStream, writeSync } from "node:fs";
+import { createWriteStream, existsSync, writeSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 
@@ -28,6 +28,7 @@ import {
   type CliIo,
   type CommandSpec,
   abortOnSignal,
+  checkPath,
   flush,
   forTerminal,
   helpText,
@@ -98,6 +99,20 @@ function memoryThen(last: { name: string; help: string }): PositionalSpec[] {
   return [flow, MEMORY_NAME, { ...last, optional: true }];
 }
 
+/**
+ * Check the FLOW of `yian run` and `yian chat`, which the parser leaves to them: the parser would show a word
+ * that isn't there, and beside a flag that names a connection (`named`) it may be a key that a space split off.
+ *
+ * @throws {UsageError} `flow` isn't a file that can be read.
+ */
+function checkFlowFile(flow: string | undefined, named: boolean): void {
+  if (flow === undefined) return;
+  if (named && !existsSync(flow)) {
+    throw new UsageError("Invalid value for 'FLOW': there is no such file; a key is never read from the command line");
+  }
+  checkPath("'FLOW'", flow, { exists: true, dir: false, readable: true });
+}
+
 /** The fill flags `yian run` and `yian check` take. */
 const FILL_OPTIONS: readonly OptionSpec[] = [
   {
@@ -132,9 +147,9 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           name: "flow",
           help: "Path to a flow .yaml; left out with --resume, which runs the flow the log recorded",
           optional: true,
-          path: { exists: true, dir: false, readable: true },
         },
       ],
+      hidesExtra: true,
       options: [
         { name: "input", short: "i", type: "string", multiple: true, help: "An input as k=v (repeatable)." },
         {
@@ -163,7 +178,16 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           path: { exists: true, dir: false, readable: true, writable: true },
           help:
             "Recover the run recorded at PATH with the flow it recorded; FLOW and fresh input, " +
-            "--fill/--fill-file, provider/model, and log flags are forbidden.",
+            "--fill/--fill-file, connection/provider/model, and log flags are forbidden.",
+        },
+        {
+          name: "rebind",
+          type: "string",
+          multiple: true,
+          metavar: "NAME=CONNECTION",
+          help:
+            "With --resume, the connection that NAME, the one the run asks for, stands for from now on " +
+            "(repeatable).",
         },
         { name: "quiet", short: "q", type: "boolean", help: "Suppress per-node progress." },
         { name: "verbose", short: "v", type: "boolean", help: "Also print each node's output as it finishes." },
@@ -175,6 +199,14 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           help:
             "Worker pool size. Omitted means 8 for a fresh run and preserves the recorded value on " +
             "resume. Use 0 for serial execution.",
+        },
+        {
+          name: "connection",
+          type: "string",
+          metavar: "NAME",
+          help:
+            "The connection of agents that set no connection or provider: a saved one's name, or env: and the " +
+            "name of a key variable (cascade).",
         },
         {
           name: "provider",
@@ -221,18 +253,23 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
     },
     load: async () => {
       const { runOrChat } = await import("./inbox_chat.ts");
-      return ({ args, options: o }, io) =>
-        runOrChat(
-          args["flow"] as string | undefined,
+      return async ({ args, options: o }, io) => {
+        const flow = args["flow"] as string | undefined;
+        // Beside --resume it is refused, whatever it is.
+        if (o["resume"] === undefined) checkFlowFile(flow, o["connection"] !== undefined || (o["rebind"] as string[]).length > 0);
+        return runOrChat(
+          flow,
           {
             inbox: o["inbox"] as string | undefined,
             inputValues: o["input"] as string[],
             inputs: o["inputs"] as string | undefined,
             log: o["log"] as string | undefined,
             resume: o["resume"] as string | undefined,
+            rebind: o["rebind"] as string[],
             quiet: o["quiet"] === true,
             verbose: o["verbose"] === true,
             numWorkers: o["num-workers"] as number | undefined,
+            connection: o["connection"] as string | undefined,
             provider: o["provider"] as string | undefined,
             model: o["model"] as string | undefined,
             engineTrace: o["engine-trace"] === true,
@@ -246,6 +283,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           },
           io,
         );
+      };
     },
   },
   chat: {
@@ -259,15 +297,23 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           name: "flow",
           help: "A flow .yaml you want help with; the assistant reads and checks it first",
           optional: true,
-          path: { exists: true, dir: false, readable: true },
         },
       ],
+      hidesExtra: true,
       options: [
         {
           name: "log",
           type: "string",
           path: { dir: false },
           help: "Create the chat's run log at PATH instead of the default location.",
+        },
+        {
+          name: "connection",
+          type: "string",
+          metavar: "NAME",
+          help:
+            "Connection for the assistant and the flows it runs: a saved one's name, or env: and the name of a key " +
+            "variable (cascade).",
         },
         { name: "provider", type: "string", help: "Provider for the assistant and the flows it runs (cascade)." },
         { name: "model", type: "string", help: "Model for the assistant and the flows it runs (cascade)." },
@@ -278,11 +324,14 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
     },
     load: async () => {
       const { chat } = await import("./chat.ts");
-      return ({ args, options: o }, io) =>
-        chat(
-          args["flow"] as string | undefined,
+      return async ({ args, options: o }, io) => {
+        const flow = args["flow"] as string | undefined;
+        checkFlowFile(flow, o["connection"] !== undefined);
+        return chat(
+          flow,
           {
             log: o["log"] as string | undefined,
+            connection: o["connection"] as string | undefined,
             provider: o["provider"] as string | undefined,
             model: o["model"] as string | undefined,
             resume: o["resume"] === true,
@@ -291,6 +340,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           },
           io,
         );
+      };
     },
   },
   "connection add": {

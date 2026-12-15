@@ -50,9 +50,8 @@ import {
   writeAsText,
 } from "../typesys/values.ts";
 import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES } from "../llm_clients/api_key_env.ts";
-import { AuthError } from "../llm_clients/auth/index.ts";
+import { AuthError, ConnectionFault, ConnectionStore, isStorageError } from "../llm_clients/auth/index.ts";
 import { defaultEmbed } from "../llm_clients/factory.ts";
-import { ConnectionStore, StorageError } from "../llm_clients/auth/store.ts";
 import {
   type AgentConfig,
   type Connection,
@@ -61,6 +60,7 @@ import {
   defaultEmbedding,
   envConnectionId,
 } from "../llm_clients/connection.ts";
+import { VectorDBMemory } from "../memory/vectordb.ts";
 import { checkInputNames } from "../nodes/binding.ts";
 import { type Parameter, TOOLS_OFFERED_STEP, type ToolOffer } from "../nodes/contracts.ts";
 import {
@@ -78,6 +78,7 @@ import {
   type LlmConfigsCheck,
   loadRecordedFlow,
   readRunIndex,
+  RebindRefused,
   RunIndexBusyError,
   type RunIndexRow,
   type RunInspection,
@@ -91,7 +92,7 @@ import {
   staticNodes,
   updateRunIndex,
 } from "../run.ts";
-import { iterRunRecords, type NodeStepRecord, type RunStartedRecord } from "../runtime/log.ts";
+import { iterRunRecords, type NodeStepRecord, type RunResumedRecord, type RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
@@ -112,6 +113,7 @@ import {
 import {
   accountHome,
   bindMemories,
+  type CliMemory,
   type CreatedMemory,
   createdLine,
   driftNote,
@@ -642,8 +644,8 @@ export const CHAT_QUEUE = "queued";
  * Run before input files are read, prompts are shown, or provider configuration is resolved.
  *
  * @throws {UsageError} When `resume` is given with `flow` (the resume runs the flow the log
- *   recorded), or with `--input`, `--inputs`, `--fill`, `--fill-file`, `--provider`, `--model`,
- *   `--embedding` or `--log` (each one given is named, in that order); when neither `flow` nor
+ *   recorded), or with `--input`, `--inputs`, `--fill`, `--fill-file`, `--connection`, `--provider`,
+ *   `--model`, `--embedding` or `--log` (each one given is named, in that order); when neither `flow` nor
  *   `resume` is given; when a directory entry, even a dangling symlink, exists at `log`; or when
  *   `log`'s folder is missing (`folder does not exist: <folder>`) or isn't a folder (`not a
  *   folder: <folder>`). A folder that can't be checked for another reason is left to the log's
@@ -653,6 +655,7 @@ export function validateRunLogOptions(options: {
   flow?: string | undefined;
   inputValues: readonly string[];
   inputs?: string | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   embedding?: string | undefined;
@@ -661,7 +664,7 @@ export function validateRunLogOptions(options: {
   fill?: readonly string[] | undefined;
   fillFile?: string | undefined;
 }): void {
-  const { flow, inputValues, inputs, provider, model, embedding, log, resume, fill = [], fillFile } = options;
+  const { flow, inputValues, inputs, connection, provider, model, embedding, log, resume, fill = [], fillFile } = options;
   if (resume === undefined && flow === undefined) throw new UsageError("Missing argument 'FLOW'.");
   if (resume !== undefined) {
     // An edited flow file means a new run, so a resume never reads one.
@@ -673,6 +676,7 @@ export function validateRunLogOptions(options: {
     if (inputs !== undefined) conflicts.push("--inputs");
     if (fill.length > 0) conflicts.push("--fill");
     if (fillFile !== undefined) conflicts.push("--fill-file");
+    if (connection !== undefined) conflicts.push("--connection");
     if (provider !== undefined) conflicts.push("--provider");
     if (model !== undefined) conflicts.push("--model");
     if (embedding !== undefined) conflicts.push("--embedding");
@@ -693,6 +697,32 @@ export function validateRunLogOptions(options: {
   }
   if (stats === null) throw new UsageError(`Invalid value for --log: folder does not exist: ${folder}`);
   if (!stats.isDirectory()) throw new UsageError(`Invalid value for --log: not a folder: ${folder}`);
+}
+
+/**
+ * Return `advance`'s `rebind` for the `--rebind NAME=CONNECTION` flags of a resume. Either side may be a key
+ * given by mistake, so no error shows what was given.
+ *
+ * @throws {UsageError} For one given without `resume` or without its `=`, or a name given twice.
+ */
+export function rebindFlags(pairs: readonly string[], resume: string | undefined): Record<string, string> {
+  if (pairs.length > 0 && resume === undefined) {
+    throw new UsageError("Invalid value: --rebind goes with --resume; for a fresh run, give --connection");
+  }
+  const rebind = new Map<string, string>();
+  for (const pair of pairs) {
+    const at = pair.indexOf("=");
+    if (at === -1) throw new UsageError("Invalid value for --rebind: give it as NAME=CONNECTION");
+    const name = pair.slice(0, at);
+    if (rebind.has(name)) throw new UsageError("Invalid value for --rebind: one name is given twice");
+    rebind.set(name, pair.slice(at + 1));
+  }
+  return Object.fromEntries(rebind);
+}
+
+/** The usage error for a `--rebind` that `advance` refused: it says why and its code, never the connection given. */
+export function rebindRefused(error: RebindRefused): UsageError {
+  return new UsageError(`Invalid value for --rebind: ${error.message} (${error.code})`);
 }
 
 /** The usage error for a `--log` path that is already taken. */
@@ -749,9 +779,12 @@ export interface RunOptions {
   inputs?: string | undefined;
   log?: string | undefined;
   resume?: string | undefined;
+  /** The `--rebind NAME=CONNECTION` flags. */
+  rebind?: readonly string[] | undefined;
   quiet: boolean;
   verbose: boolean;
   numWorkers?: number | undefined;
+  connection?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
   engineTrace: boolean;
@@ -893,20 +926,25 @@ export function runServers(
 }
 
 /**
- * Return `error`'s message with what lets the run resume. A resume needs the saved login it
- * pinned, which only a restored file has: signing in again means a new run.
+ * @internal Return why `yian run --resume` can't go on with the run in `log`, or `null`: a program gave it what
+ * this command has none of, and without it the run would go on with the person's own logins, or unchecked.
+ * An ended run has its result to print, whoever ran it.
+ *
+ * @throws What `iterRunRecords` and `inspectRun` throw.
  */
-function resumeAdvice(error: StorageError): string {
-  if (error.damaged) {
-    return (
-      `${error.message}. This run resumes only on the login it started with, from a restored file; ` +
-      "after signing in again, start a new run"
-    );
+export function programRunRefusal(log: string): string | null {
+  const does = new Set<string>();
+  for (const { envelope } of iterRunRecords(log, { kinds: ["run_started", "run_resumed"] })) {
+    const record = envelope.record as RunStartedRecord | RunResumedRecord;
+    if (record.gated) does.add("checks its tool calls");
+    if (record.ownConnections) does.add("gave it its own connections");
+    if (record.limitedConnections) does.add("limits the connections it may use");
   }
-  return `${error.message}. Resume again once it is fixed`;
+  if (does.size === 0 || ["succeeded", "failed", "cancelled"].includes(inspectRun(log).status)) return null;
+  return `this run belongs to a program, which ${[...does].join(", and ")}; resume it from that program`;
 }
 
-/** @internal A resumed run's recorded provider credentials are not available. */
+/** @internal A key the resumed run needs wasn't given, or a login it uses no longer signs in. */
 export class ResumeKeyError extends Error {
   override name = "ResumeKeyError";
 }
@@ -914,42 +952,36 @@ export class ResumeKeyError extends Error {
 /** The resume key checks' arguments: the key check's, with the stop. */
 interface ResumeKeyContext extends KeyCheckContext {
   signal: AbortSignal;
+  /**
+   * Whether the run has a memory that embeds: then every lost login refuses the resume, as a search without
+   * its own fails the run for good. Can go once a lost login stops a search's run, as it does an agent's.
+   */
+  embeds: boolean;
 }
 
 /**
- * Require the first set variable of `envVars` to hold a key, the one its run used when it recorded one.
- *
- * Only a missing key prompts, at `context.terminal`, for the first variable; a typed key that
- * passes is `set` there in `context.env`, as a fresh run's prompted key is.
+ * Ask at `context.terminal` for the key of a provider when none of `envVars`, the variables its client reads
+ * it from, in its order, is set; a typed key is `set` for the first in `context.env`, as a fresh run's is.
  *
  * @param provider The provider name shown in prompts and errors.
- * @param envVars The variables the provider's client reads its key from, in its order.
  * @param bound The environment connection the run bound, read from the one variable of `envVars`; `null`
- *   when it bound none yet, in which case any non-empty key passes.
- * @throws {ResumeKeyError} The key is set but differs from the recorded one, is missing with no
- *   terminal, is declined or left empty `current().maxKeyPrompts` times, or a typed key differs
- *   from the recorded one.
+ *   when it bound none yet, in which case any non-empty key passes. Off a terminal, or set to another key,
+ *   `advance` says what is wrong with it, if an agent needs it now.
+ * @throws {ResumeKeyError} No key is set, with no terminal, for a run that bound none or whose memory embeds;
+ *   or a prompt is declined or left empty `current().maxKeyPrompts` times, or gets another key than the one
+ *   the run bound.
  * @throws The signal's reason when the stop closes the prompt.
  */
 async function resumeEnvKey(
   provider: string,
   envVars: readonly string[],
   bound: Connection | null,
-  { env, terminal, signal }: ResumeKeyContext,
+  { env, terminal, signal, embeds }: ResumeKeyContext,
 ): Promise<void> {
-  // Told at the endpoint it had then, so that one changed since isn't called another key.
-  const another = (name: string, key: string) =>
-    bound !== null && envConnectionId(name, bound.endpoint, key) !== bound.id;
-  for (const name of envVars) {
-    const existing = env.read(name);
-    if (!existing) continue;
-    if (another(name, existing)) {
-      throw new ResumeKeyError(`$${name} is not the key this run started with; set it to that key and resume again`);
-    }
-    return;
-  }
+  if (envVars.some((name) => env.read(name))) return;
   const envVar = envVars[0]!;
   if (terminal === null) {
+    if (bound !== null && !embeds) return;
     const unset = envVars.map((name) => `$${name}`).join(" or ");
     throw new ResumeKeyError(
       `provider ${reprText(provider)} needs an API key but ${unset} is not set; set it and resume again`,
@@ -966,7 +998,8 @@ async function resumeEnvKey(
     if (answer === null) throw new ResumeKeyError(cancelled);
     const key = answer.trim();
     if (!key) continue;
-    if (another(envVar, key)) {
+    // Told at the endpoint it had then, so that one changed since isn't called another key.
+    if (bound !== null && envConnectionId(envVar, bound.endpoint, key) !== bound.id) {
       throw new ResumeKeyError(
         `the key entered is not the one this run started with; set $${envVar} to that key and resume again`,
       );
@@ -978,18 +1011,19 @@ async function resumeEnvKey(
 }
 
 /**
- * Check that the recorded model configs of a resumed run can authenticate (`advance`'s
- * `checkLlmConfigs`).
+ * Check that the model configs of a resumed run can authenticate (`advance`'s `checkLlmConfigs`).
  *
- * A key variable a started agent's connection is read from must hold the key the run bound, and an agent
- * that hasn't started must have a connection to request. Only a missing key prompts. Each connection a
- * started agent bound then resolves what its calls send (`connectionCredentials`), so one that is gone,
- * replaced or refused fails here instead of at the first model call.
+ * An unset key variable that an agent's connection is read from is asked for (`resumeEnvKey`). Each
+ * connection a started agent bound then resolves what its calls send (`connectionCredentials`), so a sign-in
+ * that no longer works fails here instead of failing the run at its next model call. A connection that is
+ * gone or another one now is left to `advance`, which refuses the resume only for the agents it would
+ * start now; with `context.embeds` it is refused here.
  *
- * @param effective The recorded effective model map, keyed by static agent path, with the config
- *   each started agent recorded, which holds the connection it bound.
- * @throws {ResumeKeyError} A key is missing, differs from the recorded one, was not given at the
- *   prompt, or a recorded connection can no longer resolve its credentials.
+ * @param effective The recorded effective configs, as `advance` gives them: by static path those of the
+ *   agents that may still start, and the one each started agent recorded, which holds the connection it bound.
+ * @throws {ResumeKeyError} As `resumeEnvKey` does, or a subscription can't be refreshed; with
+ *   `context.embeds`, a connection is gone or another one now.
+ * @throws {StorageError} The saved connections can't be read.
  * @throws The signal's reason when the stop closes a prompt or ends the wait for a saved login another
  *   process is refreshing.
  */
@@ -1006,31 +1040,36 @@ async function checkResumeCredentials(
     const each = { provider: config["provider"] as string, name, bound };
     if (!used.some((other) => isDeepStrictEqual(other, each))) used.push(each);
   }
-  try {
-    for (const { provider, name, bound } of used) {
-      const requested = bound?.name ?? name ?? connectionView(store, env).providerDefault(provider);
-      const variable = ENV_CONNECTION_VARIABLES.find((each) => requested === `env:${each.variable}`);
-      if (requested === null) await resumeEnvKey(provider, apiKeyEnvNames(provider), null, context);
-      else if (variable !== undefined && variable.method !== "none") {
-        await resumeEnvKey(provider, [variable.variable], bound, context);
-      }
+  for (const { provider, name, bound } of used) {
+    const requested = bound?.name ?? name ?? connectionView(store, env).providerDefault(provider);
+    const variable = ENV_CONNECTION_VARIABLES.find((each) => requested === `env:${each.variable}`);
+    if (requested === null) await resumeEnvKey(provider, apiKeyEnvNames(provider), null, context);
+    else if (variable !== undefined && variable.method !== "none") {
+      await resumeEnvKey(provider, [variable.variable], bound, context);
     }
-    for (const { name, bound } of used) {
-      if (bound === null) continue;
-      await connectionCredentials(bound, { name: name ?? bound.name, env, store, signal: context.signal });
+  }
+  for (const { bound } of used) {
+    if (bound === null) continue;
+    try {
+      await connectionCredentials(bound, { env, store, signal: context.signal });
+    } catch (error) {
+      if (error instanceof ConnectionFault && !context.embeds) continue;
+      if (!(error instanceof AuthError) || isStorageError(error)) throw error;
+      throw new ResumeKeyError(error.message, { cause: error });
     }
-  } catch (error) {
-    if (!(error instanceof AuthError)) throw error;
-    throw new ResumeKeyError(error instanceof StorageError ? resumeAdvice(error) : error.message, { cause: error });
   }
 }
 
 /**
  * @internal Return the `checkLlmConfigs` a resume from the CLI passes to `advance`:
- * `checkResumeCredentials` with `context`.
+ * `checkResumeCredentials` with `context`, for a run bound to the memories `memory`.
  */
-export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
-  return (effective) => checkResumeCredentials(effective, context);
+export function resumeKeyCheck(
+  context: Omit<ResumeKeyContext, "embeds">,
+  memory: Readonly<Record<string, CliMemory>>,
+): LlmConfigsCheck {
+  const embeds = Object.values(memory).some((each) => each instanceof VectorDBMemory);
+  return (effective) => checkResumeCredentials(effective, { ...context, embeds });
 }
 
 /**
@@ -1048,8 +1087,8 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * (`leftOutServers`) go to stderr; the log path always does. A warning raised during the run prints
  * as a `warning:` line on stderr, above the spinners. On a TTY stdin, each input not supplied is prompted for on stderr, and a cancelled
  * prompt prints `run cancelled` and exits 1. Off a terminal (stdin or stderr isn't a TTY), each
- * prompt, an `ask` node's included, is written once, with no escape codes. `provider` and `model`,
- * those given, are the run's outermost `llmConfig` layer. Before the log exists, every key the
+ * prompt, an `ask` node's included, is written once, with no escape codes. `connection`, `provider` and
+ * `model`, those given, are the run's outermost `llmConfig` layer (`cliLayer`). Before the log exists, every key the
  * agents need is checked (`ensureProviderKeys`), prompted for on a TTY stdin; a missing one is
  * printed and exits 1. The log is `log`, else `~/.yian/runs/<run id>/log.jsonl` in a fresh folder.
  * A succeeded run prints its output on stdout, as text; a failed one prints its diagnostic on
@@ -1061,32 +1100,37 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * 1. A `--log` another process created after it was checked is the usage
  * error of one that was there before.
  *
- * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`),
- * never a file on disk, and its skills and MCP config are read as for a fresh run; then the log
- * path is printed and `advance` recovers the run, with no input prompts, no `provider`/`model`
- * layer and no key preflight; `numWorkers` absent keeps the recorded count. A log whose flow was
- * built in code, or that `yian chat` wrote (its flow's id `CHAT_FLOW_ID` and its file
- * `CHAT_FLOW_FILE`), can't be resumed here and prints `resume failed: ...`. Before anything is
- * appended, the keys the recorded configs need are checked: a missing one is prompted for on a TTY
- * stdin; a missing, changed or declined key, a run whose key came from a host, or a saved login
- * that no longer resolves prints its message and exits 1 (`run.setup`). A host failure, an empty,
- * damaged or locked log included, prints `resume failed: <message>`. A finished log prints its
- * recorded outcome and appends nothing. A run with work left is refused, before anything is
- * appended, when the configs read don't enable every MCP server its flow names that it was started
- * with: `advance` would go on without one. The servers only the set `mcp` grants may differ.
+ * With `resume` there is no `flowPath`: the flow the log recorded is compiled (`loadRecordedFlow`), never a
+ * file on disk, and its skills and MCP config are read as for a fresh run; then the log path is printed and
+ * `advance` recovers the run, on the connections `rebind` gives (`rebindFlags`), with no input prompts, no
+ * `llmConfig` layer and no key preflight; `numWorkers` absent keeps the recorded count. A log whose flow
+ * was built in code, or that `yian chat` wrote (its flow's id `CHAT_FLOW_ID` and its file
+ * `CHAT_FLOW_FILE`), or an unfinished run that belongs to a program (`programRunRefusal`), can't be resumed
+ * here and prints `resume failed: ...`. Before anything is appended, the keys the recorded configs need are
+ * checked (`resumeKeyCheck`): a missing one is prompted for on a TTY stdin; a missing or declined key, or a
+ * login that no longer signs in, prints its message and exits 1 (`run.setup`). A host failure, an empty,
+ * damaged or locked log included, prints `resume failed: <message>`. A finished log prints its recorded
+ * outcome and appends nothing. A run with work left is refused, before anything is appended, when the
+ * configs read don't enable every MCP server its flow names that it was started with: `advance` would go on
+ * without one. The servers only the set `mcp` grants may differ.
  *
- * Under `json`, stdout holds one
- * document: the output (`status: "succeeded"`), the failure (`status: "failed"`), the waits and
- * `wake_at` (`status: "waiting"`) or the error (`compose.load`, `run.cancelled`, `run.setup`).
+ * Under `json`, stdout holds one document: the output (`status: "succeeded"`), the failure (`status:
+ * "failed"`), the waits and `wake_at` (`status: "waiting"`) or the error (`compose.load`, `run.cancelled`,
+ * `run.setup`, `run.connection`, `run.storage`, and a refused rebind's code).
  *
- * SIGINT, SIGTERM or SIGHUP from the command's start, Ctrl-C at a prompt during the run, or
- * `io.stop` aborting (with a `HostStop`) stops the run, closing a prompt that is up before it:
- * `cancelled by user` on stderr, exit 130, no document. The end of input at a prompt during the
- * run prints `run cancelled` and exits 1 (`run.cancelled`). The first stop wins.
+ * SIGINT, SIGTERM or SIGHUP from the command's start, Ctrl-C at a prompt during the run, or `io.stop`
+ * aborting (with a `HostStop`) stops the run, closing a prompt that is up before it: `cancelled by user` on
+ * stderr, exit 130, no document. The end of input at a prompt during the run prints `run cancelled` and
+ * exits 1 (`run.cancelled`). The first stop wins.
  *
- * @throws {UsageError} As `validateRunLogOptions` and `mergeInputs` do; for an input the flow
- *   doesn't declare (or an inbox); off a TTY, for missing required inputs; for a registered tool
- *   named `mcp`, as the tool set of MCP servers is.
+ * A run whose connection is gone or another one now, or whose saved logins can't be read, can go on once
+ * that is put right, so a fresh run or a resume that meets it prints `run stopped: <message>` and how to go
+ * on (`goOnText`), and exits 1 (`run.connection`, `run.storage`). Before the log exists it is `run.setup`.
+ *
+ * @throws {UsageError} As `validateRunLogOptions`, `rebindFlags` and `mergeInputs` do; for a rebind that
+ *   `advance` refuses, its document printed first; for an input the flow doesn't declare (or an inbox); off
+ *   a TTY, for missing required inputs; for a registered tool named `mcp`, as the tool set of MCP servers
+ *   is.
  */
 export async function run(flowPath: string | undefined, options: RunOptions, io: CliIo): Promise<number> {
   const controller = new AbortController();
@@ -1175,6 +1219,7 @@ async function startRun(
   const { terminal, controller, reporter } = host;
   validateRunLogOptions({ ...options, flow: flowPath });
   validateFillOptions(options);
+  const rebind = rebindFlags(options.rebind ?? [], options.resume);
   const { json, quiet, engineTrace } = options;
   const fail = async (diagnostic: Diagnostic) => {
     if (json) await printJson({ error: diagnosticJson(diagnostic) }, io.stdout);
@@ -1195,18 +1240,21 @@ async function startRun(
     void io.stderr.write(`${line}\n`).catch(() => {});
   };
   const action = options.resume === undefined ? "run" : "resume";
-  const setupFailed = async (error: Error) => {
-    const label = paint(`${action} failed: `, "red bold", io.stderr, io.env);
-    await io.stderr.write(`${label}${paint(forTerminal(error.message, io.stderr), "red", io.stderr, io.env)}\n`);
+  const printed = async (what: string, code: string, error: Error, next = "") => {
+    const label = paint(`${what}: `, "red bold", io.stderr, io.env);
+    await io.stderr.write(`${label}${paint(forTerminal(error.message, io.stderr), "red", io.stderr, io.env)}\n${next}`);
     await writeStack(error);
-    return fail(new Diagnostic({ code: "run.setup", message: error.message }));
+    return fail(new Diagnostic({ code, message: error.message }));
   };
+  const setupFailed = (error: Error) => printed(`${action} failed`, "run.setup", error);
   let flow: ComposedFlow;
   if (options.resume !== undefined) {
     let recorded: ComposedFlow | null;
+    let refusal: string | null;
     try {
       // `advance` compiles it again: it refuses a flow for a run with recorded files.
       recorded = await loadRecordedFlow(options.resume, { env: io.env });
+      refusal = programRunRefusal(options.resume);
     } catch (error) {
       if (error instanceof LoadError) {
         await renderDiagnostic(error.diagnostic, io.stderr, io.env);
@@ -1226,8 +1274,8 @@ async function startRun(
       const message = "this run is a yian chat's; yian run --resume can't continue it";
       return setupFailed(new YianRangeError(message));
     }
-    const mismatch = resumedFillId(options.fillId, recorded);
-    if (mismatch !== null) return setupFailed(new YianRangeError(mismatch));
+    refusal ??= resumedFillId(options.fillId, recorded);
+    if (refusal !== null) return setupFailed(new YianRangeError(refusal));
     flow = recorded;
   } else {
     const loaded = await loadFlowFile(flowPath!, io, { engineTrace, fills: options });
@@ -1236,6 +1284,8 @@ async function startRun(
   }
 
   const commandEnv = new CommandEnv(io.env);
+  // The run's log, once this command knows it.
+  let runLog = options.resume ?? null;
   let outcome: RunResult | number;
   try {
     outcome = await (async () => {
@@ -1262,6 +1312,7 @@ async function startRun(
        * for `log`, the folder is removed when the command ends before the run created the log in it.
        */
       const startLogged = async (log: string, start: () => Promise<RunResult>, runDir: string | null = null) => {
+        runLog = log;
         try {
           // Not after the log path is printed: a stopped run creates no log.
           controller.signal.throwIfAborted();
@@ -1278,7 +1329,7 @@ async function startRun(
           if (runDir !== null) removeEmptyDir(runDir);
         }
       };
-      // Recovery takes no inputs, `--provider`/`--model` or key preflight: the log holds the run's
+      // Recovery takes no inputs, `cliLayer` or key preflight: the log holds the run's
       // configuration, and its recorded keys are checked once it is replayed.
       if (options.resume !== undefined) {
         const log = options.resume;
@@ -1294,7 +1345,7 @@ async function startRun(
           terminal: io.stdin.isTTY === true ? terminal : null,
           signal: controller.signal,
         };
-        const checkKeys = resumeKeyCheck(keyContext);
+        const checkKeys = resumeKeyCheck(keyContext, memory);
         // `advance` calls it before it appends, and only for a run that has work left: one that has
         // finished, or still waits, needs no server and prints where it stands.
         const checkLlmConfigs: LlmConfigsCheck = (configs) => {
@@ -1314,9 +1365,11 @@ async function startRun(
             signal: controller.signal,
             checkLlmConfigs,
             memory,
+            rebind,
           }),
         );
       }
+      const cliCfg = cliLayer(options, commandEnv.read, connections);
       const supplied = mergeInputs(options.inputs, options.inputValues);
       // Before prompting, so a typo'd name fails instead of prompting for the real one.
       checkSuppliedInputs(flow.input, supplied);
@@ -1338,7 +1391,6 @@ async function startRun(
       if (gathered === null) return cancelled();
       Object.assign(supplied, gathered);
 
-      const cliCfg = cliLayer(options);
       // Any required key is asked for before the run creates its log.
       const keyRefusal = await preflightKeys(flow, cliCfg, supplied, io, {
         env: commandEnv,
@@ -1377,7 +1429,17 @@ async function startRun(
     // The end of input isn't Ctrl-C: the same outcome as a cancelled prompt before the run.
     if (error instanceof TerminalStopped && error.reason === "eof") return cancelled();
     if (error instanceof ResumeKeyError) return refused(error.message);
+    if (error instanceof RebindRefused) {
+      // Its code is a program's to read, so this usage error has a document too.
+      await fail(new Diagnostic({ code: error.code, message: error.message }));
+      throw rebindRefused(error);
+    }
     if (!isSetupError(error)) throw error;
+    const fault = faultCode(error);
+    // Before its log is there, no run stands that could go on.
+    if (fault !== null && runLog !== null && lexists(runLog)) {
+      return printed("run stopped", fault, error, goOnText(error, resumeCommand(runLog, options.mcpConfig), rebind));
+    }
     // The same usage error as when the path was there before the command.
     if (options.log !== undefined && lostLogRace(error, options.log)) throw logExists(options.log);
     return setupFailed(error);
@@ -1429,6 +1491,36 @@ export function waitingDocument(result: RunResult): Record<string, JsonValue> {
 export function waitingText(result: RunResult, mcpConfig: readonly string[] = []): string {
   const waits = result.waits.map((wait) => `${wait.node} (${wait.tool})`).join(", ");
   return `run waiting: ${waits}\ncontinue with: ${resumeCommand(result.log!, mcpConfig)}\n`;
+}
+
+/** The code of a run that stopped on the host fault `error`, and goes on once that is put right; `null` for another error. */
+function faultCode(error: unknown): "run.connection" | "run.storage" | null {
+  if (error instanceof ConnectionFault) return "run.connection";
+  return isStorageError(error) ? "run.storage" : null;
+}
+
+/**
+ * @internal Return the lines that say how a run that `error` stopped goes on: with `resume`, its command
+ * (`resumeCommand`); and when a connection is gone or the saved logins are, on another connection.
+ *
+ * @param rebind What this command was to rebind. A connection fault may have come before any was recorded,
+ *   and after all were checked, so its lines repeat them. Logins that can't be read may have kept one from
+ *   being checked, and so a key given by mistake from being refused: then they say only to give them again.
+ */
+export function goOnText(error: unknown, resume: string, rebind: Readonly<Record<string, string>>): string {
+  let command = resume;
+  let other = "";
+  if (error instanceof ConnectionFault) {
+    const { connection, recordedId } = error;
+    for (const [name, to] of Object.entries(rebind)) if (name !== connection) command += ` --rebind ${name}=${to}`;
+    // A provider with no connection asks for its key variable's, and for a login by its name once one is saved.
+    const rebinds = recordedId !== null || !connection.startsWith("env:");
+    if (rebinds) other = `or on another connection: ${command} --rebind ${connection}=CONNECTION\n`;
+  } else if (isStorageError(error) && error.damaged) {
+    other = `or, after signing in again: ${command} --rebind NAME=CONNECTION\n`;
+  }
+  const again = isStorageError(error) && Object.keys(rebind).length > 0 ? "give your `--rebind` again\n" : "";
+  return `continue with: ${command}\n${other}${again}`;
 }
 
 /**

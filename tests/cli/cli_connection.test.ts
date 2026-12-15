@@ -5116,7 +5116,7 @@ describe("a command a message offers works as printed, and puts right what the m
     });
     expect(await refused(() => removed)).toBe(
       "connection 'me' this run uses is gone; put back the login file that held it (a login added again is another " +
-        'connection), or rebind it: advance({ rebind: { me: "<connection>" } })',
+        'connection), or rebind it to another connection',
     );
   });
 

@@ -795,7 +795,12 @@ test("a resume retries every unfinished invocation", () => {
   expectReplays(state, log, { sibling: true });
 });
 
-test("a forged resume plan can't change the retry frontier", () => {
+test.each([
+  { retryNodeIds: Object.freeze([]) },
+  { gated: true },
+  { ownConnections: true },
+  { limitedConnections: true },
+])("a forged resume plan, its delta with %j, changes nothing", (changed) => {
   const { state, log } = agentStarted();
   const prepared = prepareRunResumed(state, { numWorkers: 0 });
   const plan = prepared._plan;
@@ -804,7 +809,7 @@ test("a forged resume plan can't change the retry frontier", () => {
     prepared.record,
     prepared.expectedRunId,
     prepared.expectedSequence,
-    Object.freeze({ ...plan, delta: Object.freeze({ ...plan.delta, retryNodeIds: Object.freeze([]) }) }),
+    Object.freeze({ ...plan, delta: Object.freeze({ ...plan.delta, ...changed }) }),
     prepared.observers,
   );
   const before = snapshot(state);

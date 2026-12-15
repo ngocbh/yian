@@ -36,7 +36,7 @@ import {
   type Writer,
 } from "../../src/cli/utils.ts";
 import { type Env, forget } from "../../src/defaults.ts";
-import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
+import { refreshSent, watchRefreshes } from "../../src/llm_clients/auth/refreshes.ts";
 import { reprText } from "../../src/diagnostics.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { caseText } from "../helpers/declarations.ts";
@@ -708,7 +708,7 @@ describe("holdForRefresh", () => {
       await second();
       first();
       first();
-      expect([ends, lines]).toEqual([[], ["Waiting for a token's refresh, so the new token is saved; it can take up to a minute"]]);
+      expect([ends, lines]).toEqual([[], ["Waiting for a token's refresh, so the new token is saved; it can take up to a minute after the last one goes out"]]);
       other();
       // The first that came, once, and with no listener left to take it.
       expect([ends, names(target)]).toEqual([["SIGTERM"], 0]);
@@ -716,6 +716,37 @@ describe("holdForRefresh", () => {
       expect([ends, lines.length]).toEqual([["SIGTERM"], 1]);
     } finally {
       off();
+    }
+  });
+
+  test("a guard made while a refresh is out holds a signal until the save", () => {
+    const done = refreshSent();
+    const { target, ends, off } = guarded();
+    try {
+      target.emit("SIGTERM");
+      expect([ends, names(target)]).toEqual([[], 3]);
+      done();
+      expect([ends, names(target)]).toEqual([["SIGTERM"], 0]);
+    } finally {
+      off();
+      done();
+    }
+  });
+
+  test("a guard made as a refresh goes out holds the signals once, until the save", () => {
+    const made: { guard: ReturnType<typeof guarded> | null } = { guard: null };
+    const off = watchRefreshes((out) => {
+      if (out) made.guard ??= guarded();
+    });
+    try {
+      const [first, second] = [refreshSent(), refreshSent()];
+      expect(made.guard!.target.listenerCount("SIGINT")).toBe(1);
+      first();
+      second();
+      expect(names(made.guard!.target)).toBe(0);
+    } finally {
+      off();
+      made.guard?.off();
     }
   });
 

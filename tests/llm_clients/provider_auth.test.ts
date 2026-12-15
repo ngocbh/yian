@@ -32,7 +32,8 @@ import {
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { onRefreshes, refreshSaved, refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
+import { refreshSaved, refreshSent, watchRefreshes } from "../../src/llm_clients/auth/refreshes.ts";
+import { onRefreshes, REFRESH_LIMIT_MS } from "../../src/llm_clients/index.ts";
 import {
   type ConnectionFields,
   ConnectionStore,
@@ -88,9 +89,11 @@ test("auth/index.ts exports the auth package names", async () => {
     "HttpResponse",
     "OAuthCredentials",
     "OpenAIAuth",
+    "REFRESH_LIMIT_MS",
     "isAuthFailure",
     "isStorageError",
     "makeLoginFolder",
+    "onRefreshes",
     "waitForRefreshes",
   ]);
 });
@@ -2236,7 +2239,7 @@ describe("ConnectionStore credentials", () => {
     const store = open();
     const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
     const seen: [boolean, unknown][] = [];
-    const off = onRefreshes((out, failure) => void seen.push([out, failure]));
+    const off = watchRefreshes((out, failure) => void seen.push([out, failure]));
     try {
       const fetched = (refresh: () => Promise<OAuthCredentials>) => store.credentials(connection.id, { name: "me", refresh });
       const refused = new AuthError("the server refused it");
@@ -2283,7 +2286,154 @@ describe("ConnectionStore credentials", () => {
     third();
     expect(await waited).toEqual({ status: "saved", error: null });
     // One end for the whole wait, whose timer doesn't outlive it.
-    expect(sleeps.map(([ms, signal]) => [ms, signal.aborted])).toEqual([[60_000, true]]);
+    expect(sleeps.map(([ms, signal]) => [ms, signal.aborted])).toEqual([[REFRESH_LIMIT_MS, true]]);
+  });
+
+  test("a host's watcher sees each refresh go out and the last end, with why the first that failed did, until it is removed", () => {
+    // The sign-in server's answer, then the save's wait for the store's lock.
+    expect(REFRESH_LIMIT_MS).toBe(60_000);
+    const seen: [boolean, string | null][] = [];
+    const off = onRefreshes((out, error) => void seen.push([out, error]));
+    try {
+      expect(seen).toEqual([]);
+      const done = refreshSent();
+      expect(seen.splice(0)).toEqual([[true, null]]);
+      done();
+      expect(seen.splice(0)).toEqual([[false, null]]);
+      // Each that goes out while another is: none is out later than the limit after the last `true`.
+      const [first, second] = [refreshSent(), refreshSent()];
+      first(new AuthError("refused"));
+      expect(seen.splice(0)).toEqual([[true, null], [true, null]]);
+      second();
+      expect(seen.splice(0)).toEqual([[false, "refused"]]);
+      // The text a host may show: an error yian didn't write is named by its kind only.
+      refreshSent()(new TypeError("token private-1 is bad"));
+      expect(seen.splice(0)).toEqual([[true, null], [false, "TypeError"]]);
+    } finally {
+      off();
+    }
+    refreshSent()();
+    expect(seen).toEqual([]);
+  });
+
+  test("a watcher added while a refresh is out sees it at once", () => {
+    const done = refreshSent();
+    const seen: [boolean, string | null][] = [];
+    const off = onRefreshes((out, error) => void seen.push([out, error]));
+    try {
+      expect(seen.splice(0)).toEqual([[true, null]]);
+      done();
+      expect(seen.splice(0)).toEqual([[false, null]]);
+    } finally {
+      off();
+      done();
+    }
+  });
+
+  test.each<[string, (out: boolean) => boolean]>([
+    ["as a refresh goes out", (out) => out],
+    ["once none is out", (out) => !out],
+  ])("a watcher that throws %s changes nothing for the refresh, the wait or the others", async (_, throws) => {
+    const seen: boolean[] = [];
+    const offs = [
+      onRefreshes((out) => {
+        if (throws(out)) throw new Error("the host's pipe broke");
+      }),
+      onRefreshes((out) => void seen.push(out)),
+    ];
+    try {
+      const done = refreshSent();
+      expect(refreshSaved()).not.toBeNull();
+      const waited = waitForRefreshes();
+      done();
+      expect([refreshSaved(), seen, await waited]).toEqual([null, [true, false], { status: "saved", error: null }]);
+    } finally {
+      for (const off of offs) off();
+    }
+  });
+
+  test("a watcher that throws as it is added, while a refresh is out, still gets its remover", () => {
+    const done = refreshSent();
+    let calls = 0;
+    const off = onRefreshes(() => {
+      calls += 1;
+      throw new Error("boom");
+    });
+    off();
+    done();
+    expect([calls, refreshSaved()]).toEqual([1, null]);
+  });
+
+  test("a watcher added during a call is called at once if a refresh is out, not again in that call", () => {
+    const seen: string[] = [];
+    const offs: (() => void)[] = [];
+    const watch = (name: string, then?: (out: boolean) => void) =>
+      offs.push(
+        onRefreshes((out) => {
+          seen.push(`${name} ${out}`);
+          then?.(out);
+        }),
+      );
+    try {
+      watch("a", (out) => out && watch("b"));
+      watch("c", (out) => out || watch("d"));
+      refreshSent()();
+      expect(seen).toEqual(["a true", "b true", "c true", "a false", "c false", "b false"]);
+    } finally {
+      for (const off of offs) off();
+    }
+  });
+
+  test("a refresh one call sends again, as the stored token changed meanwhile, is a true of its own, then one false", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: boolean[] = [];
+    const atEach: boolean[][] = [];
+    const off = watchRefreshes((out) => void seen.push(out));
+    try {
+      const got = await store.credentials(connection.id, {
+        name: "me",
+        refresh: async () => {
+          atEach.push([...seen]);
+          // Another sign-in to the account, whose tokens expire too, during the first: those are refreshed next.
+          if (atEach.length === 1) await store.add("me", subscribed(oauth("again", "again-refresh", 900)));
+          return oauth(atEach.length === 1 ? "lost" : "second", `refresh-${atEach.length}`, 5000);
+        },
+      });
+      expect((got.credentials as OAuthCredentials).accessToken).toBe("second");
+      expect([atEach, seen, refreshSaved()]).toEqual([[[true], [true, true]], [true, true, false], null]);
+    } finally {
+      off();
+    }
+  });
+
+  test.each<[string, () => unknown, string]>([
+    ["undefined", () => undefined, "A token's refresh failed and gave no reason"],
+    // Its kind can't be read.
+    ["what can't be read", () => new Proxy({}, { getPrototypeOf: () => { throw new Error("unreadable"); } }), "A token's refresh failed"],
+  ])("a refresh that throws %s failed, for the wait and a host's watcher", async (_, thrown, said) => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: [boolean, string | null][] = [];
+    const off = onRefreshes((out, error) => void seen.push([out, error]));
+    let waited!: Promise<RefreshWait>;
+    try {
+      const failure = thrown();
+      const error = await store
+        .credentials(connection.id, {
+          name: "me",
+          refresh: async () => {
+            waited = waitForRefreshes();
+            throw failure;
+          },
+        })
+        .then(() => "resolved", (error: unknown) => error);
+      expect(error === failure).toBe(true);
+      expect(await waited).toEqual({ status: "failed", error: said });
+      expect(seen).toEqual([[true, null], [false, said]]);
+    } finally {
+      off();
+    }
   });
 
   test("a host's wait says why the first refresh that failed did, with no path and nothing of an error yian didn't write", async () => {

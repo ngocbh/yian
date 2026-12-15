@@ -43,7 +43,7 @@ import {
   OAuthCredentials,
   SavedConnection,
 } from "./common.ts";
-import { ANSWER_TIMEOUT_MS, LOCK_TIMEOUT_MS, refreshSaved, refreshSent } from "./refreshes.ts";
+import { LOCK_TIMEOUT_MS, REFRESH_LIMIT_MS, refreshSaved, refreshSent, watchRefreshes } from "./refreshes.ts";
 
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
@@ -174,7 +174,7 @@ export async function waitForRefreshes({ scheduler = realScheduler }: { schedule
   let out = refreshSaved();
   if (out === null) return { status: "saved", error: null };
   const over = new AbortController();
-  const limit = scheduler.sleep(ANSWER_TIMEOUT_MS + LOCK_TIMEOUT_MS, over.signal);
+  const limit = scheduler.sleep(REFRESH_LIMIT_MS, over.signal);
   const late = limit.catch(() => {}).then(() => true);
   let failure: unknown;
   for (; out !== null; out = refreshSaved()) {
@@ -188,11 +188,30 @@ export async function waitForRefreshes({ scheduler = realScheduler }: { schedule
   return failure === undefined ? { status: "saved", error: null } : { status: "failed", error: refreshFailure(failure) };
 }
 
+/**
+ * Call `watcher` with `true` as each token refresh this process sends goes out, for any store, and at once when
+ * one is out already. Call it with `false` once none is, with `error`: why the first that failed did, as
+ * `waitForRefreshes` says it, else `null`. None is out later than `REFRESH_LIMIT_MS` after the last `true`, so a
+ * host can ask its supervisor to wait that long before it ends the process. A watcher that throws is skipped.
+ *
+ * @returns What removes the watcher.
+ */
+export function onRefreshes(watcher: (out: boolean, error: string | null) => void): () => void {
+  return watchRefreshes((out, failure) => watcher(out, failure === undefined ? null : refreshFailure(failure)));
+}
+
 /** Why a refresh failed with `error`, with no path, which a storage fault may name, and no text yian didn't write. */
 function refreshFailure(error: unknown): string {
-  if (error instanceof StorageError) return error.retryable ? error.message : accessError().message;
-  if (error instanceof AuthError) return error.message;
-  return error instanceof Error ? error.name : typeof error;
+  try {
+    let text: unknown = typeof error;
+    if (error instanceof StorageError) text = error.retryable ? error.message : accessError().message;
+    else if (error instanceof AuthError) text = error.message;
+    else if (error instanceof Error) text = error.name;
+    if (typeof text === "string") return text;
+  } catch {
+    // An error that throws as it is read.
+  }
+  return "A token's refresh failed";
 }
 
 /** Throw unless `credentials` is `null` or exactly an `ApiKeyCredentials` or `OAuthCredentials`. */
@@ -1735,8 +1754,11 @@ export class ConnectionStore {
     if (fresh(saved)) return { connection, credentials: saved };
     // Set just before a refresh request goes out: from then on a stop is a failure, not a restart.
     let sent: ((error?: unknown) => void) | null = null;
+    // Each request counts, a retry's too: the new one before the last is over, so none is out uncounted.
     const sending = () => {
-      sent ??= refreshSent();
+      const previous = sent;
+      sent = refreshSent();
+      previous?.();
     };
     const locked = async () => {
       try {

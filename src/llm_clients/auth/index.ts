@@ -39,6 +39,8 @@ export {
   makeLoginFolder,
   type RefreshWait,
   type StoredConnection,
+  onRefreshes,
   type StoreState,
   waitForRefreshes,
 } from "./store.ts";
+export { REFRESH_LIMIT_MS } from "./refreshes.ts";

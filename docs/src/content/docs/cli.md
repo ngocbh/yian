@@ -339,8 +339,8 @@ With `--json`, killing `yian` in a way it can't catch (SIGKILL, an out-of-memory
 run too; if it hasn't stopped 5 seconds later, its process ends and the run reads `crashed`.
 
 While an OpenAI sign-in's token is being refreshed, the process ends only once the new token is
-saved, as losing it would lose the sign-in. That can take up to a minute, and a line on stderr says
-so. If the new token can't be saved, another line says why; you may need to sign in again. This
+saved, as losing it would lose the sign-in. That can take up to a minute after the last refresh went
+out, and a line on stderr says so. If the new token can't be saved, another line says why; you may need to sign in again. This
 holds for every command, `yian chat` among them.
 
 ## yian chat

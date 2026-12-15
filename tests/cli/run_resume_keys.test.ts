@@ -974,53 +974,120 @@ output: \${write.output}
 
 describe("a resume without the login of an agent", () => {
   const ON_KEY = '{connection: "env:OPENAI_API_KEY", model: offline-model}';
-  const setKey = () => void Object.assign(vars, { OPENAI_API_KEY: "sk-fake" });
-  const unsetKey = async () => void delete vars["OPENAI_API_KEY"];
-  test.each([
-    ["waits, on a key", true, ON_KEY, setKey, unsetKey],
-    ["has finished, on a key", false, ON_KEY, setKey, unsetKey],
-    ["waits, on a saved login", true, "{connection: work}", () => {}, () => new ConnectionStore(null, { env }).remove("work")],
-  ] as const)("that %s is refused while a memory's search is due, which would end the run", async (_, waits, llm, set, lose) => {
-    if (llm !== ON_KEY) await saveNamed("work");
-    set();
+  const ON_LOGIN = "{connection: work}";
+  /** The last a run, or a `chat`, prints as the search of `cases` finds no login: why, and how the run in `log` goes on. */
+  const atSearch = (log: string, chat: boolean) =>
+    `${chat ? "chat failed" : "run stopped"}: ` +
+    "memory `cases`: API key for provider 'openai' is not set. Please set the OPENAI_API_KEY environment " +
+    "variable (e.g. add OPENAI_API_KEY=your_key to your .env file), or run `yian connection add NAME --provider " +
+    "openai --method api_key`. An embedding uses openai's default connection; make another one the default with " +
+    `\`yian connection default NAME --provider-only\` ${chat ? `chat stopped; the run is in ${log} ` : ""}continue with: ` +
+    `yian run --resume ${log}`;
+
+  /** A model whose agent finishes, or waits in its tool, and which embeds each text; `searches` counts those. */
+  function searching(waits: boolean) {
     const slow = { type: "function_call", id: "fc_1", call_id: "c1", name: "slow", arguments: "{}" };
     const calls = sse([
       ["response.output_item.added", { output_index: 0, item: { ...slow, arguments: "" } }],
       ["response.output_item.done", { output_index: 0, item: slow }],
       ["response.completed", { response: { id: "resp_1", status: "completed", output: [slow] } }],
     ]);
-    let searches = 0;
-    const model: FakeFetch = async (input, init) => {
+    const made = { searches: 0, model: null as unknown as FakeFetch };
+    made.model = async (input, init) => {
       if (String(input instanceof Request ? input.url : input).endsWith("/embeddings")) {
-        searches++;
+        made.searches++;
         return Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
       }
       return waits ? new Response(calls, { headers: { "content-type": "text/event-stream" } }) : fakeModel(input, init);
     };
+    return made;
+  }
+
+  test.each([
+    ["waits, on a key", true, ON_KEY],
+    ["has finished, on a key", false, ON_KEY],
+    ["waits, on a saved login", true, ON_LOGIN],
+    ["has finished, on a saved login", false, ON_LOGIN],
+  ])("that %s goes on, and stops at a memory's search that needs it as well, with nothing lost", async (_, waits, llm) => {
+    if (llm === ON_LOGIN) await saveNamed("work");
+    else vars["OPENAI_API_KEY"] = "sk-fake";
+    const embeds = searching(waits);
     const log = join(tmp, "run.jsonl");
     const flow = flowFile(tmp, "", SEARCHES.replace("LLM_CONFIG", llm));
-    const first = await withFetch(model, () => command(["run", flow, "--embedding", "openai/small", "--log", log, "--quiet"]));
+    const first = await withFetch(embeds.model, () => command(["run", flow, "--embedding", "openai/small", "--log", log, "--quiet"]));
     expect(first.output).toContain("run waiting: ");
     await send(log, "lines", "a", { env });
     const saved = existsSync(vars["YIAN_AUTH_FILE"]!) ? readFileSync(vars["YIAN_AUTH_FILE"]!) : null;
-    await lose();
-    const before = readFileSync(log);
+    if (llm === ON_LOGIN) await new ConnectionStore(null, { env }).remove("work");
+    else delete vars["OPENAI_API_KEY"];
 
-    // At a terminal it goes on as a chat, which asks for a key: none is typed.
+    // At a terminal it goes on as a chat, which asks for the key an agent still waits with: none is typed.
     for (const keys of [undefined, (input: FakeInput) => void input.write("\x04")]) {
-      const refused = await withFetch(noModel, () => command(["run", "--resume", log], keys));
-      expect([refused.code, reached], refused.output).toEqual([1, []]);
-      const why = keys === undefined ? "$OPENAI_API_KEY is not set" : "chat stopped";
-      expect(refused.output).toContain(llm === ON_KEY ? why : "connection 'work' this run uses is gone");
-      expect(readFileSync(log)).toEqual(before);
+      const before = readFileSync(log);
+      const stopped = await withFetch(noModel, () => command(["run", "--resume", log], keys));
+      expect([stopped.code, reached], stopped.output).toEqual([1, []]);
+      if (keys !== undefined && waits && llm === ON_KEY) {
+        expect(stopped.output).toContain("chat stopped");
+        expect(readFileSync(log)).toEqual(before);
+        continue;
+      }
+      expect(stopped.output).toEndWith(atSearch(log, keys !== undefined));
+      expect(inspectRun(log)).toMatchObject({ status: "stopped", stop: { reason: "connection", memory: "cases" } });
     }
 
-    set();
-    if (saved !== null) writeFileSync(vars["YIAN_AUTH_FILE"]!, saved);
-    const result = await withFetch(model, () => resume(log));
-    expect([result.code, searches], result.output).toEqual([0, 1]);
+    if (saved === null) vars["OPENAI_API_KEY"] = "sk-fake";
+    else writeFileSync(vars["YIAN_AUTH_FILE"]!, saved);
+    const result = await withFetch(embeds.model, () => resume(log));
+    expect([result.code, embeds.searches], result.output).toEqual([0, 1]);
     if (waits) expect(result.output).toContain("run waiting: write");
     else expect(result.stdout).toBe("written offline\n");
+  });
+
+  test.each(["a new chat", "a resumed chat"])("%s whose memory loses its login ends at the next search, and says how it goes on", async (which) => {
+    await saveNamed("work");
+    const embeds = searching(false);
+    const log = join(tmp, "run.jsonl");
+    const start = ["run", flowFile(tmp, "", SEARCHES.replace("LLM_CONFIG", ON_LOGIN)), "--embedding", "openai/small", "--log", log];
+    let stdin: FakeInput | null = null;
+    const chatting = withFetch(embeds.model, async () => {
+      if (which === "a resumed chat") await command([...start, "--quiet"]);
+      return command(which === "a resumed chat" ? ["run", "--resume", log] : start, (input) => void (stdin = input));
+    });
+    // Once the agent has finished, the chat waits for a line.
+    const waits = () => stdin !== null && existsSync(log) && inspectRun(log).status === "waiting";
+    while (!waits()) await new Promise((resolve) => setTimeout(resolve, 10));
+    const saved = readFileSync(vars["YIAN_AUTH_FILE"]!);
+    await new ConnectionStore(null, { env }).remove("work");
+    stdin!.write("a\r");
+
+    const stopped = await chatting;
+    expect([stopped.code, embeds.searches], stopped.output).toEqual([1, 0]);
+    expect(stopped.output).toEndWith(atSearch(log, true));
+    expect(inspectRun(log)).toMatchObject({ status: "stopped", stop: { reason: "connection", memory: "cases" } });
+
+    writeFileSync(vars["YIAN_AUTH_FILE"]!, saved);
+    const result = await withFetch(embeds.model, () => resume(log));
+    expect([result.code, result.stdout, embeds.searches], result.output).toEqual([0, "written offline\n", 1]);
+  });
+
+  test("a memory whose provider's default can't embed stops the run, says to change the default, and offers no rebind", async () => {
+    await saveNamed("work");
+    const embeds = searching(false);
+    const log = join(tmp, "run.jsonl");
+    const flow = flowFile(tmp, "", SEARCHES.replace("LLM_CONFIG", ON_LOGIN));
+    const first = await withFetch(embeds.model, () => command(["run", flow, "--embedding", "openai/small", "--log", log, "--quiet"]));
+    expect(first.output).toContain("run waiting: ");
+    // The agent has finished. Its login goes, and OpenAI's only one left, so its default, is a subscription.
+    await new ConnectionStore(null, { env }).remove("work");
+    await seedLogin(env, { provider: "openai", tokens: { ...EXPIRED, expiresAt: LATER }, model: "gpt-5.5" });
+    await send(log, "lines", "a", { env });
+
+    const stopped = await withFetch(noModel, () => command(["run", "--resume", log, "--quiet"]));
+    expect([stopped.code, embeds.searches], stopped.output).toEqual([1, 0]);
+    expect(stopped.output).toContain("memory `cases`: connection 'openai' is a ChatGPT subscription, which can't embed");
+    expect(stopped.output).toEndWith(`default NAME --provider-only\` continue with: yian run --resume ${log}`);
+    expect(stopped.output).not.toContain("--rebind");
+    expect(inspectRun(log)).toMatchObject({ status: "stopped", stop: { reason: "connection", connection: "openai", memory: "cases" } });
   });
 
   test("that has finished, or that a branch left out, goes on and asks for none", async () => {

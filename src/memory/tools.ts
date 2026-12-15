@@ -22,7 +22,7 @@ import { YianRangeError } from "../typesys/errors.ts";
 import type { JsonObject } from "../typesys/json.ts";
 import type { RecordedMemoryTool } from "../typesys/memory.ts";
 import { fromHost, type MemoryRef, quoteAsJson } from "../typesys/values.ts";
-import { type Applied, type Author, memoryErrorKind, type MemorySession } from "./base.ts";
+import { type Applied, type Author, type MemoryCalls, memoryErrorKind } from "./base.ts";
 
 /**
  * @internal Return a FunctionTool per tool `grant` grants of the memory `value`, in the value's
@@ -36,7 +36,7 @@ import { type Applied, type Author, memoryErrorKind, type MemorySession } from "
  */
 export function memoryTools(
   value: MemoryRef,
-  session: MemorySession,
+  session: MemoryCalls,
   grant: { readonly input: string; readonly tools: readonly string[] | null },
   author: { readonly kind: "agent" | "tool"; readonly name: string },
 ): FunctionTool[] {
@@ -65,7 +65,7 @@ export function grantedMemorySpecs(
 /** Return the FunctionTool of one recorded memory tool `spec`. */
 function memoryTool(
   spec: RecordedMemoryTool,
-  session: MemorySession,
+  session: MemoryCalls,
   input: string,
   author: { readonly kind: "agent" | "tool"; readonly name: string },
 ): FunctionTool {

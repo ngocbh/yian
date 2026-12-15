@@ -195,6 +195,19 @@ describe("a stop for a connection", () => {
     expect(state.lastStop).toBeNull();
   });
 
+  test("names the memory whose own model needed it, when one did", () => {
+    const record = new RunStoppedRecord("connection", "", ["a"], { ...fault, memory: "cases" });
+    expect(payloadOf(record)["connection"]).toEqual({ name: "work", code: fault.code, provider: "openai", node_id: "a", memory: "cases" });
+    expect(decoded(record).connection).toEqual({ ...fault, memory: "cases" });
+    // An agent's leaves it out, as every record of an older yian does.
+    const bare = new RunStoppedRecord("connection", "", ["a"], fault);
+    expect(payloadOf(bare)["connection"]).not.toHaveProperty("memory");
+    expect(decoded(bare).connection).not.toHaveProperty("memory");
+    for (const memory of ["", null, 1]) {
+      expect(() => decoded(record, (payload) => void (payload["connection"].memory = memory))).toThrow("RunStopped connection memory");
+    }
+  });
+
   test("any other stop leaves it out", () => {
     expect(payloadOf(new RunStoppedRecord("signal", "", ["a"]))).toEqual({ reason: "signal", message: "", node_ids: ["a"] });
   });

@@ -1798,6 +1798,48 @@ describe("ChatRuns", () => {
   );
 
   test(
+    "a child whose memory loses its login is stopped, by the memory's name, and goes on once it is back",
+    async () => {
+      mkdirSync(join(root, "own"), { mode: 0o700 });
+      const connections = new ConnectionStore(join(root, "own", "auth.json"));
+      await seedLogin(connections.path, { provider: "openai", key: "own-key", model: "gpt-5.5" });
+      await connections.setDefaultEmbedding("openai/small");
+      const saved = readFileSync(connections.path);
+      const asks = `id: f
+name: f
+input: {cases: !VectorDBMemory}
+nodes:
+  go: {kind: call, call: ask, input: {prompt: "Go?"}, output: !str}
+  found: {kind: call, depends_on: [go], call: {cases: search}, input: {query: bravo, k: 1}}
+output: "\${go.output}"
+`;
+      const embedded = () => globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] });
+      await withWarnings(() => {}, () =>
+        withFetch(embedded, async (sent) => {
+          const children = childRuns({ connections });
+          const owner = chat(children);
+          const { id, log } = await owner.start(await flow(asks), {}, { project: root });
+          const waiting = await settled(children, id);
+          await connections.remove("openai");
+          await owner.answer(id, waiting.asks![0]!.call, "yes");
+          const stopped = await settled(children, id, waiting.seq);
+          expect(stopped).toMatchObject({
+            status: "stopped",
+            stop: { code: "provider.connection_missing", connection: "env:OPENAI_API_KEY", memory: "cases" },
+            note: expect.stringContaining("its memory 'cases' has no login it can use"),
+          });
+          expect([inspectRun(log).status, sent]).toEqual(["stopped", []]);
+          writeFileSync(connections.path, saved, { mode: 0o600 });
+          children.nudge(id);
+          expect(await settled(children, id, stopped.seq)).toMatchObject({ status: "succeeded", output: "yes" });
+          expect(sent).toHaveLength(1);
+        }),
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a stop ends a start whose key check waits on another process's refresh, and nothing is written",
     async () => {
       const connections = new ConnectionStore(join(root, "own", "auth.json"));

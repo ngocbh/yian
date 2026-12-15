@@ -437,9 +437,9 @@ test("a run says the stop it is at, not an earlier one, and none once it ended",
     await rig.save("work", "sk-a");
     const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
     await rejected(runFlow(await agents("{connection: work}"), {}, { ...options, onEvent: stopAtCall }));
-    expect(inspectRun(rig.log).stop).toEqual({ reason: "callback", connection: null, code: null });
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "callback", connection: null, code: null, memory: null });
     await lostAtStart(rig, options);
-    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_missing" });
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_missing", memory: null });
     await (how === "cancelled" ? cancel(rig.log, { env: rig.env }) : advance(options));
     expect(inspectRun(rig.log)).toMatchObject({ status: how, stop: null });
   }
@@ -675,7 +675,7 @@ describe("a name that now gives another provider than the agent's config says", 
     expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: null });
     expect((error as ConnectionFault).message).toStartWith(`connection 'work' changed since the run started: ${where}`);
     expect(models.requests.map(keyOf)).toEqual(["sk-a"]);
-    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed" });
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed", memory: null });
   });
 
   test("the fault says which connection the run bound by that name, if it has", async () => {

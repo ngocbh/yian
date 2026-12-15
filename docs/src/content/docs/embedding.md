@@ -292,8 +292,8 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
   to, must be on the list you pass next.
 - Give the same list to `defaultEmbed` as `allow`. A run given a list refuses a memory whose `defaultEmbed` was
   made without one, but doesn't compare the two.
-- A memory embeds on its provider's default connection, so list that too. One that isn't listed fails the run
-  at its first embedding, and a failed run can't be resumed.
+- A memory embeds on its provider's default connection, so list that too. When it isn't listed, the run
+  [stops](/reference/#host-faults) at its next embedding, and goes on once both lists have it.
 - [`ChildFlows`](#child-flows) requires the list beside `connections`, for every child: it can't see the one
   its owner's run got. Pass `null` for all.
 - `[]` allows none. `undefined` is a `TypeError`, so a host whose lookup of its list finds nothing doesn't
@@ -1416,11 +1416,12 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
 
 ### A stopped child
 
-When a connection a child uses is gone or is another one now, or your saved logins can't be read, the child
+When a connection a child or its memory uses is gone or is another one now, or your saved logins can't be read, the child
 is `stopped`, not `failed`: its run can go on once a person fixes that.
 
 - Its status has a `stop`: `{code, connection}`, the code and the name of the `ConnectionFault`, with
-  `standsFor` after a rebind; or `{code: "storage"}`, with `retryable: true` when the logins were only locked
+  `standsFor` after a rebind, or `memory`, the input of the memory that has no login to embed with, which no
+  rebind helps; or `{code: "storage"}`, with `retryable: true` when the logins were only locked
   for too long. The `note` tells the owner's model what happened and that only a person can fix it, or, for a
   lock, that it may pass. How to fix it is in the fault's own message, which your process gets as a warning.
 - Once it is fixed, call `driver.nudge(id)`. Each delivery to the child tries again too.
@@ -1772,7 +1773,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 
 | Call | Gives |
 |---|---|
-| `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `stop` (why a `stopped` run stopped: its `reason`, and the `connection` and `code` of a [connection's fault](/reference/#host-faults), else `null`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
+| `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `stop` (why a `stopped` run stopped: its `reason`, and the `connection`, `code` and `memory` of a [connection's fault](/reference/#host-faults), else `null`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
 | `backgroundCalls(log)` | The run's background calls a host must still mind, and whether each owner's lease is held (see [Background calls' lifetime](#background-calls-lifetime)) |
 | `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them |
 | `loadRecordedFlow(log)` | The flow the log recorded |

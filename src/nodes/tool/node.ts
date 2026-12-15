@@ -650,7 +650,7 @@ export class ToolNode extends Node {
     const { input } = grant!;
     const value = inputs[memoryKey(input)];
     if (!MemoryRef.isMemoryRef(value)) throw new YianTypeError(`TOOL node ${reprText(this.id)}: \`${input}\` holds no memory`);
-    const session = memorySession(caps, value.identity);
+    const session = memorySession(caps, value.identity, input);
     const local = memoryTools(value, session, grant!, { kind: "tool", name: staticPathOf(this.id) });
     return tools.withNodeScope({ groups: new Map([[input, local]]), tools: [] });
   }

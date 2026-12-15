@@ -12,6 +12,7 @@
  */
 
 import { type Env, processEnv } from "../defaults.ts";
+import { reprText } from "../diagnostics.ts";
 import {
   type Auth,
   BasicAuth,
@@ -39,7 +40,7 @@ import type { JsonObject } from "../typesys/json.ts";
 import { fromHost } from "../typesys/values.ts";
 import {
   ApiKeyCredentials,
-  AuthError,
+  ConnectionFault,
   OAuthCredentials,
 } from "./auth/common.ts";
 import { ConnectionStore } from "./auth/store.ts";
@@ -387,6 +388,7 @@ interface Reading {
   store: ConnectionStore | false | undefined;
   signal: AbortSignal | undefined;
   scheduler: Scheduler | undefined;
+  lost?: string;
 }
 
 /** Read what the calls of `selection` send, and where (`connectionCredentials`). */
@@ -538,9 +540,9 @@ function routeProtocol(provider: string, model: string, api: ChatApi | null, sub
  * `scheduler` go to the client, `signal` to the credential read.
  *
  * Throws `RangeError` for a config with a credential field (`credentialFieldError`), a provider
- * outside `OPENAI_COMPATIBLE` or an empty model, before anything is read; `AuthError` for an
- * OpenAI ChatGPT subscription login, which can't embed; and what `selectModel` and
- * `connectionCredentials` throw.
+ * outside `OPENAI_COMPATIBLE` or an empty model, before anything is read; `ConnectionFault` if the
+ * provider's default connection is missing, or is a ChatGPT subscription, which can't embed, its message
+ * saying how to make another the default; and what else `selectModel` and `connectionCredentials` throw.
  */
 export async function embedderFromConfig(
   config: EmbeddingModel,
@@ -560,11 +562,7 @@ export async function embedderFromConfig(
   if (typeof model !== "string" || model === "") throw new YianRangeError("an embedding model needs a model name");
   const { env = processEnv, send, scheduler, signal } = options;
   const store = connectionStore(options, env);
-  const selection = selectModel({ provider, model }, { env, store, allow: allowOption(options) });
-  if (selection.connection.method === "subscription") {
-    throw new AuthError("a ChatGPT subscription can't embed; sign in with an API key");
-  }
-  const { access, connection } = await resolveAccess(selection, { env, store, signal, scheduler });
+  const { access, connection } = await embeddingAccess(config, { env, store, allow: allowOption(options), signal, scheduler });
   const { key, secretHeaders } = keyOf(access);
   return openaiEmbeddings({
     provider,
@@ -575,6 +573,41 @@ export async function embedderFromConfig(
     send,
     scheduler,
   });
+}
+
+/** The command an agent's fault gives to add an OpenAI login, which may add a subscription. */
+const ADD_OPENAI = /`yian connection add NAME --provider openai(?=`)/g;
+
+/**
+ * Return the access of the default connection of `config`'s provider, the one an embedding always uses.
+ *
+ * Throws as `embedderFromConfig` says.
+ */
+async function embeddingAccess(
+  { provider, model }: EmbeddingModel,
+  { allow, ...reading }: Reading & { allow: readonly string[] | null },
+): Promise<Resolved> {
+  try {
+    const selection = selectModel({ provider, model }, { ...reading, allow });
+    const name = reprText(selection.requested);
+    if (selection.connection.method === "subscription") {
+      throw new ConnectionFault({
+        code: "provider.connection_missing",
+        connection: selection.requested,
+        provider,
+        message:
+          `connection ${name} is a ChatGPT subscription, which can't embed; one with an API key can ` +
+          `(\`yian connection add NAME --provider ${provider} --method api_key\`)`,
+      });
+    }
+    return await resolveAccess(selection, { ...reading, lost: `connection ${name} was removed or changed just now` });
+  } catch (error) {
+    if (!(error instanceof ConnectionFault)) throw error;
+    // `yian connection add` offers OpenAI's subscription first, which can't embed.
+    const add = provider === "openai" ? error.message.replace(ADD_OPENAI, "$& --method api_key") : error.message;
+    const uses = `An embedding uses ${provider}'s default connection; make another one the default with`;
+    throw error.saying(`${add.replace(/\.$/, "")}. ${uses} \`yian connection default NAME --provider-only\``);
+  }
 }
 
 /** The options each `defaultEmbed` was made without, of those a run may be given too. */

@@ -38,7 +38,7 @@ import { isStorageError } from "../llm_clients/auth/store.ts";
 import type { Connection, ConnectionView } from "../llm_clients/connection.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import type { Request, ToolSpec } from "../llm/messages.ts";
-import type { MemorySession } from "../memory/base.ts";
+import type { MemoryCalls } from "../memory/base.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import type { RecordedMemoryTool } from "../typesys/memory.ts";
 import type { Scheduler } from "../platform.ts";
@@ -894,23 +894,26 @@ export type LocalToolSpec = Omit<RecordedMemoryTool, "write"> & { readonly backg
 /** @internal A run's sessions on its memories, which every node bound to a memory shares. */
 export interface NodeMemories {
   /**
-   * Return the session on the memory `identity`.
+   * Return the session on the memory `identity`, as a node calls it through its input `input`. A call that
+   * needs a lost login throws a `CapabilityFault` carrying its `ConnectionFault`, which names the input, so the
+   * run stops and the call is made again once it resumes.
    *
    * @throws Error when the run has none: a node bound to a memory the run didn't bind.
    */
-  session(identity: string): MemorySession;
+  session(identity: string, input: string): MemoryCalls;
 }
 
 /**
- * @internal Return the run's session on the memory `identity`, through `caps.memories`.
+ * @internal Return the run's session on the memory `identity`, which a node calls through its input `input`,
+ * through `caps.memories`.
  *
  * @throws CapabilityFault carrying the error when the evaluator gave no memory sessions, or none on
  *   that memory: the run didn't bind a memory its nodes were bound to.
  */
-export function memorySession(caps: NodeCaps, identity: string): MemorySession {
+export function memorySession(caps: NodeCaps, identity: string, input: string): MemoryCalls {
   if (caps.memories === undefined) throw new CapabilityFault(new YianTypeError("the evaluator gave no memory sessions"));
   try {
-    return caps.memories.session(identity);
+    return caps.memories.session(identity, input);
   } catch (error) {
     throw new CapabilityFault(error);
   }

@@ -2160,14 +2160,25 @@ describe("status", () => {
     );
   });
 
-  test("a stopped run says why: a signal, or the connection that is gone", async () => {
+  test("a stopped run says why: a signal, or the connection that is gone, and the memory that needs it", async () => {
     const log = await crashedLog();
     const records = readFileSync(log, "utf8");
     const last = JSON.parse(records.trimEnd().split("\n").at(-1)!);
     const fault = { name: "team", code: "provider.connection_missing", provider: "openai", node_id: "echo" };
     for (const [reason, connection, said, stop] of [
-      ["signal", null, "signal", { reason: "signal", connection: null, code: null }],
-      ["connection", fault, "connection team (provider.connection_missing)", { reason: "connection", connection: "team", code: fault.code }],
+      ["signal", null, "signal", { reason: "signal", connection: null, code: null, memory: null }],
+      [
+        "connection",
+        fault,
+        "connection team (provider.connection_missing)",
+        { reason: "connection", connection: "team", code: fault.code, memory: null },
+      ],
+      [
+        "connection",
+        { ...fault, memory: "cases" },
+        "connection team (provider.connection_missing), for memory cases",
+        { reason: "connection", connection: "team", code: fault.code, memory: "cases" },
+      ],
     ] as const) {
       const payload = { reason, message: "m", node_ids: ["echo"], ...(connection !== null && { connection }) };
       writeFileSync(log, `${records}${JSON.stringify({ ...last, seq: last.seq + 1, kind: "run_stopped", payload })}\n`);

@@ -100,8 +100,8 @@ note:
 |---|---|---|
 | Conflicts or passes a cap, writing nothing | The model reads the reason and the file's or item's current state | Fails with `node.execute`, never retried |
 | Finds the memory busy past `YIAN_MEMORY_LOCK_TIMEOUT_SECONDS` (30), or its embedder rate-limited, overloaded or down | The model reads "`lessons` is busy; try again" or "`cases` couldn't embed: rate_limit; try again" | Retried per `retries:`, then fails with `node.execute` |
-| Hits any other fault, such as an I/O error, or an embedder with no login or key | Fails the node with `node.execute` | Fails with `node.execute` |
-| Finds the saved-login file unusable | Stops the run as a [host fault](/reference/#host-faults) | The same |
+| Hits any other fault, such as an I/O error, or a key the embedder refuses | Fails the node with `node.execute` | Fails with `node.execute` |
+| Finds no login to embed with, or the saved-login file unusable | Stops the run as a [host fault](/reference/#host-faults) | The same, whatever its `retries:` |
 
 ## FileMemory
 
@@ -221,6 +221,13 @@ the provider's `/embeddings` endpoint with your saved API-key login or key: `ope
 OpenAI-compatible provider, such as `openrouter` or `vllm`. A host that passes a run its own
 [connections](/embedding/#pass-your-own-connections) gives `defaultEmbed(env, { connections })` the
 same, or the run refuses the memory.
+
+Each embedding uses the provider's default connection at that moment: a login with an API key, or the key in
+its variable, but not a ChatGPT subscription. Without one the run [stops](/reference/#host-faults), and goes
+on once you put the login back or make another the default, with
+`yian connection default NAME --provider-only`. Your own `embed`, or a memory type of your own, stops the run
+the same way by throwing a `ConnectionFault` from `@ngocbh/yian/llm_clients`, whose message is kept; a memory
+type must throw it before it writes anything, as the resume makes the call again with the same id.
 
 ```ts check=fragment
 import { VectorDBMemory } from "@ngocbh/yian";

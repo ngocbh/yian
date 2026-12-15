@@ -704,7 +704,8 @@ export interface ConnectionAccess {
  * OpenAI subscription and defaults to `OpenAIAuth`'s; other providers get none. An environment one is
  * read from its variables. Everything the identity records but its name must still be so, so one
  * removed, replaced or edited since fails instead of sending anything, while a rotated saved key is
- * used. `name` is the name the run requests it by, which a fault says (default its own); `signal` and
+ * used. `name` is the name the run requests it by, which a fault says (default its own), and `lost` the
+ * message of one gone or changed, for a caller that bound it just now and can't rebind it; `signal` and
  * `scheduler` go to the store, and `scheduler` to the default refresh. A stop ends a wait for another
  * caller's refresh at once, but one this call has sent is finished and saved.
  *
@@ -715,6 +716,7 @@ export async function connectionCredentials(
   connection: Connection,
   options: {
     name?: string;
+    lost?: string;
     env?: Env;
     store?: ConnectionStore | false;
     refresh?: (current: OAuthCredentials) => OAuthCredentials | Promise<OAuthCredentials>;
@@ -722,9 +724,9 @@ export async function connectionCredentials(
     scheduler?: Scheduler;
   } = {},
 ): Promise<ConnectionAccess> {
-  const { name = connection.name, env = processEnv, refresh, signal, scheduler } = options;
+  const { name = connection.name, lost, env = processEnv, refresh, signal, scheduler } = options;
   const { id, provider } = connection;
-  const fault = (code: ConnectionFaultCode, currentId: string | null = null, message?: string) =>
+  const fault = (code: ConnectionFaultCode, currentId: string | null = null, message = lost) =>
     new ConnectionFault({ code, connection: name, standsFor: connection.name, provider, recordedId: id, currentId, message });
   if (connection.name.startsWith("env:")) {
     const { connections, refused } = envConnections(env);

@@ -121,7 +121,8 @@ function freshCanonical<T extends JsonObject>(value: T): T | null {
 /**
  * Why a run stopped before it finished: `signal` when the host's abort signal fired (the CLI's
  * SIGINT, SIGTERM and SIGHUP included), `callback` when a host callback threw or rejected,
- * `connection` when an agent's connection was gone or another one (`ConnectionFault`).
+ * `connection` when the connection of an agent, or of a memory's own model, was gone or another one
+ * (`ConnectionFault`).
  */
 export const RUN_STOP_REASONS = Object.freeze(["signal", "callback", "connection"] as const);
 
@@ -677,14 +678,16 @@ function validatedRebound(rebound: unknown): Readonly<Record<string, Connection>
   return Object.freeze(Object.fromEntries(entries));
 }
 
-/** The connection fault a run stopped for: the name a node requested it by, and that node. */
+/** The connection fault a run stopped for: the name it was requested by, and the node that needed it. */
 export interface StoppedConnection {
   readonly name: string;
   readonly code: ConnectionFaultCode;
   /** The provider the start asked for, when known. */
   readonly provider: string | null;
-  /** The node whose start or model call needed it; one of the record's `nodeIds`. */
+  /** The node whose start, model call or memory call needed it; one of the record's `nodeIds`. */
   readonly nodeId: string;
+  /** The run's memory input whose own model needed it; absent when an agent's did. */
+  readonly memory?: string;
 }
 
 /**
@@ -692,12 +695,12 @@ export interface StoppedConnection {
  *
  * @throws TypeError when a part has the wrong type.
  * @throws RangeError when the name is none a run can request (never echoed), the code or a key is
- *   unknown, or the node isn't one of `nodeIds`.
+ *   unknown, the node isn't one of `nodeIds`, or the memory is empty.
  */
 function validatedStopConnection(connection: StoppedConnection, nodeIds: readonly string[]): StoppedConnection {
   const label = "RunStopped connection";
   if (!isRecord(connection)) throw new YianTypeError(`${label} must be an object`);
-  const { name, code, provider, nodeId } = connection;
+  const { name, code, provider, nodeId, memory } = connection;
   if (!(CONNECTION_FAULT_CODES as readonly unknown[]).includes(code)) throw new YianRangeError(`${label} code is unknown`);
   if (!nodeIds.includes(nodeId)) throw new YianRangeError(`${label} node_id must be one of node_ids`);
   return Object.freeze({
@@ -705,6 +708,7 @@ function validatedStopConnection(connection: StoppedConnection, nodeIds: readonl
     code,
     provider: provider === null ? null : requireName(provider, `${label} provider`),
     nodeId,
+    ...(memory === undefined ? {} : { memory: requireName(memory, `${label} memory`) }),
   });
 }
 
@@ -3728,13 +3732,22 @@ const RECORD_CODECS: readonly RecordCodec[] = [
       node_ids: [...nodeIds],
       ...(connection === null
         ? {}
-        : { connection: { name: connection.name, code: connection.code, provider: connection.provider, node_id: connection.nodeId } }),
+        : {
+            connection: {
+              name: connection.name,
+              code: connection.code,
+              provider: connection.provider,
+              node_id: connection.nodeId,
+              ...(connection.memory === undefined ? {} : { memory: connection.memory }),
+            },
+          }),
     }),
     decode: (payload, label) => {
       requireFields(payload, presentFields(payload, ["reason", "message", "node_ids"], ["connection"]), label);
-      const fault = Object.hasOwn(payload, "connection")
-        ? wireObject(payload["connection"], `${label} connection`, ["name", "code", "provider", "node_id"])
-        : null;
+      const fault = Object.hasOwn(payload, "connection") ? wireObject(payload["connection"], `${label} connection`) : null;
+      if (fault !== null) {
+        requireFields(fault, presentFields(fault, ["name", "code", "provider", "node_id"], ["memory"]), `${label} connection`);
+      }
       return new RunStoppedRecord(
         requireText(payload["reason"], `${label} reason`) as RunStopReason,
         requireText(payload["message"], `${label} message`),
@@ -3746,6 +3759,7 @@ const RECORD_CODECS: readonly RecordCodec[] = [
               code: fault["code"] as ConnectionFaultCode,
               provider: fault["provider"] as string | null,
               nodeId: requireName(fault["node_id"], `${label} connection node_id`),
+              ...(Object.hasOwn(fault, "memory") ? { memory: fault["memory"] as string } : {}),
             },
       );
     },

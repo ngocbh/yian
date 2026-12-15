@@ -28,5 +28,5 @@ expect:
     crashed_attempts: {}
     ready: false
     wake_at: null
-    stop: {reason: connection, connection: work, code: provider.connection_missing}
+    stop: {reason: connection, connection: work, code: provider.connection_missing, memory: null}
     unread: []

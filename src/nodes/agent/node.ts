@@ -991,7 +991,7 @@ export class AgentNode extends Node {
     const sources = new Map<string, ToolSource>();
     const author = { kind: "agent" as const, name: staticPathOf(this.id) };
     for (const [input, value] of memories) {
-      const session = memorySession(caps, value.identity);
+      const session = memorySession(caps, value.identity, input);
       const local = memoryTools(value, session, { input, tools: this.grantedMemoryTools(input) }, author);
       groups.set(input, local);
       for (const { name } of local) sources.set(nodeScopeKey(input, name), { kind: "memory", input, tool: name });

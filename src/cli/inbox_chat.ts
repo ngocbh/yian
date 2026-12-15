@@ -1030,7 +1030,7 @@ export async function inboxChat(
     // A resume runs with the configs the log recorded: each move that can call a model first
     // checks their keys, prompting for a missing one on a terminal.
     const checkLlmConfigs =
-      resumed === null ? null : resumeKeyCheck({ env, connections, terminal: prompter, signal: stop.signal }, memory);
+      resumed === null ? null : resumeKeyCheck({ env, connections, terminal: prompter, signal: stop.signal });
     // A node named `reply`, at any depth, is what the chat says.
     const onEvent = (event: RunEvent) => {
       view?.onEvent(event);

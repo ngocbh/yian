@@ -153,7 +153,7 @@ matches the run's flow id.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
 - Before it appends anything, the resume checks the [connection](/models/#connections) of each agent that
-  had started. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
+  had started, or that it would start or wake at once. A missing key prompts in a terminal; a changed key, an endpoint variable the key can't go
   to, or a login that was removed or now has another account or endpoint stops the resume with exit 1 and
   leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started
   with.

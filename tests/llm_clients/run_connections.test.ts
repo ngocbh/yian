@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,17 +14,19 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { CompiledFlow } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { ModelCallFinished, ModelCallStarted, type RunEvent, ToolCallStarted } from "../../src/events.ts";
+import { ModelCallFinished, ModelCallStarted, NodeStarted, NodeSucceeded, type RunEvent, ToolCallStarted } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionFault, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import type { CallNode } from "../../src/nodes/call/node.ts";
-import { advance, agentCall, cancel, complete, inspectRun, interrupt, release, replayRunLog, runFlow, type RunFlowOptions, send } from "../../src/run.ts";
-import { MemoryRunLog, NodeStepRecord, readRunLog, type RunLog, type RunRecord } from "../../src/runtime/log.ts";
+import { advance, agentCall, backgroundCalls, cancel, complete, inspectRun, interrupt, release, replayRunLog, runFlow, type RunFlowOptions, send } from "../../src/run.ts";
+import { MemoryRunLog, NodeStepRecord, NodeWokenRecord, readRunLog, RunResumedRecord, type RunLog, type RunRecord } from "../../src/runtime/log.ts";
 import { pending } from "../../src/tools/context.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
+import { chatLoop, slowTool } from "../helpers/background_flows.ts";
+import { handClock } from "../helpers/inbox_fixtures.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
   chatText,
@@ -35,6 +37,7 @@ import {
   responsesText,
   type Sent,
   toolReply,
+  userText,
 } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-run-connections-"));
@@ -115,6 +118,19 @@ const agents = (...configs: string[]) =>
       .map((config, i) => `  a${i}: {kind: agent, prompt: hi, llm_config: ${config}${i === 0 ? "" : `, depends_on: [a${i - 1}]`}}\n`)
       .join("")}output: \${a${configs.length - 1}.output}\n`,
   );
+
+/**
+ * Advance the run of `options`, whose agent wakes or starts again, losing the saved connections right after
+ * `advance` checked them: as the wake or the resume is recorded. Put them back and return what it threw.
+ */
+async function lostAtStart(rig: Rig, options: Parameters<typeof advance>[0]): Promise<unknown> {
+  const saved = readFileSync(rig.auth);
+  const lose = (_log: RunLog, record: RunRecord) =>
+    void ((record instanceof NodeWokenRecord || record instanceof RunResumedRecord) && rmSync(rig.auth, { force: true }));
+  const error = await withAppendHook(lose, () => rejected(advance(options)));
+  writeFileSync(rig.auth, saved, { mode: 0o600 });
+  return error;
+}
 
 /** Stop the host as a start's first model call goes out: the start has bound its connection. */
 const stopAtCall = (event: RunEvent) => {
@@ -238,8 +254,11 @@ describe("a name keeps the connection it bound first", () => {
     expect(rig.records().at(-1)).toMatchObject({ kind: "run_stopped", payload: stopped });
     expect(inspectRun(rig.log)).toMatchObject({ status: "stopped", stop: { reason: "connection", connection: "work", code } });
     expect(rig.records().map(({ kind }) => kind)).not.toContain("node_failed");
-    // Nothing went to another endpoint or with another key, and a resume while it is so stops alike.
-    await rejected(advance(options));
+    // Nothing went to another endpoint or with another key, and a resume while it is so says the same and
+    // changes nothing.
+    const text = rig.text();
+    for (let i = 0; i < 2; i++) expect(await rejected(advance(options))).toMatchObject({ code, message });
+    expect(rig.text()).toBe(text);
     expect(models.requests.map((sent) => [new URL(sent.url).host, keyOf(sent)])).toEqual([["a.example", "sk-a"]]);
   });
 
@@ -314,9 +333,11 @@ describe("a start cut between its config and its first call binds the same conne
   test.each<[string, (rig: Rig) => unknown, string]>([
     ["removed", (rig) => rig.store.remove("work"), "provider.connection_missing"],
     ["removed and added", async (rig) => (await rig.store.remove("work"), rig.save("work", "sk-a")), "provider.connection_changed"],
-  ])("a %s one stops the run", async (_, change, code) => {
-    const { models, options } = await cutAfterBind(change);
+  ])("a %s one is refused before the resume appends", async (_, change, code) => {
+    const { rig, models, options } = await cutAfterBind(change);
+    const before = rig.text();
     expect(await rejected(advance(options))).toMatchObject({ code, connection: "work" });
+    expect(rig.text()).toBe(before);
     expect(models.requests.map(keyOf)).toEqual(models.requests.map(() => "sk-a"));
   });
 
@@ -393,11 +414,8 @@ test("a run says the stop it is at, not an earlier one, and none once it ended",
     const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
     await rejected(runFlow(await agents("{connection: work}"), {}, { ...options, onEvent: stopAtCall }));
     expect(inspectRun(rig.log).stop).toEqual({ reason: "callback", connection: null, code: null });
-    const saved = readFileSync(rig.auth);
-    await rig.store.remove("work");
-    await rejected(advance(options));
+    await lostAtStart(rig, options);
     expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_missing" });
-    writeFileSync(rig.auth, saved, { mode: 0o600 });
     await (how === "cancelled" ? cancel(rig.log, { env: rig.env }) : advance(options));
     expect(inspectRun(rig.log)).toMatchObject({ status: how, stop: null });
   }
@@ -573,8 +591,9 @@ test("a start that has called a model replays it, so even an interrupted one nee
   };
   await rejected(runFlow(await loadFlow(CHAT), {}, { ...options, onEvent }));
   await interrupt(rig.log, "notes");
-  const restore = rig.spoil();
+  const [before, restore] = [rig.text(), rig.spoil()];
   expect(await rejected(advance(options))).toBeInstanceOf(StorageError);
+  expect(rig.text()).toBe(before);
   restore();
   expect((await advance(options)).output).toBeNull();
 });
@@ -680,10 +699,13 @@ describe("an approved call still runs once its agent's connection is back", () =
     const waiting = await runFlow(await loadFlow(CHAT), {}, options);
     expect(waiting.status).toBe("waiting");
     await release(rig.log, waiting.waits[0]!.callId!, { env: rig.env });
+    // Lost as the agent wakes, then as it starts again: neither start could have made the call.
+    for (let i = 0; i < 2; i++) expect(await lostAtStart(rig, options)).toBeInstanceOf(ConnectionFault);
+    expect(rig.records().filter(({ kind }) => kind === "run_stopped")).toHaveLength(2);
     const restore = await lose(rig);
-    // However often: none of these attempts could have started the call.
+    const before = rig.text();
     for (let i = 0; i < 3; i++) await rejected(advance(options));
-    expect(ran).toEqual([]);
+    expect([ran, rig.text()]).toEqual([[], before]);
     await restore();
     expect((await advance(options)).output).toBe("done");
     expect(ran).toEqual(["act"]);
@@ -709,14 +731,10 @@ test("a resumable call's attempt counts the starts that may have made it, not th
     if (event instanceof ToolCallStarted && host !== null) throw host;
   };
   await rejected(runFlow(await loadFlow(CHAT), {}, { ...options, onEvent }));
-  const restore = rig.spoil();
-  await rejected(advance(options));
-  restore();
+  await lostAtStart(rig, options);
   // Cut again with the call out, then found no connection again.
   await rejected(advance({ ...options, onEvent }));
-  rig.spoil();
-  await rejected(advance(options));
-  restore();
+  await lostAtStart(rig, options);
   host = null;
   expect((await advance(options)).output).toBe("done");
   expect(attempts).toEqual([3]);
@@ -761,6 +779,239 @@ test("an approved call cut by another agent's lost connection may have run, so i
   expect((await advance({ ...options, beforeToolCall })).output).toEqual({ a: "done", b: "done" });
   expect(ran).toEqual(["act"]);
   expect(rig.steps("tool_result").at(-1)).toMatchObject({ is_error: true, closed: "crashed" });
+});
+
+// --- before an advance appends anything ------------------------------------- //
+
+describe("an advance that would start or wake an agent without its connection appends nothing", () => {
+  const NONE = { type: "object", properties: {} };
+
+  /** A rig holding the connections `work` and `gone`, and the models that answer `replies`. */
+  async function twoConnections(reply: Replier) {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    await rig.save("gone", "sk-b");
+    return { rig, models: recording(rig.env, reply), log: rig.log, env: rig.env };
+  }
+
+  /** Remove `gone`, see two advances refused for it that change nothing, then put it back. */
+  async function refused(rig: Rig, options: Parameters<typeof advance>[0]): Promise<void> {
+    const saved = readFileSync(rig.auth);
+    await rig.store.remove("gone");
+    const before = rig.text();
+    for (let i = 0; i < 2; i++) {
+      expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_missing", connection: "gone" });
+    }
+    expect(rig.text()).toBe(before);
+    writeFileSync(rig.auth, saved, { mode: 0o600 });
+  }
+
+  test.each([1, 2, 8])("a waiting one, though another agent's approved call could run on %i workers: both calls run once it is back", async (numWorkers) => {
+    const { rig, ...shared } = await twoConnections((sent, count) => (count <= 2 ? inOrder(toolReply("act", "{}")) : answers("done"))(sent, count));
+    const ran: string[] = [];
+    const flow = await loadFlow(
+      "id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, tools: [act], llm_config: {connection: work}}\n" +
+        "  b: {kind: agent, prompt: hi, tools: [act], llm_config: {connection: gone}}\noutput:\n  a: ${a.output}\n  b: ${b.output}\n",
+    );
+    const options = { ...shared, tools: acting(ran), beforeToolCall: () => pending(), numWorkers };
+    for (const { callId } of (await runFlow(flow, {}, options)).waits) await release(rig.log, callId!, { env: rig.env });
+    await refused(rig, options);
+    expect(ran).toEqual([]);
+    expect((await advance(options)).output).toEqual({ a: "done", b: "done" });
+    expect(ran).toEqual(["act", "act"]);
+    expect(rig.steps("tool_result")).toMatchObject([{ output: "acted", is_error: false }, { output: "acted", is_error: false }]);
+  });
+
+  test("a waiting one whose question's time is up", async () => {
+    const { rig, ...shared } = await twoConnections(inOrder(toolReply("ask_user", JSON.stringify({ question: "Go?", timeout: "1m" })), responsesText("done")));
+    const clock = handClock(Date.UTC(2026, 11, 1));
+    const flow = await loadFlow("id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, tools: [ask_user], llm_config: {connection: gone}}\noutput: ${a.output}\n");
+    const options = { ...shared, tools: { ask_user: async () => pending() }, scheduler: clock };
+    expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+    // Until then nothing would wake it, so nothing needs the connection.
+    const [before, saved] = [rig.text(), readFileSync(rig.auth)];
+    await rig.store.remove("gone");
+    expect((await advance(options)).status).toBe("waiting");
+    expect(rig.text()).toBe(before);
+    writeFileSync(rig.auth, saved, { mode: 0o600 });
+    clock.set(Date.UTC(2026, 11, 1, 0, 2));
+    await refused(rig, options);
+    expect((await advance(options)).output).toBe("done");
+  });
+
+  test("one in flight on its provider's default as it started, though the default is another by now", async () => {
+    const rig = new Rig();
+    await rig.save("gone", "sk-a");
+    await rig.save("work", "sk-b");
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("done")) };
+    const flow = await loadFlow("id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: {provider: openai, model: gpt-x}}\noutput: ${a.output}\n");
+    await rejected(runFlow(flow, {}, { ...options, onEvent: stopAtCall }));
+    await rig.store.setDefault("work");
+    await refused(rig, options);
+    expect((await advance(options)).output).toBe("done");
+  });
+
+  test("one interrupted after it called a model, whose call is replayed", async () => {
+    const { rig, ...shared } = await twoConnections(inOrder(toolReply("act", "{}")));
+    const options = { ...shared, tools: acting(), beforeToolCall: () => pending() };
+    expect((await runFlow(await loadFlow(CHAT.replace("work", "gone")), {}, options)).status).toBe("waiting");
+    await interrupt(rig.log, "notes");
+    await refused(rig, options);
+  });
+
+  test("one in flight in a flow that another agent called, whose argument names the connection", async () => {
+    const { rig, ...shared } = await twoConnections(inOrder(toolReply("helper", '{"which": "gone"}'), responsesText("helped"), responsesText("done")));
+    const flow = await loadFlow(`id: f
+name: f
+defs:
+  helper:
+    description: Help.
+    input: {which: !str }
+    nodes:
+      h: {kind: agent, prompt: hi, llm_config: {connection: "\${input.which}"}}
+    output: \${h.output}
+nodes:
+  a: {kind: agent, prompt: hi, tools: [helper], llm_config: {connection: work}}
+output: \${a.output}
+`);
+    let calls = 0;
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof ModelCallStarted && ++calls === 2) throw new Error("host stopped");
+    };
+    await rejected(runFlow(flow, {}, { ...shared, onEvent }));
+    await refused(rig, shared);
+    expect((await advance(shared)).output).toBe("done");
+  });
+
+  test("one in flight beside a TOOL node whose tool was running: the tool isn't called again for it", async () => {
+    const { rig, ...shared } = await twoConnections(answers("done"));
+    let calls = 0;
+    const started = Promise.withResolvers<void>();
+    const slow = new FunctionTool({
+      name: "slow",
+      description: "Slow.",
+      parametersJsonSchema: NONE,
+      execute: async (_args, { signal }) => {
+        if (++calls > 1) return "ok";
+        started.resolve();
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      },
+    });
+    const flow = await loadFlow(
+      "id: f\nname: f\nnodes:\n  t: {kind: call, call: slow, output: !str }\n" +
+        "  b: {kind: agent, prompt: hi, llm_config: {connection: gone}}\noutput:\n  t: ${t.output}\n  b: ${b.output}\n",
+    );
+    const options = { ...shared, tools: { slow }, numWorkers: 2 };
+    const createModel: typeof shared.models.createModel = async (...args) => (await started.promise, shared.models.createModel(...args));
+    await rejected(runFlow(flow, {}, { ...options, models: { ...shared.models, createModel }, onEvent: stopAtCall }));
+    await refused(rig, options);
+    expect(calls).toBe(1);
+    expect((await advance(options)).output).toEqual({ t: "ok", b: "done" });
+    expect(calls).toBe(2);
+  });
+
+  test.each([
+    ["whose config the run's start fixed", "{connection: gone}"],
+    ["whose connection a value names", '{connection: "${pick.output}"}'],
+  ])("one that is ready but hasn't started, %s", async (_, config) => {
+    const { rig, ...shared } = await twoConnections(answers("one", "two"));
+    const flow = await loadFlow(
+      'id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: "return \'gone\'"}\n' +
+        `  b: {kind: agent, prompt: hi, depends_on: [pick], llm_config: ${config}}\noutput: \${b.output}\n`,
+    );
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof NodeSucceeded && event.nodeId === "pick") throw new Error("host stopped");
+    };
+    await rejected(runFlow(flow, {}, { ...shared, onEvent }));
+    expect(rig.records().filter(({ kind, payload }) => kind === "node_started" && payload["node_id"] === "b")).toEqual([]);
+    await refused(rig, shared);
+    expect((await advance(shared)).output).toBe("one");
+  });
+
+  test("one whose run has a background call to take up: the call is left as it is", async () => {
+    const { rig, ...shared } = await twoConnections(inOrder(toolReply("build", "{}"), responsesText("started")));
+    const build = slowTool({ wait: 0 });
+    const flow = await loadFlow(chatLoop({ times: 2 }).replace("{provider: openai, model: test-model}", "{connection: gone}"));
+    const options = { ...shared, tools: { build: build.tool } };
+    expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+    await send(rig.log, "m", userText("go"), { env: rig.env });
+    // Stopped at its second model call, once the call moved to the background.
+    let calls = 0;
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof ModelCallStarted && ++calls === 2) throw new Error("host stopped");
+    };
+    await rejected(advance({ ...options, onEvent }));
+    // A copy, as another process finds the log: no process runs its call.
+    copyFileSync(rig.log, `${rig.log}.copy`);
+    const copy = { ...options, log: `${rig.log}.copy` };
+    const before = readFileSync(copy.log, "utf8");
+    expect(backgroundCalls(copy.log).map(({ state, live }) => [state, live])).toEqual([["open", false]]);
+    const saved = readFileSync(rig.auth);
+    await rig.store.remove("gone");
+    for (let i = 0; i < 2; i++) expect(await rejected(advance(copy))).toBeInstanceOf(ConnectionFault);
+    expect(readFileSync(copy.log, "utf8")).toBe(before);
+    writeFileSync(rig.auth, saved, { mode: 0o600 });
+    expect((await advance(copy)).status).toBe("waiting");
+    expect(backgroundCalls(copy.log)).toEqual([]);
+  });
+});
+
+describe("an advance goes on without a connection no start would read", () => {
+  test("another agent still waits for its answer", async () => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    await rig.save("gone", "sk-b");
+    const ran: string[] = [];
+    const models = recording(rig.env, (sent, count) => (count <= 2 ? inOrder(toolReply("act", "{}")) : answers("done"))(sent, count));
+    const options = { log: rig.log, env: rig.env, models, tools: acting(ran), beforeToolCall: () => pending(), numWorkers: 2 };
+    const asks = (id: string, connection: string) => `  ${id}: {kind: agent, prompt: hi, tools: [act], llm_config: {connection: ${connection}}}\n`;
+    const flow = await loadFlow(`id: f\nname: f\nnodes:\n${asks("a", "work")}${asks("b", "gone")}output: \${a.output}\${b.output}\n`);
+    const held = (await runFlow(flow, {}, options)).waits.find(({ node }) => node === "a")!;
+    await release(rig.log, held.callId!, { env: rig.env });
+    await rig.store.remove("gone");
+    expect((await advance(options)).status).toBe("waiting");
+    expect(ran).toEqual(["act"]);
+  });
+
+  test("a Stop waits on the inbox the agent opens first", async () => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")), tools: acting() };
+    const flow = await loadFlow(CHAT.replace("nodes:\n", "nodes:\n  first: {kind: code, output: !str , code: \"return 'x'\"}\n").replace("prompt: hi,", "prompt: hi, depends_on: [first],"));
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof NodeStarted && event.nodeId === "first") throw new Error("host stopped");
+    };
+    await rejected(runFlow(flow, {}, { ...options, onEvent }));
+    await interrupt(rig.log, "notes");
+    const last = (event: RunEvent) => {
+      if (event instanceof NodeSucceeded && event.nodeId === "first") throw new Error("host stopped");
+    };
+    await rejected(advance({ ...options, onEvent: last }));
+    rig.spoil();
+    const result = await advance(options);
+    expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", null]);
+  });
+
+  test.each([
+    ["its input can't be read", 'input: {x: "${pick.output.names[3]}"}, llm_config: {connection: gone}'],
+    ["its config is refused", 'llm_config: {connection: "${pick.output.names[0]}", provider: xai}'],
+  ])("%s, so it fails by itself", async (_, config) => {
+    const rig = new Rig();
+    await rig.save("work", "sk-a");
+    await rig.save("gone", "sk-b");
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
+    const flow = await loadFlow(
+      "id: f\nname: f\nnodes:\n  pick: {kind: code, output: {names: !list(str) }, code: \"return {names: ['work']}\"}\n" +
+        `  b: {kind: agent, prompt: hi, depends_on: [pick], ${config}}\noutput: \${b.output}\n`,
+    );
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof NodeSucceeded && event.nodeId === "pick") throw new Error("host stopped");
+    };
+    await rejected(runFlow(flow, {}, { ...options, onEvent }));
+    await rig.store.remove("gone");
+    const result = await advance(options);
+    expect([result.status, result.failure?.nodeId]).toEqual(["failed", "b"]);
+  });
 });
 
 // --- what the log holds ----------------------------------------------------- //

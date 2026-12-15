@@ -200,9 +200,10 @@ llm_config:
 - An agent that sets a provider and a model but no connection asks for its provider's default as it
   first starts, not as the run does.
 - A name stands for one connection during a run: the one its first agent found. Renaming that one, or
-  giving it a new key or model, changes nothing for the run. If it is gone by a later agent's start or a
-  resume, or the name is another connection's by then, the run stops, as a
-  [host fault](/reference/#host-faults). It goes on once the connection is back.
+  giving it a new key or model, changes nothing for the run. If it is gone by a later agent's start, or the
+  name is another connection's by then, the run stops, as a [host fault](/reference/#host-faults). A resume
+  that would need it is refused and leaves the log as it was. Either way the run goes on once the connection
+  is back.
 - The run log records each connection an agent used: its name, id, provider, endpoint, organization,
   project and header names, never a secret.
 - Messages and the log show names, so one that looks like an API key, or is or holds a key or a header value

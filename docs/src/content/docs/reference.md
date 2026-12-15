@@ -232,9 +232,15 @@ and `yian run` prints it and exits 1. Once you put it right, resume the run; the
 and reuse their recorded steps. A TOOL node whose tool was running beside the fault calls it again at the
 next `advance`, [as after a crash](/how-it-works/#crash-recovery).
 
-A connection's fault is recorded as a `run_stopped` whose `reason` is `connection`, and the run reads
-`stopped`. The stop is the whole run's: an agent on a healthy connection is cut too, mid-call or
-mid-tool. Background calls go on. Of any other fault the log records nothing, and the run reads `crashed`.
+A resume checks the connection of each agent it would start or wake before it records anything. Until you put
+it right, it rejects with the same fault and changes nothing, so the run still reads as it did.
+
+A connection's fault that an agent meets later, as it starts midway, is recorded as a `run_stopped` whose
+`reason` is `connection`, and the run reads `stopped`. The stop is the whole run's: an agent on a healthy
+connection is cut too, mid-call or mid-tool. A tool call it was about to make, even one you had approved, may
+then read as [one whose outcome is unknown](/how-it-works/#what-runs-again), and isn't made again unless its
+tool is resumable. Background calls go on. Of any other fault the log records nothing, and the run reads
+`crashed`.
 
 | Error | When | What to do |
 |---|---|---|

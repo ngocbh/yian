@@ -22,8 +22,8 @@ import {
   resolveInRecord,
 } from "../../expr/expressions.ts";
 import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../../expr/template.ts";
-import { connectionsOption, connectionView, scrubCallCredentials } from "../../llm_clients/connection.ts";
-import type { ModelAccess } from "../../llm_clients/factory.ts";
+import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
+import { accessView, type ModelAccess } from "../../llm_clients/factory.ts";
 import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
 import { structuredTarget } from "../../llm/structured.ts";
 import { checkSkillName, type Skill, SkillError } from "../../skills/catalog.ts";
@@ -71,6 +71,7 @@ import {
   NodeKind,
   Output,
   type Pending,
+  type StartCheck,
   type SteerInbox,
   type UnrebuiltReason,
   type WaitResultOptions,
@@ -1212,35 +1213,56 @@ export class AgentNode extends Node {
   }
 
   /**
-   * Bind this start's model config to its connection, record it as an `llm_config` step
-   * (`LLM_CONFIG_STEP`) and return it: what each of the start's model calls uses.
-   *
-   * A static agent binds the config run start gave it, and a call-time one its layers as they just
-   * resolved. A start that runs again binds the connection name, provider and model its last step
-   * asked for, whatever the defaults are now. `bindStart` then finds the connection among those there
-   * are now, and checks it is the one the run bound that name to before. There is no `await`, so no
-   * other start binds in between.
+   * Bind this start's model config to its connection (`startConfig`), record it as an `llm_config` step
+   * (`LLM_CONFIG_STEP`) and return it: what each of the start's model calls uses. There is no `await`, so
+   * no other start binds in between.
    *
    * @param inputs The delivered inputs; a call-time agent's `__llm_config` holds its merged layers.
    * @param models The run's model access, whose saved connections and environment the start reads.
-   *   Without `connections` it binds none.
    * @param caps.steps This start's steps; without them nothing is recorded.
    * @param caps.boundConnections The connections the run has bound so far, by requested name.
-   * @throws CapabilityFault, which is the host's to fix and leaves the run resumable: carrying a
-   *   ConnectionFault when the connection is gone or changed, a StorageError when the saved
-   *   connections can't be read, or a RangeError when an earlier start resolved other layers, or
-   *   recorded a model call but no connection.
-   * @throws BindingError as `bindStart` does.
+   * @throws As `startConfig` does.
    */
   private bindConfig(
     inputs: Readonly<Record<string, unknown>>,
     models: ModelAccess,
     { steps, boundConnections = new Map() }: Pick<NodeCaps, "steps" | "boundConnections">,
   ): Readonly<Record<string, unknown>> {
+    const { config, layered } = this.startConfig(inputs, {
+      prior: steps?.prior ?? [],
+      boundConnections,
+      connections: () => accessView(models),
+    });
+    steps?.record({
+      kind: LLM_CONFIG_STEP,
+      effective_llm_config: copyValue(config as ValueRecord),
+      layered_llm_config: copyValue(layered as ValueRecord | null),
+    });
+    return config;
+  }
+
+  /**
+   * Return the model config a start binds now, and the layers of a call-time agent's, else `null`;
+   * nothing is recorded.
+   *
+   * A static agent binds the config run start gave it, and a call-time one its layers as they just
+   * resolved. A start that runs again binds the connection name, provider and model its last step
+   * asked for, whatever the defaults are now. `bindStart` then finds the connection among those there
+   * are now, and checks it is the one the run bound that name to before.
+   *
+   * @throws CapabilityFault, which is the host's to fix and leaves the run resumable: carrying a
+   *   ConnectionFault when the connection is gone or changed, a StorageError when the saved
+   *   connections can't be read, or a RangeError when an earlier start resolved other layers, or
+   *   recorded a model call but no connection.
+   * @throws BindingError as `bindStart` does.
+   */
+  private startConfig(
+    inputs: Readonly<Record<string, unknown>>,
+    { prior, boundConnections, connections }: Omit<StartCheck, "interrupted">,
+  ): { readonly config: Record<string, unknown>; readonly layered: Record<string, unknown> | null } {
     const { callTime } = this;
     const path = callTime?.path ?? staticPathOf(this.id);
     const layered = callTime === null ? null : (inputs[LLM_CONFIG_KEY] as Record<string, unknown>);
-    const prior = steps?.prior ?? [];
     const last = lastConfigStep(prior);
     const refuse = (what: string) =>
       new CapabilityFault(
@@ -1257,19 +1279,22 @@ export class AgentNode extends Node {
     }
     const asked = { ...(this.recordedLlmConfig(prior) ?? layered ?? this.llmConfig) };
     delete asked["_connection"];
-    let config: Record<string, unknown>;
     try {
-      const view = models.connections === undefined ? null : connectionView(models.connections, models.env);
-      config = bindStart(asked, view, boundConnections, { path, label: this.llmConfigLabel, callTime });
+      return { config: bindStart(asked, connections(), boundConnections, { path, label: this.llmConfigLabel, callTime }), layered };
     } catch (error) {
       throw credentialFault(error);
     }
-    steps?.record({
-      kind: LLM_CONFIG_STEP,
-      effective_llm_config: copyValue(config as ValueRecord),
-      layered_llm_config: copyValue(layered as ValueRecord | null),
-    });
-    return config;
+  }
+
+  /**
+   * Bind the connection a start would (`startConfig`), recording nothing. One that ends on an interrupt
+   * before it binds (`honorUnstarted`) needs none.
+   *
+   * @throws As `startConfig` does.
+   */
+  override checkStart(inputs: Readonly<Record<string, unknown>>, start: StartCheck): void {
+    if (start.interrupted && !start.prior.some((step) => step["kind"] === "model_call")) return;
+    this.startConfig(inputs, start);
   }
 
   /**

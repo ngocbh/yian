@@ -176,7 +176,7 @@ import {
 } from "./runtime/background_owner.ts";
 import type { NoteLimits } from "./runtime/background_notes.ts";
 import { type LooseCall, owedNote, type PickUp } from "./runtime/background_reconcile.ts";
-import { type DeliveryOp, FlowEngine, prepareDelivery, resumedAttemptEvents } from "./runtime/engine.ts";
+import { checkStarts, type DeliveryOp, FlowEngine, prepareDelivery, resumedAttemptEvents } from "./runtime/engine.ts";
 import { LiveChannel } from "./runtime/live.ts";
 import { type MemoryBinding, memoryBindings, type MemoryDrift, RunMemories } from "./runtime/memories.ts";
 import { bindStarted } from "./runtime/eval_node.ts";
@@ -2276,8 +2276,8 @@ export interface AdvanceOptions {
   random?: (() => number) | null;
   /**
    * As `runFlow`'s, given again: the run goes on with the connections it recorded, found here by
-   * their ids, wherever the store is now. An agent fails when its connection isn't here, or sends
-   * another way now.
+   * their ids, wherever the store is now. `advance` throws a `ConnectionFault` when an agent's isn't
+   * here, or sends another way now.
    */
   connections?: Connections;
   /** For tests: as `runFlow`'s `models`. */
@@ -2318,6 +2318,9 @@ export interface AdvanceOptions {
  * `RunResult.memoryDrift`, one that changed since the run started (including the run's own
  * writes); advancing a waiting run doesn't read them. The sessions close
  * when the segment ends, a failed close reported as `runFlow` reports it.
+ *
+ * Before it appends anything, it checks the connection of each agent it would start or wake at once
+ * (`checkStarts`), so one that can't go on yet changes nothing and cuts no other.
  *
  * Before it moves an unfinished run, it reconciles the run's background calls under the lock:
  * each open one no live process runs re-attaches when its tool is resumable and `beforeToolCall`,
@@ -2361,8 +2364,8 @@ export interface AdvanceOptions {
  *   tool_modules.<key>.<name> ...`), a server an AGENT grants that the run started with unopened is
  *   passed as a tool, a group or an open server, a `tools` server was opened by, or given to,
  *   another run in progress, or a started call-time agent resolves to another config than the one it
- *   recorded (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`),
- *   before its model call. Also when a removed option (`apiKey`, `headers`, `learnable`) or
+ *   recorded (`node '<path>' llm_config: recorded config differs from the recomputed one; ...`).
+ *   Also when a removed option (`apiKey`, `headers`, `learnable`) or
  *   `llmConfig` is given; when `memory` names an input that isn't a memory input, gives an instance
  *   to one recorded null, or gives one whose `defaultEmbed` was made without `connections` when the
  *   run is given them (checked for any run, finished or not); or, for an unfinished run, a memory it
@@ -2370,6 +2373,8 @@ export interface AdvanceOptions {
  *   anything opens or is appended, for an unfinished gated run (one a `beforeToolCall` hook checked)
  *   advanced without a hook: `run log <log> is gated: a host checked its tool calls with
  *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
+ * @throws ConnectionFault when the connection of an agent it would start or wake is gone or another one
+ *   now, with nothing appended; or of one it starts later, recorded as a stop.
  * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
@@ -2492,6 +2497,8 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       if (options.checkLlmConfigs != null) {
         await options.checkLlmConfigs(recordedLlm);
       }
+      // Before a record of this segment, its reconcile's included: an agent that can't go on yet cuts no other.
+      checkStarts(state, models, scheduler.now());
       // Skills need no server, so a changed one is refused before any server starts, as is a server
       // passed as something else.
       checkRecordedSpecs("skills", start.skills, recordedSkills(flow.compiled, skills));

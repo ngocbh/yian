@@ -1,4 +1,5 @@
-# A run whose connection was removed while it was down doesn't resume on another one.
+# A run whose connection was removed while it was down doesn't resume on another one, and its log isn't
+# changed.
 kind: resume
 flow: |
   id: saved
@@ -72,13 +73,3 @@ expect:
           provider: openai
         kind: llm_config
         layered_llm_config: null
-  - - run_resumed
-    - null
-    - num_workers: 0
-      retry_node_ids: [chat]
-  - [node_started, chat]
-  - - run_stopped
-    - null
-    - connection: {code: provider.connection_missing, name: openai, node_id: chat, provider: openai}
-      node_ids: [chat]
-      reason: connection

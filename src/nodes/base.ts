@@ -35,7 +35,7 @@ import { ExpressionError, parseCondition, promptRefs, Verbatim } from "../expr/i
 import { type DeclaredTypes, evaluateWhenRecord, localDeclared } from "../expr/expressions.ts";
 import { ConnectionFault } from "../llm_clients/auth/common.ts";
 import { isStorageError } from "../llm_clients/auth/store.ts";
-import type { Connection } from "../llm_clients/connection.ts";
+import type { Connection, ConnectionView } from "../llm_clients/connection.ts";
 import type { ModelAccess } from "../llm_clients/factory.ts";
 import type { Request, ToolSpec } from "../llm/messages.ts";
 import type { MemorySession } from "../memory/base.ts";
@@ -623,6 +623,18 @@ export function credentialFault(error: unknown): unknown {
  */
 export function storageFault(error: unknown): unknown {
   return isStorageError(error) ? new CapabilityFault(error) : error;
+}
+
+/** What a check of a start reads of the run (`Node.checkStart`). */
+export interface StartCheck {
+  /** The steps the node's earlier starts recorded, in order. */
+  readonly prior: readonly Readonly<Record<string, unknown>>[];
+  /** Whether the start would find an interrupt pending. */
+  readonly interrupted: boolean;
+  /** The connections the run has bound so far, by requested name. */
+  readonly boundConnections: ReadonlyMap<string, Connection>;
+  /** Read the connections there are now (`accessView`); throws as `connectionView` does. */
+  readonly connections: () => ConnectionView | null;
 }
 
 /** One read of a node's steer inbox: the `steer` step's `n`, the sends it consumed (their seqs) and their values, oldest first. */
@@ -1660,6 +1672,16 @@ export abstract class Node {
   ): Record<string, unknown> {
     return {};
   }
+
+  /**
+   * Check that a start of this node now would find what it needs outside the run, changing nothing:
+   * `advance` asks each node declaring `needsModels` it is about to start or wake, before it appends
+   * anything. An AGENT binds its connection; the base needs nothing.
+   *
+   * @param inputs The inputs the start would bind.
+   * @throws What the start would throw.
+   */
+  checkStart(inputs: Readonly<Record<string, unknown>>, start: StartCheck): void {}
 
   /**
    * Return the inbox this node opens as its steer inbox, as `nodeWiring` binds it in `pool`, whether

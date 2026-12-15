@@ -33,6 +33,7 @@ import {
 } from "../../src/llm_clients/config.ts";
 import {
   type AgentConfig,
+  atProviderEndpoint,
   blockProblem,
   callCredentials,
   checkModelConfig,
@@ -272,6 +273,46 @@ test("azure resource endpoint", () => {
   ]) {
     expect(azureResourceEndpoint(url)).toBe("https://r.openai.azure.com");
   }
+});
+
+describe("whether a connection calls its provider itself", () => {
+  const itself = (provider: string, endpoint: string, method = "api_key") =>
+    atProviderEndpoint(saved(provider, endpoint, { method }) as Connection);
+
+  test("each provider's own endpoint does, by each way to sign in, and no other server does", () => {
+    for (const provider of SUPPORTED_LLM_PROVIDERS.filter((each) => each !== "azure")) {
+      expect(itself(provider, defaultEndpoint(provider, "api_key")!)).toBe(true);
+      expect(itself(provider, "https://gateway.example.com/v1")).toBe(false);
+    }
+    const codex = defaultEndpoint("openai", "subscription")!;
+    expect([itself("openai", codex, "subscription"), itself("openai", codex)]).toEqual([true, false]);
+  });
+
+  test.each([
+    ["openai", "https://API.OpenAI.com:443/v1//", true],
+    ["openai", "https://api.openai.com/v2", true],
+    ["openai", "https://eu.api.openai.com/v1", true],
+    ["xai", "https://us-east-1.api.x.ai/v1", true],
+    ["glm", "https://api.z.ai/api/coding/paas/v4", true],
+    ["openai", "https://api.openai.com.example.org/v1", false],
+    ["openai", "https://notapi.openai.com/v1", false],
+    ["openai", "https://openai.com/v1", false],
+    ["openai", "https://example.org/https://api.openai.com/v1", false],
+    ["openai", "https://api.openai.com@example.org/v1", false],
+    ["openai", "https://api.openai.com:8443/v1", false],
+    ["openai", "api.openai.com/v1", false],
+    ["openai", "https://api.x.ai/v1", false],
+  ])("%s at %s: %p, as the host is its own, or one below it", (provider, endpoint, own) => {
+    expect(itself(provider, endpoint)).toBe(own);
+  });
+
+  test.each(["https://res.openai.azure.com/", "https://res.openai.azure.com/openai/v1", "https://gateway.example.com"])(
+    "Azure's %s does, as its endpoint is always the customer's resource",
+    (endpoint) => {
+      expect(itself("azure", endpoint)).toBe(true);
+      expect(itself("azure", endpoint, "ad_token")).toBe(true);
+    },
+  );
 });
 
 test("no config takes a credential field or the old record's keys", () => {

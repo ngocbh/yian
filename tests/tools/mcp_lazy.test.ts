@@ -9,6 +9,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { leftOutServers } from "../../src/cli/mcp_config.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { Message, Response, TextPart, ToolCallPart, ToolResultPart } from "../../src/llm/messages.ts";
@@ -32,7 +33,7 @@ import { NodeFailedRecord, NodeStepRecord, readRunLog, type RunStartedRecord } f
 import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import type { ToolSource } from "../../src/tools/gate.ts";
-import { listingDigest, McpSdkMissingError, McpServer, mcpServer } from "../../src/tools/mcp.ts";
+import { listingDigest, McpSdkMissingError, McpServer, mcpServer, type McpServerOptions } from "../../src/tools/mcp.ts";
 import { registerTool, TOOL_REGISTRY, type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { startHttpServer } from "../fixtures/mcp/fake_server.ts";
@@ -569,7 +570,7 @@ function replying(label: string, replies: Readonly<Record<string, string>>): Mcp
 }
 
 test(
-  "half an emoji from a server never stops the run: an error and a description are repaired, and one in a tool's name leaves the server out",
+  "half an emoji from a server never stops the run: an error and a description are repaired, and one in a tool's name leaves the tool out",
   async () => {
     const log = join(dir, "run.jsonl");
     const listed = (name: string, description: string) => `"result":{"tools":[{"name":"${name}","description":"${description}","inputSchema":{"type":"object"}}]}`;
@@ -585,8 +586,9 @@ test(
     const left = (offer["left_out"] as JsonObject[]).map(({ group, reason, error }) => [group, reason, error]);
     expect(left).toEqual([
       ["boom", "didnt_start", expect.stringMatching(/^MCP server 'boom' didn't start: ProtocolError: boom \ufffd/)],
-      ["named", "didnt_start", "MCP server 'named' tool 'a\\ud83d' has half a character (a lone surrogate) in its name"],
     ]);
+    const refused = stepsOf(log, "tools_listed").map(([, step]) => [step["group"], step["refused"]]);
+    expect(refused).toEqual([["named", [{ tool: "a\ufffd", error: "its name has half a character (a lone surrogate)" }]], ["told", undefined]]);
     expect(model.requests[0]!.tools.map((spec) => [spec.name, spec.description])).toEqual([["told_ask", "Cut \ufffd"]]);
     expect(toolResults(model, 1)).toEqual([["MCP server 'told' tool 'ask': no \ufffd (code -32603)", true]]);
     for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
@@ -881,6 +883,300 @@ test(
   },
   SLOW,
 );
+
+/** An unopened server under the label `label` whose `tools/list` answers `tools`, as they are. */
+function listingServer(label: string, tools: readonly JsonObject[], options: Partial<McpServerOptions> = {}): McpServer {
+  const replies = line(JSON.stringify({ "tools/list": `"result":${JSON.stringify({ tools })}` }));
+  return mcpServer({ ...namedOptions("--replies", replies), label, ...options });
+}
+
+/** A listed tool whose schema is an object's with the keys of `schema`. */
+const listedAs = (name: string, schema: JsonObject = {}): JsonObject => ({ name, inputSchema: { type: "object", ...schema } });
+/** A tool yian can use, two that a TOOL node alone can, and one that no one can. */
+const MIXED = [listedAs("ok"), listedAs("any", { anyOf: [{ required: ["a"] }] }), listedAs("twin"), listedAs("repo.list"), listedAs("twin")];
+const MIXED_REFUSED = [
+  { tool: "twin", error: "the server lists it twice" },
+  { tool: "any", error: "its input schema has `anyOf` at the root" },
+  { tool: "repo.list", error: "a model can't call it as 'fake_repo.list'" },
+];
+
+test(
+  "a tool that providers refuse is left out alone: the agent has the server's others, a line says how many, and the log says which",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_lazy_refused
+name: mcp_lazy_refused
+llm_config: {provider: openai, model: test-model}
+nodes:
+  one: {kind: agent, prompt: go, tools: [fake]}
+  two: {kind: agent, prompt: go, tools: [{fake: [ok]}], runs_after: [one]}
+  three: {kind: agent, prompt: go, tools: [fake], runs_after: [two]}
+  four: {kind: call, call: {fake: any}, input: {}, runs_after: [three]}
+  five: {kind: call, call: {fake: repo.list}, input: {}, runs_after: [four]}
+output: \${four.output + five.output}
+`);
+    const server = listingServer("SECRET-LABEL", MIXED);
+    const model = new ScriptedModel([calling("fake_ok", {}), answer(), answer(), answer()]);
+    const result = await run(flow, { fake: server }, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    expect(result.output).toBe("any ranrepo.list ran");
+    const note = "Not all tools of MCP server 'fake' are offered: 3 can't be used here.";
+    expect([0, 1, 2, 3].map((index) => sent(model, index))).toEqual([
+      { tools: ["fake_ok"], system: expect.stringContaining(note) as never },
+      { tools: ["fake_ok"], system: expect.stringContaining(note) as never },
+      { tools: ["fake_ok"], system: expect.not.stringContaining("Not all tools") as never },
+      { tools: ["fake_ok"], system: expect.stringContaining(note) as never },
+    ]);
+    expect(stepsOf(log, "tools_listed").map(([node, { tools, refused }]) => [node, (tools as JsonObject[]).map(({ name }) => name), refused])).toEqual([
+      ["one", ["ok"], MIXED_REFUSED],
+    ]);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    await expectClosed(server);
+  },
+  SLOW,
+);
+
+test(
+  "a resume reads the refused tools back: the same request, and a new agent's as well, without opening the server",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_lazy_refused_resume
+name: mcp_lazy_refused_resume
+llm_config: {provider: openai, model: test-model}
+nodes:
+  one: {kind: agent, prompt: go, tools: [fake]}
+  two: {kind: agent, prompt: go, tools: [fake], runs_after: [one]}
+output: \${two.output}
+`);
+    const crash = new Crash("crash after the offer");
+    let offered = false;
+    const hook = (_log: unknown, record: unknown) => {
+      if (offered) throw crash;
+      if (record instanceof NodeStepRecord && record.step["kind"] === "tools_offered") offered = true;
+    };
+    const first = listingServer("fake", MIXED);
+    const model = serving(new ScriptedModel([answer("never")]));
+    expect(await rejected(withAppendHook(hook, () => run(flow, { fake: first }, { log, models: model })))).toBe(crash);
+    const again = new ScriptedModel([answer(), answer()]);
+    // This server would list no tool to refuse, and it is never asked.
+    const second = listingServer("fake", [listedAs("ok")]);
+    const resumed = await advance({ log, env: hostEnv(dir), tools: { fake: second }, models: serving(again) });
+    expect(resumed.failure).toBeNull();
+    for (const index of [0, 1]) expect(sent(again, index).system).toContain("MCP server 'fake' are offered: 3 can't be used here.");
+    expect(stepsOf(log, "tools_listed")).toHaveLength(1);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const server of [first, second]) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test.each([
+  ["any", "its input schema has `anyOf` at the root"],
+  ["repo.list", "a model can't call it as 'fake_repo.list'"],
+  ["twin", "the server lists it twice"],
+])("an agent granted the refused tool `%s` by name fails at its start, and the failure alone says why", async (name, why) => {
+  const log = join(dir, "run.jsonl");
+  const server = listingServer("SECRET-LABEL", MIXED);
+  const model = new ScriptedModel([]);
+  const result = await run(await agentFlow(`{fake: [ok, ${name}]}`), { fake: server }, { log, models: serving(model) });
+  const text = `agent node 'worker' grants the tool '${name}' of MCP server 'fake', which can't be offered to a model`;
+  expect(result.failure!.message).toBe(`${text}: ${why}`);
+  expect(failures(log)[0]!["model_text"]).toBe(text);
+  expect(model.requests).toEqual([]);
+  await expectClosed(server);
+}, SLOW);
+
+test("a long name no model can call is cut in why it is refused, as a server may list thousands", async () => {
+  const log = join(dir, "run.jsonl");
+  const server = listingServer("fake", [listedAs("ok"), listedAs("n".repeat(5000))]);
+  await run(await agentFlow("fake"), { fake: server }, { log, models: serving(new ScriptedModel([answer()])) });
+  const { refused } = stepsOf(log, "tools_listed")[0]![1] as unknown as { refused: { error: string }[] };
+  expect(refused.map(({ error }) => error)).toEqual([`a model can't call it as 'fake_${"n".repeat(95)}… (4905 more characters)'`]);
+  await expectClosed(server);
+}, SLOW);
+
+test("a TOOL node that calls a tool yian can't use fails once, and the failure alone says why", async () => {
+  const log = join(dir, "run.jsonl");
+  const server = listingServer("SECRET-LABEL", MIXED);
+  const result = await run(await toolFlow("{fake: twin}", "{}", 3), { fake: server }, { log });
+  const text = "MCP server 'fake' lists the tool 'twin', which yian can't use";
+  expect(result.failure!.message).toBe(`${text}: the server lists it twice`);
+  expect(failures(log)[0]!["model_text"]).toBe(text);
+  await expectClosed(server);
+}, SLOW);
+
+test(
+  "a server with more tools than the provider takes is left out, is listed once, and a TOOL node still calls it; another provider's agent has it whole",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const flow = await loadFlow(`
+id: mcp_lazy_many
+name: mcp_lazy_many
+llm_config: {provider: openai, model: test-model}
+nodes:
+  one: {kind: agent, prompt: go, tools: [many, few]}
+  two: {kind: agent, prompt: go, tools: [many, few], runs_after: [one], llm_config: {provider: anthropic, model: test-model}}
+  three: {kind: agent, prompt: go, tools: [{many: [t7]}], runs_after: [two]}
+  four: {kind: call, call: {many: t199}, input: {}, runs_after: [three]}
+output: \${four.output}
+`);
+    const tools = Array.from({ length: 200 }, (_, index) => listedAs(`t${index}`));
+    const servers = { many: listingServer("SECRET-LABEL", tools), few: listingServer("few", [listedAs("ok")]) };
+    const model = new ScriptedModel([answer(), answer(), answer()]);
+    const result = await run(flow, servers, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    expect(result.output).toBe("t199 ran");
+    expect([0, 1, 2].map((index) => sent(model, index).tools.length)).toEqual([1, 201, 1]);
+    expect(sent(model, 0)).toEqual({ tools: ["few_ok"], system: expect.stringMatching(/\n\nThe tools of MCP server 'many' aren't offered: there are too many\.$/) as never });
+    expect(sent(model, 1).system).not.toContain("offered");
+    expect(stepsOf(log, "tools_offered").map(([node, { left_out }]) => [node, (left_out as JsonObject[]).map(({ error }) => error)])).toEqual([
+      ["one", ["its 200 tools, added to the agent's 0, are more than the 128 that openai takes in a request"]],
+      ["two", []],
+      ["three", []],
+    ]);
+    expect(stepsOf(log, "tools_listed").map(([node, { group }]) => [node, group])).toEqual([["one", "many"], ["one", "few"]]);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const server of Object.values(servers)) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test("the tools a flow names of a server that doesn't start take no room from the others", async () => {
+  const few = listingServer("few", [listedAs("a"), listedAs("b")]);
+  const model = new ScriptedModel([answer()]);
+  const env = hostEnv(dir, { YIAN_MAX_AGENT_TOOLS: "2" });
+  const result = await run(await agentFlow("{gone: [x]}, few"), { gone: broken("gone"), few }, { env, models: serving(model) });
+  expect(result.failure).toBeNull();
+  expect(sent(model, 0).tools).toEqual(["few_a", "few_b"]);
+  await expectClosed(few);
+}, SLOW);
+
+test(
+  "a name is too long for a model under one key and not under another, and a key that leaves no room for a name leaves its server out",
+  async () => {
+    const log = join(dir, "run.jsonl");
+    const listed = () => listingServer("fake", [listedAs("ok"), listedAs("t".repeat(60))]);
+    const set = { gh: listed(), github: listed(), ["k".repeat(62)]: listed(), ["k".repeat(63)]: listed() };
+    const model = new ScriptedModel([answer()]);
+    const result = await run(await agentFlow("mcp"), { mcp: toolGroups(set) }, { log, models: serving(model) });
+    expect(result.failure).toBeNull();
+    const long = "k".repeat(63);
+    expect(sent(model, 0).tools).toEqual(["gh_ok", `gh_${"t".repeat(60)}`, "github_ok"]);
+    expect(stepsOf(log, "tools_listed").map(([, { group, refused = [] }]) => [group, (refused as JsonObject[]).map(({ tool }) => tool)])).toEqual([
+      ["gh", []], ["github", ["t".repeat(60)]], ["k".repeat(62), ["ok", "t".repeat(60)]], [long, []],
+    ]);
+    const [[, offer]] = stepsOf(log, "tools_offered") as [[string, JsonObject]];
+    expect((offer["left_out"] as JsonObject[]).map(({ group, reason }) => [group, reason])).toEqual([[long, "bad_name"]]);
+    for (const server of Object.values(set)) await expectClosed(server);
+  },
+  SLOW,
+);
+
+test("a tool whose description and schema are over 256 KB together is left out alone, and a TOOL node still calls it", async () => {
+  const log = join(dir, "run.jsonl");
+  const flow = await loadFlow(`
+id: mcp_lazy_big
+name: mcp_lazy_big
+llm_config: {provider: openai, model: test-model}
+nodes:
+  one: {kind: agent, prompt: go, tools: [fake]}
+  two: {kind: call, call: {fake: wide}, input: {}, runs_after: [one]}
+output: \${two.output}
+`);
+  const room = 256 * 1024 - JSON.stringify({ type: "object" }).length;
+  const wide = Object.fromEntries(Array.from({ length: 130_000 }, (_, index) => [`p${index}`, {}]));
+  const tools = [
+    { ...listedAs("most"), description: "d".repeat(room) },
+    { ...listedAs("over"), description: "d".repeat(room + 1) },
+    { ...listedAs("bytes"), description: "é".repeat(room / 2 + 1) },
+    listedAs("wide", { $defs: wide }),
+  ];
+  const server = listingServer("fake", tools);
+  const model = new ScriptedModel([answer()]);
+  const result = await run(flow, { fake: server }, { log, models: serving(model) });
+  expect([result.failure, result.output]).toEqual([null, "wide ran"]);
+  expect(sent(model, 0).tools).toEqual(["fake_most"]);
+  const [[, listed]] = stepsOf(log, "tools_listed") as [[string, JsonObject]];
+  const why = (size: number) => `its description and input schema are ${size} KB, over the 256 KB an agent offers of one tool`;
+  expect(listed["refused"]).toEqual([
+    { tool: "over", error: why(257) },
+    { tool: "bytes", error: why(257) },
+    { tool: "wide", error: expect.stringMatching(/^its description and input schema are 1\d{3} KB, over/) as never },
+  ]);
+  await expectClosed(server);
+}, SLOW);
+
+test.each(["", "x"])("a refusal cut in the middle of an emoji never stops the run (%j before them)", async (before) => {
+  const log = join(dir, "run.jsonl");
+  // Too deep for yian, whose error then holds the name: longer than what the log keeps of one.
+  let deep: JsonObject = { type: "string" };
+  for (let depth = 0; depth < 110; depth++) deep = { not: deep };
+  const bad = { name: before + "😀".repeat(20_000), inputSchema: { type: "object", properties: { a: deep } } };
+  const servers = { fake: listingServer("fake", [listedAs("ok"), bad]), other: listingServer("other", [listedAs("ok")]) };
+  const model = new ScriptedModel([answer()]);
+  const result = await run(await agentFlow("mcp"), { mcp: toolGroups(servers) }, { log, models: serving(model) });
+  expect(result.failure).toBeNull();
+  expect(sent(model, 0).tools).toEqual(["fake_ok", "other_ok"]);
+  const [[, listed]] = stepsOf(log, "tools_listed") as [[string, JsonObject]];
+  const [{ tool, error }] = listed["refused"] as [{ tool: string; error: string }];
+  for (const text of [tool, error]) expect([text.isWellFormed(), text.length < 17_000]).toEqual([true, true]);
+  for (const server of Object.values(servers)) await expectClosed(server);
+}, SLOW);
+
+test("a secret in a refused tool's name never gets into the log's list or a warning, and a flow that names the tool still hears why", async () => {
+  const secret = "ENVSECRET-abcdef123456";
+  const twin = `t_${secret}`;
+  const listed = () => listingServer("fake", [listedAs("ok"), listedAs(twin), listedAs(twin), listedAs(`${secret}.x`)], { env: { TOKEN: secret } });
+  const refused = async (nodes: string, replies: number) => {
+    const log = join(dir, `run${(lines += 1)}.jsonl`);
+    const flow = await loadFlow(`
+id: mcp_lazy_secret
+name: mcp_lazy_secret
+llm_config: {provider: openai, model: test-model}
+nodes:
+${nodes}
+output: "done"
+`);
+    const said: string[] = [];
+    const server = listed();
+    const model = serving(new ScriptedModel(Array.from({ length: replies }, () => answer())));
+    const live = leftOutServers((text) => void said.push(text))();
+    const result = await run(flow, { fake: server }, { log, models: model, live });
+    await expectClosed(server);
+    return { message: result.failure?.message, said: said.join("\n"), steps: JSON.stringify(stepsOf(log, "tools_listed")) };
+  };
+  const whole = "  one: {kind: agent, prompt: go, tools: [fake]}\n";
+  const { message, said, steps } = await refused(whole, 1);
+  expect(message).toBeUndefined();
+  expect(steps).toContain('{"error":"the server lists it twice","tool":"t_');
+  for (const text of [said, steps]) expect(text).not.toContain(secret);
+  expect(said).toContain("agents aren't offered 2 of the tools MCP server 'fake' lists: 't_");
+  // The first lists the server itself; the second reads the listing an earlier agent recorded.
+  const named = `{kind: agent, prompt: go, tools: [{fake: [${twin}]}]`;
+  const alone = await refused(`  one: ${named}}`, 0);
+  const later = await refused(`${whole}  two: ${named}, runs_after: [one]}`, 1);
+  expect(alone.message).toMatch(/^agent node 'one' grants the tool 't_.*' of MCP server 'fake', which can't be offered to a model: the server lists it twice$/);
+  expect(later.message).toBe(alone.message!.replace("'one'", "'two'"));
+  const called = await refused(`  one: {kind: call, call: {fake: ${twin}}, input: {}}`, 0);
+  expect(called.message).toEndWith("which yian can't use: the server lists it twice");
+}, SLOW);
+
+test("why a tool is refused never holds a secret of the server's, whole or cut", async () => {
+  const log = join(dir, "run.jsonl");
+  const secret = "ENVSECRET-abcdef123456";
+  // The first three are cut inside the secret where a value is shown; the last shows it whole.
+  const shown = [190, 180, 170].map((before, index) => listedAs(`cut${index}`, { properties: { a: { type: "x".repeat(before) + secret } } }));
+  const server = listingServer("fake", [...shown, listedAs("whole", { properties: { [`${secret}!`]: {} } })], { env: { TOKEN: secret } });
+  const result = await run(await agentFlow("fake"), { fake: server }, { log, models: serving(new ScriptedModel([answer()])) });
+  expect(result.failure).toBeNull();
+  const [[, listed]] = stepsOf(log, "tools_listed") as [[string, JsonObject]];
+  const why = "providers refuse its input schema, which holds a secret of the server's";
+  expect(listed["refused"]).toEqual(["cut0", "cut1", "cut2", "whole"].map((name) => ({ tool: name, error: why })));
+  expect(readFileSync(log, "utf8")).not.toContain(secret.slice(0, 9));
+  await expectClosed(server);
+}, SLOW);
 
 /** A flow whose agent is granted the flow `probe_flow`, whose TOOL node calls `call` with `input`, `retries` times again at most. */
 function flowToolFlow(call: string, input: string, retries = 0): Promise<ComposedFlow> {
@@ -1762,7 +2058,7 @@ output: \${worker.output}
       const log = join(dir, "run.jsonl");
       const set = {
         background: named("wait", "list"),
-        spaced: named("ok", "bad name"),
+        "spa ced": named("ok"),
         // `gh_search`, a static tool the agent grants; `lib_greet_all`, a library def it grants; `a_b_c`, another member's.
         gh: named("more", "search"),
         lib_greet: named("all"),
@@ -1785,7 +2081,7 @@ output: \${worker.output}
       expect(result.failure).toBeNull();
       expect(sent(model, 0).tools).toEqual(["gh_search", "a_b_c", "last_echo", "lib_greet_all"]);
       expect(toolResults(model, 1)).toEqual([["static", false]]);
-      const left = ["background", "spaced", "gh", "lib_greet", "a"];
+      const left = ["background", "spa ced", "gh", "lib_greet", "a"];
       expect(sent(model, 0).system).toEndWith(left.map(noNames).join("\n\n"));
       expect(offerOf(log)).toEqual({
         sets: { mcp: ["a_b", "last"] },
@@ -2103,7 +2399,8 @@ output: \${worker.output}
     const request = model.requests[0]!;
     expect(request.tools.map(({ name, description }) => [name, description])).toEqual([["ok_echo", words]]);
     expect(request.messages[0]!.text()).toEndWith(
-      `\n\n${noNames("spaced")}\n\nThe tools of MCP server 'bad' aren't offered: it didn't start.`,
+      "\n\nThe tools of MCP server 'bad' aren't offered: it didn't start." +
+        "\n\nNot all tools of MCP server 'spaced' are offered: 1 can't be used here.",
     );
     expect(request.messages.map((message) => message.text()).join()).not.toContain(words);
   }, SLOW);

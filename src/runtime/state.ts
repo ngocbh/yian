@@ -166,6 +166,7 @@ import {
   listingId,
   type ListingSource,
   NO_LISTINGS,
+  type RefusedTool,
   reuseId,
   type RunListings,
   SERVER_VERSION,
@@ -5008,6 +5009,8 @@ const CONFIG_KEYS = ["kind", "effective_llm_config", "layered_llm_config"] as co
 
 /** The keys a `tools_listed` step holds. */
 const LISTED_KEYS = ["kind", "group", "source", "version", "allow", "deny", "digest", "tools"] as const;
+/** The keys of each tool a `tools_listed` step's `refused` names. */
+const REFUSED_KEYS = ["tool", "error"] as const;
 
 /** The keys a `tools_offered` step holds, and those of each group its `groups` and `left_out` name. */
 const OFFERED_KEYS = ["kind", "sets", "groups", "left_out"] as const;
@@ -5096,15 +5099,17 @@ function validateCalledConnection(state: RunState, nodeId: string, step: Readonl
  * Require an agent's `tools_listed` step to hold exactly its keys, and a listing the run can keep:
  * a group; its source, `mcp` or `host`; an MCP server's version (`null` or a server's version) and
  * filter (`null` or sorted distinct names), all `null` for a host group; the digest of its tools;
- * its tools, recorded tools each named once, an MCP tool neither resumable nor background. They are
- * `null` only for an MCP listing whose `(group, source, digest)` the run holds, and never given
- * again for one it holds. An MCP server's version and filter are listed once.
+ * its tools, recorded tools each named once, an MCP tool neither resumable nor background; and,
+ * only when a server's listing it gives has any, the tools `refused`, each `{tool, error}`. The
+ * tools are `null` only for an MCP listing whose `(group, source, digest)` the run holds, and never
+ * given again for one it holds. An MCP server's version and filter are listed once.
  */
 function validateListingStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   requireAgentStep(state, nodeId, TOOLS_LISTED_STEP);
   const what = "a tools_listed step";
-  if (!holdsExactly(step, LISTED_KEYS)) {
-    throw new YianRangeError(`${what} holds only kind, group, source, version, allow, deny, digest and tools`);
+  const { refused } = step;
+  if (!holdsExactly(step, refused === undefined ? LISTED_KEYS : [...LISTED_KEYS, "refused"])) {
+    throw new YianRangeError(`${what} holds only kind, group, source, version, allow, deny, digest, tools and refused`);
   }
   const { group, source, version, allow, deny, digest, tools } = step;
   if (!isName(group)) throw new YianRangeError(`${what}'s group must be a non-empty text`);
@@ -5125,6 +5130,15 @@ function validateListingStep(state: RunState, nodeId: string, step: Readonly<Jso
     throw new YianRangeError(`${what}'s digest must be 64 lowercase hex digits`);
   }
   if (tools !== null) checkListedTools(tools, source);
+  if (refused !== undefined) {
+    const isRefused = (item: unknown) => holdsExactly(item, REFUSED_KEYS) && typeof item["tool"] === "string" && isName(item["error"]);
+    if (!isList(refused) || refused.length === 0 || !refused.every(isRefused)) {
+      throw new YianRangeError(`${what}'s refused must be a non-empty list of {tool, error}`);
+    }
+    if (source === "host" || tools === null) {
+      throw new YianRangeError(`${what} gives refused only with an MCP server's tools`);
+    }
+  }
   if (source === "host") {
     if (version !== null || allow !== null || deny !== null) {
       throw new YianRangeError(`${what} of a host group has no version, allow or deny`);
@@ -5132,7 +5146,7 @@ function validateListingStep(state: RunState, nodeId: string, step: Readonly<Jso
     if (tools === null) throw new YianRangeError(`${what} of a host group records its tools`);
   }
   const held = Object.hasOwn(state.listings.tools, listingId(group, source, digest));
-  if (tools !== null && listingDigest(tools as unknown as RecordedTool[]) !== digest) {
+  if (tools !== null && listingDigest(tools as unknown as RecordedTool[], refused as unknown as RefusedTool[] | undefined) !== digest) {
     throw new YianRangeError(`${what}'s digest differs from its tools' for group ${reprText(group)}`);
   }
   if (tools !== null && held) {
@@ -5177,9 +5191,11 @@ function checkListedTools(tools: unknown, source: ListingSource): void {
  * Require an agent's `tools_offered` step to hold exactly its keys, and to be its invocation's
  * only one, before its first model call: `groups`, each `{group, place, source, digest}` naming a
  * listing the run holds; `left_out`, each `{group, place, source, reason, error}` with a known
- * reason, a server that didn't start with its error; and `sets`, each set's distinct members, each
- * one offered at that set's place. A group is offered once, and left out once at a place, never
- * where it is offered: a key two sets hold may be offered from one and left out of the other.
+ * reason, with its error for a server that didn't start and a group with too many tools; and `sets`,
+ * each set's distinct members, each one offered at that set's place. A group is offered once, and
+ * left out once at a place, never where it is offered: a key two sets hold may be offered from one
+ * and left out of the other. Only a group with too many tools may be both at one place, with the
+ * tools a grant names; no set then holds it.
  */
 function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonObject>): void {
   requireAgentStep(state, nodeId, TOOLS_OFFERED_STEP);
@@ -5223,7 +5239,7 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
   }
   const left = new Set<string>();
   for (const { group, place, reason, error } of leftOut as unknown as ToolOffer["left_out"]) {
-    if (places.get(group) === place) {
+    if (places.get(group) === place && reason !== "too_many_tools") {
       throw new YianRangeError(`${what} both offers and leaves out group ${reprText(group)} at one place`);
     }
     const key = JSON.stringify([group, place]);
@@ -5232,8 +5248,8 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
     if (!LEFT_OUT_REASONS.includes(reason)) {
       throw new YianRangeError(`${what} leaves out group ${reprText(group)} for an unknown reason ${reprText(reason)}`);
     }
-    if (reason === "didnt_start" && error === null) {
-      throw new YianRangeError(`${what} leaves out group ${reprText(group)} as didnt_start without its error`);
+    if ((reason === "didnt_start" || reason === "too_many_tools") && error === null) {
+      throw new YianRangeError(`${what} leaves out group ${reprText(group)} as ${reason} without its error`);
     }
   }
   const isMembers = (members: unknown) => isList(members) && members.every(isName) && new Set(members).size === members.length;
@@ -5242,10 +5258,11 @@ function validateOfferStep(state: RunState, nodeId: string, step: Readonly<JsonO
   }
   for (const [set, members] of Object.entries(sets)) {
     for (const member of members as string[]) {
+      const named = `${what}'s set ${reprText(set)} names ${reprText(member)}`;
       if (places.get(member) !== set) {
-        const named = `${what}'s set ${reprText(set)} names ${reprText(member)}`;
         throw new YianRangeError(`${named}, which it doesn't offer at place ${reprText(set)}`);
       }
+      if (left.has(JSON.stringify([member, set]))) throw new YianRangeError(`${named}, which it leaves out there`);
     }
   }
 }

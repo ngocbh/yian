@@ -222,6 +222,11 @@ export function ownModelText(error: unknown): string | null {
   }
 }
 
+/** Return `error` with `text` as what an AGENT's model reads in place of its message (`MODEL_TEXT`). */
+export function withModelText<T extends Error>(error: T, text: string): T {
+  return Object.assign(error, { [MODEL_TEXT]: text });
+}
+
 /** Return whether `error` is branded reported, from any copy of yian. */
 export function isReportedToolError(error: unknown): boolean {
   return toolErrorKinds(error).includes("reported");

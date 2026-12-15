@@ -14,11 +14,11 @@ import process from "node:process";
 
 import type { Env } from "../defaults.ts";
 import { reprText, shellQuote } from "../diagnostics.ts";
-import { type LeftOutReason, type ToolOffer, TOOLS_OFFERED_STEP } from "../nodes/contracts.ts";
+import { type LeftOutReason, type ToolOffer, TOOLS_LISTED_STEP, TOOLS_OFFERED_STEP } from "../nodes/contracts.ts";
 import { homeDir, isSystemError, warn as platformWarn } from "../platform.ts";
 import { LiveChannel, type LiveFrame } from "../runtime/live.ts";
 import { decodeRecord, NodeStepRecord } from "../runtime/log.ts";
-import { groupText, type McpServer, type McpServerOptions, mcpServer } from "../tools/mcp.ts";
+import { groupText, type McpServer, type McpServerOptions, mcpServer, type RefusedTool, type ToolListing } from "../tools/mcp.ts";
 import { registeredTools, RESERVED_TOOL_NAMES } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../typesys/json.ts";
@@ -70,10 +70,22 @@ const FIXES: Readonly<Record<Exclude<LeftOutReason, "didnt_start">, string>> = {
   name_clash: "another of the agent's tools has its name or one of their names; rename the server in its MCP config",
   reserved_name: "yian keeps one of their names for itself; rename the server in its MCP config",
   bad_name:
-    "a model can't call one of their names, as <server>_<tool>; give the server a short name of letters, digits, " +
-    "'_' and '-' in its MCP config, or leave the tool out with the entry's \"tools\"",
+    "a model can't call them by the server's name, as <server>_<tool>; give it a short one of letters, digits, " +
+    "'_' and '-' in its MCP config",
   refused_label: "one of their background calls would sign as someone else; rename the server in its MCP config",
+  too_many_tools: "keep those you need with the entry's \"tools\" in its MCP config, or set YIAN_MAX_AGENT_TOOLS",
 };
+
+/** The most tools a line names of those a server lists that no agent is offered. */
+const REFUSED_SHOWN = 5;
+
+/** Return the line that says which of the tools of the server `key` no agent is offered, and why. */
+function refusedLine(key: string, refused: readonly RefusedTool[]): string {
+  const shown = refused.slice(0, REFUSED_SHOWN).map(({ tool, error }) => `${reprText(tool)} (${error})`);
+  const more = refused.length - shown.length;
+  const rest = more > 0 ? `, and ${more} more` : "";
+  return `agents aren't offered ${refused.length} of the tools ${groupText("mcp", key)} lists: ${shown.join(", ")}${rest}`;
+}
 
 /** The most characters a line shows of what a server's failure says, half from its start and half from its end. */
 const FAILURE_CHARS = 400;
@@ -104,23 +116,34 @@ function sameFailure(one: string, other: string): boolean {
 /**
  * Return what gives a run its live channel, one for all its moves, that has `say` tell the user of each MCP
  * server an agent didn't get, and why, as the run records it (`tools_offered`): a failed start in the words
- * of the log. Each way a server fails to start (`sameFailure`), and each other reason, is told once over all
- * the runs given one, a chat's and its flows', a failed start again after an agent got the server.
+ * of the log; and of the tools a server lists that no agent is offered (`tools_listed`). Each way a server
+ * fails to start (`sameFailure`), and each other reason or such list, is told once over all the runs given
+ * one, a chat's and its flows', a failed start again after an agent got the server.
  */
 export function leftOutServers(say: (line: string) => void): () => LiveChannel {
   // The failed starts told of each server, dropped once an agent got it.
   const failures = new Map<string, string[]>();
   const told = new Set<string>();
+  const once = (key: string, line: string) => {
+    if (!told.has(key)) say(failureLine(line));
+    told.add(key);
+  };
   const hear = (frame: LiveFrame) => {
-    if (frame.type !== "record" || !frame.line.includes(TOOLS_OFFERED_STEP)) return;
+    if (frame.type !== "record" || !(frame.line.includes(TOOLS_OFFERED_STEP) || frame.line.includes(TOOLS_LISTED_STEP))) return;
     const { record } = decodeRecord(frame.line);
-    if (!(record instanceof NodeStepRecord) || record.step["kind"] !== TOOLS_OFFERED_STEP) return;
+    if (!(record instanceof NodeStepRecord)) return;
+    if (record.step["kind"] === TOOLS_LISTED_STEP) {
+      const { group, refused = [] } = record.step as unknown as ToolListing;
+      if (refused.length > 0) once(JSON.stringify([group, refused]), refusedLine(group, refused));
+      return;
+    }
+    if (record.step["kind"] !== TOOLS_OFFERED_STEP) return;
     const offer = record.step as unknown as ToolOffer;
     const offered = new Set(offer.groups.map(({ group }) => group));
     for (const group of offered) failures.delete(group);
     for (const { group, source, reason, error } of offer.left_out) {
-      // The agent got it at its other place.
-      if (offered.has(group)) continue;
+      // The agent got it at its other place. One with too many tools may still give those the agent names.
+      if (offered.has(group) && reason !== "too_many_tools") continue;
       const server = groupText(source ?? "mcp", group);
       if (reason === "didnt_start") {
         const earlier = failures.get(group) ?? [];
@@ -129,10 +152,8 @@ export function leftOutServers(say: (line: string) => void): () => LiveChannel {
         say(failureLine(error!.startsWith("MCP server ") ? error! : `${server} didn't start: ${error}`));
         continue;
       }
-      const key = JSON.stringify([group, reason]);
-      if (told.has(key)) continue;
-      told.add(key);
-      say(failureLine(`an agent doesn't get the tools of ${server}: ${FIXES[reason]}`));
+      const why = error === null ? FIXES[reason] : `${error}; ${FIXES[reason]}`;
+      once(JSON.stringify([group, reason]), `an agent doesn't get ${offered.has(group) ? "all" : "the"} tools of ${server}: ${why}`);
     }
   };
   return () => {

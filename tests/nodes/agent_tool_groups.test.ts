@@ -1071,6 +1071,130 @@ describe("set members of FunctionTools", () => {
     expect(named.model.requests).toEqual([]);
   });
 
+  describe("past the most tools a request may hold", () => {
+    /** `count` host tools, named `t0`, `t1`, … */
+    const some = (count: number) => Array.from({ length: count }, (_, index) => noted(`t${index}`));
+    /**
+     * Run `flow`'s agent once with `tools`, on `provider`, with `YIAN_MAX_AGENT_TOOLS` as `most`. With `keys`,
+     * variables of the environment, it binds the connection they give; else the host's own models, with none.
+     */
+    const offeredIn = async (
+      flow: string,
+      tools: Record<string, ToolEntry>,
+      { provider = "openai", most = "", keys }: { provider?: string; most?: string; keys?: Record<string, string> } = {},
+    ) => {
+      const env: Env = (name) => (name === "YIAN_MAX_AGENT_TOOLS" ? most : keys?.[name]);
+      const model = new ScriptedModel([textReply("done")], CONFIG);
+      const log = freshLog();
+      const given = await loadFlow(flow.replace("provider: openai", `provider: ${provider}`));
+      const skills = new Map([["brief", new Skill({ name: "brief", description: "Write a brief.", instructions: "Be short." })]]);
+      const models = { ...serving(model, env), ...(keys === undefined ? {} : { connections: false as const }) };
+      const result = await runFlow(given, {}, { env, log, tools, models, skills });
+      expect(result.failure).toBeNull();
+      await expectRequestsRebuild(log, env);
+      const [offer] = steps<ToolOffer>(log, "tools_offered");
+      return {
+        log,
+        offer: offer!,
+        names: toolNames(model, 0),
+        notes: model.requests[0]!.messages[0]!.text().split("\n\n").filter((text) => text.includes(" tools of ")),
+        left: offer!.left_out.map(({ group, reason, error }) => [group, reason, error]),
+      };
+    };
+
+    test("a group granted whole is left out whole, and a later one that fits is still offered", async () => {
+      const tools = { own: [noted("look")], mcp: toolGroups({ a: some(100), big: some(28), b: some(27) }) };
+      const { names, left, notes: said, offer, log } = await offeredIn(worker("own, mcp"), tools);
+      expect(names).toHaveLength(128);
+      expect(names.filter((name) => /^big/.test(name))).toEqual([]);
+      expect(left).toEqual([["big", "too_many_tools", "its 28 tools, added to the agent's 101, are more than the 128 that openai takes in a request"]]);
+      expect(offer.sets).toEqual({ mcp: ["a", "b"] });
+      expect(said).toEqual(["The tools of tool group 'big' aren't offered: there are too many."]);
+      // Nothing reads a listing no start was offered.
+      expect(steps<ToolListing>(log, "tools_listed").map(({ group }) => group)).toEqual(["a", "b"]);
+    });
+
+    test.each<[string, number, string, number | null]>([
+      ["anthropic", 200, "", null],
+      ["ollama", 2000, "", null],
+      ["openai", 128, "", null],
+      ["openai", 129, "", 128],
+      ["xai", 1000, "", null],
+      ["xai", 1001, "", 1000],
+      ["glm-cn", 129, "", 128],
+      ["openai", 129, "129", null],
+      ["openai", 129, "0", 128],
+      ["anthropic", 11, "10", 10],
+    ])("on %s, an array of %i tools with YIAN_MAX_AGENT_TOOLS=%j: the limit it passes is %p", async (provider, count, most, limit) => {
+      const { names, left } = await offeredIn(worker("mcp"), { mcp: toolGroups({ big: some(count) }) }, { provider, most });
+      expect(names).toHaveLength(limit === null ? count : 0);
+      const whose = most === "" || most === "0" ? `the ${limit} that ${provider} takes in a request` : `YIAN_MAX_AGENT_TOOLS (${most})`;
+      expect(left).toEqual(limit === null ? [] : [["big", "too_many_tools", `its ${count} tools, added to the agent's 0, are more than ${whose}`]]);
+    });
+
+    test.each<[string, Record<string, string>, string, boolean]>([
+      ["openai", { OPENAI_API_KEY: "sk-fake" }, "", true],
+      ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://eu.api.openai.com/v1/" }, "", true],
+      ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://gateway.example.com/v1" }, "", false],
+      ["openai", { OPENAI_API_KEY: "sk-fake", OPENAI_BASE_URL: "https://gateway.example.com/v1" }, "128", true],
+      ["google", { GEMINI_API_KEY: "fake", GOOGLE_GEMINI_BASE_URL: "https://gateway.example.com" }, "", false],
+      ["azure", { AZURE_OPENAI_API_KEY: "fake", AZURE_OPENAI_ENDPOINT: "https://res.openai.azure.com/" }, "", true],
+      ["anthropic", { ANTHROPIC_API_KEY: "fake" }, "", false],
+    ])("%s's number holds only where its connection calls the provider itself: %j, with YIAN_MAX_AGENT_TOOLS=%j", async (provider, keys, most, limited) => {
+      const { names, left } = await offeredIn(worker("mcp"), { mcp: toolGroups({ big: some(129) }) }, { provider, most, keys });
+      expect([names.length, left.map(([, reason]) => reason)]).toEqual(limited ? [0, ["too_many_tools"]] : [129, []]);
+    });
+
+    test("the tools a flow names count first, wherever it names them, and are sent though they alone are too many", async () => {
+      const names = some(6).map(({ name }) => name);
+      const tools = () => ({ own: some(2), mcp: toolGroups({ a: some(3), b: some(9) }) });
+      // `a` comes first, but the six of `b` the flow names leave it no room.
+      const last = await offeredIn(worker(`own, a, {b: [${names.join()}]}`), tools(), { most: "10" });
+      expect(last.left).toEqual([["a", "too_many_tools", "its 3 tools, added to the agent's 8, are more than YIAN_MAX_AGENT_TOOLS (10)"]]);
+      expect(last.names).toEqual(["own_t0", "own_t1", ...names.map((name) => `b_${name}`)]);
+      const alone = await offeredIn(worker(`own, {b: [${names.join()}]}`), tools(), { most: "5" });
+      expect([alone.left, alone.names]).toEqual([[], last.names]);
+    });
+
+    test("a group whose tools are named and that is also granted whole keeps the named ones", async () => {
+      const tools = { mcp: toolGroups({ a: some(4), b: some(9) }) };
+      for (const grants of ["mcp, {b: [t1]}", "{b: [t1]}, mcp, b"]) {
+        const { names, left, notes: said, offer } = await offeredIn(worker(grants), tools, { most: "8" });
+        expect(names.toSorted()).toEqual(["a_t0", "a_t1", "a_t2", "a_t3", "b_t1"]);
+        expect(left).toEqual([["b", "too_many_tools", "its 8 tools, added to the agent's 1, are more than YIAN_MAX_AGENT_TOOLS (8)"]]);
+        expect(offer.sets).toEqual({ mcp: ["a"] });
+        expect(offer.groups.map(({ group }) => group).toSorted()).toEqual(["a", "b"]);
+        expect(said).toEqual(["Not all tools of tool group 'b' are offered: there are too many."]);
+      }
+    });
+
+    test("the tools yian adds count too", async () => {
+      const tools = { mcp: toolGroups({ a: some(6) }) };
+      const skilled = worker("mcp", "    skills: [brief]\n");
+      expect((await offeredIn(skilled, tools, { most: "7" })).names).toHaveLength(7);
+      expect((await offeredIn(skilled, tools, { most: "6" })).left).toEqual([["a", "too_many_tools", "its 6 tools, added to the agent's 1, are more than YIAN_MAX_AGENT_TOOLS (6)"]]);
+      const background = reading("mcp");
+      expect((await offeredIn(background, tools, { most: "9" })).names).toHaveLength(9);
+      expect((await offeredIn(background, tools, { most: "8" })).names).toEqual(["background_list", "background_wait", "background_cancel"]);
+    });
+
+    test("a resume keeps the offer, and counts nothing again", async () => {
+      const env: Env = (name) => (name === "YIAN_MAX_AGENT_TOOLS" ? "5" : undefined);
+      const tools = { mcp: toolGroups({ a: some(4), b: some(6) }) };
+      const log = freshLog();
+      const flow = await loadFlow(worker("mcp, {b: [t2]}"));
+      const offers = () => existsSync(log) && steps(log, "tools_offered").length > 0;
+      await crashWhen(offers, () => runFlow(flow, {}, { env, log, tools, models: serving(new ScriptedModel([textReply("never")], CONFIG), env) }));
+      const model = new ScriptedModel([callReply(["b_t2", {}, "c1"]), textReply("done")], CONFIG);
+      expect((await advance({ env, log, tools, models: serving(model, env) })).failure).toBeNull();
+      expect(toolNames(model, 0)).toEqual(["a_t0", "a_t1", "a_t2", "a_t3", "b_t2"]);
+      expect(model.requests[0]!.messages[0]!.text()).toEndWith("Not all tools of tool group 'b' are offered: there are too many.");
+      expect(resultsOf(log)).toEqual({ c1: "t2 ran" });
+      expect(steps(log, "tools_offered")).toHaveLength(1);
+      await expectRequestsRebuild(log, env);
+    });
+  });
+
   test("a label is checked only for an agent that may use it: one with background tools, of the tools it is granted", async () => {
     const tools = notes(noted("read"), noted("sync", label("the user")));
     // A run whose other agent has background tools; this one only reads an inbox.

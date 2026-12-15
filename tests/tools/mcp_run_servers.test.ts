@@ -148,21 +148,21 @@ test("a server's listing is reused under its version and filter, and a new versi
   expect(servers.listing("gh")).toBeNull();
   const listing = { group: "gh", source: "mcp", version: "v1", allow: null, deny: ["merge"], digest, tools } as const;
   servers.noteListing(listing);
-  expect(servers.listing("gh")).toEqual({ digest, tools: [ECHO] });
-  expect(servers.listed("gh", "mcp", digest)).toEqual([ECHO]);
+  expect(servers.listing("gh")).toEqual({ digest, tools: [ECHO], refused: [] });
+  expect(servers.listed("gh", "mcp", digest)).toEqual({ tools: [ECHO], refused: [] });
   expect(servers.listed("gh", "host", digest)).toBeNull();
   expect(servers.listing("absent")).toBeNull();
   const held = withListing(NO_LISTINGS, listing);
-  expect(new RunServers([["gh", mcpServer(opts("v1", ["merge"]))]], "run-test", held).listing("gh")).toEqual({ digest, tools: [ECHO] });
+  expect(new RunServers([["gh", mcpServer(opts("v1", ["merge"]))]], "run-test", held).listing("gh")).toEqual({ digest, tools: [ECHO], refused: [] });
   for (const other of [opts("v2", ["merge"]), opts(undefined, ["merge"]), opts("v1")]) {
     const next = new RunServers([["gh", mcpServer(other)]], "run-test", held);
     expect(next.listing("gh")).toBeNull();
-    expect(next.listed("gh", "mcp", digest)).toEqual([ECHO]);
+    expect(next.listed("gh", "mcp", digest)).toEqual({ tools: [ECHO], refused: [] });
   }
   // A set's member goes by the same key, wherever its set is.
   const inSet = (other: ReturnType<typeof opts>) => new RunServers([], "run-test", held, [member("mcp", "gh", mcpServer(other))]);
   expect(inSet(opts("v1", ["merge"])).reuseKey("gh")).toEqual({ group: "gh", version: "v1", allow: null, deny: ["merge"] });
-  expect(inSet(opts("v1", ["merge"])).listing("gh")).toEqual({ digest, tools: [ECHO] });
+  expect(inSet(opts("v1", ["merge"])).listing("gh")).toEqual({ digest, tools: [ECHO], refused: [] });
   for (const other of [opts("v2", ["merge"]), opts(undefined, ["merge"]), opts("v1")]) expect(inSet(other).listing("gh")).toBeNull();
   const allowed = member("mcp", "gh", mcpServer({ command: "never-started", tools: { allow: ["echo"] } }));
   expect(new RunServers([], "run-test", held, [allowed]).reuseKey("gh")).toEqual({ group: "gh", version: null, allow: ["echo"], deny: null });
@@ -406,7 +406,7 @@ test(
       expect(servers.claim()).toBeNull();
       for (const { server } of [top, first, second, lone]) expect(server.claimForRun("another-run")).toBe("given");
       expect([servers.keys, servers.place("gh"), servers.place("lone"), servers.place("mcp")]).toEqual([["gh", "lone"], null, "mcp", undefined]);
-      expect((await servers.list("gh")).length).toBeGreaterThan(20);
+      expect((await servers.list("gh")).tools.length).toBeGreaterThan(20);
       expect((await servers.open("lone")).label).toBe("lone");
       expect([top, first, second, lone].map(({ file }) => pids(file).length)).toEqual([1, 0, 0, 1]);
     } finally {
@@ -442,7 +442,7 @@ test(
       expect(other.claim()).toBeNull();
       await other.close();
       expect([server.isOpen, server.openedByRun]).toEqual([true, false]);
-      const specs = await servers.list("gh");
+      const { tools: specs } = await servers.list("gh");
       expect(specs.map(({ name }) => name).slice(0, 2)).toEqual(["echo", "add"]);
       const tools = new ToolSet({ gh: servers.tools("gh", [ECHO, bare("bad_request")]) });
       expect(await tools.invoke("echo", { text: "hi" })).toBe("hi");

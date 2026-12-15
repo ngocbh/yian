@@ -47,6 +47,7 @@ import type { BackgroundLabels, RecordedBackground } from "../tools/background.t
 import type { ListedBackgroundCall } from "../tools/context.ts";
 import { toolModuleCode } from "../tools/errors.ts";
 import type { MemoryGrant, NodeScope, ToolGrant } from "../tools/grants.ts";
+import type { ListedTools } from "../tools/mcp.ts";
 import type { ToolModuleRef } from "../tools/modules.ts";
 import type { ToolSet } from "../tools/registry.ts";
 import type { JsonObject } from "../typesys/json.ts";
@@ -457,11 +458,11 @@ export interface RebuildCaps {
   /** The MCP servers and tool sets the run resolves at each agent start, by name (`per_start`). Absent, none. */
   readonly perStart?: ReadonlySet<string>;
   /**
-   * The tools of the listing `(group, source, digest)` the run recorded of a group agents bind
-   * when they start (`tools_listed`), which an invocation's offer names; else `null`. Absent, the
-   * run recorded none.
+   * The listing `(group, source, digest)` the run recorded of a group agents bind when they start
+   * (`tools_listed`), which an invocation's offer names: its tools, and those no model is offered;
+   * else `null`. Absent, the run recorded none.
    */
-  readonly listing?: (group: string, source: "mcp" | "host", digest: string) => readonly LocalToolSpec[] | null;
+  readonly listing?: (group: string, source: "mcp" | "host", digest: string) => ListedTools | null;
   /**
    * Gives the invocation's structured target (`ModelAccess.structuredTarget`), or builds its model
    * to read it off; the model is never called.

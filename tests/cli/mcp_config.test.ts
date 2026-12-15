@@ -23,6 +23,7 @@ import { MemoryRunLog, NodeStepRecord } from "../../src/runtime/log.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { McpServer, mcpServer, type McpServerSpec } from "../../src/tools/mcp.ts";
 import { type ToolEntry, toolGroups } from "../../src/tools/registry.ts";
+import type { JsonObject } from "../../src/typesys/json.ts";
 import type { Value } from "../../src/typesys/values.ts";
 import { namedOptions } from "../helpers/mcp_helpers.ts";
 import { NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
@@ -617,21 +618,57 @@ describe("what is said of the servers an agent didn't get", () => {
     expect(said).toEqual([]);
   }, SLOW);
 
+  test("a server with too many tools is said once with the counts and what to do, also when the agent has those it names", () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const error = "its 200 tools, added to the agent's 3, are more than the 128 that openai takes in a request";
+    const left = { group: "git", place: "mcp", source: "mcp", reason: "too_many_tools", error };
+    const fix = "keep those you need with the entry's \"tools\" in its MCP config, or set YIAN_MAX_AGENT_TOOLS";
+    offer(live, [left]);
+    offer(live, [{ ...left, error: error.replace("3", "4") }]);
+    expect(said.splice(0)).toEqual([`an agent doesn't get the tools of MCP server 'git': ${error}; ${fix}`]);
+    offer(live, [{ ...left, group: "gh" }], [{ group: "gh", place: "mcp", source: "mcp", digest: "0" }]);
+    expect(said).toEqual([`an agent doesn't get all tools of MCP server 'gh': ${error}; ${fix}`]);
+  });
+
+  test("the tools a server lists that no agent is offered are said once, by name with why, and again when they change", async () => {
+    const said: string[] = [];
+    const live = leftOutServers((line) => void said.push(line))();
+    const listing = (...listed: JsonObject[]) => {
+      const replies = join(tmp, `replies-${JSON.stringify(listed).length}`);
+      writeFileSync(replies, JSON.stringify({ "tools/list": `"result":${JSON.stringify({ tools: listed })}` }));
+      return mcpServer(namedOptions("--replies", replies));
+    };
+    const bad = (name: string): JsonObject => ({ name, inputSchema: { type: "object", anyOf: [{}] } });
+    const ok = { name: "ok", inputSchema: { type: "object" } };
+    for (let turn = 0; turn < 2; turn++) await start(live, { mcp: toolGroups({ kit: listing(ok, bad("update\x1b[2J"), ok, bad("b")) }) });
+    const why = "(its input schema has `anyOf` at the root)";
+    expect(said.splice(0)).toEqual([
+      `agents aren't offered 3 of the tools MCP server 'kit' lists: 'ok' (the server lists it twice), ` +
+        `'update\\x1b[2J' (a model can't call it as 'kit_update\\x1b[2J'), 'b' ${why}`,
+    ]);
+    await start(live, { mcp: toolGroups({ kit: listing(...Array.from({ length: 7 }, (_, index) => bad(`t${index}`))) }) });
+    expect(said).toHaveLength(1);
+    expect(said[0]).toStartWith("agents aren't offered 7 of the tools MCP server 'kit' lists: 't0' (");
+    expect(said[0]).toEndWith(`'t4' ${why}, and 2 more`);
+  }, SLOW);
+
   test("each reason a log may give has a line that names the server", () => {
     const said: string[] = [];
     const live = leftOutServers((line) => void said.push(line))();
     const left = LEFT_OUT_REASONS.map((reason, at) => ({
-      group: `s${at}`, place: "mcp", source: reason === "not_passed" ? null : "mcp", reason, error: reason === "didnt_start" ? "no such server" : null,
+      group: `s${at}`, place: "mcp", source: reason === "not_passed" ? null : "mcp", reason,
+      error: reason === "didnt_start" ? "no such server" : reason === "too_many_tools" ? "its 9 tools are too many" : null,
     }));
     offer(live, left);
     expect(said).toHaveLength(LEFT_OUT_REASONS.length);
     expect(said[0]).toBe("MCP server 's0' didn't start: no such server");
     for (const [at, line] of said.entries()) expect(line).toContain(`MCP server 's${at}'`);
-    for (const line of said.slice(1)) expect(line).toMatch(/; (add|rename|give) /);
+    for (const line of said.slice(1)) expect(line).toMatch(/; (add|rename|give|keep) /);
     // One of them, for another reason.
     said.length = 0;
     offer(live, [{ ...left[2]!, group: "s1", reason: "bad_name" }, { ...left[2]!, group: "s2" }]);
-    expect(said).toEqual([expect.stringContaining("MCP server 's1': a model can't call one of their names")]);
+    expect(said).toEqual([expect.stringContaining("MCP server 's1': a model can't call them by the server's name")]);
   });
 });
 

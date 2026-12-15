@@ -461,9 +461,15 @@ The file uses the `mcpServers` format other MCP clients use:
 - A server may share its name with one of its own tools, as a server keyed `fetch` that lists
   `fetch` does. `tools: [fetch]` then grants the whole server, `{fetch: [fetch]}` just the tool,
   and a TOOL node's `call: fetch` calls the tool, or fails if the server doesn't offer it.
-- A model sees a server's tools as `<server>_<tool>`, so name servers with letters, digits, `_`
-  and `-`. A server with a name a model can't call, or one past 64 characters, is left out of what
-  `mcp` grants, and fails the start of an agent that names it.
+- OpenAI, Azure, Google and GLM take at most 128 tools in a request, and xAI 1,000. With those, a
+  server granted whole whose tools would pass the limit is left out; keep the ones you need with
+  `tools`, or name them: `{github: [search]}`. `YIAN_MAX_AGENT_TOOLS` sets another limit.
+- A model sees a server's tools as `<server>_<tool>`, at most 64 characters long, so give servers
+  short names of letters, digits, `_` and `-`. A server whose own name breaks that is left out of
+  what `mcp` grants, and fails the start of an agent that names it.
+- A tool whose name breaks it, as `repo.list` does, is left out alone, and so is one the server
+  lists twice, one over 256 KB and one whose schema providers refuse (see
+  [Embedding](/embedding/#tools-and-skills)).
 - In `command`, `args`, `cwd`, `url` and the values of `env` and `headers`, `${VAR}` reads an
   environment variable, `${VAR:-default}` gives a fallback, and `$$` is a literal `$`. An unset
   variable with no fallback is an error, so keep tokens in the environment, not the file.

@@ -269,8 +269,9 @@ warning: MCP server 'notes' didn't start: SdkError: Connection closed; server st
 
 It is what the [run log](/reference/#run-log-records) holds of the failure, on one line and with
 control characters shown (`^[` for ESC); a long one is cut in the middle. A server whose tools
-clash with other tools by name gets a line too, with what to rename. A chat prints each line once,
-and again if the server fails after it had worked.
+clash with other tools by name, or are more than the model's provider takes, gets a line too, with
+what to change, and so do the tools that no agent can be offered. A chat prints each line once, and
+again if the server fails after it had worked.
 
 ### Output and progress
 

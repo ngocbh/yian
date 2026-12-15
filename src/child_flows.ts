@@ -963,7 +963,7 @@ interface Wait {
  * message on an inbox; runs background calls; stopped, and why; succeeded, failed or was cancelled, and
  * which background calls its end cancelled), then what it heard from others
  * (`heard`), what it said and what the host noted about its memories; child text is JSON-quoted,
- * so the line stays one line, and the line is cut at `EVENT_BODY_CHARS` with a note.
+ * so the line stays one line, and the line is cut at `EVENT_BODY_CHARS` with a note, as `cutStatusText` cuts.
  */
 export function childEvent(status: ChildStatus, heard: readonly HeardSend[] = []): ChildEvent | null {
   if (status.status === "running") return null;
@@ -1025,17 +1025,20 @@ export function childEvent(status: ChildStatus, heard: readonly HeardSend[] = []
   if (notes.length > 0) clauses.push(["noted", ` ${notes.map(quote).join(", ")}`]);
   if (clauses.length === 0) return null;
   const cut = (line: string) =>
-    line.length > EVENT_BODY_CHARS ? `${line.slice(0, EVENT_BODY_CHARS)}... (cut; its status shows all)` : line;
+    line.length > EVENT_BODY_CHARS ? `${line.slice(0, EVENT_BODY_CHARS).toWellFormed()}... (cut; its status shows all)` : line;
   const text = cut(`run ${status.run} ${clauses.map(([verb, rest]) => verb + rest).join("; ")}`);
   const [[verb, first], ...others] = clauses as [[string, string], ...[string, string][]];
   const body = cut([first.trim(), ...others.map(([word, rest]) => word + rest)].filter(Boolean).join("; "));
   return { run: status.run, seq: status.seq, text, card: { status: status.status, verb, body } };
 }
 
-/** @internal `text` cut to `STATUS_TEXT_CHARS` characters, with a note when it was cut. */
+/**
+ * @internal `text` cut to `STATUS_TEXT_CHARS` characters, with a note when it was cut. Half an emoji
+ * at the cut reads U+FFFD, since a run log can't hold one.
+ */
 export function cutStatusText(text: string): string {
   if (text.length <= STATUS_TEXT_CHARS) return text;
-  return `${text.slice(0, STATUS_TEXT_CHARS)}... (cut at ${STATUS_TEXT_CHARS} characters)`;
+  return `${text.slice(0, STATUS_TEXT_CHARS).toWellFormed()}... (cut at ${STATUS_TEXT_CHARS} characters)`;
 }
 
 /** `value` as a status shows it: a string cut, and a value too long as JSON as its cut JSON text. */

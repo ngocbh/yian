@@ -1,5 +1,6 @@
 /**
- * Pure JSON Schema transforms for structured output.
+ * Pure JSON Schema transforms for structured output, and the check of a schema another program
+ * wrote for a tool (`toolSchemaFault`).
  *
  * Each function reads a schema as `typeToSchema` emits it (or one written by hand) and returns
  * what a route sends: whether the schema has an open part or stays within Anthropic's grammar
@@ -524,4 +525,174 @@ function anthropicSchema(schema: JsonValue, path: string): JsonObject {
     out["description"] = prefix + keywordNote(src);
   }
   return out;
+}
+
+/** What a keyword of JSON Schema draft 2020-12 holds: subschemas, or a value of one form. */
+type KeywordForm =
+  | "schema"
+  | "schemas"
+  | "named schemas"
+  | "named schemas or names"
+  | "type"
+  | "text"
+  | "id"
+  | "anchor"
+  | "flag"
+  | "named flags"
+  | "list"
+  | "names"
+  | "named names"
+  | "number"
+  | "above zero"
+  | "count";
+
+/**
+ * The keywords of draft 2020-12 by what its meta-schema says they hold, those it only keeps from
+ * older drafts included. `const` and `default` hold any value, and no other key is checked.
+ */
+const KEYWORDS: ReadonlyMap<string, KeywordForm> = new Map(
+  Object.entries({
+    schema: ["additionalProperties", "contains", "contentSchema", "else", "if", "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties"],
+    schemas: ["allOf", "anyOf", "oneOf", "prefixItems"],
+    "named schemas": ["$defs", "definitions", "dependentSchemas", "patternProperties", "properties"],
+    "named schemas or names": ["dependencies"],
+    type: ["type"],
+    id: ["$id"],
+    anchor: ["$anchor", "$dynamicAnchor", "$recursiveAnchor"],
+    "named flags": ["$vocabulary"],
+    text: ["$comment", "$dynamicRef", "$recursiveRef", "$ref", "$schema", "contentEncoding", "contentMediaType", "description", "format", "pattern", "title"],
+    flag: ["deprecated", "readOnly", "uniqueItems", "writeOnly"],
+    list: ["enum", "examples"],
+    names: ["required"],
+    "named names": ["dependentRequired"],
+    number: ["exclusiveMaximum", "exclusiveMinimum", "maximum", "minimum"],
+    "above zero": ["multipleOf"],
+    count: ["maxContains", "maxItems", "maxLength", "maxProperties", "minContains", "minItems", "minLength", "minProperties"],
+  } satisfies Record<KeywordForm, readonly string[]>).flatMap(([form, keys]) => keys.map((key) => [key, form as KeywordForm] as const)),
+);
+
+const TYPE_NAMES: ReadonlySet<unknown> = new Set(["array", "boolean", "integer", "null", "number", "object", "string"]);
+
+const isNumber = (value: unknown): value is number | bigint => typeof value === "number" || typeof value === "bigint";
+const isSchema = (value: unknown): value is JsonObject | boolean => isPlainObject(value) || typeof value === "boolean";
+/** Whether `value` is a list whose items `is` takes, no two of them the same. */
+const isSetOf = (value: unknown, is: (item: unknown) => boolean): value is readonly unknown[] =>
+  Array.isArray(value) && value.every(is) && new Set(value).size === value.length;
+const isNames = (value: unknown) => isSetOf(value, (item) => typeof item === "string");
+
+/** Whether `value` has a keyword's form; a subschema inside it is checked when the walk gets there. */
+const HAS_FORM: Readonly<Record<KeywordForm, (value: unknown) => boolean>> = {
+  schema: isSchema,
+  schemas: (value) => Array.isArray(value) && value.length > 0,
+  "named schemas": isPlainObject,
+  "named schemas or names": (value) => isPlainObject(value) && Object.values(value).every((each) => !Array.isArray(each) || isNames(each)),
+  type: (value) => TYPE_NAMES.has(value) || (isSetOf(value, (item) => TYPE_NAMES.has(item)) && value.length > 0),
+  text: (value) => typeof value === "string",
+  id: (value) => typeof value === "string" && /^[^#]*#?$/.test(value),
+  anchor: (value) => typeof value === "string" && /^[A-Za-z_][-A-Za-z0-9._]*$/.test(value),
+  flag: (value) => typeof value === "boolean",
+  "named flags": (value) => isPlainObject(value) && Object.values(value).every((each) => typeof each === "boolean"),
+  list: Array.isArray,
+  names: isNames,
+  "named names": (value) => isPlainObject(value) && Object.values(value).every(isNames),
+  number: isNumber,
+  "above zero": (value) => isNumber(value) && value > 0,
+  count: (value) => isNumber(value) && value >= 0 && (typeof value === "bigint" || Number.isInteger(value)),
+};
+
+/** The keywords a provider refuses at the root of a tool's schema: Anthropic the first three, OpenAI all. */
+const REFUSED_AT_ROOT = ["oneOf", "anyOf", "allOf", "enum", "not"];
+
+/** The names Anthropic takes for a top-level property of a tool's schema. */
+const PROPERTY_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/**
+ * Return why a provider refuses `schema` as a tool's parameters, or `null` when none is known to:
+ * for a schema another program wrote, whose tool would fail every request that offers it. The text
+ * goes on from the tool's name, and may hold what the schema does, cut (`shownPart`).
+ *
+ * The rules are the strictest provider's, as those for a tool's name are, so a tool is offered to
+ * every model or to none:
+ *
+ * - the root has no `oneOf`, `anyOf`, `allOf`, `enum` or `not`;
+ * - each top-level property's name is 1 to 64 letters, digits, `_`, `.` and `-`;
+ * - each keyword holds what draft 2020-12's meta-schema says (`KEYWORDS`), whichever draft the
+ *   schema names, as Anthropic checks it;
+ * - a `$ref` within the schema (`#...`) names a schema in it.
+ *
+ * It is checked by hand, never compiled or run: a validator builds code from a schema, and a
+ * server's `pattern` may take exponential time to match. One walk reads each value once.
+ */
+export function toolSchemaFault(schema: JsonObject): string | null {
+  const atRoot = REFUSED_AT_ROOT.find((key) => Object.hasOwn(schema, key));
+  if (atRoot !== undefined) return `its input schema has \`${atRoot}\` at the root`;
+  const properties = schema["properties"];
+  const named = isPlainObject(properties) ? Object.keys(properties).find((name) => !PROPERTY_NAME.test(name)) : undefined;
+  if (named !== undefined) {
+    return `its input schema has the property ${shownPart(named)}, whose name isn't 1 to 64 of A-Z a-z 0-9 _ . -`;
+  }
+  const anchors = new Set<string>();
+  const refs: { ref: string; base: JsonObject }[] = [];
+  // A subschema with the place it is at, and the nearest schema around it with an id of its own,
+  // which its refs start from.
+  const stack: { node: JsonValue; at: string; base: JsonObject }[] = [{ node: schema, at: "", base: schema }];
+  while (stack.length > 0) {
+    const { node, at, base: outer } = stack.pop()!;
+    if (typeof node === "boolean") continue;
+    if (!isPlainObject(node)) return notASchema(at, node);
+    const id = node["$id"];
+    const base = typeof id === "string" && !id.startsWith("#") ? node : outer;
+    for (const [key, value] of Object.entries(node) as [string, JsonValue][]) {
+      const form = KEYWORDS.get(key);
+      if (form === undefined) continue;
+      const place = at === "" ? key : `${at}.${key}`;
+      const push = (entries: [string, JsonValue][]) => {
+        for (const [name, child] of entries.reverse()) stack.push({ node: child, at: `${place}.${name}`, base });
+      };
+      if (!HAS_FORM[form](value)) return notASchema(place, value);
+      if (form === "schema") stack.push({ node: value, at: place, base });
+      else if (form === "schemas" || form === "named schemas") push(Object.entries(value as JsonObject));
+      else if (form === "named schemas or names") push(Object.entries(value as JsonObject).filter(([, each]) => !Array.isArray(each)));
+      else if (key === "$ref" && (value as string).startsWith("#")) refs.push({ ref: value as string, base });
+      else if (key === "$anchor" || key === "$dynamicAnchor") anchors.add(`#${value as string}`);
+    }
+  }
+  const lost = refs.find(({ ref, base }) => !anchors.has(ref) && !isSchema(pointedTo(ref, base)) && !isSchema(pointedTo(ref, schema)));
+  return lost === undefined ? null : `its input schema's $ref ${shownPart(lost.ref)} points to nothing`;
+}
+
+/** The fault of a schema that holds `value` at `place`, where JSON Schema takes another. */
+function notASchema(place: string, value: JsonValue): string {
+  return `its input schema isn't valid JSON Schema: ${cutPart(place)} is ${shownPart(value)}`;
+}
+
+/** The most characters a fault shows of a place in a schema, or of a value there. */
+const SHOWN_PART_CHARS = 200;
+
+/** Return `text`, cut to `SHOWN_PART_CHARS`. */
+function cutPart(text: string): string {
+  return text.length <= SHOWN_PART_CHARS ? text : `${text.slice(0, SHOWN_PART_CHARS).toWellFormed()}…`;
+}
+
+/** A value of a schema as JSON, cut. */
+function shownPart(value: JsonValue): string {
+  return cutPart(encodeBody(value, "a tool's schema"));
+}
+
+/** What the local ref `ref`, `#` and a JSON pointer, names in `root`; `undefined` for nothing. */
+function pointedTo(ref: string, root: JsonObject): JsonValue | undefined {
+  if (ref === "#") return root;
+  if (!ref.startsWith("#/")) return undefined;
+  let node: JsonValue | undefined = root;
+  for (const part of ref.slice(2).split("/")) {
+    let key: string;
+    try {
+      key = decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~");
+    } catch {
+      return undefined;
+    }
+    if (typeof node !== "object" || node === null || !Object.hasOwn(node, key)) return undefined;
+    node = (node as JsonObject)[key];
+  }
+  return node;
 }

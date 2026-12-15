@@ -1,8 +1,9 @@
-/** Tests for the model profile table in `src/llm/capabilities.ts`. */
+/** Tests for the model profile table in `src/llm/capabilities.ts`, and for how many tools each provider takes. */
 
 import { describe, expect, test } from "bun:test";
 
-import { modelProfile } from "../../src/llm/capabilities.ts";
+import { maxRequestTools, modelProfile } from "../../src/llm/capabilities.ts";
+import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { getKnownModels } from "../../src/llm_clients/model_catalog.ts";
 
 describe("modelProfile", () => {
@@ -239,4 +240,10 @@ describe("modelProfile", () => {
     expect(gpts.length).toBeGreaterThan(0);
     for (const model of gpts) expect(modelProfile("openai_responses", model).imageInput, model).toBe(true);
   });
+});
+
+test("only the providers that publish a number limit a request's tools", () => {
+  const limits = SUPPORTED_LLM_PROVIDERS.flatMap((provider) => (maxRequestTools(provider) === null ? [] : [[provider, maxRequestTools(provider)]]));
+  expect(Object.fromEntries(limits)).toEqual({ openai: 128, azure: 128, google: 128, glm: 128, "glm-cn": 128, xai: 1000 });
+  expect(maxRequestTools("constructor")).toBeNull();
 });

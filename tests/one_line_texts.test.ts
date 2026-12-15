@@ -196,7 +196,17 @@ const TEXTS: [place: string, write: (text: string) => string | Promise<string>][
     return Promise.all([text, `../${text}`, `.${text}`, `${text}/a`].map((path) => failure(() => invokeLoadSkill(skills, { name: "s", path })))).then((all) => all.join("\n"));
   }],
   ["load_skill: a skill not granted", (text) => failure(() => invokeLoadSkill(new Map(), { name: text }))],
-  ["a tool group left out", (text) => offerNotes("", { groups: new Map(), leftOut: [{ group: text, place: null, source: "mcp", reason: "didnt_start", error: null }] } as never)],
+  ["a tool group left out", (text) => {
+    const left = { group: text, place: null, source: "mcp", reason: "didnt_start", error: text };
+    return offerNotes("", [{ kind: "name", name: text }], { sets: new Map(), groups: new Map(), leftOut: [left], refused: new Map(), unlisted: new Set() } as never);
+  }],
+  ["a tool group offered without some of its tools", (text) => {
+    const left = { group: text, place: null, source: "mcp", reason: "too_many_tools", error: text };
+    const bound = { sets: new Map(), groups: new Set([text]), refused: new Map([[text, [{ tool: text, error: text }]]]), unlisted: new Set() };
+    const notes = [[left], []].map((leftOut) => offerNotes("", [{ kind: "name", name: text }], { ...bound, leftOut } as never));
+    expect(notes.every((note) => note.includes("Not all tools of"))).toBe(true);
+    return notes.join("\n");
+  }],
   ["a call of a tool there isn't", (text) => unavailableText(text)],
   ["a call whose arguments aren't JSON", (text) => unparsedText(text)],
   ["a call with an unknown argument", (text) => failure(() => tools.validate("t", { [text]: 1n }))],

@@ -217,6 +217,16 @@ export const ENTRIES = Object.freeze([
     minimum: 1,
     noLimit: -1,
   }),
+  // A provider refuses a whole request with more tools than it takes, so one long MCP server would
+  // fail each of its agent's calls. 0 rather than a number: most providers publish none.
+  entry("MAX_AGENT_TOOLS", {
+    default: 0,
+    description:
+      "Most tools an AGENT offers its model, past which a whole MCP server or array of a tool set is left out; " +
+      "0 is the number published by the provider it calls, if any",
+    group: "setting",
+    minimum: 0,
+  }),
   // As much as a FileMemory read shows; the run log keeps the whole output.
   entry("MAX_FLOW_RESULT_CHARS", {
     default: 20_000,

@@ -1575,8 +1575,32 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
     `error`, a call's `tool_result` `detail`, a TOOL node's failed attempt's `error.message`, and a
     failed node's message and traceback; a flow tool's caller reads the failure's `model_text`.
     Past 16,384 characters, its middle is cut and it says how much.
-  - Half an emoji, which the log can't hold, reads `�` in a tool's description or an error; a
-    server with one in a tool's name doesn't start.
+  - A tool yian can't use is dropped alone, and its server stays: one listed twice, with half an
+    emoji in its name, or with a schema a `FunctionTool` refuses. `server.refused` gives each, with
+    why. Half an emoji in a description or an error reads `�`. (The MCP SDK itself refuses a
+    listing with a schema whose `type` isn't `object`, and that server doesn't start.)
+  - An agent isn't offered a tool that would fail each of its model calls. The rules are the same
+    for every provider:
+    - As `<server>_<tool>`, its name takes only letters, digits, `_` and `-`, at most 64.
+    - Its description and schema together are at most 256 KB.
+    - Its schema is valid JSON Schema draft 2020-12, whatever its `$schema` says, and each `$ref`
+      within it points to something.
+    - The schema's root has no `oneOf`, `anyOf`, `allOf`, `enum` or `not`, and its properties' names
+      are 1 to 64 of `A-Z a-z 0-9 _ . -`.
+
+    A TOOL node can still call the tool. The `tools_listed` step's `refused` says which and why, and
+    a line of the system prompt says how many. An agent that names one (`{github: [x]}`) fails at
+    its start.
+  - An agent offers no more tools than its provider takes in one request: 128 for `openai`,
+    `azure`, `google`, `glm` and `glm-cn`, and 1,000 for `xai`. The others publish no number, and
+    have no limit, nor does a [connection](/models/#connections) to a host that isn't the
+    provider's, such as a gateway, since its limit isn't known. A region's host, such as
+    `eu.api.openai.com`, is the provider's. `YIAN_MAX_AGENT_TOOLS` sets one for them all. A server
+    granted whole that would pass the limit is left out whole, with the `reason` `too_many_tools`,
+    and the next one that fits is still offered. The tools your flow names, as `{github: [search]}`
+    does, count first and are always sent.
+  - The last two hold for servers the run opens and for those in a tool set. A server you opened and
+    passed as its own entry is offered as it is.
   - yian scrubs a server's secrets of 8 or more characters from every error it builds for it,
     stderr included. In any letter case: each value of `env` and `headers` (and the token after a
     scheme word, as in `Bearer …`), and the URL's username, password and query values. As written:
@@ -1621,17 +1645,18 @@ await runFlow(flow, inputs, { tools: { ...registeredTools(), mcp: groups } });
 - A granted set's member is left out, and a server never opens, when its key names another entry of
   the call, or when the agent's `tools:` use that name for something else, such as `search` for
   `toolbox`'s tool. It is also left out when one of its tools would show under a name that another of
-  the agent's tools has, that yian reserves or that a model can't call; when an array holds two tools
-  of one name; or when an agent with [`background_tools`](/agents/#background-calls) couldn't sign a
-  tool's background calls with its label. A line of the system prompt says so, unless the agent is
-  offered another group under that key, and the member's `left_out` entry in the `tools_offered` step
-  has the `reason` `name_clash`, `reserved_name`, `bad_name` or `refused_label`. When the agent names
-  the member itself, such a tool fails the agent's start instead.
+  the agent's tools has or that yian reserves; when a model can't call tools by its key, or can't
+  call one of an array's; when an array holds two tools of one name; or when an agent with
+  [`background_tools`](/agents/#background-calls) couldn't sign a tool's background calls with its
+  label. A line of the system prompt says so, unless the agent is offered another group under that
+  key, and the member's `left_out` entry in the `tools_offered` step has the `reason` `name_clash`,
+  `reserved_name`, `bad_name` or `refused_label`. When the agent names the member itself, such a tool
+  fails the agent's start instead.
 - The names under a longer key belong to that key's group, even when it is a server that doesn't start.
   So beside `google_drive`, a `google` server with a `drive_search` tool is left out too: give it
   another key, or name it in the agent's `tools:`.
-- yian doesn't limit how many tools a server lists, nor check their schemas against what your model
-  provider accepts. Give a server you don't control a `tools` filter.
+- An array counts toward [the most tools an agent may offer](#tools-and-skills) as a server does, but
+  its tools' schemas aren't checked against what providers accept: they are yours.
 - The agents of a flow granted as a tool, of a `call:` child, and of a child run you pass the set to
   may grant it too.
 - Pass a set an agent grants to each `advance` too, or the resume is refused. It may be empty:

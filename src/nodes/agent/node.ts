@@ -30,6 +30,7 @@ import { checkSkillName, type Skill, SkillError } from "../../skills/catalog.ts"
 import { LOAD_SKILL, loadSkillTool, systemPromptWithSkills } from "../../skills/tool.ts";
 import { renderRecall } from "../../memory/render.ts";
 import { grantedMemorySpecs, memoryTools } from "../../memory/tools.ts";
+import { builtinSpecs } from "../../tools/background.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
 import type { ToolSource } from "../../tools/gate.ts";
 import { asToolGrant, grantName, type MemoryGrant, nodeScopeKey, type SourcedNodeScope, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
@@ -108,7 +109,7 @@ import {
 } from "./llm_values.ts";
 import { honorUnstarted, rebuildStepRequests, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
-import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, withBoundGroups } from "./servers.ts";
+import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, toolLimit, withBoundGroups } from "./servers.ts";
 import {
   checkMessage,
   checkModelConversation,
@@ -1177,12 +1178,15 @@ export class AgentNode extends Node {
       own: new Set(this.tools.filter((grant) => !host.has(grant)).map(grantName)),
       interrupt: steerInbox?.interrupt,
       labels: this.backgroundTools ? caps.background?.labels : undefined,
+      limit: toolLimit(config),
+      // As the loop adds them: `load_skill`, and the background built-ins.
+      added: (rendered.skills.length > 0 ? 1 : 0) + (this.backgroundTools ? builtinSpecs(current().backgroundMaxWaitSeconds).length : 0),
     });
     checkStopped(caps);
     const ctx = this.runContext(rendered.modelMessages(), config, caps, {
       tools: offeredGrants(tools, bound),
       toolset: run.withNodeScope(withBoundGroups(own, bound)),
-      systemPrompt: offerNotes(rendered.systemPrompt, bound),
+      systemPrompt: offerNotes(rendered.systemPrompt, tools, bound),
       skills: rendered.skills,
       models,
       steerInbox,
@@ -1400,24 +1404,27 @@ export class AgentNode extends Node {
     // no group, so a grant of one is unknown and its requests can't be rebuilt.
     const { tools: grants, memories } = this.memoryPlan(inputs);
     const offer = recordedOffer(steps);
-    const offered = new Set(offer?.groups.map(({ group }) => group));
+    const listings = new Map(
+      (offer?.groups ?? []).flatMap(({ group, source, digest }) => {
+        const listing = caps.listing?.(group, source, digest) ?? null;
+        return listing === null ? [] : [[group, listing] as const];
+      }),
+    );
     const bound = {
-      groups: offered,
+      groups: new Set(offer?.groups.map(({ group }) => group)),
       sets: new Map(Object.entries(offer?.sets ?? {})),
       leftOut: offer?.left_out ?? [],
+      refused: new Map([...listings].flatMap(([key, { refused }]) => (refused.length === 0 ? [] : [[key, refused] as const]))),
       unlisted: new Set<string>(),
     };
     const system = new ModelMessage({
       role: "system",
-      parts: [new TextPart(offerNotes(rendered.systemPrompt, bound))],
+      parts: [new TextPart(offerNotes(rendered.systemPrompt, grants, bound))],
     });
     const groups = new Map(
       [...memories].map(([input, value]) => [input, grantedMemorySpecs(value, { input, tools: this.grantedMemoryTools(input) })]),
     );
-    const servers = (offer?.groups ?? []).flatMap(({ group, source, digest }) => {
-      const specs = caps.listing?.(group, source, digest) ?? null;
-      return specs === null ? [] : [[group, specs] as const];
-    });
+    const servers = [...listings].map(([key, { tools }]) => [key, tools] as const);
     const flows = flowToolScope(this.flowTools, ({ description, parameters }, name) => ({ name, description, parameters }));
     const modules = caps.moduleSpecs(this.moduleTools);
     const own = {

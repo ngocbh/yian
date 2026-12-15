@@ -855,6 +855,16 @@ describe("callTimeConfig", () => {
     expect(error.origin).toEqual(origin);
   });
 
+  test("a refusal it wraps is the failure's cause, so a host finds it with one check", () => {
+    // With no default, nothing gives the agent a provider.
+    vars.delete("YIAN_DEFAULT_CONNECTION");
+    const error = bindingError(() => config(new ValueTemplate({ model: "${pick.output}" }), {}, "gpt-x"));
+
+    expect(error.failureCode).toBe("contract.input");
+    expect(error.cause).toBeInstanceOf(RangeError);
+    expect((error.cause as Error).message).toBe(error.message);
+  });
+
   test("a credential field from a whole record value is refused", () => {
     const origin = new OriginRef("node/cfg");
     const record = { provider: "azure", model: "dep", base_url: "https://res.openai.azure.com" };

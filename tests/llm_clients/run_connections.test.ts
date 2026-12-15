@@ -16,6 +16,7 @@ import type { CompiledFlow } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallFinished, ModelCallStarted, NodeStarted, NodeSucceeded, type RunEvent, ToolCallStarted } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionFault, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionUnavailable } from "../../src/llm_clients/index.ts";
 import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
@@ -245,6 +246,8 @@ describe("a run held to an allow-list", () => {
     ["one there isn't", "{connection: nowhere}", "nowhere"],
     ["the default", "{}", "home"],
     ["an environment key", "{connection: 'env:OPENAI_API_KEY', model: gpt-x}", "env:OPENAI_API_KEY"],
+    ["the default of the provider an agent sets", "{provider: anthropic, model: claude-x}", "claude"],
+    ["a local server no variable names", "{provider: ollama, model: llama}", "env:OLLAMA_BASE_URL"],
   ])("isn't started when the list leaves out %s", async (_, config, name) => {
     const { rig, models, options } = await held({ OPENAI_API_KEY: "sk-env" });
     const error = (await rejected(runFlow(await agents("{connection: work}", config), {}, options))) as Error;
@@ -253,8 +256,6 @@ describe("a run held to an allow-list", () => {
   });
 
   test.each<[string, string, string]>([
-    ["its provider's default", "{provider: anthropic, model: claude-x}", "claude"],
-    ["a local server no variable names", "{provider: ollama, model: llama}", "env:OLLAMA_BASE_URL"],
     ["one a value gives it", '{connection: !str "${a0.output}"}', "home"],
   ])("stops at an agent that asks for an unlisted one, %s, as if it were missing", async (_, config, name) => {
     const { rig, ids, models, options } = await held({ OPENAI_API_KEY: "sk-env" });
@@ -309,6 +310,124 @@ describe("a run held to an allow-list", () => {
     const key = "sk-home";
     const refused = await rejected(runFlow(await agents("{}"), {}, { ...options, llmConfig: { connection: key } }));
     expect([refused instanceof RangeError, String(refused).includes(key), existsSync(rig.log)]).toEqual([true, false, false]);
+  });
+});
+
+describe("a connection a fresh run can't have", () => {
+  // What the run's start said before it had a type, word for word.
+  const SAID: Record<string, [string, { connection: string | null; provider: string | null }]> = {
+    not_allowed: ["connection 'home' isn't one the host allows here (its `allowConnections`)", { connection: "home", provider: null }],
+    no_such_connection: [
+      "there is no connection 'nowhere' to use; add it with `yian connection add nowhere --provider openai`, or pick one " +
+        "`yian connection list` lists",
+      { connection: "nowhere", provider: "openai" },
+    ],
+    variable_unset: [
+      "API key for provider 'anthropic' is not set. Please set the ANTHROPIC_API_KEY environment variable (e.g. add " +
+        "ANTHROPIC_API_KEY=your_key to your .env file), or run `yian connection add NAME --provider anthropic`.",
+      { connection: "env:ANTHROPIC_API_KEY", provider: "anthropic" },
+    ],
+    no_default: [
+      "the default connection 'gone' is missing, or this yian can't use it; choose another with `yian connection " +
+        "default <name>` or YIAN_DEFAULT_CONNECTION, or add one with `yian connection add NAME --default`",
+      { connection: null, provider: null },
+    ],
+  };
+  // The `llm_config` that asks for each.
+  const ASKS: Record<string, Record<string, string>> = {
+    not_allowed: { connection: "home" },
+    no_such_connection: { connection: "nowhere", provider: "openai" },
+    variable_unset: { connection: "env:ANTHROPIC_API_KEY", model: "m" },
+    no_default: {},
+  };
+  const yaml = (config: Record<string, string>) => JSON.stringify(config);
+  // Each kind of agent a run's start resolves: its flow for the config `asks`, the run's inputs, and its name.
+  const KINDS: Record<string, (asks: Record<string, string>) => [string, Record<string, unknown>, string]> = {
+    "a static agent": (asks) => [`nodes:\n  a: {kind: agent, prompt: hi, llm_config: ${yaml(asks)}}\n`, {}, "a"],
+    "an agent whose llm_config reads the run's inputs": (asks) => [
+      "input: {cfg: !object {}}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: '${input.cfg}'}\n",
+      { cfg: asks },
+      "a",
+    ],
+    "an agent of a child flow": (asks) => [
+      `defs:\n  sub:\n    nodes:\n      x: {kind: agent, prompt: hi, llm_config: ${yaml(asks)}}\n    output: \${x.output}\n` +
+        "nodes:\n  a: {kind: call, call: sub}\n",
+      {},
+      "a/x",
+    ],
+  };
+  const cases = Object.keys(KINDS).flatMap((kind) => Object.keys(SAID).map((reason) => [kind, reason] as const));
+
+  test.each(cases)("%s that asks for one, %s, isn't started, and says so as before", async (kind, reason) => {
+    const rig = new Rig(reason === "no_default" ? { YIAN_DEFAULT_CONNECTION: "gone" } : {});
+    await rig.save("work", "sk-work");
+    await rig.save("home", "sk-home");
+    const models = { ...recording(rig.env, answers("one")), allow: reason === "not_allowed" ? ["work"] : null };
+    const [body, inputs, agent] = KINDS[kind]!(ASKS[reason]!);
+    const flow = await loadFlow(`id: f\nname: f\n${body}output: \${a.output}\n`);
+    const error = (await rejected(runFlow(flow, inputs, { log: rig.log, env: rig.env, models }))) as ConnectionUnavailable;
+    const [said, fields] = SAID[reason]!;
+    expect(error.message).toBe(`Agent '${agent}': ${said}`);
+    expect([error instanceof ConnectionUnavailable, error instanceof RangeError, error.name]).toEqual([true, true, "ConnectionUnavailable"]);
+    expect({ connection: error.connection, provider: error.provider, reason: error.reason as string }).toEqual({ ...fields, reason });
+    expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
+  });
+
+  test.each(Object.keys(KINDS))("%s that sets its provider and model isn't started when the host doesn't allow its provider's default", async (kind) => {
+    const rig = new Rig();
+    await rig.save("work", "sk-work");
+    await rig.save("home", "sk-home", { provider: "anthropic", model: "c" });
+    const models = { ...recording(rig.env, answers("one")), allow: ["home"] };
+    const [body, inputs, agent] = KINDS[kind]!({ provider: "openai", model: "m" });
+    const flow = await loadFlow(`id: f\nname: f\n${body}output: \${a.output}\n`);
+    const error = (await rejected(runFlow(flow, inputs, { log: rig.log, env: rig.env, models }))) as ConnectionUnavailable;
+    expect(error.message).toBe(`Agent '${agent}': connection 'work' isn't one the host allows here (its \`allowConnections\`)`);
+    expect([error instanceof ConnectionUnavailable, error.connection, error.provider, error.reason as string]).toEqual([
+      true,
+      null,
+      "openai",
+      "not_allowed",
+    ]);
+    expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
+  });
+
+  test("an agent that sets its provider and model starts as before when the host allows its provider's default, or has no list", async () => {
+    const seen: unknown[] = [];
+    for (const allow of [null, ["work"]]) {
+      const rig = new Rig();
+      await rig.save("work", "sk-work");
+      const models = { ...recording(rig.env, answers("one")), allow };
+      const result = await runFlow(await agents("{provider: openai, model: m}"), {}, { log: rig.log, env: rig.env, models });
+      const started = rig.records().find(({ kind }) => kind === "run_started")!.payload;
+      const bound = rig.steps("llm_config").map(({ effective_llm_config: { connection, _connection } }) => [connection, _connection.name]);
+      seen.push([result.status, started["effective_llm_by_static_path"], bound, models.requests.map(keyOf)]);
+    }
+    expect(seen[0]).toEqual(["succeeded", { a0: { provider: "openai", model: "m" } }, [["work", "work"]], ["sk-work"]]);
+    expect(seen[1]).toEqual(seen[0]);
+  });
+
+  test.each([[null], [["work"]]])("an agent whose provider has no login, with the list %p, still starts and stops at its start", async (allow) => {
+    const rig = new Rig();
+    await rig.save("work", "sk-work");
+    const models = { ...recording(rig.env, answers("one")), allow };
+    const error = await rejected(runFlow(await agents("{provider: anthropic, model: m}"), {}, { log: rig.log, env: rig.env, models }));
+    expect(error).toBeInstanceOf(ConnectionFault);
+    expect([(error as ConnectionFault).code, existsSync(rig.log), models.requests]).toEqual(["provider.connection_missing", true, []]);
+  });
+
+  test("its connection is a name a run can request, or null; any other is refused and never shown", () => {
+    const made = (connection: string | null) => new ConnectionUnavailable({ connection, provider: null, reason: "no_such_connection" }, "m");
+    expect([made(null).connection, made("work").connection, made("env:OPENAI_API_KEY").connection]).toEqual([null, "work", "env:OPENAI_API_KEY"]);
+    for (const connection of ["sk-proj-DO-NOT-ECHO", "env:HOME", "a\nb"]) {
+      let error: unknown = null;
+      try {
+        made(connection);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeInstanceOf(RangeError);
+      expect((error as Error).message).not.toContain("DO-NOT-ECHO");
+    }
   });
 });
 

@@ -21,12 +21,12 @@ import { hostFills } from "../compose/host_layer.ts";
 import { isPlainId, PLAIN_ID_RULE } from "../compose/template.ts";
 import { current, type Env, withEnv } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
-import { AuthError, ConnectionFault, ConnectionStore } from "../llm_clients/auth/index.ts";
+import { AuthError, ConnectionStore } from "../llm_clients/auth/index.ts";
 import {
-  absentConnection,
   type Connection,
   connectionCredentials,
   connectionRecord,
+  connectionUnavailable,
   connectionView,
   defaultsView,
   resolveRequested,
@@ -434,10 +434,11 @@ export interface AgentConnection {
  * @param options.inputs The run's supplied inputs, before coercion; absent supplies none.
  * @param options.store The run's saved connections; absent, those of the store `env` names.
  * @returns Them, in first-seen order.
+ * @throws {ConnectionUnavailable} If a requested connection is missing, or the host doesn't allow it.
  * @throws {RangeError} If no layer gives an agent a provider and model, a supplied input can't be
  *   coerced, an input or a value the `llm_config` reads is invalid, or a requested connection is refused or
  *   another provider's.
- * @throws {AuthError} If the saved logins can't be read, or a requested connection is missing.
+ * @throws {AuthError} If the saved logins can't be read.
  * @throws {TypeError} As `hostInputs` and `coerceInputs` do.
  */
 export function agentConnections(
@@ -459,8 +460,7 @@ export function agentConnections(
     const requested = resolveRequested(view, config);
     const provider = requested?.provider ?? config["provider"] ?? null;
     if (requested !== null && requested.connection === null) {
-      const message = absentConnection(view, requested.name, { provider, isDefault: (config["connection"] ?? null) === null });
-      throw new ConnectionFault({ code: "provider.connection_missing", connection: requested.name, provider, message });
+      throw connectionUnavailable(view, requested.name, { provider, isDefault: (config["connection"] ?? null) === null });
     }
     // A call-time agent with no provider yet: its model call says what it lacks.
     if (provider === null) continue;

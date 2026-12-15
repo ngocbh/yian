@@ -53,7 +53,13 @@ export {
   SUPPORTED_LLM_PROVIDERS,
   validateEndpoint,
 } from "./config.ts";
-export { callCredentials, type Connections, scrubCallCredentials } from "./connection.ts";
+export {
+  callCredentials,
+  ConnectionUnavailable,
+  type ConnectionUnavailableReason,
+  type Connections,
+  scrubCallCredentials,
+} from "./connection.ts";
 export type { Embed, Embedder, EmbeddingModel } from "../llm/embeddings.ts";
 export {
   chatModelFromConfig,

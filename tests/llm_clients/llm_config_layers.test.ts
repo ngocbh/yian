@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test";
 import { resolveRunLlm } from "../../src/compile/llm_cascade.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { current } from "../../src/defaults.ts";
-import { type ConnectionView, missingModelMessage } from "../../src/llm_clients/connection.ts";
+import { type ConnectionView, ConnectionUnavailable, missingModelMessage } from "../../src/llm_clients/connection.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../../src/llm_clients/layers.ts";
 
 import { savedView } from "../helpers/views.ts";
@@ -39,6 +39,41 @@ test("a config that sets nothing takes the default connection's provider and mod
 test("an authored provider and model request their connection at each start, so none is named", () => {
   const authored = { provider: "openai", model: "gpt-authored" };
   expect(resolve(authored)).toEqual(authored);
+});
+
+test("an authored provider and model are refused when the host's allow-list leaves out their provider's default", () => {
+  const authored = { provider: "openai", model: "gpt-authored" };
+  const reads: string[] = [];
+  const view = (allow: string[] | null) => {
+    const made = savedView({ anthropic: "default-model", openai: "gpt-saved" }, {}, { allow, reads });
+    reads.length = 0;
+    return made;
+  };
+  // With no list, or one that holds it, the config is as authored, and nothing is read past the view's own read.
+  for (const allow of [null, ["openai"]]) {
+    expect(resolve(authored, { view: view(allow) })).toEqual(authored);
+    expect(reads).toEqual([]);
+  }
+  let error: unknown = null;
+  try {
+    resolve(authored, { view: view(["anthropic"]) });
+  } catch (caught) {
+    error = caught;
+  }
+  expect(error).toBeInstanceOf(ConnectionUnavailable);
+  const { connection, provider, reason, message } = error as ConnectionUnavailable;
+  expect({ connection, provider, reason, message }).toEqual({
+    connection: null,
+    provider: "openai",
+    reason: "not_allowed",
+    message: "Agent 'review/chat': connection 'openai' isn't one the host allows here (its `allowConnections`)",
+  });
+  expect(reads).toEqual([]);
+  // A provider with no default has none to refuse: its start says what it lacks.
+  expect(resolve({ provider: "xai", model: "grok" }, { view: view(["anthropic"]) })).toEqual({ provider: "xai", model: "grok" });
+  // With no list, a default that names no connection is left to the start, as it was.
+  const gone = { ...savedView({}), providerDefault: () => "gone", byName: () => null };
+  expect(resolve(authored, { view: gone })).toEqual(authored);
 });
 
 test("a provider without a model takes its default connection's", () => {

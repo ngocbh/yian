@@ -594,6 +594,7 @@ export function callTimeConfig(
  * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
  *   its provider block; or the connection is another provider's than a call-time agent's or its flow's layer,
  *   or the run bound the name to, asks for (`contract.input`, with the field's authored site when known).
+ *   One that wraps a `RangeError` keeps it as its `cause`.
  */
 export function bindStart(
   config: Readonly<AgentConfig>,
@@ -611,7 +612,7 @@ export function bindStart(
         : bindConnection(view, table, config, { path, label });
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
-    throw refused(error.message, null);
+    throw refused(error.message, null, error);
   }
   const connection = bound["_connection"] as Connection | null;
   /** The fault of a connection that `text` says is now another than the config asks for. */
@@ -661,9 +662,9 @@ export function writesProvider(layer: unknown): boolean {
   return isRecord(tree) && Object.hasOwn(tree, "provider") && unwrapped(tree["provider"]) !== null;
 }
 
-/** Return the `contract.input` failure of a resolved config refused at a field. */
-function refused(message: string, origin: OriginRef | null): BindingError {
-  return new BindingError(message, { failureCode: "contract.input", origin });
+/** Return the `contract.input` failure of a resolved config refused at a field, keeping the refusal it wraps as `cause`. */
+function refused(message: string, origin: OriginRef | null, cause?: unknown): BindingError {
+  return new BindingError(message, { failureCode: "contract.input", origin, ...(cause === undefined ? {} : { cause }) });
 }
 
 /**

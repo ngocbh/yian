@@ -4,7 +4,8 @@
  * `anthropicOutputSchema`, checked against recorded results (LangChain's, openai's and
  * anthropic's among them) for the schemas `typeToSchema` emits, and on hand-written schemas; and
  * `withinAnthropicGrammarLimits`, counting a request's strict schemas against Anthropic's limits.
- * Then `toolSchemaFault`, why providers refuse a schema as a tool's parameters.
+ * Then `openAIToolSchema`, on every place that holds a schema, and `toolSchemaFault`, why providers
+ * refuse a schema as a tool's parameters.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -17,6 +18,7 @@ import {
   functionTool,
   hasOpenSchema,
   moveAzureKeywords,
+  openAIToolSchema,
   strictJsonSchema,
   toolSchemaFault,
   withinAnthropicGrammarLimits,
@@ -1506,6 +1508,127 @@ describe("constAsEnum", () => {
 
   test("reads an enum of null as no enum", () => {
     expectSame(constAsEnum({ const: "a", enum: null }), { enum: ["a"] });
+  });
+});
+
+describe("openAIToolSchema", () => {
+  const LIST: JsonObject = { type: "array" };
+  const FILLED: JsonObject = { type: "array", items: {} };
+
+  test("a root object without properties gets an empty map, its other keys kept", () => {
+    expectSame(openAIToolSchema({ type: "object" }), { type: "object", properties: {} });
+    expectSame(openAIToolSchema({ type: "object", additionalProperties: false, title: "T" }), {
+      type: "object",
+      additionalProperties: false,
+      title: "T",
+      properties: {},
+    });
+  });
+
+  // OpenAI takes these: its error names only the root, and yian's own `object` fields have none.
+  test("an object inside the schema is left without properties", () => {
+    const inner: JsonObject = { type: "object" };
+    const schema: JsonObject = {
+      type: "object",
+      properties: { a: inner, b: { type: "array", items: inner }, c: { anyOf: [inner, { type: "null" }] } },
+      $defs: { d: inner },
+    };
+    expectSame(openAIToolSchema(schema), schema);
+  });
+
+  test("a root that isn't an object schema gets no properties", () => {
+    for (const schema of [{}, { title: "T" }, { $ref: "#/$defs/a", $defs: { a: { type: "string" } } }] as JsonObject[]) {
+      expectSame(openAIToolSchema(schema), schema);
+    }
+  });
+
+  test("an array without items gets an empty schema, by a list of types too, and beside prefixItems", () => {
+    expectSame(openAIToolSchema(LIST), FILLED);
+    expectSame(openAIToolSchema({ type: ["null", "array"], minItems: 1n }), { type: ["null", "array"], minItems: 1n, items: {} });
+    expectSame(openAIToolSchema({ type: "array", prefixItems: [LIST] }), { type: "array", prefixItems: [FILLED], items: {} });
+    const closed: JsonObject = { type: "array", prefixItems: [{}], unevaluatedItems: false };
+    expectSame(openAIToolSchema(closed), { ...closed, items: {} });
+  });
+
+  test.each<JsonValue>([{}, { type: "string" }, true, false, [{ type: "number" }], null])(
+    "an array's own items are kept: %j",
+    (items) => {
+      const schema: JsonObject = { type: "array", items };
+      expectSame(openAIToolSchema(schema), schema);
+    },
+  );
+
+  const ONE = [
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+  ];
+  const LISTS = ["allOf", "anyOf", "oneOf", "prefixItems"];
+  const MAPS = ["$defs", "definitions", "dependencies", "dependentSchemas", "patternProperties", "properties"];
+  const places: [string, (schema: JsonObject) => JsonObject][] = [
+    ...ONE.map((key): [string, (schema: JsonObject) => JsonObject] => [key, (schema) => ({ [key]: schema })]),
+    ...LISTS.map((key): [string, (schema: JsonObject) => JsonObject] => [`${key}.1`, (schema) => ({ [key]: [{}, schema] })]),
+    ...MAPS.map((key): [string, (schema: JsonObject) => JsonObject] => [`${key}.items`, (schema) => ({ [key]: { items: schema } })]),
+  ];
+  test.each(places)("an array is filled under %s, at any depth", (_, at) => {
+    expectSame(openAIToolSchema(at(LIST)), at(FILLED));
+    expectSame(openAIToolSchema(at(at({ not: LIST }))), at(at({ not: FILLED })));
+  });
+
+  test("what only looks like a schema is kept", () => {
+    const schema: JsonObject = {
+      type: "object",
+      // Properties named as keywords are: their values are schemas, and `properties` itself isn't one.
+      properties: {
+        type: { type: "string" },
+        array: { enum: ["array", LIST, { items: LIST }] },
+        value: { const: LIST, default: { type: "array", not: LIST }, examples: [LIST] },
+        extension: { "x-note": LIST, required: ["array"] },
+      },
+      dependentRequired: { type: ["array"] },
+      dependencies: { type: ["array"] },
+    };
+    expectSame(openAIToolSchema(schema), schema);
+    expectSame(openAIToolSchema({ type: "object", properties: { type: "array" } }), { type: "object", properties: { type: "array" } });
+    for (const key of ["properties", "anyOf", "items"]) expectSame(openAIToolSchema({ [key]: null }), { [key]: null });
+  });
+
+  test("the schema given is not changed, and a second pass adds nothing", () => {
+    const schema: JsonObject = { type: "object", $defs: { a: { type: "array" } } };
+    const before = encodeBody(schema);
+    const sent = openAIToolSchema(schema);
+    expect(encodeBody(schema)).toBe(before);
+    expectSame(openAIToolSchema(sent), sent);
+    (sent["$defs"] as JsonObject)["b"] = {};
+    expect(encodeBody(schema)).toBe(before);
+  });
+
+  test("a name such as __proto__ stays data", () => {
+    const named = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"array"}}}') as JsonObject;
+    expect(encodeBody(openAIToolSchema(named))).toBe('{"type":"object","properties":{"__proto__":{"type":"array","items":{}}}}');
+  });
+
+  test.each(["properties", "anyOf"])("300,000 schemas under %s are each looked at", (key) => {
+    const schemas: JsonObject[] = Array.from({ length: 300_000 }, () => ({}));
+    schemas[0] = { type: "array" };
+    const filled = openAIToolSchema({ [key]: key === "anyOf" ? schemas : Object.fromEntries(schemas.map((each, at) => [`p${at}`, each])) });
+    expect(Object.values(filled[key]!)[0]).toEqual({ type: "array", items: {} });
+  });
+
+  // What `typeToSchema` writes has both keywords wherever OpenAI asks for them, so no flow's output
+  // or tool changes.
+  test.each(Object.keys(FIXTURES))("a schema yian writes is sent as it is: %s", (name) => {
+    expectSame(openAIToolSchema(FIXTURES[name]!.schema), FIXTURES[name]!.schema);
+    const { parameters } = functionTool(FIXTURES[name]!.schema, null);
+    expectSame(openAIToolSchema(parameters), parameters);
   });
 });
 

@@ -1,6 +1,7 @@
 /**
- * Per-model API quirks, in one table of model profiles keyed by wire protocol and model; and how
- * many tools each provider takes (`maxRequestTools`).
+ * Per-model API quirks, in one table of model profiles keyed by wire protocol and model; how many
+ * tools each provider takes (`maxRequestTools`); and which routes ask for more of a tool's schema
+ * (`asksFullToolSchemas`).
  *
  * Each row names a protocol, a model (an exact id, or a pattern for a family or a prefix) and the
  * profile fields it sets. A model's profile is `DEFAULT_PROFILE` with every row of its protocol
@@ -235,4 +236,15 @@ const MAX_REQUEST_TOOLS: ReadonlyMap<string, number> = new Map([
 /** Return the most tools `provider` says one request may hold, or `null` when it publishes no number. */
 export function maxRequestTools(provider: string): number | null {
   return MAX_REQUEST_TOOLS.get(provider) ?? null;
+}
+
+/** An OpenAI model's name on OpenRouter; with `~`, one that follows the latest (`~openai/gpt-sol-latest`). */
+const OPENROUTER_OPENAI = /^~?openai\//;
+
+/**
+ * Whether the route's API refuses a tool's schema that lacks the keywords `openAIToolSchema` adds:
+ * OpenAI's and Azure's do, and so OpenRouter does for an OpenAI model.
+ */
+export function asksFullToolSchemas(provider: string, model: string): boolean {
+  return provider === "openai" || provider === "azure" || (provider === "openrouter" && OPENROUTER_OPENAI.test(model));
 }

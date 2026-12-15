@@ -915,7 +915,7 @@ describe("tools, tool choice, parallel tool calls", () => {
       type: "function",
       name: "open",
       description: "Open schema.",
-      parameters: { type: "object" },
+      parameters: { type: "object", properties: {} },
       strict: false,
     });
     const strict = new ToolSpec({ name: "s", description: "", parameters: { type: "object" }, strict: true });
@@ -970,8 +970,43 @@ describe("tools, tool choice, parallel tool calls", () => {
     }
   });
 
-  test("tool parameters are copied", () => {
-    const tools = bodyOf([user("Hi.")], { tools: [DOUBLE] })["tools"] as JsonObject[];
+  describe("a schema without `properties` at its root or `items` on an array", () => {
+    const bare: JsonObject = { type: "object", additionalProperties: false };
+    const listed = field({ type: "array" });
+    const tools = [spec("bare", bare), spec("listed", listed), spec("kept", listed, true)];
+
+    // An array of anything can't be strict, so it goes as one that says `items: {}` itself does.
+    test.each([
+      { provider: "openai" },
+      { provider: "azure" },
+      { provider: "openai", subscription: true },
+      { provider: "openrouter", model: "openai/gpt-5.5" },
+      { provider: "openrouter", model: "~openai/gpt-sol-latest" },
+    ])(
+      "goes with them empty on %j",
+      (route) => {
+        const items = field({ type: "array", items: {} });
+        expect(bodyOf([user("Hi.")], { ...route, tools })["tools"]).toEqual([
+          { type: "function", name: "bare", description: "", parameters: { ...bare, properties: {} } },
+          { type: "function", name: "listed", description: "", parameters: items, strict: false },
+          { type: "function", name: "kept", description: "", parameters: items, strict: true },
+        ]);
+        expect(tools.map((each) => each.parameters)).toEqual([bare, listed, listed]);
+        expect(listed).toEqual(field({ type: "array" }));
+      },
+    );
+
+    test.each(["vllm", "openrouter", "xai"])("goes to %s as it is", (provider) => {
+      expect(bodyOf([user("Hi.")], { provider, model: "gpt-5-codex", tools })["tools"]).toEqual([
+        { type: "function", name: "bare", description: "", parameters: bare },
+        { type: "function", name: "listed", description: "", parameters: listed },
+        { type: "function", name: "kept", description: "", parameters: listed, strict: true },
+      ]);
+    });
+  });
+
+  test.each(["openai", "openrouter"])("tool parameters are copied, on %s", (provider) => {
+    const tools = bodyOf([user("Hi.")], { provider, tools: [DOUBLE] })["tools"] as JsonObject[];
     ((tools[0]!["parameters"] as JsonObject)["required"] as JsonValue[]).push("x");
     expect(DOUBLE.parameters["required"]).toEqual(["value"]);
   });

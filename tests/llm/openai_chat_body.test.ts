@@ -121,6 +121,7 @@ const DEFAULTS: ChatOptions = {
   namedToolChoice: true,
   sendParallelToolCalls: true,
   joinUserMessages: false,
+  fillToolSchemas: false,
 };
 
 describe("chatOptions", () => {
@@ -135,8 +136,10 @@ describe("chatOptions", () => {
     ["openrouter", "deepseek/deepseek-r1", {}],
     ["vllm", "deepseek-reasoner", { namedToolChoice: false, joinUserMessages: true }],
     ["vllm", "mistral-small", { joinUserMessages: true }],
-    ["azure", "gpt-4o", {}],
-    ["azure", "my-deploy", { sendParallelToolCalls: false }],
+    ["openai", "gpt-4o", { fillToolSchemas: true }],
+    ["openrouter", "openai/gpt-5.5", { fillToolSchemas: true }],
+    ["azure", "gpt-4o", { fillToolSchemas: true }],
+    ["azure", "my-deploy", { sendParallelToolCalls: false, fillToolSchemas: true }],
   ];
   for (const [provider, model, changes] of rows) {
     test(`${provider} ${model}`, () => {
@@ -623,8 +626,38 @@ describe("tools, tool choice, parallel tool calls", () => {
     ]);
   });
 
-  test("tool parameters are copied", () => {
-    const tools = bodyOf([user("Hi.")], { tools: [DOUBLE] })["tools"] as JsonObject[];
+  describe("a schema without `properties` at its root or `items` on an array", () => {
+    const bare: JsonObject = { type: "object", $defs: { tags: { type: "array" } } };
+    const spec = new ToolSpec({ name: "list", description: "List them.", parameters: bare });
+
+    test.each([
+      ["openai", "gpt-5.5"],
+      ["azure", "my-deploy"],
+      ["openrouter", "openai/gpt-5.5"],
+      ["openrouter", "~openai/gpt-sol-latest"],
+    ])("goes to %s's %s with them empty", (provider, model) => {
+      expect(bodyOf([user("Hi.")], { provider, model, tools: [spec] })["tools"]).toEqual([
+        {
+          type: "function",
+          function: {
+            name: "list",
+            description: "List them.",
+            parameters: { type: "object", $defs: { tags: { type: "array", items: {} } }, properties: {} },
+          },
+        },
+      ]);
+      expect(spec.parameters).toEqual({ type: "object", $defs: { tags: { type: "array" } } });
+    });
+
+    test.each(["xai", "deepseek", "qwen", "glm", "minimax", "openrouter", "vllm"])("goes to %s as it is", (provider) => {
+      expect(bodyOf([user("Hi.")], { provider, tools: [spec] })["tools"]).toEqual([
+        { type: "function", function: { name: "list", description: "List them.", parameters: bare } },
+      ]);
+    });
+  });
+
+  test.each(["xai", "azure"])("tool parameters are copied, on %s", (provider) => {
+    const tools = bodyOf([user("Hi.")], { provider, tools: [DOUBLE] })["tools"] as JsonObject[];
     const fn = tools[0]!["function"] as JsonObject;
     ((fn["parameters"] as JsonObject)["required"] as JsonValue[]).push("x");
     expect(DOUBLE.parameters["required"]).toEqual(["value"]);

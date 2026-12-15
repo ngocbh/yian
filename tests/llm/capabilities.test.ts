@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { maxRequestTools, modelProfile } from "../../src/llm/capabilities.ts";
+import { asksFullToolSchemas, maxRequestTools, modelProfile } from "../../src/llm/capabilities.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { getKnownModels } from "../../src/llm_clients/model_catalog.ts";
 
@@ -246,4 +246,18 @@ test("only the providers that publish a number limit a request's tools", () => {
   const limits = SUPPORTED_LLM_PROVIDERS.flatMap((provider) => (maxRequestTools(provider) === null ? [] : [[provider, maxRequestTools(provider)]]));
   expect(Object.fromEntries(limits)).toEqual({ openai: 128, azure: 128, google: 128, glm: 128, "glm-cn": 128, xai: 1000 });
   expect(maxRequestTools("constructor")).toBeNull();
+});
+
+test("OpenAI and Azure ask for a full tool schema, and OpenRouter for OpenAI's models", () => {
+  expect(SUPPORTED_LLM_PROVIDERS.filter((provider) => asksFullToolSchemas(provider, "openai/gpt-5.5")).sort()).toEqual([
+    "azure",
+    "openai",
+    "openrouter",
+  ]);
+  for (const model of ["openai/gpt-5.5", "openai/gpt-5.5:batch", "~openai/gpt-sol-latest"]) {
+    expect([model, asksFullToolSchemas("openrouter", model)]).toEqual([model, true]);
+  }
+  for (const model of ["anthropic/claude-opus-5.5", "openrouter/auto", "gpt-5.5", "someone/openai/gpt-5.5", "openai-like/gpt-5.5"]) {
+    expect([model, asksFullToolSchemas("openrouter", model)]).toEqual([model, false]);
+  }
 });

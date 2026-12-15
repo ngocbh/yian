@@ -115,6 +115,7 @@ import {
   blockProblem,
   checkModelConfig,
   type Connection,
+  connectionForm,
   type Connections,
   connectionsOption,
   type ConnectionView,
@@ -156,6 +157,7 @@ import {
   type HostToolCall,
   isExactly,
   iterSourceStrings,
+  LLM_CONFIG_STEP,
   type OutputContract,
   type Parameter,
 } from "./nodes/contracts.ts";
@@ -4160,6 +4162,26 @@ export async function foldRunLog(
   return { flow, records: entries.map((entry, seq) => ({ entry, value: values.get(seq) ?? null })) };
 }
 
+/**
+ * The connection an AGENT model call used, as the start of its node before it recorded it: what the run
+ * bound, whatever the saved connections hold now. Never a key or a header's value.
+ */
+export interface AgentCallConnection {
+  /** The connection's own name, such as `work` or `env:OPENAI_API_KEY`. */
+  readonly name: string;
+  readonly id: string;
+  readonly provider: string;
+  /** `api_key`, `subscription`, `ad_token` or `none`. */
+  readonly method: string;
+  /** Where its calls went. */
+  readonly endpoint: string;
+  /** The OpenAI organization and project its calls sent, or `null`. */
+  readonly organization: string | null;
+  readonly project: string | null;
+  /** The names of the extra headers its calls sent. */
+  readonly headerNames: readonly string[];
+}
+
 /** One AGENT model call of a run log, as `agentCalls` lists it. */
 export interface AgentCallEntry {
   /** The node that made the call, as the log names it (a grown node's own id). */
@@ -4176,6 +4198,11 @@ export interface AgentCallEntry {
   readonly attempts: number;
   /** The last attempt's finish reason (`interrupted` for a reply a host interrupt cut), `null` when it failed. */
   readonly finish: string | null;
+  /**
+   * The connection the last attempt used (`AgentCallConnection`); `null` for none, as on a host's own models, or
+   * when the log's record of it isn't a recorded connection, which `agentCall` refuses.
+   */
+  readonly connection: AgentCallConnection | null;
   /**
    * The reply's tool calls, in call order. None for a reply that asked for none; for a structured
    * call, whose reply's output-tool call is how the value came back; and for a call that failed,
@@ -4236,6 +4263,8 @@ export interface AgentCallUsage {
 /** One attempt of an AGENT model call, as its `model_call` step records it. */
 export interface AgentCallAttempt {
   readonly n: number;
+  /** The connection it used, as `AgentCallEntry.connection` gives the last attempt's. */
+  readonly connection: AgentCallConnection | null;
   readonly startedAt: string;
   /** When its first event arrived; `null` when none did. */
   readonly firstTokenAt: string | null;
@@ -4335,6 +4364,8 @@ export interface AgentCallView {
   readonly usage: AgentCallUsage | null;
   /** The last attempt's finish reason, `null` when it failed. */
   readonly finish: string | null;
+  /** The connection the last attempt used, as `agentCalls` gives it. */
+  readonly connection: AgentCallConnection | null;
   /**
    * Whether a host interrupt cut the reply (`finish: "interrupted"`), or the node's honor of one
    * (its `interrupted` step) follows the call, so the node ended before acting on all of the reply.
@@ -4357,8 +4388,8 @@ function agentStepCalls(steps: readonly ValueRecord[]): { calls: StepExchange[];
  * @param log The JSONL run log.
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
- * @returns Each call's node, `n`, purpose, model, start, attempt count and finish, and its reply's
- *   tool calls with how each stands.
+ * @returns Each call's node, `n`, purpose, model, start, attempt count, finish and connection, and its
+ *   reply's tool calls with how each stands.
  * @throws `iterRunRecords`' errors.
  *
  * @example
@@ -4390,6 +4421,7 @@ export function agentCalls(log: string, options: { maxLineBytes?: number | null 
         startedAt: attempts[0]!.step["started_at"] as string,
         attempts: attempts.length,
         finish: (last.step["finish"] as string | undefined) ?? null,
+        connection: callConnection(steps, last.n),
         toolCalls: listedToolCalls(last, results, steps, ats),
       };
       listed.push({ seq: seqs[attempts[0]!.n - 1]!, entry });
@@ -4462,7 +4494,7 @@ function callStartedAt(
  * it first starts, as the run bound it, and rendered with the skills and tool specs the run
  * recorded; the steps before the call give the history, steers and tool results its request
  * carried. The model config is the one the agent's start recorded (its `llm_config` step), without
- * its connection. The reasoning left out, the reply, tool results, attempts and usage are read from
+ * its connection, which `connection` gives. The reasoning left out, the reply, tool results, attempts and usage are read from
  * the steps as recorded.
  *
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
@@ -4568,11 +4600,12 @@ export async function agentCall(
     request: request === null ? null : requestView(request, last.step, publicConfig(config)),
     unrebuilt,
     digestMismatch: request !== null && attempts.some((attempt) => rebuilt(attempt)?.digestOk !== true),
-    attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!)),
+    attempts: attempts.map((attempt) => attemptView(attempt, appended.get(attempt.n)!, callConnection(steps, attempt.n))),
     reply: output == null ? null : fromModelMessage(Message.fromJSON(output)),
     toolResults: output == null ? [] : toolResults(Message.fromJSON(output), last.n, exchange.results, steps, steps.map((_, i) => appended.get(i + 1)!)),
     usage: usageView(last.step["usage"]),
     finish: (last.step["finish"] as string | undefined) ?? null,
+    connection: callConnection(steps, last.n),
     // The honor is the node's last step, so it follows its last call.
     interrupted: last.step["finish"] === "interrupted" || (folded.honored !== null && exchange === calls.at(-1)),
   };
@@ -4986,6 +5019,26 @@ function recordedScope(state: RunState): GrantScope {
   };
 }
 
+/**
+ * The connection that step `n` of a node's `steps` used: the one the last `llm_config` step before it
+ * recorded, checked as a replay checks it (`connectionForm`); `null` for none, or for a record that fails
+ * that check, as an edited log's may.
+ */
+function callConnection(steps: readonly ValueRecord[], n: number): AgentCallConnection | null {
+  const config = steps.slice(0, n - 1).findLast((step) => step["kind"] === LLM_CONFIG_STEP)?.["effective_llm_config"];
+  const bound = isRecord(config) ? config["_connection"] : null;
+  if (bound == null) return null;
+  let record: Connection;
+  try {
+    record = connectionForm(bound);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return null;
+  }
+  const { name, id, provider, method, endpoint, organization, project, header_names: headerNames } = record;
+  return { name, id, provider, method, endpoint, organization, project, headerNames: [...headerNames] };
+}
+
 /** `config` without the `_`-prefixed keys yian records, such as `_connection`. */
 function publicConfig(config: Readonly<Record<string, unknown>>): JsonObject {
   return Object.fromEntries(Object.entries(config).filter(([key]) => !key.startsWith("_"))) as JsonObject;
@@ -5017,10 +5070,11 @@ function requestView(request: Request, step: ValueRecord, params: JsonObject): A
 }
 
 /** One attempt's `model_call` step, its record appended `at`, as an `AgentCallAttempt`. */
-function attemptView({ n, step }: NumberedStep, at: string): AgentCallAttempt {
+function attemptView({ n, step }: NumberedStep, at: string, connection: AgentCallConnection | null): AgentCallAttempt {
   const error = step["error"] as { kind: string; message: string } | undefined;
   return {
     n,
+    connection,
     startedAt: step["started_at"] as string,
     firstTokenAt: (step["first_token_at"] as string | null) ?? null,
     finishedAt: at,

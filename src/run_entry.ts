@@ -67,6 +67,7 @@ export {
   type AdvanceOptions,
   agentCall,
   type AgentCallAttempt,
+  type AgentCallConnection,
   type AgentCallEntry,
   type AgentCallRequest,
   agentCalls,

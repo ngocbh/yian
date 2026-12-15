@@ -191,6 +191,8 @@ describe("a recorded connection", () => {
       saved("azure", "https://r.openai.azure.com/", { name: "env:AZURE_OPENAI_AD_TOKEN", id: `env_${ID}`, method: "ad_token" }),
       // A later yian's provider: a log reads the same everywhere.
       saved("future", "https://api.future.example"),
+      // Endpoints an earlier yian saved, though no client can open them: only their shape is checked.
+      ...["https://10.0.0.300:8000/v1", "https://gpu.123/v1", "https://xn--a.example/v1"].map((endpoint) => saved("openai", endpoint)),
     ]) {
       expect(connectionForm(connection)).toBe(connection as never);
     }
@@ -1371,6 +1373,11 @@ describe("environment connections", () => {
       ["env:GOOGLE_API_KEY", `The environment connection env:GOOGLE_API_KEY can't be used: GOOGLE_GEMINI_BASE_URL ${plain}`],
       ["env:VLLM_API_KEY", `The environment connection env:VLLM_API_KEY can't be used: VLLM_BASE_URL ${plain}. If the server takes no key, unset VLLM_API_KEY and use the connection env:VLLM_BASE_URL`],
     ]);
+    // Nor one no client can parse, as a host out of range.
+    for (const url of ["https://10.0.0.300:8000/v1", "https://gpu.123/v1", "https://xn--a.example/v1"]) {
+      const reason = envConnections(envOf({ OPENAI_API_KEY: "sk", OPENAI_BASE_URL: url })).refused.get("env:OPENAI_API_KEY");
+      expect(reason).toBe("The environment connection env:OPENAI_API_KEY can't be used: OPENAI_BASE_URL must be a URL a client can parse; check its host");
+    }
     // A key's endpoint never carries credentials, a query or a fragment, and the refusal never echoes it.
     const hidden = ["https://user:do-not-echo@gw.example/v1", "https://gw.example/v1?do-not-echo", "https://gw.example/#do-not-echo"];
     for (const url of hidden) {

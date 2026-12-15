@@ -5022,7 +5022,7 @@ function recordedScope(state: RunState): GrantScope {
 /**
  * The connection that step `n` of a node's `steps` used: the one the last `llm_config` step before it
  * recorded, checked as a replay checks it (`connectionForm`); `null` for none, or for a record that fails
- * that check, as only an edited log's can.
+ * that check, as an edited log's may.
  */
 function callConnection(steps: readonly ValueRecord[], n: number): AgentCallConnection | null {
   const config = steps.slice(0, n - 1).findLast((step) => step["kind"] === LLM_CONFIG_STEP)?.["effective_llm_config"];

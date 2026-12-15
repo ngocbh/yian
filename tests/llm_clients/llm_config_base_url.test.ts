@@ -23,6 +23,7 @@ import {
   LLMConfig,
   splitOllamaBaseUrl,
   validateBaseUrl,
+  validateEndpoint,
 } from "../../src/llm_clients/config.ts";
 import { chatModelFromConfig } from "../../src/llm_clients/factory.ts";
 import { ValidationError } from "../../src/llm_clients/provider_blocks.ts";
@@ -166,6 +167,12 @@ test.each([
   expect(message).not.toContain("ASCII URL characters");
   expect(message).not.toContain(url);
   expect(message).not.toContain(KEY);
+});
+
+test.each(["https://10.0.0.300:8000/v1", "https://gpu.123/v1", "https://xn--a.example/v1"])("a url of the right shape that no client can parse, %s, is refused without echoing it", (url) => {
+  for (const check of [validateBaseUrl, validateEndpoint]) {
+    expect(caught(() => check(url)).message).toBe("base_url must be a URL a client can parse; check its host");
+  }
 });
 
 test("a url with whitespace and a query gets the character message", () => {

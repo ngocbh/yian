@@ -1423,6 +1423,12 @@ describe("ConnectionStore", () => {
     expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
   });
 
+  test.each(["https://10.0.0.300:8000/v1", "https://gpu.123/v1", "https://xn--a.example/v1"])("add refuses %s, which no client can parse, and writes nothing", async (endpoint) => {
+    const error = await rejected(new ConnectionStore(file).add("work", { provider: "openai", credentials: new ApiKeyCredentials("k"), model: "m", endpoint }));
+    expect([error.constructor.name, error.message]).toEqual(["AuthError", "Invalid connection: base_url must be a URL a client can parse; check its host"]);
+    expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
+  });
+
   test("add refuses what its provider can't use or a bad endpoint, without echoing it or writing", async () => {
     const store = new ConnectionStore(file);
     const secret = new ApiKeyCredentials("do-not-echo");

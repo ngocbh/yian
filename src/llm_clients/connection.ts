@@ -334,13 +334,12 @@ export function connectionForm(value: unknown): Connection {
 }
 
 /**
- * Whether `endpoint` is a URL with no user, password, query or fragment, where only a secret could be: no
- * saved or environment connection's endpoint has one.
+ * Whether `endpoint` has the shape of a URL with no user, password, query or fragment, where only a secret
+ * could be: no saved or environment connection's endpoint has one. Only the shape: an earlier yian saved
+ * some that no URL parser reads, such as a host out of range.
  */
 function plainEndpoint(endpoint: string): boolean {
-  if (/[?#]/.test(endpoint) || !URL.canParse(endpoint)) return false;
-  const { username, password } = new URL(endpoint);
-  return username === "" && password === "";
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#@]+(?:\/[^?#]*)?$/.test(endpoint);
 }
 
 /**

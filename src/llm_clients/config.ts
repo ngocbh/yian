@@ -181,7 +181,8 @@ export function retiredKeyError(config: unknown): string | null {
  * (`http://` only for exactly `localhost`, `127.0.0.1`, or `[::1]`) of a host, an optional port
  * from 1 to 65535, and a path, at most `maxBaseUrlChars` characters long (default 2048).
  * Credentials, a query, a fragment, whitespace, control characters, and non-ASCII characters are
- * refused rather than normalised; write an internationalised host in its `xn--` form. With
+ * refused rather than normalised; write an internationalised host in its `xn--` form. A URL a client
+ * can't parse, such as one whose host is out of range or a bad `xn--` form, is refused too. With
  * `plainHttp`, `http://` may name any host, for an endpoint no secret is sent to. Throws
  * `RangeError` if `value` is not an allowed URL; messages never echo the value.
  */
@@ -214,6 +215,7 @@ export function validateBaseUrl(value: unknown, options: { plainHttp?: boolean }
   if (groups["scheme"] !== "https" && !options.plainHttp && !LOOPBACK_HOSTS.includes(host)) {
     throw new YianRangeError("base_url must use https; http is allowed only for localhost, 127.0.0.1, and ::1");
   }
+  if (!URL.canParse(value)) throw new YianRangeError("base_url must be a URL a client can parse; check its host");
   return value;
 }
 

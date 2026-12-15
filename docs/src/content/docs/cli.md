@@ -816,7 +816,7 @@ a [key or a header value yian has](/models/#connections), is refused, as run log
   variable says later, so a key goes only where it was checked.
 - An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and
   `[::1]`. Without a key, it works for any host. No endpoint can have a user name, a query or a
-  fragment. For an Ollama server behind a password, don't save a connection: set `OLLAMA_BASE_URL`,
+  fragment, or a host no URL can hold, such as `10.0.0.300`. For an Ollama server behind a password, don't save a connection: set `OLLAMA_BASE_URL`,
   and give runs `--provider ollama` and `--model`.
 - Adding a name again replaces its connection, if the provider is the same. It keeps its id, so
   unfinished runs on it can go on, unless its endpoint, organization, project, header names or

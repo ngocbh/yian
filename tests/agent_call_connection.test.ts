@@ -135,6 +135,16 @@ test.each([
   expect(refused.message).not.toContain("sk-planted-0e4b");
 });
 
+// An earlier yian saved such endpoints, which no client can open, and recorded them as a run's.
+test.each(["https://10.0.0.300:8000/v1", "https://gpu.123/v1", "https://xn--a.example/v1"])("a log an earlier yian recorded with the endpoint %s still replays and shows it", async (endpoint) => {
+  const rig = newRig();
+  const id = await saveFull(rig, "work", "https://a.example/v1");
+  await runFlow(await flowOn("{connection: work}"), {}, { log: rig.log, env: rig.env, models: recording(rig.env, answers("done")) });
+  writeFileSync(rig.log, rig.text().replaceAll('"endpoint":"https://a.example/v1"', `"endpoint":${JSON.stringify(endpoint)}`));
+  const shown = [fullView("work", id, endpoint)];
+  expect(await connections(rig)).toEqual([shown, shown]);
+});
+
 test("each attempt of a call says its own connection: one that failed, then one after a resume rebound its name", async () => {
   const rig = newRig({ YIAN_MODEL_RETRIES: "1" });
   const first = await saveFull(rig, "work", "https://a.example/v1");

@@ -352,6 +352,23 @@ describe("tool filter", () => {
     expect(refused).toEqual([]);
   });
 
+  test("an x-mcp-header is checked only for an HTTP server of the newer protocol, whose calls send it", async () => {
+    const schemas = { bad: { type: "object", properties: { a: { type: "object", "x-mcp-header": "A" } } } };
+    const listed = async (era: "legacy" | "modern", httpHeaders: boolean) => {
+      const { tools, refused } = await listAll({ ...lister(["echo", "bad"], schemas), getProtocolEra: () => era }, {
+        label: "listing",
+        concurrencySafe: false,
+        toolFilter: build({ command: "x", tools: {} }).toolFilter,
+        call: () => Promise.reject(new Error("no calls here")),
+        httpHeaders,
+      });
+      return [tools.map((tool) => tool.name), refused.map(({ tool }) => tool)];
+    };
+    expect(await listed("modern", true)).toEqual([["echo"], ["bad"]]);
+    expect(await listed("modern", false)).toEqual([["echo", "bad"], []]);
+    expect(await listed("legacy", true)).toEqual([["echo", "bad"], []]);
+  });
+
   test("concurrencySafe is checked against the full listing, so it may name a tool the filter drops", async () => {
     expect(await kept(["echo", "add"], { deny: ["echo"] }, { concurrencySafe: ["echo"] })).toEqual(["add"]);
     let error: unknown;

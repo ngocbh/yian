@@ -2795,10 +2795,11 @@ describe("a chat whose connection is lost", () => {
       await save("spare");
       await enter("again", HINT);
       const from = stderr().length;
+      // Esc alone ends the turn: no Enter.
       stdin.write(ESCAPE);
-      await until(() => stderr().includes("(stopping the reply)\n", from));
-      await enter("", "(interrupted)\n");
+      await until(() => stderr().includes("(interrupted)\n", from));
       await rest();
+      expect(stderr().slice(from)).toContain("(stopping the reply)\n");
       expect(model.requests).toHaveLength(1);
       // It can go on, so the model it uses is offered too.
       await enter("/model", "  3. ");
@@ -2840,7 +2841,7 @@ describe("a chat whose connection is lost", () => {
     );
 
   test(
-    "Esc ends a first turn whose login went after its model call: the chat isn't named on it, and /model's pick answers next",
+    "Esc alone ends a first turn whose login went after its model call: the chat isn't named on it, and /model's pick answers next",
     async () => {
       const lost = lostAfterCall();
       const { chatting, model, enter, rest, logs, stdin, stderr } = await chatOnWork({ first: null, answer: lost.answer });
@@ -2851,10 +2852,9 @@ describe("a chat whose connection is lost", () => {
       const [log] = logs();
       const configs = stepsOf(log!, "llm_config").length;
       const from = stderr().length;
+      // Esc alone goes on: the reply's start ends on the interrupt, binding nothing, and nothing names the chat.
       stdin.write(ESCAPE);
-      await until(() => stderr().includes("(stopping the reply)\n", from));
-      // Enter goes on: the reply's start ends on the interrupt, binding nothing, and nothing names the chat.
-      await enter("", "(interrupted)\n");
+      await until(() => stderr().includes("(interrupted)\n", from));
       await until(() => inspectRun(log!).status === "waiting" || stderr().split(GONE).length > 2);
       expect([inspectRun(log!).status, stderr().split(GONE).length]).toEqual(["waiting", 2]);
       expect(stepsOf(log!, "llm_config")).toHaveLength(configs);
@@ -2894,8 +2894,7 @@ describe("a chat whose connection is lost", () => {
       expect(summaries()).toBe(0);
       const from = stderr().length;
       stdin.write(ESCAPE);
-      await until(() => stderr().includes("(stopping the reply)\n", from));
-      await enter("", "(interrupted)\n");
+      await until(() => stderr().includes("(interrupted)\n", from));
       await until(() => inspectRun(log!).status === "waiting" || stderr().split(GONE).length > 2);
       expect([inspectRun(log!).status, stderr().split(GONE).length, summaries()]).toEqual(["waiting", 2, 0]);
       await enter("/model", "  2. ");
@@ -2913,31 +2912,34 @@ describe("a chat whose connection is lost", () => {
   );
 
   test(
-    "Esc in a chat stuck after a model call, then a /model pick there: the cut turn ends, and the next line is the pick's",
+    "Esc in a chat stuck after a model call ends the turn with no other key and nothing more on the lost name; a /model pick answers next",
     async () => {
       const lost = lostAfterCall();
-      const { chatting, enter, rest, logs, stdin, stderr } = await chatOnWork({ answer: lost.answer });
+      const { chatting, model, enter, rest, logs, stdin, stderr } = await chatOnWork({ answer: lost.answer });
       await save("spare");
       await enter("go", HINT);
       await lost.removed();
       const [log] = logs();
-      const configs = stepsOf(log!, "llm_config").length;
+      const [configs, calls] = [stepsOf(log!, "llm_config").length, model.requests.length];
       const from = stderr().length;
       stdin.write(ESCAPE);
-      await until(() => stderr().includes("(stopping the reply)\n", from));
-      // Still stuck, so the pick stands in for the lost login, which the turn's end no longer needs.
-      await enter("/model", "  4. ");
-      await enter("1", "(interrupted)\n");
+      await until(() => stderr().includes("(interrupted)\n", from));
+      await until(() => inspectRun(log!).status === "waiting");
       await rest();
-      expect(stderr()).toContain("(model: spare/grok-4.3, from the next reply)\n");
-      expect(stepsOf(log!, "llm_config")).toHaveLength(configs);
+      // No call went out, and nothing was bound or tried on the lost name.
+      expect([model.requests.length, stepsOf(log!, "llm_config").length, stderr().split(GONE).length]).toEqual([calls, configs, 2]);
+      // The chat goes on: its picker is the plain one, and the pick is a model choice, not a rebind.
+      await enter("/model", "  2. ");
+      expect(stderr().slice(from)).toContain("Model for the next replies:\n  1. work/grok-4.3 (current)\n  2. spare/grok-4.3 · xai\n");
+      await enter("2", "(model: spare/grok-4.3, from the next reply)\n");
       await enter("more", "re: more", true);
       await rest();
       stdin.write(`/exit${ENTER}`);
       const { code, access } = await chatting;
       // The first turn's and the cut one's, then the pick's: the cut turn's end built none.
       expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "work/grok-4.3", "spare/grok-4.3"]]);
-      expect(rebounds(log!)).toEqual([{ work: "spare" }]);
+      // Esc's move resumed the stopped run with nothing rebound.
+      expect(rebounds(log!)).toEqual([{}]);
     },
     TIMEOUT,
   );

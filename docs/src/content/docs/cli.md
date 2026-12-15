@@ -424,9 +424,8 @@ included, or your saved logins can't be read, even as its run starts, a chat at 
   working and leaves those that wait with no chat to answer them, so the chat names them and asks first. With the
   saved logins unreadable, `/model` and `/provider` only say so.
 - A line you type isn't sent. It is in the box again once the chat goes on.
-- Esc stops the reply, as elsewhere. At your next Enter, or a pick that finishes the turn, the turn ends there
-  without the lost login, even after the reply called its model and tools, and the chat isn't named on it. Your
-  next line needs a connection again: pick one with `/model` first.
+- Esc stops the reply and ends the turn there, without the lost login, even after the reply called its model and
+  tools, and the chat isn't named on it. Your next line needs a connection again: pick one with `/model` first.
 
 Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
 you add again under that name later moves the name to it, from your next line; if that login is another provider's

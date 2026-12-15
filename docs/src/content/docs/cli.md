@@ -60,7 +60,7 @@ yian run --resume ~/.yian/runs/4f1c/log.jsonl
 | `-q`, `--quiet` | | Print no banner, no per-node progress, and no line for an [MCP server that doesn't start](#skills-and-mcp-servers) |
 | `-v`, `--verbose` | | Also print each node's output as it finishes |
 | `-w`, `--num-workers` | int | How many nodes may run at once. Default 8 for a fresh run; `0` runs nodes one at a time |
-| `--connection` | name | [Connection](/models/#connections) for agents that set no connection or provider: a saved one's name, or `env:` and a key variable's, such as `env:OPENAI_API_KEY` |
+| `--connection` | name | [Connection](/models/#connections) for agents that set no connection and no other provider: a saved one's name, or an `env:` one, such as `env:OPENAI_API_KEY` |
 | `--provider` | name | Provider for agents that set none |
 | `--model` | name | Model for agents that set none |
 | `--mcp-config` | file | Read MCP servers from this file too. Repeat it for more |
@@ -157,10 +157,10 @@ that matches the run's flow id.
 - An unfinished run retries the nodes that started but never finished. A model call or tool call
   that was cut off may run twice.
 - Before it appends anything, the resume checks the [connection](/models/#connections) of each agent it would
-  start or wake now. An unset or changed key, an endpoint variable the key can't go to, or a login that was
-  removed or now has another account or endpoint [stops it](#when-a-connection-is-lost) and leaves the log as
-  it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started with.
-- An unset key that an agent further on needs stops the resume too; one that only finished agents used doesn't.
+  start or wake now. A changed key, an unset key the agent has used, an endpoint variable the key can't go to,
+  or a login that was removed or now has another account or endpoint [stops it](#when-a-connection-is-lost)
+  and leaves the log as it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started with.
+- An unset key that an agent needs, now or further on, stops the resume too; one that only finished agents used doesn't.
   In a terminal the resume asks for an unset key.
 - The login a [VectorDB memory](/memory/#vectordbmemory) embeds with isn't checked first: a search without it
   [stops the run](#when-a-connection-is-lost) again.
@@ -358,7 +358,7 @@ yian chat hello.yaml
 |---|---|---|
 | `FLOW` | path | A flow `.yaml` you want help with |
 | `--log` | path | Where to write the chat's run log. The path must not exist, and its folder must |
-| `--connection` | name | [Connection](/models/#connections) for the assistant and its flows, when they set no connection or provider |
+| `--connection` | name | [Connection](/models/#connections) for the assistant and its flows, when they set no connection and no other provider |
 | `--provider` | name | Provider for the assistant and its flows, when they set none |
 | `--model` | name | Model for the assistant and its flows, when they set none |
 | `--resume` | | Picks an earlier chat in this folder and goes on from it |
@@ -385,7 +385,7 @@ theirs. Off a terminal, or with `NO_COLOR`, it prints plain lines and numbered l
 | Ctrl-C | Stops the reply, and the flows' reports wait for your next line; the lines you queued start the next turn. A second Ctrl-C within 2 seconds, or one at the prompt, ends the chat |
 | `/` | Lists the commands |
 | `/model` | Picks the model of the next replies, and of the flows the assistant starts after it, from those of your saved [connections](/models/#connections), each shown as `connection/model` |
-| `/provider` | Picks a provider, then one of its connections, saved or from the environment (`env:...`), then a model. Or adds a connection, as `yian connection add NAME --provider P` does. A provider's first is named after it when the saved logins can be read, and a new one never replaces a saved one. Its key is always typed: one in the provider's variable serves as its `env:...` connection and is never saved |
+| `/provider` | Picks a provider, then one of its connections, saved or from the environment (`env:...`), then a model. Or adds a connection, as `yian connection add NAME --provider P` does, on a terminal. A provider's first is named after it when the saved logins can be read; any other asks for a name, and never replaces a saved one. Its key is always typed: one in the provider's variable serves as its `env:...` connection and is never saved |
 | `/resume` | Ends this chat, as `/exit` does, and goes on from an earlier chat in this folder in a new one; its waiting flows stay as they are |
 | `/exit`, `/quit` or Ctrl-D | Leaves the chat. The lines you queued are taken back and printed as `(not sent: ...)` |
 | Ctrl-L | Rerenders the screen |
@@ -412,7 +412,7 @@ compaction keeps who said and did what.
 ### When the chat's connection is lost
 
 When the assistant's [connection](/models/#connections) is gone or is another one now, another provider's
-included, or your saved logins can't be read, even as the chat starts, a chat at a terminal says so and stays open:
+included, or your saved logins can't be read, even as its run starts, a chat at a terminal says so and stays open:
 
 - Enter tries again, for when you have put it right.
 - `/model` offers the models of every connection, the environment's too, and `/provider` can add one. A model marked
@@ -421,7 +421,8 @@ included, or your saved logins can't be read, even as the chat starts, a chat at
   model of such a connection finishes the turn too, with the turn's model, then answers your next lines. With any
   other, the chat goes on in a new run, as `/resume` does, with what your flows reported, and your lines that had
   no reply are in the box again for you to send; an image in one isn't kept. A new run ends the flows still
-  working and leaves those that wait with no chat to answer them, so the chat names them and asks first.
+  working and leaves those that wait with no chat to answer them, so the chat names them and asks first. With the
+  saved logins unreadable, `/model` and `/provider` only say so.
 - A line you type isn't sent. It is in the box again once the chat goes on.
 
 Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
@@ -431,7 +432,8 @@ it. If the login is removed or changes so before your next line, the chat stops 
 leaves the name where it was, saying why.
 
 `/exit` leaves the chat. `yian chat --resume` goes on from it later, on the connections you have by then, unless it
-stopped as it started. Off a terminal, the chat ends at once.
+stopped as it started. Off a terminal, the chat ends at once. Logins `yian chat` can't read before its run starts
+end it with `chat failed`.
 
 ### What the assistant can do
 

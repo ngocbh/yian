@@ -305,7 +305,8 @@ with some, and one held to a list of them (`limited_connections`) only when told
 
 A resume takes the run's inputs, run id, model settings and worker count from the log. With
 `--resume`, a flow file, `--input`, `--inputs`, `--connection`, `--provider`, `--model`, `--embedding` and
-`--log` are refused. `--num-workers` is allowed and changes the worker count from then on.
+`--log` are refused. `--num-workers` and `--rebind` are allowed: they change the worker count, or a lost
+connection, from then on.
 
 You give these again, since the log doesn't hold them:
 

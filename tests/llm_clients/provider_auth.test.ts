@@ -658,7 +658,7 @@ describe("SavedConnection", () => {
     make({ provider: "azure", endpoint: "https://res.openai.azure.com/", model: "dep", ...fields });
 
   test("an Azure connection holds the API version it is saved with, or none", () => {
-    for (const version of ["2025-03-01-preview", "2024-10-21", "preview", "latest", "v1", "a_b.c", "v".repeat(64)]) {
+    for (const version of ["2025-03-01-preview", "2024-10-21", "preview", "latest", "v1", "a_b.c", "v".repeat(64), "v0123456789abcde"]) {
       expect(azure({ apiVersion: version }).apiVersion).toBe(version);
     }
     expect([azure().apiVersion, azure({ apiVersion: null }).apiVersion]).toEqual([null, null]);
@@ -679,6 +679,8 @@ describe("SavedConnection", () => {
     ["that isn't text", 2025, FORM],
     ["shaped like a key", "sk-proj-abc", KEY_SHAPED],
     ["of 32 hex digits", "0123456789abcdef0123456789abcdef", KEY_SHAPED],
+    ["holding 32 hex digits", "v0123456789abcdef0123456789abcdef", KEY_SHAPED],
+    ["holding 16 hex digits in a row", "2025-0123456789ABCDEF", KEY_SHAPED],
   ];
   for (const [label, apiVersion, message] of versions) {
     test(`refuses an API version ${label}, without echoing it`, () => {
@@ -865,6 +867,29 @@ describe("ConnectionStore", () => {
     expect(store.get("az")).toBeNull();
   });
 
+  test("a key or a header value saved after an API version that holds it is refused, as for names and endpoints", async () => {
+    const store = new ConnectionStore(file);
+    // Hex digits a version holds are refused as it is saved.
+    const hex = await rejected(store.add("az", azureKey("v0123456789abcdef0123456789abcdef")));
+    expect(hex.message).toBe("Invalid connection: the API version can't look like an API key");
+    await store.add("az", azureKey("v-private-later-key"));
+    const before = fs.readFileSync(file);
+    const refused =
+      "Another connection's API version is or holds this API key or a header value of it, as list shows it; change that one first";
+    for (const credentials of [
+      new ApiKeyCredentials("private-later-key"),
+      new ApiKeyCredentials("azure-key-2", { "X-Team": "private-later-key" }),
+    ]) {
+      const fields = { provider: "azure", credentials, model: "dep", endpoint: "https://s.openai.azure.com/" };
+      const error = await rejected(store.add("az2", fields));
+      expect([error.constructor, error.message]).toEqual([AuthError, refused]);
+    }
+    expect(fs.readFileSync(file)).toEqual(before);
+    // A key the version doesn't hold is saved.
+    await store.add("az2", { provider: "azure", credentials: new ApiKeyCredentials("private-other-key"), model: "dep", endpoint: "https://s.openai.azure.com/" });
+    expect(store.get("az2")?.apiVersion).toBeNull();
+  });
+
   const WORK = {
     credentials: { api_key: "do-not-echo" },
     endpoint: "https://api.openai.com/v1",
@@ -953,6 +978,7 @@ describe("ConnectionStore", () => {
     ["a null API version", azureEntry(null)],
     ["an API version with a query's characters", azureEntry("2025&do-not-echo")],
     ["an API version shaped like a key", azureEntry("sk-do-not-echo")],
+    ["an API version holding 16 hex digits in a row", azureEntry("v-0123456789abcdef")],
   ];
   for (const [label, contents] of malformed) {
     test(`a malformed store is refused without echoing it: ${label}`, () => {

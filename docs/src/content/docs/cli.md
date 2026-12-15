@@ -385,7 +385,7 @@ theirs. Off a terminal, or with `NO_COLOR`, it prints plain lines and numbered l
 | Ctrl-C | Stops the reply, and the flows' reports wait for your next line; the lines you queued start the next turn. A second Ctrl-C within 2 seconds, or one at the prompt, ends the chat |
 | `/` | Lists the commands |
 | `/model` | Picks the model of the next replies, and of the flows the assistant starts after it, from those of your saved [connections](/models/#connections), each shown as `connection/model` |
-| `/provider` | Picks a provider, then one of its connections, saved or from the environment (`env:...`), then a model. Or adds a connection, as `yian connection add NAME --provider P` does, on a terminal. A provider's first is named after it when the saved logins can be read; any other asks for a name, and never replaces a saved one. Its key is always typed: one in the provider's variable serves as its `env:...` connection and is never saved |
+| `/provider` | Picks a provider, then one of its connections, saved or from the environment (`env:...`), then a model. Or adds a connection, as `yian connection add NAME --provider P` does, on a terminal. A provider's first is named after it when the saved logins can be read; any other asks for a name, and never replaces a saved one. Its key is always typed: one in the provider's variable serves as its `env:...` connection and is never saved. An `OPENAI_API_VERSION` it can't save is ignored, saying why, and the version is asked for |
 | `/resume` | Ends this chat, as `/exit` does, and goes on from an earlier chat in this folder in a new one; its waiting flows stay as they are |
 | `/exit`, `/quit` or Ctrl-D | Leaves the chat. The lines you queued are taken back and printed as `(not sent: ...)` |
 | Ctrl-L | Rerenders the screen |
@@ -822,8 +822,10 @@ a [key or a header value yian has](/models/#connections), is refused, as run log
   unfinished runs on it can go on, unless its endpoint, organization, project, header names or
   subscription account changed. If you put in another account's key, remove the connection first.
 - An Azure connection saves its API version, also one from `OPENAI_API_VERSION`: 1 to 64 letters,
-  digits, dots, hyphens and underscores. Another one keeps the id, and unfinished runs send it from
-  their next call. A yian older than this can't read a file that holds one.
+  digits, dots, hyphens and underscores, not shaped like a key, with no 16 hex digits in a row. Another
+  one keeps the id, and unfinished runs send it from their next call. A key or a header value that another
+  connection's API version holds is refused, as `list` shows it. A yian older than this can't read a file
+  that holds one.
 
 ### Check a connection
 

@@ -139,16 +139,19 @@ export function validateOrganization(value: unknown, field: string): string {
 // An Azure OpenAI API version: a date with an optional suffix, `preview` or `latest`. It goes into a URL's query.
 const API_VERSION = /^[A-Za-z0-9._-]{1,64}$/;
 
+// A run of hex digits a key may be, as names refuse: a dated version has none this long.
+const HEX_RUN = /[0-9A-Fa-f]{16}/;
+
 /**
  * Return `value` if it can be an Azure connection's API version: 1 to 64 letters, digits, dots, hyphens and
- * underscores, and not shaped like an API key (`looksLikeKey`), as `list` shows it. Throws `RangeError` naming
- * `field`, never echoing the value.
+ * underscores, not shaped like an API key (`looksLikeKey`) and holding no 16 hex digits in a row, as `list`
+ * shows it. Throws `RangeError` naming `field`, never echoing the value.
  */
 export function validateApiVersion(value: unknown, field: string): string {
   if (typeof value !== "string" || !API_VERSION.test(value)) {
     throw new YianRangeError(`${field} must be 1 to 64 letters, digits, dots, hyphens and underscores`);
   }
-  if (looksLikeKey(value)) throw new YianRangeError(`${field} can't look like an API key`);
+  if (looksLikeKey(value) || HEX_RUN.test(value)) throw new YianRangeError(`${field} can't look like an API key`);
   return value;
 }
 

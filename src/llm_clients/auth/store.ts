@@ -1424,7 +1424,8 @@ export class ConnectionStore {
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
    *   connection, the name is or holds a key (`showsKey`) or is another provider's, or is taken and
    *   `replace` is false, the endpoint holds a key (`endpointShowsKey`), the API version a key or a header
-   *   value yian has, another connection's name or endpoint shows this key, or storage fails.
+   *   value yian has, another connection's name or endpoint shows this key, its API version this key or a
+   *   header value of it, or storage fails.
    */
   async add(
     name: string,
@@ -1473,6 +1474,14 @@ export class ConnectionStore {
       if (namesShowKeys(saved) || Array.from(saved.entries.values()).some(([each]) => urlHoldsKey(each.endpoint, added))) {
         throw new AuthError(
           "Another connection's name or endpoint is or holds this API key, and run logs show both; change that one first",
+        );
+      }
+      const values = credentials instanceof ApiKeyCredentials ? credentials.headers.map(([, value]) => value) : [];
+      const versions = Array.from(saved.entries.values(), ([each]) => each.apiVersion);
+      if (versions.some((version) => version !== null && holdsKey(version, [...added, ...values]))) {
+        throw new AuthError(
+          "Another connection's API version is or holds this API key or a header value of it, as list shows it; change " +
+            "that one first",
         );
       }
       if (options.makeDefault || !saved.providerDefaults.has(provider)) saved.providerDefaults.set(provider, name);

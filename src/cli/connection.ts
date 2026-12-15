@@ -42,6 +42,7 @@ import {
   ConnectionFault,
   ConnectionStore,
   type DeletedStore,
+  isStorageError,
   type OAuthCredentials,
   OpenAIAuth,
   type SavedConnection,
@@ -203,6 +204,8 @@ interface SetupContext {
   asksKey?: boolean;
   /** Whether to say which variable a key was read from. */
   saysVariable?: boolean;
+  /** Whether an `OPENAI_API_VERSION` that can't be saved is said to be ignored, and the version asked for. */
+  ignoresBadVersion?: boolean;
 }
 
 /** A deadline passed before the work it bounds was done. */
@@ -681,7 +684,7 @@ function checkLogin(provider: string, options: LoginOptions, ctx: SetupContext):
   if (provider === "azure") {
     if (endpoint !== undefined) checkEndpoint(endpoint);
     const [field, version] = defaultVersion(options, ctx.io.env);
-    if (version !== undefined) asAuthError("", () => validateApiVersion(version, field));
+    if (version !== undefined && !ctx.ignoresBadVersion) asAuthError("", () => validateApiVersion(version, field));
   }
   return headerSources(header, provider, ctx);
 }
@@ -965,8 +968,15 @@ async function providerLogin(
   let models: readonly string[] | null = null;
   let apiVersion: string | null = null;
   if (provider === "azure") {
-    const [field, given] = defaultVersion(options, ctx.io.env);
-    if (given !== undefined) checkApiVersion(given, field, store, secrets);
+    const [field, variable] = defaultVersion(options, ctx.io.env);
+    let given = variable;
+    try {
+      if (variable !== undefined) checkApiVersion(variable, field, store, secrets);
+    } catch (error) {
+      if (!ctx.ignoresBadVersion || !(error instanceof AuthError) || isStorageError(error)) throw error;
+      await ctx.io.stdout.write(`${error.message}; ${field} is ignored\n`);
+      given = undefined;
+    }
     const typedVersion = (typed: string) => checkApiVersion(typed, "The API version", store, secrets);
     const prompt = "Azure OpenAI API version (for example 2025-03-01-preview):";
     apiVersion = given ?? (await ask(prompt, "--api-version", ctx, typedVersion));
@@ -1295,9 +1305,10 @@ export interface SignInOptions {
 
 /**
  * Sign in to `provider` and save the login in `store` as the connection `name`, as `yian connection add NAME
- * --provider PROVIDER` does, what it says going to `io.stdout`; returns the login's model. Two things differ:
+ * --provider PROVIDER` does, what it says going to `io.stdout`; returns the login's model. Three things differ:
  * it asks for a key though the provider's variable holds one, as that one is a connection already (`env:`),
- * and for an endpoint when AZURE_OPENAI_ENDPOINT can't be used. It never replaces a connection: a name
+ * for an endpoint when AZURE_OPENAI_ENDPOINT can't be used, and for an API version when OPENAI_API_VERSION
+ * can't be saved, as the chat can't be given another. It never replaces a connection: a name
  * another program takes meanwhile is refused. A cancelled or failed sign-in saves nothing.
  *
  * @throws {AuthError} The sign-in failed or was cancelled.
@@ -1311,7 +1322,7 @@ export async function signIn(
   options: SignInOptions,
 ): Promise<string> {
   const { signal } = options;
-  const ctx: SetupContext = { io, ...options, asksKey: true };
+  const ctx: SetupContext = { io, ...options, asksKey: true, ignoresBadVersion: true };
   let login = addOptions(provider, { header: [] }, io.env);
   const sources = checkLogin(provider, login, ctx);
   try {

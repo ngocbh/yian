@@ -5184,27 +5184,41 @@ describe("a sign-in to Azure for a host", () => {
     expect(await signIn(c.store, "work", "azure", io, { terminal, deps: c.deps, signal })).toBe("dep");
     const saved = c.store.get("work")!;
     expect(c.answers().map((each) => each.slice(2))).toEqual([["private-typed", saved.endpoint]]);
-    // OPENAI_API_VERSION's when set, else the one typed.
-    expect(saved.apiVersion).toBe(c.env["OPENAI_API_VERSION"] || "2025-03-01-preview");
-    return { shown: shown.slice(0, shown.indexOf("Deployment name:")), endpoint: saved.endpoint };
+    return { shown: shown.slice(0, shown.indexOf("Deployment name:")), endpoint: saved.endpoint, apiVersion: saved.apiVersion };
   }
 
   test("asks for the API version after the key when OPENAI_API_VERSION is unset, as `yian connection add` does", async () => {
     expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE, OPENAI_API_VERSION: "" })).toEqual({
       shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:", VERSION],
       endpoint: RESOURCE,
+      apiVersion: "2025-03-01-preview",
     });
+  });
+
+  test.each([
+    ["of another form, as a space a .env left", "2024-10-21 ", "OPENAI_API_VERSION must be 1 to 64 letters, digits, dots, hyphens and underscores"],
+    ["shaped like a key", "sk-proj-version", "OPENAI_API_VERSION can't look like an API key"],
+    ["holding the key typed", "v-private-typed", "An API version can't be or hold an API key or a header value yian has, as list shows it"],
+  ])("doesn't offer an OPENAI_API_VERSION %s: it says it is ignored, and asks", async (_, variable, why) => {
+    const signed = await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE, OPENAI_API_VERSION: variable });
+    expect(signed).toEqual({
+      shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:", `${why}; OPENAI_API_VERSION is ignored\n`, VERSION],
+      endpoint: RESOURCE,
+      apiVersion: "2025-03-01-preview",
+    });
+    expect(signed.shown.join("")).not.toContain(variable.trim());
   });
 
   test("says which endpoint its variable names before it asks for the key", async () => {
     expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE })).toEqual({
       shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:"],
       endpoint: RESOURCE,
+      apiVersion: "v",
     });
   });
 
   test("asks for an endpoint when the variable is unset, or says why it can't be used", async () => {
-    const asked = { shown: [ENDPOINT, "azure API key:"], endpoint: PROMPTED };
+    const asked = { shown: [ENDPOINT, "azure API key:"], endpoint: PROMPTED, apiVersion: "v" };
     expect(await signsIn({})).toEqual(asked);
     rmSync(join(tmp, "auth"), { recursive: true });
     expect(await signsIn({ AZURE_OPENAI_ENDPOINT: `https://${PASTED}@r.example/` })).toEqual({

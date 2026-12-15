@@ -1806,6 +1806,11 @@ step (`resultN`, `resultAt`). `agentCalls` reads only the node steps, so it stay
 run; `agentCall` gives a call's arguments and outputs. A call that `interrupt` or `cancel` closed
 keeps its outcome until its agent records the closer, which a cancelled run's agent never does.
 
+Each entry, and `agentCall`'s view, has the `connection` the call's last attempt used, as its agent's
+start recorded it: `name`, `id`, `provider`, `method`, `endpoint`, `organization`, `project` and
+`headerNames`, never a key or a header's value. It is the one the run used, even when the saved
+connection has changed or is gone since. It is `null` for a call on your own `models`, which bind none.
+
 | `outcome` | The call |
 |---|---|
 | `ok` | Its result is recorded and isn't an error |

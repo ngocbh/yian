@@ -156,6 +156,7 @@ import {
   type HostToolCall,
   isExactly,
   iterSourceStrings,
+  LLM_CONFIG_STEP,
   type OutputContract,
   type Parameter,
 } from "./nodes/contracts.ts";
@@ -4160,6 +4161,26 @@ export async function foldRunLog(
   return { flow, records: entries.map((entry, seq) => ({ entry, value: values.get(seq) ?? null })) };
 }
 
+/**
+ * The connection an AGENT model call used, as the start of its node before it recorded it: what the run
+ * bound, whatever the saved connections hold now. Never a key or a header's value.
+ */
+export interface AgentCallConnection {
+  /** The connection's own name, such as `work` or `env:OPENAI_API_KEY`. */
+  readonly name: string;
+  readonly id: string;
+  readonly provider: string;
+  /** `api_key`, `subscription`, `ad_token` or `none`. */
+  readonly method: string;
+  /** Where its calls went. */
+  readonly endpoint: string;
+  /** The OpenAI organization and project its calls sent, or `null`. */
+  readonly organization: string | null;
+  readonly project: string | null;
+  /** The names of the extra headers its calls sent. */
+  readonly headerNames: readonly string[];
+}
+
 /** One AGENT model call of a run log, as `agentCalls` lists it. */
 export interface AgentCallEntry {
   /** The node that made the call, as the log names it (a grown node's own id). */
@@ -4176,6 +4197,8 @@ export interface AgentCallEntry {
   readonly attempts: number;
   /** The last attempt's finish reason (`interrupted` for a reply a host interrupt cut), `null` when it failed. */
   readonly finish: string | null;
+  /** The connection the last attempt used (`AgentCallConnection`); `null` for none, as on a host's own models. */
+  readonly connection: AgentCallConnection | null;
   /**
    * The reply's tool calls, in call order. None for a reply that asked for none; for a structured
    * call, whose reply's output-tool call is how the value came back; and for a call that failed,
@@ -4335,6 +4358,8 @@ export interface AgentCallView {
   readonly usage: AgentCallUsage | null;
   /** The last attempt's finish reason, `null` when it failed. */
   readonly finish: string | null;
+  /** The connection the last attempt used, as `agentCalls` gives it. */
+  readonly connection: AgentCallConnection | null;
   /**
    * Whether a host interrupt cut the reply (`finish: "interrupted"`), or the node's honor of one
    * (its `interrupted` step) follows the call, so the node ended before acting on all of the reply.
@@ -4357,8 +4382,8 @@ function agentStepCalls(steps: readonly ValueRecord[]): { calls: StepExchange[];
  * @param log The JSONL run log.
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
- * @returns Each call's node, `n`, purpose, model, start, attempt count and finish, and its reply's
- *   tool calls with how each stands.
+ * @returns Each call's node, `n`, purpose, model, start, attempt count, finish and connection, and its
+ *   reply's tool calls with how each stands.
  * @throws `iterRunRecords`' errors.
  *
  * @example
@@ -4390,6 +4415,7 @@ export function agentCalls(log: string, options: { maxLineBytes?: number | null 
         startedAt: attempts[0]!.step["started_at"] as string,
         attempts: attempts.length,
         finish: (last.step["finish"] as string | undefined) ?? null,
+        connection: callConnection(steps, last.n),
         toolCalls: listedToolCalls(last, results, steps, ats),
       };
       listed.push({ seq: seqs[attempts[0]!.n - 1]!, entry });
@@ -4462,7 +4488,7 @@ function callStartedAt(
  * it first starts, as the run bound it, and rendered with the skills and tool specs the run
  * recorded; the steps before the call give the history, steers and tool results its request
  * carried. The model config is the one the agent's start recorded (its `llm_config` step), without
- * its connection. The reasoning left out, the reply, tool results, attempts and usage are read from
+ * its connection, which `connection` gives. The reasoning left out, the reply, tool results, attempts and usage are read from
  * the steps as recorded.
  *
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
@@ -4573,6 +4599,7 @@ export async function agentCall(
     toolResults: output == null ? [] : toolResults(Message.fromJSON(output), last.n, exchange.results, steps, steps.map((_, i) => appended.get(i + 1)!)),
     usage: usageView(last.step["usage"]),
     finish: (last.step["finish"] as string | undefined) ?? null,
+    connection: callConnection(steps, last.n),
     // The honor is the node's last step, so it follows its last call.
     interrupted: last.step["finish"] === "interrupted" || (folded.honored !== null && exchange === calls.at(-1)),
   };
@@ -4983,6 +5010,29 @@ function recordedScope(state: RunState): GrantScope {
     groupNames: () => Object.keys(groups),
     identity: (group, tool) =>
       group === null ? tool : (members(group).find((key) => nameOf(key) === tool) ?? tool),
+  };
+}
+
+/**
+ * The connection that step `n` of a node's `steps` used: the one the last `llm_config` step before it
+ * recorded, its fields read one by one, so nothing else a record may hold is shown; `null` for none.
+ */
+function callConnection(steps: readonly ValueRecord[], n: number): AgentCallConnection | null {
+  const config = steps.slice(0, n - 1).findLast((step) => step["kind"] === LLM_CONFIG_STEP)?.["effective_llm_config"];
+  const bound = isRecord(config) ? config["_connection"] : null;
+  if (!isRecord(bound)) return null;
+  const text = (key: string) => bound[key] as string;
+  const optional = (key: string) => (bound[key] as string | null | undefined) ?? null;
+  const headerNames = Array.isArray(bound["header_names"]) ? (bound["header_names"] as string[]) : [];
+  return {
+    name: text("name"),
+    id: text("id"),
+    provider: text("provider"),
+    method: text("method"),
+    endpoint: text("endpoint"),
+    organization: optional("organization"),
+    project: optional("project"),
+    headerNames: [...headerNames],
   };
 }
 

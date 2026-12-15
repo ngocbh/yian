@@ -178,6 +178,7 @@ test("a tool loop: each call's request is the one sent, its reply and its two re
     startedAt: expect.any(String),
     attempts: 1,
     finish,
+    connection: null,
   });
   expect(agentCalls(log)).toEqual([
     { ...listed(2, "tool_calls"), toolCalls: [listedTool("lookup", "call-a", "ok", 4), listedTool("save", "call-b", "ok", 6)] },
@@ -317,6 +318,7 @@ test("a retried call: its attempts are one call, which the n of either attempt n
       startedAt: new Date(START).toISOString(),
       attempts: 2,
       finish: "stop",
+      connection: null,
       toolCalls: [],
     },
   ]);

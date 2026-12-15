@@ -396,7 +396,8 @@ function sameUnits(a: readonly Unit[], b: readonly Unit[]): boolean {
 
 /**
  * A one-line text editor; `mask` draws `*` per character and keeps the answer off the screen, and
- * with `escapes` Esc ends it as Ctrl-C does. With `collapse`, a long paste (more than `PASTE_LINES`
+ * with `escapes` Esc ends it as Ctrl-C does. With `clears`, an answer `validate` refuses is cleared,
+ * as a plain terminal's is, so a refused text that may be a key doesn't stay on the screen. With `collapse`, a long paste (more than `PASTE_LINES`
  * lines or `PASTE_CHARS` characters) goes in as one token, which the caret and the deleting keys
  * treat as one character and the answer expands.
  */
@@ -409,6 +410,7 @@ function textWidget(options: {
   validate?: (text: string) => string | undefined;
   collapse?: boolean;
   escapes?: boolean;
+  clears?: boolean;
 }): Widget<string> & {
   text(): string;
   caret(): number;
@@ -459,6 +461,10 @@ function textWidget(options: {
         const answer = text();
         error = options.validate?.(answer);
         if (error === undefined) return { value: answer };
+        if (options.clears) {
+          chars = [];
+          pos = 0;
+        }
       } else if (key.ctrl && key.name === "d") {
         if (chars.length === 0) return { stop: "eof" };
       } else if (key.name === "home" || (key.ctrl && key.name === "a")) pos = 0;
@@ -1471,7 +1477,11 @@ export class Terminal {
 
   /**
    * A free-text or hidden prompt; null when the user cancels or the terminal is closed. With
-   * `cancellable`, Esc cancels it too, and neither Esc nor Ctrl-C goes to `onStop`.
+   * `cancellable`, Esc cancels it too, and neither Esc nor Ctrl-C goes to `onStop`. `validate`
+   * refuses an answer with what it returns, and the prompt asks again, cleared: the refused text
+   * never becomes its answered line. The keys that come in one burst with a secret's Enter are dropped as
+   * it ends, so a key pasted without bracketed paste, a line break in it, never reaches the next
+   * prompt.
    */
   async askText(
     label: string,
@@ -1480,13 +1490,17 @@ export class Terminal {
       secret?: boolean;
       signal?: AbortSignal;
       cancellable?: boolean;
+      validate?: (text: string) => string | undefined;
     } = {},
   ): Promise<string | null> {
     const escapes = options.cancellable === true;
-    const { initial, secret } = options;
+    const { initial, secret, validate } = options;
     const ended = await this.#runTurn(
       options.signal,
-      (run) => run(textWidget({ label, initial, mask: secret, escapes })),
+      (run) =>
+        run(textWidget({ label, initial, mask: secret, escapes, validate, clears: true })).finally(() => {
+          if (secret) this.#buffer = [];
+        }),
       // A plain terminal leaves the tty cooked, which would echo the secret as it is typed.
       { raw: secret === true, keepOpen: escapes },
     );

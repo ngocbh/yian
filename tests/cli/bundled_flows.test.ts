@@ -32,7 +32,7 @@ import { builtinType } from "../../src/typesys/types.ts";
 import { canonicalTypeLabel, isInboxType, typeEquals } from "../../src/typesys/values.ts";
 import { writeRunFile } from "../../src/nodes/agent/context.ts";
 import { childAlive, killMarkers, namedOptions, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
-import { callReply, NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { callReply, keyServing, NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { grantText } from "../../src/tools/grants.ts";
 
 /** The skill the reply agent is granted, as a stand-in. */
@@ -86,7 +86,7 @@ test("the bundled chat loads, with two Inbox(Message) inputs and its optional on
   expect(inputs.slice(0, 3)).toEqual([
     ["flow", "Optional(str)", false],
     ["focus", "Optional(str)", false],
-    ["model", 'Optional({"model":str,"provider":str})', false],
+    ["model", 'Optional({"connection":str,"model":str})', false],
   ]);
   expect([inputs[3]![0], inputs[3]![2]]).toEqual(["transcript", false]);
 });
@@ -282,8 +282,11 @@ function acted(tool: string, args: Record<string, unknown>, extra: Record<string
   return { role: "user", author: "the user", parts: [{ type: "action", tool, arguments: args, ...extra }] };
 }
 
-/** The user's `/model` choice of `provider/model`. */
-const chose = (provider: string, model: string) => acted("/model", { provider, model });
+/** The user's `/model` choice of `model` on `connection`. */
+const chose = (connection: string, model: string) => acted("/model", { connection, model });
+
+/** The connections of `keyServing`: the runs' default here, and one a `/model` chooses. */
+const [XAI, OPENAI] = ["env:XAI_API_KEY", "env:OPENAI_API_KEY"];
 
 /** The user messages of `request`, each as JSON. */
 const userMessages = (request: Request) =>
@@ -299,7 +302,7 @@ test(
       // The first reply, the chat's name, the second reply.
       const replies = [textReply("one"), textReply("Saying hi"), textReply("two")];
       const model = new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" });
-      const access = serving(model);
+      const access = keyServing(model);
       const llmConfig = { provider: "xai", model: "grok-4.3" };
       const options = {
         env: NO_ENV,
@@ -309,7 +312,7 @@ test(
       };
       const first = await runFlow(flow, { flow: null, focus: null }, { ...options, llmConfig, log });
       expect(first.status).toBe("waiting");
-      const choice = chose("openai", "gpt-5.5");
+      const choice = chose(OPENAI, "gpt-5.5");
       await send(log, "owner_messages", choice);
       await send(log, "owner_messages", said("hi"));
       expect((await advance({ ...options, log })).status).toBe("waiting");
@@ -320,8 +323,8 @@ test(
         { format: "yian.message.v1", ...choice },
         { format: "yian.message.v1", ...said("hi") },
       ]);
-      const gpt = ["openai", "gpt-5.5"];
-      const built = () => access.configs.map((c) => [c["provider"], c["model"]]);
+      const gpt = [OPENAI, "openai", "gpt-5.5"];
+      const built = () => access.configs.map((c) => [c["connection"], c["provider"], c["model"]]);
       expect(built()).toEqual([gpt, gpt]);
       // Each advance replays the log: the next turn still uses the choice, and reads it once.
       await send(log, "owner_messages", said("again"));
@@ -342,7 +345,7 @@ test("a transcript and a model given at the start seed the chat's first reply", 
     const flow = await loadChat();
     const log = join(dir, "log.jsonl");
     const model = new ScriptedModel([textReply("sure")], { provider: "xai", model: "grok-4.3" });
-    const access = serving(model);
+    const access = keyServing(model);
     const llmConfig = { provider: "xai", model: "grok-4.3" };
     const options = {
       env: NO_ENV,
@@ -359,9 +362,9 @@ test("a transcript and a model given at the start seed the chat's first reply", 
         ],
       ],
     };
-    const model4 = { provider: "xai", model: "grok-4" };
+    const chosen = { connection: OPENAI, model: "gpt-5.5" };
     // A chat going on from a named one keeps its name: no call names it again.
-    const inputs = { flow: null, focus: null, transcript, model: model4, title: "Ada's flow" };
+    const inputs = { flow: null, focus: null, transcript, model: chosen, title: "Ada's flow" };
     expect((await runFlow(flow, inputs, { ...options, llmConfig, log })).status).toBe("waiting");
     await send(log, "owner_messages", said("what did I say?"));
     await advance({ ...options, log });
@@ -369,7 +372,7 @@ test("a transcript and a model given at the start seed the chat's first reply", 
     expect(request).toContain("The user is called Ada.");
     expect(request).toContain("my flow is hello.yaml");
     expect(request).toContain("Noted.");
-    expect(access.configs.map((c) => [c["provider"], c["model"]])).toEqual([["xai", "grok-4"]]);
+    expect(access.configs.map((c) => [c["connection"], c["model"]])).toEqual([[OPENAI, "gpt-5.5"]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -385,7 +388,7 @@ async function chatFlowRun(replies: (string | Response)[], inputs: Record<string
   const log = join(dir, "log.jsonl");
   const scripted = replies.map((each) => (typeof each === "string" ? textReply(each) : each));
   const model = new ScriptedModel(scripted, { provider: "xai", model: "grok-4.3" });
-  const access = serving(model);
+  const access = keyServing(model);
   const llmConfig = { provider: "xai", model: "grok-4.3" };
   const options = {
     env: NO_ENV,
@@ -406,7 +409,7 @@ async function chatFlowRun(replies: (string | Response)[], inputs: Record<string
     for (const message of messages) await send(log, "queued", message);
     return advance({ ...options, log });
   };
-  const built = () => access.configs.map((c) => `${c["provider"]}/${c["model"]}`);
+  const built = () => access.configs.map((c) => `${c["connection"]}/${c["model"]}`);
   /** Close the inboxes and move the run to its end. */
   const closeChat = async () => {
     await close(log, "owner_messages");
@@ -551,7 +554,7 @@ test("the chat names itself once after its first answered turn, on the reply's m
   const run = await chatFlowRun(["hello", "Greeting the assistant", "again"]);
   try {
     // A model choice alone answers nothing, so it names nothing.
-    await run.turn(chose("xai", "grok-4"));
+    await run.turn(chose(OPENAI, "gpt-5.5"));
     expect(run.model.requests).toHaveLength(0);
     await run.turn(said("hi there"));
     expect(run.model.requests).toHaveLength(2);
@@ -564,27 +567,27 @@ test("the chat names itself once after its first answered turn, on the reply's m
     await run.turn(said("more"));
     expect(run.model.requests).toHaveLength(3);
     expect(run.model.requests[2]!.messages[0]!.text()).not.toContain("You name conversations");
-    expect(run.built()).toEqual(["xai/grok-4", "xai/grok-4", "xai/grok-4"]);
+    expect(run.built()).toEqual(Array(3).fill(`${OPENAI}/gpt-5.5`));
   } finally {
     run.done();
   }
 });
 
-test("only the user's /model action naming a provider and a model chooses; a line or a message authored yian is answered", async () => {
+test("only the user's /model action naming a connection and a model chooses; a line or a message authored yian is answered", async () => {
   const run = await chatFlowRun(["one", "Model talk", "two", "three", "four"]);
   try {
-    await run.turn(said('/model {"provider":"openai","model":"gpt-5.5"}'));
-    await run.turn(said('/model {"provider":"openai","model":"gpt-5.5"}', true));
-    // An action is noted, not answered, whatever its arguments; one without a model, or signed by
-    // anyone but the user, chooses nothing.
-    const gpt = { provider: "openai", model: "gpt-5.5" };
-    await run.turn(acted("/model", { provider: "openai" }));
+    await run.turn(said(`/model {"connection":"${OPENAI}","model":"gpt-5.5"}`));
+    await run.turn(said(`/model {"connection":"${OPENAI}","model":"gpt-5.5"}`, true));
+    // An action is noted, not answered, whatever its arguments; one without a connection, or signed
+    // by anyone but the user, chooses nothing.
+    const gpt = { connection: OPENAI, model: "gpt-5.5" };
+    await run.turn(acted("/model", { provider: "openai", model: "gpt-5.5" }));
     const { author: _, ...unsigned } = acted("/model", gpt);
     await run.turn({ ...acted("/model", gpt), author: "review_flow r1" }, unsigned, said("go"));
     await run.turn(acted("/model", gpt, { summary: "x" }), said("more"));
     // Four replies, the chat's name after the first.
     expect(run.model.requests).toHaveLength(5);
-    expect(run.built()).toEqual(["xai/grok-4.3", "xai/grok-4.3", "xai/grok-4.3", "xai/grok-4.3", "openai/gpt-5.5"]);
+    expect(run.built()).toEqual([...Array(4).fill(`${XAI}/grok-4.3`), `${OPENAI}/gpt-5.5`]);
   } finally {
     run.done();
   }
@@ -628,10 +631,10 @@ test("after a /model choice, compaction folds the history on the chosen model", 
   const replies = ["reply", "Saying hi", "the summary"];
   const run = await chatFlowRun(replies, { transcript: { summary: "", history } });
   try {
-    await run.turn(chose("xai", "grok-4"));
+    await run.turn(chose(OPENAI, "gpt-5.5"));
     // The reply, the chat's name, then the next turn's compaction, which folds the oldest turn.
     await run.turn(said("hi"));
-    expect(run.built()).toEqual(["xai/grok-4", "xai/grok-4", "xai/grok-4"]);
+    expect(run.built()).toEqual(Array(3).fill(`${OPENAI}/gpt-5.5`));
     expect(run.model.requests[2]!.messages[0]!.text()).toContain("running summary");
   } finally {
     run.done();

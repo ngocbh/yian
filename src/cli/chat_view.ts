@@ -45,9 +45,9 @@ export const CHAT_HINT = "/exit to leave · ctrl-c interrupts · esc withdraws";
 
 /** What the chat's banner shows. */
 export interface BannerInfo {
-  /** `provider/model` of the assistant's replies. */
+  /** `connection/model` of the assistant's replies. */
   model: string;
-  /** How the model is reached (`ChatGPT login`, `API key`), or null when not known. */
+  /** What the connection is (`xai, API key`), or null when there is nothing to add to its name. */
   login: string | null;
   /** The folder the chat works in, as shown (`~/...`). */
   cwd: string;
@@ -73,12 +73,17 @@ export function richChat(io: CliIo): boolean {
 }
 
 /**
- * How a connection, null for none, reaches the model: `ChatGPT login` for a subscription, `API key` for a
- * key, null for anything else.
+ * What `connection` is, beside its name: its provider, unless it is named after it, then `ChatGPT login`
+ * for a subscription or `API key` for a key; null when that leaves nothing, and for no connection.
  */
-export function loginLabel(connection: { readonly method: string } | null): string | null {
-  if (connection?.method === "subscription") return "ChatGPT login";
-  return connection?.method === "api_key" ? "API key" : null;
+export function loginLabel(
+  connection: { readonly name: string; readonly provider: string; readonly method: string } | null,
+): string | null {
+  if (connection === null) return null;
+  const { name, provider, method } = connection;
+  const login = method === "subscription" ? "ChatGPT login" : method === "api_key" ? "API key" : null;
+  const parts = [name === provider ? null : provider, login].filter((part) => part !== null);
+  return parts.length === 0 ? null : parts.join(", ");
 }
 
 /**
@@ -101,7 +106,7 @@ export function homePath(path: string, home: string | undefined, realHome?: stri
 const LABEL_CELLS = 10;
 
 /**
- * The banner box across `out`'s width: `✻ yian chat`, then the model and how it is reached, the
+ * The banner box across `out`'s width: `✻ yian chat`, then the model and what its connection is, the
  * folder and the flow in focus, each sanitized and wrapped under its label; ends in a newline.
  */
 export function chatBanner(info: BannerInfo, out: ViewOutput, env: Env): string {
@@ -407,7 +412,7 @@ export class ChatView {
     });
   }
 
-  /** Name `model` (`provider/model`) on the spinner from now on; none when null. */
+  /** Name `model` (`connection/model`) on the spinner from now on; none when null. */
   model(model: string | null): void {
     this.#batch(() => {
       this.#model = model;
@@ -792,7 +797,7 @@ export class ChatView {
       const seconds = Math.floor((this.#clock.now() - this.#turn.start) / 1000);
       const frame = SPIN_FRAMES[this.#frame % SPIN_FRAMES.length]!;
       const model = this.#model === null ? "" : ` · ${sanitize(this.#model)}`;
-      const status = `Thinking… (${seconds}s${model} · esc to interrupt)`;
+      const status = `Thinking… (${seconds}s · esc to interrupt${model})`;
       rows.push(`${this.#paint(frame, "cyan")} ${this.#paint(status, "dim")}`);
     }
     const input = this.#input?.lines() ?? [];

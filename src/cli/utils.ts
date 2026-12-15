@@ -26,8 +26,9 @@ import { parseArgs } from "node:util";
 import { current, type Env, processEnv } from "../defaults.ts";
 import { compareCodeUnits, reprText } from "../diagnostics.ts";
 import type { Embed } from "../llm/embeddings.ts";
-import { apiKeyEnvNames, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
+import { apiKeyEnvNames, ENV_CONNECTION_VARIABLES, envKeys, OPTIONAL_API_KEY_PROVIDERS } from "../llm_clients/api_key_env.ts";
 import { onRefreshes, refreshSaved } from "../llm_clients/auth/refreshes.ts";
+import { holdsKey, looksLikeKey } from "../llm_clients/connection_settings.ts";
 import { realScheduler, type Scheduler } from "../platform.ts";
 import { logJson } from "../typesys/json.ts";
 import { SEQUENCE_SOURCE } from "./sanitize.ts";
@@ -365,6 +366,33 @@ export class UsageError extends Error {
   override name = "UsageError";
 }
 
+/** A usage error that shows the extra arguments `shown`, which a host can check against more secrets first. */
+export class ExtraArguments extends UsageError {
+  readonly shown: readonly string[];
+
+  constructor(message: string, shown: readonly string[]) {
+    super(message);
+    this.shown = shown;
+  }
+}
+
+/** The refusal of extra arguments, one of which may be a key, that never shows them. */
+export const HIDDEN_EXTRA = "Got an unexpected extra argument; a key is never read from the command line";
+
+/** The variables that hold keys, which a text `NAME=...` may set. */
+const KEY_VARIABLES: ReadonlySet<string> = new Set(
+  ENV_CONNECTION_VARIABLES.filter(({ method }) => method !== "none").map(({ variable }) => variable),
+);
+
+/**
+ * Whether `text`, typed at a prompt or given as an argument, may be a key: it, or a part of it between `=`, looks
+ * like one (`looksLikeKey`), it sets a key variable (`OPENAI_API_KEY=...`), or it is or holds a key of `env`.
+ */
+export function mayBeKey(text: string, env: Env = () => undefined): boolean {
+  const parts = text.split("=");
+  return parts.some(looksLikeKey) || (parts.length > 1 && KEY_VARIABLES.has(parts[0]!)) || holdsKey(text, envKeys(env));
+}
+
 /**
  * What a path must be: `exists`; a directory (`dir: true`) or a file (`dir: false`); `readable`;
  * `writable`. A path that doesn't exist passes unless `exists` is set.
@@ -407,8 +435,11 @@ export interface CommandSpec {
   summary: string;
   positionals: PositionalSpec[];
   options: OptionSpec[];
-  /** Leave an extra argument out of the message that refuses it: here it may be a pasted key. */
-  hidesExtra?: boolean;
+  /**
+   * Leave an extra argument out of the message that refuses it: here it may be a pasted key. With names, only
+   * beside one of those options.
+   */
+  hidesExtra?: true | readonly string[];
 }
 
 /** An option's value: absent, a string, a flag, a number, or a list of them for a repeatable one. */
@@ -434,6 +465,16 @@ function metavar(positional: PositionalSpec): string {
 /** Return the parameter hint Click's messages show for `option`. */
 function optionHint(option: OptionSpec): string {
   return option.short === undefined ? `'--${option.name}'` : `'--${option.name}' / '-${option.short}'`;
+}
+
+/** `checkPath` of the argument `value`, which a refusal shows only if it isn't a `secret`. */
+function checkArgument(hint: string, value: string, check: PathCheck, secret: (text: string) => boolean): void {
+  try {
+    checkPath(hint, value, check);
+  } catch (error) {
+    if (!(error instanceof UsageError) || !secret(value)) throw error;
+    throw new UsageError(`Invalid value for ${hint}: there is no such file; a key is never read from the command line`);
+  }
 }
 
 /**
@@ -555,12 +596,17 @@ function joinDashValues(spec: CommandSpec, argv: readonly string[]): string[] {
  * word as its value even when it starts with `-`, as Click does. An int or float option's value is
  * converted, an int's checked against `min`; each path is checked once parsing is done,
  * positionals then options, in declared order. `--help` anywhere returns `{help: true}` before any
- * of those checks.
+ * of those checks. An error never shows an extra argument or a path that may be a `secret`, by default
+ * one `mayBeKey` finds without an environment; other extra arguments it shows as an `ExtraArguments`.
  *
  * @throws {UsageError} For an unknown option, a missing or refused value, a missing or extra
  *   positional, an invalid int or float, or a path that fails its check.
  */
-export function parseCommand(spec: CommandSpec, argv: readonly string[]): ParsedCommand {
+export function parseCommand(
+  spec: CommandSpec,
+  argv: readonly string[],
+  secret: (text: string) => boolean = (text) => mayBeKey(text),
+): ParsedCommand {
   const options: Record<string, { type: "string" | "boolean"; short?: string; multiple?: boolean }> = {
     help: { type: "boolean" },
   };
@@ -591,7 +637,7 @@ export function parseCommand(spec: CommandSpec, argv: readonly string[]): Parsed
     const taken = positional.variadic ? rest.splice(0) : rest.splice(0, 1);
     // An optional positional's usage shows it in brackets; its errors name it bare.
     const shown = metavar({ ...positional, optional: false });
-    if (positional.path) for (const value of taken) checkPath(`'${shown}'`, value, positional.path);
+    if (positional.path) for (const value of taken) checkArgument(`'${shown}'`, value, positional.path, secret);
     args[positional.name] = positional.variadic ? taken : taken[0]!;
   }
 
@@ -608,7 +654,7 @@ export function parseCommand(spec: CommandSpec, argv: readonly string[]): Parsed
       continue;
     }
     const texts = typeof raw === "string" ? [raw] : (raw as string[]);
-    if (option.path) for (const text of texts) checkPath(optionHint(option), text, option.path);
+    if (option.path) for (const text of texts) checkArgument(optionHint(option), text, option.path, secret);
     const converted =
       option.type === "int"
         ? texts.map((text) => toInt(option, text))
@@ -619,10 +665,13 @@ export function parseCommand(spec: CommandSpec, argv: readonly string[]): Parsed
   }
 
   if (rest.length > 0) {
-    if (spec.hidesExtra) {
-      throw new UsageError("Got an unexpected extra argument; a key is never read from the command line");
+    const { hidesExtra = [] } = spec;
+    if (hidesExtra === true || hidesExtra.some((name) => values[name] !== undefined) || rest.some(secret)) {
+      throw new UsageError(HIDDEN_EXTRA);
     }
-    throw new UsageError(`Got unexpected extra argument(s) (${rest.join(" ")})`);
+    const inputs = spec.options.some(({ name }) => name === "input") && rest.some((each) => each.includes("="));
+    const hint = inputs ? "; give an input with -i, as -i k=v" : "";
+    throw new ExtraArguments(`Got unexpected extra argument(s) (${rest.join(" ")})${hint}`, rest);
   }
   return { help: false, args, options: result };
 }

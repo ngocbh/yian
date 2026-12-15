@@ -1804,6 +1804,15 @@ export function chatServing(
   return access;
 }
 
+/**
+ * `serving(model)` on two environment connections, `env:XAI_API_KEY` and `env:OPENAI_API_KEY`, and no saved one,
+ * for a run whose calls name one of them.
+ */
+export function keyServing(model: ChatModel) {
+  const keys: Record<string, string> = { XAI_API_KEY: "xai-test-key", OPENAI_API_KEY: "openai-test-key" };
+  return Object.assign(serving(model, (name) => keys[name] ?? NO_ENV(name)), { connections: false as const });
+}
+
 /** Whether `request` is the call that names a `yian chat`. */
 export const namingRequest = (request: Request): boolean =>
   request.messages[0]?.text().startsWith("You name conversations") === true;

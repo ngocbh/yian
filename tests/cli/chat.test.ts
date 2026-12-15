@@ -29,6 +29,8 @@ import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
+import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
+import { type listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
 import { advance, close, inspectRun, runFlow, runLogPath, send, writeRunMedia } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
@@ -42,13 +44,16 @@ import {
   chatText,
   chatTool,
   namingRequest,
+  responsesText,
   serving,
   textReply,
   withFetch,
 } from "../helpers/run_state_fixtures.ts";
+import { anthropicStream, textBlock, toolUse } from "../helpers/anthropic_stub.ts";
 import { childAlive, killMarkers, pids, stdioOptions, strayProcesses, waitFor } from "../helpers/mcp_helpers.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
-import { CTRL_C, ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
+import { type StubProvider, stubProvider } from "../helpers/stub_provider.ts";
+import { CTRL_C, DOWN, ENTER, ESCAPE, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
 const TIMEOUT = 20_000;
 
@@ -292,7 +297,7 @@ test(
     const model = new AnsweringModel(() => textReply("hello"));
     const { code, log } = await runChat(io, model);
     expect(code).toBe(0);
-    expect(stderr()).toStartWith("yian chat · xai/grok-4.3\n");
+    expect(stderr()).toStartWith("yian chat · env:XAI_API_KEY/grok-4.3\n");
     expect(stdout()).toBe("hello\n");
     expect(inspectRun(log).status).toBe("succeeded");
     // The assistant's system prompt names no flow in focus.
@@ -615,7 +620,7 @@ test(
     const model = new AnsweringModel(() => textReply("sure"));
     const { code } = await runChat(io, model, join(root, "hello.yaml"));
     expect(code).toBe(0);
-    expect(stderr()).toStartWith("yian chat · xai/grok-4.3 · focus: hello.yaml\n");
+    expect(stderr()).toStartWith("yian chat · env:XAI_API_KEY/grok-4.3 · focus: hello.yaml\n");
     expect(stderr()).not.toContain("to chat with this flow itself");
     const system = model.requests[0]!.messages[0]!.text();
     expect(system).toContain("Flow in focus: hello.yaml");
@@ -1515,18 +1520,22 @@ test(
   TIMEOUT,
 );
 
-/** The models `/model` offers in these tests: the default's provider's other model. */
-const offered = async () => ({ models: [{ provider: "xai", model: "grok-4" }], failed: [] });
+/** The connection the chats of `env` use, its key variable's. */
+const XAI = "env:XAI_API_KEY";
 
-/** Each model a chat's agents were built with, as `provider/model`. */
+/** The models `/model` offers in these tests: another one of `XAI`. */
+const offered = async () => ({ models: [{ connection: XAI, provider: "xai", model: "grok-4" }], failed: [] });
+
+/** Each model a chat's agents were built with, as `connection/model`. */
 const builtWith = (access: ReturnType<typeof serving>) =>
-  access.configs.map((config) => `${config["provider"]}/${config["model"]}`);
+  access.configs.map((config) => `${(config["_connection"] as { name: string }).name}/${config["model"]}`);
 
 /** Run `yian chat` in `root`, its log in a new run folder under the home, where `/resume` reads. */
 async function homeChat(
   io: CliIo,
   model: ChatModel,
   options: Partial<ChatOptions> = {},
+  deps: ChatDeps = {},
 ): Promise<{ code: number; access: ReturnType<typeof serving> }> {
   const access = chatServing(model, io.env);
   const code = await chat(undefined, { engineTrace: false, ...options }, io, {
@@ -1534,6 +1543,7 @@ async function homeChat(
     models: access,
     signals: new EventEmitter(),
     modelChoices: offered,
+    ...deps,
   });
   return { code, access };
 }
@@ -1547,14 +1557,14 @@ test(
     const { code, access } = await homeChat(first.io, model);
     expect(code).toBe(0);
     expect(first.stderr()).toContain(
-      "Model for the next replies:\n  1. xai/grok-4.3 (current)\n  2. xai/grok-4\n",
+      `Model for the next replies:\n  1. ${XAI}/grok-4.3 (current) · xai\n  2. ${XAI}/grok-4 · xai\n`,
     );
-    expect(first.stderr()).toContain("(model: xai/grok-4, from the next reply)");
+    expect(first.stderr()).toContain(`(model: ${XAI}/grok-4, from the next reply)`);
     // The choice got no reply of its own: one request, on the chosen model, and one more after
     // it that names the chat.
     expect(model.requests).toHaveLength(1);
     expect(model.named).toHaveLength(1);
-    expect(builtWith(access)).toEqual(["xai/grok-4"]);
+    expect(builtWith(access)).toEqual([`${XAI}/grok-4`]);
 
     const next = chatIo();
     next.stdin.write("what did I say?\n/exit\n");
@@ -1562,15 +1572,15 @@ test(
     const resumed = await homeChat(next.io, again, { continue: true });
     expect(resumed.code).toBe(0);
     expect(next.stderr()).toStartWith(
-      "yian chat · xai/grok-4\n(going on from an earlier chat: 2 messages)\n",
+      `yian chat · ${XAI}/grok-4\n(going on from an earlier chat: 2 messages)\n`,
     );
     expect(shown(again.requests[0]!)).toContain("remember 7");
-    expect(builtWith(resumed.access)).toEqual(["xai/grok-4"]);
+    expect(builtWith(resumed.access)).toEqual([`${XAI}/grok-4`]);
   },
   TIMEOUT,
 );
 
-/** Save the xai connection `own`, its provider's default, then `work`, each with a model named after it. */
+/** Save the xai connection `own`, its provider's default, then `work`, each with a key and a model named after it. */
 async function saveOwnAndWork(): Promise<void> {
   const store = new ConnectionStore(null, { env });
   for (const name of ["own", "work"]) {
@@ -1578,12 +1588,63 @@ async function saveOwnAndWork(): Promise<void> {
   }
 }
 
-/** The connection and model of each agent a chat built a model for. */
-const builtOn = (access: ReturnType<typeof serving>) =>
-  access.configs.map((config) => [(config["_connection"] as { name: string }).name, config["model"]]);
+/** Lists one model more for each key of `saveOwnAndWork`, and refuses any other. */
+const listed: typeof listModels = async (_provider, { apiKey } = {}) => {
+  if (!apiKey?.startsWith("key-of-")) throw new ModelListError("refused", { status: 401 });
+  return [apiKey.replace("key-of-", "grok-5-")];
+};
 
 test(
-  "--connection is the assistant's and its runs', also once /model picks another model of its provider",
+  "/model lists the models of every saved connection, two of one provider too, and the one picked answers on its own key",
+  async () => {
+    await saveOwnAndWork();
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("/model\n4\nhi\n/exit\n");
+    const log = join(tmp, "chat.jsonl");
+    const deps = { modelChoices: undefined, auth: { listModels: listed } };
+    const { code, access } = await homeChat(io, new AnsweringModel(() => textReply("noted")), { log }, deps);
+    expect(code).toBe(0);
+    expect(stderr()).toContain(
+      `Model for the next replies:\n  1. ${XAI}/grok-4.3 (current)\n  2. own/grok-own · xai\n  3. own/grok-5-own · xai\n` +
+        "  4. work/grok-work · xai\n  5. work/grok-5-work · xai\n",
+    );
+    expect(stderr()).toContain("(model: work/grok-work, from the next reply)");
+    expect(builtWith(access)).toEqual(["work/grok-work"]);
+    const records = readRunLog(log).map((envelope) => envelope.record);
+    const sent = records.flatMap((record) =>
+      record instanceof PoolCommitRecord && record.key === "__start__.owner_messages" ? [toHost(record.value!.value)] : [],
+    ) as { parts: { tool?: string; arguments?: unknown }[] }[];
+    expect(sent[0]!.parts[0]!).toMatchObject({ tool: "/model", arguments: { connection: "work", model: "grok-work" } });
+    const starts = records.flatMap((record) =>
+      record instanceof NodeStepRecord && record.step["kind"] === "llm_config" ? [record.step["effective_llm_config"]] : [],
+    );
+    expect(starts).toEqual(Array(2).fill(expect.objectContaining({ connection: "work", model: "grok-work" })));
+  },
+  TIMEOUT,
+);
+
+test(
+  "/model names the connection whose models it couldn't list, and offers its saved one",
+  async () => {
+    await saveOwnAndWork();
+    const { io, stdin, stderr } = chatIo();
+    stdin.write("/model\n\n/exit\n");
+    const listModels: typeof listed = async (provider, options) => {
+      if (options?.apiKey === "key-of-own") throw new ModelListError("refused", { status: 500 });
+      return listed(provider, options);
+    };
+    const deps = { modelChoices: undefined, auth: { listModels } };
+    await homeChat(io, new AnsweringModel(() => textReply("noted")), { connection: "work" }, deps);
+    expect(stderr()).toContain(
+      "(couldn't list the models of own; showing its saved one)\n" +
+        "Model for the next replies:\n  1. work/grok-work (current) · xai\n  2. own/grok-own · xai\n  3. work/grok-5-work · xai\n",
+    );
+  },
+  TIMEOUT,
+);
+
+test(
+  "--connection is the assistant's and its runs', until /model picks another connection for both",
   async () => {
     await saveOwnAndWork();
     writeFileSync(join(root, "ask.yaml"), "id: ask\nname: ask\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n");
@@ -1597,20 +1658,21 @@ test(
     // A run's own agent is asked with no tools.
     const model = new AnsweringModel((request) => (request.tools.length === 0 ? textReply("child") : (script[next++] ?? textReply("noted"))));
     const cards = () => screen().split("Run ask.yaml").length - 1;
-    const chatting = homeChat(io, model, { connection: "work" });
+    const deps = { modelChoices: undefined, auth: { listModels: listed } };
+    const chatting = homeChat(io, model, { connection: "work" }, deps);
     await until(() => screen().includes("You:"));
     stdin.write(`go${ENTER}`);
     await until(() => cards() === 1);
     stdin.write(ENTER);
     await until(() => stdout().includes("one done"));
-    stdin.write(`/model${ENTER}2${ENTER}go${ENTER}`);
+    stdin.write(`/model${ENTER}3${ENTER}go${ENTER}`);
     await until(() => cards() === 2);
     stdin.write(ENTER);
     await until(() => stdout().includes("two done"));
     stdin.write(`/exit${ENTER}`);
     const { code, access } = await chatting;
     expect(code).toBe(0);
-    expect(builtOn(access)).toEqual([["work", "grok-work"], ["work", "grok-work"], ["work", "grok-4"], ["work", "grok-4"]]);
+    expect(builtWith(access)).toEqual(["work/grok-work", "work/grok-work", "own/grok-5-own", "own/grok-5-own"]);
   },
   TIMEOUT,
 );
@@ -1621,14 +1683,48 @@ test(
     await saveOwnAndWork();
     const first = chatIo();
     first.stdin.write("/model\n2\nremember 7\n/exit\n");
-    const before = await homeChat(first.io, new AnsweringModel(() => textReply("noted")));
-    expect(builtOn(before.access)).toEqual([["own", "grok-4"]]);
+    const choices = async () => ({ models: [{ connection: "own", provider: "xai", model: "grok-4" }], failed: [] });
+    const before = await homeChat(first.io, new AnsweringModel(() => textReply("noted")), {}, { modelChoices: choices });
+    expect(builtWith(before.access)).toEqual(["own/grok-4"]);
 
     const next = chatIo();
     next.stdin.write("what did I say?\n/exit\n");
     const again = await homeChat(next.io, new AnsweringModel(() => textReply("7")), { continue: true, connection: "work" });
-    expect(next.stderr()).toStartWith("yian chat · xai/grok-work\n(going on from an earlier chat: 2 messages)\n");
-    expect(builtOn(again.access)).toEqual([["work", "grok-work"]]);
+    expect(next.stderr()).toStartWith("yian chat · work/grok-work\n(going on from an earlier chat: 2 messages)\n");
+    expect(builtWith(again.access)).toEqual(["work/grok-work"]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "a chat that goes on from an earlier one starts flows on the connection that one chose, for the agents of its provider",
+  async () => {
+    await saveOwnAndWork();
+    const environment = (name: string) => (name === "DEEPSEEK_API_KEY" ? "test-deepseek-key" : env(name));
+    const first = chatIo();
+    first.stdin.write("/model\n4\nremember 7\n/exit\n");
+    const deps = { modelChoices: undefined, auth: { listModels: listed } };
+    await homeChat(first.io, new AnsweringModel(() => textReply("noted")), {}, deps);
+
+    const agent = (config: string) => `{kind: agent, prompt: hi${config}}`;
+    const other = ", depends_on: [a], llm_config: {provider: deepseek, model: deepseek-chat}";
+    writeFileSync(join(root, "ask.yaml"), `id: ask\nname: ask\nnodes:\n  a: ${agent("")}\n  b: ${agent(other)}\noutput: \${b.output}\n`);
+    const { io, stdin, stdout, screen } = chatIo({ tty: true, environment });
+    const script = [
+      callReply(["flows_start", { flow: "ask.yaml", inputs: {} }, "c1"]),
+      callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"]),
+      textReply("done"),
+    ];
+    const model = new AnsweringModel((request) => (request.tools.length === 0 ? textReply("child") : (script.shift() ?? textReply("noted"))));
+    const chatting = homeChat(io, model, { continue: true });
+    await until(() => screen().includes("You:"));
+    stdin.write(`go${ENTER}`);
+    await until(() => screen().includes("Run ask.yaml"));
+    stdin.write(ENTER);
+    await until(() => stdout().includes("done"));
+    stdin.write(`/exit${ENTER}`);
+    const { access } = await chatting;
+    expect(builtWith(access)).toEqual(["work/grok-work", "work/grok-work", "env:DEEPSEEK_API_KEY/deepseek-chat"]);
   },
   TIMEOUT,
 );
@@ -1669,7 +1765,7 @@ test(
     const choice = {
       role: "user",
       author: "the user",
-      parts: [{ type: "action", tool: "/model", arguments: { provider: "xai", model: "grok-4" } }],
+      parts: [{ type: "action", tool: "/model", arguments: { connection: XAI, model: "grok-4" } }],
     };
     const line = { role: "user", parts: [{ type: "text", text: "remember 7" }] };
     const sends = readRunLog(log).filter(
@@ -1719,12 +1815,12 @@ test(
     const model = new AnsweringModel(() => textReply("you said it"));
     expect((await homeChat(io, model)).code).toBe(0);
     // Each chat by the name it gave itself after its first reply, then when, its messages and
-    // model.
+    // model, cut to the width.
     const row = (n: number, line: string) => `  ${n}\\. About ${line} · \\d+s ago · 2 messages`;
-    const listed = `Resume which chat\\?:\n${row(1, "the newer one")} · xai/grok-4\\.3\n`;
+    const listed = `Resume which chat\\?:\n${row(1, "the newer one")} · env:XAI_API_K…\n`;
     expect(stderr()).toMatch(new RegExp(listed + row(2, "the old one")));
     expect(stderr()).toContain(
-      "session ended\nyian chat · xai/grok-4.3\n(going on from an earlier chat",
+      `session ended\nyian chat · ${XAI}/grok-4.3\n(going on from an earlier chat`,
     );
     expect(model.requests).toHaveLength(1);
     // It keeps the name of the chat it goes on from.
@@ -1848,51 +1944,75 @@ test(
     const onDefaults = await homeChat(later(changed).io, new AnsweringModel(() => textReply("a")), {
       continue: true,
     });
-    expect(builtWith(onDefaults.access)).toEqual(["xai/grok-4.1"]);
+    expect(builtWith(onDefaults.access)).toEqual([`${XAI}/grok-4.1`]);
     const chose = chatIo();
     chose.stdin.write("/model\n2\npicked\n/exit\n");
     expect((await homeChat(chose.io, new AnsweringModel(() => textReply("ok")))).code).toBe(0);
     const kept = await homeChat(later(env).io, new AnsweringModel(() => textReply("b")), {
       continue: true,
     });
-    expect(builtWith(kept.access)).toEqual(["xai/grok-4"]);
+    expect(builtWith(kept.access)).toEqual([`${XAI}/grok-4`]);
     const flagged = await homeChat(later(env).io, new AnsweringModel(() => textReply("c")), {
       continue: true,
       model: "grok-4.2",
     });
-    expect(builtWith(flagged.access)).toEqual(["xai/grok-4.2"]);
+    expect(builtWith(flagged.access)).toEqual([`${XAI}/grok-4.2`]);
   },
   TIMEOUT,
 );
 
 test(
-  "/provider off a terminal lists the providers by number, and a login it can't prompt for fails",
+  "/provider off a terminal lists the providers and their connections by number, and adds none",
   async () => {
+    await saveOwnAndWork();
     const { io, stdin, stderr } = chatIo();
-    stdin.write("/provider\n3\nhello\n/exit\n");
-    const model = new AnsweringModel(() => textReply("noted"));
-    const access = chatServing(model, env);
-    const code = await chat(undefined, { engineTrace: false }, io, {
-      root,
-      models: access,
-      signals: new EventEmitter(),
-    });
+    // deepseek, which has none; then xai: one more, the variable's, then `work` and the second of its models.
+    stdin.write("/provider\n3\n/provider\n2\n4\n/provider\n2\n3\n/provider\n2\n2\n2\nhello\n/exit\n");
+    const deps = { modelChoices: undefined, auth: { listModels: listed } };
+    const { code, access } = await homeChat(io, new AnsweringModel(() => textReply("noted")), {}, deps);
     expect(code).toBe(0);
     expect(stderr()).toContain(
-      "Provider for the next replies:\n  1. openai · not logged in\n" +
-        "  2. xai · key from XAI_API_KEY (current)\n  3. deepseek · not logged in\n",
+      "Provider for the next replies:\n  1. openai · no connection\n" +
+        `  2. xai · own, work, ${XAI} (current)\n  3. deepseek · no connection\n`,
     );
+    for (const provider of ["deepseek", "xai"]) {
+      expect(stderr()).toContain(
+        `(adding a connection needs a terminal; run \`yian connection add NAME --provider ${provider}\` first; the model is unchanged)\n`,
+      );
+    }
+    expect(stderr()).toContain(`(couldn't list the models of ${XAI}; the model is unchanged)\n`);
     expect(stderr()).toContain(
-      "(signing in to deepseek needs a terminal; run `yian connection add deepseek` first; " +
-        "the model is unchanged)\n",
+      "Connection for the next replies:\n  1. own · xai, API key\n  2. work · xai, API key\n" +
+        `  3. ${XAI} (current) · xai, API key\n  4. Add a connection\n`,
     );
-    expect(builtWith(access)).toEqual(["xai/grok-4.3"]);
+    expect(stderr()).toContain("Model for the next replies:\n  1. work/grok-work · xai\n  2. work/grok-5-work · xai\n");
+    expect(builtWith(access)).toEqual(["work/grok-5-work"]);
   },
   TIMEOUT,
 );
 
 test(
-  "/provider says when the saved logins can't be read, and lists each provider as not logged in",
+  "/provider leaves out a connection no run can use: one this yian can't, and the environment's when its endpoint holds a key",
+  async () => {
+    await saveOwnAndWork();
+    const path = join(home, ".config", "yian", "auth.json");
+    const damaged = JSON.parse(readFileSync(path, "utf8"));
+    Object.assign(damaged.connections.own, { method: "none", credentials: null });
+    writeFileSync(path, JSON.stringify(damaged));
+    const set: Record<string, string> = {
+      OPENAI_API_KEY: "test-openai-key",
+      OPENAI_BASE_URL: "https://gateway.example/key-of-work/v1",
+    };
+    const { io, stdin, stderr } = chatIo({ environment: (name) => set[name] ?? env(name) });
+    stdin.write("/provider\n\n/exit\n");
+    expect((await homeChat(io, new AnsweringModel(() => textReply("noted")))).code).toBe(0);
+    expect(stderr()).toContain(`  1. openai · no connection\n  2. xai · work, ${XAI} (current)\n`);
+  },
+  TIMEOUT,
+);
+
+test(
+  "/model and /provider say when the saved logins can't be read, and offer what needs none",
   async () => {
     const { io, stdin, stderr } = chatIo();
     const model = new AnsweringModel(() => textReply("noted"));
@@ -1905,12 +2025,11 @@ test(
     await until(() => stderr().includes("Run log:"));
     mkdirSync(join(home, ".config", "yian"), { recursive: true });
     writeFileSync(join(home, ".config", "yian", "auth.json"), "not json");
-    stdin.write("/provider\n\n/exit\n");
+    stdin.write("/model\n\n/provider\n\n/exit\n");
     expect(await chatting).toBe(0);
-    expect(stderr()).toContain(
-      "(couldn't read the saved logins)\nProvider for the next replies:\n" +
-        "  1. openai · not logged in\n",
-    );
+    const unread = "(couldn't read the saved logins)\n";
+    expect(stderr()).toContain(`${unread}Model for the next replies:\n  1. ${XAI}/grok-4.3 (current)\n`);
+    expect(stderr()).toContain(`${unread}Provider for the next replies:\n  1. openai · no connection\n  2. xai · ${XAI} (current)\n`);
   },
   TIMEOUT,
 );
@@ -1921,7 +2040,7 @@ test(
     const key = "sk-deepseek-env-secret";
     const environment = (name: string) => (name === "DEEPSEEK_API_KEY" ? key : env(name));
     const { io, stdin, stderr, stdout } = chatIo({ environment });
-    stdin.write("/provider\n3\n2\nhello\n/exit\n");
+    stdin.write("/provider\n3\n1\n2\n/provider\n3\n1\n\nhello\n/exit\n");
     const model = new AnsweringModel(() => textReply("noted"));
     const access = chatServing(model, environment);
     const sent: (string | null)[] = [];
@@ -1937,13 +2056,13 @@ test(
       auth: { listModels },
     });
     expect(code).toBe(0);
-    expect(stderr()).toContain("  3. deepseek · key from DEEPSEEK_API_KEY\n");
-    expect(stderr()).not.toContain("Save this key");
+    expect(stderr()).toContain("  3. deepseek · env:DEEPSEEK_API_KEY\n");
     expect(stderr()).toContain(
-      "Model for the next replies:\n  1. deepseek/deepseek-chat\n  2. deepseek/deepseek-reasoner\n",
+      "Model for the next replies:\n  1. env:DEEPSEEK_API_KEY/deepseek-chat · deepseek\n  2. env:DEEPSEEK_API_KEY/deepseek-reasoner · deepseek\n",
     );
-    expect(builtWith(access)).toEqual(["deepseek/deepseek-reasoner"]);
-    expect(sent).toEqual([key]);
+    expect(stderr()).toContain("Model for the next replies:\n  1. env:DEEPSEEK_API_KEY/deepseek-reasoner (current) ");
+    expect(builtWith(access)).toEqual(["env:DEEPSEEK_API_KEY/deepseek-reasoner"]);
+    expect(sent).toEqual([key, key]);
     expect(existsSync(join(home, ".config", "yian", "auth.json"))).toBe(false);
     for (const text of [stderr(), stdout(), readFileSync(log, "utf8")]) {
       expect(text).not.toContain(key);
@@ -1951,3 +2070,105 @@ test(
   },
   TIMEOUT,
 );
+
+describe("a connection /provider adds during a chat, its calls over HTTP", () => {
+  let a: StubProvider;
+  let b: StubProvider;
+  afterEach(() => Promise.all([a.close(), b.close()]));
+
+  /**
+   * `yian chat --connection a` on the real model access: `a` is anthropic's, on the stub `a`, and a new
+   * connection's endpoint comes from `variable`, set to `url`.
+   */
+  async function chatOnA(variable: string, url: string) {
+    const environment = (name: string) => (name === variable ? url : homeOnly(name));
+    const store = new ConnectionStore(null, { env: environment });
+    const credentials = new ApiKeyCredentials("key-of-a");
+    await store.add("a", { provider: "anthropic", credentials, model: "claude-opus-5-5", endpoint: a.url });
+    const { io, stdin, stdout, screen } = chatIo({ tty: true, environment });
+    const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, {
+      options: { connection: "a" },
+      deps: { models: undefined },
+    });
+    let seen = 0;
+    /** Type `line` once the screen asks `prompt`, after the one before. */
+    const type = async (prompt: string, line: string) => {
+      await until(() => screen().includes(prompt, seen));
+      seen = screen().length;
+      stdin.write(line);
+    };
+    return { chatting, store, type, stdout };
+  }
+
+  test(
+    "one of a provider that had no login when the chat started serves the next reply",
+    async () => {
+      a = await stubProvider(["claude-opus-5-5"], () => anthropicStream("end_turn", textBlock("from a")));
+      b = await stubProvider(["gpt-5"], () => responsesText("from b").join(""));
+      const { chatting, store, type, stdout } = await chatOnA("OPENAI_BASE_URL", `${b.url}/v1`);
+      await type("You:", `hello${ENTER}`);
+      await until(() => stdout().includes("from a"));
+      await type("You:", `/provider${ENTER}`);
+      await type("Number (Enter for none):", `1${ENTER}`);
+      await type("OpenAI authentication method:", DOWN + ENTER);
+      await type("openai API key:", `key-of-b${ENTER}`);
+      await type("Number (Enter for none):", `1${ENTER}`);
+      const before = a.calls.length;
+      await type("You:", `again${ENTER}`);
+      await until(() => stdout().includes("from b"));
+      await type("You:", `/exit${ENTER}`);
+      const { code, log } = await chatting;
+      expect(code).toBe(0);
+      expect(store.get("openai")).toMatchObject({ provider: "openai", endpoint: `${b.url}/v1`, model: "gpt-5" });
+      expect(a.calls.slice(before)).toEqual([]);
+      expect(b.calls.map(({ path, auth, body }) => [path, auth, body?.["model"]])).toEqual([
+        ["/v1/models", "Bearer key-of-b", undefined],
+        ["/v1/responses", "Bearer key-of-b", "gpt-5"],
+      ]);
+      expect(readFileSync(log, "utf8")).not.toContain("key-of-b");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "another one of the provider of --connection serves the next reply and the flows started after it",
+    async () => {
+      const say = "id: say\nname: say\nnodes:\n  a: {kind: agent, prompt: hi}\noutput: ${a.output}\n";
+      writeFileSync(join(root, "say.yaml"), say);
+      a = await stubProvider(["claude-opus-5-5"], () => anthropicStream("end_turn", textBlock("from a")));
+      const script = [
+        anthropicStream("tool_use", toolUse("c1", "flows_start", { flow: "say.yaml", inputs: {} })),
+        anthropicStream("tool_use", toolUse("c2", "flows_wait", { run: "r1", seconds: 30 })),
+      ];
+      // The flow's own agent has no tools, nor has the call that names the chat.
+      b = await stubProvider(["claude-opus-5-5", "claude-sonnet-5-5"], ({ body }) =>
+        (body["tools"] === undefined ? undefined : script.shift()) ?? anthropicStream("end_turn", textBlock("from b")),
+      );
+      const { chatting, store, type, stdout } = await chatOnA("ANTHROPIC_BASE_URL", b.url);
+      await type("You:", `/provider${ENTER}`);
+      await type("Number (Enter for none):", `${SUPPORTED_LLM_PROVIDERS.indexOf("anthropic") + 1}${ENTER}`);
+      // `a`, then the choice to add one.
+      await type("Number (Enter for none):", `2${ENTER}`);
+      await type("Name for the new connection", `b${ENTER}`);
+      await type("anthropic API key:", `key-of-b${ENTER}`);
+      await type("Number (Enter for none):", `2${ENTER}`);
+      await type("You:", `run say${ENTER}`);
+      await type("Run say.yaml", ENTER);
+      await until(() => stdout().includes("from b"));
+      await type("You:", `/exit${ENTER}`);
+      expect((await chatting).code).toBe(0);
+      expect(store.get("b")).toMatchObject({ provider: "anthropic", endpoint: b.url, model: "claude-sonnet-5-5" });
+      expect(a.calls).toEqual([]);
+      const [listing, ...replies] = b.calls;
+      expect([listing!.path, listing!.auth]).toEqual(["/v1/models", "key-of-b"]);
+      // The assistant's three steps and the flow's agent; the chat's name may come after.
+      expect(replies.length).toBeGreaterThanOrEqual(4);
+      expect(new Set(replies.map(({ path, auth, body }) => `${path} ${auth} ${body!["model"]}`))).toEqual(
+        new Set(["/v1/messages key-of-b claude-sonnet-5-5"]),
+      );
+      const child = readdirSync(join(home, ".yian", "runs")).find((name) => name.endsWith("-r1"))!;
+      expect(inspectRun(join(home, ".yian", "runs", child, "log.jsonl")).status).toBe("succeeded");
+    },
+    TIMEOUT,
+  );
+});

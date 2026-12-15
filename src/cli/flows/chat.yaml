@@ -14,9 +14,10 @@
 # A message of `action` parts only is something the user did themselves: `/model`, or a press on a
 # run's tool. A turn notes it in its state without answering it, and the next answered turn reads
 # it before what was said, in that turn. A `/model` action signed `the user` chooses, by its
-# `{provider, model}` arguments, the model of the replies and compactions after it, so the choice
-# is in the run log and a resume replays it. `model` is the choice the chat starts with (null for the run's defaults), and
-# `transcript` an earlier chat's, which this one goes on from.
+# `{connection, model}` arguments, the model of the replies and compactions after it, and the
+# connection they call it on, so the choice is in the run log and a resume replays it. `model` is the
+# choice the chat starts with (null for the run's defaults), and `transcript` an earlier chat's, which
+# this one goes on from.
 #
 # After its first answered turn, the chat names itself once: one small model call on the model
 # the reply used gives a title of a few words, kept in the turn's state, which `/resume` lists.
@@ -41,7 +42,7 @@ input:
   title: !Optional(str) null  # an earlier chat's name, which this one keeps
 
 typedefs:
-  Model: {provider: str, model: str}
+  Model: {connection: str, model: str}
   Note: {role: str, text: str}           # a message of one text
   State:
     summary: str
@@ -68,7 +69,7 @@ defs:
       naming:                            # never `reply`: `yian run`'s chat prints any node named so
         kind: agent
         llm_config:
-          provider: ${input.model?.provider}
+          connection: ${input.model?.connection}
           model: ${input.model?.model}
         input: {text: "${cut.output}"}
         output: !str
@@ -105,7 +106,7 @@ defs:
       reply:
         kind: agent
         llm_config:
-          provider: ${input.model?.provider}
+          connection: ${input.model?.connection}
           model: ${input.model?.model}
         input:
           # The summary goes as data, in its own user message: one JSON string, so no text in it can
@@ -232,8 +233,8 @@ defs:
             message.parts.length > 0 && message.parts.every((part) => part.type === "action");
           const choice = (message) => {
             const part = message.author === "the user" && message.parts.length === 1 ? message.parts[0] : null;
-            const { provider, model } = part?.tool === "/model" ? (part.arguments ?? {}) : {};
-            return typeof provider === "string" && typeof model === "string" ? { provider, model } : null;
+            const { connection, model } = part?.tool === "/model" ? (part.arguments ?? {}) : {};
+            return typeof connection === "string" && typeof model === "string" ? { connection, model } : null;
           };
           let model = inputs.model;
           const noted = [...inputs.noted];

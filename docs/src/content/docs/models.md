@@ -21,7 +21,8 @@ yian connection add ollama --model llama3.2:3b
 
 The first one you save becomes the default, and each provider's first is that provider's default. In a
 terminal, the command asks for anything you leave out; for an API key it reads the provider's key
-variable or asks with a hidden prompt.
+variable or asks with a hidden prompt. `/provider` in [`yian chat`](/cli/#yian-chat) adds one too, its key
+always typed.
 
 | Command | What it does |
 |---|---|

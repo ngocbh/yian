@@ -159,6 +159,22 @@ const CONNECTION_NAME = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 // What a pasted key that fits a name holds: an `sk-` prefix, or a run of hex digits, as Azure's 32.
 const KEY_SHAPED = /^sk-|[0-9a-f]{16}/;
 
+// The prefixes of the providers' keys, at the start of a text or after a character that is no letter or digit:
+// OpenAI's, Anthropic's and others' `sk-`, xAI's `xai-`, Groq's `gsk_` and Google's `AIza`.
+const KEY_PREFIX = /(?:^|[^A-Za-z0-9])(?:sk-|xai-|gsk_|AIza)/;
+
+// A key of hex digits only: Azure's 32, or more, as some providers' 64.
+const HEX_KEY = /^[0-9A-Fa-f]{32,}$/;
+
+/**
+ * Whether `text` is shaped like a pasted API key: it holds a provider's key prefix (`sk-`, `xai-`, `gsk_`, `AIza`)
+ * at its start or after a character that is no letter or digit, or it is 32 hex digits or more. A model name that
+ * starts so, such as `sk-model-alias`, or is all hex digits so, looks like one too.
+ */
+export function looksLikeKey(text: string): boolean {
+  return KEY_PREFIX.test(text) || HEX_KEY.test(text);
+}
+
 // The fewest characters of a key that is a secret. A shorter one, such as a local server's dummy one, is part of
 // many names and URLs.
 const SHORTEST_KEY = 8;

@@ -951,6 +951,11 @@ function checkedName(name: unknown, check: (name: unknown) => string): string {
   }
 }
 
+/** The refusal of a name that has a connection already. */
+export function takenName(name: string): string {
+  return `There is a connection '${name}' already`;
+}
+
 /** Throw if `name` is the API key saved under it, however short, or holds it (`holdsKey`), since names show in logs. */
 function checkNameHidesNoKey(name: string, credentials: Credentials | null): void {
   if (!(credentials instanceof ApiKeyCredentials)) return;
@@ -1221,13 +1226,19 @@ export class ConnectionStore {
    * project and header names and, for a subscription, the same account. It then also keeps the
    * endpoint as it was written, which a run may have recorded. Anything else mints a new id. The
    * connection becomes its provider's default when the provider has none, and the store's when
-   * there is none; `makeDefault` makes it both.
+   * there is none; `makeDefault` makes it both. With `replace: false`, a name that has a connection is
+   * refused, as found under the file's lock.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
-   *   connection, the name is or holds a key (`showsKey`) or is another provider's, the endpoint holds a
-   *   key (`endpointShowsKey`), another connection's name or endpoint shows this key, or storage fails.
+   *   connection, the name is or holds a key (`showsKey`) or is another provider's, or is taken and
+   *   `replace` is false, the endpoint holds a key (`endpointShowsKey`), another connection's name or
+   *   endpoint shows this key, or storage fails.
    */
-  async add(name: string, fields: ConnectionFields, options: { makeDefault?: boolean } = {}): Promise<AddedConnection> {
+  async add(
+    name: string,
+    fields: ConnectionFields,
+    options: { makeDefault?: boolean; replace?: boolean } = {},
+  ): Promise<AddedConnection> {
     const { provider, credentials, model, organization = null, project = null } = fields;
     checkCredentialClass(credentials);
     const method = credentials === null ? "none" : credentials.method;
@@ -1250,6 +1261,7 @@ export class ConnectionStore {
       const previous = saved.entries.get(name);
       let keptId = false;
       let keyChanged = false;
+      if (previous !== undefined && options.replace === false) throw new AuthError(takenName(name));
       if (previous !== undefined) checkReplaces(previous[0], provider);
       this.#checkNotKey(saved, name);
       if (previous !== undefined && sameConnection(previous, connection, credentials)) {
@@ -1284,7 +1296,7 @@ export class ConnectionStore {
    * already rotated them, the next refresh says to sign in again. `other` is left as it was, so stop
    * using a subscription's copy there: a refresh by either store ends the other's login.
    *
-   * A signal of either store ends the wait.
+   * A signal of either store ends the wait. `replace` is `add`'s.
    *
    * @throws AuthError `other` has no connection `name`, it was removed or replaced there during the
    *   wait, or as `add` throws.
@@ -1294,13 +1306,13 @@ export class ConnectionStore {
   async addFrom(
     other: ConnectionStore,
     name: string,
-    options: { as?: string; makeDefault?: boolean } = {},
+    options: { as?: string; makeDefault?: boolean; replace?: boolean } = {},
   ): Promise<AddedConnection> {
     if (!(other instanceof ConnectionStore)) throw new YianTypeError("addFrom takes the ConnectionStore to copy from");
     if (sameStoreFile(other.path, this.path)) {
       throw new YianRangeError("addFrom copies a connection of another store; `rename` gives this one's another name");
     }
-    const { as = name, makeDefault } = options;
+    const { as = name, makeDefault, replace } = options;
     savedName(name);
     newName(as);
     const source = other.#file;
@@ -1319,7 +1331,7 @@ export class ConnectionStore {
     };
     const lock = { path: `${other.path}.${id}.lock`, signal };
     const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(copied, lock);
-    return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault });
+    return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault, replace });
   }
 
   /**

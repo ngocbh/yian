@@ -28,6 +28,7 @@ import {
   RunStartedRecord,
 } from "../runtime/log.ts";
 import { readRunIndex, type RunIndexRow, updateRunIndex } from "../runtime/run_index.ts";
+import type { JsonObject } from "../typesys/json.ts";
 import { FileRef, toHost } from "../typesys/values.ts";
 import { CHAT_FLOW_FILE, CHAT_FLOW_ID, CHAT_INBOX, CHAT_PERSON, CHAT_QUEUE } from "./run.ts";
 import { sanitize } from "./sanitize.ts";
@@ -48,10 +49,15 @@ export function chatOf(runId: string): string {
   return runId.replace(CHILD_SUFFIXES, "");
 }
 
-/** A provider and model the assistant's replies use. */
+/** A model the assistant's replies use, and the name of the connection they call it on. */
 export interface ModelChoice {
-  readonly provider: string;
+  readonly connection: string;
   readonly model: string;
+}
+
+/** `choice` as the chat shows it. */
+export function choiceName({ connection, model }: ModelChoice): string {
+  return `${connection}/${model}`;
 }
 
 /** The tool a `/model` action names (`chat.yaml`'s turn reads it so). */
@@ -59,10 +65,10 @@ const MODEL_TOOL = "/model";
 
 /**
  * The message `/model` sends to the chat's inbox for `choice`: `person`'s action, its arguments
- * the provider and model.
+ * the connection and model.
  */
 export function modelMessage(choice: ModelChoice, person: string): Record<string, unknown> {
-  const chosen = { provider: choice.provider, model: choice.model };
+  const chosen = { connection: choice.connection, model: choice.model };
   return { role: "user", author: person, parts: [{ type: "action", tool: MODEL_TOOL, arguments: chosen }] };
 }
 
@@ -126,10 +132,10 @@ export function spokenCount(history: unknown): number {
   return history.flat().filter(spoken).length;
 }
 
-/** The provider and model a recorded `llm_config` names, or null. */
-function recordedModel(config: unknown): ModelChoice | null {
-  const { provider, model } = (config ?? {}) as { provider?: unknown; model?: unknown };
-  return typeof provider === "string" && typeof model === "string" ? { provider, model } : null;
+/** The choice a recorded `{connection, model}` is, or null for anything else. */
+function recordedModel(recorded: unknown): ModelChoice | null {
+  const { connection, model } = (recorded ?? {}) as { connection?: unknown; model?: unknown };
+  return typeof connection === "string" && typeof model === "string" ? { connection, model } : null;
 }
 
 /** Where a record the cheap pass over a log found sits, so it can be read alone. */
@@ -223,7 +229,8 @@ function readSession(row: RunIndexRow, log: string): ChatSession | null {
   for (let i = replySteps.length - 1; i >= 0 && used === null; i--) {
     const step = recordAt(log, replySteps[i]!);
     if (step instanceof NodeStepRecord && step.step["kind"] === LLM_CONFIG_STEP) {
-      used = recordedModel(step.step["effective_llm_config"]);
+      const { _connection: bound, model } = step.step["effective_llm_config"] as JsonObject;
+      used = recordedModel({ connection: (bound as JsonObject | null)?.["name"], model });
     }
   }
   const { runId, startedAt } = row;
@@ -398,7 +405,7 @@ export function sessionChoice(session: ChatSession, now: number): PickChoice {
   // Text the user typed or a model wrote: its control and invisible characters shown, not drawn.
   const firstLine = sanitize(session.firstLine.replace(/\s+/g, " ").trim());
   const count = `${session.messages} message${session.messages === 1 ? "" : "s"}`;
-  const model = session.model === null ? [] : [`${session.model.provider}/${session.model.model}`];
+  const model = session.model === null ? [] : [choiceName(session.model)];
   const detail = [timeAgo(session.startedAt, now), count, ...model].join(" · ");
   if (session.title === null || session.title === "") return { title: firstLine, detail };
   return { title: sanitize(session.title), detail, also: firstLine };

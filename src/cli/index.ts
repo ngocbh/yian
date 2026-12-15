@@ -20,7 +20,7 @@ import { createWriteStream, existsSync, writeSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
 
-import { DefaultsError, read, withEnv } from "../defaults.ts";
+import { DefaultsError, type Env, read, withEnv } from "../defaults.ts";
 import { ANSWER_TIMEOUT_MS, LOCK_TIMEOUT_MS, onRefreshes } from "../llm_clients/auth/refreshes.ts";
 import { compiled, onPipeEnd, VERSION, withWarnings } from "../platform.ts";
 import { showForTerminal } from "./sanitize.ts";
@@ -29,13 +29,17 @@ import {
   type CommandSpec,
   abortOnSignal,
   checkPath,
+  ExtraArguments,
   flush,
   forTerminal,
   helpText,
+  HIDDEN_EXTRA,
   holdForRefresh,
   HostStop,
+  mayBeKey,
   type OptionSpec,
   type ParsedArgs,
+  type ParsedCommand,
   parseCommand,
   type PositionalSpec,
   printJson,
@@ -101,13 +105,14 @@ function memoryThen(last: { name: string; help: string }): PositionalSpec[] {
 
 /**
  * Check the FLOW of `yian run` and `yian chat`, which the parser leaves to them: the parser would show a word
- * that isn't there, and beside a flag that names a connection (`named`) it may be a key that a space split off.
+ * that isn't there, and beside a flag that names a connection (`named`) it may be a key that a space split off,
+ * as may any that may be a key of `env` (`mayBeSecret`).
  *
  * @throws {UsageError} `flow` isn't a file that can be read.
  */
-function checkFlowFile(flow: string | undefined, named: boolean): void {
+async function checkFlowFile(flow: string | undefined, named: boolean, env: Env): Promise<void> {
   if (flow === undefined) return;
-  if (named && !existsSync(flow)) {
+  if (!existsSync(flow) && (named || (await mayBeSecret([flow], env)))) {
     throw new UsageError("Invalid value for 'FLOW': there is no such file; a key is never read from the command line");
   }
   checkPath("'FLOW'", flow, { exists: true, dir: false, readable: true });
@@ -149,7 +154,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           optional: true,
         },
       ],
-      hidesExtra: true,
+      hidesExtra: ["connection", "rebind"],
       options: [
         { name: "input", short: "i", type: "string", multiple: true, help: "An input as k=v (repeatable)." },
         {
@@ -256,7 +261,9 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       return async ({ args, options: o }, io) => {
         const flow = args["flow"] as string | undefined;
         // Beside --resume it is refused, whatever it is.
-        if (o["resume"] === undefined) checkFlowFile(flow, o["connection"] !== undefined || (o["rebind"] as string[]).length > 0);
+        if (o["resume"] === undefined) {
+          await checkFlowFile(flow, o["connection"] !== undefined || (o["rebind"] as string[]).length > 0, io.env);
+        }
         return runOrChat(
           flow,
           {
@@ -299,7 +306,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
           optional: true,
         },
       ],
-      hidesExtra: true,
+      hidesExtra: ["connection"],
       options: [
         {
           name: "log",
@@ -326,7 +333,7 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       const { chat } = await import("./chat.ts");
       return async ({ args, options: o }, io) => {
         const flow = args["flow"] as string | undefined;
-        checkFlowFile(flow, o["connection"] !== undefined);
+        await checkFlowFile(flow, o["connection"] !== undefined, io.env);
         return chat(
           flow,
           {
@@ -883,7 +890,7 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
 
   const { spec, load } = COMMANDS[key]!;
   try {
-    const parsed = parseCommand(spec, args);
+    const parsed = await parse(spec, args, io.env);
     if (parsed.help) {
       await io.stdout.write(helpText(spec));
       return 0;
@@ -906,6 +913,35 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
     await io.stderr.write(`${forTerminal((error instanceof Error && error.stack) || String(error), io.stderr)}\n`);
     // EX_SOFTWARE from sysexits.h: apart from 1, a reported problem, whose --json document is out.
     return 70;
+  }
+}
+
+/**
+ * Parse `args` for `spec`. An error shows no argument that may be a key of `env`: one `mayBeKey` finds, and an
+ * extra one that `mayBeSecret` finds.
+ */
+async function parse(spec: CommandSpec, args: readonly string[], env: Env): Promise<ParsedCommand> {
+  try {
+    return parseCommand(spec, args, (text) => mayBeKey(text, env));
+  } catch (error) {
+    if (error instanceof ExtraArguments && (await mayBeSecret(error.shown, env))) throw new UsageError(HIDDEN_EXTRA);
+    throw error;
+  }
+}
+
+/**
+ * Whether one of `texts` may be a key of `env` (`mayBeKey`), or is or holds a key or a header value of the saved
+ * logins, which are read only here; logins that can't be read may hold any.
+ */
+async function mayBeSecret(texts: readonly string[], env: Env): Promise<boolean> {
+  if (texts.some((each) => mayBeKey(each, env))) return true;
+  const { AuthError, ConnectionStore } = await import("../llm_clients/auth/index.ts");
+  try {
+    const store = new ConnectionStore(null, { env });
+    return texts.some((each) => store.showsKey(each));
+  } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
+    return true;
   }
 }
 

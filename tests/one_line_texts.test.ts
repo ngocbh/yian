@@ -444,7 +444,7 @@ const ABOUT_CALLS = new RegExp(`^(?:(?:nodes/agent|llm/protocols|tools|skills|me
 /** The names and ids those modules put in a text as they are, by file: how many, and why none holds a line break. */
 const BARE_NAMES: Record<string, [count: number, why: string]> = {
   "child_flows.ts": [19, "ids of runs and calls there are, the names of held tools and flow inputs, and a host's errors"],
-  "cli/chat.ts": [7, "a name `shownPath` gave, and what the user reads"],
+  "cli/chat.ts": [10, "a name `shownPath` gave, a connection's name, and what the user reads"],
   "cli/chat_tools.ts": [12, "paths `confine` took"],
   "cli/report_issue.ts": [1, "GitHub's answer, on one line"],
   "flow_inputs.ts": [1, "a check's own error"],

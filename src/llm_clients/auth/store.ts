@@ -417,10 +417,10 @@ function spacedJson(value: unknown): string {
 const OWNER = "owner.json";
 
 /**
- * A process, as the folder of a sign-in it makes records it: its machine's name and its PID; on Linux also
- * the machine's boot, its PID and time namespaces, and when it started, in clock ticks after boot. A PID
- * names it only on that machine, in that boot and those namespaces; its start tells it from a later process
- * with its PID. Elsewhere those are `null`.
+ * A process, as the folder of a sign-in it makes records it: its machine's name, for people to read, and its
+ * PID; on Linux also the machine's boot, its PID and time namespaces, and when it started, in clock ticks after
+ * boot. A PID names it only in that boot, which no other machine has, and those namespaces; its start tells it
+ * from a later process with its PID. Elsewhere those are `null`.
  */
 interface Owner {
   readonly host: string;
@@ -530,14 +530,14 @@ function readOwner(folder: string): Owner | null {
 
 /**
  * Whether `owner`, which made a sign-in's folder, has `"ended"` or is `"running"`, as `self`, this process,
- * can show; `"unknown"` if it can show neither. Never for another machine's, another boot's or another
- * namespace's, where its PID names another process or none, and its start reads otherwise.
+ * can show; `"unknown"` if it can show neither. Never for another boot's or another namespace's, where its PID
+ * names another process or none, and its start reads otherwise; nor where the boot or the PID namespace can't
+ * be read, as off Linux.
  */
 function ownerState(owner: Owner, self: Owner): "ended" | "running" | "unknown" {
-  const same =
-    owner.host === self.host && owner.boot === self.boot && owner.pidNs === self.pidNs && owner.timeNs === self.timeNs;
-  // On Linux, only the boot tells two machines of one name apart, and the PID namespace two containers.
-  if (!same || (process.platform === "linux" && (self.boot === null || self.pidNs === null))) return "unknown";
+  // The boot tells machines apart, whatever their names, and the namespaces containers: a name alone can't.
+  if (self.boot === null || self.pidNs === null) return "unknown";
+  if (owner.boot !== self.boot || owner.pidNs !== self.pidNs || owner.timeNs !== self.timeNs) return "unknown";
   try {
     process.kill(owner.pid, 0);
   } catch (error) {

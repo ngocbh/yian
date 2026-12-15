@@ -1500,8 +1500,10 @@ describe("ConnectionStore", () => {
       parentReused: { ...self, pid: process.ppid, start: "1" },
       selfReused: { ...self, start: "1" },
       // Another machine's, or another PID namespace's: its PID says nothing here.
-      elsewhere: { ...self, pid: ended, host: `${self.host}-other` },
+      elsewhere: { ...self, pid: ended, host: `${self.host}-other`, boot: "11111111-1111-4111-8111-111111111111" },
       namespace: { ...self, pid: ended, pidNs: "pid:[1]" },
+      // This machine's, renamed since: its name is for people to read.
+      renamed: { ...self, pid: ended, host: `${self.host}-renamed` },
       // Another machine of the same name, whose first PID namespace has the same name as ours.
       sameName: { ...self, pid: ended, boot: "00000000-0000-4000-8000-000000000000" },
       // Another time namespace, where a start reads otherwise; or none, where we have one.
@@ -1535,8 +1537,9 @@ describe("ConnectionStore", () => {
       fs.mkdirSync(join(folder, names[key]!), { mode: 0o700 });
       make(join(folder, names[key]!, "owner.json"));
     }
-    const starts = process.platform === "linux";
-    const gone = ["ended", ...(starts ? ["parentReused", "selfReused"] : [])].map((key) => names[key]!);
+    // Off Linux nothing tells this machine from another of its name, so none goes before the hour.
+    const linux = process.platform === "linux";
+    const gone = (linux ? ["ended", "parentReused", "selfReused", "renamed"] : []).map((key) => names[key]!);
     return { folder, names: Object.values(names), gone };
   }
 
@@ -1666,7 +1669,7 @@ describe("ConnectionStore", () => {
         sibling: markedFolder({ ...self, pid: child.pid, start: linux ? startOf(child.pid!) : null }, "old002"),
         reused: markedFolder({ ...self, start: "1" }, "old003"),
         startless: markedFolder({ ...self, start: null }, "old004"),
-        elsewhere: markedFolder({ ...self, host: `${self.host}-other` }, "old005"),
+        elsewhere: markedFolder({ ...self, boot: "00000000-0000-4000-8000-000000000000" }, "old005"),
         unmarked: markedFolder(null, "old006"),
       };
       fs.rmSync(join(folders.unmarked, "owner.json"));
@@ -1679,6 +1682,64 @@ describe("ConnectionStore", () => {
       child.kill("SIGKILL");
     }
   });
+
+  test.if(process.platform === "linux")("a running sign-in's folder stays past the hour on a machine renamed since", () => {
+    const self = selfOwner();
+    const path = markedFolder({ ...self, host: `${self.host}-renamed` }, "ren001");
+    fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
+    fs.rmSync(makeLoginFolder(new ConnectionStore(file)), { recursive: true });
+    expect(fs.existsSync(path)).toBe(true);
+  });
+
+  test.if(process.platform === "linux")("a boot that isn't a UUID as Linux gives it isn't recorded", async () => {
+    const boot = "/proc/sys/kernel/random/boot_id";
+    const owner = await withRead("readFileSync", boot, () => "ZZZZZZZZ-ZZZZ-4ZZZ-8ZZZ-ZZZZZZZZZZZZ\n", selfOwner);
+    expect(owner.boot).toBeNull();
+  });
+
+  /**
+   * Run `act` as a machine without Linux's `/proc` would: `process.platform` is `platform`, and nothing under
+   * `/proc` reads.
+   */
+  async function withoutProc<T>(platform: string, act: () => Promise<T> | T): Promise<T> {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const spies = (["readFileSync", "readlinkSync"] as const).map((name) => {
+      const original = fs[name] as unknown as (...args: unknown[]) => unknown;
+      return spyOn(fs, name as "readFileSync").mockImplementation(((path: unknown, ...rest: unknown[]) => {
+        const proc = typeof path === "string" && path.startsWith("/proc/");
+        if (proc) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        return original(path, ...rest);
+      }) as never);
+    });
+    Object.defineProperty(process, "platform", { ...descriptor, value: platform });
+    try {
+      return await act();
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+      for (const spy of spies) spy.mockRestore();
+    }
+  }
+
+  test.each(["darwin", "linux"])(
+    "%s without /proc: a same-named machine's running sign-in keeps its folder until the hour",
+    async (platform) => {
+      // Its PID names no process here, as another machine's may not.
+      const elsewhere = endedPid();
+      await withoutProc(platform, async () => {
+        const store = new ConnectionStore(file);
+        const other = makeLoginFolder(store);
+        const owner = JSON.parse(fs.readFileSync(join(other, "owner.json"), "utf8"));
+        expect(owner).toMatchObject({ boot: null, pidNs: null, timeNs: null, start: null });
+        fs.writeFileSync(join(other, "owner.json"), JSON.stringify({ ...owner, pid: elsewhere }));
+        await store.add("work", openaiKey());
+        fs.rmSync(makeLoginFolder(store), { recursive: true });
+        expect(fs.existsSync(other)).toBe(true);
+        fs.utimesSync(other, minutesAgo(61), minutesAgo(61));
+        fs.rmSync(makeLoginFolder(store), { recursive: true });
+        expect(fs.existsSync(other)).toBe(false);
+      });
+    },
+  );
 
   test.if(process.platform === "linux")(
     "in a PID namespace that kept an outer /proc, no start is read: a PID's start shows nothing, its absence still does",
@@ -1706,8 +1767,9 @@ describe("ConnectionStore", () => {
   test.if(process.platform === "linux")(
     "a zombie has ended, whatever its start",
     async () => {
-      // `sh` starts a process that ends at once, then becomes `sleep`, which never waits for it.
-      const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 60"], {
+      // `sh` starts a process that ends in a second, then becomes `sleep`, which never waits for it. Not
+      // `sleep 0`: a shell may wait for a child that ended before it runs `exec`.
+      const parent = spawn("sh", ["-c", "sleep 1 & echo $!; exec sleep 60"], {
         stdio: ["ignore", "pipe", "ignore"],
         env: { PATH: "/usr/bin:/bin" },
       });
@@ -1802,7 +1864,7 @@ describe("ConnectionStore", () => {
     30_000,
   );
 
-  test(
+  test.if(process.platform === "linux")(
     "a sign-in killed with the login in its folder leaves the folder only until the next edit",
     async () => {
       const store = new ConnectionStore(file);

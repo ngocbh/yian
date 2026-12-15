@@ -772,16 +772,18 @@ describe("waitForLock", () => {
     expect(scheduler.sleeps).toBe(3);
   });
 
-  test("a holder released during the second poll's sleep hands over the lock", async () => {
+  test("a holder released during the second poll's sleep hands over the lock, onBusy told once as the wait began", async () => {
     const holder = hold(file);
+    const told: number[] = [];
     const scheduler = countingSleeps(virtualScheduler(), (n) => {
       if (n === 2) holder.release();
     });
-    const lock = await waitForLock(file, { scheduler });
+    const lock = await waitForLock(file, { scheduler, onBusy: () => told.push(scheduler.sleeps) });
     held.push(lock);
     expect(lock.path).toBe(file);
     expect(isLocked(file)).toBe(true);
     expect(scheduler.sleeps).toBe(2);
+    expect(told).toEqual([0]);
   });
 
   test("a pre-aborted signal on a free lock rejects with its reason and leaves it free", async () => {
@@ -794,10 +796,12 @@ describe("waitForLock", () => {
 
   test("a free lock is taken at once", async () => {
     const scheduler = countingSleeps(virtualScheduler());
-    const lock = await waitForLock(file, { scheduler });
+    let told = 0;
+    const lock = await waitForLock(file, { scheduler, onBusy: () => told++ });
     held.push(lock);
     expect(isLocked(file)).toBe(true);
     expect(scheduler.sleeps).toBe(0);
+    expect(told).toBe(0);
   });
 
   test("private on a 0644 file fails not-private without waiting", async () => {

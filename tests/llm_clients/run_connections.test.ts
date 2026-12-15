@@ -686,7 +686,7 @@ describe("a name that now gives another provider than the agent's config says", 
     expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: id, currentId: id });
   });
 
-  test("fails a call-time agent, whose layers chose both, at the field that did", async () => {
+  test("stops a call-time agent, whose layers chose both, as it stops a static one, at the field that did", async () => {
     const rig = new Rig();
     await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
     const flow = await loadFlow(
@@ -694,11 +694,37 @@ describe("a name that now gives another provider than the agent's config says", 
         "  a: {kind: agent, prompt: hi, llm_config: {provider: openai, connection: '${pick.output}'}}\noutput: ${a.output}\n",
     );
     const models = recording(rig.env, answers("ok"));
-    const result = await runFlow(flow, {}, { log: rig.log, env: rig.env, models });
-    expect(result.status).toBe("failed");
-    expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a" });
-    expect(result.failure!.message).toContain("llm_config.connection");
+    const error = await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models }));
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: null });
+    expect((error as ConnectionFault).message).toBe(
+      "node 'a' llm_config.connection: connection 'work' is a connection of provider vllm, not openai",
+    );
     expect(models.requests).toEqual([]);
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed", memory: null });
+  });
+
+  test("a call-time agent whose login was saved again for another provider stops, and goes on rebound to one of its own", async () => {
+    const rig = new Rig();
+    await rig.save("first", "sk-a");
+    await rig.save("work", "sk-b");
+    const flow = await agents("{connection: first}", "{connection: !str '${a0.output}', provider: openai}");
+    const models = recording(rig.env, answers("work"));
+    const createModel: typeof models.createModel = async (...args) => {
+      const model = await models.createModel(...args);
+      if (models.requests.length === 0) {
+        await rig.store.remove("work");
+        await rig.save("work", "sk-c", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
+      }
+      return model;
+    };
+    const options = { log: rig.log, env: rig.env, models: { ...models, createModel } };
+    const error = await rejected(runFlow(flow, {}, options));
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai" });
+    expect(inspectRun(rig.log).status).toBe("stopped");
+    await rig.save("spare", "sk-d");
+    const result = await advance({ ...options, rebind: { work: "spare" } });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-d"]);
   });
 });
 
@@ -1113,10 +1139,8 @@ describe("an advance goes on without a connection no start would read", () => {
     expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", null]);
   });
 
-  test.each([
-    ["its input can't be read", 'input: {x: "${pick.output.names[3]}"}, llm_config: {connection: gone}'],
-    ["its config is refused", 'llm_config: {connection: "${pick.output.names[0]}", provider: xai}'],
-  ])("%s, so it fails by itself", async (_, config) => {
+  /** Run `config`'s agent after one that picks `work`, stopped between them, then remove `gone`; the options. */
+  async function pickedThenGone(config: string) {
     const rig = new Rig();
     await rig.save("work", "sk-a");
     await rig.save("gone", "sk-b");
@@ -1130,8 +1154,21 @@ describe("an advance goes on without a connection no start would read", () => {
     };
     await rejected(runFlow(flow, {}, { ...options, onEvent }));
     await rig.store.remove("gone");
+    return { rig, options };
+  }
+
+  test("its input can't be read, so it fails by itself", async () => {
+    const { options } = await pickedThenGone('input: {x: "${pick.output.names[3]}"}, llm_config: {connection: gone}');
     const result = await advance(options);
     expect([result.status, result.failure?.nodeId]).toEqual(["failed", "b"]);
+  });
+
+  test("its connection is another provider's than its config asks for, so it is refused for that one", async () => {
+    const { rig, options } = await pickedThenGone('llm_config: {connection: "${pick.output.names[0]}", provider: xai}');
+    const before = rig.text();
+    const error = await rejected(advance(options));
+    expect(error).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "xai" });
+    expect(rig.text()).toBe(before);
   });
 });
 

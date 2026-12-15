@@ -177,6 +177,9 @@ const CURRENT = " (current)";
 const UNREAD_LOGINS = "(couldn't read the saved logins)\n";
 /** What marks, while the chat can't go on, a choice that finishes the turn that was cut. */
 const KEEPS_TURN = "finishes this turn";
+/** What a pick of a name the run can't rebind to the connection that has it now says, after why. */
+const REFUSED_PICK =
+  "(the model is unchanged; to use it, leave with /exit and go on from this chat with yian chat --resume)\n";
 
 /** The chat's own commands, beside `/exit`. */
 const COMMANDS: readonly PromptCommand[] = [
@@ -565,6 +568,8 @@ class ModelPicker {
   private connection: NamedConnection | null = null;
   /** The chat's state when its run can't go on, for the command that runs. */
   stuck: StuckChat | null = null;
+  /** The names a pick asked the run to rebind: each stands in the run for the connection it was rebound to. */
+  private readonly rebound = new Set<string>();
 
   private readonly options: ModelPickerOptions;
 
@@ -670,27 +675,37 @@ class ModelPicker {
       void note(`(model: ${sanitize(name)}, from the next reply)\n`).catch(() => {});
     };
     const action = { action: modelMessage(chosen, PERSON), by: { kind: "user", name: PERSON }, sent } as const;
-    if (stuck === null) return action;
+    if (stuck === null) {
+      // The connection that has the name now, which the run binds to it again, or refuses to.
+      if (!this.rebound.has(connection)) return action;
+      return { ...action, rebind: { [connection]: connection }, refused: REFUSED_PICK };
+    }
     if (!(stuck.fault instanceof ConnectionFault) || !this.keepsTurn(connection, models)) {
       return (await goOnAnew(terminal, chosen, stuck.unsent)) ? { exit: true, cancel: true } : null;
     }
     // The turn's own steps may start flows.
     take();
+    this.rebound.add(stuck.fault.connection);
     return { ...action, rebind: { [stuck.fault.connection]: connection } };
   }
 
   /**
    * Whether the connection `name` can stand in for the lost one in the turn that was cut: it is of the same
    * provider and method, and serves the turn's model, as its own or one of `models`. A turn that names none
-   * takes the connection's own, or the default.
+   * takes its connection's own, or the default: the stand-in's must be the one the lost one gave, if there was one.
    */
   private keepsTurn(name: string, models: readonly LoginModel[]): boolean {
     const { flagged, plainIo, store } = this.options;
     const on = connectionOf(name, plainIo.env, store);
     const lost = this.connection;
     if (on === null || (lost !== null && (on.provider !== lost.provider || on.method !== lost.method))) return false;
-    const model = this.current?.model ?? flagged ?? on.model ?? plainIo.env("YIAN_DEFAULT_MODEL");
-    return model === on.model || models.some((each) => each.connection === name && each.model === model);
+    const named = this.current?.model ?? flagged;
+    if (named === null) {
+      const fallback = plainIo.env("YIAN_DEFAULT_MODEL") ?? null;
+      const model = on.model ?? fallback;
+      return model !== null && (lost === null || model === (lost.model ?? fallback));
+    }
+    return named === on.model || models.some((each) => each.connection === name && each.model === named);
   }
 
   /**
@@ -1065,20 +1080,27 @@ export async function chat(
   const choices = deps.modelChoices ?? ((only?: string) => loginModels(connections, deps.auth, { only }));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.
   let typed: readonly Key[] = [];
+  /** The box holding `lines`, a line each, as a plain prompt does in one. */
+  const boxOf = (...lines: Draft[]): Draft => joinDrafts(lines, view === null ? " " : "\n");
+  /** The lines the chat `from` had no reply to, for the box of the one that goes on from it. */
+  const unanswered = (from: SessionSeed): Draft =>
+    boxOf(...from.unanswered.map((line) => (view === null ? [line] : textDraft(line))));
 
   /**
    * Run one chat, from `seed` when given (`picking`: from the one picked at its start), its log at
-   * `log` (a new run folder when absent), `draft` in its box; return its exit code, and what to go on with, if
-   * anything: the earlier chat `/resume` picked, or this one in a new run, `unanswered` in its box.
+   * `log` (a new run folder when absent), `draft` in its box, or else the lines the chat it goes on from had no
+   * reply to; return its exit code, and what to go on with, if anything: the earlier chat `/resume` picked, or
+   * this one in a new run, `unanswered` in its box.
    */
   const session = async (
     seed: SessionSeed | null,
     picking: readonly ChatSession[] | null,
     log: string | undefined,
     runId: string | undefined,
-    draft: Draft = [],
+    draft: Draft | null = null,
   ): Promise<{ code: number; next: ChatSession | Anew | null }> => {
     let next: ChatSession | Anew | null = null;
+    let firstBox = draft ?? (seed === null ? [] : unanswered(seed));
     // Named, so that the chat stays on it: a default changed meanwhile is the next chat's.
     const started = connectionOf(defaults.connection, env, connections) === null ? undefined : defaults.connection;
     const seeded = seededModel(seed);
@@ -1167,12 +1189,19 @@ export async function chat(
       auth: deps.auth,
       replaceFlags,
       goOnAnew: async (terminal, chosen, unsent) => {
-        const working = runs.live().filter((each) => each.status.status === "running");
-        if (working.length > 0) {
-          const names = working.map((each) => `${each.name} (${each.id})`).join(", ");
-          const label = `A new run ends the flows still working, ${names}`;
-          const answers = [{ title: "No, stay here" }, { title: "Yes, end them" }];
-          if ((await pick(terminal, label, answers)) !== 1) return false;
+        // Asked while a flow hasn't finished: one still working ends, one that waits is left with no chat to answer it.
+        const live = runs.live();
+        if (live.length > 0) {
+          for (const [working, what] of [
+            [true, "ends these flows, still working"],
+            [false, "leaves these flows waiting, with no chat to answer them"],
+          ] as const) {
+            const among = live.filter((each) => (each.status.status === "running") === working);
+            const names = among.map((each) => `${each.name} (${each.id})`).join(", ");
+            if (among.length > 0) await note(`(a new run ${what}: ${sanitize(names)})\n`);
+          }
+          const answers = [{ title: "No, stay here" }, { title: "Yes, start it" }];
+          if ((await pick(terminal, "Go on in a new run?", answers)) !== 1) return false;
         }
         let own: SessionSeed;
         try {
@@ -1184,10 +1213,8 @@ export async function chat(
           return false;
         }
         replaceFlags(chosen);
-        // A plain prompt holds one line.
-        const lines = own.unanswered.map((line) => (view === null ? [line] : textDraft(line)));
         // Its runs left waiting are listed as this one ends.
-        next = { seed: { ...own, waiting: [] }, draft: joinDrafts([...lines, ...unsent], view === null ? " " : "\n") };
+        next = { seed: { ...own, waiting: [] }, draft: boxOf(unanswered(own), ...unsent) };
         return true;
       },
     });
@@ -1211,6 +1238,7 @@ export async function chat(
         seed = await seedFrom(sessions[index]!, runsDir, out);
         if (seed === null) return 1;
         goOn(seed);
+        firstBox = unanswered(seed);
       }
       // Before the run starts, so its first reply can read them.
       if (seed !== null && !(await seedMediaOf(seed, fresh.path, out))) return 1;
@@ -1219,6 +1247,9 @@ export async function chat(
         // The count `/resume` showed for it.
         const summarized = seed.transcript.summary === "" ? "" : " and a summary";
         await note(`(going on from an earlier chat: ${seed.messages} messages${summarized})\n`);
+        if (seed.unkept) {
+          await note("(a line with no reply held an image, which isn't kept: only its text is back in the box)\n");
+        }
         if (seed.waiting.length > 0) {
           await note("(its runs left waiting aren't restarted)\n");
           await out.stderr.write(waitingLines(seed.waiting, plainOr(out.stderr), env));
@@ -1294,7 +1325,10 @@ export async function chat(
           onTyped: (keys) => {
             typed = keys;
           },
-          draft,
+          // Read once `start` has picked the chat it goes on from.
+          get draft() {
+            return firstBox;
+          },
           stuck: (fault) => {
             // A model picked to finish the turn that didn't isn't the chat's.
             runs.setLlmConfig(layerOf(models.current));
@@ -1341,7 +1375,7 @@ export async function chat(
     while (next !== null) {
       const from = "seed" in next ? next.seed : await seedFrom(next, runsDir, out);
       if (from === null) return 1;
-      ({ code, next } = await session(from, null, undefined, undefined, "seed" in next ? next.draft : []));
+      ({ code, next } = await session(from, null, undefined, undefined, "seed" in next ? next.draft : null));
     }
     return code;
   } finally {

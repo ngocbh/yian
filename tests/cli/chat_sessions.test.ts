@@ -468,8 +468,8 @@ async function losingChat(
     log,
     runId: "losing",
   });
-  const move = async (text: string, inbox = "owner_messages"): Promise<boolean> => {
-    await send(log, inbox, line(text));
+  const move = async (text: string | Record<string, unknown>, inbox = "owner_messages"): Promise<boolean> => {
+    await send(log, inbox, typeof text === "string" ? line(text) : text);
     try {
       await advance({ ...options, log });
       return false;
@@ -500,6 +500,32 @@ test(
     // What was queued waits for a turn of its own.
     expect(answered).toMatchObject({ title: "Old name", unanswered: ["two"] });
     expect(answered.transcript.history).toHaveLength(2);
+  },
+  TIMEOUT,
+);
+
+test(
+  "the seed of a chat that its connection stopped has the reports no reply read in its last turn, and those it read once",
+  async () => {
+    let there = true;
+    const replies = [textReply("re: one"), textReply("re: two")];
+    const { log, move, seed } = await losingChat(() => there, replies, { inputs: { title: "Named" } });
+    const report = (text: string) => ({ role: "user", author: "f (r1)", parts: [{ type: "text", text }] });
+    const said = async () =>
+      (await seed()).transcript.history.map((turn) => turn.map((each) => (each as { parts: { text?: string }[] }).parts[0]!.text));
+    expect(await move("one")).toBe(false);
+    there = false;
+    // One a turn read before it stopped, and one no move read.
+    expect(await move(report("first result"))).toBe(true);
+    await send(log, "owner_messages", report("second result"));
+    expect(await said()).toEqual([["one", "re: one", "first result", "second result"]]);
+    expect((await seed()).unanswered).toEqual([]);
+    there = true;
+    expect(await move("two")).toBe(false);
+    expect(await said()).toEqual([
+      ["one", "re: one"],
+      ["first result", "second result", "two", "re: two"],
+    ]);
   },
   TIMEOUT,
 );

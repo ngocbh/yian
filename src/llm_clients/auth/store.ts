@@ -103,6 +103,8 @@ export interface ConnectionStoreOptions {
   lockTimeoutMs?: number;
   /** How long before expiry a subscription token is refreshed, in milliseconds; finite, 0 or more (default 60 000). */
   refreshMarginMs?: number;
+  /** Called as a call starts to wait for the store's lock, which another holder has. */
+  onWait?: () => void;
 }
 
 /** Whether `value` has exactly the keys `keys`. */
@@ -425,6 +427,7 @@ class PrivateFile {
   /** How long before expiry a subscription token is refreshed, in milliseconds. */
   readonly refreshMarginMs: number;
   readonly #lockTimeoutMs: number;
+  readonly #onWait: (() => void) | undefined;
   // Named after a digest of the file's name, so a sweep never takes another store's temporary in
   // the folder, and a long name leaves room for it.
   readonly #temporary: string;
@@ -438,6 +441,7 @@ class PrivateFile {
       signal,
       lockTimeoutMs = LOCK_TIMEOUT_MS,
       refreshMarginMs = 60_000,
+      onWait,
     } = options;
     const home = () => homeDir(env);
     let target = path ?? (env("YIAN_AUTH_FILE") || null);
@@ -450,6 +454,7 @@ class PrivateFile {
     this.scheduler = scheduler;
     this.refreshMarginMs = refreshMarginMs;
     this.#lockTimeoutMs = lockTimeoutMs;
+    this.#onWait = onWait;
     this.#temporary = `.auth-${createHash("sha256").update(basename(this.path)).digest("hex").slice(0, 16)}-`;
     this.#login = `${this.#temporary}login-`;
     if (
@@ -579,7 +584,13 @@ class PrivateFile {
     const signal = options.signal === undefined ? this.signal : (options.signal ?? undefined);
     let lock: FileLock;
     try {
-      lock = await waitForLock(path, { private: true, timeoutMs: this.#lockTimeoutMs, signal, scheduler });
+      lock = await waitForLock(path, {
+        private: true,
+        timeoutMs: this.#lockTimeoutMs,
+        signal,
+        scheduler,
+        onBusy: this.#onWait,
+      });
     } catch (error) {
       if (signal?.aborted && error === signal.reason) throw error;
       if (!(error instanceof FileLockError)) throw accessError();

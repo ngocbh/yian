@@ -1267,7 +1267,9 @@ export async function signIn(
     // The sign-in asks for another.
     await io.stdout.write(`${error.message}\n`);
   }
-  const saving = new ConnectionStore(store.path, { env: io.env, signal });
+  // Told, as the save can wait up to the lock timeout.
+  const onWait = () => void io.stdout.write("(waiting for the saved logins…)\n").catch(() => {});
+  const saving = new ConnectionStore(store.path, { env: io.env, signal, onWait });
   const added = await saveLogin(saving, name, provider, login, sources, false, ctx, false);
   await io.stdout.write(savedNote(added));
   await io.stdout.write(saveNotes(saving, io, connectionCommands({}), added));

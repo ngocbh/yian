@@ -251,7 +251,7 @@ export interface InboxChatHost {
    * `fault`, printed after it. Absent, the chat ends then.
    */
   stuck?: ((fault: StuckChat["fault"]) => string) | null;
-  /** What the first prompt's box holds. */
+  /** What the first prompt's box holds, read once `start` has run. */
   draft?: Draft;
   /**
    * What a stopped chat prints, given its log: where the run is and how to go on; the
@@ -268,11 +268,18 @@ export interface InboxChatHost {
  * What a host's command does to the chat: send `action`, a message of `action` parts recording
  * what the person did, to the inbox as `by`, calling `sent` once the inbox took it; or end the
  * chat, as `/exit` does; or nothing (`null`). An action starts no turn: the run's next take reads
- * it with the next line. While the run is stuck, `rebind` (`advance`'s) first moves it on, and the
- * action is sent only if that did; and `cancel` ends the run too, for the host to go on from it in another.
+ * it with the next line. `rebind` (`advance`'s) first moves the run on, and the action is sent only if that
+ * did; a rebind the run refuses is noted with why, then `refused` unless the run is stuck. `cancel` ends the
+ * run too, for the host to go on from it in another.
  */
 export type ChatCommandOutcome =
-  | { action: unknown; by?: Author | null; sent?: () => void; rebind?: Readonly<Record<string, string>> }
+  | {
+      action: unknown;
+      by?: Author | null;
+      sent?: () => void;
+      rebind?: Readonly<Record<string, string>>;
+      refused?: string;
+    }
   | { exit: true; cancel?: true }
   | null;
 
@@ -656,7 +663,7 @@ export async function inboxChat(
   let interrupting: Promise<void> | null = null;
   // What was typed at a prompt a deadline or Esc took down, plus what Esc withdrew, shown again at
   // the next prompt.
-  let draft: Draft = host.draft ?? [];
+  let draft: Draft = [];
   // What stopped the run, when the chat stays open (`host.stuck`): until it goes on, only the user moves it.
   let fault: StuckChat["fault"] | null = null;
   // The lines entered meanwhile: not sent, they go back in the box once the run goes on.
@@ -1014,6 +1021,7 @@ export async function inboxChat(
       // What the host set up for the run.
       Object.assign(supplied, host.inputs);
     }
+    draft = host.draft ?? [];
     // Read once: every `advance` must pass the skills the run recorded at its start.
     const skills = host.skills !== undefined ? host.skills : await readGrantedSkills(flow, env.read, io);
     const hostTools = typeof host.tools === "function" ? host.tools(terminal) : (host.tools ?? {});
@@ -1427,7 +1435,15 @@ export async function inboxChat(
         return null;
       }
       if (outcome.rebind !== undefined) {
-        const moved = await moveOn(outcome.rebind);
+        let moved: RunResult;
+        try {
+          moved = await moveOn(outcome.rebind);
+        } catch (error) {
+          // Only while the run can go on: a stuck one's is noted as it stays stuck.
+          if (!(error instanceof RebindRefused)) throw error;
+          await note(`(${forTerminal(error.message, io.stderr)})\n${outcome.refused ?? ""}`);
+          return null;
+        }
         if (fault !== null || moved.status !== "waiting") return moved;
         return (await act(outcome)) ?? moved;
       }
@@ -1623,6 +1639,8 @@ export async function inboxChat(
   } catch (error) {
     releaseRaw();
     if (error instanceof HostStop || (error instanceof TerminalStopped && error.reason === "eof")) {
+      // Before how it ended, as a chat left with `/exit` says.
+      await printHeld();
       // A run that wrote nothing has nothing to go on from.
       await note(log === null || lastSeq(log) === undefined ? "chat cancelled\n" : stopped(error, log));
       return error instanceof HostStop ? 130 : 1;

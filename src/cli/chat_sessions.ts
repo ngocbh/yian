@@ -94,9 +94,22 @@ export function chosenModel(message: unknown, person: string): ModelChoice | nul
 /** The keys of what the user and the runs the chat started send it. */
 const LINE_KEYS: ReadonlySet<string> = new Set([`__start__.${CHAT_INBOX}`, `__start__.${CHAT_QUEUE}`]);
 
-/** The line the user typed that `message`, sent to the chat, is; null for a run's report or an action. */
-const typedLine = (message: unknown): string | null =>
-  (message as { author?: unknown } | null)?.author == null ? onlyText(message) : null;
+/**
+ * The line the user sent that `message`, sent to the chat, is: its text, and whether it held more, such as an
+ * image; null for a run's report or an action.
+ */
+function typedLine(message: unknown): { text: string; more: boolean } | null {
+  const { author, parts } = (message ?? {}) as { author?: unknown; parts?: unknown };
+  if (author != null || !Array.isArray(parts)) return null;
+  const texts = parts.flatMap((part) => (part?.type === "text" && typeof part.text === "string" ? [part.text] : []));
+  return { text: texts.join("\n"), more: texts.length < parts.length };
+}
+
+/** Whether `message`, sent to the chat, is a run's report: signed, and more than actions. */
+function isReport(message: unknown): boolean {
+  const { author, parts } = (message ?? {}) as { author?: unknown; parts?: unknown };
+  return author != null && Array.isArray(parts) && parts.some((part) => part?.type !== "action");
+}
 
 /** An earlier chat, as `/resume` lists it. */
 export interface ChatSession {
@@ -314,6 +327,8 @@ export interface SessionSeed {
   readonly waiting: WaitingChild[];
   /** The lines the user typed that had no reply when it ended, oldest first, but those they took back. */
   readonly unanswered: readonly string[];
+  /** Whether one of those lines held more than its text, such as an image, which `unanswered` doesn't keep. */
+  readonly unkept: boolean;
 }
 
 /** The keys in the chat's run log of a turn's state, its history as it starts, and the messages its reply adds to it. */
@@ -331,9 +346,9 @@ interface TurnState {
 
 /**
  * The seed a new chat takes from `session`: its transcript as its last reply or turn left it (the summary,
- * and every turn's messages, the actions no reply read joining the last), or as it started when it had none,
- * read by folding its log, and the model it chose, if it chose one; and its children in `runsDir`, and
- * theirs, left waiting or stopped.
+ * and every turn's messages, the actions and the runs' reports no reply read joining the last), or as it
+ * started when it had none, read by folding its log, and the model it chose, if it chose one; and its
+ * children in `runsDir`, and theirs, left waiting or stopped.
  *
  * @throws What `foldRunLog` throws for a log it can't replay.
  */
@@ -346,20 +361,27 @@ export async function sessionSeed(
   // Each built once the last is known: every turn's holds the whole history.
   let state = (): TurnState => ({ summary: "", history: [] });
   let compacted = state;
-  // The user's lines that no reply answered yet, by seq, and those of them that the run has read.
-  const lines = new Map<number, string>();
+  // The user's lines that no reply answered yet, and the runs' reports, by seq; and those that the run has read.
+  const lines = new Map<number, { text: string; more: boolean }>();
+  const reports = new Map<number, unknown>();
   const read = new Set<number>();
   for (const { entry, value } of folded.records) {
     const record = entry.envelope.record;
-    if (record instanceof InboxWithdrawnRecord) for (const seq of record.events) lines.delete(seq);
+    if (record instanceof InboxWithdrawnRecord) {
+      for (const seq of record.events) {
+        lines.delete(seq);
+        reports.delete(seq);
+      }
+    }
     if (record instanceof NodeStepRecord && record.step["kind"] === "steer") {
       for (const seq of record.step["from"] as readonly bigint[]) read.add(Number(seq));
     }
     if (!(record instanceof PoolCommitRecord)) continue;
     for (const seq of record.take?.events ?? []) read.add(seq);
     if (LINE_KEYS.has(record.key)) {
-      const text = typedLine(record.value?.value);
-      if (text !== null) lines.set(entry.seq, text);
+      const typed = typedLine(record.value?.value);
+      if (typed !== null) lines.set(entry.seq, typed);
+      else if (value !== null && isReport(record.value?.value)) reports.set(entry.seq, toHost(value.value));
     }
     if (value === null) continue;
     const held = () => toHost(value.value);
@@ -376,13 +398,17 @@ export async function sessionSeed(
         const { summary, history } = before();
         return { summary, history: [...history, ...(held() as unknown[][])] };
       };
-      for (const seq of read) lines.delete(seq);
+      for (const seq of read) {
+        lines.delete(seq);
+        reports.delete(seq);
+      }
     } else if (TURN_END.test(record.key)) state = held as () => TurnState;
   }
   // A chat that predates noted actions has none.
   const { summary, history, noted = [], title: named = null } = state();
   // A turn of their own would use up one that compaction keeps.
-  const turns = noted.length === 0 ? history : [...history.slice(0, -1), [...(history.at(-1) ?? []), ...noted]];
+  const late = [...noted, ...reports.values()];
+  const turns = late.length === 0 ? history : [...history.slice(0, -1), [...(history.at(-1) ?? []), ...late]];
   const transcript = { summary, history: turns };
   // A run an authoring run started, the chat's child's child, is the chat's too.
   const waiting = indexRows(runsDir).flatMap((row): WaitingChild[] => {
@@ -398,7 +424,9 @@ export async function sessionSeed(
   });
   const title = session.title ?? named;
   const messages = session.messages ?? spokenCount(turns);
-  return { log: session.log, transcript, model: session.chosen, title, messages, waiting, unanswered: [...lines.values()] };
+  const unanswered = [...lines.values()].flatMap(({ text }) => (text === "" ? [] : [text]));
+  const unkept = [...lines.values()].some(({ more }) => more);
+  return { log: session.log, transcript, model: session.chosen, title, messages, waiting, unanswered, unkept };
 }
 
 /**

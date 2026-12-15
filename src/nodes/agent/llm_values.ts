@@ -585,11 +585,10 @@ export function callTimeConfig(
  * @param agent.label The authored site of a synthesized agent's `llm_config`.
  * @param agent.callTime What run start fixed for a call-time agent; `null` for a static one, whose config
  *   run start checked.
- * @throws {ConnectionFault} The connection is gone or changed; or a static agent's now reaches another
- *   provider, or an API that refuses its provider block, though run start took them.
- * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection
- *   refuses its provider or provider block (`contract.input`, with the field's authored site when
- *   known).
+ * @throws {ConnectionFault} The connection is gone or changed, or reaches another provider than the config
+ *   asks for; or a static agent's reaches an API that refuses its provider block, though run start took it.
+ * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
+ *   its provider block (`contract.input`, with the field's authored site when known).
  */
 export function bindStart(
   config: Readonly<AgentConfig>,
@@ -610,6 +609,16 @@ export function bindStart(
     throw refused(error.message, null);
   }
   const connection = bound["_connection"] as Connection | null;
+  /** The fault of a connection that `text` says is now another than the config asks for. */
+  const changed = (current: Connection, text: string) =>
+    new ConnectionFault({
+      code: "provider.connection_changed",
+      connection: bound["connection"] as string,
+      provider: bound["provider"] as string,
+      recordedId: table.get(bound["connection"] as string)?.id ?? null,
+      currentId: current.id,
+      message: callTime === null ? `connection '${bound["connection"]}' changed since the run started: ${text}` : text,
+    });
   // A field of a call-time config, at its authored site; else what run start took, and refuses now.
   const refuse = (field: string, message: string, text = `${fieldWhere(site, [field])}${callsite}: ${message}`): Error => {
     if (callTime !== null || connection === null) {
@@ -619,17 +628,12 @@ export function bindStart(
           : (fieldOrigin(callTime.template, ["node", field]) ?? fieldOrigin(callTime.template, ["flow", field]));
       return refused(text, origin);
     }
-    return new ConnectionFault({
-      code: "provider.connection_changed",
-      connection: bound["connection"] as string,
-      provider: bound["provider"] as string,
-      recordedId: table.get(bound["connection"] as string)?.id ?? null,
-      currentId: connection.id,
-      message: `connection '${bound["connection"]}' changed since the run started: ${text}`,
-    });
+    return changed(connection, text);
   };
   if (connection !== null && connection.provider !== bound["provider"]) {
-    throw refuse("connection", otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string));
+    // A call-time agent's too: the login put back, or a rebind, lets the run go on.
+    const text = otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string);
+    throw changed(connection, `${fieldWhere(site, ["connection"])}${callsite}: ${text}`);
   }
   try {
     checkModelConfig(bound);

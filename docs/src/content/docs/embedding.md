@@ -16,7 +16,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
-| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `makeLoginFolder` (a private folder for a login [until it is checked](#pass-your-own-connections)), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file; no other `AuthError`'s names a file), `ConnectionFault` (a [connection a run can't use](/reference/#host-faults): its `code`, `connection`, the name the run asks for, and `memory`, the input of a memory with no login to embed with, which no rebind helps), `waitForRefreshes` (what to await [before you end the process](#end-the-process)) and `onRefreshes` (whether a token's refresh is out); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
+| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `makeLoginFolder` (a private folder for a login [until it is checked](#pass-your-own-connections)), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file; no other `AuthError`'s names a file), `ConnectionFault` (a [connection a run can't use](/reference/#host-faults): its `code`, `connection`, the name the run asks for, and `memory`, the input of a memory with no login to embed with, which no rebind helps), `ConnectionUnavailable` ([a connection the run can't have](#a-connection-the-run-cant-have)), `waitForRefreshes` (what to await [before you end the process](#end-the-process)) and `onRefreshes` (whether a token's refresh is out); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
 | `@ngocbh/yian/code-worker` | Import it only for its side effect, as a bundle entry (see [Bundling](#bundling)) |
 
 On Bun each import loads the TypeScript source; on Node it loads the built JavaScript. The event
@@ -289,8 +289,9 @@ const cases = new VectorDBMemory({ path, embedding, embed: defaultEmbed(env, { c
 await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow });
 ```
 
-- An agent that asks for another one, by name or by a default, finds it missing: the run doesn't start, or it
-  stops there with a `ConnectionFault` that says the host doesn't allow it.
+- An agent that asks for another one, by name or by a default, finds it missing: the run doesn't start (a
+  [`ConnectionUnavailable`](#a-connection-the-run-cant-have) whose `reason` is `not_allowed`), or it stops there
+  with a `ConnectionFault` that says the host doesn't allow it.
 - The log doesn't hold the list, only that `runFlow` was given one, or an `advance` that moved the run. So
   give it to each later `advance`. While the run hasn't ended, an `advance` that leaves it out is refused,
   and so is `yian run --resume`; `null` allows all.
@@ -304,6 +305,23 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
   its owner's run got. Pass `null` for all.
 - `[]` allows none. `undefined` is a `TypeError`, so a host whose lookup of its list finds nothing doesn't
   allow all.
+
+### A connection the run can't have
+
+When an agent asks for a connection the run can't have, `runFlow` refuses before it writes the log, with a
+`ConnectionUnavailable` from `@ngocbh/yian/llm_clients`. That is so for every agent whose connection a run's
+start knows: a static one, one whose `llm_config` reads only the run's inputs, and one in a child flow. It is a
+`RangeError` with:
+
+- `connection`: the name the flow asked for, or `null` when it asked for a default;
+- `provider`: the provider it asked for, else the one an `env:` name's variable is for, else `null`;
+- `reason`: `not_allowed` (not in [`allowConnections`](#limit-the-connections)), `no_such_connection`,
+  `variable_unset` (an `env:` connection whose variable isn't set) or `no_default` (the default names no
+  connection there is).
+
+Its message is in yian's terms, so say it in your own words if you like. Nothing started, so there is nothing to
+resume. An agent that asks for its connection only as it starts, such as one a value names, stops the run with a
+[`ConnectionFault`](/reference/#host-faults) instead.
 
 ### Rebind a connection
 

@@ -1410,19 +1410,14 @@ describe("ConnectionStore", () => {
         expect([label, error.message]).toEqual([label, message]);
       }
     }
+    // Without the store's path, which only a storage error names: a host may show it to anyone.
     const missing = [() => store.remove("gone"), () => store.rename("gone", "other"), () => store.setDefault("gone")];
     for (const edit of missing) {
       const error = await rejected(edit());
-      expect(error).toBeInstanceOf(AuthError);
-      expect(error.message).toBe(
-        `There is no connection 'gone'; run \`yian connection list --auth-file ${file}\` to list them`,
-      );
+      expect([error.constructor.name, error.message]).toEqual(["AuthError", "There is no connection 'gone'"]);
     }
-    // The environment's own store needs no option.
     const own = new ConnectionStore(null, { env: (name) => (name === "YIAN_AUTH_FILE" ? file : undefined) });
-    expect((await rejected(own.remove("gone"))).message).toBe(
-      "There is no connection 'gone'; run `yian connection list` to list them",
-    );
+    expect((await rejected(own.remove("gone"))).message).toBe("There is no connection 'gone'");
     expect(fs.existsSync(join(tmp, "auth"))).toBe(false);
   });
 
@@ -3215,10 +3210,7 @@ describe("ConnectionStore addFrom", () => {
       const error = await rejected(real.addFrom(other as ConnectionStore, name, { as }));
       return [error.constructor.name, error.message];
     };
-    expect(await refusal(unsaved, "work")).toEqual([
-      "AuthError",
-      `There is no connection 'work'; run \`yian connection list --auth-file ${unsaved.path}\` to list them`,
-    ]);
+    expect(await refusal(unsaved, "work")).toEqual(["AuthError", "There is no connection 'work'"]);
     expect(fs.readdirSync(tmp)).toEqual([]);
     await unsaved.add("work", full());
     const files = fs.readdirSync(dirname(unsaved.path));

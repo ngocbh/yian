@@ -48,7 +48,7 @@ import {
   type SavedConnection,
   type StoreState,
 } from "../llm_clients/auth/index.ts";
-import { checkReplaces, makeLoginFolder, takenName } from "../llm_clients/auth/store.ts";
+import { checkReplaces, makeLoginFolder, StorageError, takenName } from "../llm_clients/auth/store.ts";
 import {
   isProvider,
   LLM_CONFIG_KEYS,
@@ -156,6 +156,7 @@ interface Commands {
   /** Make it its provider's default only. */
   setProviderDefault(name: string): string;
   remove(name: string): string;
+  list(): string;
 }
 
 /** `yian connection`'s commands on the store the options `o` name (`commandStore`). */
@@ -168,7 +169,16 @@ function connectionCommands(o: ParsedArgs["options"]): Commands {
     setDefault: (name) => command(`default ${name}`),
     setProviderDefault: (name) => command(`default ${name} --provider-only`),
     remove: (name) => command(`remove ${name}`),
+    list: () => command("list"),
   };
+}
+
+/** The store's whole message for a name it has no connection under. */
+const NO_CONNECTION = /^There is no connection '[^']+'$/;
+
+/** Return `message`, and `commands`' way to list the connections when it is the store's word that a name has none. */
+function withList(message: string, commands: Commands): string {
+  return NO_CONNECTION.test(message) ? `${message}; run ${commands.list()} to list them` : message;
 }
 
 /** The line that says the store is empty. */
@@ -212,6 +222,12 @@ interface SetupContext {
 class TimeoutError extends Error {
   override name = "TimeoutError";
 }
+
+/**
+ * A command's own words for a failure, printed as an `AuthError` is. Not one: it may name the `--auth-file`
+ * the command was given, or the file a storage error names, and only a `StorageError` names a file.
+ */
+class CommandFailure extends Error {}
 
 /** Read `stdin` to its end and return its bytes. */
 async function readStdin(stdin: CliIo["stdin"]): Promise<Buffer> {
@@ -911,6 +927,8 @@ export async function modelAnswers(
     // is a run's too, and names the connection by its provider.
     const cause = failure instanceof AuthError ? failure.cause : null;
     const error = cause instanceof AuthError && !(cause instanceof ConnectionFault) ? cause : failure;
+    // The store's own fault, which the model's answer doesn't explain.
+    if (error instanceof StorageError) throw error;
     const message = error instanceof Error ? error.message : String(error);
     // Read again: the call may have refreshed a token.
     const folded = redactKeys(message, [...secrets, ...store.secrets(id)]).split(/\s+/).filter(Boolean).join(" ");
@@ -1130,7 +1148,7 @@ function onceDone<T>(done: string, read: () => T): T {
   try {
     return read();
   } catch (error) {
-    if (error instanceof AuthError) throw new AuthError(`${done}, but then: ${error.message}`);
+    if (error instanceof AuthError) throw new CommandFailure(`${done}, but then: ${error.message}`);
     throw error;
   }
 }
@@ -1377,8 +1395,9 @@ function commandStore(o: ParsedArgs["options"], { io, signal }: SetupContext): C
  * `work` gets the terminal its prompts ask on and the command's stop; with `finishes`, a second signal
  * doesn't end the process: after a stop it only saves a token's refresh.
  *
- * An `AuthError` is printed on stderr, or with `json` on stdout as a document whose error code is
- * `code`, an `error` event line with `events`.
+ * An `AuthError` or the command's own failure is printed on stderr, or with `json` on stdout as a document
+ * whose error code is `code`, an `error` event line with `events`. When it is the store's word that a name
+ * has no connection, it says to list them with `commands`.
  *
  * @returns 0; 1 when `work` fails, or is stopped, which prints `cancelled`; 130, printing nothing, when a
  *   `json` command is stopped.
@@ -1386,9 +1405,10 @@ function commandStore(o: ParsedArgs["options"], { io, signal }: SetupContext): C
 async function guarded(
   io: CliIo,
   deps: AuthDeps,
-  { json, code, events = false, cancelled = CANCELLED, finishes = false }: {
+  { json, code, commands, events = false, cancelled = CANCELLED, finishes = false }: {
     json: boolean;
     code: string;
+    commands: Commands;
     events?: boolean;
     cancelled?: string;
     finishes?: boolean;
@@ -1409,12 +1429,13 @@ async function guarded(
       await io.stderr.write(`${cancelled}\n`);
       return 1;
     }
-    if (!(error instanceof AuthError)) throw error;
+    if (!(error instanceof AuthError || error instanceof CommandFailure)) throw error;
+    const message = withList(error.message, commands);
     if (json) {
-      const failure = { code, message: error.message };
+      const failure = { code, message };
       await printJson(events ? { event: "error", error: failure } : { error: failure }, io.stdout);
     } else {
-      await io.stderr.write(`${forTerminal(error.message, io.stderr)}\n`);
+      await io.stderr.write(`${forTerminal(message, io.stderr)}\n`);
     }
     return 1;
   } finally {
@@ -1544,7 +1565,8 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
   const o = command.options;
   const json = o["json"] === true;
   const events = json && o["login"] === "device";
-  return guarded(io, deps, { json, code: "connection.failed", events }, async (guard) => {
+  const options = { json, code: "connection.failed", commands: connectionCommands(o), events };
+  return guarded(io, deps, options, async (guard) => {
     const ctx: SetupContext = { ...guard, io: json ? { ...io, stdout: io.stderr } : io, saysVariable: true };
     const name = asAuthError("", () => checkConnectionName(command.args["name"]));
     const provider = await addedProvider(o["provider"] as string | undefined, name, ctx);
@@ -1578,7 +1600,7 @@ export async function connectionAdd(command: ParsedArgs, io: CliIo, deps: AuthDe
 export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
   const o = command.options;
   const json = o["json"] === true;
-  return guarded(io, deps, { json, code: "connection.failed" }, async (ctx) => {
+  return guarded(io, deps, { json, code: "connection.failed", commands: connectionCommands(o) }, async (ctx) => {
     const store = commandStore(o, ctx);
     const state = store.read();
     const environment = envConnections(io.env, store);
@@ -1634,7 +1656,8 @@ export async function connectionRemove(command: ParsedArgs, io: CliIo, deps: Aut
   const name = command.args["name"] as string | undefined;
   const json = o["json"] === true;
   if ((name === undefined) !== (o["all"] === true)) throw new UsageError("Give either NAME or --all");
-  return guarded(io, deps, { json, code: "connection.failed", cancelled: EDIT_CANCELLED }, async (ctx) => {
+  const guard = { json, code: "connection.failed", commands: connectionCommands(o), cancelled: EDIT_CANCELLED };
+  return guarded(io, deps, guard, async (ctx) => {
     const store = commandStore(o, ctx);
     if (name === undefined) {
       const { removed, signIns, said } = await removeAll(store);
@@ -1676,7 +1699,8 @@ export async function connectionDefault(command: ParsedArgs, io: CliIo, deps: Au
   const o = command.options;
   const name = command.args["name"] as string;
   const providerOnly = o["provider-only"] === true;
-  return guarded(io, deps, { json: false, code: "connection.failed", cancelled: EDIT_CANCELLED }, async (ctx) => {
+  const guard = { json: false, code: "connection.failed", commands: connectionCommands(o), cancelled: EDIT_CANCELLED };
+  return guarded(io, deps, guard, async (ctx) => {
     const store = commandStore(o, ctx);
     const connection = await store.setDefault(name, { providerOnly });
     const said = providerOnly ? `Default ${connection.provider} connection: ${name}\n` : "";
@@ -1692,7 +1716,8 @@ export async function connectionDefault(command: ParsedArgs, io: CliIo, deps: Au
 export async function connectionRename(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}): Promise<number> {
   const o = command.options;
   const [from, to] = [command.args["from"] as string, command.args["to"] as string];
-  return guarded(io, deps, { json: false, code: "connection.failed", cancelled: EDIT_CANCELLED }, async (ctx) => {
+  const guard = { json: false, code: "connection.failed", commands: connectionCommands(o), cancelled: EDIT_CANCELLED };
+  return guarded(io, deps, guard, async (ctx) => {
     const store = commandStore(o, ctx);
     const connection = await store.rename(from, to);
     await io.stdout.write(`Renamed connection ${from} to ${to}; it keeps its id, so unfinished runs on it can go on\n`);
@@ -1715,7 +1740,8 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
   const o = command.options;
   const json = o["json"] === true;
   const name = command.args["name"] as string;
-  const guard = { json, code: "connection.failed", cancelled: CHECK_CANCELLED, finishes: true };
+  const commands = connectionCommands(o);
+  const guard = { json, code: "connection.failed", commands, cancelled: CHECK_CANCELLED, finishes: true };
   return guarded(io, deps, guard, async ({ signal, ...ctx }) => {
     const store = commandStore(o, { signal, ...ctx });
     const connection = store.require(name);
@@ -1736,7 +1762,7 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
     } catch (error) {
       if (!(error instanceof AuthError) && !(error instanceof ModelListError)) throw error;
       if (error instanceof AuthError) {
-        throw signInEnded(error) ? new AuthError(offerSignIn(error.message, signIn)) : error;
+        throw signInEnded(error) ? new CommandFailure(offerSignIn(error.message, signIn)) : error;
       }
       listingError = error.message;
     }
@@ -1761,7 +1787,7 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
       const count = `${models.length} model${models.length === 1 ? "" : "s"}`;
       said = `Connection ${name}: its endpoint lists ${count}, ${listed ? `${model} among them` : `but not ${model}`}`;
     }
-    if (problem !== null) throw new AuthError(`${said}; ${model} didn't answer: ${problem}`);
+    if (problem !== null) throw new CommandFailure(`${said}; ${model} didn't answer: ${problem}`);
     if (json) {
       const listing = { models: models === null ? null : [...models], listing_error: listingError };
       return printJson({ connection: connectionDocument(connection), model, ...listing, answered: !listed }, io.stdout);
@@ -2098,7 +2124,7 @@ export async function models(command: ParsedArgs, io: CliIo, deps: AuthDeps = {}
       error = {
         code: timedOut ? "models.timeout" : "models.failed",
         // Without the name: the store's message has it, unless it could be a pasted key.
-        message: `Couldn't list the connection's models: ${failure.message}`,
+        message: `Couldn't list the connection's models: ${withList(failure.message, connectionCommands({}))}`,
         status: failure.status === null ? null : BigInt(failure.status),
       };
     } finally {

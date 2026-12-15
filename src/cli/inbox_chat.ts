@@ -268,9 +268,10 @@ export interface InboxChatHost {
  * What a host's command does to the chat: send `action`, a message of `action` parts recording
  * what the person did, to the inbox as `by`, calling `sent` once the inbox took it; or end the
  * chat, as `/exit` does; or nothing (`null`). An action starts no turn: the run's next take reads
- * it with the next line. `rebind` (`advance`'s) first moves the run on, and the action is sent only if that
- * did; a rebind the run refuses is noted with why, then `refused` unless the run is stuck. `cancel` ends the
- * run too, for the host to go on from it in another.
+ * it with the next line. `rebind` is `advance`'s: while the run is stuck (`StuckChat`), the run moves on with it
+ * first, and the action is sent only if that did, a refusal noted with why; else it goes with the run's next move,
+ * which reads the action, and a refusal then is noted, the move going on without it. `cancel` ends the run too,
+ * for the host to go on from it in another.
  */
 export type ChatCommandOutcome =
   | {
@@ -278,7 +279,6 @@ export type ChatCommandOutcome =
       by?: Author | null;
       sent?: () => void;
       rebind?: Readonly<Record<string, string>>;
-      refused?: string;
     }
   | { exit: true; cancel?: true }
   | null;
@@ -668,6 +668,8 @@ export async function inboxChat(
   let fault: StuckChat["fault"] | null = null;
   // The lines entered meanwhile: not sent, they go back in the box once the run goes on.
   const unsent: Draft[] = [];
+  // A host command's rebind, for the run's next move (`ChatCommandOutcome`).
+  let carried: Readonly<Record<string, string>> | null = null;
   // Whether a host's command runs: a stop then closes its prompt.
   let commanding = false;
   // The lines sent from the framed box, by seq, as the box held them: Esc puts one it withdraws
@@ -1328,7 +1330,7 @@ export async function inboxChat(
         const stranded = [...liveSeqs.splice(0), ...(held ? [] : news.splice(0)), ...notes.splice(0)];
         if (settled.status !== "waiting" || fault !== null || stranded.length === 0) break;
         if (!stranded.some((seq) => seq > lastWaitingSeq(path))) break;
-        settled = await moveStep(() => move({ log: path, checkLlmConfigs, memory, ...shared }));
+        settled = await moveStep(() => moveRun());
       }
       return settled;
     };
@@ -1357,10 +1359,21 @@ export async function inboxChat(
             ...shared,
           })
         : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, rebind, ...shared });
+    /** Move the run on with `rebind`, else with a command's, which goes with the move that reads its action. */
+    const moveRun = async (rebind: Readonly<Record<string, string>> | null = null): Promise<RunResult> => {
+      const riding = rebind === null ? carried : null;
+      carried = null;
+      try {
+        return await move({ log: path, checkLlmConfigs, memory, rebind: rebind ?? riding, ...shared });
+      } catch (error) {
+        // The connections changed since the command: the run keeps the ones it has.
+        if (riding === null || !(error instanceof RebindRefused)) throw error;
+        await note(`(${forTerminal(error.message, io.stderr)})\n`);
+        return move({ log: path, checkLlmConfigs, memory, ...shared });
+      }
+    };
     const advanceRun = (rebind: Readonly<Record<string, string>> | null = null) =>
-      settle(() =>
-        lastSeq(path) === undefined ? begin() : move({ log: path, checkLlmConfigs, memory, rebind, ...shared }),
-      );
+      settle(() => (lastSeq(path) === undefined ? begin() : moveRun(rebind)));
     const moveOn = (rebind: Readonly<Record<string, string>> | null = null) => inTurn(() => advanceRun(rebind));
     /**
      * Close the inbox, as `/exit` does, and move the run on. A run that ended under the chat (a
@@ -1434,20 +1447,16 @@ export async function inboxChat(
         fault = null;
         return null;
       }
-      if (outcome.rebind !== undefined) {
-        let moved: RunResult;
-        try {
-          moved = await moveOn(outcome.rebind);
-        } catch (error) {
-          // Only while the run can go on: a stuck one's is noted as it stays stuck.
-          if (!(error instanceof RebindRefused)) throw error;
-          await note(`(${forTerminal(error.message, io.stderr)})\n${outcome.refused ?? ""}`);
-          return null;
-        }
-        if (fault !== null || moved.status !== "waiting") return moved;
-        return (await act(outcome)) ?? moved;
+      const { rebind } = outcome;
+      if (rebind === undefined) return act(outcome);
+      if (stuck === null) {
+        // Sent plainly too, so it starts no turn: the rebind waits for the move that reads it.
+        return act({ ...outcome, sent: () => ((carried = { ...carried, ...rebind }), outcome.sent?.()) });
       }
-      return act(outcome);
+      // A refusal is noted as the run stays stuck.
+      const moved = await moveOn(rebind);
+      if (fault !== null || moved.status !== "waiting") return moved;
+      return (await act(outcome)) ?? moved;
     };
     /** Send the action of `outcome` to the inbox; null when nothing moved. */
     const act = async (outcome: Extract<ChatCommandOutcome, { action: unknown }>): Promise<RunResult | null> => {

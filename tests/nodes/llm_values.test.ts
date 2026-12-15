@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Env } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
 import type { DeclaredTypes } from "../../src/expr/expressions.ts";
+import { ApiKeyCredentials } from "../../src/llm_clients/auth/common.ts";
 import { ConnectionStore } from "../../src/llm_clients/auth/store.ts";
 import { mergeLlmConfig, SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { defaultsView } from "../../src/llm_clients/connection.ts";
@@ -37,6 +38,7 @@ import {
   typeNullable,
   typesNullable,
   valueLeaves,
+  writesProvider,
 } from "../../src/nodes/agent/llm_values.ts";
 import { BindingError } from "../../src/nodes/binding.ts";
 import { Binding, ContractOrigins, type ValuePath, ValueContract, ValueTemplate } from "../../src/nodes/contracts.ts";
@@ -668,6 +670,15 @@ test("agentLabel adds the callsite when nested", () => {
   expect(agentLabel("adaptive_questions llm_config", "outer/sub")).toBe("adaptive_questions llm_config in 'outer/sub'");
 });
 
+test("writesProvider says whether a layer as written may set the provider", () => {
+  for (const layer of [{ provider: "openai" }, new ValueTemplate({ provider: "${pick.output}" }), new Binding("${input.cfg}")]) {
+    expect(writesProvider(layer)).toBe(true);
+  }
+  for (const layer of [{}, null, { provider: null }, { connection: "work" }, new ValueTemplate({ connection: "${pick.output}" })]) {
+    expect(writesProvider(layer)).toBe(false);
+  }
+});
+
 test("fieldWhere names a field under its subject", () => {
   expect(fieldWhere("node 'a' llm_config", ["openai", "temperature"])).toBe("node 'a' llm_config.openai.temperature");
   expect(fieldWhere("node 'a' llm_config", [])).toBe("node 'a' llm_config");
@@ -703,7 +714,8 @@ describe("callTimeConfig", () => {
     const template = splitLayers(node, flow, true, contractNullable)!;
     const callTime = new CallTimeLLM({ path: "chat", base, template });
     const layered = callTimeConfig(template, pool({}, { pick }), callTime, { label: null });
-    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime });
+    const setsProvider = writesProvider(node) || writesProvider(flow);
+    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime, setsProvider });
   }
 
   test("a resolved config is canonical, with its connection", () => {
@@ -735,6 +747,18 @@ describe("callTimeConfig", () => {
     expect(error.message.startsWith("node 'chat' llm_config.openai: ")).toBe(true);
     expect(error.message).toContain("`openai.max_output_tokens`");
     expect(error.message).toContain("ChatGPT subscription");
+    expect(error.origin).toEqual(origin);
+  });
+
+  test("a connection of another provider than its layers ask for fails at the field that names it", async () => {
+    await store().add("work", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-work-secret"), model: "claude-x" });
+    const origin = new OriginRef("node/connection");
+    const node = new ValueTemplate({ provider: "openai", model: "gpt-x", connection: "${pick.output}" }, [[["connection"], origin]]);
+
+    const error = bindingError(() => config(node, {}, "work"));
+
+    expect(error.failureCode).toBe("contract.input");
+    expect(error.message).toBe("node 'chat' llm_config.connection: connection 'work' is a connection of provider anthropic, not openai");
     expect(error.origin).toEqual(origin);
   });
 

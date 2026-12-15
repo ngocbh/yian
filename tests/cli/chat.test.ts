@@ -48,6 +48,8 @@ import {
   namingRequest,
   responsesText,
   serving,
+  SUMMARIZER_FIRST_LINE,
+  systemText,
   textReply,
   withFetch,
 } from "../helpers/run_state_fixtures.ts";
@@ -2253,6 +2255,28 @@ describe("a chat whose connection is lost", () => {
     return { chatting, model, enter, rest, logs, signals, stdin, stdout, stderr, screen };
   }
 
+  type Chat = Awaited<ReturnType<typeof chatOnWork>>;
+
+  /** In `chat`, lose `work` and finish the turn on `spare`, which stands in for it then; then save `work` again. */
+  async function onSpare({ enter, rest }: Chat) {
+    await store().remove("work");
+    await save("spare");
+    await enter("again", HINT);
+    await enter("/model", "  4. ");
+    await enter("1", "re: again", true);
+    await rest();
+    await save("work");
+  }
+
+  /** Pick `work/<model>` in `chat` with `/model`, then wait until `text` is printed. */
+  async function pickWork({ enter, stderr }: Chat, model: string, text: string) {
+    await enter("/model", "Model for the next replies");
+    const shown = () => stderr().split("Model for the next replies").at(-1)!;
+    const row = new RegExp(`(\\d)\\. work/${model.replaceAll(".", "\\.")}[ \\n]`);
+    await until(() => row.test(shown()));
+    await enter(row.exec(shown())![1]!, text);
+  }
+
   /** The connections `log` was rebound to, by the names its run asked for. */
   const rebounds = (log: string) =>
     readRunLog(log).flatMap(({ record }) =>
@@ -2276,10 +2300,11 @@ describe("a chat whose connection is lost", () => {
         "Model for the next replies:\n" +
           "  1. other/claude-opus-5-5 · anthropic\n" +
           "  2. spare/grok-4.3 · finishes this turn · xai\n" +
-          "  3. spare/grok-4 · finishes this turn · xai\n" +
+          "  3. spare/grok-4 · xai\n" +
           "  4. env:XAI_API_KEY/grok-4.3 · finishes this turn · x…\n" +
-          "  5. env:XAI_API_KEY/grok-4 · finishes this turn · xai\n",
+          "  5. env:XAI_API_KEY/grok-4 · xai\n",
       );
+      // Another model of a connection that can finish the turn finishes it with the turn's, then answers.
       await enter("3", "re: again", true);
       await rest();
       expect(stderr()).toContain("(model: spare/grok-4, from the next reply)\n");
@@ -2297,27 +2322,17 @@ describe("a chat whose connection is lost", () => {
   test(
     "a later pick of the name its run rebound goes to the login that has the name now, or is refused, saying why",
     async () => {
-      const { chatting, enter, rest, logs, stdin, stderr } = await chatOnWork();
-      await store().remove("work");
-      await save("spare");
-      await enter("again", HINT);
-      await enter("/model", "  4. ");
-      await enter("1", "re: again", true);
-      await rest();
-      await save("work");
-      const pickWork = async (model: string, text: string) => {
-        await enter("/model", "Model for the next replies");
-        const row = new RegExp(`(\\d)\\. work/${model}`);
-        await until(() => row.test(stderr().split("Model for the next replies").at(-1)!));
-        await enter(row.exec(stderr().split("Model for the next replies").at(-1)!)![1]!, text);
-      };
-      await pickWork("grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      const chat = await chatOnWork();
+      const { chatting, enter, rest, logs, stdin } = chat;
+      await onSpare(chat);
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
       await enter("more", "re: more", true);
       await rest();
       await store().remove("work");
       await save("work", "anthropic");
       const before = readRunLog(logs()[0]!).length;
       await pickWork(
+        chat,
         "claude-opus-5-5",
         "(the run can't rebind 'work' there: it bound a connection of provider xai, and that one's is anthropic)\n" + REFUSED,
       );
@@ -2326,6 +2341,106 @@ describe("a chat whose connection is lost", () => {
       const { code, access } = await chatting;
       expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3", "work/grok-4.3"]]);
       expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }, { work: "work" }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a later pick of the name its run rebound starts no turn: a chat past its compaction budget makes no call until the next line",
+    async () => {
+      // Long replies, so each turn's compaction past the fourth asks the model for a summary.
+      const long = (request: Request) => textReply(`re: ${request.messages.at(-1)!.text().slice(0, 20)} ${"x".repeat(9000)}`);
+      const chat = await chatOnWork({ answer: long });
+      const { chatting, model, enter, rest, logs, stdin } = chat;
+      for (const line of ["one", "two", "three", "four"]) {
+        await enter(line, `re: ${line}`, true);
+        await rest();
+      }
+      await onSpare(chat);
+      const [log] = logs();
+      const [before, calls] = [readRunLog(log!).length, model.requests.length];
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      // Only the pick is in the log.
+      const added = readRunLog(log!).slice(before).map(({ record }) => record);
+      expect(added.map((record) => (record instanceof PoolCommitRecord ? record.key : record.constructor.name))).toEqual([
+        "__start__.owner_messages",
+      ]);
+      expect(model.requests).toHaveLength(calls);
+      await enter("more", "re: more", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      expect(code).toBe(0);
+      expect(builtWith(access).at(-1)).toBe("work/grok-4.3");
+      expect(rebounds(log!)).toEqual([{ work: "spare" }, { work: "work" }]);
+      // One turn read the two picks and the line, after one compaction.
+      const summaries = model.requests.slice(calls).filter((request) => systemText(request).startsWith(SUMMARIZER_FIRST_LINE));
+      expect([model.requests.length - calls, summaries.length]).toEqual([2, 1]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a pick's rebind goes with the next move only: the login saved again after it stops the chat, as any change does",
+    async () => {
+      const chat = await chatOnWork();
+      const { chatting, enter, rest, logs, stdin } = chat;
+      await onSpare(chat);
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      await enter("more", "re: more", true);
+      await rest();
+      await store().remove("work");
+      await save("work");
+      await enter("again", "the chat can't go on: connection 'work' this run uses changed since the run bound it; ");
+      stdin.write(`/exit${ENTER}`);
+      expect((await chatting).code).toBe(1);
+      expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }, { work: "work" }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a later pick whose login is saved again for another provider before the next line leaves the run its connection, saying why",
+    async () => {
+      const chat = await chatOnWork();
+      const { chatting, enter, rest, logs, stdin } = chat;
+      await onSpare(chat);
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      await store().remove("work");
+      await save("work", "anthropic");
+      await enter("more", "(the run can't rebind 'work' there: it bound a connection of provider xai, and that one's is anthropic)\n");
+      await until(() => chat.stdout().includes("re: more"));
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3", "spare/grok-4.3"]]);
+      expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a flow the chat starts whose agent asks another provider of the chat's connection fails at that field",
+    async () => {
+      const child = "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'work'\"}\n" +
+        "  w: {kind: agent, prompt: hi, llm_config: {provider: anthropic, model: m, connection: '${pick.output}'}}\n" +
+        "output: ${w.output}\n";
+      writeFileSync(join(root, "f.yaml"), child);
+      const script = [callReply(["flows_start", { flow: "f.yaml", inputs: {} }, "c1"]), callReply(["flows_wait", { run: "r1", seconds: 30 }, "c2"])];
+      const { chatting, model, stdin, stdout, screen } = await chatOnWork({
+        first: null,
+        answer: () => script.shift() ?? textReply("done"),
+      });
+      stdin.write(`run f${ENTER}`);
+      await until(() => screen().includes("Run f.yaml"));
+      stdin.write(ENTER);
+      await until(() => stdout().includes("done"));
+      stdin.write(`/exit${ENTER}`);
+      expect((await chatting).code).toBe(0);
+      const field = "node 'w' llm_config.connection: connection 'work' is a connection of provider xai, not anthropic";
+      const read = model.requests.flatMap((request) => [...request.messages.map((message) => message.text()), ...toolResults(request)]);
+      expect(read.some((text) => text.includes(field))).toBe(true);
+      expect(read.join("\n")).not.toContain("only a person can fix");
     },
     TIMEOUT,
   );
@@ -2378,7 +2493,7 @@ describe("a chat whose connection is lost", () => {
       await enter("/model", "  5. ");
       expect(stderr()).toContain(
         "Model for the next replies:\n  1. old/grok-4.3 · xai\n" +
-          "  2. work/grok-4.3 · finishes this turn · xai\n  3. work/grok-4 · finishes this turn · xai\n",
+          "  2. work/grok-4.3 · xai\n  3. work/grok-4 · finishes this turn · xai\n",
       );
       await enter("3", "re: again", true);
       await rest();
@@ -2431,6 +2546,34 @@ describe("a chat whose connection is lost", () => {
   );
 
   test(
+    "a model picked with /model before the loss is the one marked to finish the turn",
+    async () => {
+      const chat = await chatOnWork();
+      const { chatting, enter, rest, stdin, stderr } = chat;
+      await pickWork(chat, "grok-4", "(model: work/grok-4, from the next reply)\n");
+      await enter("next", "re: next", true);
+      await rest();
+      await store().remove("work");
+      await save("spare");
+      await enter("again", HINT);
+      await enter("/model", "  4. ");
+      expect(stderr()).toContain(
+        "Model for the next replies:\n" +
+          "  1. spare/grok-4.3 · xai\n" +
+          "  2. spare/grok-4 · finishes this turn · xai\n" +
+          "  3. env:XAI_API_KEY/grok-4.3 · xai\n" +
+          "  4. env:XAI_API_KEY/grok-4 · finishes this turn · xai\n",
+      );
+      await enter("2", "re: again", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "work/grok-4", "spare/grok-4"]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a turn that names no model is finished only by a connection whose own model is the one the turn had",
     async () => {
       const { chatting, enter, rest, logs, stdin, stderr } = await chatOnWork();
@@ -2443,7 +2586,7 @@ describe("a chat whose connection is lost", () => {
           "  1. spare/grok-4 · xai\n" +
           "  2. spare/grok-4.3 · xai\n" +
           "  3. env:XAI_API_KEY/grok-4.3 · finishes this turn · x…\n" +
-          "  4. env:XAI_API_KEY/grok-4 · finishes this turn · xai\n",
+          "  4. env:XAI_API_KEY/grok-4 · xai\n",
       );
       await enter("2", "(going on from an earlier chat: 2 messages)\n");
       await rest();
@@ -2476,6 +2619,36 @@ describe("a chat whose connection is lost", () => {
       await until(() => logs().length === 2);
       stdin.write(CTRL_C);
       expect((await chatting).code).toBe(130);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a later pick of the name its run rebound, its login saved again with another method, is refused, saying why",
+    async () => {
+      const listModels: typeof listing = async () => ["gpt-5.5"];
+      const login = { provider: "openai", model: "gpt-5.5" };
+      await store().add("paid", { ...login, credentials: new ApiKeyCredentials("key-of-paid") });
+      const chat = await chatOnWork({ options: { connection: "paid" }, deps: { auth: { listModels } } });
+      const { chatting, enter, rest, logs, stdin, stderr } = chat;
+      await store().add("spare", { ...login, credentials: new ApiKeyCredentials("key-of-spare") });
+      await store().remove("paid");
+      await enter("again", HINT);
+      await enter("/model", "  2. ");
+      await enter(/(\d)\. spare\/gpt-5\.5 · finishes this turn/.exec(stderr())![1]!, "re: again", true);
+      await rest();
+      const tokens = { accessToken: "access", refreshToken: "refresh", expiresAt: 4102444800, accountId: "acct-1" };
+      await store().add("paid", { ...login, credentials: new OAuthCredentials(tokens) });
+      const before = readRunLog(logs()[0]!).length;
+      await enter("/model", "Model for the next replies");
+      const shown = () => stderr().split("Model for the next replies").at(-1)!;
+      await until(() => /\d\. paid\/gpt-5\.5/.test(shown()));
+      const why = "(the run can't rebind 'paid' there: it bound a connection whose method is api_key, and that one's is subscription)\n";
+      await enter(/(\d)\. paid\/gpt-5\.5/.exec(shown())![1]!, why + REFUSED);
+      expect(readRunLog(logs()[0]!)).toHaveLength(before);
+      stdin.write(`/exit${ENTER}`);
+      expect((await chatting).code).toBe(0);
+      expect(rebounds(logs()[0]!)).toEqual([{ paid: "spare" }]);
     },
     TIMEOUT,
   );

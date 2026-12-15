@@ -417,15 +417,17 @@ included, or your saved logins can't be read, even as the chat starts, a chat at
 - Enter tries again, for when you have put it right.
 - `/model` offers the models of every connection, the environment's too, and `/provider` can add one. A model marked
   `finishes this turn` answers the line the chat stopped at: its connection has the lost one's provider and login
-  method, and serves the turn's model, or, when the chat chose none, has the lost one's model as its own. With any
+  method, and it is the turn's model, or, when the chat chose none, the lost one's own and that connection's. Another
+  model of such a connection finishes the turn too, with the turn's model, then answers your next lines. With any
   other, the chat goes on in a new run, as `/resume` does, with what your flows reported, and your lines that had
   no reply are in the box again for you to send; an image in one isn't kept. A new run ends the flows still
   working and leaves those that wait with no chat to answer them, so the chat names them and asks first.
 - A line you type isn't sent. It is in the box again once the chat goes on.
 
 Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
-you add again under that name later moves the name to it; if that login is another provider's or logs in another
-way, the pick is refused, and `yian chat --resume` after `/exit` goes on in a new run that can use it.
+you add again under that name later moves the name to it, from your next line; if that login is another provider's
+or logs in another way, the pick is refused, and `yian chat --resume` after `/exit` goes on in a new run that can use
+it.
 
 `/exit` leaves the chat. `yian chat --resume` goes on from it later, on the connections you have by then, unless it
 stopped as it started. Off a terminal, the chat ends at once.

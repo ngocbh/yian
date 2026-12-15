@@ -20,6 +20,7 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
+import { reprText } from "../diagnostics.ts";
 import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import { AuthError, ConnectionFault, ConnectionStore, type SavedConnection } from "../llm_clients/auth/index.ts";
 import {
@@ -180,6 +181,20 @@ const KEEPS_TURN = "finishes this turn";
 /** What a pick of a name the run can't rebind to the connection that has it now says, after why. */
 const REFUSED_PICK =
   "(the model is unchanged; to use it, leave with /exit and go on from this chat with yian chat --resume)\n";
+
+/**
+ * Why the run refuses to rebind `name`, which stands for `standIn` there, to `now`, as `advance` says it: they
+ * differ in provider or login method. `null` when they don't.
+ */
+function rebindRefusal(name: string, standIn: NamedConnection, now: NamedConnection): string | null {
+  for (const [field, has] of [["provider", "of provider"], ["method", "whose method is"]] as const) {
+    if (standIn[field] !== now[field]) {
+      const why = `it bound a connection ${has} ${standIn[field]}, and that one's is ${now[field]}`;
+      return `the run can't rebind ${reprText(name)} there: ${why}`;
+    }
+  }
+  return null;
+}
 
 /** The chat's own commands, beside `/exit`. */
 const COMMANDS: readonly PromptCommand[] = [
@@ -568,8 +583,8 @@ class ModelPicker {
   private connection: NamedConnection | null = null;
   /** The chat's state when its run can't go on, for the command that runs. */
   stuck: StuckChat | null = null;
-  /** The names a pick asked the run to rebind: each stands in the run for the connection it was rebound to. */
-  private readonly rebound = new Set<string>();
+  /** The names a pick asked the run to rebind, each with the connection that stands for it there now. */
+  private readonly rebound = new Map<string, NamedConnection>();
 
   private readonly options: ModelPickerOptions;
 
@@ -636,7 +651,7 @@ class ModelPicker {
       const title = `${choiceName(each)}${each === shown ? CURRENT : ""}`;
       const provider = providers.get(each.connection);
       const marks = [
-        ...(stuck && this.keepsTurn(each.connection, models) ? [KEEPS_TURN] : []),
+        ...(stuck && this.finishesTurn(each, models) ? [KEEPS_TURN] : []),
         ...(provider === undefined || provider === each.connection ? [] : [provider]),
       ];
       return marks.length === 0 ? { title } : { title, detail: marks.join(" · ") };
@@ -659,7 +674,7 @@ class ModelPicker {
     { connection, provider, model }: LoginModel,
     models: readonly LoginModel[],
   ): Promise<ChatCommandOutcome> {
-    const { runs, view, note, replaceFlags, goOnAnew } = this.options;
+    const { runs, view, note, replaceFlags, goOnAnew, plainIo, store } = this.options;
     const { stuck } = this;
     const chosen = { connection, model };
     const name = choiceName(chosen);
@@ -676,17 +691,33 @@ class ModelPicker {
     };
     const action = { action: modelMessage(chosen, PERSON), by: { kind: "user", name: PERSON }, sent } as const;
     if (stuck === null) {
-      // The connection that has the name now, which the run binds to it again, or refuses to.
-      if (!this.rebound.has(connection)) return action;
-      return { ...action, rebind: { [connection]: connection }, refused: REFUSED_PICK };
+      const standIn = this.rebound.get(connection);
+      if (standIn === undefined) return action;
+      // The connection that has the name now, which the run binds to it with the move that reads the pick.
+      const now = connectionOf(connection, plainIo.env, store);
+      const refusal = now === null ? null : rebindRefusal(connection, standIn, now);
+      if (refusal === null) return { ...action, rebind: { [connection]: connection } };
+      await note(`(${refusal})\n${REFUSED_PICK}`);
+      return null;
     }
     if (!(stuck.fault instanceof ConnectionFault) || !this.keepsTurn(connection, models)) {
       return (await goOnAnew(terminal, chosen, stuck.unsent)) ? { exit: true, cancel: true } : null;
     }
     // The turn's own steps may start flows.
     take();
-    this.rebound.add(stuck.fault.connection);
+    this.rebound.set(stuck.fault.connection, connectionOf(connection, plainIo.env, store)!);
     return { ...action, rebind: { [stuck.fault.connection]: connection } };
+  }
+
+  /**
+   * Whether `choice` is the model that answers the cut turn: its connection can stand in (`keepsTurn`), and it is
+   * the turn's model, or, for a turn that names none, the connection's own, else the default.
+   */
+  private finishesTurn(choice: ModelChoice, models: readonly LoginModel[]): boolean {
+    const { flagged, plainIo, store } = this.options;
+    if (!this.keepsTurn(choice.connection, models)) return false;
+    const own = () => connectionOf(choice.connection, plainIo.env, store)?.model ?? plainIo.env("YIAN_DEFAULT_MODEL");
+    return choice.model === (this.current?.model ?? flagged ?? own());
   }
 
   /**

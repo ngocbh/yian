@@ -10,6 +10,7 @@ import {
   checkRequestedName,
   checkSavedName,
   isRequestedName,
+  validateApiVersion,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -239,8 +240,8 @@ function isLoginMethod(value: unknown): value is LoginMethod {
 }
 
 /**
- * Return the checked organization, project and sorted header names of a connection of `provider`
- * and `method`. Throws `AuthError` if it can't send them.
+ * Return the checked organization, project, sorted header names and API version of a connection of
+ * `provider` and `method`. Throws `AuthError` if it can't send them.
  */
 function checkSettings(
   provider: string,
@@ -248,11 +249,13 @@ function checkSettings(
   organization: unknown,
   project: unknown,
   headerNames: unknown[],
-): [organization: string | null, project: string | null, headerNames: readonly string[]] {
+  apiVersion: unknown,
+): [organization: string | null, project: string | null, headerNames: readonly string[], apiVersion: string | null] {
   const openaiKey = provider === "openai" && method === "api_key";
   if (!openaiKey && (organization !== null || project !== null)) {
     throw new AuthError("organization and project are only for an openai API-key login");
   }
+  if (provider !== "azure" && apiVersion !== null) throw new AuthError("an API version is only for an azure login");
   if (method !== "api_key" && headerNames.length > 0) {
     throw new AuthError("Connection headers are only for an API-key login");
   }
@@ -268,7 +271,8 @@ function checkSettings(
     }
     const limit = current().maxConnectionHeaders;
     if (names.length > limit) throw new YianRangeError(`headers must have at most ${limit} headers`);
-    return [checkedOrganization, checkedProject, Object.freeze(names.sort(compareCodeUnits))];
+    const checkedVersion = apiVersion === null ? null : validateApiVersion(apiVersion, "the API version");
+    return [checkedOrganization, checkedProject, Object.freeze(names.sort(compareCodeUnits)), checkedVersion];
   } catch (error) {
     if (error instanceof RangeError) throw new AuthError(`Invalid connection: ${error.message}`);
     throw error;
@@ -384,8 +388,9 @@ export class ConnectionFault extends AuthError {
  * to: never with userinfo, a query or a fragment, and `https://` (or `http://` to loopback)
  * unless `method` is `"none"`; a subscription's is exactly `SUBSCRIPTION_ENDPOINT`.
  * `organization` and `project` are the OpenAI ids an `openai` API key sends; `headerNames` names,
- * sorted, the extra headers its API key sends, whose values stay with the secret. `model` is the
- * default model. Throws `AuthError` if a field is invalid.
+ * sorted, the extra headers its API key sends, whose values stay with the secret. `apiVersion` is the
+ * Azure OpenAI API version an `azure` connection's calls send; `null` reads `OPENAI_API_VERSION` at
+ * each call. `model` is the default model. Throws `AuthError` if a field is invalid.
  */
 export class SavedConnection {
   readonly name: string;
@@ -395,6 +400,7 @@ export class SavedConnection {
   readonly endpoint: string;
   readonly organization: string | null;
   readonly project: string | null;
+  readonly apiVersion: string | null;
   readonly headerNames: readonly string[];
   readonly model: string;
 
@@ -407,6 +413,7 @@ export class SavedConnection {
     model: unknown;
     organization?: unknown;
     project?: unknown;
+    apiVersion?: unknown;
     headerNames?: unknown;
   }) {
     const { id, provider, method, endpoint, model } = fields;
@@ -438,12 +445,13 @@ export class SavedConnection {
     this.id = id;
     this.provider = provider;
     this.method = method;
-    [this.organization, this.project, this.headerNames] = checkSettings(
+    [this.organization, this.project, this.headerNames, this.apiVersion] = checkSettings(
       provider,
       method,
       organization,
       project,
       headerNames,
+      fields.apiVersion ?? null,
     );
     this.model = model;
     Object.freeze(this);

@@ -2073,6 +2073,19 @@ function refusal(status: number, message: string): globalThis.Response {
  * An Azure resource whose deployment answers "OK" through `api` and refuses the other API as Azure
  * refuses an operation a deployment doesn't serve (HTTP 400 `OperationNotSupported`).
  */
+/** The API versions each request `azure` recorded sent. */
+const versionsSent = (azure: ReturnType<typeof recorder>) =>
+  azure.requests.map((sent) => new URL(sent.url).searchParams.getAll("api-version"));
+
+/** An Azure key's connection fields at `r.openai.azure.com`, saved with `apiVersion` unless it is null. */
+const azureLogin = (key: string, apiVersion: string | null = null) => ({
+  provider: "azure",
+  credentials: new ApiKeyCredentials(key),
+  model: "dep",
+  endpoint: "https://r.openai.azure.com/",
+  ...(apiVersion === null ? {} : { apiVersion }),
+});
+
 function azureServing(api: "chat" | "responses" | "neither"): Replier {
   return (sent) => {
     const responses = new URL(sent.url).pathname === "/openai/responses";
@@ -2667,8 +2680,8 @@ describe("connection add: other providers", () => {
     expect(result.out).toBe(
       "Using the azure key in AZURE_OPENAI_API_KEY\n" +
         "Deployment dep answered through the Responses API, not Chat Completions; set api: responses in the " +
-        `llm_config of runs that use it\nSaved connection azure: azure, api_key, model dep, endpoint ${endpoint}\n` +
-        "Default connection: azure\n",
+        `llm_config of runs that use it\nSaved connection azure: azure, api_key, model dep, endpoint ${endpoint}, ` +
+        "API version 2025-03-01-preview\nDefault connection: azure\n",
     );
     expect(c.store.get("azure")!.model).toBe("dep");
   });
@@ -2717,15 +2730,112 @@ describe("connection add: other providers", () => {
     expect(azure.requests).toHaveLength(1);
   });
 
-  // Azure setup requires the api version.
-  test("azure setup requires the API version", async () => {
+  test("azure setup saves the --api-version given, over OPENAI_API_VERSION, checks the deployment with it, and says so", async () => {
     const c = checks();
-    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" });
-    expect(result).toMatchObject({ code: 1, err: "Azure needs OPENAI_API_VERSION set to its API version (runs read it too)\n" });
-    expect(result.output).not.toContain("AZURE_OPENAI_API_KEY");
-    expect(c.answers()).toEqual([]);
-    expect(c.fake.listings).toEqual([]);
-    expect(existsSync(c.path)).toBe(false);
+    c.env["AZURE_OPENAI_API_KEY"] = "private-key";
+    c.env["OPENAI_API_VERSION"] = "2024-02-01";
+    const endpoint = "https://r.openai.azure.com/";
+    const azure = recorder(azureServing("chat"));
+    const options = { endpoint, model: "dep", "api-version": "2025-03-01-preview" };
+    const result = await runAdd(c, "azure", options, { chatModel: realChatModel(azure.send) });
+    expect([result.code, result.err]).toEqual([0, ""]);
+    expect(versionsSent(azure)).toEqual([["2025-03-01-preview"]]);
+    expect(c.store.get("azure")?.apiVersion).toBe("2025-03-01-preview");
+    expect(result.out).toContain(
+      `Saved connection azure: azure, api_key, model dep, endpoint ${endpoint}, API version 2025-03-01-preview\n`,
+    );
+  });
+
+  test("without --api-version, azure setup saves OPENAI_API_VERSION's, so the connection no longer reads it", async () => {
+    const c = checks();
+    c.env["AZURE_OPENAI_API_KEY"] = "private-key";
+    c.env["OPENAI_API_VERSION"] = "2024-10-21";
+    const azure = recorder(azureServing("chat"));
+    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", model: "dep" }, { chatModel: realChatModel(azure.send) });
+    expect(result.code).toBe(0);
+    expect([versionsSent(azure), c.store.get("azure")?.apiVersion]).toEqual([[["2024-10-21"]], "2024-10-21"]);
+  });
+
+  test("with neither, a terminal is asked for the API version after the key, and off one the command names the flag", async () => {
+    const c = checks();
+    c.env["AZURE_OPENAI_API_KEY"] = "private-key";
+    const endpoint = "https://r.openai.azure.com/";
+    const fake = fakeTerminal([endpoint, "2025 03", "private-key", " 2025-03-01-preview ", "dep"]);
+    const result = await runAdd(c, "azure", {}, { terminal: fake.terminal });
+    expect(result.code).toBe(0);
+    const VERSION = { kind: "text", label: "Azure OpenAI API version (for example 2025-03-01-preview):", secret: false };
+    expect(fake.asked).toEqual([
+      { kind: "text", label: "Azure OpenAI endpoint (https://<resource>.openai.azure.com/):", secret: false },
+      VERSION,
+      { kind: "text", label: "Deployment name:", secret: false },
+    ]);
+    expect(fake.refusals).toEqual([
+      "The API version must be 1 to 64 letters, digits, dots, hyphens and underscores",
+      "An API version can't be or hold an API key or a header value yian has, as list shows it",
+    ]);
+    expect(c.store.get("azure")?.apiVersion).toBe("2025-03-01-preview");
+
+    const before = readFileSync(c.path);
+    const off = await runAdd(c, "azure", { endpoint, model: "dep" });
+    expect(off).toMatchObject({
+      code: 1,
+      err: "Authentication needs --api-version when no interactive terminal is available\n",
+    });
+    expect(c.answers()).toHaveLength(1);
+    expect(readFileSync(c.path)).toEqual(before);
+  });
+
+  test.each([
+    ["--api-version", { "api-version": "2025/03" }, {}],
+    ["OPENAI_API_VERSION", {}, { OPENAI_API_VERSION: "2025/03" }],
+  ])("a terminal isn't asked anything when %s has another form", async (field, options, env) => {
+    const c = checks();
+    Object.assign(c.env, env);
+    const fake = fakeTerminal([]);
+    const result = await runAdd(c, "azure", { endpoint: "https://r.openai.azure.com/", ...options }, { terminal: fake.terminal });
+    expect([result.code, result.err, fake.asked]).toEqual([1, `${field} must be 1 to 64 letters, digits, dots, hyphens and underscores\n`, []]);
+  });
+
+  test("an API version given, from the variable or typed, that holds another login's key or the environment's is refused before anything is sent", async () => {
+    const c = checks();
+    await c.store.add("gpu", { provider: "vllm", credentials: new ApiKeyCredentials("private-gpu-key"), model: "m", endpoint: "https://gpu.example/v1" });
+    Object.assign(c.env, { AZURE_OPENAI_API_KEY: "private-key", XAI_API_KEY: "private-envkey" });
+    const endpoint = "https://r.openai.azure.com/";
+    const before = readFileSync(c.path);
+    const refused = "An API version can't be or hold an API key or a header value yian has, as list shows it";
+    for (const version of ["v-private-gpu-key", "private-envkey"]) {
+      for (const env of [{}, { OPENAI_API_VERSION: version }]) {
+        Object.assign(c.env, env);
+        const given = Object.keys(env).length === 0 ? { "api-version": version } : {};
+        const result = await runAdd(c, "azure", { endpoint, model: "dep", ...given });
+        delete c.env["OPENAI_API_VERSION"];
+        expect([result.code, result.err]).toEqual([1, `${refused}\n`]);
+        expect(result.output).not.toContain("private-");
+      }
+    }
+    expect([c.answers(), readFileSync(c.path)]).toEqual([[], before]);
+    const fake = fakeTerminal(["v-private-gpu-key", "2025-03-01-preview"]);
+    expect((await runAdd(c, "azure", { endpoint, model: "dep" }, { terminal: fake.terminal })).code).toBe(0);
+    expect(fake.refusals).toEqual([refused]);
+    expect(c.answers()).toHaveLength(1);
+    expect(c.store.get("azure")?.apiVersion).toBe("2025-03-01-preview");
+  });
+
+  test.each([
+    ["an --api-version of another form", { "api-version": "2025-03-01&x=1" }, {}, "--api-version must be 1 to 64 letters, digits, dots, hyphens and underscores"],
+    ["an --api-version shaped like a key", { "api-version": "sk-proj-private" }, {}, "--api-version can't look like an API key"],
+    ["an OPENAI_API_VERSION of another form", {}, { OPENAI_API_VERSION: "2025/03" }, "OPENAI_API_VERSION must be 1 to 64 letters, digits, dots, hyphens and underscores"],
+    ["an --api-version that holds the key", { "api-version": "v-private-key" }, {}, "An API version can't be or hold an API key or a header value yian has, as list shows it"],
+    ["an --api-version for another provider", { "api-version": "2025-03-01-preview", provider: "anthropic" }, {}, "--api-version applies only to azure"],
+  ])("%s is refused before anything is sent or saved", async (_, options, env, message) => {
+    const c = checks();
+    Object.assign(c.env, { AZURE_OPENAI_API_KEY: "private-key", ANTHROPIC_API_KEY: "private-key", ...env });
+    const { provider = "azure", ...rest } = options as Record<string, string>;
+    const where = provider === "azure" ? { endpoint: "https://r.openai.azure.com/" } : {};
+    const result = await runAdd(c, provider, { ...where, model: "dep", ...rest });
+    expect([result.code, result.err]).toEqual([1, `${message}\n`]);
+    expect(result.output).not.toContain("private");
+    expect([c.answers(), c.fake.listings, existsSync(c.path)]).toEqual([[], [], false]);
   });
 
   // Provider setup sends headers to listing and reply check.
@@ -3391,7 +3501,6 @@ describe("connection add", () => {
     ["plain http for openai", ["openai", "--endpoint", "http://gw.example/v1"], `--endpoint ${HTTPS}`],
     ["plain http for vllm's key", ["vllm", "--endpoint", "http://gpu-box:8000/v1"], `--endpoint ${HTTPS}`],
     ["userinfo for ollama", ["ollama", "--endpoint", `http://user:${PASTED}@box:11434`], `--endpoint ${BASE}`],
-    ["azure's API version unset", ["azure", "--endpoint", "https://r.openai.azure.com/"], "Azure needs OPENAI_API_VERSION set to its API version (runs read it too)"],
   ])("refuses %s, sending and saving nothing", async (_, argv, message) => {
     const c = adding({ SET: "private-key", ANTHROPIC_API_KEY: "private-key", OPENAI_API_KEY: "private-key", VLLM_API_KEY: "private-key" });
     expect(await c.add([...argv, "--model", "m1"])).toEqual({
@@ -3412,7 +3521,7 @@ describe("connection add", () => {
 
   test("no option takes a secret, and one put where it doesn't belong is never shown", async () => {
     // Every option, each with a pasted key as its value. A new one fails here until it is sorted.
-    const refused = ["provider", "method", "login", "endpoint", "api-key-env"];
+    const refused = ["provider", "method", "login", "endpoint", "api-key-env", "api-version"];
     // Not secrets: shown in a listing. A header's value is one, and its variable may be a pasted one.
     const shown = ["header", "model", "organization", "project", "auth-file"];
     const flags = ["default", "json"];
@@ -3439,6 +3548,7 @@ describe("connection add", () => {
       ["openai", "--api-key", PASTED],
       ["openai", `--api-key=${PASTED}`],
       ["openai", "--key", PASTED, "--model", "m1"],
+      ["azure", "--endpoint", "https://r.openai.azure.com/", "--api-version", PASTED],
     ]) {
       for (const also of [[], ["--json"]]) {
         const c = adding({ OPENAI_API_KEY: "private-key", BAD: "private\nbad" });
@@ -3647,6 +3757,7 @@ describe("connection add", () => {
         model: "m1",
         organization: null,
         project: null,
+        api_version: null,
         header_names: ["X-G"],
       },
       replaced: false,
@@ -3692,6 +3803,7 @@ describe("connection add", () => {
           model: "gpt-test",
           organization: null,
           project: null,
+          api_version: null,
           header_names: [],
         },
         replaced: false,
@@ -3897,6 +4009,7 @@ describe("connection list", () => {
       model: "gpt-a",
       organization: "org-1",
       project: null,
+      api_version: null,
       header_names: ["X-Team"],
     });
     expect(connections.find((each: { name: string }) => each.name === "env:ANTHROPIC_API_KEY")).toEqual({
@@ -3908,7 +4021,45 @@ describe("connection list", () => {
       model: null,
       organization: null,
       project: null,
+      api_version: null,
       header_names: [],
+    });
+  });
+
+  test("an Azure connection shows the API version it is saved with, or the variable's it reads; --json the saved one", async () => {
+    const ENV = "https://env.openai.azure.com/";
+    const vars = { AZURE_OPENAI_API_KEY: "private-env", AZURE_OPENAI_ENDPOINT: ENV, OPENAI_API_VERSION: "2024-02-01" };
+    const { store, env, call } = await threeConnections(vars);
+    await store.add("az", azureLogin("private-az", "2025-03-01-preview"));
+    await store.add("old", azureLogin("private-old"));
+    const AZ = "  az: azure, api_key, model dep, endpoint https://r.openai.azure.com/, API version 2025-03-01-preview (azure default)\n";
+    const OLD = "  old: azure, api_key, model dep, endpoint https://r.openai.azure.com/";
+    const FROM = ", API version 2024-02-01 from OPENAI_API_VERSION\n";
+    let { code, out } = await call("list");
+    expect(code).toBe(0);
+    expect(out).toContain(AZ);
+    // Only Azure's calls read the variable.
+    expect(out).toContain("  work: openai, api_key, model gpt-a, endpoint https://api.openai.com/v1, organization org-1, headers X-Team\n");
+    expect(out).toContain(`${OLD}${FROM}`);
+    expect(out).toContain(`  env:AZURE_OPENAI_API_KEY: azure, api_key, endpoint ${ENV}${FROM}`);
+    // A value that may be a pasted key, or is one yian has, isn't shown.
+    for (const value of ["sk-proj-private-version", "2024/private-version", "private-old"]) {
+      env["OPENAI_API_VERSION"] = value;
+      ({ out } = await call("list"));
+      expect(out).toContain(`${OLD}, API version from OPENAI_API_VERSION\n`);
+      expect(out).not.toContain(value);
+    }
+    delete env["OPENAI_API_VERSION"];
+    ({ out } = await call("list"));
+    expect(out).toContain(AZ);
+    expect(out).toContain(`${OLD}\n`);
+    expect(out).toContain(`  env:AZURE_OPENAI_API_KEY: azure, api_key, endpoint ${ENV}\n`);
+    const { connections } = JSON.parse((await call("list", "--json")).out);
+    expect(Object.fromEntries(connections.map((each: { name: string; api_version: unknown }) => [each.name, each.api_version]))).toMatchObject({
+      az: "2025-03-01-preview",
+      old: null,
+      work: null,
+      "env:AZURE_OPENAI_API_KEY": null,
     });
   });
 
@@ -4431,7 +4582,7 @@ describe("connection check", () => {
     const { id } = c.store.get("work")!;
     const work = {
       name: "work", id, provider: "openai", method: "api_key", endpoint: OPENAI, model: "gpt-a",
-      organization: "org-1", project: null, header_names: ["X-Team"],
+      organization: "org-1", project: null, api_version: null, header_names: ["X-Team"],
     };
     const document = async (...argv: string[]) => {
       const result = await c.call([...argv, "--json"]);
@@ -4453,6 +4604,39 @@ describe("connection check", () => {
         },
       },
     ]);
+  });
+
+  test("an Azure deployment is asked with its saved API version, or --api-version's, which is saved nowhere", async () => {
+    const c = await checking();
+    await c.store.add("az", azureLogin("private-az", "2025-03-01-preview"));
+    await c.store.add("old", azureLogin("private-old"));
+    c.env["OPENAI_API_VERSION"] = "2024-02-01";
+    const before = c.saved();
+    const azure = recorder(azureServing("chat"));
+    const deps = { chatModel: realChatModel(azure.send) };
+    const answered = "azure lists no models; dep answered a prompt";
+    expect(await c.call(["az"], deps)).toEqual({ code: 0, out: `Connection az: ${answered} (API version 2025-03-01-preview)\n`, err: "" });
+    expect((await c.call(["az", "--api-version", "2024-10-21"], deps)).out).toBe(`Connection az: ${answered} (API version 2024-10-21)\n`);
+    expect((await c.call(["old"], deps)).out).toBe(`Connection old: ${answered} (API version 2024-02-01 from OPENAI_API_VERSION)\n`);
+    expect((await c.call(["old", "--api-version", "2024-10-21"], deps)).out).toBe(`Connection old: ${answered} (API version 2024-10-21)\n`);
+    expect(versionsSent(azure)).toEqual([["2025-03-01-preview"], ["2024-10-21"], ["2024-02-01"], ["2024-10-21"]]);
+    expect(c.saved()).toBe(before);
+    const { id } = c.store.get("az")!;
+    const document = JSON.parse((await c.call(["az", "--api-version", "2024-10-21", "--json"], deps)).out);
+    expect([document.connection.id, document.connection.api_version, document.answered]).toEqual([id, "2025-03-01-preview", true]);
+
+    delete c.env["OPENAI_API_VERSION"];
+    const unset = await c.call(["old"], deps);
+    expect([unset.code, unset.out]).toEqual([1, ""]);
+    expect(unset.err).toContain("provider azure needs OPENAI_API_VERSION");
+    expect(await c.call(["work", "--api-version", "2024-10-21"], deps)).toEqual({ code: 1, out: "", err: "--api-version applies only to azure\n" });
+    expect(await c.call(["az", "--api-version", "2024/10"], deps)).toEqual({
+      code: 1,
+      out: "",
+      err: "--api-version must be 1 to 64 letters, digits, dots, hyphens and underscores\n",
+    });
+    expect(azure.requests).toHaveLength(5);
+    expect(c.saved()).toBe(before);
   });
 
   test("a note about the model goes to stderr beside the --json document", async () => {
@@ -4975,12 +5159,18 @@ describe("a sign-in to Azure for a host", () => {
   const RESOURCE = "https://r.openai.azure.com/";
   const PROMPTED = "https://typed.openai.azure.com/";
   const ENDPOINT = "Azure OpenAI endpoint (https://<resource>.openai.azure.com/):";
+  const VERSION = "Azure OpenAI API version (for example 2025-03-01-preview):";
 
   /** Sign in with `env`, and return what was said and asked, in order, and the saved connection. */
   async function signsIn(env: Record<string, string>) {
     const c = adding({ OPENAI_API_VERSION: "v", ...env });
     const shown: string[] = [];
-    const answers: Record<string, string> = { [ENDPOINT]: PROMPTED, "azure API key:": "private-typed", "Deployment name:": "dep" };
+    const answers: Record<string, string> = {
+      [ENDPOINT]: PROMPTED,
+      "azure API key:": "private-typed",
+      [VERSION]: "2025-03-01-preview",
+      "Deployment name:": "dep",
+    };
     const terminal: NonNullable<AuthDeps["terminal"]> = {
       askText: async (label) => {
         shown.push(label);
@@ -4994,18 +5184,41 @@ describe("a sign-in to Azure for a host", () => {
     expect(await signIn(c.store, "work", "azure", io, { terminal, deps: c.deps, signal })).toBe("dep");
     const saved = c.store.get("work")!;
     expect(c.answers().map((each) => each.slice(2))).toEqual([["private-typed", saved.endpoint]]);
-    return { shown: shown.slice(0, shown.indexOf("Deployment name:")), endpoint: saved.endpoint };
+    return { shown: shown.slice(0, shown.indexOf("Deployment name:")), endpoint: saved.endpoint, apiVersion: saved.apiVersion };
   }
+
+  test("asks for the API version after the key when OPENAI_API_VERSION is unset, as `yian connection add` does", async () => {
+    expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE, OPENAI_API_VERSION: "" })).toEqual({
+      shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:", VERSION],
+      endpoint: RESOURCE,
+      apiVersion: "2025-03-01-preview",
+    });
+  });
+
+  test.each([
+    ["of another form, as a space a .env left", "2024-10-21 ", "OPENAI_API_VERSION must be 1 to 64 letters, digits, dots, hyphens and underscores"],
+    ["shaped like a key", "sk-proj-version", "OPENAI_API_VERSION can't look like an API key"],
+    ["holding the key typed", "v-private-typed", "An API version can't be or hold an API key or a header value yian has, as list shows it"],
+  ])("doesn't offer an OPENAI_API_VERSION %s: it says it is ignored, and asks", async (_, variable, why) => {
+    const signed = await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE, OPENAI_API_VERSION: variable });
+    expect(signed).toEqual({
+      shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:", `${why}; OPENAI_API_VERSION is ignored\n`, VERSION],
+      endpoint: RESOURCE,
+      apiVersion: "2025-03-01-preview",
+    });
+    expect(signed.shown.join("")).not.toContain(variable.trim());
+  });
 
   test("says which endpoint its variable names before it asks for the key", async () => {
     expect(await signsIn({ AZURE_OPENAI_ENDPOINT: RESOURCE })).toEqual({
       shown: [`Using the endpoint in AZURE_OPENAI_ENDPOINT: ${RESOURCE}\n`, "azure API key:"],
       endpoint: RESOURCE,
+      apiVersion: "v",
     });
   });
 
   test("asks for an endpoint when the variable is unset, or says why it can't be used", async () => {
-    const asked = { shown: [ENDPOINT, "azure API key:"], endpoint: PROMPTED };
+    const asked = { shown: [ENDPOINT, "azure API key:"], endpoint: PROMPTED, apiVersion: "v" };
     expect(await signsIn({})).toEqual(asked);
     rmSync(join(tmp, "auth"), { recursive: true });
     expect(await signsIn({ AZURE_OPENAI_ENDPOINT: `https://${PASTED}@r.example/` })).toEqual({

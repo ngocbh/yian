@@ -42,6 +42,7 @@ expect:
       model: gpt-a
       organization: null
       project: null
+      api_version: null
       header_names: []
     model: gpt-a
     models: [gpt-a, gpt-b]

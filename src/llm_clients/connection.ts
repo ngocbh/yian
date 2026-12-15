@@ -694,6 +694,8 @@ export interface ConnectionAccess {
   readonly endpoint: string;
   /** The user name and password written in `OLLAMA_BASE_URL`, sent as Basic auth. */
   readonly basic?: readonly [user: string, password: string];
+  /** A saved Azure connection's API version; else Azure's calls read `OPENAI_API_VERSION`. */
+  readonly apiVersion?: string | null;
 }
 
 /**
@@ -767,7 +769,8 @@ export async function connectionCredentials(
     throw error;
   }
   if (!isBound(stored.connection, connection)) throw fault("provider.connection_changed", id);
-  return { credentials: stored.credentials, endpoint: stored.connection.endpoint };
+  const { endpoint, apiVersion } = stored.connection;
+  return { credentials: stored.credentials, endpoint, apiVersion };
 }
 
 /**
@@ -921,8 +924,8 @@ export function scrubCallCredentials<T>(
  *
  * `id` is `env_` and 32 hex digits (`envConnectionId`). `endpoint` is where its calls go: the
  * provider's base-URL variable (`PROVIDER_BASE_URL_ENV`) when set, else its built-in endpoint,
- * never with credentials. It has no organization, project, headers or default model. Its secret
- * stays in the environment.
+ * never with credentials. It has no organization, project, headers, API version or default model.
+ * Its secret stays in the environment, and Azure's calls read `OPENAI_API_VERSION`.
  */
 export interface EnvConnection {
   readonly name: string;
@@ -932,6 +935,7 @@ export interface EnvConnection {
   readonly endpoint: string;
   readonly organization: null;
   readonly project: null;
+  readonly apiVersion: null;
   readonly headerNames: readonly string[];
   readonly model: null;
 }
@@ -1070,7 +1074,7 @@ export function envConnections(env: Env = processEnv, store: ConnectionStore | f
       const [endpoint, hashed] =
         secret === null ? keylessEndpoint(provider, env, store) : [keyedEndpoint(provider, env, store), secret];
       const id = envConnectionId(variable, endpoint, hashed);
-      const fields = { organization: null, project: null, headerNames: Object.freeze([]), model: null };
+      const fields = { organization: null, project: null, apiVersion: null, headerNames: Object.freeze([]), model: null };
       connections.set(name, Object.freeze({ name, id, provider, method, endpoint, ...fields }));
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;

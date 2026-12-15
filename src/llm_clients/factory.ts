@@ -7,8 +7,8 @@
  * plugin loading and no SDK. A route's endpoint, key and headers all come from one connection, saved or
  * the environment's, through one read (`connectionCredentials`), so a key goes only to its own endpoint.
  * The environment is read only through the injected `env` (default `processEnv`), at build: what
- * `connection.ts` reads to bind a connection and for its credentials, and `OPENAI_API_VERSION` for Azure, whose
- * empty value counts as unset.
+ * `connection.ts` reads to bind a connection and for its credentials, and `OPENAI_API_VERSION` for an Azure
+ * connection saved without an API version, or the environment's; an empty value counts as unset.
  */
 
 import { type Env, processEnv } from "../defaults.ts";
@@ -195,17 +195,17 @@ function vendorModel(provider: string, resolved: Resolved, wiring: Wiring): Rout
 
 /**
  * Build the Azure OpenAI route: the deployment's `chat/completions` at the resource endpoint, or
- * `openai/responses` for a call `sendsToResponses`, with `api-version` from `OPENAI_API_VERSION`. A key
- * goes as `api-key`, an AD token as a bearer token.
+ * `openai/responses` for a call `sendsToResponses`, with the `api-version` query value the connection
+ * is saved with, else `OPENAI_API_VERSION`'s. A key goes as `api-key`, an AD token as a bearer token.
  *
- * Throws `RangeError` if `OPENAI_API_VERSION` is unset or empty.
+ * Throws `RangeError` if the connection has no API version and `OPENAI_API_VERSION` is unset or empty.
  */
 function azureModel(resolved: Resolved, wiring: Wiring): RouteModel {
   const { model, block, access, connection } = resolved;
   const { key, secretHeaders } = keyOf(access);
   const endpoint = azureResourceEndpoint(access.endpoint);
   const auth = connection.method === "ad_token" ? new BearerAuth(key!) : new HeaderKeyAuth("api-key", key!);
-  const version = wiring.env("OPENAI_API_VERSION");
+  const version = access.apiVersion ?? wiring.env("OPENAI_API_VERSION");
   if (!version) {
     throw new YianRangeError(
       "provider azure needs OPENAI_API_VERSION, the Azure OpenAI API version (for example " +

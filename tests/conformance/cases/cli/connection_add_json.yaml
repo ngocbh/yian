@@ -23,7 +23,7 @@ expect:
     format: yian.cli.v1
     connection: {name: claude, id: c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, provider: anthropic, method: api_key,
                   endpoint: "https://api.anthropic.com", model: claude-a, organization: null, project: null,
-                  header_names: []}
+                  api_version: null, header_names: []}
     replaced: true
     kept_id: true
     key_changed: true

@@ -269,11 +269,12 @@ from the log. Use a long random key.
 
 **Azure.** `model` is the deployment name, and the connection says which resource it is on. A
 deployment's name is yours, so set `api: responses` for one served only through the Responses API, such
-as `gpt-5-pro`. `OPENAI_API_VERSION` must hold the API version, for runs and for
-`yian connection add`. Save a connection for each resource, and name it in the flow:
+as `gpt-5-pro`. Each connection saves its resource's API version, which its calls send. Save a
+connection for each resource, and name it in the flow:
 
 ```sh
-yian connection add east --provider azure --endpoint https://my-east.openai.azure.com/ --model my-deployment
+yian connection add east --provider azure --endpoint https://my-east.openai.azure.com/ \
+  --api-version 2025-03-01-preview --model my-deployment
 ```
 
 ```yaml check=fragment
@@ -288,7 +289,8 @@ to set `api: responses`.
 
 Without a saved login, a run sends `AZURE_OPENAI_API_KEY` to the resource in `AZURE_OPENAI_ENDPOINT`,
 which must be set. `AZURE_OPENAI_AD_TOKEN`, a bearer token, is sent there only for an agent that names
-it, as `connection: env:AZURE_OPENAI_AD_TOKEN`.
+it, as `connection: env:AZURE_OPENAI_AD_TOKEN`. Those, and a connection saved without an API version,
+send `OPENAI_API_VERSION`'s.
 
 **Local models.** Ollama takes no key and is called at `OLLAMA_BASE_URL` (default
 `http://localhost:11434`). vLLM is called at `VLLM_BASE_URL` (default `http://localhost:8000/v1`)

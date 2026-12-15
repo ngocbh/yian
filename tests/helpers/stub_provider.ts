@@ -25,13 +25,16 @@ export interface StubProvider {
   close(): Promise<void>;
 }
 
+/** What a stub answers a request with: an event stream, sent 200, or an error's status and JSON body. */
+export type StubReply = string | { status: number; body: string };
+
 /**
- * Start a stub that lists `models` at `GET .../models` and answers each `POST` with the event stream `reply`
- * returns for it, in the format its path (`/responses` or `/v1/messages`) takes.
+ * Start a stub that lists `models` at `GET .../models` and answers each `POST` as `reply` says for it: with
+ * an event stream in the format its path (`/responses` or `/v1/messages`) takes, or an error.
  */
 export async function stubProvider(
   models: readonly string[],
-  reply: (call: StubCall & { body: Record<string, unknown> }) => string,
+  reply: (call: StubCall & { body: Record<string, unknown> }) => StubReply,
 ): Promise<StubProvider> {
   const calls: StubCall[] = [];
   const server = http.createServer(async (request, response) => {
@@ -48,8 +51,14 @@ export async function stubProvider(
     for await (const chunk of request.setEncoding("utf8")) sent += chunk;
     const call = { path, auth, body: JSON.parse(sent) as Record<string, unknown> };
     calls.push(call);
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    response.end(reply(call));
+    const answer = reply(call);
+    if (typeof answer === "string") {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(answer);
+    } else {
+      response.writeHead(answer.status, { "content-type": "application/json" });
+      response.end(answer.body);
+    }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;

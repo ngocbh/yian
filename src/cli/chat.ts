@@ -982,6 +982,8 @@ export async function chat(
     runId: string | undefined,
   ): Promise<{ code: number; next: ChatSession | null }> => {
     let next: ChatSession | null = null;
+    // Named, so that the chat stays on it: a default changed meanwhile is the next chat's.
+    const started = connectionOf(defaults.connection, env, connections) === null ? undefined : defaults.connection;
     const seeded = seededModel(seed);
     const fresh = freshLog(log, env);
     const chatRunId = runId ?? fresh.runId;
@@ -1119,7 +1121,7 @@ export async function chat(
           inbox: CHAT_INBOX,
           inputValues: [],
           log: fresh.path,
-          connection: options.connection,
+          connection: options.connection ?? started,
           provider: options.provider,
           model: options.model,
           engineTrace: options.engineTrace,

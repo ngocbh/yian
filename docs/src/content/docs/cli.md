@@ -367,7 +367,8 @@ yian chat hello.yaml
 
 It needs a model: set one with `yian connection add`, or pass `--connection`, or `--provider` and `--model`.
 A chat going on from an earlier one keeps the connection and model that chat chose with `/model` or `/provider`, unless you
-pass one of those flags. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
+pass one of those flags. A chat stays on the connection it starts with: a default you change meanwhile is for the
+next chat, and for the flows the assistant starts from then on. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
 outside `~/.yian/runs` can't be resumed. After its first
 reply, a new chat names itself in a few words with one more call to the reply's model, its input

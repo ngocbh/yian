@@ -1644,6 +1644,29 @@ test(
 );
 
 test(
+  "a chat with no --connection stays on the default it starts with when another becomes the default",
+  async () => {
+    await saveOwnAndWork();
+    const store = new ConnectionStore(null, { env });
+    await store.setDefault("own");
+    const { io, stdin, stdout, screen } = chatIo({ tty: true });
+    const unset = (name: string) => (name === "YIAN_DEFAULT_CONNECTION" ? undefined : env(name));
+    const model = new AnsweringModel((request) => textReply(`re: ${request.messages.at(-1)!.text()}`));
+    const chatting = homeChat({ ...io, env: unset }, model, {}, { modelChoices: undefined });
+    await until(() => screen().includes("You:"));
+    stdin.write(`one${ENTER}`);
+    await until(() => stdout().includes("re: one"));
+    await store.setDefault("work");
+    stdin.write(`two${ENTER}`);
+    await until(() => stdout().includes("re: two"));
+    stdin.write(`/exit${ENTER}`);
+    const { code, access } = await chatting;
+    expect([code, builtWith(access)]).toEqual([0, ["own/grok-own", "own/grok-own"]]);
+  },
+  TIMEOUT,
+);
+
+test(
   "--connection is the assistant's and its runs', until /model picks another connection for both",
   async () => {
     await saveOwnAndWork();

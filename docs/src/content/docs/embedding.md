@@ -1628,7 +1628,11 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
     Past 16,384 characters, its middle is cut and it says how much.
   - A tool yian can't use is dropped alone, and its server stays: one listed twice, without a name,
     with half an emoji in it, or with an input schema whose `type` isn't `object` or that a
-    `FunctionTool` refuses. `server.refused` gives each, with why, and one without a name as `tool 3
+    `FunctionTool` refuses, such as one nested more than 100 levels deep. So is one whose
+    `x-mcp-header` a call to an HTTP server of protocol 2026-07-28 can't send as a header: one not on
+    a property reached through `properties` alone, not a header's name, on a property that isn't a
+    string, integer, number or boolean, or declared twice in any letter case. Nothing of these is
+    written to stderr. `server.refused` gives each, with why, and one without a name as `tool 3
     of its list`. Past a hundred of those, one entry such as `4900 more of its list` stands for the
     rest. A malformed `description`, `title`, `annotations` or `outputSchema` is ignored, and
     the tool stays. Half an emoji in a description or an error reads `�`.

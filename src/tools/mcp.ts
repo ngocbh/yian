@@ -1032,12 +1032,13 @@ export class McpServer {
       if (kept === undefined) {
         const listed = await listAll(
           {
-            listTools: (params, options) => client.listTools(params, options),
+            listTools: async (params, options) => ({ tools: (await client.listTools(params, options)).tools.map(listedTool) }),
             getServerCapabilities: () => client.getServerCapabilities(),
             getProtocolEra: () => client.getProtocolEra(),
           },
           {
             label,
+            httpHeaders: http,
             concurrencySafe: this.spec.concurrencySafe,
             toolFilter: this.spec.tools,
             call: (tool, args, ctx) => this.callTool(tool, args, ctx),
@@ -2294,12 +2295,17 @@ const isFilled = (value: unknown): value is string => typeof value === "string" 
 /** The key of a nameless tool's place in its server's list, counted from 1 over all pages. */
 const PLACE = Symbol("place");
 
+/** The key of a named tool as its server lists it, in what the SDK is given of it (`readToolsUnchecked`). */
+const LISTED = Symbol("listed");
+
 /**
  * Have `client` check each page a server's `tools/list` answers without its tools, which `listAll`
  * checks one by one: the SDK refuses the whole listing for one malformed tool. All else of the page
- * is still checked, and the paging, its cap and the rule for `x-mcp-header` stay the SDK's. A tool
- * comes as the server lists it, but one that is no object, or has no text for a name, comes as its
- * `PLACE` alone.
+ * is still checked, and the paging and its cap stay the SDK's. Of each tool the SDK gets only its
+ * name, and the tool as the server lists it under `LISTED` (`listedTool` reads it back); one that is
+ * no object, or has no text for a name, comes as its `PLACE` alone. So the SDK's own check of a
+ * tool's `x-mcp-header` declarations, which writes the server's text to stderr and recurses through
+ * the schema, sees none: `listAll` checks them (`headerFault`).
  *
  * `client.request` with a schema of yian's own wouldn't do: for protocol 2026-07-28, the SDK checks
  * the page before it reads that schema. So this wraps the codec the SDK picks for the method, which
@@ -2323,7 +2329,7 @@ function readToolsUnchecked(client: Sdk.Client): void {
         if (decoded.kind !== "complete") return decoded;
         const tools = raw.tools.map((tool) => {
           place += 1;
-          return isRecord(tool) && isFilled(tool["name"]) ? tool : { [PLACE]: place };
+          return isRecord(tool) && isFilled(tool["name"]) ? { name: tool["name"], [LISTED]: tool } : { [PLACE]: place };
         });
         return { ...decoded, result: { ...(decoded.result as object), tools } };
       },
@@ -2338,6 +2344,11 @@ function readToolsUnchecked(client: Sdk.Client): void {
 
 /** A tool as a server lists it, its fields but `name` unchecked; or a nameless one's `PLACE` alone. */
 type Listed = { readonly name: string; readonly [key: string]: unknown; readonly [PLACE]?: undefined } | { readonly [PLACE]: number };
+
+/** Return the tool the SDK gave as `entry`, as its server lists it (`readToolsUnchecked`). */
+function listedTool(entry: unknown): unknown {
+  return (isRecord(entry) ? (entry as { [LISTED]?: unknown })[LISTED] : undefined) ?? entry;
+}
 
 /**
  * The most nameless tools of a listing that are each `refused`; one entry stands for the others, as
@@ -2361,7 +2372,7 @@ export function refusedCount(refused: readonly RefusedTool[]): number {
 
 /** What `listAll` reads from a connected MCP client. */
 export interface ToolLister {
-  /** List every page of the server's tools, as `readToolsUnchecked` has the SDK give them. */
+  /** List every page of the server's tools, each as the server lists it, or a nameless one's `PLACE` alone. */
   listTools(
     params: undefined,
     options: { signal?: AbortSignal; timeout?: number },
@@ -2392,6 +2403,12 @@ export interface ListOptions {
   signal?: AbortSignal;
   /** The listing's timeout in milliseconds. */
   timeout?: number;
+  /**
+   * Whether the server's calls carry HTTP headers, as an HTTP server's do. Then a server of the protocol
+   * from version 2026-07-28 on has a call send what an `x-mcp-header` declares as a header, and a tool
+   * whose declarations can't be sent is refused (`headerFault`).
+   */
+  httpHeaders?: boolean;
 }
 
 /**
@@ -2403,8 +2420,9 @@ export interface ListOptions {
  *   `outputSchema` read open (`null` when too deep or unsupported), by tool name; and the tools
  *   `refused`, once each, with why: one the server lists twice, of which neither is kept; one with a
  *   lone surrogate in its name, which a call must give as the server does; one with an input schema
- *   whose type is not `"object"`; one `FunctionTool` refuses; and, last, those without a name, by
- *   their places. A `title` or `description` that isn't text, or a malformed `outputSchema`
+ *   whose type is not `"object"`; one `FunctionTool` refuses; one whose `x-mcp-header` a call can't
+ *   send, with `httpHeaders` and the protocol from 2026-07-28 on (`headerFault`); and, last, those
+ *   without a name, by their places. A `title` or `description` that isn't text, or a malformed `outputSchema`
  *   (`isOutputSchema`), is ignored.
  * @throws {McpConnectError} The server lists more than 100 pages; or `concurrencySafe` names a tool
  *   the server doesn't list, kept or not.
@@ -2413,7 +2431,7 @@ export async function listAll(
   lister: ToolLister,
   options: ListOptions,
 ): Promise<{ tools: readonly FunctionTool[]; refused: readonly RefusedTool[]; outputTypes: Map<string, Type | null> }> {
-  const { label, concurrencySafe, toolFilter, call, signal, timeout } = options;
+  const { label, concurrencySafe, toolFilter, call, signal, timeout, httpHeaders = false } = options;
   const tools: FunctionTool[] = [];
   const refused: RefusedTool[] = [];
   const outputTypes = new Map<string, Type | null>();
@@ -2435,6 +2453,7 @@ export async function listAll(
     const repeated = new Set<string>();
     const nameless: number[] = [];
     const anyRoot = lister.getProtocolEra?.() !== "legacy";
+    const headers = httpHeaders && anyRoot;
     for (const each of listed) {
       if (each[PLACE] !== undefined) {
         nameless.push(each[PLACE]);
@@ -2459,21 +2478,27 @@ export async function listAll(
       }
       const marked = concurrencySafe === true || (concurrencySafe !== false && concurrencySafe.includes(name));
       const tool: ListedTool = { name, inputSchema: inputSchema as JsonObject };
+      let made: FunctionTool;
       try {
-        tools.push(
-          new FunctionTool({
-            name,
-            // Only a model reads it, so half an emoji, which the run log can't hold, is repaired.
-            description: ([description, title].find(isFilled) ?? name).toWellFormed(),
-            parametersJsonSchema: inputSchema as JsonObject,
-            isConcurrencySafe: marked ? () => true : null,
-            execute: (args, ctx) => call(tool, args, ctx),
-          }),
-        );
+        made = new FunctionTool({
+          name,
+          // Only a model reads it, so half an emoji, which the run log can't hold, is repaired.
+          description: ([description, title].find(isFilled) ?? name).toWellFormed(),
+          parametersJsonSchema: inputSchema as JsonObject,
+          isConcurrencySafe: marked ? () => true : null,
+          execute: (args, ctx) => call(tool, args, ctx),
+        });
       } catch (error) {
         refuse(`yian can't use it: ${(error as Error).message}`);
         continue;
       }
+      // Its copy, which nests no deeper than `MAX_VALUE_NESTING`.
+      const fault = headers ? headerFault(made.parametersJsonSchema) : null;
+      if (fault !== null) {
+        refuse(fault);
+        continue;
+      }
+      tools.push(made);
       if (isOutputSchema(outputSchema, anyRoot)) outputTypes.set(name, inputTypeFromJsonSchema(outputSchema));
     }
     // An `allow` list keeps only the tools it names.
@@ -2493,6 +2518,88 @@ export async function listAll(
     }
   }
   return { tools: Object.freeze(tools), refused: Object.freeze(refused), outputTypes };
+}
+
+/** The keywords whose schemas an `x-mcp-header` may not be under, as the SDK reads a tool's schema. */
+const OFF_CHAIN_KEYWORDS = [
+  "items",
+  "prefixItems",
+  "contains",
+  "additionalProperties",
+  "unevaluatedProperties",
+  "unevaluatedItems",
+  "propertyNames",
+  "patternProperties",
+  "dependentSchemas",
+  "oneOf",
+  "anyOf",
+  "allOf",
+  "not",
+  "if",
+  "then",
+  "else",
+  "$defs",
+  "definitions",
+];
+
+/** Those of `OFF_CHAIN_KEYWORDS` whose value is an object of schemas, not a schema. */
+const SCHEMAS_BY_NAME = new Set(["patternProperties", "dependentSchemas", "$defs", "definitions"]);
+
+/** An HTTP header's name (RFC 9110's `token`). */
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** The types of a property an `x-mcp-header` may declare a header for. */
+const HEADER_TYPES = new Set(["string", "integer", "number", "boolean"]);
+
+/**
+ * @internal Return why a call can't send what a tool's input `schema` declares as headers with
+ * `x-mcp-header`, as the MCP SDK rules for protocol 2026-07-28; `null` when it can. Each declaration
+ * must be on a property reached from the root through `properties` alone, name an HTTP header, be on a
+ * string, integer, number or boolean property, and differ from the others in any letter case. Says
+ * nothing of the schema itself, which is the server's.
+ *
+ * Reads each part of `schema` once, in the SDK's order, with a stack of its own, so a schema of any
+ * depth costs its size.
+ */
+export function headerFault(schema: unknown): string | null {
+  const said = "its input schema has";
+  const declared = new Set<string>();
+  // Each part still to read: whether a chain of `properties` from the root reaches it, and whether it is the root.
+  const stack: [part: unknown, reached: boolean, root: boolean][] = [[schema, true, true]];
+  while (stack.length > 0) {
+    const [part, reached, root] = stack.pop()!;
+    if (typeof part !== "object" || part === null) continue;
+    const fields = part as Record<string, unknown>;
+    if (Object.hasOwn(fields, "x-mcp-header")) {
+      if (!reached || root) return `${said} an x-mcp-header that isn't on a property reached through 'properties' alone`;
+      const header = fields["x-mcp-header"];
+      if (typeof header !== "string" || !HEADER_NAME.test(header)) return `${said} an x-mcp-header that isn't an HTTP header name`;
+      if (typeof fields["type"] !== "string" || !HEADER_TYPES.has(fields["type"])) {
+        return `${said} an x-mcp-header on a property that isn't a string, integer, number or boolean`;
+      }
+      const folded = header.toLowerCase();
+      if (declared.has(folded)) return `${said} the same x-mcp-header twice, in any letter case`;
+      declared.add(folded);
+    }
+    // Pushed last to first, so they are read in order: the properties, then each keyword's schemas.
+    const next: [unknown, boolean, boolean][] = [];
+    const properties = fields["properties"];
+    if (typeof properties === "object" && properties !== null) {
+      for (const child of Object.values(properties)) next.push([child, reached, false]);
+    }
+    for (const keyword of OFF_CHAIN_KEYWORDS) {
+      const value = fields[keyword];
+      if (value === undefined) continue;
+      const schemas = Array.isArray(value)
+        ? value
+        : typeof value === "object" && value !== null && SCHEMAS_BY_NAME.has(keyword)
+          ? Object.values(value)
+          : [value];
+      for (const child of schemas) next.push([child, false, false]);
+    }
+    for (let at = next.length - 1; at >= 0; at--) stack.push(next[at]!);
+  }
+  return null;
 }
 
 /**

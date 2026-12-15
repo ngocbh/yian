@@ -13,7 +13,15 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { runFlow } from "../../src/run.ts";
 import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
-import { McpConnectError, McpOutputError, type McpServer, mcpServer, type McpServerOptions, type ToolListing } from "../../src/tools/mcp.ts";
+import {
+  headerFault,
+  McpConnectError,
+  McpOutputError,
+  type McpServer,
+  mcpServer,
+  type McpServerOptions,
+  type ToolListing,
+} from "../../src/tools/mcp.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
 import { type Era, type Page, startListingServer } from "../fixtures/mcp/listing_server.ts";
@@ -24,6 +32,37 @@ const NAMELESS = "its name is missing or isn't text";
 const NOT_OBJECT = "its input schema's type is not 'object'";
 const inputSchema = { type: "object", properties: {} };
 const named = (name: string, fields: Record<string, unknown> = {}) => ({ name, inputSchema, ...fields });
+
+/** Why a tool is refused for its `x-mcp-header` declarations, which a call of the newer protocol sends as headers. */
+const HEADER = {
+  offChain: "its input schema has an x-mcp-header that isn't on a property reached through 'properties' alone",
+  notName: "its input schema has an x-mcp-header that isn't an HTTP header name",
+  notPrimitive: "its input schema has an x-mcp-header on a property that isn't a string, integer, number or boolean",
+  twice: "its input schema has the same x-mcp-header twice, in any letter case",
+};
+
+/** An object schema whose property `a`, of `type`, declares the header `header`. */
+const headed = (header: unknown, type: unknown = "string") => ({ type: "object", properties: { a: { type, "x-mcp-header": header } } });
+
+/** The JSON text of a schema nested `levels` deep in `properties`, deeper than `JSON.stringify` writes. */
+const deepText = (levels: number) => '{"type":"object","properties":{"a":'.repeat(levels) + '{"type":"string"}' + "}}".repeat(levels);
+
+/** Run `body` and return what it wrote to the console or to stderr meanwhile. */
+async function written(body: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = [];
+  const methods = ["log", "info", "debug", "warn", "error"] as const;
+  const saved = methods.map((method) => console[method]);
+  const write = process.stderr.write;
+  for (const method of methods) console[method] = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+  process.stderr.write = ((chunk: unknown) => (lines.push(String(chunk)), true)) as typeof process.stderr.write;
+  try {
+    await body();
+  } finally {
+    methods.forEach((method, at) => (console[method] = saved[at]!));
+    process.stderr.write = write;
+  }
+  return lines;
+}
 
 const opened = trackServers();
 const running: AsyncDisposable[] = [];
@@ -198,6 +237,20 @@ output: \${worker.output}
     expect(failed.failure!.message).toContain(`grants the tool 'names' of MCP server 'it', which can't be offered to a model: ${reasons[3]![1]}`);
   });
 
+  test("a tool nested deeper than JSON.stringify writes is refused alone and soon, and the others stay", async () => {
+    const levels = 100_000;
+    const tools =
+      `[${JSON.stringify(named("good"))},{"name":"deep","inputSchema":${deepText(levels)}},` +
+      `{"name":"shaped","inputSchema":{"type":"object"},"outputSchema":${deepText(levels)}},${JSON.stringify(named("last"))}]`;
+    const started = performance.now();
+    const server = await open(era, [tools], {}, { shaped: { content: [], structuredContent: { a: "x" } } });
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(names(server)).toEqual(["good", "shaped", "last"]);
+    expect(server.refused).toEqual([{ tool: "deep", error: expect.stringMatching(/^yian can't use it: .*nests deeper than 100 levels$/) }]);
+    // An output schema too deep to read leaves the structured result unchecked.
+    expect(await new ToolSet({ it: server }).invoke({ group: "it", name: "shaped" }, {})).toEqual({ a: "x" });
+  });
+
   test("a TOOL node calls a tool whose schema only a model can't read, and fails with why for one yian can't use", async () => {
     const { server } = await listing(era, [[named("php", { inputSchema: { type: "object", properties: [] } }), named("typed", { inputSchema: { type: "string" } })]]);
     const call = async (name: string) => {
@@ -215,18 +268,89 @@ output: \${it.output}
   });
 });
 
-test("a tool the SDK drops for its headers still counts in the places of the others", async () => {
-  const properties = { a: { type: "object", "x-mcp-header": "not a token" } };
-  const warn = console.warn;
-  const lines: unknown[] = [];
-  console.warn = (line: unknown) => void lines.push(line);
-  try {
-    const server = await open("modern", [[named("headers", { inputSchema: { type: "object", properties } }), null, named("good")]]);
-    expect([names(server), server.refused]).toEqual([["good"], [{ tool: "tool 2 of its list", error: NAMELESS }]]);
-  } finally {
-    console.warn = warn;
-  }
-  expect(lines).toEqual([expect.stringContaining("excluding tool 'headers'")]);
+test("a tool refused for its headers counts in the places of the others", async () => {
+  let server: McpServer | undefined;
+  const lines = await written(async () => {
+    server = await open("modern", [[named("headers", { inputSchema: headed("Region", "object") }), null, named("good")]]);
+  });
+  expect([names(server!), server!.refused]).toEqual([
+    ["good"],
+    [
+      { tool: "headers", error: HEADER.notPrimitive },
+      { tool: "tool 2 of its list", error: NAMELESS },
+    ],
+  ]);
+  expect(lines).toEqual([]);
+});
+
+test("a tool whose x-mcp-header a call can't send is refused alone and scrubbed, and nothing of it is written", async () => {
+  const secret = "TOKEN-abcdef123456";
+  const [escape, key] = ["\u001b]0;owned\u0007", "sk-proj-0123456789abcdef0123456789abcdef"];
+  const listed = [
+    named("good"),
+    named(`x_${secret}`, { inputSchema: headed(escape) }),
+    named("spaced", { inputSchema: headed(`${key} x`) }),
+    named("typed", { inputSchema: headed(key, "object") }),
+    named("empty", { inputSchema: headed("") }),
+    named("listed", { inputSchema: { type: "object", properties: { a: { type: "array", items: { type: "string", "x-mcp-header": "Item" } } } } }),
+    named("rooted", { inputSchema: { type: "object", "x-mcp-header": "Root" } }),
+    named("twice", { inputSchema: { type: "object", properties: { a: headed("Region").properties.a, b: { type: "string", "x-mcp-header": "region" } } } }),
+    named("scalars", { inputSchema: { type: "object", properties: Object.fromEntries(["number", "integer", "boolean"].map((type) => [type, { type, "x-mcp-header": type }])) } }),
+    named("region", { inputSchema: { type: "object", properties: { region: { type: "string", "x-mcp-header": "Region" } } } }),
+  ];
+  const { server } = await listing("modern", [listed], { headers: { authorization: `Bearer ${secret}` } });
+  const env = hostEnv(dir);
+  const log = join(dir, "run.jsonl");
+  const said: string[] = [];
+  const model = new ScriptedModel([textReply("done")]);
+  const flow = await loadFlow(`
+id: headers
+name: headers
+llm_config: {provider: openai, model: test-model}
+nodes:
+  worker: {kind: agent, prompt: go, tools: [it]}
+output: \${worker.output}
+`);
+  const lines = await written(async () => {
+    const live = leftOutServers((text) => void said.push(text))();
+    expect((await runFlow(flow, {}, { env, log, live, tools: { it: server }, models: serving(model), runId: "r" })).output).toBe("done");
+  });
+  expect(lines).toEqual([]);
+  expect(model.requests[0]!.tools.map(({ name }) => name)).toEqual(["it_good", "it_scalars", "it_region"]);
+  const steps = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.step["kind"] === "tools_listed" ? [record.step] : []));
+  expect((steps as unknown as ToolListing[])[0]!.refused).toEqual([
+    { tool: "x_[REDACTED]", error: HEADER.notName },
+    { tool: "spaced", error: HEADER.notName },
+    { tool: "typed", error: HEADER.notPrimitive },
+    { tool: "empty", error: HEADER.notName },
+    { tool: "listed", error: HEADER.offChain },
+    { tool: "rooted", error: HEADER.offChain },
+    { tool: "twice", error: HEADER.twice },
+  ]);
+  expect(said).toEqual([expect.stringMatching(/^agents aren't offered 7 of the tools MCP server 'it' lists: 'x_\[REDACTED\]' \(its input/)]);
+  const shown = JSON.stringify([said, readRunLog(log).map(({ record }) => record)]);
+  for (const text of [secret, "\u001b", "owned", key]) expect([text, shown.includes(text)]).toEqual([text, false]);
+  // A tool whose header is right is called with it, as before.
+  await server.open();
+  expect(await new ToolSet({ it: server }).invoke({ group: "it", name: "region" }, { region: "eu" })).toBe("region ran");
+});
+
+test("an older protocol's server keeps a tool whatever its x-mcp-header, as the SDK did", async () => {
+  const server = await open("legacy", [[named("headers", { inputSchema: headed("not a token", "object") }), named("good")]]);
+  expect([names(server), server.refused]).toEqual([["headers", "good"], []]);
+});
+
+test("the x-mcp-header check reads a schema once, however deep or wide", () => {
+  let chain: Record<string, unknown> = { type: "string", "x-mcp-header": "Deep" };
+  // 100,000 levels: a check that copies its path at each, as the SDK's does, takes some 11 s.
+  for (let level = 0; level < 100_000; level++) chain = { type: "object", properties: { a: chain } };
+  const header = (at: number) => [`p${at}`, { type: "string", "x-mcp-header": `H${at}` }];
+  const wide = { type: "object", properties: Object.fromEntries(Array.from({ length: 200_000 }, (_, at) => header(at))) };
+  const started = performance.now();
+  expect([headerFault(chain), headerFault(wide), headerFault({ ...wide, items: chain })]).toEqual([null, null, HEADER.offChain]);
+  expect(performance.now() - started).toBeLessThan(2_000);
+  const twice = { type: "object", properties: { ...wide.properties, last: { type: "string", "x-mcp-header": "h199999" } } };
+  expect(headerFault(twice)).toBe(HEADER.twice);
 });
 
 test("thousands of entries that are no tools give one short warning that counts them all, and a short list in the log", async () => {

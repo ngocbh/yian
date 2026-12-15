@@ -11,8 +11,14 @@ export type Era = "legacy" | "modern";
 
 const VERSION = "2026-07-28";
 
-/** A page of `tools/list`: its tools, or the whole result. */
-export type Page = readonly unknown[] | Readonly<Record<string, unknown>>;
+/**
+ * A page of `tools/list`: its tools; the JSON text of its tools, for one deeper than `JSON.stringify`
+ * writes; or the whole result.
+ */
+export type Page = readonly unknown[] | string | Readonly<Record<string, unknown>>;
+
+/** What stands in a reply for a page's tools given as text, which replace it as they are. */
+const RAW = "raw tools of the page";
 
 /** A running server: its URL, the methods it was asked, and its stop. */
 export interface ListingServer extends AsyncDisposable {
@@ -26,6 +32,8 @@ export interface ListingServer extends AsyncDisposable {
  */
 export async function startListingServer(era: Era, pages: readonly Page[], results: Readonly<Record<string, unknown>> = {}): Promise<ListingServer> {
   const asked: string[] = [];
+  // The text of the tools the reply being built holds, if given as text.
+  let raw: string | null = null;
   const answer = (method: string, params: Record<string, unknown>): unknown => {
     const capabilities = { tools: {} };
     const complete = era === "modern" ? { resultType: "complete" } : {};
@@ -37,8 +45,10 @@ export async function startListingServer(era: Era, pages: readonly Page[], resul
     if (method === "tools/list") {
       const at = Number(params["cursor"] ?? 0);
       const page = pages[at]!;
-      if (!Array.isArray(page)) return { ...cached, ...page };
-      return { ...cached, tools: page, ...(at + 1 < pages.length ? { nextCursor: String(at + 1) } : {}) };
+      if (typeof page !== "string" && !Array.isArray(page)) return { ...cached, ...page };
+      raw = typeof page === "string" ? page : null;
+      const tools = raw === null ? page : RAW;
+      return { ...cached, tools, ...(at + 1 < pages.length ? { nextCursor: String(at + 1) } : {}) };
     }
     if (method !== "tools/call") return undefined;
     const name = String(params["name"]);
@@ -49,9 +59,13 @@ export async function startListingServer(era: Era, pages: readonly Page[], resul
     const message = JSON.parse(await body(request)) as { id?: number; method: string; params?: Record<string, unknown> };
     asked.push(message.method);
     if (message.id === undefined) return void response.writeHead(202).end();
+    raw = null;
     const result = answer(message.method, message.params ?? {});
     const reply = result === undefined ? { error: { code: -32601, message: "no such method" } } : { result };
-    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply }));
+    const text = JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply });
+    // A function, so a `$` in the tools is no pattern.
+    const tools = raw;
+    response.writeHead(200, { "content-type": "application/json" }).end(tools === null ? text : text.replace(JSON.stringify(RAW), () => tools));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {

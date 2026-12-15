@@ -221,7 +221,8 @@ the provider's `/embeddings` endpoint with your saved API-key login or key: `ope
 OpenAI-compatible provider, such as `openrouter` or `vllm`. A host that passes a run its own
 [connections](/embedding/#pass-your-own-connections) gives `defaultEmbed(env, { connections })` the
 same, or the run refuses the memory. A run held to a [list of connections](/embedding/#limit-the-connections)
-refuses one whose `defaultEmbed` was given no list as `allow`.
+refuses one whose `defaultEmbed` was given no list as `allow`, and stops, as below, when the list leaves out the
+default connection.
 
 Each embedding uses the provider's default connection at that moment: a login with an API key, or the key in
 its variable, but not a ChatGPT subscription. Without one the run [stops](/reference/#host-faults), and goes

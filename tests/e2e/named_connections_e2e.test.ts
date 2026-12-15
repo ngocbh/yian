@@ -2,7 +2,7 @@
  * Named connections end to end, on the runtime's own model access and `fetch`: two stub providers on
  * 127.0.0.1, connections saved in a store of the test's own, and one of the environment. A run uses two at
  * once and switches between them, follows a rotated key, stops on a lost one and goes on rebound, is held
- * to a list, and keeps the keys out of its errors and its log.
+ * to a list, stops when its memory has no login to embed with, and keeps the keys out of its errors and its log.
  */
 
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
@@ -10,11 +10,14 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 
 import { ChildFlows, type ChildStatus } from "../../src/child_flows.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ApiKeyCredentials, ConnectionFault } from "../../src/llm_clients/auth/index.ts";
+import { defaultEmbed } from "../../src/llm_clients/factory.ts";
 import { REDACTED } from "../../src/llm_clients/redact.ts";
+import { VectorDBMemory } from "../../src/memory/vectordb.ts";
 import { realScheduler } from "../../src/platform.ts";
 import { advance, complete, inspectRun, RebindRefused, runFlow, send } from "../../src/run.ts";
 import { pending } from "../../src/tools/context.ts";
@@ -41,13 +44,21 @@ let B: StubProvider;
 /** What each stub answers next, before its own `from <stub>`. */
 const queued: Record<"A" | "B", StubReply[]> = { A: [], B: [] };
 
-/** `text` as the stream a request to `path` takes: OpenAI's Responses or Anthropic's Messages. */
-const said = (path: string, text: string): string =>
-  path.endsWith("/responses") ? responsesText(text).join("") : anthropicStream("end_turn", textBlock(text));
+/**
+ * `text` as the stream a request to `path` takes: OpenAI's Responses or Anthropic's Messages; to `/embeddings`, a
+ * vector for each text of `body`.
+ */
+function said(path: string, body: Record<string, unknown>, text: string): StubReply {
+  if (path.endsWith("/embeddings")) {
+    const data = (body["input"] as string[]).map((_, index) => ({ index, embedding: [1, index] }));
+    return { status: 200, body: JSON.stringify({ data }) };
+  }
+  return path.endsWith("/responses") ? responsesText(text).join("") : anthropicStream("end_turn", textBlock(text));
+}
 
 beforeAll(async () => {
-  A = await stubProvider(["gpt-x"], ({ path }) => queued.A.shift() ?? said(path, "from A"));
-  B = await stubProvider(["claude-x", "gpt-x"], ({ path }) => queued.B.shift() ?? said(path, "from B"));
+  A = await stubProvider(["gpt-x"], ({ path, body }) => queued.A.shift() ?? said(path, body, "from A"));
+  B = await stubProvider(["claude-x", "gpt-x"], ({ path, body }) => queued.B.shift() ?? said(path, body, "from B"));
 });
 
 beforeEach(() => {
@@ -307,6 +318,71 @@ test("a child flow held to its driver's list doesn't start on a connection it le
   }
 });
 
+/** A flow that adds a case to its memory, asks whether to go on, and then finds the case. */
+const RECALLS = `id: recalls
+name: recalls
+input: {cases: !VectorDBMemory}
+nodes:
+  added: {kind: call, call: {cases: add}, input: {text: bravo}}
+  go: {kind: call, depends_on: [added], call: ask, input: {prompt: "Go on?"}, output: !str}
+  found: {kind: call, depends_on: [go], call: {cases: search}, input: {query: bravo, k: 1}}
+output: \${found.output}
+`;
+
+/** The memory `cases` of `rig`, as each process that uses it binds it: it embeds with OpenAI's default connection. */
+const cases = (rig: ConnectionRig, allow?: string[]) =>
+  new VectorDBMemory({
+    path: join(rig.log, "..", "cases.db"),
+    id: "recalls/cases",
+    embedding: { provider: "openai", model: "embed-x" },
+    embed: defaultEmbed(rig.env, allow === undefined ? {} : { allow }),
+  });
+
+test("a memory whose login is gone stops the run by its name, and goes on with another default, at its endpoint", async () => {
+  const { rig } = await setUp();
+  // `a` is OpenAI's only login, and so the memory's.
+  delete rig.vars["OPENAI_API_KEY"];
+  const flow = await loadFlow(RECALLS);
+  const options = { log: rig.log, env: rig.env, tools: { ask: async () => pending() } };
+  const started = await runFlow(flow, { cases: cases(rig) }, options);
+  expect(started.status, started.failure?.message).toBe("waiting");
+  await rig.store.remove("a");
+  await complete(rig.log, started.waits[0]!.callId!, { output: "yes" });
+
+  const resume = (rebind?: Record<string, string>) => advance({ ...options, memory: { cases: cases(rig) }, rebind });
+  const fault = await rejected(resume());
+  expect(fault).toBeInstanceOf(ConnectionFault);
+  expect(fault).toMatchObject({ code: "provider.connection_missing", connection: "env:OPENAI_API_KEY", memory: "cases" });
+  expect((fault as Error).message).toEndWith("make another one the default with `yian connection default NAME --provider-only`");
+  const stop = { reason: "connection", connection: "env:OPENAI_API_KEY", code: "provider.connection_missing", memory: "cases" };
+  expect(inspectRun(rig.log)).toMatchObject({ status: "stopped", stop });
+
+  // Of two logins saved since, the memory takes the one made OpenAI's default, as the fault says.
+  await rig.save("a2", KEY.a2, { endpoint: `${B.url}/v1` });
+  await rig.save("a3", KEY.c, { endpoint: `${B.url}/v1` });
+  await rig.store.setDefault("a3", { providerOnly: true });
+  const result = await resume();
+  expect([result.status, inspect(result.output)], result.failure?.message).toEqual(["succeeded", expect.stringContaining("bravo")]);
+  expect(inspectRun(rig.log).stop).toBeNull();
+  expect(A.calls.map(({ path, auth }) => [path, auth])).toEqual([["/v1/embeddings", `Bearer ${KEY.a}`]]);
+  expect(B.calls.map(({ path, auth }) => [path, auth])).toEqual([["/v1/embeddings", `Bearer ${KEY.c}`]]);
+});
+
+test("a run held to a list stops where its memory's default connection is left out, and sends nothing there", async () => {
+  const { rig } = await setUp();
+  const flow = await loadFlow(RECALLS);
+  const held = { log: rig.log, env: rig.env, allowConnections: ["b"], tools: { ask: async () => pending() } };
+  // Its memory must embed held to the same list.
+  const refused = await rejected(runFlow(flow, { cases: cases(rig) }, held));
+  expect(refused).toBeInstanceOf(RangeError);
+  expect((refused as Error).message).toStartWith("memory `cases` has a defaultEmbed made without `allow`");
+  const fault = await rejected(runFlow(flow, { cases: cases(rig, ["b"]) }, held));
+  expect(fault).toMatchObject({ code: "provider.connection_missing", connection: "a", memory: "cases" });
+  expect((fault as Error).message).toContain("connection 'a' isn't one the host allows here");
+  expect(inspectRun(rig.log)).toMatchObject({ status: "stopped", stop: { connection: "a", memory: "cases" } });
+  expect([A.calls, B.calls]).toEqual([[], []]);
+});
+
 test("a key a provider echoes in its refusal is redacted", async () => {
   const { rig } = await setUp();
   const refusal = { type: "error", error: { type: "authentication_error", message: `invalid x-api-key: ${KEY.b}` } };
@@ -321,8 +397,8 @@ test("a key a provider echoes in its refusal is redacted", async () => {
 
 test("no log of these runs holds a key, a key's digest or a store's path", () => {
   const logs = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".jsonl"));
-  // The ten the tests above write.
-  expect(logs).toHaveLength(10);
+  // The twelve the tests above write.
+  expect(logs).toHaveLength(12);
   for (const log of logs) {
     const text = readFileSync(join(dir, log), "utf8");
     for (const key of Object.values(KEY)) {

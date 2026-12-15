@@ -427,7 +427,8 @@ included, or your saved logins can't be read, even as the chat starts, a chat at
 Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
 you add again under that name later moves the name to it, from your next line; if that login is another provider's
 or logs in another way, the pick is refused, and `yian chat --resume` after `/exit` goes on in a new run that can use
-it. If the login is removed or changes so before your next line, the chat stops there, as above.
+it. If the login is removed or changes so before your next line, the chat stops there, as above; `/exit` then
+leaves the name where it was, saying why.
 
 `/exit` leaves the chat. `yian chat --resume` goes on from it later, on the connections you have by then, unless it
 stopped as it started. Off a terminal, the chat ends at once.

@@ -2459,6 +2459,27 @@ describe("a chat whose connection is lost", () => {
     TIMEOUT,
   );
 
+  test.each([["/exit", true], ["the end of input", false]])(
+    "a later pick whose login is removed before %s leaves with a note, the run kept on the stand-in",
+    async (_, typed) => {
+      const chat = await chatOnWork();
+      const { chatting, logs, stdin, stderr } = chat;
+      await onSpare(chat);
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      await store().remove("work");
+      if (typed) stdin.write(`/exit${ENTER}`);
+      else stdin.end();
+      const { code, access } = await chatting;
+      expect(code, stderr()).toBe(0);
+      const after = stderr().split("(model: work/grok-4.3, from the next reply)\n").at(-1)!;
+      expect(after).toMatch(/^\(the connection to rebind 'work' to can't be used: [^\n]*\)\n(?:.*\n)*session ended\n/);
+      expect(after).not.toContain("the chat can't go on");
+      expect(builtWith(access)).toEqual(["work/grok-4.3", "spare/grok-4.3"]);
+      expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }]);
+    },
+    TIMEOUT,
+  );
+
   test(
     "a flow the chat starts whose agent asks another provider of the chat's connection fails at that field",
     async () => {

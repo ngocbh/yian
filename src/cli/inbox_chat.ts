@@ -1368,6 +1368,9 @@ export async function inboxChat(
      * stays for the next move until one takes it: a move that fails is tried again with it, which a rebind already
      * done allows. A rebind given now takes the place of the command's for its names.
      *
+     * Once the inbox is closed, no Enter comes to try it again: a refusal is noted, and the run moves on without
+     * it, which starts no reply.
+     *
      * @throws {ConnectionFault} The run refused the command's rebind: the connections changed since the command.
      */
     const moveRun = async (rebind: Readonly<Record<string, string>> | null = null): Promise<RunResult> => {
@@ -1377,6 +1380,11 @@ export async function inboxChat(
         result = await move({ log: path, checkLlmConfigs, memory, rebind: rebind ?? riding, ...shared });
       } catch (error) {
         if (riding === null || !(error instanceof RebindRefused) || error.connection === null) throw error;
+        if (closed) {
+          carried = null;
+          await note(`(${forTerminal(error.message, io.stderr)})\n`);
+          return move({ log: path, checkLlmConfigs, memory, ...shared });
+        }
         // Stuck there, the chat's model stays the one picked, for `/model` to decide.
         const code = error.code === "rebind.target" ? "provider.connection_missing" : "provider.connection_changed";
         throw new ConnectionFault({ code, connection: error.connection, message: error.message });

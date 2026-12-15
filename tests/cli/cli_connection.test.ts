@@ -5008,6 +5008,29 @@ describe("a stop while a token is refreshed", () => {
     }
   }, 30_000);
 
+  test("a refresh that goes out after the second signal of a run --json restarts the parent's wait", async () => {
+    const store = await expired();
+    // The parent's wait cut to 1.5 s, as above. A second refresh goes out 1 s after the stop reaches the run,
+    // which then blocks, never saying either is saved.
+    const preload = `import { refreshSent } from ${JSON.stringify(REFRESHES)};
+      const later = globalThis.setTimeout;
+      process.on("SIGUSR2", () => later(() => { refreshSent(); later(() => { for (;;); }, 50); }, 1_000));
+      globalThis.setTimeout = (run, ms, ...rest) => later(run, ms > 60_000 ? 1_500 : ms, ...rest);`;
+    const { child, ended, asked, close } = await refreshedBy(store, runOf("--json"), preload);
+    try {
+      await asked;
+      child.kill("SIGTERM");
+      await soon();
+      child.kill("SIGTERM");
+      const stopped = performance.now();
+      expect(await ended).toEqual([130, null]);
+      // 1.5 s from the second refresh, not from the second signal.
+      expect(performance.now() - stopped).toBeGreaterThan(2_000);
+    } finally {
+      close();
+    }
+  }, 30_000);
+
   test("Ctrl-C keys at a terminal end yian run's chat once the new token is saved, and the chat says what it waits for", async () => {
     const store = new ConnectionStore(join(tmp, "auth.json"));
     await store.add("me", { provider: "openai", credentials: tokens(1, Date.now() / 1000 + 3600), model: "gpt-a" });

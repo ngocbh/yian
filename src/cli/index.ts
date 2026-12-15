@@ -995,6 +995,12 @@ async function runJsonParent(args: readonly string[]): Promise<never> {
   const io = processIo();
   let stops = 0;
   let refreshing = false;
+  let waiting: ReturnType<typeof setTimeout> | undefined;
+  // The wait for the refresh out to be saved, from the last that went out.
+  const wait = () => {
+    clearTimeout(waiting);
+    waiting = setTimeout(end, REFRESH_MS);
+  };
   // A run whose synchronous tool blocks its loop never takes the forwarded stop.
   const end = () => {
     child.kill("SIGKILL");
@@ -1011,10 +1017,7 @@ async function runJsonParent(args: readonly string[]): Promise<never> {
     }
     if (stops > 2) return;
     // A turn later, once what the child wrote before this signal is read.
-    setTimeout(() => {
-      if (refreshing) setTimeout(end, REFRESH_MS);
-      else end();
-    }, 0);
+    setTimeout(() => (refreshing ? wait() : end()), 0);
   };
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   // On before the spawn, so a stop during it isn't the default action; it reaches the child after.
@@ -1026,7 +1029,8 @@ async function runJsonParent(args: readonly string[]): Promise<never> {
   child.once("exit", () => lifeline?.destroy());
   lifeline?.on("data", (bytes) => {
     refreshing = bytes.at(-1) === REFRESHING;
-    if (!refreshing && stops > 1) end();
+    if (stops > 1 && refreshing) wait();
+    else if (stops > 1) end();
   });
   // A child killed as it writes resets it; the child's exit is what counts.
   lifeline?.on("error", () => {});
@@ -1067,8 +1071,8 @@ const LIFELINE_FD = 4;
 const REFRESHING = 1;
 const SAVED = 0;
 /**
- * How long a second stop waits for the child's refresh: its answer, then the save's wait for the store's lock, and
- * 5 s more. One that starts as another is saved, as no run does, may be lost: the parent ends the child at `SAVED`.
+ * How long a second stop waits for the child's refresh, from the last that went out: its answer, then the save's
+ * wait for the store's lock, and 5 s more. One that starts as another is saved, as no run does, may be lost: the parent ends the child at `SAVED`.
  */
 const REFRESH_MS = REFRESH_LIMIT_MS + 5_000;
 /** How long the child of a dead parent waits for its run to stop before it exits anyway. */

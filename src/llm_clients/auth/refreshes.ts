@@ -6,6 +6,8 @@
  * process on a signal waits for them: a host with the store's `waitForRefreshes`, the `yian` command here.
  */
 
+import { AuthError } from "./common.ts";
+
 /** How long the sign-in server has to answer a request, in milliseconds. */
 export const ANSWER_TIMEOUT_MS = 30_000;
 /** How long a store waits for a lock, in milliseconds: the file's, to save a new token, counts from its answer. */
@@ -20,10 +22,11 @@ let failure: unknown;
 const watchers = new Set<(out: boolean, failure?: unknown) => void>();
 
 /**
- * Count a refresh as out, just before its request is sent. Call what it returns once the new token is saved,
- * or with the error when it failed; a later call does nothing. Watchers are told once the count is right.
+ * Count a refresh as out, just before its request is sent. Call what it returns with nothing once the new token
+ * is saved, or with what the refresh threw when it failed, `undefined` too; a later call does nothing. Watchers
+ * are told once the count is right.
  */
-export function refreshSent(): (error?: unknown) => void {
+export function refreshSent(): (...failed: [error?: unknown]) => void {
   unsaved += 1;
   if (unsaved === 1) {
     saved = Promise.withResolvers<unknown>();
@@ -31,10 +34,11 @@ export function refreshSent(): (error?: unknown) => void {
   }
   tell(true);
   let over = false;
-  return (error) => {
+  return (...failed) => {
     if (over) return;
     over = true;
-    failure ??= error;
+    // A failure that threw nothing still isn't a save.
+    if (failed.length > 0) failure ??= failed[0] ?? new AuthError("A token's refresh failed and gave no reason");
     unsaved -= 1;
     if (unsaved > 0) return;
     saved.resolve(failure);

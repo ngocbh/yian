@@ -2384,6 +2384,58 @@ describe("ConnectionStore credentials", () => {
     }
   });
 
+  test("a refresh one call sends again, as the stored token changed meanwhile, is a true of its own, then one false", async () => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: boolean[] = [];
+    const atEach: boolean[][] = [];
+    const off = watchRefreshes((out) => void seen.push(out));
+    try {
+      const got = await store.credentials(connection.id, {
+        name: "me",
+        refresh: async () => {
+          atEach.push([...seen]);
+          // Another sign-in to the account, whose tokens expire too, during the first: those are refreshed next.
+          if (atEach.length === 1) await store.add("me", subscribed(oauth("again", "again-refresh", 900)));
+          return oauth(atEach.length === 1 ? "lost" : "second", `refresh-${atEach.length}`, 5000);
+        },
+      });
+      expect((got.credentials as OAuthCredentials).accessToken).toBe("second");
+      expect([atEach, seen, refreshSaved()]).toEqual([[[true], [true, true]], [true, true, false], null]);
+    } finally {
+      off();
+    }
+  });
+
+  test.each<[string, () => unknown, string]>([
+    ["undefined", () => undefined, "A token's refresh failed and gave no reason"],
+    // Its kind can't be read.
+    ["what can't be read", () => new Proxy({}, { getPrototypeOf: () => { throw new Error("unreadable"); } }), "A token's refresh failed"],
+  ])("a refresh that throws %s failed, for the wait and a host's watcher", async (_, thrown, said) => {
+    const store = open();
+    const { connection } = await store.add("me", subscribed(oauth("old", "old-refresh", 900)));
+    const seen: [boolean, string | null][] = [];
+    const off = onRefreshes((out, error) => void seen.push([out, error]));
+    let waited!: Promise<RefreshWait>;
+    try {
+      const failure = thrown();
+      const error = await store
+        .credentials(connection.id, {
+          name: "me",
+          refresh: async () => {
+            waited = waitForRefreshes();
+            throw failure;
+          },
+        })
+        .then(() => "resolved", (error: unknown) => error);
+      expect(error === failure).toBe(true);
+      expect(await waited).toEqual({ status: "failed", error: said });
+      expect(seen).toEqual([[true, null], [false, said]]);
+    } finally {
+      off();
+    }
+  });
+
   test("a host's wait says why the first refresh that failed did, with no path and nothing of an error yian didn't write", async () => {
     const store = open({ lockTimeoutMs: 200 });
     /** How the wait ends for `me`'s refresh, the wait begun as `refresh` does. */

@@ -265,8 +265,10 @@ try {
 
 `makeLoginFolder(store)` makes the folder beside the file of `store`, as `yian connection add` does, and
 names your process in it. If the process is killed before it removes the folder, the next change to
-`store` on that machine removes it, as soon as the process is gone; any sign-in an hour later, or
-`yian connection remove --all`, does too. It throws `AuthError` if the folder of `store` isn't private.
+`store` on that machine and in the same container removes it, as soon as the process is gone;
+`yian connection remove --all` removes it at once. A folder whose process can't be shown to be running,
+such as another machine's, is removed by any sign-in once it is an hour old. It throws `AuthError` if
+the folder of `store` isn't private.
 
 `addFrom(other, name, { as, makeDefault })` saves the connection as `add` does, under `as` or the
 same name, and returns the same. Both replace a connection of that name, unless it is another

@@ -417,24 +417,67 @@ function spacedJson(value: unknown): string {
 const OWNER = "owner.json";
 
 /**
- * A process, as the folder of a sign-in it makes records it: its machine's name and, on Linux, its PID
- * namespace, its PID, and, on Linux, when it started, in clock ticks after boot. Its start tells it from a
- * later process with its PID.
+ * A process, as the folder of a sign-in it makes records it: its machine's name and its PID; on Linux also
+ * the machine's boot, its PID and time namespaces, and when it started, in clock ticks after boot. A PID
+ * names it only on that machine, in that boot and those namespaces; its start tells it from a later process
+ * with its PID. Elsewhere those are `null`.
  */
 interface Owner {
   readonly host: string;
-  readonly ns: string | null;
+  readonly boot: string | null;
+  readonly pidNs: string | null;
+  readonly timeNs: string | null;
   readonly pid: number;
   readonly start: string | null;
 }
 
-/** Return when the process `pid` started, as Linux's `/proc` gives it; `null` elsewhere, or for none. */
-function processStart(pid: number): string | null {
+/** What Linux's `/proc` says of a process: its state, such as `S` or `Z` for a zombie, and when it started. */
+interface ProcessStat {
+  readonly state: string;
+  readonly start: string;
+}
+
+/** Whether `/proc` is this PID namespace's: in one that kept an outer `/proc`, a PID there is another process. */
+function ownProc(): boolean {
+  try {
+    return fs.readlinkSync("/proc/self") === String(process.pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Return what Linux's `/proc` says of the process `pid`; `null` elsewhere, for none, or if `/proc` isn't this
+ * PID namespace's.
+ */
+function processStat(pid: number): ProcessStat | null {
+  if (!ownProc()) return null;
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    // Its 22nd field, counting the name in parentheses, which may hold spaces, as the 2nd.
-    const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    return start !== undefined && /^[0-9]+$/.test(start) ? start : null;
+    // Its 3rd and 22nd fields, counting the name in parentheses, which may hold spaces and parentheses, as the 2nd.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const [state, start] = [fields[0], fields[19]];
+    const valid = state !== undefined && /^[A-Za-z]$/.test(state) && start !== undefined && /^[0-9]+$/.test(start);
+    return valid ? { state, start } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Return this boot of this machine, as Linux names it, or `null`: another machine's differs, whatever its name. */
+function bootId(): string | null {
+  try {
+    const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return /^[0-9a-f-]{36}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Return the namespace of `kind` this process is in, as Linux names it; `null` elsewhere, or where there is none. */
+function namespace(kind: "pid" | "time"): string | null {
+  try {
+    return fs.readlinkSync(`/proc/self/ns/${kind}`);
   } catch {
     return null;
   }
@@ -442,13 +485,14 @@ function processStart(pid: number): string | null {
 
 /** Return this process, as a sign-in's folder records it. */
 function thisProcess(): Owner {
-  let ns: string | null = null;
-  try {
-    ns = fs.readlinkSync("/proc/self/ns/pid");
-  } catch {
-    // Not Linux.
-  }
-  return { host: os.hostname(), ns, pid: process.pid, start: processStart(process.pid) };
+  return {
+    host: os.hostname(),
+    boot: bootId(),
+    pidNs: namespace("pid"),
+    timeNs: namespace("time"),
+    pid: process.pid,
+    start: processStat(process.pid)?.start ?? null,
+  };
 }
 
 /** Return the process that made the sign-in's folder `folder`, from its `owner.json`; `null` when it names none. */
@@ -466,11 +510,15 @@ function readOwner(folder: string): Owner | null {
     if (!info.isFile() || info.size > 4096) return null;
     const owner: unknown = JSON.parse(fs.readFileSync(fd, "utf8"));
     if (!isRecord(owner)) return null;
-    const { host, ns, pid, start } = owner;
+    const { host, boot, pidNs, timeNs, pid, start } = owner;
     const text = (value: unknown) => typeof value === "string" || value === null;
     // A PID of 0 or below would name a process group.
-    const valid = typeof host === "string" && text(ns) && text(start) && Number.isInteger(pid) && (pid as number) > 0;
-    return valid ? { host, ns: ns as string | null, pid: pid as number, start: start as string | null } : null;
+    const valid =
+      typeof host === "string" &&
+      [boot, pidNs, timeNs, start].every(text) &&
+      Number.isInteger(pid) &&
+      (pid as number) > 0;
+    return valid ? ({ host, boot, pidNs, timeNs, pid, start } as Owner) : null;
   } catch {
     return null;
   } finally {
@@ -481,19 +529,27 @@ function readOwner(folder: string): Owner | null {
 }
 
 /**
- * Whether `owner`, which made a sign-in's folder, has ended, as `self`, this process, can tell: never for
- * another machine's or another PID namespace's, where its PID names another process or none.
+ * Whether `owner`, which made a sign-in's folder, has `"ended"` or is `"running"`, as `self`, this process,
+ * can show; `"unknown"` if it can show neither. Never for another machine's, another boot's or another
+ * namespace's, where its PID names another process or none, and its start reads otherwise.
  */
-function ownerEnded(owner: Owner, self: Owner): boolean {
-  if (owner.host !== self.host || owner.ns !== self.ns) return false;
+function ownerState(owner: Owner, self: Owner): "ended" | "running" | "unknown" {
+  const same =
+    owner.host === self.host && owner.boot === self.boot && owner.pidNs === self.pidNs && owner.timeNs === self.timeNs;
+  // On Linux, only the boot tells two machines of one name apart, and the PID namespace two containers.
+  if (!same || (process.platform === "linux" && (self.boot === null || self.pidNs === null))) return "unknown";
   try {
     process.kill(owner.pid, 0);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "ended";
   }
-  // A process has its PID: another one, if it started at another time.
-  const start = processStart(owner.pid);
-  return owner.start !== null && start !== null && start !== owner.start;
+  const now = processStat(owner.pid);
+  if (now === null) return "unknown";
+  // A zombie has ended, whichever process it was.
+  if (now.state === "Z" || now.state === "X") return "ended";
+  if (owner.start === null) return "unknown";
+  // A process that started at another time has had the PID since.
+  return now.start === owner.start ? "running" : "ended";
 }
 
 /**
@@ -778,9 +834,10 @@ class PrivateFile {
   }
 
   /**
-   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), with `age`
-   * only those at least that many milliseconds old or whose process has ended, and return how many. Only
-   * this user's folders go, never what a link of such a name points to, and one that can't go stays.
+   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), and return how
+   * many: with `age`, those whose process has ended and those at least `age` milliseconds old whose process
+   * can't be shown to be running; without it, all. Only this user's folders go, never what a link of such a
+   * name points to, and one that can't go stays.
    */
   sweepLogins(directory: Directory, age?: number): number {
     this.checkSameDirectory(directory);
@@ -794,9 +851,11 @@ class PrivateFile {
       try {
         const info = fs.lstatSync(path);
         if (!info.isDirectory() || info.uid !== process.getuid!()) continue;
-        if (age !== undefined && this.scheduler.now() - info.mtimeMs < age) {
+        if (age !== undefined) {
           const owner = readOwner(path);
-          if (owner === null || !ownerEnded(owner, self)) continue;
+          const state = owner === null ? "unknown" : ownerState(owner, self);
+          // A new folder whose process can't be shown to have ended may be one being made, or another machine's.
+          if (state === "running" || (state === "unknown" && this.scheduler.now() - info.mtimeMs < age)) continue;
         }
         fs.rmSync(path, { recursive: true, force: true });
         removed++;
@@ -1097,8 +1156,9 @@ export function checkReplaces(saved: SavedConnection, provider: string): void {
 
 /**
  * Make a private folder beside the file of `store`, which names only the process that made it, for a store
- * that holds a login until it is checked and copied to `store` (`addFrom`), and return its path. The caller removes it; first the ones
- * that killed sign-ins to `store` left are removed: those whose process has ended, and any an hour old.
+ * that holds a login until it is checked and copied to `store` (`addFrom`), and return its path. The caller
+ * removes it; first the ones that killed sign-ins to `store` left are removed: those whose process has ended,
+ * and those an hour old whose process can't be shown to be running.
  *
  * @throws AuthError The folder of `store` isn't private, or storage fails.
  */
@@ -1106,7 +1166,7 @@ export function makeLoginFolder(store: ConnectionStore): string {
   const file = new PrivateFile(store.path, {});
   const directory = file.openDirectory(true)!;
   try {
-    // A check takes a minute or two, and writes to its folder, so an hour-old one is a killed sign-in's.
+    // A check takes a minute or two, so an hour-old folder whose process can't be shown to run is a killed sign-in's.
     file.sweepLogins(directory, 3_600_000);
     return file.loginFolder();
   } finally {

@@ -1462,9 +1462,12 @@ describe("ConnectionStore", () => {
     expect(fs.statSync(join(made, "owner.json")).mode & 0o777).toBe(0o600);
     const owner = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
     const linux = process.platform === "linux";
+    const link = (path: string) => (fs.existsSync(path) ? fs.readlinkSync(path) : null);
     expect(owner).toEqual({
       host: hostname(),
-      ns: linux ? fs.readlinkSync("/proc/self/ns/pid") : null,
+      boot: linux ? fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() : null,
+      pidNs: linux ? fs.readlinkSync("/proc/self/ns/pid") : null,
+      timeNs: linux ? link("/proc/self/ns/time") : null,
       pid: process.pid,
       start: linux ? expect.stringMatching(/^[0-9]+$/) : null,
     });
@@ -1498,7 +1501,11 @@ describe("ConnectionStore", () => {
       selfReused: { ...self, start: "1" },
       // Another machine's, or another PID namespace's: its PID says nothing here.
       elsewhere: { ...self, pid: ended, host: `${self.host}-other` },
-      namespace: { ...self, pid: ended, ns: "pid:[1]" },
+      namespace: { ...self, pid: ended, pidNs: "pid:[1]" },
+      // Another machine of the same name, whose first PID namespace has the same name as ours.
+      sameName: { ...self, pid: ended, boot: "00000000-0000-4000-8000-000000000000" },
+      // Another time namespace, where a start reads otherwise; or none, where we have one.
+      time: { ...self, pid: ended, timeNs: self.timeNs === null ? "time:[1]" : null },
       // A PID that would signal a group, or none.
       zero: { ...self, pid: 0 },
       negative: { ...self, pid: -1 },
@@ -1541,6 +1548,185 @@ describe("ConnectionStore", () => {
     await act(new ConnectionStore(file));
     expect(names.filter((name) => !fs.existsSync(join(folder, name)))).toEqual(gone);
   });
+
+  /** This process, as a sign-in's folder names it. */
+  function selfOwner(): Record<string, unknown> {
+    const made = makeLoginFolder(new ConnectionStore(file));
+    const self = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
+    fs.rmSync(made, { recursive: true });
+    return self;
+  }
+
+  /** Make beside the store a sign-in's folder, its name ending in `tag`, whose `owner.json` is `owner`. */
+  function markedFolder(owner: unknown, tag: string): string {
+    const path = join(tmp, "auth", `${temporaryPrefix("auth.json")}login-${tag}`);
+    fs.mkdirSync(path, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(join(path, "owner.json"), JSON.stringify(owner), { mode: 0o600 });
+    return path;
+  }
+
+  /** The start of `pid`: the 22nd field of its stat, after its name in parentheses, the 2nd. */
+  function startOf(pid: number): string {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return /^\d+ \(.*\) (.*)$/s.exec(stat)![1]!.split(" ")[19]!;
+  }
+
+  test("a negative PID is no process, so no group's absence removes a folder", async () => {
+    const self = selfOwner();
+    const path = markedFolder({ ...self, pid: -endedPid() }, "neg001");
+    await new ConnectionStore(file).add("work", openaiKey());
+    expect(fs.existsSync(path)).toBe(true);
+  });
+
+  test.if(process.platform === "linux")(
+    "a process whose name holds spaces, a parenthesis and a newline has its start read right",
+    async () => {
+      const link = join(tmp, "s) l\ne (p");
+      fs.symlinkSync(fs.existsSync("/usr/bin/sleep") ? "/usr/bin/sleep" : "/bin/sleep", link);
+      const child = spawn(link, ["60"], { argv0: "sleep", stdio: "ignore" });
+      try {
+        expect(fs.readFileSync(`/proc/${child.pid}/comm`, "utf8")).toBe("s) l\ne (p\n");
+        const start = startOf(child.pid!);
+        const self = selfOwner();
+        const same = markedFolder({ ...self, pid: child.pid, start }, "same01");
+        const other = markedFolder({ ...self, pid: child.pid, start: String(BigInt(start) + 1n) }, "othr01");
+        await new ConnectionStore(file).add("work", openaiKey());
+        expect([fs.existsSync(same), fs.existsSync(other)]).toEqual([true, false]);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    },
+    30_000,
+  );
+
+  test.if(process.platform === "linux")("a start that isn't a number is none, so a live process's folder stays", async () => {
+    const self = selfOwner();
+    const path = markedFolder({ ...self, pid: process.ppid, start: "1" }, "garb01");
+    const stat = `/proc/${process.ppid}/stat`;
+    const original = fs.readFileSync;
+    const spy = spyOn(fs, "readFileSync").mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: unknown[]) =>
+      target === stat
+        ? `${process.ppid} (x) S ${"0 ".repeat(18)}?? 0 0\n`
+        : (original as (...args: unknown[]) => unknown)(target, ...rest)) as never);
+    try {
+      await new ConnectionStore(file).add("work", openaiKey());
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.existsSync(path)).toBe(true);
+  });
+
+  /** Run `act` while `fs[name]` reads `target` as `replace` returns it, and everything else as it is. */
+  async function withRead<T>(
+    name: "readFileSync" | "readlinkSync",
+    target: string,
+    replace: () => string,
+    act: () => Promise<T> | T,
+  ): Promise<T> {
+    const original = fs[name] as unknown as (...args: unknown[]) => unknown;
+    const spy = spyOn(fs, name as "readFileSync").mockImplementation(((path: unknown, ...rest: unknown[]) =>
+      path === target ? replace() : original(path, ...rest)) as never);
+    try {
+      return await act();
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  test.if(process.platform === "linux").each([
+    ["boot", "readFileSync", "/proc/sys/kernel/random/boot_id"],
+    ["PID namespace", "readlinkSync", "/proc/self/ns/pid"],
+  ] as const)("where the %s can't be read, an ended PID removes nothing, as it can't be told this machine's", async (_, name, target) => {
+    const ended = endedPid();
+    const path = await withRead(
+      name,
+      target,
+      () => {
+        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      },
+      async () => {
+        const path = markedFolder({ ...selfOwner(), pid: ended }, "nul001");
+        await new ConnectionStore(file).add("work", openaiKey());
+        return path;
+      },
+    );
+    expect(JSON.parse(fs.readFileSync(join(path, "owner.json"), "utf8"))).toMatchObject(
+      name === "readFileSync" ? { boot: null } : { pidNs: null },
+    );
+    expect(fs.existsSync(path)).toBe(true);
+  });
+
+  test("a sign-in keeps an hour-old folder whose process is shown to be running, and removes the other old ones", async () => {
+    const linux = process.platform === "linux";
+    const child = spawn(fs.existsSync("/usr/bin/sleep") ? "/usr/bin/sleep" : "/bin/sleep", ["60"], { stdio: "ignore" });
+    try {
+      const self = selfOwner();
+      const folders = {
+        self: markedFolder(self, "old001"),
+        sibling: markedFolder({ ...self, pid: child.pid, start: linux ? startOf(child.pid!) : null }, "old002"),
+        reused: markedFolder({ ...self, start: "1" }, "old003"),
+        startless: markedFolder({ ...self, start: null }, "old004"),
+        elsewhere: markedFolder({ ...self, host: `${self.host}-other` }, "old005"),
+        unmarked: markedFolder(null, "old006"),
+      };
+      fs.rmSync(join(folders.unmarked, "owner.json"));
+      for (const path of Object.values(folders)) fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
+      fs.rmSync(makeLoginFolder(new ConnectionStore(file)), { recursive: true });
+      const kept = Object.entries(folders).filter(([, path]) => fs.existsSync(path));
+      // Elsewhere a start can't be read, so no process can be shown to be running.
+      expect(kept.map(([key]) => key)).toEqual(linux ? ["self", "sibling"] : []);
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
+  test.if(process.platform === "linux")(
+    "in a PID namespace that kept an outer /proc, no start is read: a PID's start shows nothing, its absence still does",
+    async () => {
+      const ended = endedPid();
+      const shown = markedFolder({ ...selfOwner(), pid: process.ppid, start: startOf(process.ppid) }, "out001");
+      fs.utimesSync(shown, minutesAgo(61), minutesAgo(61));
+      const { owner, reused, gone } = await withRead("readlinkSync", "/proc/self", () => String(process.pid + 1), () => {
+        const made = makeLoginFolder(new ConnectionStore(file));
+        const owner = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
+        fs.rmSync(made, { recursive: true });
+        const reused = markedFolder({ ...owner, pid: process.ppid, start: "1" }, "out002");
+        const gone = markedFolder({ ...owner, pid: ended }, "out003");
+        return { owner, reused, gone };
+      });
+      await withRead("readlinkSync", "/proc/self", () => String(process.pid + 1), () =>
+        new ConnectionStore(file).add("work", openaiKey()),
+      );
+      expect(owner.start).toBeNull();
+      // Its start can't show the hour-old one running, nor another one's start the new one reused.
+      expect([fs.existsSync(shown), fs.existsSync(reused), fs.existsSync(gone)]).toEqual([false, true, false]);
+    },
+  );
+
+  test.if(process.platform === "linux")(
+    "a zombie has ended, whatever its start",
+    async () => {
+      // `sh` starts a process that ends at once, then becomes `sleep`, which never waits for it.
+      const parent = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 60"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        env: { PATH: "/usr/bin:/bin" },
+      });
+      try {
+        const zombie = Number(await new Promise<string>((resolve) => parent.stdout!.once("data", (data) => resolve(String(data)))));
+        const state = () => fs.readFileSync(`/proc/${zombie}/stat`, "utf8").replace(/^.*\) /s, "")[0];
+        for (let tries = 0; state() !== "Z" && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(state()).toBe("Z");
+        const self = selfOwner();
+        const started = markedFolder({ ...self, pid: zombie, start: startOf(zombie) }, "zmb001");
+        const startless = markedFolder({ ...self, pid: zombie, start: null }, "zmb002");
+        await new ConnectionStore(file).add("work", openaiKey());
+        expect([fs.existsSync(started), fs.existsSync(startless)]).toEqual([false, false]);
+      } finally {
+        parent.kill("SIGKILL");
+      }
+    },
+    30_000,
+  );
 
   test.each(USERS)("a user's own folder %s stays, old or new, whatever removes sign-ins' folders", async (name) => {
     const store = new ConnectionStore(file);

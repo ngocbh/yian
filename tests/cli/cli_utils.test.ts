@@ -719,6 +719,20 @@ describe("holdForRefresh", () => {
     }
   });
 
+  test("a guard made while a refresh is out holds a signal until the save", () => {
+    const done = refreshSent();
+    const { target, ends, off } = guarded();
+    try {
+      target.emit("SIGTERM");
+      expect([ends, names(target)]).toEqual([[], 3]);
+      done();
+      expect([ends, names(target)]).toEqual([["SIGTERM"], 0]);
+    } finally {
+      off();
+      done();
+    }
+  });
+
   test.each(STOP_SIGNALS)("%s waits for the save", (signal) => {
     const { target, ends, off } = guarded();
     try {

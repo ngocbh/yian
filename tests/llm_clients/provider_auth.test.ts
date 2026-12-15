@@ -32,7 +32,8 @@ import {
 } from "../../src/llm_clients/auth/common.ts";
 import { request } from "../../src/llm_clients/auth/http.ts";
 import { type AuthRequest, OpenAIAuth } from "../../src/llm_clients/auth/openai.ts";
-import { onRefreshes, refreshSaved, refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
+import { refreshSaved, refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
+import { onRefreshes, REFRESH_LIMIT_MS } from "../../src/llm_clients/index.ts";
 import {
   type ConnectionFields,
   ConnectionStore,
@@ -88,9 +89,11 @@ test("auth/index.ts exports the auth package names", async () => {
     "HttpResponse",
     "OAuthCredentials",
     "OpenAIAuth",
+    "REFRESH_LIMIT_MS",
     "isAuthFailure",
     "isStorageError",
     "makeLoginFolder",
+    "onRefreshes",
     "waitForRefreshes",
   ]);
 });
@@ -2283,7 +2286,44 @@ describe("ConnectionStore credentials", () => {
     third();
     expect(await waited).toEqual({ status: "saved", error: null });
     // One end for the whole wait, whose timer doesn't outlive it.
-    expect(sleeps.map(([ms, signal]) => [ms, signal.aborted])).toEqual([[60_000, true]]);
+    expect(sleeps.map(([ms, signal]) => [ms, signal.aborted])).toEqual([[REFRESH_LIMIT_MS, true]]);
+  });
+
+  test("a host's watcher sees each refresh go out and end, the error of one that failed, until it is removed", () => {
+    // The sign-in server's answer, then the save's wait for the store's lock.
+    expect(REFRESH_LIMIT_MS).toBe(60_000);
+    const seen: [boolean, unknown][] = [];
+    const off = onRefreshes((out, failure) => void seen.push([out, failure]));
+    try {
+      expect(seen).toEqual([]);
+      const done = refreshSent();
+      expect(seen.splice(0)).toEqual([[true, undefined]]);
+      done();
+      expect(seen.splice(0)).toEqual([[false, undefined]]);
+      const refused = new AuthError("refused");
+      refreshSent()(refused);
+      expect(seen.splice(0)).toEqual([[true, undefined], [false, refused]]);
+    } finally {
+      off();
+    }
+    refreshSent()();
+    expect(seen).toEqual([]);
+  });
+
+  test("a watcher added while a refresh is out sees it at once, and one that joins it isn't another", () => {
+    const done = refreshSent();
+    const seen: [boolean, unknown][] = [];
+    const off = onRefreshes((out, failure) => void seen.push([out, failure]));
+    try {
+      expect(seen.splice(0)).toEqual([[true, undefined]]);
+      refreshSent()();
+      expect(seen).toEqual([]);
+      done();
+      expect(seen.splice(0)).toEqual([[false, undefined]]);
+    } finally {
+      off();
+      done();
+    }
   });
 
   test("a host's wait says why the first refresh that failed did, with no path and nothing of an error yian didn't write", async () => {

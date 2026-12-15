@@ -42,3 +42,4 @@ export {
   type StoreState,
   waitForRefreshes,
 } from "./store.ts";
+export { onRefreshes, REFRESH_LIMIT_MS } from "./refreshes.ts";

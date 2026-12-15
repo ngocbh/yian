@@ -43,7 +43,7 @@ import {
   OAuthCredentials,
   SavedConnection,
 } from "./common.ts";
-import { ANSWER_TIMEOUT_MS, LOCK_TIMEOUT_MS, refreshSaved, refreshSent } from "./refreshes.ts";
+import { LOCK_TIMEOUT_MS, REFRESH_LIMIT_MS, refreshSaved, refreshSent } from "./refreshes.ts";
 
 // Written only when set, so a store without a default embedding model reads as before.
 const EMBEDDING_KEY = "default_embedding";
@@ -174,7 +174,7 @@ export async function waitForRefreshes({ scheduler = realScheduler }: { schedule
   let out = refreshSaved();
   if (out === null) return { status: "saved", error: null };
   const over = new AbortController();
-  const limit = scheduler.sleep(ANSWER_TIMEOUT_MS + LOCK_TIMEOUT_MS, over.signal);
+  const limit = scheduler.sleep(REFRESH_LIMIT_MS, over.signal);
   const late = limit.catch(() => {}).then(() => true);
   let failure: unknown;
   for (; out !== null; out = refreshSaved()) {

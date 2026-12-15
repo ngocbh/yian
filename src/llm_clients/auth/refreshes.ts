@@ -10,6 +10,8 @@
 export const ANSWER_TIMEOUT_MS = 30_000;
 /** How long a store waits for a lock, in milliseconds: the file's, to save a new token, counts from its answer. */
 export const LOCK_TIMEOUT_MS = 30_000;
+/** The longest a refresh is out, in milliseconds: the server's answer, then the save's wait for the lock. */
+export const REFRESH_LIMIT_MS = ANSWER_TIMEOUT_MS + LOCK_TIMEOUT_MS;
 
 let unsaved = 0;
 let saved = Promise.withResolvers<unknown>();
@@ -46,10 +48,12 @@ export function refreshSaved(): Promise<unknown> | null {
 }
 
 /**
- * Call `watcher` with `true` as a refresh goes out with none before it, and with `false` once none is, and with the
- * error when one of them failed. Returns its remover.
+ * Call `watcher` with `true` as a refresh goes out with none before it, and at once when one is out already, so it
+ * misses none. Call it with `false` once none is, with the error the first that failed threw, if one did. Each is
+ * over within `REFRESH_LIMIT_MS`. Returns its remover.
  */
 export function onRefreshes(watcher: (out: boolean, failure?: unknown) => void): () => void {
   watchers.add(watcher);
+  if (unsaved > 0) watcher(true);
   return () => void watchers.delete(watcher);
 }

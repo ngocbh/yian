@@ -625,6 +625,58 @@ function unlistedText(name: string, own: string): string {
   return `connection '${name}'${now} isn't one the host allows here (its \`allowConnections\`)`;
 }
 
+/** Why a run can't have the connection an agent asks for (`ConnectionUnavailable`). */
+export type ConnectionUnavailableReason = "not_allowed" | "no_such_connection" | "variable_unset" | "no_default";
+
+/**
+ * A fresh run's start refuses a connection an agent asks for, which the run can't have: the host doesn't
+ * allow it (`not_allowed`), there is none of that name (`no_such_connection`), its environment variable isn't
+ * set (`variable_unset`), or the default it asked for names none (`no_default`).
+ *
+ * `connection` is the name the flow asked for, `null` when it asked for a default; `provider` the provider it
+ * asked for, else that of an `env:` name's variable, else `null`. The message is yian's. It is a refusal, not a
+ * stop: the run never started, so there is nothing to resume.
+ */
+export class ConnectionUnavailable extends YianRangeError {
+  override name = "ConnectionUnavailable";
+  readonly connection: string | null;
+  readonly provider: string | null;
+  readonly reason: ConnectionUnavailableReason;
+
+  constructor(
+    fields: { connection: string | null; provider: string | null; reason: ConnectionUnavailableReason },
+    message: string,
+  ) {
+    super(message);
+    this.connection = fields.connection;
+    this.provider = fields.provider;
+    this.reason = fields.reason;
+  }
+}
+
+/** Why the connection requested as `name` isn't in `view`, and what to say of it (`absentConnection`). */
+function absence(
+  view: ConnectionView,
+  name: string,
+  options: { provider?: string | null; isDefault?: boolean },
+): [ConnectionUnavailableReason, string] {
+  const { provider = null, isDefault = false } = options;
+  const unlisted = view.unlisted(name, null);
+  if (unlisted !== null) return ["not_allowed", unlistedText(name, unlisted)];
+  const unset = unsetVariable(name);
+  if (unset !== null) return ["variable_unset", unset];
+  if (name.startsWith("env:")) return ["variable_unset", `there is no connection '${name}'; set ${name.slice("env:".length)}`];
+  const add = (added: string) => `yian connection add ${added}${provider === null ? "" : ` --provider ${provider}`}`;
+  if (isDefault) {
+    const text =
+      `the default connection '${name}' is missing, or this yian can't use it; choose another with \`yian connection ` +
+      `default <name>\` or YIAN_DEFAULT_CONNECTION, or add one with \`${add("NAME")} --default\``;
+    return ["no_default", text];
+  }
+  const text = `there is no connection '${name}' to use; add it with \`${add(name)}\`, or pick one \`yian connection list\` lists`;
+  return ["no_such_connection", text];
+}
+
 /**
  * Say that the connection requested as `name` isn't in `view`: the host's allow-list leaves it out, or there
  * is none, or none this yian can use, and how to add it. `provider` is its provider, when known; `isDefault`
@@ -635,20 +687,23 @@ export function absentConnection(
   name: string,
   options: { provider?: string | null; isDefault?: boolean } = {},
 ): string {
-  const { provider = null, isDefault = false } = options;
-  const unlisted = view.unlisted(name, null);
-  if (unlisted !== null) return unlistedText(name, unlisted);
-  const unset = unsetVariable(name);
-  if (unset !== null) return unset;
-  if (name.startsWith("env:")) return `there is no connection '${name}'; set ${name.slice("env:".length)}`;
-  const add = (added: string) => `yian connection add ${added}${provider === null ? "" : ` --provider ${provider}`}`;
-  if (isDefault) {
-    return (
-      `the default connection '${name}' is missing, or this yian can't use it; choose another with \`yian connection ` +
-      `default <name>\` or YIAN_DEFAULT_CONNECTION, or add one with \`${add("NAME")} --default\``
-    );
-  }
-  return `there is no connection '${name}' to use; add it with \`${add(name)}\`, or pick one \`yian connection list\` lists`;
+  return absence(view, name, options)[1];
+}
+
+/**
+ * Return the refusal of a fresh run's start for the connection requested as `name`, which isn't in `view`, its
+ * message `absentConnection`'s, after `subject` and a colon when given.
+ */
+export function connectionUnavailable(
+  view: ConnectionView,
+  name: string,
+  options: { provider?: string | null; isDefault?: boolean; subject?: string | null } = {},
+): ConnectionUnavailable {
+  const { provider = null, isDefault = false, subject = null } = options;
+  const [reason, text] = absence(view, name, { provider, isDefault });
+  const variable = ENV_CONNECTION_VARIABLES.find(({ variable }) => name === `env:${variable}`);
+  const fields = { connection: isDefault ? null : name, provider: provider ?? variable?.provider ?? null, reason };
+  return new ConnectionUnavailable(fields, subject === null ? text : `${subject}: ${text}`);
 }
 
 /**

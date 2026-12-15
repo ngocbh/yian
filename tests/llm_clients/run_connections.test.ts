@@ -16,6 +16,7 @@ import type { CompiledFlow } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallFinished, ModelCallStarted, NodeStarted, NodeSucceeded, type RunEvent, ToolCallStarted } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionFault, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionUnavailable } from "../../src/llm_clients/index.ts";
 import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
@@ -309,6 +310,67 @@ describe("a run held to an allow-list", () => {
     const key = "sk-home";
     const refused = await rejected(runFlow(await agents("{}"), {}, { ...options, llmConfig: { connection: key } }));
     expect([refused instanceof RangeError, String(refused).includes(key), existsSync(rig.log)]).toEqual([true, false, false]);
+  });
+});
+
+describe("a connection a fresh run can't have", () => {
+  // What the run's start said before it had a type, word for word.
+  const SAID: Record<string, [string, { connection: string | null; provider: string | null }]> = {
+    not_allowed: ["connection 'home' isn't one the host allows here (its `allowConnections`)", { connection: "home", provider: null }],
+    no_such_connection: [
+      "there is no connection 'nowhere' to use; add it with `yian connection add nowhere --provider openai`, or pick one " +
+        "`yian connection list` lists",
+      { connection: "nowhere", provider: "openai" },
+    ],
+    variable_unset: [
+      "API key for provider 'anthropic' is not set. Please set the ANTHROPIC_API_KEY environment variable (e.g. add " +
+        "ANTHROPIC_API_KEY=your_key to your .env file), or run `yian connection add NAME --provider anthropic`.",
+      { connection: "env:ANTHROPIC_API_KEY", provider: "anthropic" },
+    ],
+    no_default: [
+      "the default connection 'gone' is missing, or this yian can't use it; choose another with `yian connection " +
+        "default <name>` or YIAN_DEFAULT_CONNECTION, or add one with `yian connection add NAME --default`",
+      { connection: null, provider: null },
+    ],
+  };
+  // The `llm_config` that asks for each.
+  const ASKS: Record<string, Record<string, string>> = {
+    not_allowed: { connection: "home" },
+    no_such_connection: { connection: "nowhere", provider: "openai" },
+    variable_unset: { connection: "env:ANTHROPIC_API_KEY", model: "m" },
+    no_default: {},
+  };
+  const yaml = (config: Record<string, string>) => JSON.stringify(config);
+  // Each kind of agent a run's start resolves: its flow for the config `asks`, the run's inputs, and its name.
+  const KINDS: Record<string, (asks: Record<string, string>) => [string, Record<string, unknown>, string]> = {
+    "a static agent": (asks) => [`nodes:\n  a: {kind: agent, prompt: hi, llm_config: ${yaml(asks)}}\n`, {}, "a"],
+    "an agent whose llm_config reads the run's inputs": (asks) => [
+      "input: {cfg: !object {}}\nnodes:\n  a: {kind: agent, prompt: hi, llm_config: '${input.cfg}'}\n",
+      { cfg: asks },
+      "a",
+    ],
+    "an agent of a child flow": (asks) => [
+      `defs:\n  sub:\n    nodes:\n      x: {kind: agent, prompt: hi, llm_config: ${yaml(asks)}}\n    output: \${x.output}\n` +
+        "nodes:\n  a: {kind: call, call: sub}\n",
+      {},
+      "a/x",
+    ],
+  };
+  const cases = Object.keys(KINDS).flatMap((kind) => Object.keys(SAID).map((reason) => [kind, reason] as const));
+
+  test.each(cases)("%s that asks for one, %s, isn't started, and says so as before", async (kind, reason) => {
+    const rig = new Rig(reason === "no_default" ? { YIAN_DEFAULT_CONNECTION: "gone" } : {});
+    await rig.save("work", "sk-work");
+    await rig.save("home", "sk-home");
+    const models = { ...recording(rig.env, answers("one")), allow: reason === "not_allowed" ? ["work"] : null };
+    const [body, inputs, agent] = KINDS[kind]!(ASKS[reason]!);
+    const flow = await loadFlow(`id: f\nname: f\n${body}output: \${a.output}\n`);
+    const error = (await rejected(runFlow(flow, inputs, { log: rig.log, env: rig.env, models }))) as ConnectionUnavailable;
+    const [said, fields] = SAID[reason]!;
+    expect(error.message).toBe(`Agent '${agent}': ${said}`);
+    expect([error instanceof ConnectionUnavailable, error instanceof RangeError, error.name]).toEqual([true, true, "ConnectionUnavailable"]);
+    expect({ connection: error.connection, provider: error.provider, reason: error.reason as string }).toEqual({ ...fields, reason });
+    expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
   });
 });
 

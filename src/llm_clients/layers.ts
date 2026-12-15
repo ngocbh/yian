@@ -23,8 +23,8 @@ import {
   SUPPORTED_LLM_PROVIDERS,
 } from "./config.ts";
 import {
-  absentConnection,
   type AgentConfig,
+  connectionUnavailable,
   type ConnectionView,
   missingModelMessage,
   otherProvider,
@@ -47,9 +47,10 @@ const REQUIRED_SELECTION_FIELDS: readonly string[] = ["provider", "model"];
  * result is then checked as a concrete selection. Every message names `path`, the agent's static
  * path, unless `label`, the authored site of a synthesized agent's `llm_config`, is given.
  *
- * Returns a new configuration that shares no value with the input. Throws `RangeError` if the agent
- * has no provider or no model, its connection is missing, refused or another provider's, or the
- * result is not a concrete, valid selection.
+ * Returns a new configuration that shares no value with the input. Throws `ConnectionUnavailable` (a
+ * `RangeError`) if its connection is missing or the host doesn't allow it, and `RangeError` if the agent has no
+ * provider or no model, its connection is refused or another provider's, or the result is not a concrete,
+ * valid selection.
  */
 export function resolveAgentConfig(
   authored: Readonly<AgentConfig>,
@@ -86,7 +87,7 @@ function fillFromConnection(config: AgentConfig, view: ConnectionView, subject: 
   }
   if (requested !== null) {
     const { name, connection } = requested;
-    if (connection === null) throw refused(absentConnection(view, name, { provider, isDefault: named === null }));
+    if (connection === null) throw connectionUnavailable(view, name, { provider, isDefault: named === null, subject });
     if (provider !== null && provider !== connection.provider) {
       throw refused(otherProvider(name, connection.provider, provider));
     }

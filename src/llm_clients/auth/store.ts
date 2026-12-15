@@ -4,6 +4,7 @@ import { Buffer } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 // The default import keeps calls patchable by test spies.
 import fs from "node:fs";
+import os from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 
@@ -412,6 +413,145 @@ function spacedJson(value: unknown): string {
   return `{${entries.map(([key, item]) => `${spacedJson(key)}: ${spacedJson(item)}`).join(", ")}}`;
 }
 
+/** The file in a sign-in's folder that names the process that made it (`Owner`). */
+const OWNER = "owner.json";
+
+/**
+ * A process, as the folder of a sign-in it makes records it: its machine's name, for people to read, and its
+ * PID; on Linux also the machine's boot, its PID and time namespaces, and when it started, in clock ticks after
+ * boot. A PID names it only in that boot, which no other machine has, and those namespaces; its start tells it
+ * from a later process with its PID. Elsewhere those are `null`.
+ */
+interface Owner {
+  readonly host: string;
+  readonly boot: string | null;
+  readonly pidNs: string | null;
+  readonly timeNs: string | null;
+  readonly pid: number;
+  readonly start: string | null;
+}
+
+/** What Linux's `/proc` says of a process: its state, such as `S` or `Z` for a zombie, and when it started. */
+interface ProcessStat {
+  readonly state: string;
+  readonly start: string;
+}
+
+/** Whether `/proc` is this PID namespace's: in one that kept an outer `/proc`, a PID there is another process. */
+function ownProc(): boolean {
+  try {
+    return fs.readlinkSync("/proc/self") === String(process.pid);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Return what Linux's `/proc` says of the process `pid`; `null` elsewhere, for none, or if `/proc` isn't this
+ * PID namespace's.
+ */
+function processStat(pid: number): ProcessStat | null {
+  if (!ownProc()) return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    // Its 3rd and 22nd fields, counting the name in parentheses, which may hold spaces and parentheses, as the 2nd.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const [state, start] = [fields[0], fields[19]];
+    const valid = state !== undefined && /^[A-Za-z]$/.test(state) && start !== undefined && /^[0-9]+$/.test(start);
+    return valid ? { state, start } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Return this boot of this machine, as Linux names it, or `null`: another machine's differs, whatever its name. */
+function bootId(): string | null {
+  try {
+    const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return /^[0-9a-f-]{36}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Return the namespace of `kind` this process is in, as Linux names it; `null` elsewhere, or where there is none. */
+function namespace(kind: "pid" | "time"): string | null {
+  try {
+    return fs.readlinkSync(`/proc/self/ns/${kind}`);
+  } catch {
+    return null;
+  }
+}
+
+/** Return this process, as a sign-in's folder records it. */
+function thisProcess(): Owner {
+  return {
+    host: os.hostname(),
+    boot: bootId(),
+    pidNs: namespace("pid"),
+    timeNs: namespace("time"),
+    pid: process.pid,
+    start: processStat(process.pid)?.start ?? null,
+  };
+}
+
+/** Return the process that made the sign-in's folder `folder`, from its `owner.json`; `null` when it names none. */
+function readOwner(folder: string): Owner | null {
+  let fd: number;
+  try {
+    // Never through a link, and never waiting for a pipe's writer.
+    const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
+    fd = fs.openSync(join(folder, OWNER), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    const info = fs.fstatSync(fd);
+    if (!info.isFile() || info.size > 4096) return null;
+    const owner: unknown = JSON.parse(fs.readFileSync(fd, "utf8"));
+    if (!isRecord(owner)) return null;
+    const { host, boot, pidNs, timeNs, pid, start } = owner;
+    const text = (value: unknown) => typeof value === "string" || value === null;
+    // A PID of 0 or below would name a process group.
+    const valid =
+      typeof host === "string" &&
+      [boot, pidNs, timeNs, start].every(text) &&
+      Number.isInteger(pid) &&
+      (pid as number) > 0;
+    return valid ? ({ host, boot, pidNs, timeNs, pid, start } as Owner) : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {}
+  }
+}
+
+/**
+ * Whether `owner`, which made a sign-in's folder, has `"ended"` or is `"running"`, as `self`, this process,
+ * can show; `"unknown"` if it can show neither. Never for another boot's or another namespace's, where its PID
+ * names another process or none, and its start reads otherwise; nor where the boot or the PID namespace can't
+ * be read, as off Linux.
+ */
+function ownerState(owner: Owner, self: Owner): "ended" | "running" | "unknown" {
+  // The boot tells machines apart, whatever their names, and the namespaces containers: a name alone can't.
+  if (self.boot === null || self.pidNs === null) return "unknown";
+  if (owner.boot !== self.boot || owner.pidNs !== self.pidNs || owner.timeNs !== self.timeNs) return "unknown";
+  try {
+    process.kill(owner.pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "ended";
+  }
+  const now = processStat(owner.pid);
+  if (now === null) return "unknown";
+  // A zombie has ended, whichever process it was.
+  if (now.state === "Z" || now.state === "X") return "ended";
+  if (owner.start === null) return "unknown";
+  // A process that started at another time has had the PID since.
+  return now.start === owner.start ? "running" : "ended";
+}
+
 /**
  * A store's private JSON file: the checked folder and file, reads without a lock, the
  * `<path>.lock` file lock, and atomic writes. Reading a missing file creates nothing. Its `path`
@@ -674,19 +814,35 @@ class PrivateFile {
     }
   }
 
-  /** Make the empty private folder of a sign-in to this store, and return its path. */
+  /**
+   * Make the private folder of a sign-in to this store, holding only `owner.json`, which names this process
+   * (`Owner`), and return its path.
+   */
   loginFolder(): string {
-    return access(() => fs.mkdtempSync(join(dirname(this.path), this.#login)));
+    const folder = access(() => fs.mkdtempSync(join(dirname(this.path), this.#login)));
+    try {
+      access(() => fs.writeFileSync(join(folder, OWNER), JSON.stringify(thisProcess()), { mode: 0o600, flag: "wx" }));
+    } catch (error) {
+      try {
+        fs.rmSync(folder, { recursive: true, force: true });
+      } catch {
+        // A sign-in an hour later removes it.
+      }
+      throw error;
+    }
+    return folder;
   }
 
   /**
-   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), with `age`
-   * only those at least that many milliseconds old, and return how many. Only this user's folders go,
-   * never what a link of such a name points to, and one that can't go stays.
+   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), and return how
+   * many: with `age`, those whose process has ended and those at least `age` milliseconds old whose process
+   * can't be shown to be running; without it, all. Only this user's folders go, never what a link of such a
+   * name points to, and one that can't go stays.
    */
   sweepLogins(directory: Directory, age?: number): number {
     this.checkSameDirectory(directory);
     const folder = dirname(this.path);
+    const self = thisProcess();
     let removed = 0;
     for (const name of access(() => fs.readdirSync(folder))) {
       // The whole name `mkdtemp` gives, so no folder of a user's own goes.
@@ -695,7 +851,12 @@ class PrivateFile {
       try {
         const info = fs.lstatSync(path);
         if (!info.isDirectory() || info.uid !== process.getuid!()) continue;
-        if (age !== undefined && this.scheduler.now() - info.mtimeMs < age) continue;
+        if (age !== undefined) {
+          const owner = readOwner(path);
+          const state = owner === null ? "unknown" : ownerState(owner, self);
+          // A new folder whose process can't be shown to have ended may be one being made, or another machine's.
+          if (state === "running" || (state === "unknown" && this.scheduler.now() - info.mtimeMs < age)) continue;
+        }
         fs.rmSync(path, { recursive: true, force: true });
         removed++;
       } catch {
@@ -994,9 +1155,10 @@ export function checkReplaces(saved: SavedConnection, provider: string): void {
 }
 
 /**
- * Make an empty private folder beside the file of `store`, for a store that holds a login until it is
- * checked and copied to `store` (`addFrom`), and return its path. The caller removes it; first the ones
- * that killed sign-ins to `store` left at least an hour ago are removed.
+ * Make a private folder beside the file of `store`, which names only the process that made it, for a store
+ * that holds a login until it is checked and copied to `store` (`addFrom`), and return its path. The caller
+ * removes it; first the ones that killed sign-ins to `store` left are removed: those whose process has ended,
+ * and those an hour old whose process can't be shown to be running.
  *
  * @throws AuthError The folder of `store` isn't private, or storage fails.
  */
@@ -1004,7 +1166,7 @@ export function makeLoginFolder(store: ConnectionStore): string {
   const file = new PrivateFile(store.path, {});
   const directory = file.openDirectory(true)!;
   try {
-    // A check takes a minute or two, and writes to its folder, so an hour-old one is a killed sign-in's.
+    // A check takes a minute or two, so an hour-old folder whose process can't be shown to run is a killed sign-in's.
     file.sweepLogins(directory, 3_600_000);
     return file.loginFolder();
   } finally {
@@ -1182,6 +1344,8 @@ export class ConnectionStore {
     try {
       return await this.#file.locked(() => {
         this.#file.sweep(directory);
+        // Those of killed sign-ins, so a login never checked doesn't stay beside the saved ones.
+        this.#file.sweepLogins(directory, Number.POSITIVE_INFINITY);
         const saved = this.#file.load(directory, this.#parse) ?? emptyStore();
         const result = change(saved);
         this.#file.write(directory, dumpStore(saved));

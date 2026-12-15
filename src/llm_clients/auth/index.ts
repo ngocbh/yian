@@ -36,6 +36,7 @@ export {
   type CredentialsOptions,
   type DeletedStore,
   isStorageError,
+  makeLoginFolder,
   type RefreshWait,
   type StoredConnection,
   type StoreState,

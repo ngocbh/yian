@@ -20,7 +20,7 @@ import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { chat, type ChatDeps, type ChatOptions, loadChatFlow } from "../../src/cli/chat.ts";
+import { chat, type ChatDeps, type ChatOptions, defaultModel, loadChatFlow } from "../../src/cli/chat.ts";
 import { chatSessions } from "../../src/cli/chat_sessions.ts";
 import { main } from "../../src/cli/index.ts";
 import { type CliIo, holdForRefresh, UsageError, type Writer } from "../../src/cli/utils.ts";
@@ -29,6 +29,7 @@ import { MediaPart, type Message, type Request, type Response, ToolResultPart } 
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { ApiKeyCredentials, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
+import { ConnectionUnavailable } from "../../src/llm_clients/index.ts";
 import { refreshSent } from "../../src/llm_clients/auth/refreshes.ts";
 import { SUPPORTED_LLM_PROVIDERS } from "../../src/llm_clients/config.ts";
 import { type listModels, ModelListError } from "../../src/llm_clients/model_list.ts";
@@ -1755,6 +1756,28 @@ test(
   },
   TIMEOUT,
 );
+
+test("the chat refuses a connection it can't have as a run's start does, typed", () => {
+  const caught = (layer: Record<string, string>, vars: Record<string, string> = {}) => {
+    const env = (name: string) => vars[name];
+    try {
+      defaultModel(layer, env, new ConnectionStore(join(tmp, "none", "auth.json"), { env }));
+    } catch (error) {
+      return error as ConnectionUnavailable;
+    }
+    throw new Error("expected a refusal");
+  };
+  const ghost = caught({ connection: "ghost" });
+  expect([ghost instanceof ConnectionUnavailable, ghost.connection, ghost.provider, ghost.reason, ghost.message]).toEqual([
+    true,
+    "ghost",
+    null,
+    "no_such_connection",
+    "there is no connection 'ghost' to use; add it with `yian connection add ghost`, or pick one `yian connection list` lists",
+  ]);
+  const gone = caught({}, { YIAN_DEFAULT_CONNECTION: "gone" });
+  expect([gone instanceof ConnectionUnavailable, gone.connection, gone.reason]).toEqual([true, null, "no_default"]);
+});
 
 test(
   "a --connection that is missing, or is another provider's than --provider, is refused before the chat's first call",

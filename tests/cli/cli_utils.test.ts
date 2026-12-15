@@ -37,6 +37,7 @@ import {
 } from "../../src/cli/utils.ts";
 import { type Env, forget } from "../../src/defaults.ts";
 import { refreshSent, watchRefreshes } from "../../src/llm_clients/auth/refreshes.ts";
+import { ConnectionUnavailable } from "../../src/llm_clients/connection.ts";
 import { reprText } from "../../src/diagnostics.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { caseText } from "../helpers/declarations.ts";
@@ -235,11 +236,11 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
     expect(await connectionsOf({ provider: "xai", model: "m" })).toEqual([["xai", null, false]]);
   });
 
-  /** An agent whose model is known only when it runs, so a run's start leaves its connection to it. */
-  const lateAgent = () =>
+  /** An agent whose model is known only when it runs, so a run's start leaves its connection to it; `asks` is the rest of its `llm_config`. */
+  const lateAgent = (asks = "") =>
     loadFlow(
       "id: f\nname: f\nnodes:\n  pick: {kind: code, output: !str , code: \"return 'm'\"}\n" +
-        "  a: {kind: agent, prompt: hi, llm_config: {model: '${pick.output}'}}\noutput: ${a.output}\n",
+        `  a: {kind: agent, prompt: hi, llm_config: {${asks}model: '\${pick.output}'}}\noutput: \${a.output}\n`,
       { env: base },
     );
 
@@ -247,8 +248,20 @@ describe("agentConnections / ensureProviderKeys pre-flight", () => {
     vars.set("YIAN_DEFAULT_CONNECTION", "team");
     const flow = await lateAgent();
     const error = thrown(() => agentConnections(flow, {}, { env: base }));
-    expect(error).toMatchObject({ code: "provider.connection_missing", connection: "team" });
+    expect(error).toBeInstanceOf(ConnectionUnavailable);
+    expect(error).toMatchObject({ reason: "no_default", connection: null, provider: null });
     expect(error.message).toStartWith("the default connection 'team' is missing");
+  });
+
+  test("a connection it names that isn't saved is refused as the run's start refuses it", async () => {
+    const flow = await lateAgent("connection: ghost, provider: xai, ");
+    const error = thrown(() => agentConnections(flow, {}, { env: base }));
+    expect(error).toBeInstanceOf(ConnectionUnavailable);
+    expect(error).toMatchObject({ reason: "no_such_connection", connection: "ghost", provider: "xai" });
+    expect(error.message).toBe(
+      "there is no connection 'ghost' to use; add it with `yian connection add ghost --provider xai`, or pick one " +
+        "`yian connection list` lists",
+    );
   });
 
   test("no key is asked for an agent whose provider isn't known before it runs", async () => {

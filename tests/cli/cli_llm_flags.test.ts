@@ -191,6 +191,18 @@ describe("--connection", () => {
     expect(JSON.parse(run.out).error).toMatchObject({ code: "run.setup", message: expect.stringContaining(says) });
   });
 
+  test("a connection an agent that resolves as it runs names, which isn't saved, stops the run before its log", async () => {
+    const vars = environment();
+    const nodes =
+      "  pick: {kind: code, output: !str , code: \"return 'local-model'\"}\n" +
+      "  a: {kind: agent, prompt: hi, depends_on: [pick], llm_config: {connection: ghost, model: '${pick.output}'}}\n";
+    const run = await runOn(flowOf(nodes), ["--json"], vars);
+    const says = "there is no connection 'ghost' to use; add it with `yian connection add ghost`";
+    expect([run.code, run.logged, run.requests], run.err).toEqual([1, false, []]);
+    expect(run.err).toContain(says);
+    expect(JSON.parse(run.out).error).toMatchObject({ code: "run.setup", message: expect.stringContaining(says) });
+  });
+
   test.each([
     ["a key", "sk-proj-0123456789abcdef0123456789abcdef"],
     ["the value of a key variable", "plain-looking-key"],

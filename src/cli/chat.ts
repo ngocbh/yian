@@ -24,7 +24,7 @@ import { reprText } from "../diagnostics.ts";
 import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import { AuthError, ConnectionFault, ConnectionStore, type SavedConnection } from "../llm_clients/auth/index.ts";
 import {
-  absentConnection,
+  connectionUnavailable,
   connectionView,
   defaultsView,
   envConnections,
@@ -47,7 +47,6 @@ import { pendingCalls, skillGrants } from "../run.ts";
 import { type Skill, SkillError } from "../skills/catalog.ts";
 import { checkMcpSdk, McpSdkMissingError } from "../tools/mcp.ts";
 import { toolGroups } from "../tools/registry.ts";
-import { YianRangeError } from "../typesys/errors.ts";
 import { oneLineJson } from "../typesys/json.ts";
 import { DOCS, FLOWS } from "./bundled.ts";
 import { bundledSkill } from "./bundled_skill.ts";
@@ -225,14 +224,15 @@ export async function loadChatFlow(env: Env, root: string): Promise<ComposedFlow
 }
 
 /**
- * The connection and model the chat's agents use under `layer` (`cliLayer`), and the defaults of `env` and
- * `store`, or `null` when nothing gives them. The connection of a provider that has none is its key
- * variable's, whose key is asked for first.
+ * @internal The connection and model the chat's agents use under `layer` (`cliLayer`), and the defaults of
+ * `env` and `store`, or `null` when nothing gives them. The connection of a provider that has none is its
+ * key variable's, whose key is asked for first.
  *
- * @throws {RangeError} When a default is bad, or the connection of `layer` or the default one is missing.
+ * @throws {ConnectionUnavailable} When the connection of `layer` or the default one is missing.
+ * @throws {RangeError} When a default is bad.
  * @throws {AuthError} When the saved logins can't be read.
  */
-function defaultModel(
+export function defaultModel(
   layer: Readonly<Record<string, string>>,
   env: Env,
   store: ConnectionStore,
@@ -244,7 +244,7 @@ function defaultModel(
   // A provider yian doesn't know has no connection either: the run's start refuses it.
   if (provider !== null && model !== null) return { connection: startName(view, layer) ?? provider, model };
   if (requested === null || requested.connection !== null) return null;
-  throw new YianRangeError(absentConnection(view, requested.name, { provider, isDefault: layer["connection"] === undefined }));
+  throw connectionUnavailable(view, requested.name, { provider, isDefault: layer["connection"] === undefined });
 }
 
 /** The connection `name` of `env` and `store` now; null when it isn't there, or they can't be read. */

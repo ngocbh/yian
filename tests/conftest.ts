@@ -134,8 +134,9 @@ if (isMainThread) {
     }
     return openSync(path, ...rest);
   };
-  // A full run's dirs can take long to remove.
-  if (runtime === "bun") afterAll(removeRoot, 600_000);
+  // No limit: a full run's dirs can take minutes to remove on a busy network disk. Bun can't stop
+  // the synchronous removal, so a limit would only fail a run once its removal was done.
+  if (runtime === "bun") afterAll(removeRoot, 0);
   else process.on("exit", removeRoot);
 
   // Module-level code and `beforeAll` hooks run before any `beforeEach`. Bun loads the preload

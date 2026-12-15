@@ -52,7 +52,7 @@
  * model call, within `maxToolIterations`; a structured agent without tools or skills reads its
  * steers once, before its single call.
  *
- * Knows about: diagnostics, events, llm, llm_clients connection, platform, nodes/base,
+ * Knows about: diagnostics, events, llm, llm_clients auth, connection and factory, platform, nodes/base,
  *              nodes/contracts, skills, tools, typesys, peer AGENT modules.
  */
 
@@ -60,7 +60,9 @@ import { escapeText, reprText } from "../../diagnostics.ts";
 import { ReplayDegraded } from "../../events.ts";
 import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
+import { AuthError } from "../../llm_clients/auth/common.ts";
 import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
+import { chatModelTarget } from "../../llm_clients/factory.ts";
 import {
   type LeftOutReason,
   Message,
@@ -154,6 +156,7 @@ import {
   observeSkippedToolCall,
   observeToolCall,
   REFUSED_TOOL_ERROR,
+  ReplayModel,
   type ToolCallIdentity,
 } from "./live.ts";
 import {
@@ -181,7 +184,9 @@ import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, ty
  * `maxToolIterations`; at the cap the answer stands and the steers stay queued). A reply at the
  * cap that still calls tools runs none: its calls get the cap's error result, and one more model
  * call, with no steer read, gives the answer (its text even when it calls tools again). Sets
- * `ctx.sent` to the built model's route credentials once the model is built. A reply cut off at
+ * `ctx.sent` to the built model's route credentials once the model is built. A start that only
+ * replays (`ctx.replayOnly`) builds none: its model is a `ReplayModel`, which answers nothing the
+ * log doesn't. A reply cut off at
  * the token limit (`finishReason` `length`) with no call whose arguments parsed fails the node,
  * once any late steer it gets was read; a cut reply with a parsed call runs it. Each reason the
  * model gives for leaving out replay state reaches `ctx.emitEvent` once, as `ReplayDegraded`. With
@@ -235,13 +240,17 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     degraded.add(reason);
     ctx.emitEvent?.(new ReplayDegraded({ nodeId: ctx.nodeId, reason }));
   };
+  const schema = ctx.outputType !== null ? typeToSchema(ctx.outputType) : null;
   let model: ChatModel;
   try {
-    model = await ctx.models.createModel(ctx.llmConfig ?? {}, {
-      nodeId: ctx.nodeId,
-      signal: ctx.signal ?? new AbortController().signal,
-      onReplayDegraded,
-    });
+    model =
+      ctx.replayOnly === true
+        ? new ReplayModel(ctx.nodeId, replayTarget(ctx, schema !== null))
+        : await ctx.models.createModel(ctx.llmConfig ?? {}, {
+            nodeId: ctx.nodeId,
+            signal: ctx.signal ?? new AbortController().signal,
+            onReplayDegraded,
+          });
   } catch (error) {
     // Building the model resolves its credentials, which can fail as refused ones.
     const fault = credentialFault(error);
@@ -252,7 +261,6 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
   checkStopped(ctx);
   const retry = { scheduler: ctx.scheduler, random: ctx.random };
   const messages = [system, ...ctx.messages];
-  const schema = ctx.outputType !== null ? typeToSchema(ctx.outputType) : null;
   const interrupt = ctx.steerInbox?.interrupt;
   const structuredOptions = {
     retries: ctx.retries,
@@ -392,6 +400,25 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     for (const [index, call] of calls.entries()) messages.push(toolMessage(call, texts.get(index)!));
     if (capped) return await answer();
     capped = atCap;
+  }
+}
+
+/**
+ * What a start that only replays reads off its model (`ReplayModel`), from the config its calls were made with.
+ * A structured agent's comes from the access (`ModelAccess.structuredTarget`), as its structured calls planned
+ * their requests. Any other's comes from the config itself (`chatModelTarget`, which reads nothing of a config a
+ * run recorded, and no saved login of one an access without connections bound): only a recorded failure and a
+ * reply cut at the token limit read it, so a config it can't describe gives its provider and model as they are.
+ */
+function replayTarget(ctx: AgentRunContext, structured: boolean): StructuredTarget {
+  const config = ctx.llmConfig ?? {};
+  if (structured) return ctx.models.structuredTarget!(config);
+  try {
+    return chatModelTarget(config, { env: ctx.models.env, connections: false });
+  } catch (error) {
+    if (!(error instanceof RangeError || error instanceof AuthError)) throw error;
+    const named = (key: string) => (typeof config[key] === "string" ? (config[key] as string) : "");
+    return { provider: named("provider"), model: named("model"), protocol: null, block: null, subscription: false };
   }
 }
 

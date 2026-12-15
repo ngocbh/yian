@@ -529,9 +529,13 @@ Before it writes anything, `advance` checks the [connection](/models/#connection
 to start or wake. If one can't be used, it throws the [host fault](/reference/#host-faults) and leaves the
 log as it was, so the answers and approvals you gave still stand. Only that error says why the run doesn't go
 on: `inspectRun` and `yian status` show the run as it was before. Put the connection right, or
-[rebind its name](#rebind-a-connection), then call `advance` again. An [`interrupt`](#interrupt-and-cancel) ends
-the agent that waits for its connection only if it reads that inbox. For any other, such as one that summarizes
-a chat's history, rebind the name, or `cancel` the run and start another.
+[rebind its name](#rebind-a-connection), then call `advance` again. An [`interrupt`](#interrupt-and-cancel) of
+the inbox an agent reads as its `steer_inbox:` ends it without its connection, even after it called its model:
+it replays what its log holds, sends again a cut call of a [resumable](/agents/#host-tools) tool when the run has
+no `beforeToolCall`, and ends there, null. That frees only that agent: another agent that still needs the name,
+such as one that summarizes a chat's history, keeps the run waiting, so interrupt it too, rebind the name, or
+`cancel` the run and start another. With `models` of your own that give no `structuredTarget`, an agent with
+[structured output](/agents/#structured-output) still needs its connection to end.
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one

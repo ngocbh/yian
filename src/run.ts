@@ -181,7 +181,7 @@ import {
 } from "./runtime/background_owner.ts";
 import type { NoteLimits } from "./runtime/background_notes.ts";
 import { type LooseCall, owedNote, type PickUp } from "./runtime/background_reconcile.ts";
-import { checkStarts, type DeliveryOp, FlowEngine, nextStarts, prepareDelivery, resumedAttemptEvents } from "./runtime/engine.ts";
+import { checkStarts, type DeliveryOp, FlowEngine, nextStarts, prepareDelivery, resumedAttemptEvents, unboundStarts } from "./runtime/engine.ts";
 import { LiveChannel } from "./runtime/live.ts";
 import { type MemoryBinding, memoryBindings, type MemoryDrift, RunMemories } from "./runtime/memories.ts";
 import { bindStarted } from "./runtime/eval_node.ts";
@@ -2568,14 +2568,18 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
         staticAgentLabels(flow.compiled),
         staticPathKeys(Object.keys(inFlight)),
       );
-      const starts = nextStarts(state, scheduler.now());
+      const readsTargets = models.structuredTarget !== undefined;
+      const starts = nextStarts(state, scheduler.now(), readsTargets);
       const rebound = reboundConnections(state, rebinds, () => accessView(models), starts);
       const bound = new Map<string, Connection>([...state.connections, ...Object.entries(rebound)]);
       if (options.checkLlmConfigs != null) {
-        // An agent that has ended, or that a branch left out, needs no login any more.
-        const mayStart = laterStarts(state);
+        // An agent that has ended, or that a branch left out, needs no login any more, nor one that will end on
+        // its interrupt, binding nothing.
+        const ending = unboundStarts(state, scheduler.now(), readsTargets);
+        const mayStart = laterStarts(state, (nodeId) => ending.has(nodeId));
         const left = Object.entries(state.effectiveLlmByStaticPath).filter(([path]) => mayStart(path));
-        await options.checkLlmConfigs(reboundConfigs({ ...Object.fromEntries(left), ...inFlight }, bound));
+        const going = Object.entries(inFlight).filter(([nodeId]) => !ending.has(nodeId));
+        await options.checkLlmConfigs(reboundConfigs({ ...Object.fromEntries(left), ...Object.fromEntries(going) }, bound));
       }
       // Before a record of this segment, its reconcile's included: an agent that can't go on yet cuts no other.
       // Read after the check above, which may have asked the person for a key.

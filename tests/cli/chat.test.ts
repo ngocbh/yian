@@ -127,9 +127,9 @@ class AnsweringModel implements ChatModel {
   readonly model = "grok-4.3";
   readonly requests: Request[] = [];
   readonly named: Request[] = [];
-  readonly #answer: (request: Request, count: number) => Response | Gated;
+  readonly #answer: (request: Request, count: number) => Response | Gated | Error;
 
-  constructor(answer: (request: Request, count: number) => Response | Gated) {
+  constructor(answer: (request: Request, count: number) => Response | Gated | Error) {
     this.#answer = answer;
   }
 
@@ -142,6 +142,12 @@ class AnsweringModel implements ChatModel {
     }
     this.requests.push(request);
     const answer = this.#answer(request, this.requests.length);
+    // A failed call, as a route that reads its login at each request fails once the login is gone.
+    if (answer instanceof Error) {
+      return new EventStream((async function* (): AsyncGenerator<never> {
+        throw answer;
+      })());
+    }
     if (!("gate" in answer)) return new ScriptedModel([answer], this).stream(request, options);
     const gated: Gated = answer;
     const model = this;
@@ -2251,7 +2257,7 @@ describe("a chat whose connection is lost", () => {
   }: {
     options?: Partial<ChatOptions>;
     deps?: ChatDeps;
-    answer?: (request: Request, count: number) => Response | null;
+    answer?: (request: Request, count: number) => Response | Error | null;
     first?: string | null;
   } = {}) {
     const { io, stdin, stdout, stderr, screen } = chatIo({ tty: true });
@@ -2803,6 +2809,135 @@ describe("a chat whose connection is lost", () => {
       stdin.write(`/exit${ENTER}`);
       const { code, access } = await chatting;
       expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3"]]);
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * An answer for `chatOnWork` that, to the line `go`, calls `list_flows`, and fails the next call as a login read at
+   * each request does once `work` is gone, removing it; else `answer`'s, or `re: <text>`.
+   */
+  const lostAfterCall = (answer: (request: Request) => Response | null = () => null) => {
+    let removing: Promise<unknown> | null = null;
+    const fn = (request: Request): Response | Error | null => {
+      const last = request.messages.at(-1)!;
+      if (last.role === "user" && last.text() === "go") {
+        removing = store().remove("work");
+        return callReply(["list_flows", {}, "c1"]);
+      }
+      if (last.parts.some((part) => part instanceof ToolResultPart)) {
+        return new ConnectionFault({ code: "provider.connection_missing", connection: "work" });
+      }
+      return answer(request);
+    };
+    return { answer: fn, removed: () => removing };
+  };
+
+  /** The steps the run in `log` recorded of `kind`, by the node that recorded them. */
+  const stepsOf = (log: string, kind: string) =>
+    readRunLog(log).flatMap(({ record }) =>
+      record instanceof NodeStepRecord && record.step["kind"] === kind ? [record.nodeId] : [],
+    );
+
+  test(
+    "Esc ends a first turn whose login went after its model call: the chat isn't named on it, and /model's pick answers next",
+    async () => {
+      const lost = lostAfterCall();
+      const { chatting, model, enter, rest, logs, stdin, stderr } = await chatOnWork({ first: null, answer: lost.answer });
+      await save("home", "anthropic");
+      await enter("go", HINT);
+      await lost.removed();
+      expect(stderr().split(GONE)).toHaveLength(2);
+      const [log] = logs();
+      const configs = stepsOf(log!, "llm_config").length;
+      const from = stderr().length;
+      stdin.write(ESCAPE);
+      await until(() => stderr().includes("(stopping the reply)\n", from));
+      // Enter goes on: the reply's start ends on the interrupt, binding nothing, and nothing names the chat.
+      await enter("", "(interrupted)\n");
+      await until(() => inspectRun(log!).status === "waiting" || stderr().split(GONE).length > 2);
+      expect([inspectRun(log!).status, stderr().split(GONE).length]).toEqual(["waiting", 2]);
+      expect(stepsOf(log!, "llm_config")).toHaveLength(configs);
+      expect([model.requests.length, model.named.length]).toEqual([2, 0]);
+      await enter("/model", "  2. ");
+      expect(stderr()).toContain("Model for the next replies:\n  1. work/grok-4.3 (current)\n  2. home/claude-opus-5-5 · anthropic\n");
+      await enter("2", "(model: home/claude-opus-5-5, from the next reply)\n");
+      await enter("more", "re: more", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "home/claude-opus-5-5"]]);
+      // Named once, after the turn that answered.
+      expect(model.named).toHaveLength(1);
+      expect(chatSessions(join(home, ".yian", "runs"), root)[0]!.title).toBe("About more");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "past its compaction budget, Esc ends the turn whose login went with no summary on it, and the next turn compacts on the pick",
+    async () => {
+      // Long replies, so the history is past the budget once four turns are kept.
+      const long = (request: Request) => textReply(`re: ${request.messages.at(-1)!.text().slice(0, 20)} ${"x".repeat(9000)}`);
+      const lost = lostAfterCall(long);
+      const chat = await chatOnWork({ answer: lost.answer, first: "one" });
+      const { chatting, model, enter, rest, logs, stdin, stderr } = chat;
+      for (const line of ["two", "three", "four"]) {
+        await enter(line, `re: ${line}`, true);
+        await rest();
+      }
+      await save("home", "anthropic");
+      await enter("go", HINT);
+      await lost.removed();
+      const [log] = logs();
+      const summaries = () => model.requests.filter((request) => systemText(request).startsWith(SUMMARIZER_FIRST_LINE)).length;
+      expect(summaries()).toBe(0);
+      const from = stderr().length;
+      stdin.write(ESCAPE);
+      await until(() => stderr().includes("(stopping the reply)\n", from));
+      await enter("", "(interrupted)\n");
+      await until(() => inspectRun(log!).status === "waiting" || stderr().split(GONE).length > 2);
+      expect([inspectRun(log!).status, stderr().split(GONE).length, summaries()]).toEqual(["waiting", 2, 0]);
+      await enter("/model", "  2. ");
+      await enter("2", "(model: home/claude-opus-5-5, from the next reply)\n");
+      await enter("more", "re: more", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      expect(code).toBe(0);
+      // The turn that read the pick compacted on it, then answered on it.
+      expect(summaries()).toBe(1);
+      expect(builtWith(access).slice(-3)).toEqual(["work/grok-4.3", "home/claude-opus-5-5", "home/claude-opus-5-5"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Esc in a chat stuck after a model call, then a /model pick there: the cut turn ends, and the next line is the pick's",
+    async () => {
+      const lost = lostAfterCall();
+      const { chatting, enter, rest, logs, stdin, stderr } = await chatOnWork({ answer: lost.answer });
+      await save("spare");
+      await enter("go", HINT);
+      await lost.removed();
+      const [log] = logs();
+      const configs = stepsOf(log!, "llm_config").length;
+      const from = stderr().length;
+      stdin.write(ESCAPE);
+      await until(() => stderr().includes("(stopping the reply)\n", from));
+      // Still stuck, so the pick stands in for the lost login, which the turn's end no longer needs.
+      await enter("/model", "  4. ");
+      await enter("1", "(interrupted)\n");
+      await rest();
+      expect(stderr()).toContain("(model: spare/grok-4.3, from the next reply)\n");
+      expect(stepsOf(log!, "llm_config")).toHaveLength(configs);
+      await enter("more", "re: more", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      // The first turn's and the cut one's, then the pick's: the cut turn's end built none.
+      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "work/grok-4.3", "spare/grok-4.3"]]);
+      expect(rebounds(log!)).toEqual([{ work: "spare" }]);
     },
     TIMEOUT,
   );

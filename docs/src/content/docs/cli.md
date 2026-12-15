@@ -371,7 +371,7 @@ pass one of those flags, and puts the lines that chat had no reply to in the box
 next chat, and for the flows the assistant starts from then on. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
 outside `~/.yian/runs` can't be resumed. After its first
-reply, a new chat names itself in a few words with one more call to the reply's model, its input
+reply that isn't stopped, a new chat names itself in a few words with one more call to the reply's model, its input
 cut to 2,000 characters; `/resume` lists the chats by
 name and searches their names and first lines as you type, as `/model` and `/provider` search
 theirs. Off a terminal, or with `NO_COLOR`, it prints plain lines and numbered lists.
@@ -424,6 +424,9 @@ included, or your saved logins can't be read, even as its run starts, a chat at 
   working and leaves those that wait with no chat to answer them, so the chat names them and asks first. With the
   saved logins unreadable, `/model` and `/provider` only say so.
 - A line you type isn't sent. It is in the box again once the chat goes on.
+- Esc stops the reply, as elsewhere. At your next Enter, or a pick that finishes the turn, the turn ends there
+  without the lost login, even after the reply called its model and tools, and the chat isn't named on it. Your
+  next line needs a connection again: pick one with `/model` first.
 
 Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
 you add again under that name later moves the name to it, from your next line; if that login is another provider's

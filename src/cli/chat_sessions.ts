@@ -336,6 +336,14 @@ const TURN_END = /^chat#\d+\/__end__$/;
 const TURN_COMPACTED = /^chat#\d+\/compacted$/;
 const TURN_ANSWERED = /^chat#\d+\/answered$/;
 
+/**
+ * The messages a turn's reply gave its history (`respond`'s `turn`); a chat that predates `replied` gave the
+ * list alone.
+ */
+function turnOf(answered: unknown): unknown[][] {
+  return Array.isArray(answered) ? answered : (answered as { turn: unknown[][] }).turn;
+}
+
 /** What a turn of the chat leaves: its transcript, the actions no reply read yet, and its name. */
 interface TurnState {
   summary: string;
@@ -396,7 +404,7 @@ export async function sessionSeed(
       const before = compacted;
       state = () => {
         const { summary, history } = before();
-        return { summary, history: [...history, ...(held() as unknown[][])] };
+        return { summary, history: [...history, ...turnOf(held())] };
       };
       for (const seq of read) {
         lines.delete(seq);

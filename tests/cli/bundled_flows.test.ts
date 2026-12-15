@@ -622,20 +622,22 @@ test(
 );
 
 test("after a /model choice, compaction folds the history on the chosen model", async () => {
-  // Four turns kept verbatim, over the budget once a fifth comes.
+  // Five turns, one more than compaction keeps, over the budget.
   const big = "x".repeat(9_000);
-  const history = Array.from({ length: 4 }, () => [
+  const history = Array.from({ length: 5 }, () => [
     said(big),
     { role: "assistant", parts: [{ type: "text", text: "ok" }] },
   ]);
-  const replies = ["reply", "Saying hi", "the summary"];
+  const replies = ["the summary", "reply", "Saying hi"];
   const run = await chatFlowRun(replies, { transcript: { summary: "", history } });
   try {
+    // A turn of only the choice answers nothing, so it compacts nothing.
     await run.turn(chose(OPENAI, "gpt-5.5"));
-    // The reply, the chat's name, then the next turn's compaction, which folds the oldest turn.
+    expect(run.built()).toEqual([]);
+    // The turn that answers folds the oldest turn first, then replies, then names the chat.
     await run.turn(said("hi"));
     expect(run.built()).toEqual(Array(3).fill(`${OPENAI}/gpt-5.5`));
-    expect(run.model.requests[2]!.messages[0]!.text()).toContain("running summary");
+    expect(run.model.requests[0]!.messages[0]!.text()).toContain("running summary");
   } finally {
     run.done();
   }

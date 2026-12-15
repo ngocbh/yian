@@ -1608,8 +1608,8 @@ test("a pending call an interrupt closed is an error closed interrupted", async 
   await interrupt(log, "notes", { env: NO_ENV });
   const done = await advance({ log, models: serving(model), env: NO_ENV, tools: { lookup } });
   expect(done.status, done.failure?.message).toBe("succeeded");
-  // Step 3 is its start, step 4 its `pending` step and step 5 the resume's config.
-  expect(listedTools(log)).toEqual([[listedTool("lookup", "c1", "error", 6, "interrupted")]]);
+  // Step 3 is its start and step 4 its `pending` step; the resume only replays, binding no config.
+  expect(listedTools(log)).toEqual([[listedTool("lookup", "c1", "error", 5, "interrupted")]]);
 });
 
 test.each<[string, (log: string) => Promise<unknown>, (ctx: ToolContext) => AbortSignal]>([

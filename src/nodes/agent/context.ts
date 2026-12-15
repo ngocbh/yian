@@ -72,6 +72,11 @@ export interface AgentRunContext {
   readonly tools: readonly (string | ToolGrant)[];
   /** The effective model config, or `null`. */
   readonly llmConfig: Readonly<Record<string, unknown>> | null;
+  /**
+   * Whether the start only replays: it opened interrupted after an earlier start called a model, so it binds
+   * no connection and builds no model (`ReplayModel`), and `llmConfig` is the one that start recorded.
+   */
+  readonly replayOnly?: boolean;
   /** The node's declared output type; `null` passes the reply's text through. */
   readonly outputType: Type | null;
   /** The structured-reply corrections allowed after the first call. */

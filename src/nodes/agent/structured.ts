@@ -84,7 +84,7 @@ import {
   type RetrySettings,
 } from "./context.ts";
 import { ReplyInterrupted } from "./interrupts.ts";
-import { callModel, type LiveSinks } from "./live.ts";
+import { callModel, type LiveSinks, ReplayModel } from "./live.ts";
 
 // ValueKind -> JSON Schema type of a scalar slot. date and datetime persist as ISO strings.
 const SCALAR_TYPES: ReadonlyMap<ValueKind, string> = new Map([
@@ -510,13 +510,18 @@ export class OutputTruncatedError extends Error {
  * sends a call to the Responses API with an empty block.
  */
 export function outputLimitSetting(model: ChatModel): string | null {
-  const { provider, protocol, subscription } = structuredTarget(model);
+  const { provider, protocol, subscription } = modelTarget(model);
   if (subscription) return null;
   if (provider === "openai") return "openai.max_output_tokens";
   if (provider === "anthropic") return "anthropic.max_tokens";
   if (provider === "google") return "google.generationConfig.maxOutputTokens";
   if (provider === "ollama") return "ollama.options.num_predict";
   return protocol === RESPONSES_PROTOCOL ? null : `${provider}.max_tokens`;
+}
+
+/** What structured output reads off `model`: a replaying start's recorded target (`ReplayModel`), else `structuredTarget`'s. */
+function modelTarget(model: ChatModel): StructuredTarget {
+  return model instanceof ReplayModel ? model.target : structuredTarget(model);
 }
 
 /**
@@ -646,7 +651,7 @@ export async function generateStructured(
 ): Promise<Value> {
   const { tools = [], live = null, signal, interrupt, retry, steps } = options;
   const retries = options.retries ?? current().agentRetries;
-  const conversation = structuredConversation(structuredTarget(model), messages, typ, tools);
+  const conversation = structuredConversation(modelTarget(model), messages, typ, tools);
   const digests = new RequestDigest();
   for (let call = 0; ; call++) {
     signal?.throwIfAborted();

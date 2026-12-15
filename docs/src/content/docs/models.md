@@ -206,7 +206,8 @@ llm_config:
   name is another connection's by then, the run stops, as a [host fault](/reference/#host-faults). A resume
   that would need it is refused and leaves the log as it was. Either way the run goes on once the connection
   is back, or you rebind the name to another, with [`--rebind`](/cli/#run-logs-and-resuming) or
-  [in code](/embedding/#rebind-a-connection).
+  [in code](/embedding/#rebind-a-connection). An agent the host [interrupted](/agents/#steering-and-interrupts)
+  needs it no more: it ends on what its log holds (see [Keep runs on disk](/embedding/#keep-runs-on-disk)).
 - The run log records each connection an agent used: its name, id, provider, endpoint, organization,
   project and header names, never a secret.
 - Messages and the log show names, so one that looks like an API key, or is or holds a key or a header value

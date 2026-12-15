@@ -381,7 +381,7 @@ test(
     const opened = (model: ScriptedModel) =>
       model.requests.filter((request) => !folds(request)).map((request) => request.messages[1]!.text());
     // Four turns, as many as compaction keeps, any three of them over its budget: each turn that
-    // ends has the next one fold the oldest.
+    // answers past them folds the oldest first.
     const turn = (n: number) => [{ ...line(`${n}${"x".repeat(11_000)}`), author: "review r1" }];
     const inputs = { flow: null, focus: null, title: "A chat" };
 
@@ -392,12 +392,12 @@ test(
     // In another folder, going on reads the flow from the log, as another process does.
     const log = runLogPath(runsDir, "moved");
     cpSync(join(started, ".."), join(log, ".."), { recursive: true });
-    const old = new ScriptedModel(["ok", "S1", "ok", "S2"].map(textReply), llmConfig);
+    const old = new ScriptedModel(["ok", "S1", "ok"].map(textReply), llmConfig);
     for (const each of ["go on", "and on"]) {
       await send(log, "owner_messages", line(each));
       expect((await advance({ ...options(old), log })).status).toBe("waiting");
     }
-    expect(folded(old)).toEqual(["an older transcript", "an older transcript"]);
+    expect(folded(old)).toEqual(["an older transcript"]);
     expect(opened(old)).toEqual(["an older summary", "an older summary"]);
 
     const session = {

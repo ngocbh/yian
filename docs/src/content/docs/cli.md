@@ -824,8 +824,9 @@ a [key or a header value yian has](/models/#connections), is refused, as run log
 - An Azure connection saves its API version, also one from `OPENAI_API_VERSION`: 1 to 64 letters,
   digits, dots, hyphens and underscores, not shaped like a key, with no 16 hex digits in a row. Another
   one keeps the id, and unfinished runs send it from their next call. A key or a header value that another
-  connection's API version holds is refused, as `list` shows it. A yian older than this can't read a file
-  that holds one.
+  connection's API version holds is refused, as `list` shows it. A yian older than this calls a file that
+  holds one malformed: keep the file. From this yian on, a file a later yian wrote is refused as
+  `Credential storage at F was written by a newer yian`.
 
 ### Check a connection
 
@@ -1045,4 +1046,5 @@ Any other exit prints no document; treat it as an internal error.
 | A skill isn't found | `yian skills check DIR` shows why it doesn't load |
 | A resume names a `YIAN_*` variable | Set or unset it as the message says, then resume again |
 | `Credential storage at F is malformed` | Restore F from a backup, or delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F resumes once F is restored, or with `--rebind` after signing in again |
+| `Credential storage at F was written by a newer yian` | Update yian. Keep F: the yian that wrote it reads it, and an unfinished run that used F resumes once yian is updated |
 | `Credential storage at F holds version 1 logins` | An older yian wrote F. Delete it with `yian connection remove --all --auth-file F` and sign in again. An unfinished run that used F can't be resumed: start a new one |

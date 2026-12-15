@@ -124,8 +124,9 @@ function hasKeys(value: Record<string, unknown>, keys: readonly string[]): boole
 /**
  * An `AuthError` the store's file, folder or lock causes, so logging in again can't fix it but
  * fixing the file can. `damaged` is set when the file's logins can't be read back, so only
- * restoring the file keeps them. `retryable` is set only when a wait for a lock timed out, so
- * trying again later may succeed; anything else needs the file or folder fixed.
+ * restoring the file keeps them; not for a file a newer yian wrote, which updating yian reads.
+ * `retryable` is set only when a wait for a lock timed out, so trying again later may succeed;
+ * anything else needs the file or folder fixed.
  *
  * Its name stays "AuthError". A run it stops records nothing of it and can be resumed; a failed model call
  * an older yian recorded is rebuilt as one. Its message may name the auth file, so a host relaying errors to
@@ -954,6 +955,41 @@ function versionOne(path: string): StorageError {
   );
 }
 
+/** Return the refusal of the store at `path`, which a newer yian wrote (`isNewer`). */
+function newerStore(path: string): StorageError {
+  return new StorageError(`${named("file", path)} was written by a newer yian; update yian to use it`);
+}
+
+// The keys each login method's stored credentials may hold.
+const CREDENTIAL_KEYS: Readonly<Record<string, readonly string[]>> = {
+  api_key: ["api_key", "headers"],
+  subscription: [...OAUTH_KEYS, "residency"],
+};
+// How yian names a key it stores.
+const KEY_NAME = /^[a-z][a-z0-9_]*$/;
+
+/**
+ * Whether `value`, a store's parsed file, is one a newer yian wrote: its version is above 2, or it, a
+ * connection or its credentials hold keys this yian doesn't know, all named as yian names its keys. A key
+ * of another form is damage instead.
+ */
+function isNewer(value: Record<string, unknown>): boolean {
+  const version = value["version"];
+  if (typeof version === "bigint" && version > 2n) return true;
+  const unknown = (record: unknown, known: readonly string[] | undefined) =>
+    isRecord(record) && known !== undefined ? Object.keys(record).filter((key) => !known.includes(key)) : [];
+  const entries = isRecord(value["connections"]) ? Object.values(value["connections"]).filter(isRecord) : [];
+  const keys = [
+    ...unknown(value, [...STORE_KEYS, EMBEDDING_KEY]),
+    ...entries.flatMap((entry) => [
+      ...unknown(entry, [...CONNECTION_KEYS, ...OPTIONAL_CONNECTION_KEYS]),
+      // An unknown method's credentials are left to the strict read below, which refuses them.
+      ...unknown(entry["credentials"], CREDENTIAL_KEYS[String(entry["method"])]),
+    ]),
+  ];
+  return keys.length > 0 && keys.every((key) => KEY_NAME.test(key));
+}
+
 /** Return the error for a store at `path` that shows an API key in a name, which an earlier yian could save. */
 function keyInName(path: string): StorageError {
   return new StorageError(
@@ -964,14 +1000,16 @@ function keyInName(path: string): StorageError {
 }
 
 /**
- * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store,
- * `keyInName(path)` for one with a key in a name (`namesShowKeys`), and another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated
- * id, or a default that names no connection or one of another provider.
+ * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store, `newerStore(path)` for
+ * one a newer yian wrote (`isNewer`), `keyInName(path)` for one with a key in a name (`namesShowKeys`), and
+ * another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated id, or a
+ * default that names no connection or one of another provider.
  */
 function parseStore(text: string, path: string): SavedConnections {
   const value = parseJson(text, "plain");
   if (!isRecord(value)) throw new YianTypeError("store");
   if (value["version"] === 1n) throw versionOne(path);
+  if (isNewer(value)) throw newerStore(path);
   const embedding = value[EMBEDDING_KEY];
   if (
     value["version"] !== 2n ||

@@ -945,15 +945,16 @@ describe("ConnectionStore", () => {
     ["an organization that isn't text", v2({}, { organization: ["do-not-echo"] })],
     ["an empty organization", v2({}, { organization: "" })],
     ["a project with a space", v2({}, { project: "do not echo" })],
-    ["an unknown subscription key", v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, extra: "do-not-echo" }))],
+    ["an unknown subscription key of another form", v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, Extra: "do-not-echo" }))],
     [
       "a subscription without its account",
       v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, account_id: undefined })),
     ],
-    ["an unknown key", v2({ secret: "do-not-echo" })],
-    ["an unknown connection key", v2({}, { secret: "do-not-echo" })],
-    ["stored header names", v2({}, { header_names: ["X-Team"] })],
-    ["an unknown credential key", v2({}, { credentials: { api_key: "k", extra: "do-not-echo" } })],
+    ["an unknown key of another form", v2({ "Secret-Key": "do-not-echo" })],
+    ["an unknown connection key of another form", v2({}, { "x-secret": "do-not-echo" })],
+    ["an unknown key named as yian names one beside one of another form", v2({ secret: "do-not-echo" }, { _secret: 1 })],
+    ["an unknown credential key of another form", v2({}, { credentials: { api_key: "k", "extra key": "do-not-echo" } })],
+    ["an unknown method's credentials", v2({}, { method: "device_code" })],
     ["a version 1 id", v2({}, { id: "a".repeat(32) })],
     ["an upper-case id", v2({}, { id: ID_A.toUpperCase() })],
     ["a short id", v2({}, { id: ID_A.slice(0, -1) })],
@@ -971,7 +972,6 @@ describe("ConnectionStore", () => {
     ["a query in the endpoint", v2({}, { endpoint: "https://api.example/v1?key=do-not-echo" })],
     ["plain http to another host for a key", v2({}, { endpoint: "http://api.example/v1" })],
     ["an environment method", v2({}, { method: "ad_token" })],
-    ["version 3", v2({ version: 3 })],
     ["version 2.0", v2().replace('"version":2', '"version":2.0')],
     ["a default embedding that isn't text", v2({ default_embedding: 1 })],
     ["an API version on an openai entry", v2({}, { api_version: "2025-03-01-preview" })],
@@ -980,6 +980,30 @@ describe("ConnectionStore", () => {
     ["an API version shaped like a key", azureEntry("sk-do-not-echo")],
     ["an API version holding 16 hex digits in a row", azureEntry("v-0123456789abcdef")],
   ];
+  // What a newer yian may write: a later version, or keys named as yian names its own.
+  const newer: [string, string][] = [
+    ["version 3", v2({ version: 3 })],
+    ["version 3 in a form this yian doesn't know", JSON.stringify({ version: 3, logins: ["do-not-echo"] })],
+    ["an unknown key", v2({ secret: "do-not-echo" })],
+    ["an unknown connection key", v2({}, { secret: "do-not-echo" })],
+    ["stored header names", v2({}, { header_names: ["X-Team"] })],
+    ["an unknown credential key", v2({}, { credentials: { api_key: "k", extra: "do-not-echo" } })],
+    ["an unknown subscription key", v2({}, signedIn(SUBSCRIPTION_ENDPOINT, { ...oauthEntry, extra: "do-not-echo" }))],
+  ];
+  for (const [label, contents] of newer) {
+    test(`a store a newer yian wrote says so, isn't damaged, and is never written: ${label}`, async () => {
+      writeRaw(contents);
+      const store = new ConnectionStore(file);
+      const message = `Credential storage at ${file} was written by a newer yian; update yian to use it`;
+      for (const error of [thrown(() => store.read()), await rejected(store.add("other", { provider: "openai", credentials: new ApiKeyCredentials("sk-other"), model: "m" }))]) {
+        expect(error).toBeInstanceOf(StorageError);
+        const { damaged, retryable } = error as StorageError;
+        expect([error.message, damaged, retryable, error.cause]).toEqual([message, false, false, undefined]);
+      }
+      expect(fs.readFileSync(file, "utf8")).toBe(contents);
+    });
+  }
+
   for (const [label, contents] of malformed) {
     test(`a malformed store is refused without echoing it: ${label}`, () => {
       writeRaw(contents);

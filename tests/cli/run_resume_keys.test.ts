@@ -554,6 +554,26 @@ test.each([
   expect(restored.stdout).toContain("written offline");
 });
 
+test("resume on a store a newer yian wrote says to update yian, and keeps the store and the log", async () => {
+  const flow = flowFile();
+  await seedLogin(env, { provider: "openai", key: "saved-key", model: "gpt-5.5" });
+  const log = await unfinishedLog(flow, { envVar: null });
+  const auth = vars["YIAN_AUTH_FILE"]!;
+  const saved = readFileSync(auth, "utf8");
+  const text = saved.replace('"version": 2', '"version": 3');
+  expect(text).not.toBe(saved);
+  writeFileSync(auth, text);
+  const before = readFileSync(log);
+
+  const result = await withFetch(noModel, () => resume(log));
+
+  expect(result.code, result.output).toBe(1);
+  expect(result.output).toContain(`run stopped: Credential storage at ${auth} was written by a newer yian; update yian to use it`);
+  expect(result.output).toEndWith(`continue with: yian run --resume ${log}`);
+  expect(result.output).not.toContain("signing in again");
+  expect([readFileSync(auth, "utf8"), readFileSync(log)]).toEqual([text, before]);
+});
+
 test("a run on a version 1 store prints how to sign in again, and uses no key of the environment", async () => {
   const auth = vars["YIAN_AUTH_FILE"]!;
   const text = '{"version": 1, "default_provider": null, "providers": {}}';

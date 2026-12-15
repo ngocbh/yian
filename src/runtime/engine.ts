@@ -1441,8 +1441,17 @@ export class FlowEngine {
     this.#failure = { error };
     if (state.lastStopSequence === null) {
       const fault = faulted === null ? null : (error as ConnectionFault);
+      const memory = fault?.memory ?? null;
       const connection =
-        fault === null ? null : { name: fault.connection, code: fault.code, provider: fault.provider, nodeId: faulted! };
+        fault === null
+          ? null
+          : {
+              name: fault.connection,
+              code: fault.code,
+              provider: fault.provider,
+              nodeId: faulted!,
+              ...(memory === null ? {} : { memory }),
+            };
       try {
         commitPrepared(this.log, state, prepareRunStopped(state, reason, markerMessage(error), connection));
       } catch (refusal) {

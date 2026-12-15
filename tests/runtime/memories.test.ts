@@ -17,8 +17,10 @@ import {
   type MemorySession,
 } from "../../src/memory/base.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import { ConnectionFault } from "../../src/llm_clients/auth/common.ts";
 import { FileMemory } from "../../src/memory/file.ts";
 import { VectorDBMemory } from "../../src/memory/vectordb.ts";
+import { CapabilityFault } from "../../src/nodes/base.ts";
 import { type MemoryBinding, memoryBindings, RunMemories } from "../../src/runtime/memories.ts";
 import { type JsonObject, logJson } from "../../src/typesys/json.ts";
 import { jsonPart, MemoryRef } from "../../src/typesys/values.ts";
@@ -51,7 +53,8 @@ test("one instance bound to two inputs is opened once and gets one session", asy
   expect(memory.opens).toBe(1);
   expect(memory.openedWith).toEqual([{ create: true, itemType: null }]);
   expect(memory.sessions[0]!.snapshots).toBe(1);
-  expect(memories.session("t/x")).toBe(memory.sessions[0]!);
+  await memories.session("t/x", "lessons").call("list", {}, {} as never);
+  expect(memory.sessions[0]!.calls).toEqual([{ tool: "list", args: {} }]);
   expect([...memories.values.keys()]).toEqual(["lessons", "notes"]);
   expect(memories.values.get("lessons")).toEqual(memories.values.get("notes")!);
   await memories.close();
@@ -224,9 +227,41 @@ test("each memory's MemoryRef holds identity, type, settings, version, recall an
   await memories.close();
 });
 
+test("a call whose model has lost its login stops the run, and names the input it was made through; any other error is as it was", async () => {
+  const memory = new FakeMemory(() => new RecordingSession(fileInfo("t/x")));
+  const memories = await RunMemories.open([bind("lessons", memory), bind("notes", memory)], fresh);
+  const session = memory.sessions[0]!;
+  const { call, apply } = memories.session("t/x", "notes");
+  const calls = [() => call("search", {}, {} as never), () => apply({ id: "c", change: {}, author: { kind: "agent", name: "a" } } as never)];
+  const raised = async (error: unknown) => {
+    session.onCall = session.onApply = () => Promise.reject(error);
+    return Promise.all(calls.map(rejection));
+  };
+  const lost = { code: "provider.connection_missing", connection: "work" } as const;
+  for (const error of (await raised(new ConnectionFault({ ...lost, message: "no login" }))) as CapabilityFault[]) {
+    expect(error).toBeInstanceOf(CapabilityFault);
+    expect(error.cause).toMatchObject({ ...lost, memory: "notes", message: "memory `notes`: no login" });
+  }
+  // A def's node calls it by the def's own input: the run's first is named.
+  const fault = new ConnectionFault({ ...lost, message: "no login" });
+  session.onCall = () => Promise.reject(fault);
+  expect((await rejection(() => memories.session("t/x", "store").call("search", {}, {} as never))) as CapabilityFault).toMatchObject({
+    cause: { memory: "lessons" },
+  });
+  // A host's own, with no message: what it can do, which a rebind isn't.
+  for (const error of (await raised(new ConnectionFault(lost))) as CapabilityFault[]) {
+    expect((error.cause as Error).message).toBe(
+      "memory `notes`: connection 'work' this run uses is gone; put back the login file that held it (a login added again is another connection)",
+    );
+  }
+  const other = new Error("its own");
+  expect(await raised(other)).toEqual([other, other]);
+  await memories.close();
+});
+
 test("an unknown identity has no session", async () => {
   const memories = await RunMemories.open([], fresh);
-  expect(() => memories.session("t/x")).toThrow("this run has no session on memory `t/x`");
+  expect(() => memories.session("t/x", "x")).toThrow("this run has no session on memory `t/x`");
 });
 
 test("reopen opens with create: false, snapshots only for drift, and reports one entry per memory", async () => {

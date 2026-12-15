@@ -235,15 +235,63 @@ test("a key or a connection setting is refused by name however it is given, send
   expect(requests).toEqual([]);
 });
 
-test("an OpenAI subscription login is refused", async () => {
+const DEFAULTS =
+  "An embedding uses openai's default connection; make another one the default with `yian connection default NAME --provider-only`";
+
+test("an OpenAI subscription as the default is a missing connection: another login can embed", async () => {
   await seedLogin(env, {
     provider: "openai",
     tokens: { accessToken: "access", refreshToken: "refresh", expiresAt: 4102444800, accountId: "acct" },
     model: "gpt-5.5",
   });
   const error = await rejected(embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env }));
-  expect(error).toBeInstanceOf(AuthError);
-  expect(error.message).toBe("a ChatGPT subscription can't embed; sign in with an API key");
+  expect(error).toBeInstanceOf(ConnectionFault);
+  expect(error).toMatchObject({ code: "provider.connection_missing", connection: "openai", provider: "openai", memory: null });
+  expect(error.message).toBe(
+    "connection 'openai' is a ChatGPT subscription, which can't embed; one with an API key can " +
+      `(\`yian connection add NAME --provider openai --method api_key\`). ${DEFAULTS}`,
+  );
+});
+
+test.each([
+  ["no login or key", async () => {}],
+  [
+    "its login removed",
+    async () => {
+      await seedLogin(env, { provider: "openai", key: "sk-gone", model: "gpt-5.5" });
+      await new ConnectionStore(null, { env }).remove("openai");
+    },
+  ],
+])("an OpenAI embedding with %s says to add a login with an API key, as a subscription can't embed", async (_, setUp) => {
+  await setUp();
+  const error = await rejected(embedderFromConfig({ provider: "openai", model: "text-embedding-3-small" }, { env }));
+  expect(error).toBeInstanceOf(ConnectionFault);
+  const adds = error.message.match(/`yian connection add [^`]*`/g) ?? [];
+  expect(adds.length, error.message).toBeGreaterThan(0);
+  for (const add of adds) expect(add, error.message).toContain("--provider openai --method api_key");
+});
+
+test("a key changed while an embedding reads it is said as changed just now, with no rebind: no run bound it", async () => {
+  // The key is another one, or none, from its n-th read on.
+  for (const next of ["sk-other", undefined]) {
+    const said = new Set<string>();
+    for (let kept = 0; kept < 12; kept++) {
+      let reads = 0;
+      const changing: Env = (name) => (name !== "OPENAI_API_KEY" ? env(name) : reads++ < kept ? "sk-first" : next);
+      const { requests, send } = recorder();
+      const result = await defaultEmbed(changing, { send })(["a"], { provider: "openai", model: "m", signal }).catch((error) => error);
+      if (Array.isArray(result)) {
+        expect(requests).toHaveLength(1);
+        continue;
+      }
+      expect(result).toBeInstanceOf(ConnectionFault);
+      expect(result.message).toEndWith(`. ${DEFAULTS}`);
+      expect(result.message).not.toContain("rebind");
+      expect(requests).toEqual([]);
+      said.add(result.message);
+    }
+    expect([...said]).toContain(`connection 'env:OPENAI_API_KEY' was removed or changed just now. ${DEFAULTS}`);
+  }
 });
 
 test("defaultEmbed builds a client per call, from that call's provider, model and saved login", async () => {

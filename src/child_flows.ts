@@ -61,7 +61,15 @@ import { isDeepStrictEqual } from "node:util";
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
 import { current, type Env, withEnv } from "./defaults.ts";
 import { reprText } from "./diagnostics.ts";
-import { NodeSucceeded, type RunEvent, RunStarted } from "./events.ts";
+import {
+  NodeAttemptResumed,
+  NodeStarted,
+  NodeSucceeded,
+  type RunEvent,
+  RunResumed,
+  RunStarted,
+  ToolCallStarted,
+} from "./events.ts";
 import {
   checkInputs,
   fits,
@@ -212,16 +220,20 @@ const PRESSES: Readonly<Record<keyof PressArguments, string>> = {
   approve: "decision on",
 };
 
+/** The events of a stopped run that is taken up again, until it gets past what stopped it. */
+const TAKE_UP = [RunResumed, NodeAttemptResumed, NodeStarted, ToolCallStarted] as const;
+
 /** The built-in `Message` type, which a model-made value may not sign. */
 const MESSAGE = builtinType("Message")!;
 
 /**
  * Why a child can't go on until a person acts: an agent's connection is gone or another one now, by the name
- * the run asks for (`standsFor` is its own, after a rebind), or the saved logins can't be read (`storage`).
- * `retryable` ones were only locked for too long, so trying again may do.
+ * the run asks for (`standsFor` is its own, after a rebind); its `memory` input has no login to embed on, which a
+ * rebind doesn't mend; or the saved logins can't be read (`storage`). `retryable` ones were only locked for too
+ * long, so trying again may do.
  */
 export type ChildStop =
-  | { readonly code: ConnectionFaultCode; readonly connection: string; readonly standsFor?: string }
+  | { readonly code: ConnectionFaultCode; readonly connection: string; readonly standsFor?: string; readonly memory?: string }
   | { readonly code: "storage"; readonly retryable?: true };
 
 /** Where a child run stands, as the model of the run that owns it is told. */
@@ -731,7 +743,7 @@ interface Child {
   readonly memory: BoundMemories;
   /** The last published status. */
   status: ChildStatus;
-  /** What stops it, with the seq of the first status that said so; `null` once it moves. */
+  /** What stops it, with the seq of the first status that said so; `null` once it gets past that. */
   stopped: { readonly stop: ChildStop; readonly seq: number } | null;
   /** The rebinds the host asked for that no pass has made yet, oldest first. */
   readonly rebinds: Rebinding[];
@@ -2106,8 +2118,8 @@ export class ChildFlows {
     // The rebind the current pass makes, settled by the first of: the run going on, its refusal, the pass's end.
     let rebinding: Rebinding | null = null;
     const onEvent = (event: RunEvent) => {
-      // A pass refused before the run moved has no event.
-      child.stopped = null;
+      // A pass refused before the run moved has no event, and one that stops where the last one did only these.
+      if (!TAKE_UP.some((kind) => event instanceof kind)) child.stopped = null;
       if (event instanceof RunStarted) {
         child.started = true;
         started.resolve();
@@ -2621,13 +2633,14 @@ function untilSent(sending: Promise<void>, signal: AbortSignal): Promise<void> {
 function stopOf(error: unknown): ChildStop | null {
   if (isStorageError(error)) return { code: "storage", ...(error.retryable ? { retryable: true } : {}) };
   if (!(error instanceof ConnectionFault)) return null;
-  const { code, connection, standsFor } = error;
-  return { code, connection, ...(standsFor === null ? {} : { standsFor }) };
+  const { code, connection, standsFor, memory } = error;
+  return { code, connection, ...(standsFor === null ? {} : { standsFor }), ...(memory === null ? {} : { memory }) };
 }
 
 /** @internal What `stop` is, in words that hold nothing only the host may read. */
 export function stopReason(stop: ChildStop): string {
   if (stop.code === "storage") return `the host's saved connections ${stop.retryable ? "are in use" : "can't be read"}`;
+  if (stop.memory !== undefined) return `its memory '${stop.memory}' has no login it can use`;
   const named = `its connection '${stop.connection}'${stop.standsFor === undefined ? "" : `, now '${stop.standsFor}',`}`;
   return `${named} ${stop.code === "provider.connection_missing" ? "is missing" : "was replaced or changed"}`;
 }

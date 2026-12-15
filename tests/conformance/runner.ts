@@ -3789,7 +3789,10 @@ async function checkInvariants(
   const fault = lastStop?.["connection"] as Case | undefined;
   const expected = {
     status,
-    stop: status === "stopped" ? { reason: lastStop!["reason"], connection: fault?.["name"] ?? null, code: fault?.["code"] ?? null } : null,
+    stop:
+      status === "stopped"
+        ? { reason: lastStop!["reason"], connection: fault?.["name"] ?? null, code: fault?.["code"] ?? null, memory: fault?.["memory"] ?? null }
+        : null,
     inFlight: finished === null ? [...state.acceptedStarts.keys()] : [],
     crashedAttempts: Object.fromEntries(counts),
     runId: first.runId,

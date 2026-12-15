@@ -2235,10 +2235,10 @@ function recordedSkills(flow: CompiledFlow, skills: ReadonlyMap<string, Skill> |
 
 /**
  * @internal A check of the recorded model configs before a resume appends anything (the CLI's
- * credential check). It gets the recorded effective config of each agent that may still start (of every
- * agent, when a memory of the run embeds), by static path, and the one each unsettled agent recorded as it
- * started, by node id; each on the connection its name stands for now (`reboundConfigs`). A throw, or a
- * rejection of the promise it returns, stops the resume and appends nothing.
+ * credential check). It gets the recorded effective config of each agent that may still start, by static
+ * path, and the one each unsettled agent recorded as it started, by node id; each on the connection its name
+ * stands for now (`reboundConfigs`). A throw, or a rejection of the promise it returns, stops the resume and
+ * appends nothing.
  */
 export type LlmConfigsCheck = (configs: Record<string, AgentConfig>) => unknown;
 
@@ -2438,7 +2438,7 @@ export interface AdvanceOptions {
  *   beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`; and so for one given its own
  *   `connections`, or a list of `allowConnections`, and advanced without that option.
  * @throws ConnectionFault when the connection of an agent it would start or wake is gone or another one
- *   now, with nothing appended; or of one it starts later, recorded as a stop.
+ *   now, with nothing appended; or of one it starts later, or of a memory it calls, recorded as a stop.
  * @throws RebindRefused (a RangeError) when `rebind` can't be done, with its `code`; nothing is appended.
  * @throws AuthError when the credential store can't be read.
  * @throws RangeError when a tool module a node reaches fails to start: its import throws or
@@ -2571,12 +2571,9 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       const rebound = reboundConnections(state, rebinds, () => accessView(models), starts);
       const bound = new Map<string, Connection>([...state.connections, ...Object.entries(rebound)]);
       if (options.checkLlmConfigs != null) {
-        // An agent that has ended, or that a branch left out, needs no login any more. With a memory that embeds
-        // each one counts, as its search may need the same login, and fails the run without it. That can go once
-        // a lost login stops a search's run, as it does an agent's.
-        const embeds = memoryBound.some(({ instance }) => instance instanceof VectorDBMemory);
+        // An agent that has ended, or that a branch left out, needs no login any more.
         const mayStart = laterStarts(state);
-        const left = Object.entries(state.effectiveLlmByStaticPath).filter(([path]) => embeds || mayStart(path));
+        const left = Object.entries(state.effectiveLlmByStaticPath).filter(([path]) => mayStart(path));
         await options.checkLlmConfigs(reboundConfigs({ ...Object.fromEntries(left), ...inFlight }, bound));
       }
       // Before a record of this segment, its reconcile's included: an agent that can't go on yet cuts no other.
@@ -3887,10 +3884,15 @@ export interface RunInspection {
 /** Why a `stopped` run stopped, as its last `RunStopped` record says. */
 export interface RunStop {
   readonly reason: RunStopReason;
-  /** For the reason `connection`, the name the faulted agent requested its connection by; `null` otherwise. */
+  /** For the reason `connection`, the name the connection was requested by; `null` otherwise. */
   readonly connection: string | null;
   /** For the reason `connection`, the fault's code (`ConnectionFaultCode`); `null` otherwise. */
   readonly code: ConnectionFaultCode | null;
+  /**
+   * For the reason `connection`, the memory input whose own model needed it: no rebind helps, but another
+   * default connection of its provider does. `null` when an agent needed it, and for any other reason.
+   */
+  readonly memory: string | null;
 }
 
 /** One send nothing has read yet: its inbox, its seq, and who made it (`null` when its call said no one). */
@@ -5878,7 +5880,8 @@ function scanRunRecords(envelopes: Iterable<RecordEnvelope>): RecordScan {
     else if (record instanceof NodeRoutedRecord) unreachable ??= record.terminalFailure;
     else if (record instanceof RunFailedRecord) runFailure ??= record.failure;
     if (record instanceof RunStoppedRecord) {
-      stop = { reason: record.reason, connection: record.connection?.name ?? null, code: record.connection?.code ?? null };
+      const { name = null, code = null, memory = null } = record.connection ?? {};
+      stop = { reason: record.reason, connection: name, code, memory };
     }
   }
   const status = scanStatus(scan);

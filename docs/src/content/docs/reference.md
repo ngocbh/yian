@@ -236,8 +236,8 @@ next `advance`, [as after a crash](/how-it-works/#crash-recovery).
 A resume checks the connection of each agent it would start or wake before it records anything. Until you put
 it right, it rejects with the same fault and changes nothing, so the run still reads as it did.
 
-A connection's fault that an agent meets later, as it starts midway, is recorded as a `run_stopped` whose
-`reason` is `connection`, and the run reads `stopped`. The stop is the whole run's: an agent on a healthy
+A connection's fault that is met later, by an agent that starts midway or by a memory's search or write, is
+recorded as a `run_stopped` whose `reason` is `connection`, and the run reads `stopped`. The stop is the whole run's: an agent on a healthy
 connection is cut too, mid-call or mid-tool. A tool call it was about to make, even one you had approved, may
 then read as [one whose outcome is unknown](/how-it-works/#what-runs-again), and isn't made again unless its
 tool is resumable. Background calls go on. Of any other fault the log records nothing, and the run reads
@@ -247,9 +247,11 @@ tool is resumable. Background calls go on. Of any other fault the log records no
 |---|---|---|
 | A `ConnectionFault` with `code` `provider.connection_missing` | The connection an agent asks for isn't there: its saved login was removed, its key variable isn't set, its endpoint variable can't be used, or the host doesn't [allow it](/embedding/#limit-the-connections) | Put back the login's file, fix the variable, or [rebind the name](/embedding/#rebind-a-connection). Before any agent used that name, adding a login under it works too |
 | A `ConnectionFault` with `code` `provider.connection_changed` | The name an agent asks for is another [connection](/models/#connections) than the run bound it to: a login removed and added again, or saved with another provider, endpoint, organization, project, account or header names; or another value of a key variable or its endpoint variable | Put back the login's file or the variable, or [rebind the name](/embedding/#rebind-a-connection) |
+| A `ConnectionFault` with a `memory` | The [VectorDB memory](/memory/#vectordbmemory) of that input has no login to embed with: its provider has no default connection, or that one isn't allowed or is a ChatGPT subscription | Put the login back, or make another the default with `yian connection default NAME --provider-only`. No rebind helps |
 | An error `isStorageError` recognizes | The saved-login file, its folder or its lock can't be used (its mode, owner or contents) | Fix the file the message names; logging in again reads the same file |
 
-An agent meets them as it starts, or, on a ChatGPT subscription, at any model call.
+An agent meets them as it starts, or, on a ChatGPT subscription, at any model call. A memory meets them at
+any search or write that embeds.
 
 ## CLI error codes
 
@@ -299,7 +301,7 @@ compact JSON with its keys sorted:
 |---|---|
 | `run_started` | The run begins: its flow files and code root, settings, model choices, granted tools and skills, the tools agents reach in tool modules (`tool_modules`, by file), and the `YIAN_*` values that differ from the built-in ones. `gated: true` when the host checks each agent tool call before it runs. `per_start` names the tool sets agents grant (`sets`), and the MCP servers the run opens on first use and the groups in a tool set that agents grant or TOOL nodes call (`groups`), when there are any. `own_connections: true` when the host gave the run its [own connections](/embedding/#pass-your-own-connections), and `limited_connections: true` when it [held the run to a list](/embedding/#limit-the-connections), which isn't recorded |
 | `run_resumed` | A resume begins: the unfinished nodes it retries, and its worker count. `gated: true` when the host checks agent tool calls; once a run is gated, every resume is. `rebound` holds the connections a host put in place of the run's ([rebind](/embedding/#rebind-a-connection)), by the name agents ask for. `own_connections` and `limited_connections` as in `run_started`, for the host that resumed it |
-| `run_stopped` | The run stopped while nodes were running, and can be resumed. `reason` is `signal`, `callback` (a host's callback threw) or `connection`. For the last, `connection` holds the `name` an agent asked for, the [fault's](#host-faults) `code`, the `provider`, when known, and the agent's `node_id` |
+| `run_stopped` | The run stopped while nodes were running, and can be resumed. `reason` is `signal`, `callback` (a host's callback threw) or `connection`. For the last, `connection` holds the `name` that was asked for, the [fault's](#host-faults) `code`, the `provider`, when known, the `node_id` that needed it, and the `memory` input, when its own login was lost |
 | `run_waiting` | Every unfinished node waits, and the run holds no worker |
 | `run_cancelled` | The host cancelled the run. It is over |
 | `run_failed` | The run failed: nodes still wait, but nothing can reach its output |

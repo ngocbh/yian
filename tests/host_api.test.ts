@@ -44,6 +44,7 @@ import { ENV_CONNECTION_VARIABLES, PROVIDER_BASE_URL_ENV } from "../src/llm_clie
 import {
   chatModelFromConfig,
   chatModelTakesImages,
+  ConnectionFault,
   ConnectionStore,
   defaultEmbed,
   defaultModelAccess,
@@ -1878,9 +1879,9 @@ output: \${b.output}
       return own;
     }
 
-    /** A memory in a new folder, on `embed`. */
-    const memory = (embed: Embed) =>
-      new yian.VectorDBMemory({ path: join(mkdtempSync(join(ROOT, "vector-")), "cases.db"), embedding: { provider: "openai", model: "small" }, embed });
+    /** A memory on `embed`, in a new folder or at `path`. */
+    const memory = (embed: Embed, path = join(mkdtempSync(join(ROOT, "vector-")), "cases.db")) =>
+      new yian.VectorDBMemory({ path, embedding: { provider: "openai", model: "small" }, embed });
 
     test("a run and its resume are each held to the list given then, as it was given", async () => {
       const connections = await ownStore();
@@ -2030,16 +2031,21 @@ output: "\${three.output}"
           const held = memory(defaultEmbed(runEnv, { connections, allow }));
           // The host's list is its own to change.
           allow.push("openai");
-          const result = await runFlow(flow, { cases: held }, options);
-          expect(result.status).toBe("failed");
-          expect(result.failure!.message).toContain("connection 'openai' isn't one the host allows here");
+          const fault = (await rejected(runFlow(flow, { cases: held }, options))) as ConnectionFault;
+          expect(fault).toMatchObject({ code: "provider.connection_missing", connection: "openai", memory: "cases" });
+          expect(fault.message).toContain("connection 'openai' isn't one the host allows here");
+          expect(inspectRun(options.log).status).toBe("stopped");
           for (const given of [options, access]) {
             expect(((await rejected(advance({ ...given, memory: { cases: forgotten } }))) as Error).message).toBe(refused);
           }
+          // It goes on once the list has it.
+          const listed = [...allow];
+          const mended = memory(defaultEmbed(runEnv, { connections, allow: listed }), held.path);
+          expect((await advance({ ...options, allowConnections: listed, memory: { cases: mended } })).status).toBe("succeeded");
           return sent;
         }),
       );
-      expect(requests.map(({ url }) => new URL(url).pathname)).toEqual(["/v1/messages", "/v1/embeddings", "/v1/messages"]);
+      expect(requests.map(({ url }) => new URL(url).pathname)).toEqual(["/v1/messages", "/v1/embeddings", "/v1/messages", "/v1/embeddings"]);
     });
 
     test.each<[string, unknown]>([

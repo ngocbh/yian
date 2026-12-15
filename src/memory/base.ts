@@ -118,6 +118,9 @@ export interface MemorySession {
   close(): Promise<void>;
 }
 
+/** What a run's nodes call on a memory. */
+export type MemoryCalls = Pick<MemorySession, "call" | "apply">;
+
 /** What a session's memory is, as its recorded value holds it. */
 export interface MemoryInfo {
   /** The contract type. */

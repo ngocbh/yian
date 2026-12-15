@@ -3,24 +3,28 @@
  * instance, and the memory value each input records.
  *
  * Knows about: memory (the contract, sessions and their errors), typesys (`MemoryRef`), nodes (a
- * flow's parameters, and the schema of a memory's item type) and diagnostics.
+ * flow's parameters, the schema of a memory's item type, and what stops a run), llm_clients (a lost
+ * login) and diagnostics.
  */
 
 import { noteCleanup } from "../diagnostics.ts";
-import { isSystemError } from "../platform.ts";
+import { ConnectionFault } from "../llm_clients/auth/common.ts";
 import {
   BUILTIN_MEMORY_TOOLS,
   checkContract,
   isMemory,
   type MemoryBase,
   MemoryBusyError,
+  type MemoryCalls,
   type MemoryContract,
   memoryErrorKind,
   type MemorySession,
   type Recall,
 } from "../memory/base.ts";
 import { typeToSchema } from "../nodes/agent/structured.ts";
+import { CapabilityFault } from "../nodes/base.ts";
 import type { Parameter } from "../nodes/contracts.ts";
+import { isSystemError } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { type JsonObject, logJson } from "../typesys/json.ts";
 import { isMemoryType, MemoryRef } from "../typesys/values.ts";
@@ -89,11 +93,12 @@ interface Opened {
 export class RunMemories {
   /** The memory value of each bound input, in binding order. */
   readonly values: ReadonlyMap<string, MemoryRef>;
-  readonly #sessions: ReadonlyMap<string, MemorySession>;
+  /** Each open session, by its memory's identity. */
+  readonly #opened: ReadonlyMap<string, Opened>;
 
-  private constructor(values: ReadonlyMap<string, MemoryRef>, sessions: ReadonlyMap<string, MemorySession>) {
+  private constructor(values: ReadonlyMap<string, MemoryRef>, opened: readonly Opened[]) {
     this.values = values;
-    this.#sessions = sessions;
+    this.#opened = new Map(opened.map((each) => [each.session.info.identity, each]));
   }
 
   /**
@@ -123,7 +128,7 @@ export class RunMemories {
         for (const input of inputs) values.set(input, memoryValue(input, session, snapshot));
       }
       const ordered = new Map(bindings.map(({ input }) => [input, values.get(input)!]));
-      return new RunMemories(ordered, sessionsByIdentity(opened));
+      return new RunMemories(ordered, opened);
     } catch (error) {
       await closeAll(opened, error);
       throw error;
@@ -166,7 +171,7 @@ export class RunMemories {
         }
       }
       const values = new Map(bindings.map(({ input }) => [input, recorded.get(input)!]));
-      return { memories: new RunMemories(values, sessionsByIdentity(opened)), drift: Object.freeze(drift) };
+      return { memories: new RunMemories(values, opened), drift: Object.freeze(drift) };
     } catch (error) {
       await closeAll(opened, error);
       throw error;
@@ -174,14 +179,15 @@ export class RunMemories {
   }
 
   /**
-   * Return the session on the memory `identity`.
+   * Return what a node calls on the memory `identity` through its input `input` (`stoppingCalls`).
    *
    * @throws Error when this run has none: a node bound to a memory the run didn't bind.
    */
-  session(identity: string): MemorySession {
-    const session = this.#sessions.get(identity);
-    if (session === undefined) throw new Error(`this run has no session on memory \`${identity}\``);
-    return session;
+  session(identity: string, input: string): MemoryCalls {
+    const opened = this.#opened.get(identity);
+    if (opened === undefined) throw new Error(`this run has no session on memory \`${identity}\``);
+    // A def's node calls it by the def's own input, which isn't one of the run's.
+    return stoppingCalls(opened.inputs.includes(input) ? input : opened.inputs[0]!, opened.session);
   }
 
   /**
@@ -192,7 +198,7 @@ export class RunMemories {
    */
   async close(): Promise<{ identity: string; error: unknown }[]> {
     const failed: { identity: string; error: unknown }[] = [];
-    for (const [identity, session] of this.#sessions) {
+    for (const [identity, { session }] of this.#opened) {
       try {
         await session.close();
       } catch (error) {
@@ -458,9 +464,24 @@ function memoryValue(
   }
 }
 
-/** Return the sessions of `opened` by their memories' identities. */
-function sessionsByIdentity(opened: readonly Opened[]): Map<string, MemorySession> {
-  return new Map(opened.map(({ session }) => [session.info.identity, session]));
+/**
+ * Return the calls of `session`, the memory of input `input`, as nodes make them. One whose own model has
+ * lost its login (a `ConnectionFault`, such as `defaultEmbed` throws) stops the run as an agent's does, with a
+ * fault that names the input: the call changed nothing and has no result, so a resume makes it again.
+ */
+function stoppingCalls(input: string, session: MemorySession): MemoryCalls {
+  const stops = async <T>(call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (error) {
+      if (!(error instanceof ConnectionFault)) throw error;
+      throw new CapabilityFault(error.ofMemory(input));
+    }
+  };
+  return {
+    call: (tool, args, options) => stops(() => session.call(tool, args, options)),
+    apply: (change) => stops(() => session.apply(change)),
+  };
 }
 
 /** Close every session of `opened` after `primary` failed, noting each close error on it. */

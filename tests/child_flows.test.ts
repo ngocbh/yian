@@ -70,7 +70,7 @@ import { Skill } from "../src/skills/catalog.ts";
 import { pending, ToolContext } from "../src/tools/context.ts";
 import { ReportedToolError } from "../src/tools/errors.ts";
 import type { BeforeToolCall, GatedCall, GateDecision } from "../src/tools/gate.ts";
-import { type FunctionTool, tool } from "../src/tools/function_tools.ts";
+import { FunctionTool, tool } from "../src/tools/function_tools.ts";
 import { mcpServer, type McpServerOptions } from "../src/tools/mcp.ts";
 import { registerTool, TOOL_REGISTRY, toolGroups } from "../src/tools/registry.ts";
 import { BackgroundDetached, isBackgroundCancelled } from "../src/tools/background.ts";
@@ -94,7 +94,7 @@ import { chatLoop, slowTool } from "./helpers/background_flows.ts";
 import { besideDecoys } from "./helpers/decoy_store.ts";
 import { answers, ConnectionRig, keyOf } from "./helpers/connection_rig.ts";
 import { movingCwd } from "./helpers/moving_cwd.ts";
-import { callReply, NO_ENV, recording, rejected, responsesText, serving, textReply, toolReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
+import { callReply, NO_ENV, recorder, recording, rejected, responsesText, serving, textReply, toolReply, userText, withFetch } from "./helpers/run_state_fixtures.ts";
 import { namedOptions, stdioOptions } from "./helpers/mcp_helpers.ts";
 import { heldScheduler } from "./helpers/schedulers.ts";
 import { seedLogin } from "./helpers/seed_login.ts";
@@ -6434,6 +6434,97 @@ output: "\${sure.output} \${a.output}"
         },
       );
       expect(warnings).toEqual([expect.stringContaining(join(root, "host"))]);
+    },
+    TIMEOUT,
+  );
+
+  test.each([
+    ["an agent's", "{kind: agent, depends_on: [heard], prompt: hi, tools: [cases, pay], llm_config: {provider: anthropic, model: m}}"],
+    ["a TOOL node's", "{kind: call, depends_on: [heard], call: {cases: add}, input: {text: bravo}}"],
+  ])(
+    "is stopped when its memory has no login for %s call, told of once by the memory's name, and goes on once it has",
+    async (_, work) => {
+      const warnings: string[] = [];
+      await withWarnings(
+        (text) => void warnings.push(text),
+        async () => {
+          const rig = new ConnectionRig(join(root, "host"));
+          await rig.save("home", "sk-home");
+          const saved = readFileSync(rig.auth);
+          const { requests, send } = recorder(() => globalThis.Response.json({ data: [{ index: 0, embedding: [1, 0] }] }));
+          const cases = () =>
+            new VectorDBMemory({
+              path: join(root, "cases.db"),
+              id: "t/cases",
+              embedding: { provider: "openai", model: "small" },
+              embed: defaultEmbed(rig.env, { send }),
+            });
+          let paid = 0;
+          // Under way beside the search until the run stops.
+          const pay = new FunctionTool({
+            name: "pay",
+            description: "Pays.",
+            parametersJsonSchema: { type: "object", properties: {} },
+            isConcurrencySafe: () => true,
+            execute: (_, { signal }) => {
+              paid++;
+              return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+            },
+          });
+          const both = callReply(["pay", {}, "c1"], ["cases_search", { query: "bravo", k: 1n }, "c2"]);
+          const model = new ScriptedModel([both, callReply(["cases_add", { text: "bravo" }, "c3"]), textReply("done")], {
+            provider: "anthropic",
+            model: "m",
+          });
+          const log = await boss();
+          const children = childRuns({
+            env: rig.env,
+            models: serving(model),
+            memories: { bind: () => ({ cases: cases() }), drift: () => "", scrub: (error) => error },
+          });
+          const owner = reporting(children, log);
+          const started = await owner.start(
+            await flow(`id: f
+name: f
+input: {m: !Inbox(Any), cases: !VectorDBMemory}
+nodes:
+  heard: {kind: call, call: take, input: {from: "\${input.m}"}}
+  work: ${work}
+output: done
+`),
+            {},
+            { tools: { pay } },
+          );
+          await settled(children, "r1");
+          await rig.store.remove("home");
+          await owner.message("r1", "m", "go");
+          const stop = { code: "provider.connection_missing", connection: "env:OPENAI_API_KEY", memory: "cases" };
+          const note = "its memory 'cases' has no login it can use, so it can't go on. Only a person can fix that: tell the user";
+          expect((await reported(log, 1)).text).toBe(`run r1 stopped: ${note}`);
+          expect(children.status("r1")).toMatchObject({ status: "stopped", stop, note });
+          expect(inspectRun(started.log)).toMatchObject({ status: "stopped", stop: { memory: "cases" } });
+
+          // Each try stops there again, which is no news.
+          for (let tries = 0; tries < 3; tries++) {
+            const { seq } = children.status("r1");
+            children.nudge("r1");
+            expect(await settled(children, "r1", seq)).toMatchObject({ status: "stopped", stop });
+          }
+          await reported(log, 1);
+
+          writeFileSync(rig.auth, saved, { mode: 0o600 });
+          children.nudge("r1");
+          expect((await reported(log, 2)).text).toContain("succeeded");
+          expect(children.status("r1")).toMatchObject({ status: "succeeded", output: "done" });
+          const agent = model.requests.length > 0;
+          expect([paid, requests.length]).toEqual(agent ? [1, 2] : [0, 1]);
+          const session = await cases().open({ create: false, itemType: null, signal: new AbortController().signal });
+          expect(await session.history({ limit: 10 })).toHaveLength(1);
+          await session.close();
+        },
+      );
+      // What the host reads says how to mend it.
+      expect(warnings).toEqual([expect.stringMatching(/run r1 stopped: memory `cases`: .*yian connection default NAME --provider-only/s)]);
     },
     TIMEOUT,
   );

@@ -289,9 +289,9 @@ export type ConnectionFaultCode = (typeof CONNECTION_FAULT_CODES)[number];
 
 /**
  * The message of a fault of `code` on the name `connection` that a run bound, to the one named `standsFor` if it
- * has a name of its own: what happened, and what helps.
+ * has a name of its own: what happened, and what helps, a rebind among it if `rebinds`.
  */
-function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: string | null): string {
+function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: string | null, rebinds = true): string {
   const what = code === "provider.connection_changed" ? "changed since the run bound it" : "is gone";
   const lost = standsFor ?? connection;
   const variable = lost.startsWith("env:") ? lost.slice("env:".length) : null;
@@ -301,7 +301,7 @@ function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: 
     ? `set ${variable} ${values}`
     : "put back the login file that held it (a login added again is another connection)";
   const named = `connection '${connection}'${standsFor === null ? " this run uses" : `, which stands for '${standsFor}',`}`;
-  return `${named} ${what}; ${fix}, or rebind it to another connection`;
+  return `${named} ${what}; ${fix}${rebinds ? ", or rebind it to another connection" : ""}`;
 }
 
 /**
@@ -312,7 +312,9 @@ function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: 
  * the connection or rebinds its name (`advance`'s `rebind`). `connection` is the name the run
  * requested it by; `standsFor` the connection's own name, when it is another, as after a rebind;
  * `provider` the faulted start's provider, when known; `recordedId` the id the run bound, if any;
- * `currentId` the id the connection's name has now, if any. `message` defaults to one for a name
+ * `currentId` the id the connection's name has now, if any; `memory` the run's memory input whose own
+ * model needed it, if one did. A memory binds no connection: it takes its provider's default at each
+ * embedding, so no rebind helps, but another default does. `message` defaults to one for a name
  * the run bound, which says what puts that connection back; like any given, it never holds a path
  * or a secret. Throws
  * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
@@ -326,6 +328,9 @@ export class ConnectionFault extends AuthError {
   readonly provider: string | null;
   readonly recordedId: string | null;
   readonly currentId: string | null;
+  readonly memory: string | null;
+  /** The message it was given; `null` for the default one. */
+  readonly #given: string | null;
 
   constructor(fields: {
     code: ConnectionFaultCode;
@@ -334,9 +339,10 @@ export class ConnectionFault extends AuthError {
     provider?: string | null;
     recordedId?: string | null;
     currentId?: string | null;
+    memory?: string | null;
     message?: string;
   }) {
-    const { code, connection, provider = null, recordedId = null, currentId = null } = fields;
+    const { code, connection, provider = null, recordedId = null, currentId = null, memory = null } = fields;
     if (!(CONNECTION_FAULT_CODES as readonly string[]).includes(code)) {
       throw new YianRangeError(`A connection fault's code is ${CONNECTION_FAULT_CODES.join(" or ")}`);
     }
@@ -351,6 +357,22 @@ export class ConnectionFault extends AuthError {
     this.provider = provider;
     this.recordedId = recordedId;
     this.currentId = currentId;
+    this.memory = memory;
+    this.#given = fields.message ?? null;
+  }
+
+  /** @internal Return this fault as another `message` says it. */
+  saying(message: string, memory: string | null = this.memory): ConnectionFault {
+    const { code, connection, standsFor, provider, recordedId, currentId } = this;
+    const fault = new ConnectionFault({ code, connection, standsFor, provider, recordedId, currentId, memory, message });
+    fault.cause = this;
+    return fault;
+  }
+
+  /** @internal Return this fault as the memory input `memory` met it: its message names the input and no rebind. */
+  ofMemory(memory: string): ConnectionFault {
+    const why = this.#given ?? faultMessage(this.code, this.connection, this.standsFor, false);
+    return this.saying(`memory \`${memory}\`: ${why}`, memory);
   }
 }
 

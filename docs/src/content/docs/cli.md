@@ -162,8 +162,8 @@ that matches the run's flow id.
   it was. So does another auth file: resume with the `YIAN_AUTH_FILE` the run started with.
 - An unset key that an agent further on needs stops the resume too; one that only finished agents used doesn't.
   In a terminal the resume asks for an unset key.
-- In a run with a [VectorDB memory](/memory/#vectordbmemory), the unset key of a finished agent and the lost
-  login of a waiting one also stop the resume, as a search without its login would fail the run.
+- The login a [VectorDB memory](/memory/#vectordbmemory) embeds with isn't checked first: a search without it
+  [stops the run](#when-a-connection-is-lost) again.
 - A run keeps the connections it started with. When one is gone for good, `--rebind NAME=CONNECTION` puts
   another of the same provider in its place from then on, such as `--rebind work=work-2`. `NAME` is the one
   the run asks for, and either may be an `env:` one. For a login you removed and added again as `work`, give
@@ -212,7 +212,11 @@ continue with: yian run --resume /home/ada/.yian/runs/4f1c/log.jsonl
 or on another connection: yian run --resume /home/ada/.yian/runs/4f1c/log.jsonl --rebind work=CONNECTION
 ```
 
-The first command works once the connection is back. With `--json`, the error's code is `run.connection` or
+The first command works once the connection is back. A [VectorDB memory](/memory/#vectordbmemory) with no
+login to embed with stops the run too. No rebind helps there, so only the first command is printed: put the
+login back, or make another its provider's default with `yian connection default NAME --provider-only`.
+
+With `--json`, the error's code is `run.connection` or
 `run.storage`. A run that stops before its log exists has nothing to resume: its code is `run.setup`.
 
 ### Chatting on a terminal
@@ -554,8 +558,8 @@ When the chat ends, running flows are cancelled. A flow left waiting or stopped 
 
 - waiting on a timer (a `sleep` or a timeout): `yian run --resume LOG` continues it;
 - waiting on an answer or a message: it can't be continued outside the chat;
-- stopped: `yian run --resume LOG` continues it once its connection works again, or on another one with
-  [`--rebind`](#when-a-connection-is-lost).
+- stopped: `yian run --resume LOG` continues it once its connection works again, or, for an agent's
+  connection, on another one with [`--rebind`](#when-a-connection-is-lost).
 
 The chat itself can't be resumed.
 
@@ -655,7 +659,7 @@ unread: notes 14 from user Ada, notes 15
 | `running` | A process is writing the log now |
 | `succeeded`, `failed`, `cancelled` | The run ended |
 | `waiting` | Every unfinished node waits on a take, a sleep or a host call |
-| `stopped` | A signal or the host stopped the run, or an agent's [connection](/models/#connections) was gone; `--resume` continues it, once the connection is back or with `--rebind` |
+| `stopped` | A signal or the host stopped the run, or a [connection](/models/#connections) an agent or a memory needs was gone; `--resume` continues it, once the connection is back or, for an agent's, with `--rebind` |
 | `crashed` | The process ended mid-run; `--resume` continues it |
 | `unstarted` | The process ended before the run's inputs were recorded; `--resume` refuses it, so delete the log and start the run again |
 
@@ -664,10 +668,10 @@ one's inbox, seq and who sent it, when its send said. An ended run has none.
 
 For a `stopped` run, `stopped by` says what stopped it: `signal`, `callback` (a host's own code), or
 the connection and how it failed, such as `connection work (provider.connection_missing)`; `work` is the name
-`--rebind` takes.
+`--rebind` takes. A line that ends with `, for memory cases` is that memory's, which no rebind helps.
 
 With `--json`, the document has `unread` as `[{inbox, seq, by}]`, `stop` as
-`{reason, connection, code}` (`null` for a run that isn't stopped), and also `ready` and `wake_at`.
+`{reason, connection, code, memory}` (`null` for a run that isn't stopped), and also `ready` and `wake_at`.
 `ready` is `true` when a waiting node can wake now: every call it waits on is settled, a call a
 host's [`beforeToolCall`](/embedding/#gate-tool-calls) held is answered, closed or released, or an
 interrupt stops it. `wake_at` is the earliest deadline a waiting node waits on, or `null`. Once

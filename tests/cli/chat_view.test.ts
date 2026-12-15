@@ -3217,3 +3217,87 @@ describe("/provider", () => {
     TIMEOUT,
   );
 });
+
+describe("a chat whose connection is lost", () => {
+  const STUCK = "the chat can't go on";
+
+  /**
+   * `yian chat` on the screen, on its default login `xai`, once it has answered `hello`: each line is answered
+   * `re: <line>`. `lose` removes that login, saves `name` of `provider` and sends a line, which the chat can't answer.
+   */
+  async function chatOnXai() {
+    const store = new ConnectionStore(join(home, ".config", "yian", "auth.json"));
+    const save = (name: string, provider: string, model: string) =>
+      store.add(name, { provider, credentials: new ApiKeyCredentials(`key-of-${name}`), model });
+    await save("xai", "xai", "grok-4.3");
+    const unset = { XAI_API_KEY: "", YIAN_DEFAULT_CONNECTION: "", YIAN_DEFAULT_MODEL: "" };
+    const { io, stdin, output, rows } = terminalIo({ extra: unset });
+    const model = new AnsweringModel((request) => textReply(`re: ${lastSaid(request)}`));
+    const models = chatServing(model, io.env);
+    const signals = new EventEmitter();
+    const deps: ChatDeps = { root, models, signals, ticker: manualClock(), auth: { listModels: async () => null } };
+    const chatting = chat(undefined, { engineTrace: false }, io, deps);
+    await until(() => rows().includes(HINT));
+    stdin.write(`hello${ENTER}`);
+    await until(() => output.text.includes("re: hello") && model.named.length === 1 && rows().includes(HINT));
+    const lose = async (name: string, provider: string, served: string) => {
+      await store.remove("xai");
+      await save(name, provider, served);
+      stdin.write(`one${ENTER}`);
+      await until(() => output.text.includes(STUCK) && rows().includes(HINT));
+    };
+    const used = () => models.configs.map((config) => `${(config["_connection"] as { name: string }).name}/${config["model"]}`);
+    return { stdin, output, rows, model, signals, chatting, lose, used };
+  }
+
+  /** Type `lines` in the chat's box, which keeps them back. */
+  async function typeHeld({ stdin, output }: { stdin: FakeInput; output: FakeOutput }, lines: readonly string[]) {
+    for (const line of lines) {
+      const before = output.text.length;
+      stdin.write(line + ENTER);
+      await until(() => output.text.includes("(not sent: ", before));
+    }
+  }
+
+  test.each([
+    ["one of its provider finishes the turn", "spare", "xai", "grok-4.3", "two⏎three"],
+    ["another's goes on in a new run", "other", "deepseek", "deepseek-chat", "one⏎two⏎three"],
+  ])(
+    "%s, and each line kept back is in the box again, not sent",
+    async (_name, name, provider, served, back) => {
+      const c = await chatOnXai();
+      await c.lose(name, provider, served);
+      await typeHeld(c, ["two", "three"]);
+      c.stdin.write(`/model${ENTER}`);
+      const row = `» ${name}/${served}  ${provider === "xai" ? "finishes this turn · " : ""}${provider}`;
+      await until(() => c.rows().includes(row));
+      c.stdin.write(ENTER);
+      await until(() => c.rows().some((each) => each.startsWith(`│ > ${back} `)) && c.rows().includes(HINT));
+      const kept = provider === "xai";
+      expect(c.model.requests).toHaveLength(kept ? 2 : 1);
+      c.stdin.write(ENTER);
+      await until(() => c.model.requests.length === (kept ? 3 : 2));
+      expect(lastSaid(c.model.requests.at(-1)!)).toBe(back.replaceAll("⏎", "\n"));
+      await until(() => c.rows().includes(HINT));
+      c.stdin.write(`/exit${ENTER}`);
+      expect(await c.chatting).toBe(0);
+      expect([...new Set(c.used())]).toEqual(["xai/grok-4.3", `${name}/${served}`]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a SIGTERM while /model asks ends it, what it kept back printed",
+    async () => {
+      const c = await chatOnXai();
+      await c.lose("spare", "xai", "grok-4.3");
+      await typeHeld(c, ["two"]);
+      c.stdin.write(`/model${ENTER}`);
+      await until(() => c.rows().some((each) => each.startsWith("» spare/")));
+      c.signals.emit("SIGTERM");
+      expect(await c.chatting).toBe(130);
+      expect(c.rows()).toContain("(not sent: two)");
+    },
+    TIMEOUT,
+  );
+});

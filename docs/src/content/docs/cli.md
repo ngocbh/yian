@@ -409,6 +409,21 @@ What you do yourself, such as choosing a model with `/model`, reaches the assist
 signed `the user`. It starts no reply: the assistant reads it with your next message, and a
 compaction keeps who said and did what.
 
+### When the chat's connection is lost
+
+When the assistant's [connection](/models/#connections) is gone or is another one now, or your saved logins can't
+be read, even as the chat starts, a chat at a terminal says so and stays open:
+
+- Enter tries again, for when you have put it right.
+- `/model` offers the models of every connection, the environment's too, and `/provider` can add one. A model marked
+  `finishes this turn` answers the line the chat stopped at. With any other, the chat goes on in a new run, as
+  `/resume` does, and your lines that had no reply are in the box again for you to send. A new run ends the
+  flows still working, so the chat names them and asks first.
+- A line you type isn't sent. It is in the box again once the chat goes on.
+
+`/exit` leaves the chat. `yian chat --resume` goes on from it later, on the connections you have by then, unless it
+stopped as it started. Off a terminal, the chat ends at once.
+
 ### What the assistant can do
 
 | Tool | What it does |

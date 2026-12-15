@@ -1590,7 +1590,8 @@ is `stopped`, not `failed`: its run can go on once a person fixes that.
   - A tool yian can't use is dropped alone, and its server stays: one listed twice, without a name,
     with half an emoji in it, or with an input schema whose `type` isn't `object` or that a
     `FunctionTool` refuses. `server.refused` gives each, with why, and one without a name as `tool 3
-    of its list`. A malformed `description`, `title`, `annotations` or `outputSchema` is ignored, and
+    of its list`. Past a hundred of those, one entry such as `4900 more of its list` stands for the
+    rest. A malformed `description`, `title`, `annotations` or `outputSchema` is ignored, and
     the tool stays. Half an emoji in a description or an error reads `�`.
   - An agent isn't offered a tool that would fail each of its model calls. The rules are the same
     for every provider:

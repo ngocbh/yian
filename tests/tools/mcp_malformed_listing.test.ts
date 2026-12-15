@@ -229,7 +229,7 @@ test("a tool the SDK drops for its headers still counts in the places of the oth
   expect(lines).toEqual([expect.stringContaining("excluding tool 'headers'")]);
 });
 
-test("thousands of entries that are no tools give one short warning, and a short list in the log", async () => {
+test("thousands of entries that are no tools give one short warning that counts them all, and a short list in the log", async () => {
   const replies = join(dir, "replies");
   const tools = [named("good"), ...Array.from({ length: 50_000 }, (_, at) => [null, 0, "x", [], {}][at % 5])];
   writeFileSync(replies, JSON.stringify({ "tools/list": `"result":${JSON.stringify({ tools })}` }));
@@ -245,8 +245,11 @@ output: \${worker.output}
   const log = join(dir, "run.jsonl");
   const live = leftOutServers((text) => void said.push(text))();
   const server = mcpServer(namedOptions("--replies", replies));
-  const result = await runFlow(flow, {}, { env: hostEnv(dir), log, live, tools: { it: server }, models: serving(new ScriptedModel([textReply("done")])), runId: "r" });
+  const model = new ScriptedModel([textReply("done")]);
+  const result = await runFlow(flow, {}, { env: hostEnv(dir), log, live, tools: { it: server }, models: serving(model), runId: "r" });
   expect(result.output).toBe("done");
+  // The last entry stands for 49,900 tools.
+  expect(model.requests[0]!.messages[0]!.text()).toContain("Not all tools of MCP server 'it' are offered: 50000 can't be used here.");
   const [listed] = readRunLog(log).flatMap(({ record }) => (record instanceof NodeStepRecord && record.step["kind"] === "tools_listed" ? [record.step as JsonObject] : []));
   const refused = (listed as unknown as ToolListing).refused!;
   expect(refused).toHaveLength(101);
@@ -255,7 +258,7 @@ output: \${worker.output}
     { tool: "tool 101 of its list", error: NAMELESS },
     { tool: "49900 more of its list", error: NAMELESS },
   ]);
-  expect(said).toHaveLength(1);
+  expect(said).toEqual([expect.stringMatching(/^agents aren't offered 50000 of the tools MCP server 'it' lists: 'tool 2 of its list' .*, and 49995 more$/)]);
   expect(said[0]!.length).toBeLessThan(450);
   expect(JSON.stringify(listed).length).toBeLessThan(10_000);
 });

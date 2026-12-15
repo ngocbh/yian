@@ -46,6 +46,7 @@ import {
   McpSdkMissingError,
   notOfferedText,
   type RefusedTool,
+  refusedCount,
   type RunServers,
   sourceOfGroup,
   type ToolListing,
@@ -213,8 +214,8 @@ export function offerNotes(
     return reason === "too_many_tools" ? [`Not all tools of ${groupText(source, group)} are offered: ${NOTES[reason]}.`] : [];
   });
   const whole = new Set(offeredGrants(grants, bound).flatMap((grant) => (grant.kind === "name" ? [grant.name] : [])));
-  const some = [...bound.refused].filter(([key]) => whole.has(key)).map(([key, { length }]) => {
-    return `Not all tools of ${groupText("mcp", key)} are offered: ${length} can't be used here.`;
+  const some = [...bound.refused].filter(([key]) => whole.has(key)).map(([key, refused]) => {
+    return `Not all tools of ${groupText("mcp", key)} are offered: ${refusedCount(refused)} can't be used here.`;
   });
   return [prompt, ...left, ...some].join("\n\n");
 }

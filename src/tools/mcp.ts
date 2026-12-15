@@ -2345,6 +2345,20 @@ type Listed = { readonly name: string; readonly [key: string]: unknown; readonly
  */
 const NAMELESS_REFUSED = 100;
 
+/** Why a nameless tool is refused, and the entry that stands for those past `NAMELESS_REFUSED`. */
+const NAMELESS_ERROR = "its name is missing or isn't text";
+const NAMELESS_MORE = /^(\d+) more of its list$/;
+
+/**
+ * Return how many tools `refused` names: one for each entry, but the one that stands for the nameless tools past
+ * the first hundred counts them all.
+ */
+export function refusedCount(refused: readonly RefusedTool[]): number {
+  let count = 0;
+  for (const { tool, error } of refused) count += error === NAMELESS_ERROR ? Number(NAMELESS_MORE.exec(tool)?.[1] ?? 1) : 1;
+  return count;
+}
+
 /** What `listAll` reads from a connected MCP client. */
 export interface ToolLister {
   /** List every page of the server's tools, as `readToolsUnchecked` has the SDK give them. */
@@ -2464,7 +2478,7 @@ export async function listAll(
     }
     // An `allow` list keeps only the tools it names.
     if (toolFilter.allow === null) {
-      const error = "its name is missing or isn't text";
+      const error = NAMELESS_ERROR;
       for (const place of nameless.slice(0, NAMELESS_REFUSED)) refused.push({ tool: `tool ${place} of its list`, error });
       const others = nameless.length - NAMELESS_REFUSED;
       if (others > 0) refused.push({ tool: `${others} more of its list`, error });

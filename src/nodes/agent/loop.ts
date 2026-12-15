@@ -1798,6 +1798,8 @@ async function runGroup(
       const running = observeToolCall(
         live,
         async () => {
+          // The host may have stopped the run as it got the started event.
+          signal?.throwIfAborted();
           started = true;
           if (!planned.refused) startedAt = turn.steps.now();
           try {
@@ -1816,7 +1818,7 @@ async function runGroup(
       const outcome = running.then(
         (value): ToolOutcome => settle(planned, startedAt, value, false),
         (error): ToolOutcome => {
-          // A call whose started event threw never ran: what was thrown is the host's failure.
+          // A call whose started event threw or stopped the run never ran: what was thrown is the host's.
           if (started && isReportedToolError(error)) return settle(planned, startedAt, error, true);
           // A tool that passed its interrupt or its steer signal on (to a timer, `fetch`, `spawn`)
           // rejects with its abort: the user's act, which the model reads, not the tool's failure.
@@ -1835,7 +1837,7 @@ async function runGroup(
       // As the call settles, however it ended, the claims its result didn't show lapse.
       void outcome.then(() => planned.claims?.settle(written.get(planned) ?? []));
       settling.push(outcome.then((ended) => ({ planned, outcome: ended })));
-      // `observeToolCall` calls `invoke` synchronously unless publishing the started event threw;
+      // `invoke` runs synchronously unless publishing the started event threw or stopped the run;
       // its rejection is seen only later, so the next call must not start in the meantime.
       if (!started) break;
     }

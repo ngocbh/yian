@@ -784,6 +784,37 @@ test(
 );
 
 test(
+  "a child's live follower can answer it, and halt it, from its callback",
+  async () => {
+    /** A driver whose child's follower makes `act` as it gets the first record of `kind`. */
+    const acting = (kind: string, act: (children: ChildFlows) => void) => {
+      let acted = false;
+      const channel = new LiveChannel();
+      channel.subscribe((frame) => {
+        if (acted || frame.type !== "record" || (JSON.parse(frame.line) as { kind: string }).kind !== kind) return;
+        acted = true;
+        act(children);
+      });
+      const children = childRuns({ live: () => channel });
+      return children;
+    };
+    const answered: Promise<ChildStatus>[] = [];
+    const asked = acting("node_waiting", (children) => answered.push(children.answer("r1", `${CHAT}-r1/sure`, "yes")));
+    await chat(asked).start(await flow(ASK), {});
+    let status = await settled(asked, "r1");
+    if (status.status === "waiting") status = await settled(asked, "r1", status.seq);
+    expect([status.status, status.output]).toEqual(["succeeded", "yes"]);
+    expect((await answered[0]!).note).toBeUndefined();
+
+    const halted = acting("node_started", (children) => children.haltAll());
+    const { log } = await chat(halted).start(await flow(ASK), {});
+    await until(() => inspectRun(log).status !== "running");
+    expect(inspectRun(log).status).toBe("stopped");
+  },
+  TIMEOUT,
+);
+
+test(
   "what `live` throws, `start` throws, and the next child can start",
   async () => {
     let fails = true;

@@ -920,6 +920,8 @@ async function pickUp(state: RunState, call: BackgroundCall, owner: LogOwner, ru
   }
   return {
     run: () => {
+      // The host may have stopped the run at the record of the re-attach.
+      signal?.throwIfAborted();
       const own = new AbortController();
       const moved = new AbortController();
       moved.abort();
@@ -1002,14 +1004,22 @@ async function holdForAdvance(key: string, locator: string): Promise<RunHold> {
  * the check, else hold it. A run another call is setting up is waited for until it goes live or
  * releases; one whose loop has ended is waited for until its holder releases it, since a delivery
  * the ended loop can't read must be appended where the next `advance` finds it.
+ *
+ * While the engine appends a record, as when a live follower calls, the next microtask checks again:
+ * the append has ended by then, or failed for good, so one wait is enough.
  */
 async function liveOrHold<T>(
   key: string,
   onLive: (engine: FlowEngine) => T,
 ): Promise<{ readonly delivered: T } | { readonly hold: RunHold }> {
-  for (;;) {
+  for (let waited = false; ; ) {
     const entry = RUNS.get(key);
     if (entry?.kind === "live") {
+      if (entry.engine.looping && entry.engine.appending && !waited) {
+        waited = true;
+        await null;
+        continue;
+      }
       if (entry.engine.looping) return { delivered: onLive(entry.engine) };
       await entry.done;
       continue;

@@ -955,6 +955,19 @@ describe("ConnectionStore", () => {
     ["an unknown key named as yian names one beside one of another form", v2({ secret: "do-not-echo" }, { _secret: 1 })],
     ["an unknown credential key of another form", v2({}, { credentials: { api_key: "k", "extra key": "do-not-echo" } })],
     ["an unknown method's credentials", v2({}, { method: "device_code" })],
+    // A newer yian's file still holds connections this yian can read, or a version that says it can't.
+    ["version 3 without its connections", JSON.stringify({ version: 3, logins: ["do-not-echo"] })],
+    ["version 3 whose connections aren't a mapping", v2({ version: 3, connections: 5 })],
+    ["an unknown key beside an id that isn't text", v2({ extra: "do-not-echo" }, { id: 5 })],
+    ["an unknown connection key beside a missing endpoint", v2({}, { region: "do-not-echo", endpoint: undefined })],
+    [
+      "an unknown key beside a repeated id",
+      JSON.stringify({ connections: { copy: WORK, work: WORK }, default: "work", extra: 1, provider_defaults: { openai: "work" }, version: 2 }),
+    ],
+    ["an unknown key beside a default that names no connection", v2({ default: "ghost", extra: 1 })],
+    ["an unknown credential key beside a key that isn't text", v2({}, { credentials: { api_key: 5, extra: "do-not-echo" } })],
+    ["a method named as an object's own", v2({}, { method: "constructor" })],
+    ["an unknown key beside a method named as an object's prototype", v2({ extra: 1 }, { method: "__proto__" })],
     ["a version 1 id", v2({}, { id: "a".repeat(32) })],
     ["an upper-case id", v2({}, { id: ID_A.toUpperCase() })],
     ["a short id", v2({}, { id: ID_A.slice(0, -1) })],
@@ -983,7 +996,7 @@ describe("ConnectionStore", () => {
   // What a newer yian may write: a later version, or keys named as yian names its own.
   const newer: [string, string][] = [
     ["version 3", v2({ version: 3 })],
-    ["version 3 in a form this yian doesn't know", JSON.stringify({ version: 3, logins: ["do-not-echo"] })],
+    ["version 3 beside a key of another form", v2({ version: 3, "Other-Key": "do-not-echo" })],
     ["an unknown key", v2({ secret: "do-not-echo" })],
     ["an unknown connection key", v2({}, { secret: "do-not-echo" })],
     ["stored header names", v2({}, { header_names: ["X-Team"] })],

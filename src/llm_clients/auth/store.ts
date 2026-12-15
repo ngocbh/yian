@@ -955,7 +955,7 @@ function versionOne(path: string): StorageError {
   );
 }
 
-/** Return the refusal of the store at `path`, which a newer yian wrote (`isNewer`). */
+/** Return the refusal of the store at `path`, which a newer yian wrote (`parseStore`). */
 function newerStore(path: string): StorageError {
   return new StorageError(`${named("file", path)} was written by a newer yian; update yian to use it`);
 }
@@ -969,25 +969,36 @@ const CREDENTIAL_KEYS: Readonly<Record<string, readonly string[]>> = {
 const KEY_NAME = /^[a-z][a-z0-9_]*$/;
 
 /**
- * Whether `value`, a store's parsed file, is one a newer yian wrote: its version is above 2, or it, a
- * connection or its credentials hold keys this yian doesn't know, all named as yian names its keys. A key
- * of another form is damage instead.
+ * Return `value`, a store's parsed file, without the keys this yian doesn't know at its top level, in a
+ * connection or in a known method's credentials, when it holds some and all are named as yian names its keys:
+ * what a newer yian may have added. `null` when it holds none, or one of another form, which is damage.
  */
-function isNewer(value: Record<string, unknown>): boolean {
-  const version = value["version"];
-  if (typeof version === "bigint" && version > 2n) return true;
-  const unknown = (record: unknown, known: readonly string[] | undefined) =>
-    isRecord(record) && known !== undefined ? Object.keys(record).filter((key) => !known.includes(key)) : [];
-  const entries = isRecord(value["connections"]) ? Object.values(value["connections"]).filter(isRecord) : [];
-  const keys = [
-    ...unknown(value, [...STORE_KEYS, EMBEDDING_KEY]),
-    ...entries.flatMap((entry) => [
-      ...unknown(entry, [...CONNECTION_KEYS, ...OPTIONAL_CONNECTION_KEYS]),
-      // An unknown method's credentials are left to the strict read below, which refuses them.
-      ...unknown(entry["credentials"], CREDENTIAL_KEYS[String(entry["method"])]),
-    ]),
-  ];
-  return keys.length > 0 && keys.every((key) => KEY_NAME.test(key));
+function withoutNewerKeys(value: Record<string, unknown>): Record<string, unknown> | null {
+  const dropped: string[] = [];
+  const only = (record: Record<string, unknown>, keys: readonly string[]) => {
+    const kept: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(record)) {
+      if (keys.includes(key)) kept[key] = item;
+      else dropped.push(key);
+    }
+    return kept;
+  };
+  const known = only(value, [...STORE_KEYS, EMBEDDING_KEY]);
+  const connections = known["connections"];
+  if (isRecord(connections)) {
+    const entries = Object.entries(connections).map(([name, entry]) => {
+      if (!isRecord(entry)) return [name, entry];
+      const kept = only(entry, [...CONNECTION_KEYS, ...OPTIONAL_CONNECTION_KEYS]);
+      const method = String(kept["method"]);
+      // An unknown method's credentials are left to the strict read, which refuses them.
+      if (isRecord(kept["credentials"]) && Object.hasOwn(CREDENTIAL_KEYS, method)) {
+        kept["credentials"] = only(kept["credentials"], CREDENTIAL_KEYS[method]!);
+      }
+      return [name, kept];
+    });
+    known["connections"] = Object.fromEntries(entries);
+  }
+  return dropped.length > 0 && dropped.every((key) => KEY_NAME.test(key)) ? known : null;
 }
 
 /** Return the error for a store at `path` that shows an API key in a name, which an earlier yian could save. */
@@ -1000,16 +1011,31 @@ function keyInName(path: string): StorageError {
 }
 
 /**
- * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store, `newerStore(path)` for
- * one a newer yian wrote (`isNewer`), `keyInName(path)` for one with a key in a name (`namesShowKeys`), and
- * another error for anything but a version 2 one: unknown keys, an invalid connection, a repeated id, or a
- * default that names no connection or one of another provider.
+ * Return the connections `text` holds. Throws `versionOne(path)` for a version 1 store, and `newerStore(path)`
+ * for one a newer yian wrote: a version above 2 that holds its connections, or a version 2 one that reads once
+ * the keys this yian doesn't know, all named as yian names its keys, are left out (`withoutNewerKeys`). Else
+ * as `readStore` throws.
  */
 function parseStore(text: string, path: string): SavedConnections {
   const value = parseJson(text, "plain");
   if (!isRecord(value)) throw new YianTypeError("store");
-  if (value["version"] === 1n) throw versionOne(path);
-  if (isNewer(value)) throw newerStore(path);
+  const version = value["version"];
+  if (version === 1n) throw versionOne(path);
+  // A later version may change all else, not that the file is a mapping that holds its connections in one.
+  if (typeof version === "bigint" && version > 2n && isRecord(value["connections"])) throw newerStore(path);
+  const known = withoutNewerKeys(value);
+  if (known === null) return readStore(value, path);
+  // A file a newer yian wrote is one this yian reads, but for what that one added.
+  readStore(known, path);
+  throw newerStore(path);
+}
+
+/**
+ * Return the connections `value`, a store's parsed file, holds. Throws `keyInName(path)` for one with a key in a
+ * name (`namesShowKeys`), and another error for anything but a version 2 one: unknown keys, an invalid
+ * connection, a repeated id, or a default that names no connection or one of another provider.
+ */
+function readStore(value: Record<string, unknown>, path: string): SavedConnections {
   const embedding = value[EMBEDDING_KEY];
   if (
     value["version"] !== 2n ||

@@ -30,9 +30,9 @@ test("second", () => {
 `;
 
 /**
- * Run the test file `fixture` in `work` under the preload, in a child of this runtime with
- * `TMPDIR` at `tmp` and `extra` added to this process's environment; expect it to exit with
- * `status` and return what it printed.
+ * Run the test file `fixture` in `work` under the preload, after the modules `first`, in a child of
+ * this runtime with `TMPDIR` at `tmp` and `extra` added to this process's environment; expect it to
+ * exit with `status` and return what it printed.
  */
 function runFixture(
   work: string,
@@ -40,14 +40,18 @@ function runFixture(
   fixture: string,
   extra: Record<string, string> = {},
   status = 0,
+  first: readonly string[] = [],
 ): string {
   fs.writeFileSync(join(work, "fixture.test.ts"), fixture);
   const conftest = join(import.meta.dirname, "conftest.ts");
   // Run outside the package root, so Bun's `bunfig.toml` doesn't load the preload a second time.
   const args =
     runtime === "bun"
-      ? ["test", "--preload", conftest, "./fixture.test.ts"]
-      : ["--import", join(import.meta.dirname, "node_runner.ts"), "--import", conftest, "--test", "fixture.test.ts"];
+      ? ["test", ...first.flatMap((path) => ["--preload", path]), "--preload", conftest, "./fixture.test.ts"]
+      : [
+          ...first.flatMap((path) => ["--import", path]),
+          ...["--import", join(import.meta.dirname, "node_runner.ts"), "--import", conftest, "--test", "fixture.test.ts"],
+        ];
   // Without `NODE_TEST_CONTEXT` removed, a nested `node --test` reports to this runner and runs
   // no tests.
   const env: Record<string, string | undefined> = { ...process.env, TMPDIR: tmp, ...extra };
@@ -77,6 +81,35 @@ test("a run keeps its tests' dirs in one yian-test dir and removes it at the end
     expect(homes[1]![0]).toBe(homes[0]![0]);
     expect(output).toContain("AFTERALL_HOME_EXISTS=true");
     expect(fs.readdirSync(tmp).filter((name) => name.startsWith("yian-test-"))).toEqual([]);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a run whose removal is slower than a hook's limit still passes, and leaves no dir", () => {
+  const work = fs.mkdtempSync(join(tmpdir(), "yian-conftest-"));
+  try {
+    const tmp = join(work, "tmp");
+    fs.mkdirSync(tmp);
+    const removed = join(work, "removed");
+    // Longer than Bun's own limit for a hook, 5 s, as a busy network disk can be.
+    const slow = `import fs from "node:fs";
+const { rmSync } = fs;
+fs.rmSync = (path, options) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6_000);
+  rmSync(path, options);
+  fs.appendFileSync(${JSON.stringify(removed)}, path + "\\n");
+};
+`;
+    fs.writeFileSync(join(work, "slow.mjs"), slow);
+    const fixture = `import { test } from "bun:test";
+test("one", () => {});
+`;
+    runFixture(work, tmp, fixture, {}, 0, [join(work, "slow.mjs")]);
+    const roots = fs.readFileSync(removed, "utf8").trim().split("\n");
+    expect(roots.length).toBeGreaterThan(0);
+    for (const root of roots) expect(relative(tmp, root)).toStartWith("yian-test-");
+    expect(fs.readdirSync(tmp)).toEqual([]);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

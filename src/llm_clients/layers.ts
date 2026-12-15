@@ -43,7 +43,8 @@ const REQUIRED_SELECTION_FIELDS: readonly string[] = ["provider", "model"];
  * sets no provider or no model, the connection the layers request in it gives them (their own, else
  * their provider's default, else the overall default), and its name is the result's `connection`, so
  * a default changed later doesn't move the agent. Layers that set both and no connection request
- * one at each start. With `view` `null`, for models that bind no connection, nothing is filled. The
+ * one at each start, unless the host's allow-list leaves out their provider's default now. With `view`
+ * `null`, for models that bind no connection, nothing is filled. The
  * result is then checked as a concrete selection. Every message names `path`, the agent's static
  * path, unless `label`, the authored site of a synthesized agent's `llm_config`, is given.
  *
@@ -59,8 +60,11 @@ export function resolveAgentConfig(
   const { view, path, label } = options;
   const config = mergeLlmConfig(structuredClone(authored) as AgentConfig, {});
   const lacks = (field: string) => !truthy(own(config, field));
+  const subject = label ?? `Agent ${reprText(path)}`;
   if (view !== null && (has(config, "connection") || lacks("provider") || lacks("model"))) {
-    fillFromConnection(config, view, label ?? `Agent ${reprText(path)}`);
+    fillFromConnection(config, view, subject);
+  } else if (view !== null) {
+    refuseUnlistedDefault(config, view, subject);
   }
   if (lacks("provider") || lacks("model")) {
     const provider = own(config, "provider") ?? null;
@@ -69,6 +73,18 @@ export function resolveAgentConfig(
   }
   requireConcreteSelection(config, { path, label });
   return config;
+}
+
+/**
+ * Refuse `config`, which sets a provider and a model and no connection, when the host's allow-list leaves out
+ * the provider's default in `view`, which its start would request. Reads only the view.
+ */
+function refuseUnlistedDefault(config: AgentConfig, view: ConnectionView, subject: string): void {
+  const provider = own(config, "provider");
+  const name = typeof provider === "string" ? view.providerDefault(provider) : null;
+  if (name !== null && view.unlisted(name, null) !== null) {
+    throw connectionUnavailable(view, name, { provider: provider as string, isDefault: true, subject });
+  }
 }
 
 /**

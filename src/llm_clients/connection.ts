@@ -635,7 +635,8 @@ export type ConnectionUnavailableReason = "not_allowed" | "no_such_connection" |
  *
  * `connection` is the name the flow asked for, `null` when it asked for a default; `provider` the provider it
  * asked for, else that of an `env:` name's variable, else `null`. The message is yian's. It is a refusal, not a
- * stop: the run never started, so there is nothing to resume.
+ * stop: the run never started, so there is nothing to resume. Throws `RangeError` if `connection` isn't `null`
+ * or a name a run can request (`checkRequestedName`), so a value pasted by mistake never shows.
  */
 export class ConnectionUnavailable extends YianRangeError {
   override name = "ConnectionUnavailable";
@@ -647,6 +648,7 @@ export class ConnectionUnavailable extends YianRangeError {
     fields: { connection: string | null; provider: string | null; reason: ConnectionUnavailableReason },
     message: string,
   ) {
+    if (fields.connection !== null) checkRequestedName(fields.connection);
     super(message);
     this.connection = fields.connection;
     this.provider = fields.provider;

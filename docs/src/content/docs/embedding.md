@@ -310,11 +310,14 @@ await runFlow(flow, { cases }, { log, env, connections, allowConnections: allow 
 
 When an agent asks for a connection the run can't have, `runFlow` refuses before it writes the log, with a
 `ConnectionUnavailable` from `@ngocbh/yian/llm_clients`. That is so for every agent whose connection a run's
-start knows: a static one, one whose `llm_config` reads only the run's inputs, and one in a child flow. It is a
-`RangeError` with:
+start knows: a static one, one whose `llm_config` reads only the run's inputs, and one in a child flow. One that
+sets its provider and model and no connection takes its provider's default as it starts, so the run's start
+refuses that default only when your list leaves it out. It is a `RangeError` with:
 
-- `connection`: the name the flow asked for, or `null` when it asked for a default;
-- `provider`: the provider it asked for, else the one an `env:` name's variable is for, else `null`;
+- `connection`: the name the flow asked for, or `null` when it asked for a default. The message then names
+  the connection the default names;
+- `provider`: the provider it asked for, else the one an `env:` name's variable is for, else `null`. For a
+  default it is `null` unless the agent set a provider or the default is an `env:` name;
 - `reason`: `not_allowed` (not in [`allowConnections`](#limit-the-connections)), `no_such_connection`,
   `variable_unset` (an `env:` connection whose variable isn't set) or `no_default` (the default names no
   connection there is).

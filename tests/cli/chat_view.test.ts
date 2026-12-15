@@ -3104,19 +3104,20 @@ describe("/provider", () => {
   );
 
   test(
-    "a SIGTERM ends the chat while /provider asks for a name or a model",
+    "a SIGTERM ends the chat while /provider shows a picker, or asks for a name or a model",
     async () => {
       await seedLogin(join(home, ".config", "yian", "auth.json"), { provider: "deepseek", key: "key-of-first", model: "deepseek-chat" });
       const listModels = async () => {
         throw new ModelListError("refused", { status: 500 });
       };
       for (const [choice, label] of [
+        [null, "Add a connection"],
         ["Add", "Name for the new connection"],
         ["env:", "Model:"],
       ]) {
         const { stdin, rows, connections, signals, chatting } = deepseekChat({ DEEPSEEK_API_KEY: "sk-env" }, { listModels });
         await connections();
-        stdin.write(`${choice}${ENTER}`);
+        if (choice !== null) stdin.write(`${choice}${ENTER}`);
         await until(() => rows().at(-1)!.includes(label!));
         signals.emit("SIGTERM");
         expect(await chatting).toBe(130);

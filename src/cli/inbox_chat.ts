@@ -634,6 +634,8 @@ export async function inboxChat(
   // What was typed at a prompt a deadline or Esc took down, plus what Esc withdrew, shown again at
   // the next prompt.
   let draft: Draft = [];
+  // Whether a host's command runs: a stop then closes its prompt.
+  let commanding = false;
   // The lines sent from the framed box, by seq, as the box held them: Esc puts one it withdraws
   // back as it was, its tokens and all.
   const sent = new Map<number, Draft>();
@@ -950,8 +952,8 @@ export async function inboxChat(
   const takeDown = () => {
     closing();
     line?.abort();
-    // Before the run, a stop ends an input or key prompt rather than waiting for its answer.
-    if (log === null) terminal.close();
+    // Before the run and in a command, a stop ends a prompt rather than waiting for its answer.
+    if (log === null || commanding) terminal.close();
   };
   stop.signal.addEventListener("abort", takeDown, { once: true });
 
@@ -1338,7 +1340,8 @@ export async function inboxChat(
     };
     /** Run the host's command `name`, then do what it says; null when nothing moved. */
     const runCommand = async (name: string): Promise<RunResult | null> => {
-      const outcome = await host.commands!.run(name, terminal, stop.signal);
+      commanding = true;
+      const outcome = await host.commands!.run(name, terminal, stop.signal).finally(() => (commanding = false));
       stop.signal.throwIfAborted();
       if (outcome === null) return null;
       if ("exit" in outcome) return leave();

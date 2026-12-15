@@ -16,7 +16,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
-| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file), `ConnectionFault` (a [connection a run can't use](/reference/#host-faults): its `code`, `connection`, the name the run asks for, and `memory`, the input of a memory with no login to embed with, which no rebind helps), `waitForRefreshes` (what to await [before you end the process](#end-the-process)); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
+| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `makeLoginFolder` (a private folder for a login [until it is checked](#pass-your-own-connections)), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file), `ConnectionFault` (a [connection a run can't use](/reference/#host-faults): its `code`, `connection`, the name the run asks for, and `memory`, the input of a memory with no login to embed with, which no rebind helps), `waitForRefreshes` (what to await [before you end the process](#end-the-process)); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
 | `@ngocbh/yian/code-worker` | Import it only for its side effect, as a bundle entry (see [Bundling](#bundling)) |
 
 On Bun each import loads the TypeScript source; on Node it loads the built JavaScript. The event
@@ -244,25 +244,29 @@ await runFlow(flow, { cases }, { log, env, connections });
   that same store.
 - `chatModelTakesImages(config, { env, connections })` takes it as a run does.
 
-To check a login before you save it, add it to a store in a private temporary folder and pass that
+To check a login before you save it, add it to a store in a private folder of its own and pass that
 store to the check. Then copy it to your own:
 
 ```ts check=fragment
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { ApiKeyCredentials, ConnectionStore } from "@ngocbh/yian/llm_clients";
+import { ApiKeyCredentials, ConnectionStore, makeLoginFolder } from "@ngocbh/yian/llm_clients";
 
-const folder = mkdtempSync(join(tmpdir(), "login-"));
+const folder = makeLoginFolder(connections);
 const unsaved = new ConnectionStore(join(folder, "auth.json"));
 try {
   await unsaved.add("work", { provider: "openai", credentials: new ApiKeyCredentials(key), model });
   const result = await runFlow(check, {}, { env, connections: unsaved });
   if (result.status === "succeeded") await connections.addFrom(unsaved, "work", { makeDefault: true });
 } finally {
-  rmSync(folder, { recursive: true });
+  rmSync(folder, { recursive: true, force: true });
 }
 ```
+
+`makeLoginFolder(store)` makes the folder beside the file of `store`, as `yian connection add` does, and
+names your process in it. If the process is killed before it removes the folder, the next change to
+`store` on that machine removes it, as soon as the process is gone; any sign-in an hour later, or
+`yian connection remove --all`, does too. It throws `AuthError` if the folder of `store` isn't private.
 
 `addFrom(other, name, { as, makeDefault })` saves the connection as `add` does, under `as` or the
 same name, and returns the same. Both replace a connection of that name, unless it is another

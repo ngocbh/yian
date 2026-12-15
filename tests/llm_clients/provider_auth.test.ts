@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
@@ -90,6 +90,7 @@ test("auth/index.ts exports the auth package names", async () => {
     "OpenAIAuth",
     "isAuthFailure",
     "isStorageError",
+    "makeLoginFolder",
     "waitForRefreshes",
   ]);
 });
@@ -1455,6 +1456,92 @@ describe("ConnectionStore", () => {
     expect(fs.readdirSync(folder).sort()).toEqual([...logins, "auth.json.lock"].sort());
   });
 
+  test("makeLoginFolder names the process that made it, before anything else is in it", () => {
+    const made = makeLoginFolder(new ConnectionStore(file));
+    expect(fs.readdirSync(made)).toEqual(["owner.json"]);
+    expect(fs.statSync(join(made, "owner.json")).mode & 0o777).toBe(0o600);
+    const owner = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
+    const linux = process.platform === "linux";
+    expect(owner).toEqual({
+      host: hostname(),
+      ns: linux ? fs.readlinkSync("/proc/self/ns/pid") : null,
+      pid: process.pid,
+      start: linux ? expect.stringMatching(/^[0-9]+$/) : null,
+    });
+  });
+
+  /** A process that has ended: its PID, which nothing has for now. */
+  function endedPid(): number {
+    const ended = spawnSync(process.execPath, ["-e", ""], { env: { HOME: tmp, TMPDIR: tmp }, timeout: 20_000 });
+    expect(ended.status).toBe(0);
+    return ended.pid!;
+  }
+
+  /**
+   * Lay out beside the store, all made now, sign-ins' folders whose `owner.json` names this process or
+   * another one, and return which go: the ones whose process has ended, or, where a process's start can be
+   * read, has the PID now but started at another time.
+   */
+  function owned() {
+    const folder = join(tmp, "auth");
+    const ours = `${temporaryPrefix("auth.json")}login-`;
+    const made = makeLoginFolder(new ConnectionStore(file));
+    const self = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
+    fs.rmSync(made, { recursive: true });
+    const ended = endedPid();
+    const marked: Record<string, unknown> = {
+      self,
+      ended: { ...self, pid: ended },
+      // A process that has the PID now, if its start doesn't match: the parent, or this one.
+      parentStarted: { ...self, pid: process.ppid, start: null },
+      parentReused: { ...self, pid: process.ppid, start: "1" },
+      selfReused: { ...self, start: "1" },
+      // Another machine's, or another PID namespace's: its PID says nothing here.
+      elsewhere: { ...self, pid: ended, host: `${self.host}-other` },
+      namespace: { ...self, pid: ended, ns: "pid:[1]" },
+      // A PID that would signal a group, or none.
+      zero: { ...self, pid: 0 },
+      negative: { ...self, pid: -1 },
+      text: { ...self, pid: String(ended) },
+      fraction: { ...self, pid: ended + 0.5 },
+    };
+    const names = Object.fromEntries(Object.keys(marked).map((key, index) => [key, `${ours}${"abcdefghijklmnop"[index]}AAAAA`]));
+    for (const [key, owner] of Object.entries(marked)) {
+      fs.mkdirSync(join(folder, names[key]!), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(join(folder, names[key]!, "owner.json"), JSON.stringify(owner), { mode: 0o600 });
+      fs.writeFileSync(join(folder, names[key]!, "auth.json"), "sk-left");
+    }
+    const odd: Record<string, (path: string) => void> = {
+      // Being made: no owner yet.
+      unmarked: () => {},
+      malformed: (path) => fs.writeFileSync(path, "{"),
+      // An ended process's, through a link, which isn't followed.
+      link: (path) => {
+        fs.writeFileSync(join(tmp, "ended.json"), JSON.stringify({ ...self, pid: ended }));
+        fs.symlinkSync(join(tmp, "ended.json"), path);
+      },
+      // Never opened to wait for a writer.
+      pipe: (path) => execFileSync("mkfifo", ["-m", "600", path], { env: { PATH: "/usr/bin:/bin" } }),
+    };
+    for (const [index, [key, make]] of Object.entries(odd).entries()) {
+      names[key] = `${ours}${"qrst"[index]}AAAAA`;
+      fs.mkdirSync(join(folder, names[key]!), { mode: 0o700 });
+      make(join(folder, names[key]!, "owner.json"));
+    }
+    const starts = process.platform === "linux";
+    const gone = ["ended", ...(starts ? ["parentReused", "selfReused"] : [])].map((key) => names[key]!);
+    return { folder, names: Object.values(names), gone };
+  }
+
+  test.each([
+    ["an edit", (store: ConnectionStore) => store.add("work", openaiKey())],
+    ["a sign-in", (store: ConnectionStore) => makeLoginFolder(store)],
+  ])("%s removes the folders of sign-ins whose process has ended, however new, and no other", async (_, act) => {
+    const { folder, names, gone } = owned();
+    await act(new ConnectionStore(file));
+    expect(names.filter((name) => !fs.existsSync(join(folder, name)))).toEqual(gone);
+  });
+
   test.each(USERS)("a user's own folder %s stays, old or new, whatever removes sign-ins' folders", async (name) => {
     const store = new ConnectionStore(file);
     for (const minutes of [0, 5, 61]) {
@@ -1464,7 +1551,7 @@ describe("ConnectionStore", () => {
         fs.writeFileSync(join(folder, "auth.json"), "mine");
         fs.utimesSync(folder, minutesAgo(minutes), minutesAgo(minutes));
         if (saved) await store.add("work", openaiKey());
-        fs.rmdirSync(makeLoginFolder(store));
+        fs.rmSync(makeLoginFolder(store), { recursive: true });
         await store.delete();
         expect(fs.readFileSync(join(folder, "auth.json"), "utf8")).toBe("mine");
       }
@@ -1525,6 +1612,36 @@ describe("ConnectionStore", () => {
       await store.setDefault("work");
       expect(fs.readdirSync(join(tmp, "auth")).filter((name) => name.startsWith(".auth-"))).toEqual([]);
       expect(fs.readFileSync(file)).toEqual(before);
+    },
+    30_000,
+  );
+
+  test(
+    "a sign-in killed with the login in its folder leaves the folder only until the next edit",
+    async () => {
+      const store = new ConnectionStore(file);
+      await store.add("work", openaiKey("sk-old"));
+      const source = join(tmp, "killed.ts");
+      fs.writeFileSync(
+        source,
+        `import { ApiKeyCredentials } from ${JSON.stringify(COMMON_URL)};\n` +
+          `import { ConnectionStore, makeLoginFolder } from ${JSON.stringify(STORE_URL)};\n` +
+          `const folder = makeLoginFolder(new ConnectionStore(process.argv[2]));\n` +
+          `const fields = { provider: "openai", credentials: new ApiKeyCredentials("sk-new"), model: "gpt" };\n` +
+          `await new ConnectionStore(folder + "/auth.json").add("work", fields);\n` +
+          `process.kill(process.pid, "SIGKILL");\n`,
+      );
+      const result = spawnSync(process.execPath, [source, file], {
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { HOME: tmp, TMPDIR: tmp },
+      });
+      expect(result.signal, result.stderr).toBe("SIGKILL");
+      const left = () => fs.readdirSync(join(tmp, "auth")).filter((name) => name.includes("-login-"));
+      expect(left()).toHaveLength(1);
+      expect(fs.readFileSync(join(tmp, "auth", left()[0]!, "auth.json"), "utf8")).toContain("sk-new");
+      await store.setDefault("work");
+      expect(left()).toEqual([]);
     },
     30_000,
   );

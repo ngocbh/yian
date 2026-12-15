@@ -38,6 +38,7 @@ export {
   ConnectionStore,
   HttpResponse,
   isStorageError,
+  makeLoginFolder,
   OAuthCredentials,
   OpenAIAuth,
   waitForRefreshes,

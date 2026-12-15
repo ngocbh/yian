@@ -1566,6 +1566,86 @@ describe("an Azure run calls the resource of its connection", () => {
     ]);
   });
 
+  const EAST = "https://east.openai.azure.com/";
+  /** Save `east`, an Azure connection with `apiVersion` unless it is null. */
+  const saveEast = (rig: Rig, apiVersion: string | null) =>
+    rig.store.add("east", {
+      provider: "azure",
+      credentials: new ApiKeyCredentials("sk-east"),
+      model: "dep-east",
+      endpoint: EAST,
+      ...(apiVersion === null ? {} : { apiVersion }),
+    });
+  /** The URL of a call to `deployment` at `endpoint` with the API version `version`. */
+  const sentTo = (endpoint: string, deployment: string, version: string) =>
+    `${endpoint}openai/deployments/${deployment}/chat/completions?api-version=${version}`;
+
+  test("a saved API version goes with its connection's calls, over OPENAI_API_VERSION, which the others read", async () => {
+    const rig = new Rig(vars);
+    await saveEast(rig, "2025-03-01-preview");
+    await rig.save("west", "sk-west", { provider: "azure", endpoint: "https://west.openai.azure.com/", model: "dep-west" });
+    const models = recording(rig.env, answers("ok"));
+    const flow = await agents("{connection: env:AZURE_OPENAI_API_KEY, model: dep}", "{connection: east}", "{connection: west}");
+    const result = await runFlow(flow, {}, { log: rig.log, env: rig.env, models });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map((sent) => sent.url)).toEqual([
+      urlAt(RESOURCE, "dep"),
+      sentTo(EAST, "dep-east", "2025-03-01-preview"),
+      urlAt("https://west.openai.azure.com/", "dep-west"),
+    ]);
+    // The log's schema is unchanged: a run records no API version.
+    expect(rig.text()).not.toContain("2025-03-01-preview");
+  });
+
+  test("a saved one needs no OPENAI_API_VERSION, and one saved without fails as the variable is unset", async () => {
+    const rig = new Rig({ ...vars, OPENAI_API_VERSION: "" });
+    await saveEast(rig, "2025-03-01-preview");
+    const models = recording(rig.env, answers("ok"));
+    const result = await runFlow(await agents("{connection: east}"), {}, { log: rig.log, env: rig.env, models });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    await saveEast(rig, null);
+    const ended = await runFlow(await agents("{connection: east}"), {}, { env: rig.env, models }).then(
+      (failed) => failed.failure?.message,
+      (error: Error) => error.message,
+    );
+    expect(ended).toContain("provider azure needs OPENAI_API_VERSION");
+    expect(models.requests.map((sent) => sent.url)).toEqual([sentTo(EAST, "dep-east", "2025-03-01-preview")]);
+  });
+
+  test("a new API version saved during a run keeps its connection, and the run's next call sends it", async () => {
+    const rig = new Rig(vars);
+    const { connection } = await saveEast(rig, "2024-10-21");
+    const models = recording(rig.env, answers("ok"));
+    let saved: Promise<unknown> | undefined;
+    const createModel: typeof models.createModel = async (...args) => {
+      const model = await models.createModel(...args);
+      await (saved ??= saveEast(rig, "2025-03-01-preview"));
+      return model;
+    };
+    const flow = await agents("{connection: east}", "{connection: east}");
+    const result = await runFlow(flow, {}, { log: rig.log, env: rig.env, models: { ...models, createModel } });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(rig.store.get("east")?.id).toBe(connection.id);
+    expect(models.requests.map((sent) => sent.url)).toEqual([
+      sentTo(EAST, "dep-east", "2024-10-21"),
+      sentTo(EAST, "dep-east", "2025-03-01-preview"),
+    ]);
+    expect(rig.bound().map(([, , id]) => id)).toEqual([connection.id, connection.id]);
+  });
+
+  test("the environment's connection reads OPENAI_API_VERSION at each call, and keeps its id across versions", async () => {
+    const ids: string[] = [];
+    for (const version of ["2024-02-01", "2025-03-01-preview"]) {
+      const rig = new Rig({ ...vars, OPENAI_API_VERSION: version });
+      const models = recording(rig.env, answers("ok"));
+      const result = await runFlow(await agents("{connection: env:AZURE_OPENAI_API_KEY, model: dep}"), {}, { log: rig.log, env: rig.env, models });
+      expect(result.status, result.failure?.message).toBe("succeeded");
+      expect(models.requests.map((sent) => sent.url)).toEqual([sentTo(RESOURCE, "dep", version)]);
+      ids.push(rig.bound()[0]![2]);
+    }
+    expect(ids[0]).toBe(ids[1]!);
+  });
+
   test("without an endpoint the key is no connection, and no request is sent", async () => {
     const rig = new Rig({ ...vars, AZURE_OPENAI_ENDPOINT: "" });
     const models = recording(rig.env, answers("ok"));

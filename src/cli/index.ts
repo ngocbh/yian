@@ -377,6 +377,11 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
         { name: "organization", type: "string", help: "OpenAI API key only: organization id sent with each request." },
         { name: "project", type: "string", help: "OpenAI API key only: project id sent with each request." },
         {
+          name: "api-version",
+          type: "string",
+          help: "Azure only: the API version its calls send; defaults to OPENAI_API_VERSION, else prompts.",
+        },
+        {
           name: "header",
           type: "string",
           multiple: true,
@@ -424,6 +429,11 @@ export const COMMANDS: Readonly<Record<string, Command>> = {
       hidesExtra: true,
       options: [
         { name: "model", type: "string", help: "Model to check. Default: the connection's." },
+        {
+          name: "api-version",
+          type: "string",
+          help: "Azure only: the API version to check with, which is saved nowhere. Default: the connection's.",
+        },
         AUTH_FILE_OPTION,
         JSON_OPTION,
       ],

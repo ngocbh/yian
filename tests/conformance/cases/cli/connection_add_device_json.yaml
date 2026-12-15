@@ -58,7 +58,7 @@ expect:
       model: gpt-a
       connection: {name: me, id: c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, provider: openai, method: subscription,
                    endpoint: "https://chatgpt.com/backend-api/codex", model: gpt-a, organization: null,
-                   project: null, header_names: []}
+                   project: null, api_version: null, header_names: []}
       replaced: true
       kept_id: true
       key_changed: false

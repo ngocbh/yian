@@ -567,6 +567,7 @@ describe("SavedConnection", () => {
       endpoint: "https://api.openai.com/v1",
       organization: "org-1",
       project: "proj-1",
+      apiVersion: null,
       headerNames: ["X-A", "X-B"],
       model: "m",
     });
@@ -651,6 +652,47 @@ describe("SavedConnection", () => {
       expect(error.message).toBe(message);
     });
   }
+
+  /** An Azure connection, `fields` over its fields. */
+  const azure = (fields: Record<string, unknown> = {}) =>
+    make({ provider: "azure", endpoint: "https://res.openai.azure.com/", model: "dep", ...fields });
+
+  test("an Azure connection holds the API version it is saved with, or none", () => {
+    for (const version of ["2025-03-01-preview", "2024-10-21", "preview", "latest", "v1", "a_b.c", "v".repeat(64)]) {
+      expect(azure({ apiVersion: version }).apiVersion).toBe(version);
+    }
+    expect([azure().apiVersion, azure({ apiVersion: null }).apiVersion]).toEqual([null, null]);
+  });
+
+  const FORM = "Invalid connection: the API version must be 1 to 64 letters, digits, dots, hyphens and underscores";
+  const KEY_SHAPED = "Invalid connection: the API version can't look like an API key";
+  const versions: [string, unknown, string][] = [
+    ["empty", "", FORM],
+    ["with a space", "2025 03", FORM],
+    ["with a query's characters", "2025-03-01&key=x", FORM],
+    ["with a question mark", "2025?x", FORM],
+    ["with a fragment", "2025#x", FORM],
+    ["with a slash", "v1/../x", FORM],
+    ["with an escape", "2025%26x", FORM],
+    ["with a line break", "2025\nx", FORM],
+    ["of 65 characters", "v".repeat(65), FORM],
+    ["that isn't text", 2025, FORM],
+    ["shaped like a key", "sk-proj-abc", KEY_SHAPED],
+    ["of 32 hex digits", "0123456789abcdef0123456789abcdef", KEY_SHAPED],
+  ];
+  for (const [label, apiVersion, message] of versions) {
+    test(`refuses an API version ${label}, without echoing it`, () => {
+      const error = thrown(() => azure({ apiVersion }));
+      expect([error.constructor, error.message]).toEqual([AuthError, message]);
+    });
+  }
+
+  test("refuses an API version on another provider's connection", () => {
+    for (const fields of [{}, { provider: "anthropic", endpoint: "https://api.anthropic.com" }]) {
+      const error = thrown(() => make({ ...fields, apiVersion: "2025-03-01-preview" }));
+      expect([error.constructor, error.message]).toEqual([AuthError, "an API version is only for an azure login"]);
+    }
+  });
 
   test("an endpoint with userinfo, a query or a fragment is refused for every method, without echoing it", () => {
     const endpoints = [
@@ -777,6 +819,52 @@ describe("ConnectionStore", () => {
     expect(text).toContain('"credentials": null');
   });
 
+  /** An Azure API key's connection, `apiVersion` its API version unless it is null. */
+  const azureKey = (apiVersion: string | null = "2025-03-01-preview", key = "azure-key-1"): ConnectionFields => ({
+    provider: "azure",
+    credentials: new ApiKeyCredentials(key, { "X-Team": "team-value" }),
+    model: "dep",
+    endpoint: "https://res.openai.azure.com/",
+    ...(apiVersion === null ? {} : { apiVersion }),
+  });
+
+  test("an Azure connection's API version is written only when set, and read back", async () => {
+    const store = new ConnectionStore(file);
+    await store.add("az", azureKey());
+    await store.add("old", azureKey(null, "azure-key-2"));
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    expect([value.version, value.connections.az.api_version]).toEqual([2, "2025-03-01-preview"]);
+    expect(Object.hasOwn(value.connections.old, "api_version")).toBe(false);
+    const read = new ConnectionStore(file).read().connections;
+    expect(read.map(({ name, apiVersion }) => [name, apiVersion])).toEqual([
+      ["az", "2025-03-01-preview"],
+      ["old", null],
+    ]);
+  });
+
+  test("another API version, or one saved where there was none, keeps the id", async () => {
+    const store = new ConnectionStore(file);
+    const { connection } = await store.add("az", azureKey(null));
+    for (const version of ["2025-03-01-preview", "2024-10-21"]) {
+      const replaced = await store.add("az", azureKey(version));
+      expect([replaced.connection.id, replaced.keptId, replaced.keyChanged]).toEqual([connection.id, true, false]);
+      expect(store.get("az")?.apiVersion).toBe(version);
+    }
+    expect((await store.add("az", azureKey(null))).connection).toEqual(connection);
+  });
+
+  test("an API version that is or holds a key or a header value yian has is refused, as list would show it", async () => {
+    const env = (name: string) => (name === "XAI_API_KEY" ? "envkey-secret" : undefined);
+    const store = new ConnectionStore(file, { env });
+    await store.add("work", { provider: "vllm", credentials: new ApiKeyCredentials("savedkey-secret"), model: "m", endpoint: "https://gpu.example/v1" });
+    const refused = "An API version can't be or hold an API key or a header value yian has, as list shows it";
+    for (const apiVersion of ["2025-savedkey-secret", "envkey-secret", "azure-key-1", "team-value"]) {
+      const error = await rejected(store.add("az", azureKey(apiVersion)));
+      expect([error.constructor, error.message]).toEqual([AuthError, refused]);
+    }
+    expect(store.get("az")).toBeNull();
+  });
+
   const WORK = {
     credentials: { api_key: "do-not-echo" },
     endpoint: "https://api.openai.com/v1",
@@ -801,6 +889,18 @@ describe("ConnectionStore", () => {
     endpoint,
     credentials,
   });
+  /** A store holding an Azure connection `work` whose stored `api_version` is `version`. */
+  const azureEntry = (version: unknown) =>
+    v2(
+      { provider_defaults: { azure: "work" } },
+      { provider: "azure", endpoint: "https://res.openai.azure.com/", api_version: version },
+    );
+
+  test("a stored API version reads", () => {
+    writeRaw(azureEntry("2025-03-01-preview"));
+    expect(new ConnectionStore(file).get("work")?.apiVersion).toBe("2025-03-01-preview");
+  });
+
   /** A store whose key `do-not-echo` is saved with `headers`. */
   const withHeaders = (headers: unknown) => v2({}, { credentials: { api_key: "do-not-echo", headers } });
   const malformed: [string, string | Uint8Array][] = [
@@ -849,6 +949,10 @@ describe("ConnectionStore", () => {
     ["version 3", v2({ version: 3 })],
     ["version 2.0", v2().replace('"version":2', '"version":2.0')],
     ["a default embedding that isn't text", v2({ default_embedding: 1 })],
+    ["an API version on an openai entry", v2({}, { api_version: "2025-03-01-preview" })],
+    ["a null API version", azureEntry(null)],
+    ["an API version with a query's characters", azureEntry("2025&do-not-echo")],
+    ["an API version shaped like a key", azureEntry("sk-do-not-echo")],
   ];
   for (const [label, contents] of malformed) {
     test(`a malformed store is refused without echoing it: ${label}`, () => {
@@ -2734,6 +2838,15 @@ describe("ConnectionStore addFrom", () => {
     expect(id).toMatch(/^c_[0-9a-f]{32}$/);
     return entry;
   }
+
+  test("copies an Azure connection's API version", async () => {
+    const credentials = new ApiKeyCredentials("azure-key-1");
+    const endpoint = "https://res.openai.azure.com/";
+    await unsaved.add("az", { provider: "azure", credentials, model: "dep", endpoint, apiVersion: "2025-03-01-preview" });
+    await real.addFrom(unsaved, "az");
+    expect(held(real, "az")).toEqual(held(unsaved, "az"));
+    expect(real.get("az")?.apiVersion).toBe("2025-03-01-preview");
+  });
 
   test("copies a connection and its secret whole, under its name or another, and leaves the source as it was", async () => {
     const source = await unsaved.add("work", full());

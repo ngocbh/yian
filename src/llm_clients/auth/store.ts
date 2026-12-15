@@ -25,7 +25,14 @@ import { isRecord } from "../../typesys/index.ts";
 import { parseJson } from "../../typesys/json.ts";
 import { azureResourceEndpoint, stripTrailingSlashes, SUPPORTED_LLM_PROVIDERS, urlHoldsKey } from "../config.ts";
 import { envKeys } from "../api_key_env.ts";
-import { checkConnectionName, checkSavedName, holdsKey, KEY_IN_ENDPOINT, keyNameError } from "../connection_settings.ts";
+import {
+  checkConnectionName,
+  checkSavedName,
+  holdsKey,
+  KEY_IN_API_VERSION,
+  KEY_IN_ENDPOINT,
+  keyNameError,
+} from "../connection_settings.ts";
 import { defaultEndpoint, OPENAI_API_ENDPOINT } from "../endpoints.ts";
 import {
   ApiKeyCredentials,
@@ -921,7 +928,7 @@ class PrivateFile {
 // Optional keys are written only when set.
 const STORE_KEYS = ["version", "connections", "default", "provider_defaults"];
 const CONNECTION_KEYS = ["id", "provider", "method", "endpoint", "model", "credentials"];
-const OPTIONAL_CONNECTION_KEYS = ["organization", "project"];
+const OPTIONAL_CONNECTION_KEYS = ["organization", "project", "api_version"];
 
 /** A saved connection and its secret: `null` for one without a credential. */
 type Entry = [SavedConnection, Credentials | null];
@@ -997,6 +1004,7 @@ function parseStore(text: string, path: string): SavedConnections {
       model: entry["model"],
       organization: entry["organization"],
       project: entry["project"],
+      apiVersion: entry["api_version"],
       headerNames: credentials instanceof ApiKeyCredentials ? credentials.headers.map(([header]) => header) : [],
     });
     if (ids.has(connection.id)) throw new YianTypeError("id");
@@ -1022,12 +1030,13 @@ function parseStore(text: string, path: string): SavedConnections {
 /** Return the stored form of `saved`. */
 function dumpStore(saved: SavedConnections): Record<string, unknown> {
   const connections = Array.from(saved.entries, ([name, [connection, credentials]]) => {
-    const { id, provider, method, endpoint, model, organization, project } = connection;
+    const { id, provider, method, endpoint, model, organization, project, apiVersion } = connection;
     const stored = dumpCredentials(credentials);
     if (stored?.["residency"] === null) delete stored["residency"];
     const entry: Record<string, unknown> = { id, provider, method, endpoint, model, credentials: stored };
     if (organization !== null) entry["organization"] = organization;
     if (project !== null) entry["project"] = project;
+    if (apiVersion !== null) entry["api_version"] = apiVersion;
     return [name, entry];
   });
   const value: Record<string, unknown> = {
@@ -1057,7 +1066,8 @@ function sameConnection(
 
 /**
  * Whether `a` and `b` send the same way: the same provider, method, endpoint (`calledEndpoint`),
- * organization, project and header names. Their names, ids and models may differ.
+ * organization, project and header names. Their names, ids, models and API versions may differ: a
+ * version changes a request's shape, not where its key goes.
  */
 function sameIdentity(a: SavedConnection, b: SavedConnection): boolean {
   const fields = ["provider", "method", "organization", "project"] as const;
@@ -1194,6 +1204,8 @@ export interface ConnectionFields {
   /** The OpenAI ids an `openai` API key sends. */
   organization?: string | null;
   project?: string | null;
+  /** The API version an `azure` connection's calls send; none reads `OPENAI_API_VERSION` at each call. */
+  apiVersion?: string | null;
 }
 
 /** What `ConnectionStore.add` saved. */
@@ -1298,9 +1310,13 @@ export class ConnectionStore {
   }
 
   #showsKey(saved: SavedConnections, name: string): boolean {
-    if (saved.entries.has(name)) return false;
+    return !saved.entries.has(name) && holdsKey(name, this.#secrets(saved));
+  }
+
+  /** The API keys and header values in `saved`, and the keys in the environment's key variables. */
+  #secrets(saved: SavedConnections): string[] {
     const values = keysIn(saved).flatMap(({ headers }) => headers.map(([, value]) => value));
-    return holdsKey(name, [...this.#keys(saved), ...values]);
+    return [...this.#keys(saved), ...values];
   }
 
   /**
@@ -1398,23 +1414,24 @@ export class ConnectionStore {
    * as its secret would be lost.
    *
    * A replacement keeps the id when it has the same provider, method, endpoint, organization,
-   * project and header names and, for a subscription, the same account. It then also keeps the
-   * endpoint as it was written, which a run may have recorded. Anything else mints a new id. The
+   * project and header names and, for a subscription, the same account, whatever its model or API
+   * version. It then also keeps the endpoint as it was written, which a run may have recorded. Anything
+   * else mints a new id. The
    * connection becomes its provider's default when the provider has none, and the store's when
    * there is none; `makeDefault` makes it both. With `replace: false`, a name that has a connection is
    * refused, as found under the file's lock.
    *
    * @throws AuthError The name, a field or the credential is invalid, the provider can't use the
    *   connection, the name is or holds a key (`showsKey`) or is another provider's, or is taken and
-   *   `replace` is false, the endpoint holds a key (`endpointShowsKey`), another connection's name or
-   *   endpoint shows this key, or storage fails.
+   *   `replace` is false, the endpoint holds a key (`endpointShowsKey`), the API version a key or a header
+   *   value yian has, another connection's name or endpoint shows this key, or storage fails.
    */
   async add(
     name: string,
     fields: ConnectionFields,
     options: { makeDefault?: boolean; replace?: boolean } = {},
   ): Promise<AddedConnection> {
-    const { provider, credentials, model, organization = null, project = null } = fields;
+    const { provider, credentials, model, organization = null, project = null, apiVersion = null } = fields;
     checkCredentialClass(credentials);
     const method = credentials === null ? "none" : credentials.method;
     const settings = {
@@ -1425,6 +1442,7 @@ export class ConnectionStore {
       model,
       organization,
       project,
+      apiVersion,
       headerNames: credentials instanceof ApiKeyCredentials ? credentials.headers.map(([header]) => header) : [],
     };
     let connection = new SavedConnection({ ...settings, id: `c_${randomBytes(16).toString("hex")}` });
@@ -1448,6 +1466,9 @@ export class ConnectionStore {
       }
       saved.entries.set(name, [connection, credentials]);
       if (urlHoldsKey(connection.endpoint, this.#keys(saved))) throw new AuthError(KEY_IN_ENDPOINT);
+      if (connection.apiVersion !== null && holdsKey(connection.apiVersion, this.#secrets(saved))) {
+        throw new AuthError(KEY_IN_API_VERSION);
+      }
       const added = credentials instanceof ApiKeyCredentials ? [credentials.apiKey] : [];
       if (namesShowKeys(saved) || Array.from(saved.entries.values()).some(([each]) => urlHoldsKey(each.endpoint, added))) {
         throw new AuthError(
@@ -1505,8 +1526,9 @@ export class ConnectionStore {
       );
     };
     const lock = { path: `${other.path}.${id}.lock`, signal };
-    const [{ provider, model, endpoint, organization, project }, credentials] = await source.locked(copied, lock);
-    return this.add(as, { provider, credentials, model, endpoint, organization, project }, { makeDefault, replace });
+    const [{ provider, model, endpoint, organization, project, apiVersion }, credentials] = await source.locked(copied, lock);
+    const fields = { provider, credentials, model, endpoint, organization, project, apiVersion };
+    return this.add(as, fields, { makeDefault, replace });
   }
 
   /**

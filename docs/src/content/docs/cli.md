@@ -799,6 +799,7 @@ a [key or a header value yian has](/models/#connections), is refused, as run log
 | `--model` | name | The default model (for azure, the deployment name). Prompts when left out |
 | `--endpoint` | URL | Where its calls go. Default: the provider's base-URL variable, such as `ANTHROPIC_BASE_URL`, else its own endpoint |
 | `--organization`, `--project` | id | OpenAI API key only: the ids sent with each request |
+| `--api-version` | version | Azure only: the API version its calls send, such as `2025-03-01-preview`. Default: `OPENAI_API_VERSION`, else a prompt |
 | `--header` | `NAME=VARIABLE` or `NAME` | An extra request header saved with the key, its value read from `VARIABLE` or a hidden prompt. Repeat it for more |
 | `--default` | | Make it the default connection, and its provider's |
 | `--auth-file` | path | Use this file instead of `$YIAN_AUTH_FILE` or the default (see [Files and folders](/reference/#files-and-folders)). Its folder must be yours, mode `0700` |
@@ -820,6 +821,9 @@ a [key or a header value yian has](/models/#connections), is refused, as run log
 - Adding a name again replaces its connection, if the provider is the same. It keeps its id, so
   unfinished runs on it can go on, unless its endpoint, organization, project, header names or
   subscription account changed. If you put in another account's key, remove the connection first.
+- An Azure connection saves its API version, also one from `OPENAI_API_VERSION`: 1 to 64 letters,
+  digits, dots, hyphens and underscores. Another one keeps the id, and unfinished runs send it from
+  their next call. A yian older than this can't read a file that holds one.
 
 ### Check a connection
 
@@ -831,7 +835,8 @@ Connection work: its endpoint lists 84 models, gpt-5.5 among them
 `check` asks the connection's endpoint, with its saved key or sign-in, for its models. If they don't
 include the connection's model, or can't be listed, the model must answer one short prompt. A listed
 model isn't asked, so a host that lists its models to anyone, such as OpenRouter, doesn't show that a
-key works. `--model` checks another model. A failed check exits 1.
+key works. `--model` checks another model, and for Azure, `--api-version` another API version, which
+isn't saved; the line names the version asked with. A failed check exits 1.
 
 It saves nothing, except the new token when an OpenAI sign-in is due for a refresh. If you press
 Ctrl-C during the refresh, `check` ends once the new token is saved, which can take up to a
@@ -853,7 +858,8 @@ default alone.
 
 `yian connection list` shows the saved connections, then the environment's: one for each provider key
 that is set, and the local `ollama` and `vllm` servers. Each is named `env:` and its variable. No
-secret is printed. `--json` adds each connection's id. An `env:` connection's id is derived from its
+secret is printed. An Azure connection shows its API version, or the one `OPENAI_API_VERSION` gives it
+when it has none. `--json` adds each connection's id. An `env:` connection's id is derived from its
 key, so use a long random key, not a password you chose.
 
 `yian connection rename FROM TO` changes only the name: the defaults follow, and unfinished runs on

@@ -18,14 +18,14 @@ expect:
     connections:
       - {name: me, id: c_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, provider: openai, method: subscription,
          endpoint: "https://chatgpt.com/backend-api/codex", model: gpt-b, organization: null,
-         project: null, header_names: []}
+         project: null, api_version: null, header_names: []}
       - {name: claude, id: c_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, provider: anthropic, method: api_key,
          endpoint: "https://api.anthropic.com", model: claude-a, organization: null, project: null,
-         header_names: []}
+         api_version: null, header_names: []}
       - {name: "env:OLLAMA_BASE_URL", id: env_a645b51c8267cbaa6b75c16b78a4a4c4, provider: ollama, method: none,
-         endpoint: "http://localhost:11434", model: null, organization: null, project: null, header_names: []}
+         endpoint: "http://localhost:11434", model: null, organization: null, project: null, api_version: null, header_names: []}
       - {name: "env:VLLM_BASE_URL", id: env_2aae43efa67fb7b75e264e608e6ee1cf, provider: vllm, method: none,
-         endpoint: "http://localhost:8000/v1", model: null, organization: null, project: null, header_names: []}
+         endpoint: "http://localhost:8000/v1", model: null, organization: null, project: null, api_version: null, header_names: []}
     default: me
     provider_defaults: {openai: me, anthropic: claude}
     default_embedding: null

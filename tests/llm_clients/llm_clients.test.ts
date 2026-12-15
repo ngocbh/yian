@@ -263,6 +263,33 @@ test("azure reads no deployment from the environment", async () => {
   }
 });
 
+test("an Azure API version, saved or from OPENAI_API_VERSION, is only ever the URL's api-version value", async () => {
+  vars.set("AZURE_OPENAI_API_KEY", "x-env-key");
+  vars.set("AZURE_OPENAI_ENDPOINT", "https://env.openai.azure.com");
+  // The variable isn't checked as a saved version is.
+  const hostile = "v&api-key=x#frag/../y?z";
+  vars.set("OPENAI_API_VERSION", hostile);
+  const credentials = new ApiKeyCredentials("x-azure-key");
+  const endpoint = "https://res.openai.azure.com/";
+  await new ConnectionStore(join(home, "auth.json"), { env }).add("az", {
+    provider: "azure",
+    credentials,
+    model: "dep",
+    endpoint,
+    apiVersion: "2025-03-01-preview",
+  });
+  const chat = "/openai/deployments/dep/chat/completions";
+  const cases: [Record<string, unknown>, string, string, string][] = [
+    [{ connection: "az" }, "https://res.openai.azure.com", chat, "2025-03-01-preview"],
+    [{ connection: "az", api: "responses" }, "https://res.openai.azure.com", "/openai/responses", "2025-03-01-preview"],
+    [{ connection: "env:AZURE_OPENAI_API_KEY", model: "dep" }, "https://env.openai.azure.com", chat, hostile],
+  ];
+  for (const [config, origin, path, version] of cases) {
+    const url = new URL((await build(config)).route.url());
+    expect([url.origin, url.pathname, url.hash, [...url.searchParams]]).toEqual([origin, path, "", [["api-version", version]]]);
+  }
+});
+
 test("azure goes to AZURE_OPENAI_ENDPOINT, and without it says to set it", async () => {
   vars.set("AZURE_OPENAI_API_KEY", "x");
   vars.set("OPENAI_API_VERSION", "2024-02-01");

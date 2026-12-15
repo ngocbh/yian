@@ -63,9 +63,11 @@ import {
   checkConnectionName,
   holdsKey,
   isRequestedName,
+  KEY_IN_API_VERSION,
   KEY_IN_ENDPOINT,
   keyNameError,
   renameText,
+  validateApiVersion,
   validateHeaderName,
   validateHeaders,
   validateOrganization,
@@ -298,6 +300,18 @@ export function checkTypedModel(model: string, store: ConnectionStore, secrets: 
   if (mayBeKey(model) || holdsKey(model, secrets) || store.showsKey(model)) {
     throw new AuthError("A model name can't look like an API key, or be or hold a key or a header value yian has");
   }
+}
+
+/**
+ * Check `version`, an Azure API version from `field`, which is saved, shown and sent in a URL's query: its form
+ * (`validateApiVersion`), and that it isn't or doesn't hold one of `secrets`, or a key or a header value of
+ * `store` or its environment (`showsKey`). No message shows it.
+ *
+ * @throws {AuthError} It is refused, or `store` can't be read.
+ */
+function checkApiVersion(version: string, field: string, store: ConnectionStore, secrets: readonly string[] = []): void {
+  asAuthError("", () => validateApiVersion(version, field));
+  if (holdsKey(version, secrets) || store.showsKey(version)) throw new AuthError(KEY_IN_API_VERSION);
 }
 
 /**
@@ -541,14 +555,41 @@ function listedEndpoint(provider: string, key: string | null, env: CliIo["env"])
   return keyless ? asAuthError("", () => keylessEndpoint(provider, env)[1]) : signInEndpoint(provider, true, env);
 }
 
-/** The settings a line of a listing shows of a connection; never a secret, only a header's name. */
-function shownSettings({ model, endpoint, organization, project, headerNames }: NamedConnection): string[] {
+/**
+ * The settings a line of a listing shows of a connection; never a secret, only a header's name. With `env` and
+ * `store`, an Azure connection without an API version shows the one its calls read there (`readVersion`).
+ */
+function shownSettings(
+  connection: NamedConnection,
+  env: CliIo["env"] = () => undefined,
+  store?: ConnectionStore,
+): string[] {
+  const { model, endpoint, organization, project, headerNames } = connection;
   const shown = model === null ? [] : [`model ${model}`];
   shown.push(`endpoint ${endpoint}`);
   if (organization !== null) shown.push(`organization ${organization}`);
   if (project !== null) shown.push(`project ${project}`);
+  const version = readVersion(connection, env, store);
+  if (version !== null) shown.push(version);
   if (headerNames.length > 0) shown.push(`headers ${headerNames.join(", ")}`);
   return shown;
+}
+
+/**
+ * What a call on `connection` sends as Azure's API version, in words: the one it is saved with, else
+ * `OPENAI_API_VERSION`'s in `env`, whose value is shown only as a saved one could be (`checkApiVersion`
+ * against `store`); `null` for none.
+ */
+function readVersion(
+  { provider, apiVersion }: Pick<NamedConnection, "provider" | "apiVersion">,
+  env: CliIo["env"],
+  store?: ConnectionStore,
+): string | null {
+  if (apiVersion !== null) return `API version ${apiVersion}`;
+  const value = env("OPENAI_API_VERSION");
+  if (provider !== "azure" || !value || store === undefined) return null;
+  const shown = refusalOf(() => checkApiVersion(value, "OPENAI_API_VERSION", store)) === undefined;
+  return shown ? `API version ${value} from OPENAI_API_VERSION` : "API version from OPENAI_API_VERSION";
 }
 
 /** The variables set in `env` that override the store's default connection or its model. */
@@ -584,6 +625,8 @@ interface LoginOptions {
   endpoint?: string;
   organization?: string;
   project?: string;
+  /** Azure's API version. */
+  apiVersion?: string;
   header: readonly string[];
 }
 
@@ -605,15 +648,14 @@ function loginMethods(provider: string): readonly string[] {
  * Check what a sign-in to `provider` is given (`addOptions`), before anything is asked or sent, and return
  * its headers (`headerSources`).
  *
- * Azure also needs `OPENAI_API_VERSION`. `organization` and `project` apply to an OpenAI API key,
- * and `header` to every provider sent a key.
+ * `organization` and `project` apply to an OpenAI API key, `apiVersion` to Azure, whose default,
+ * `OPENAI_API_VERSION`, is checked too, and `header` to every provider sent a key.
  *
  * @returns Each header name with its value from the environment, or `null` to prompt.
- * @throws {AuthError} An option does not apply, a connection setting is invalid, or Azure lacks its
- *   API version.
+ * @throws {AuthError} An option does not apply, or a connection setting is invalid.
  */
 function checkLogin(provider: string, options: LoginOptions, ctx: SetupContext): Map<string, string | null> {
-  const { method, login, apiKeyEnv, endpoint, organization, project, header } = options;
+  const { method, login, apiKeyEnv, endpoint, organization, project, apiVersion, header } = options;
   if (apiKeyEnv !== undefined && !apiKeyEnv.trim()) throw new AuthError("--api-key-env needs an environment variable name");
   if (login !== undefined && login !== "browser" && login !== "device") {
     throw new AuthError("Choose --login browser or --login device");
@@ -635,14 +677,22 @@ function checkLogin(provider: string, options: LoginOptions, ctx: SetupContext):
   if (header.length > 0 && (method === "subscription" || method === "none")) {
     throw new AuthError("--header applies to API-key authentication");
   }
+  if (apiVersion !== undefined && provider !== "azure") throw new AuthError("--api-version applies only to azure");
   if (provider === "azure") {
-    // The Azure client reads the API version only from the environment.
-    if (!ctx.io.env("OPENAI_API_VERSION")) {
-      throw new AuthError("Azure needs OPENAI_API_VERSION set to its API version (runs read it too)");
-    }
     if (endpoint !== undefined) checkEndpoint(endpoint);
+    const [field, version] = defaultVersion(options, ctx.io.env);
+    if (version !== undefined) asAuthError("", () => validateApiVersion(version, field));
   }
   return headerSources(header, provider, ctx);
+}
+
+/**
+ * The API version an Azure sign-in saves unless one is typed, and where it is from: `--api-version`, else
+ * `OPENAI_API_VERSION`.
+ */
+function defaultVersion({ apiVersion }: LoginOptions, env: CliIo["env"]): [field: string, version: string | undefined] {
+  if (apiVersion !== undefined) return ["--api-version", apiVersion];
+  return ["OPENAI_API_VERSION", env("OPENAI_API_VERSION") || undefined];
 }
 
 /**
@@ -877,11 +927,12 @@ export async function modelAnswers(
 }
 
 /**
- * Read a provider's key, endpoint and model, and list its models there.
+ * Read a provider's key, endpoint and model, and list its models there; for Azure, read its API version
+ * too, after the key (`defaultVersion`, else a prompt).
  *
  * vLLM's key is optional unless the method, `apiKeyEnv` or headers ask for one, since headers are
- * sent only beside a key. The listing sends the headers, which are saved with the key. A typed model
- * is checked against the keys of `store` (`checkTypedModel`) and this login's.
+ * sent only beside a key. The listing sends the headers, which are saved with the key. A typed model,
+ * and Azure's API version, are checked against the keys of `store` and this login's.
  *
  * @throws {AuthError} A value is missing or invalid.
  */
@@ -909,9 +960,16 @@ async function providerLogin(
   endpoint = signInEndpoint(provider, key !== null, ctx.io.env, endpoint);
   if (key !== null) checkKeyApart(key, endpoint, options);
   const values = await headers(sources, provider, ctx);
-  const typedModel = (typed: string) => checkTypedModel(typed, store, [key ?? "", ...Object.values(values)]);
+  const secrets = [key ?? "", ...Object.values(values)];
+  const typedModel = (typed: string) => checkTypedModel(typed, store, secrets);
   let models: readonly string[] | null = null;
+  let apiVersion: string | null = null;
   if (provider === "azure") {
+    const [field, given] = defaultVersion(options, ctx.io.env);
+    if (given !== undefined) checkApiVersion(given, field, store, secrets);
+    const typedVersion = (typed: string) => checkApiVersion(typed, "The API version", store, secrets);
+    const prompt = "Azure OpenAI API version (for example 2025-03-01-preview):";
+    apiVersion = given ?? (await ask(prompt, "--api-version", ctx, typedVersion));
     model ||= await ask("Deployment name:", "--model", ctx, typedModel);
   } else {
     // Before the listing request.
@@ -941,7 +999,7 @@ async function providerLogin(
     }
   }
   const credentials = key === null ? null : new ApiKeyCredentials(key, values);
-  return { fields: { provider, credentials, model, endpoint }, models };
+  return { fields: { provider, credentials, model, endpoint, apiVersion }, models };
 }
 
 /**
@@ -1286,6 +1344,7 @@ function loginOptions(o: ParsedArgs["options"]): LoginOptions {
     endpoint: o["endpoint"] as string | undefined,
     organization: o["organization"] as string | undefined,
     project: o["project"] as string | undefined,
+    apiVersion: o["api-version"] as string | undefined,
     header: (o["header"] as string[] | undefined) ?? [],
   };
 }
@@ -1440,8 +1499,9 @@ function withAzureVariable(provider: string, login: LoginOptions, env: CliIo["en
 
 /** What `--json` says of a connection: every field but its secret. */
 function connectionDocument(connection: NamedConnection): Record<string, unknown> {
-  const { name, id, provider, method, endpoint, model, organization, project, headerNames } = connection;
-  return { name, id, provider, method, endpoint, model, organization, project, header_names: [...headerNames] };
+  const { name, id, provider, method, endpoint, model, organization, project, apiVersion, headerNames } = connection;
+  const fields = { name, id, provider, method, endpoint, model, organization, project, api_version: apiVersion };
+  return { ...fields, header_names: [...headerNames] };
 }
 
 /** What `--json` says of the store's defaults. */
@@ -1528,7 +1588,7 @@ export async function connectionList(command: ParsedArgs, io: CliIo, deps: AuthD
     }
     const line = (connection: NamedConnection, marks: string[]) => {
       const { name, provider, method } = connection;
-      const details = [provider, method, ...shownSettings(connection)].join(", ");
+      const details = [provider, method, ...shownSettings(connection, io.env, store)].join(", ");
       return `  ${name}: ${details}${marks.length > 0 ? ` (${marks.join(", ")})` : ""}\n`;
     };
     let said = noneSaved(connectionCommands(o));
@@ -1634,8 +1694,9 @@ export async function connectionRename(command: ParsedArgs, io: CliIo, deps: Aut
 /**
  * Check that the saved connection NAME offers its saved model, or `--model`'s: its endpoint lists the
  * model (`listConnectionModels`), or the model answers one short prompt, as a login `connectionAdd`
- * saves must. Nothing is sent elsewhere, and only a subscription's refreshed token is saved. `--json`
- * prints the listing too.
+ * saves must. An Azure prompt goes with `--api-version`'s API version, which is saved nowhere
+ * (`withVersion`), else the connection's, and the line names it. Nothing is sent elsewhere, and only a
+ * subscription's refreshed token is saved. `--json` prints the listing too.
  *
  * @returns As `guarded` does, with `connection.failed` errors.
  */
@@ -1651,6 +1712,11 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
     const { id, provider } = connection;
     const model = (o["model"] as string | undefined) ?? connection.model;
     if (model === "") throw new AuthError("--model needs a model name");
+    const apiVersion = o["api-version"] as string | undefined;
+    if (apiVersion !== undefined) {
+      if (provider !== "azure") throw new AuthError("--api-version applies only to azure");
+      checkApiVersion(apiVersion, "--api-version", store);
+    }
     const signIn = connectionCommands(o).add(`${name} --provider ${provider} --method subscription`);
     let models: readonly string[] | null = null;
     let listingError: string | null = null;
@@ -1666,7 +1732,15 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
     const listed = models?.includes(model) === true;
     // What it says on stdout goes to stderr beside a document.
     const checkIo = json ? { ...io, stdout: io.stderr } : io;
-    const problem = listed ? null : await modelAnswers(store, { ...connection, model }, checkIo, deps, signal, signIn);
+    const answers = (from: ConnectionStore, asked: SavedConnection) =>
+      modelAnswers(from, { ...asked, model }, checkIo, deps, signal, signIn);
+    let problem: string | null = null;
+    if (!listed) {
+      problem =
+        apiVersion === undefined
+          ? await answers(store, connection)
+          : await withVersion(store, connection, apiVersion, { signal, ...ctx }, answers);
+    }
     if (store.get(name)?.id !== id) {
       throw new AuthError(`The connection '${name}' was renamed, replaced or removed while it was checked; try again`);
     }
@@ -1681,7 +1755,31 @@ export async function connectionCheck(command: ParsedArgs, io: CliIo, deps: Auth
       const listing = { models: models === null ? null : [...models], listing_error: listingError };
       return printJson({ connection: connectionDocument(connection), model, ...listing, answered: !listed }, io.stdout);
     }
-    await io.stdout.write(forTerminal(`${said}${listed ? "" : `; ${model} answered a prompt`}\n`, io.stdout));
+    const version = listed ? null : readVersion({ provider, apiVersion: apiVersion ?? connection.apiVersion }, io.env, store);
+    said += listed ? "" : `; ${model} answered a prompt${version === null ? "" : ` (${version})`}`;
+    await io.stdout.write(forTerminal(`${said}\n`, io.stdout));
+  });
+}
+
+/**
+ * Run `work` on a copy of `saved`, a connection of `store`, that sends `apiVersion`, saved in an unsaved store
+ * (`withUnsaved`) only, so the version is tried but saved nowhere.
+ *
+ * @throws {AuthError} The connection is gone or changed (`ConnectionFault`), or as `withUnsaved` does.
+ */
+async function withVersion<T>(
+  store: ConnectionStore,
+  saved: SavedConnection,
+  apiVersion: string,
+  ctx: SetupContext,
+  work: (unsaved: ConnectionStore, connection: SavedConnection) => Promise<T>,
+): Promise<T> {
+  const { id, name } = saved;
+  return withUnsaved(store, ctx, async (unsaved) => {
+    const { connection, credentials } = await store.credentials(id, { name, signal: ctx.signal });
+    const { provider, model, endpoint } = connection;
+    await unsaved.add(name, { provider, credentials, model, endpoint, apiVersion });
+    return work(unsaved, unsaved.require(name));
   });
 }
 

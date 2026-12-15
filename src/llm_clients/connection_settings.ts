@@ -136,6 +136,26 @@ export function validateOrganization(value: unknown, field: string): string {
   return value;
 }
 
+// An Azure OpenAI API version: a date with an optional suffix, `preview` or `latest`. It goes into a URL's query.
+const API_VERSION = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * Return `value` if it can be an Azure connection's API version: 1 to 64 letters, digits, dots, hyphens and
+ * underscores, and not shaped like an API key (`looksLikeKey`), as `list` shows it. Throws `RangeError` naming
+ * `field`, never echoing the value.
+ */
+export function validateApiVersion(value: unknown, field: string): string {
+  if (typeof value !== "string" || !API_VERSION.test(value)) {
+    throw new YianRangeError(`${field} must be 1 to 64 letters, digits, dots, hyphens and underscores`);
+  }
+  if (looksLikeKey(value)) throw new YianRangeError(`${field} can't look like an API key`);
+  return value;
+}
+
+/** The refusal of an API version that is or holds a secret yian has (`holdsKey`). */
+export const KEY_IN_API_VERSION =
+  "An API version can't be or hold an API key or a header value yian has, as list shows it";
+
 /**
  * Return the request headers that carry OpenAI organization and project ids.
  *

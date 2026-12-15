@@ -413,6 +413,11 @@ export class AgentNode extends Node {
   /** Set by Compose: the node and own-flow layers ride the reserved `__llm_config` wiring. */
   wiresLlmConfig: boolean;
   /**
+   * Set by Compose: whether its own `llm_config:`, or its flow's when it inherits, sets `provider`
+   * (`writesProvider`), so a call-time agent's provider isn't the run start's.
+   */
+  setsProvider: boolean;
+  /**
    * Set by Compose: the static type of each value in `ownLlmConfig` by field path (`null` when
    * not proven), which decides whether it always overrides a lower layer's field.
    */
@@ -570,6 +575,7 @@ export class AgentNode extends Node {
     this.backgroundTools = backgroundTools;
     this.llmConfigLabel = null;
     this.wiresLlmConfig = false;
+    this.setsProvider = false;
     this.llmValueTypes = [];
     this.callTime = null;
   }
@@ -1280,7 +1286,12 @@ export class AgentNode extends Node {
       throw refuse("recorded config differs from the recomputed one");
     }
     try {
-      return { config: bindStart(this.startAsks(inputs, prior), connections(), boundConnections, { path, label: this.llmConfigLabel, callTime }), layered };
+      return { config: bindStart(this.startAsks(inputs, prior), connections(), boundConnections, {
+        path,
+        label: this.llmConfigLabel,
+        callTime,
+        setsProvider: this.setsProvider,
+      }), layered };
     } catch (error) {
       throw credentialFault(error);
     }

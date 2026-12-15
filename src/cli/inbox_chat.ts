@@ -28,6 +28,7 @@ import { LoadError } from "../compose/helpers/errors.ts";
 import { Diagnostic, shellQuote } from "../diagnostics.ts";
 import { NodeSucceeded, type RunEvent, type StreamChunk } from "../events.ts";
 import { ConnectionFault, ConnectionStore, isStorageError } from "../llm_clients/auth/index.ts";
+import type { StorageError } from "../llm_clients/auth/store.ts";
 import { defaultEmbedding } from "../llm_clients/connection.ts";
 import { defaultEmbed, type ModelAccess } from "../llm_clients/factory.ts";
 import type { Author } from "../memory/base.ts";
@@ -45,7 +46,7 @@ import {
   type NoteEvent,
   RebindRefused,
   RunBusyError,
-  type RunResult,
+  RunResult,
   runFlow,
   send,
   type WaitInfo,
@@ -245,6 +246,14 @@ export interface InboxChatHost {
   /** The host's own commands, typed as a line at the prompt (`ChatCommands`). */
   commands?: ChatCommands | null;
   /**
+   * With it, a chat at a terminal stays open when a lost connection or saved logins that can't be read stop its
+   * run (`StuckChat`), or the run refuses the rebind meant to end that, or a command's (`ChatCommandOutcome`); it
+   * returns what the user can do about `fault`, printed after it. Absent, the chat ends then.
+   */
+  stuck?: ((fault: StuckChat["fault"]) => string) | null;
+  /** What the first prompt's box holds, read once `start` has run. */
+  draft?: Draft;
+  /**
    * What a stopped chat prints, given its log: where the run is and how to go on; the
    * `yian run --resume` that continues it when absent.
    */
@@ -259,12 +268,32 @@ export interface InboxChatHost {
  * What a host's command does to the chat: send `action`, a message of `action` parts recording
  * what the person did, to the inbox as `by`, calling `sent` once the inbox took it; or end the
  * chat, as `/exit` does; or nothing (`null`). An action starts no turn: the run's next take reads
- * it with the next line.
+ * it with the next line. `rebind` is `advance`'s: while the run is stuck (`StuckChat`), the run moves on with it
+ * first, and the action is sent only if that did, a refusal noted with why; else it goes with the run's next move,
+ * which reads the action, and is kept until a move takes it. A refusal then stops the chat there, as a lost
+ * connection does, the fault naming the refused name; Enter tries it again. `cancel` ends the run too, for the
+ * host to go on from it in another.
  */
 export type ChatCommandOutcome =
-  | { action: unknown; by?: Author | null; sent?: () => void }
-  | { exit: true }
+  | {
+      action: unknown;
+      by?: Author | null;
+      sent?: () => void;
+      rebind?: Readonly<Record<string, string>>;
+    }
+  | { exit: true; cancel?: true }
   | null;
+
+/** A chat whose run can't go on, as a host's command finds it. */
+export interface StuckChat {
+  /**
+   * What stopped the run: a lost connection, or saved logins that can't be read; or what stopped the chat: a
+   * command's rebind that the run refused, as a fault of the name it gave.
+   */
+  readonly fault: ConnectionFault | StorageError;
+  /** The lines entered since, which weren't sent, and what the box holds. They go back in the box once the run goes on. */
+  readonly unsent: readonly Draft[];
+}
 
 /**
  * Commands a host adds to the chat's prompt, each a whole line such as `/model`. One entered in
@@ -275,9 +304,9 @@ export interface ChatCommands {
   readonly list: readonly PromptCommand[];
   /**
    * Run the command `name` at the prompt, through the chat's terminal; `stop` aborts once the
-   * chat stops (a second Ctrl-C, a signal).
+   * chat stops (a second Ctrl-C, a signal). `stuck` is null while the run can go on.
    */
-  run(name: string, terminal: Terminal, stop: AbortSignal): Promise<ChatCommandOutcome>;
+  run(name: string, terminal: Terminal, stop: AbortSignal, stuck: StuckChat | null): Promise<ChatCommandOutcome>;
 }
 
 /**
@@ -567,6 +596,11 @@ function inboxClosed(log: string, inbox: string): boolean {
  * happened: it is sent again, as its `by`, under a new key; `host.stopped` gives the text a
  * stopped chat prints.
  *
+ * With `host.stuck`, a chat at a terminal stays open when a connection its run needs is lost, or the saved logins
+ * can't be read, as the run starts too. Until the run goes on, news moves nothing and a line entered is kept back
+ * (`(not sent: ...)`), to be in the prompt again after; a blank line tries again, and so does a command that rebinds
+ * the connection. `/exit` leaves the run as a stop does, and exits 1; a run that wrote nothing is cancelled.
+ *
  * The flow loads, inputs, provider keys, log path and run index are handled as `yian run`'s
  * (`--engine-trace` included), except that the inbox input is never asked for or supplied and
  * `host.inputs` are supplied beside the given ones. Skills are `host.skills`, or else read as
@@ -634,6 +668,14 @@ export async function inboxChat(
   // What was typed at a prompt a deadline or Esc took down, plus what Esc withdrew, shown again at
   // the next prompt.
   let draft: Draft = [];
+  // What stopped the run, when the chat stays open (`host.stuck`): until it goes on, only the user moves it.
+  let fault: StuckChat["fault"] | null = null;
+  // The lines entered meanwhile: not sent, they go back in the box once the run goes on.
+  const unsent: Draft[] = [];
+  // A host command's rebind, for the run's next move (`ChatCommandOutcome`), until a move takes it.
+  let carried: Readonly<Record<string, string>> | null = null;
+  // Whether a host's command runs: a stop then closes its prompt.
+  let commanding = false;
   // The lines sent from the framed box, by seq, as the box held them: Esc puts one it withdraws
   // back as it was, its tokens and all.
   const sent = new Map<number, Draft>();
@@ -733,11 +775,12 @@ export async function inboxChat(
     })().catch((error: unknown) => void stop.abort(error));
     return releasing;
   };
-  /** Print what is held as not sent: no line comes to send it before. */
+  /** Print what is held, and each line a stuck run kept back, as not sent: no line comes to send it before. */
   const printHeld = async (): Promise<void> => {
     const left = [...waiting.values()];
     waiting.clear();
     for (const each of left) await note(`(not sent: ${sanitize(each.text)})\n`);
+    for (const each of unsent.splice(0)) await note(`(not sent: ${sanitize(draftLabel(each))})\n`);
   };
   const cancelRun = async (path: string): Promise<boolean> => {
     try {
@@ -767,7 +810,8 @@ export async function inboxChat(
     return lineSending === null ? take() : lineSending.then(take);
   };
   const interrupt = (): void => {
-    if (log === null) {
+    // Before the run starts, or between tries of its start, there is nothing to stop or cancel.
+    if (log === null || (!turning && lastSeq(log) === undefined)) {
       stop.abort(new HostStop("SIGINT"));
       return;
     }
@@ -950,10 +994,12 @@ export async function inboxChat(
   const takeDown = () => {
     closing();
     line?.abort();
-    // Before the run, a stop ends an input or key prompt rather than waiting for its answer.
-    if (log === null) terminal.close();
+    // Before the run and in a command, a stop ends a prompt rather than waiting for its answer.
+    if (log === null || commanding) terminal.close();
   };
   stop.signal.addEventListener("abort", takeDown, { once: true });
+  const stopped = (error: unknown, path: string): string =>
+    host.stopped?.(path) ?? stoppedText(error, path, inbox, options, rebind);
 
   try {
     // One store for the whole chat: its key checks, its memories and the run.
@@ -981,6 +1027,7 @@ export async function inboxChat(
       // What the host set up for the run.
       Object.assign(supplied, host.inputs);
     }
+    draft = host.draft ?? [];
     // Read once: every `advance` must pass the skills the run recorded at its start.
     const skills = host.skills !== undefined ? host.skills : await readGrantedSkills(flow, env.read, io);
     const hostTools = typeof host.tools === "function" ? host.tools(terminal) : (host.tools ?? {});
@@ -1160,10 +1207,7 @@ export async function inboxChat(
     const recallQueued = (): void => {
       liveSends = liveSends
         .then(async () => {
-          const drafts = await takeBackQueued();
-          if (drafts.length === 0) return;
-          editor!.set(joinDrafts([...drafts, editor!.draft()], "\n"));
-          view?.refresh();
+          giveBack(await takeBackQueued());
         })
         .catch(liveFailed);
     };
@@ -1237,11 +1281,40 @@ export async function inboxChat(
         turning = false;
       }
     };
-    /** Run `step` as a move of the turn; a memory a crash resume found changed is noted. */
+    /**
+     * Run `step` as a move of the turn; a memory a crash resume found changed is noted. A fault that stops the
+     * run and leaves the chat open (`host.stuck`) is noted, and what isn't done is as a run that waits for nothing.
+     */
     const moveStep = async (step: () => Promise<RunResult>): Promise<RunResult> => {
-      const result = await step();
+      let result: RunResult;
+      try {
+        result = await step();
+      } catch (error) {
+        const lost = error instanceof ConnectionFault || isStorageError(error);
+        // A storage fault may come before the run has written anything: Enter then starts it again.
+        const kept = isStorageError(error) || lastSeq(path) !== undefined;
+        if (lost && host.stuck != null && atTerminal(io) && !closed && !exiting && kept) {
+          fault = error;
+          await note(`the chat can't go on: ${forTerminal(error.message, io.stderr)}\n${host.stuck(error)}`);
+        } else if (fault !== null && error instanceof RebindRefused) {
+          await note(`(${forTerminal(error.message, io.stderr)})\n${host.stuck!(fault)}`);
+        } else throw error;
+        return new RunResult({ input: {}, status: "waiting", runId: runId ?? "", log: path });
+      }
+      if (fault !== null) {
+        fault = null;
+        giveBack(unsent.splice(0));
+      }
       for (const drift of result.memoryDrift) await note(`${forTerminal(driftNote(drift), io.stderr)}\n`);
       return result;
+    };
+    /** Put `lines` back in the box, a line each before what it holds; a plain prompt takes them as one. */
+    const giveBack = (lines: readonly Draft[]): void => {
+      if (lines.length === 0) return;
+      const box = turning ? editor : null;
+      draft = joinDrafts([...lines, box?.draft() ?? draft], editor === null ? " " : "\n");
+      box?.set(draft);
+      view?.refresh();
     };
     /**
      * Run `first` as a move, then, while it leaves the run waiting with a line or news unread,
@@ -1259,9 +1332,9 @@ export async function inboxChat(
         // The lines sent from the input box during the turn, and the news, which may be stranded
         // the same way.
         const stranded = [...liveSeqs.splice(0), ...(held ? [] : news.splice(0)), ...notes.splice(0)];
-        if (settled.status !== "waiting" || stranded.length === 0) break;
+        if (settled.status !== "waiting" || fault !== null || stranded.length === 0) break;
         if (!stranded.some((seq) => seq > lastWaitingSeq(path))) break;
-        settled = await moveStep(() => move({ log: path, checkLlmConfigs, memory, ...shared }));
+        settled = await moveStep(() => moveRun());
       }
       return settled;
     };
@@ -1279,8 +1352,54 @@ export async function inboxChat(
       lineSending = landed;
       liveSends = liveSends.then(() => landed);
     };
-    const advanceRun = () => settle(() => move({ log: path, checkLlmConfigs, memory, ...shared }));
-    const moveOn = () => inTurn(advanceRun);
+    /** Start the run, or go on with the one resumed. */
+    const begin = (): Promise<RunResult> =>
+      resumed === null
+        ? runFlow(flow, { ...supplied, ...memory }, {
+            log: path,
+            runId,
+            llmConfig: Object.keys(cliCfg).length > 0 ? cliCfg : null,
+            numWorkers: options.numWorkers,
+            ...shared,
+          })
+        : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, rebind, ...shared });
+    /**
+     * Move the run on with `rebind`, else with a command's, which goes with the move that reads its action, and
+     * stays for the next move until one takes it: a move that fails is tried again with it, which a rebind already
+     * done allows. A rebind given now takes the place of the command's for its names.
+     *
+     * Once the inbox is closed, no Enter comes to try it again: a refusal is noted, and the run moves on without
+     * it, which starts no reply.
+     *
+     * @throws {ConnectionFault} The run refused the command's rebind: the connections changed since the command.
+     */
+    const moveRun = async (rebind: Readonly<Record<string, string>> | null = null): Promise<RunResult> => {
+      const riding = rebind === null ? carried : null;
+      let result: RunResult;
+      try {
+        result = await move({ log: path, checkLlmConfigs, memory, rebind: rebind ?? riding, ...shared });
+      } catch (error) {
+        if (riding === null || !(error instanceof RebindRefused) || error.connection === null) throw error;
+        if (closed) {
+          carried = null;
+          await note(`(${forTerminal(error.message, io.stderr)})\n`);
+          return move({ log: path, checkLlmConfigs, memory, ...shared });
+        }
+        // Stuck there, the chat's model stays the one picked, for `/model` to decide.
+        const code = error.code === "rebind.target" ? "provider.connection_missing" : "provider.connection_changed";
+        throw new ConnectionFault({ code, connection: error.connection, message: error.message });
+      }
+      // One carried meanwhile goes with the next move.
+      if (riding !== null && carried === riding) carried = null;
+      if (rebind !== null && carried !== null) {
+        const left = Object.entries(carried).filter(([name]) => !Object.hasOwn(rebind, name));
+        carried = left.length === 0 ? null : Object.fromEntries(left);
+      }
+      return result;
+    };
+    const advanceRun = (rebind: Readonly<Record<string, string>> | null = null) =>
+      settle(() => (lastSeq(path) === undefined ? begin() : moveRun(rebind)));
+    const moveOn = (rebind: Readonly<Record<string, string>> | null = null) => inTurn(() => advanceRun(rebind));
     /**
      * Close the inbox, as `/exit` does, and move the run on. A run that ended under the chat (a
      * cancel from outside) refuses the close as `ended`; the move then reads how it ended.
@@ -1338,10 +1457,34 @@ export async function inboxChat(
     };
     /** Run the host's command `name`, then do what it says; null when nothing moved. */
     const runCommand = async (name: string): Promise<RunResult | null> => {
-      const outcome = await host.commands!.run(name, terminal, stop.signal);
+      const stuck = fault === null ? null : { fault, unsent: [...unsent, draft] };
+      commanding = true;
+      const outcome = await host.commands!.run(name, terminal, stop.signal, stuck).finally(() => (commanding = false));
       stop.signal.throwIfAborted();
       if (outcome === null) return null;
-      if ("exit" in outcome) return leave();
+      if ("exit" in outcome) {
+        if (stuck === null) return leave();
+        left = true;
+        if (outcome.cancel !== true) return null;
+        await cancelRun(path);
+        // The host has them.
+        unsent.length = 0;
+        fault = null;
+        return null;
+      }
+      const { rebind } = outcome;
+      if (rebind === undefined) return act(outcome);
+      if (stuck === null) {
+        // Sent plainly too, so it starts no turn: the rebind waits for the move that reads it.
+        return act({ ...outcome, sent: () => ((carried = { ...carried, ...rebind }), outcome.sent?.()) });
+      }
+      // A refusal is noted as the run stays stuck.
+      const moved = await moveOn(rebind);
+      if (fault !== null || moved.status !== "waiting") return moved;
+      return (await act(outcome)) ?? moved;
+    };
+    /** Send the action of `outcome` to the inbox; null when nothing moved. */
+    const act = async (outcome: Extract<ChatCommandOutcome, { action: unknown }>): Promise<RunResult | null> => {
       // Sent plainly, with no turn of its own: the prompt comes back at once.
       try {
         const options = { env: env.read, by: outcome.by ?? null, key: actionKey() };
@@ -1360,25 +1503,15 @@ export async function inboxChat(
     // while the flow replies. Released once the inbox closes, so Ctrl-C raises SIGINT again while
     // the chat waits for a deadline.
     if (!closed) releaseRaw = terminal.holdRaw();
-    let result: RunResult = await inTurn(() =>
-      settle(() =>
-        resumed === null
-          ? runFlow(flow, { ...supplied, ...memory }, {
-              log: path,
-              runId,
-              llmConfig: Object.keys(cliCfg).length > 0 ? cliCfg : null,
-              numWorkers: options.numWorkers,
-              ...shared,
-            })
-          : move({ log: path, numWorkers: options.numWorkers ?? null, checkLlmConfigs, memory, rebind, ...shared }),
-      ),
-    );
+    let result: RunResult = await inTurn(() => settle(begin));
     let cancelled = false;
     // The deadline the run was last moved at. A node is due once any of its calls passes its
     // deadline, so that move times it out and `wakeAt` comes later; were it to stay, a timer for
     // it would only spin.
     let spent: string | null = null;
-    while (result.status === "waiting") {
+    // Set once the user leaves a chat whose run is stuck.
+    let left = false;
+    while (result.status === "waiting" && !left) {
       if (cancelling !== null) {
         cancelled = await cancelling;
         cancelling = null;
@@ -1392,7 +1525,8 @@ export async function inboxChat(
       const unread = news.splice(0);
       const noted = notes.splice(0);
       const unseen = (seqs: number[]) => seqs.some((seq) => seq > lastWaitingSeq(path));
-      if (!closed && ((!held && unseen(unread)) || unseen(noted))) {
+      // The run's next move reads them, once it can go on.
+      if (!closed && fault === null && ((!held && unseen(unread)) || unseen(noted))) {
         result = await moveOn();
         continue;
       }
@@ -1496,7 +1630,16 @@ export async function inboxChat(
         continue;
       }
       if ("eof" in read || EXIT_LINES.has(read.value.trim())) {
-        result = await leave();
+        if (fault !== null) left = true;
+        else result = await leave();
+        continue;
+      }
+      if (fault !== null && !hostCommands.has(read.value.trim())) {
+        if (read.value.trim() === "") result = await moveOn();
+        else {
+          unsent.push(editor === null ? [read.value] : typed);
+          await note("(not sent: the line comes back in the box once the chat goes on)\n");
+        }
         continue;
       }
       if (!hostCommands.has(read.value.trim())) {
@@ -1511,6 +1654,12 @@ export async function inboxChat(
     await printHeld();
     // A cancel that lost to the run's end is refused; its other failures are the chat's.
     if (cancelling !== null) await cancelling;
+    if (left) {
+      if (fault === null) return 0;
+      // A run that wrote nothing has nothing to go on from.
+      await note(lastSeq(path) === undefined ? "chat cancelled\n" : stopped(fault, path));
+      return 1;
+    }
     if (cancelled || result.status === "cancelled") {
       await note("chat cancelled\n");
       return 130;
@@ -1523,9 +1672,11 @@ export async function inboxChat(
     return 1;
   } catch (error) {
     releaseRaw();
-    const stopped = host.stopped ?? ((path: string) => stoppedText(error, path, inbox, options, rebind));
     if (error instanceof HostStop || (error instanceof TerminalStopped && error.reason === "eof")) {
-      await note(log === null ? "chat cancelled\n" : stopped(log));
+      // Before how it ended, as a chat left with `/exit` says.
+      await printHeld();
+      // A run that wrote nothing has nothing to go on from.
+      await note(log === null || lastSeq(log) === undefined ? "chat cancelled\n" : stopped(error, log));
       return error instanceof HostStop ? 130 : 1;
     }
     if (error instanceof ResumeKeyError) {
@@ -1537,8 +1688,9 @@ export async function inboxChat(
     if (!(error instanceof RunBusyError || isSetupError(error))) throw error;
     await io.stderr.write(`chat failed: ${forTerminal(error.message, io.stderr)}\n`);
     await writeEngineTrace(error, options.engineTrace, io);
-    // Neither ends the run, which goes on once the connection or the login file is back.
-    if (log !== null && (error instanceof ConnectionFault || isStorageError(error))) await note(stopped(log));
+    // Neither ends a run that has begun, which goes on once the connection or the login file is back.
+    const lost = error instanceof ConnectionFault || isStorageError(error);
+    if (log !== null && lost && lastSeq(log) !== undefined) await note(stopped(error, log));
     return 1;
   } finally {
     closing();

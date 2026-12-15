@@ -20,8 +20,9 @@ import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
+import { reprText } from "../diagnostics.ts";
 import { isUsableConnection } from "../llm_clients/auth/common.ts";
-import { AuthError, ConnectionStore, type SavedConnection } from "../llm_clients/auth/index.ts";
+import { AuthError, ConnectionFault, ConnectionStore, type SavedConnection } from "../llm_clients/auth/index.ts";
 import {
   absentConnection,
   connectionView,
@@ -84,7 +85,7 @@ import {
   seedMedia,
   sessionSeed,
 } from "./chat_sessions.ts";
-import { type ChatCommandOutcome, inboxChat, type InboxChatHost, type InboxNews } from "./inbox_chat.ts";
+import { type ChatCommandOutcome, inboxChat, type InboxChatHost, type InboxNews, type StuckChat } from "./inbox_chat.ts";
 import {
   checkMcpSetName,
   configWarning,
@@ -101,7 +102,7 @@ import { CHAT_FLOW_FILE, CHAT_FLOW_ID, CHAT_INBOX, CHAT_PERSON, CHAT_QUEUE, vali
 import { sanitize } from "./sanitize.ts";
 import { RunProgress, RunView } from "./run_view.ts";
 import { cliLayer, defaultRunsDir, freshLog } from "./startup.ts";
-import type { Key, PickChoice, PromptCommand, Terminal } from "./terminal.ts";
+import { type Draft, joinDrafts, type Key, type PickChoice, type PromptCommand, type Terminal, textDraft } from "./terminal.ts";
 import { type CliIo, UsageError } from "./utils.ts";
 
 /** How often the run list under the input box is drawn again, for its times. */
@@ -158,6 +159,12 @@ export interface ChatDeps {
   checkMcpSdk?: typeof checkMcpSdk;
 }
 
+/** A chat that goes on in a new run: what that starts from, and what its box holds. */
+interface Anew {
+  readonly seed: SessionSeed;
+  readonly draft: Draft;
+}
+
 /** The labels of the pickers of earlier chats and of models. */
 const RESUME_LABEL = "Resume which chat?";
 const MODEL_LABEL = "Model for the next replies";
@@ -169,6 +176,25 @@ const ADD_CONNECTION = "Add a connection";
 /** What marks the choice the replies use now. */
 const CURRENT = " (current)";
 const UNREAD_LOGINS = "(couldn't read the saved logins)\n";
+/** What marks, while the chat can't go on, a choice that finishes the turn that was cut. */
+const KEEPS_TURN = "finishes this turn";
+/** What a pick of a name the run can't rebind to the connection that has it now says, after why. */
+const REFUSED_PICK =
+  "(the model is unchanged; to use it, leave with /exit and go on from this chat with yian chat --resume)\n";
+
+/**
+ * Why the run refuses to rebind `name`, which stands for `standIn` there, to `now`, as `advance` says it: they
+ * differ in provider or login method. `null` when they don't.
+ */
+function rebindRefusal(name: string, standIn: NamedConnection, now: NamedConnection): string | null {
+  for (const [field, has] of [["provider", "of provider"], ["method", "whose method is"]] as const) {
+    if (standIn[field] !== now[field]) {
+      const why = `it bound a connection ${has} ${standIn[field]}, and that one's is ${now[field]}`;
+      return `the run can't rebind ${reprText(name)} there: ${why}`;
+    }
+  }
+  return null;
+}
 
 /** The chat's own commands, beside `/exit`. */
 const COMMANDS: readonly PromptCommand[] = [
@@ -515,6 +541,8 @@ export async function focusInputs(
 interface ModelPickerOptions {
   /** The model the chat starts with when none is chosen. */
   readonly defaults: ModelChoice;
+  /** The model of `--model`; without it, a chat that chose none uses its connection's own, or the default. */
+  readonly flagged: string | null;
   /** The models the saved connections offer, or only `only`'s, and the connections whose list couldn't be read. */
   readonly choices: (only?: string) => Promise<{ models: readonly LoginModel[]; failed: readonly string[] }>;
   /** Print a note in the chat. */
@@ -536,6 +564,12 @@ interface ModelPickerOptions {
   readonly store: ConnectionStore;
   /** The sign-in's injected parts, as `yian connection add` takes them. */
   readonly auth: ChatDeps["auth"];
+  /** Let `chosen` stand in from now on for the connection and model that the chat's own flags named. */
+  readonly replaceFlags: (chosen: ModelChoice) => void;
+  /**
+   * Have the chat go on in a new run on `chosen`, `unsent` in its box; false when the user wants to stay, or it can't.
+   */
+  readonly goOnAnew: (terminal: Terminal, chosen: ModelChoice, unsent: readonly Draft[]) => Promise<boolean>;
 }
 
 /**
@@ -544,21 +578,47 @@ interface ModelPickerOptions {
  */
 class ModelPicker {
   /** The model chosen for the replies; `null` keeps the defaults. */
-  current: ModelChoice | null;
+  current: ModelChoice | null = null;
+  /** The connection of the model the replies use, as it was when it was chosen; null when there was none. */
+  private connection: NamedConnection | null = null;
+  /** The chat's state when its run can't go on, for the command that runs. */
+  stuck: StuckChat | null = null;
+  /** The names a pick asked the run to rebind, each with the connection that stands for it there now. */
+  private readonly rebound = new Map<string, NamedConnection>();
 
   private readonly options: ModelPickerOptions;
 
   constructor(current: ModelChoice | null, options: ModelPickerOptions) {
-    this.current = current;
     this.options = options;
+    this.use(current);
+  }
+
+  /** Make `current` the model chosen. */
+  use(current: ModelChoice | null): void {
+    const { defaults, plainIo, store } = this.options;
+    this.current = current;
+    this.connection = connectionOf((current ?? defaults).connection, plainIo.env, store);
   }
 
   /**
    * Pick the model of the next replies among the saved connections' (`choices`), the current one first;
-   * picking it again changes nothing.
+   * picking it again changes nothing. While the chat is stuck, it offers the environment's too, and the lost
+   * one only if a connection has its name again.
    */
   async chooseModel(terminal: Terminal): Promise<ChatCommandOutcome> {
-    return this.pickModel(terminal, await this.savedModels(), true);
+    const saved = await this.savedModels();
+    return this.pickModel(terminal, this.stuck === null ? saved : [...saved, ...(await this.keyModels())], true);
+  }
+
+  /** The models the environment's connections offer, without those whose list can't be read. */
+  private async keyModels(): Promise<readonly LoginModel[]> {
+    const { plainIo, auth } = this.options;
+    const { connections } = await this.connections();
+    const listed = connections.filter((each) => each.model === null).map(async (each) => {
+      const models = (await envModels(each, plainIo.env, auth)) ?? [];
+      return models.map((model): LoginModel => ({ connection: each.name, provider: each.provider, model }));
+    });
+    return (await Promise.all(listed)).flat();
   }
 
   /** The models the saved connections offer, or only `only`'s, saying which logins or lists can't be read. */
@@ -576,7 +636,7 @@ class ModelPicker {
     }
   }
 
-  /** Pick one of `models`, the current one first when `keeps`. */
+  /** Pick one of `models`, the current one first when `keeps`, unless the chat is stuck. */
   private async pickModel(
     terminal: Terminal,
     models: readonly LoginModel[],
@@ -584,33 +644,99 @@ class ModelPicker {
   ): Promise<ChatCommandOutcome> {
     const shown = this.current ?? this.options.defaults;
     const providers = new Map(models.map((each) => [each.connection, each.provider]));
-    const others = models.filter((each) => choiceName(each) !== choiceName(shown));
-    const choices = [...(keeps ? [shown] : []), ...others].map((each): PickChoice => {
+    const stuck = this.stuck !== null;
+    const others = stuck ? models : models.filter((each) => choiceName(each) !== choiceName(shown));
+    const first = keeps && !stuck ? [shown] : [];
+    const choices = [...first, ...others].map((each): PickChoice => {
       const title = `${choiceName(each)}${each === shown ? CURRENT : ""}`;
-      const detail = providers.get(each.connection);
-      return detail === undefined || detail === each.connection ? { title } : { title, detail };
+      const provider = providers.get(each.connection);
+      const marks = [
+        ...(stuck && this.finishesTurn(each, models) ? [KEEPS_TURN] : []),
+        ...(provider === undefined || provider === each.connection ? [] : [provider]),
+      ];
+      return marks.length === 0 ? { title } : { title, detail: marks.join(" · ") };
     });
     if (choices.length === 0) {
       await this.options.note("(no models to choose from)\n");
       return null;
     }
     const index = await this.options.pick(terminal, MODEL_LABEL, choices);
-    const chosen = index === null ? undefined : others[keeps ? index - 1 : index];
-    return chosen === undefined ? null : this.choose(chosen);
+    const chosen = index === null ? undefined : others[index - first.length];
+    return chosen === undefined ? null : this.choose(terminal, chosen, models);
   }
 
-  /** Make `chosen` the model of the next replies once the run has the choice. */
-  choose({ connection, provider, model }: LoginModel): ChatCommandOutcome {
+  /**
+   * Make `chosen`, one of `models`, the model of the next replies once the run has the choice. While the chat is
+   * stuck, its connection stands in for the lost one, so that the run goes on, or a new run goes on on it.
+   */
+  private async choose(
+    terminal: Terminal,
+    { connection, provider, model }: LoginModel,
+    models: readonly LoginModel[],
+  ): Promise<ChatCommandOutcome> {
+    const { runs, view, note, replaceFlags, goOnAnew, plainIo, store } = this.options;
+    const { stuck } = this;
     const chosen = { connection, model };
+    const name = choiceName(chosen);
+    const take = () => {
+      runs.setLlmConfig({ connection, provider, model });
+      view?.model(name);
+    };
     // Taken once the run has the choice: a refused send changes nothing.
     const sent = () => {
-      this.current = chosen;
-      this.options.runs.setLlmConfig({ connection, provider, model });
-      const name = choiceName(chosen);
-      this.options.view?.model(name);
-      void this.options.note(`(model: ${sanitize(name)}, from the next reply)\n`).catch(() => {});
+      this.use(chosen);
+      take();
+      if (stuck !== null) replaceFlags(chosen);
+      void note(`(model: ${sanitize(name)}, from the next reply)\n`).catch(() => {});
     };
-    return { action: modelMessage(chosen, PERSON), by: { kind: "user", name: PERSON }, sent };
+    const action = { action: modelMessage(chosen, PERSON), by: { kind: "user", name: PERSON }, sent } as const;
+    if (stuck === null) {
+      const standIn = this.rebound.get(connection);
+      if (standIn === undefined) return action;
+      // The connection that has the name now, which the run binds to it with the move that reads the pick.
+      const now = connectionOf(connection, plainIo.env, store);
+      const refusal = now === null ? null : rebindRefusal(connection, standIn, now);
+      if (refusal === null) return { ...action, rebind: { [connection]: connection } };
+      await note(`(${refusal})\n${REFUSED_PICK}`);
+      return null;
+    }
+    if (!(stuck.fault instanceof ConnectionFault) || !this.keepsTurn(connection, models)) {
+      return (await goOnAnew(terminal, chosen, stuck.unsent)) ? { exit: true, cancel: true } : null;
+    }
+    // The turn's own steps may start flows.
+    take();
+    this.rebound.set(stuck.fault.connection, connectionOf(connection, plainIo.env, store)!);
+    return { ...action, rebind: { [stuck.fault.connection]: connection } };
+  }
+
+  /**
+   * Whether `choice` is the model that answers the cut turn: its connection can stand in (`keepsTurn`), and it is
+   * the turn's model, or, for a turn that names none, the connection's own, else the default.
+   */
+  private finishesTurn(choice: ModelChoice, models: readonly LoginModel[]): boolean {
+    const { flagged, plainIo, store } = this.options;
+    if (!this.keepsTurn(choice.connection, models)) return false;
+    const own = () => connectionOf(choice.connection, plainIo.env, store)?.model ?? plainIo.env("YIAN_DEFAULT_MODEL");
+    return choice.model === (this.current?.model ?? flagged ?? own());
+  }
+
+  /**
+   * Whether the connection `name` can stand in for the lost one in the turn that was cut: it is of the same
+   * provider and method, and serves the turn's model, as its own or one of `models`. A turn that names none
+   * takes its connection's own, or the default: the stand-in's must be the one the lost one gave, if there was one.
+   */
+  private keepsTurn(name: string, models: readonly LoginModel[]): boolean {
+    const { flagged, plainIo, store } = this.options;
+    const on = connectionOf(name, plainIo.env, store);
+    const lost = this.connection;
+    if (on === null || (lost !== null && (on.provider !== lost.provider || on.method !== lost.method))) return false;
+    const named = this.current?.model ?? flagged;
+    if (named === null) {
+      const fallback = plainIo.env("YIAN_DEFAULT_MODEL") ?? null;
+      const model = on.model ?? fallback;
+      return model !== null && (lost === null || model === (lost.model ?? fallback));
+    }
+    return named === on.model || models.some((each) => each.connection === name && each.model === named);
   }
 
   /**
@@ -657,7 +783,9 @@ class ModelPicker {
     await this.options.note(`(couldn't list the models of ${name}; type a model name)\n`);
     const validate = (text: string) => refusalOf(() => checkTypedModel(text.trim(), this.options.store));
     const model = (await terminal.askText("Model:", { signal: stop, cancellable: true, validate }))?.trim();
-    return model ? this.choose({ connection: name, provider, model }) : null;
+    if (!model) return null;
+    const typed = { connection: name, provider, model };
+    return this.choose(terminal, typed, [typed]);
   }
 
   /** Whether a step can ask for text; off a terminal, only a pick by number is. */
@@ -709,7 +837,8 @@ class ModelPicker {
     const name = first ? free : await this.newName(free, terminal, stop);
     if (name === null) return null;
     const model = await this.signInTo(name, provider, terminal, stop);
-    return model === null ? null : this.choose({ connection: name, provider, model });
+    if (model === null) return null;
+    return this.choose(terminal, { connection: name, provider, model }, this.stuck === null ? [] : await this.savedModels(name));
   }
 
   /** The name typed for a new connection, `free` for none; one it can't have is asked for again, a cancel gives null. */
@@ -829,6 +958,12 @@ async function chatServers(env: Env, io: CliIo, checkSdk: () => Promise<void>): 
  * latest chat, and `options.resume` from one picked at the start; with none, they print
  * `no earlier yian chat in this folder to resume` and exit 1.
  *
+ * The chat stays on the connection it starts with, the default one too. When that is gone or another one, a chat
+ * at a terminal stays open (`InboxChatHost.stuck`), and `/model` offers every connection. A model picked of one
+ * that can serve the turn that was cut (`ModelPicker`) finishes it there (`rebind`). Any other ends the run, with
+ * the children still running once the user agrees, and the chat goes on in a new run from this one's seed, the
+ * lines that had no reply in its box. Either way the model picked stands in for the flags' from then on.
+ *
  * When the chat ends, the children still running are cancelled, and each child left waiting is
  * printed with its log and how to go on: one waiting for a timer resumes with `yian run --resume`;
  * one waiting for an answer or a message can't be continued outside the chat. A Ctrl-C meanwhile
@@ -914,9 +1049,16 @@ export async function chat(
       if (seed === null) return 1;
     } else picking = sessions;
   }
-  // `--connection`, `--provider` and `--model` win over the model an earlier chat chose.
+  // `--connection`, `--provider` and `--model` win over the model an earlier chat chose, until a model picked as
+  // their connection was lost stands in for them.
+  let flags: Pick<ChatOptions, "connection" | "provider" | "model"> = options;
+  let standIn: ModelChoice | null = null;
+  const replaceFlags = (chosen: ModelChoice): void => {
+    flags = layer = {};
+    standIn = chosen;
+  };
   const seededModel = (from: SessionSeed | null): ModelChoice | null =>
-    Object.keys(layer).length > 0 ? null : (from?.model ?? null);
+    Object.keys(layer).length > 0 ? null : (from?.model ?? standIn);
   /** The layer of the runs the chat starts on `choice`, null for the flags': with its provider, as `cliLayer`'s has. */
   const layerOf = (choice: ModelChoice | null): Record<string, string> => {
     if (choice === null) return layer;
@@ -969,19 +1111,29 @@ export async function chat(
   const choices = deps.modelChoices ?? ((only?: string) => loginModels(connections, deps.auth, { only }));
   // The keys typed ahead that a chat `/resume` ended didn't read, for the chat after it.
   let typed: readonly Key[] = [];
+  /** The box holding `lines`, a line each, as a plain prompt does in one. */
+  const boxOf = (...lines: Draft[]): Draft => joinDrafts(lines, view === null ? " " : "\n");
+  /** The lines the chat `from` had no reply to, for the box of the one that goes on from it. */
+  const unanswered = (from: SessionSeed): Draft =>
+    boxOf(...from.unanswered.map((line) => (view === null ? [line] : textDraft(line))));
 
   /**
    * Run one chat, from `seed` when given (`picking`: from the one picked at its start), its log at
-   * `log` (a new run folder when absent); return its exit code, and the earlier chat `/resume`
-   * picked to go on with, if any.
+   * `log` (a new run folder when absent), `draft` in its box, or else the lines the chat it goes on from had no
+   * reply to; return its exit code, and what to go on with, if anything: the earlier chat `/resume` picked, or
+   * this one in a new run, `unanswered` in its box.
    */
   const session = async (
     seed: SessionSeed | null,
     picking: readonly ChatSession[] | null,
     log: string | undefined,
     runId: string | undefined,
-  ): Promise<{ code: number; next: ChatSession | null }> => {
-    let next: ChatSession | null = null;
+    draft: Draft | null = null,
+  ): Promise<{ code: number; next: ChatSession | Anew | null }> => {
+    let next: ChatSession | Anew | null = null;
+    let firstBox = draft ?? (seed === null ? [] : unanswered(seed));
+    // Named, so that the chat stays on it: a default changed meanwhile is the next chat's.
+    const started = connectionOf(defaults.connection, env, connections) === null ? undefined : defaults.connection;
     const seeded = seededModel(seed);
     const fresh = freshLog(log, env);
     const chatRunId = runId ?? fresh.runId;
@@ -1057,6 +1209,7 @@ export async function chat(
       pickOne(terminal, view === null, note, label, choices, { initial, width: titleCells(label) });
     const models = new ModelPicker(seeded, {
       defaults,
+      flagged: layer["model"] ?? null,
       choices,
       note,
       pick,
@@ -1065,11 +1218,41 @@ export async function chat(
       plainIo,
       store: connections,
       auth: deps.auth,
+      replaceFlags,
+      goOnAnew: async (terminal, chosen, unsent) => {
+        // Asked while a flow hasn't finished: one still working ends, one that waits is left with no chat to answer it.
+        const live = runs.live();
+        if (live.length > 0) {
+          for (const [working, what] of [
+            [true, "ends these flows, still working"],
+            [false, "leaves these flows waiting, with no chat to answer them"],
+          ] as const) {
+            const among = live.filter((each) => (each.status.status === "running") === working);
+            const names = among.map((each) => `${each.name} (${each.id})`).join(", ");
+            if (among.length > 0) await note(`(a new run ${what}: ${sanitize(names)})\n`);
+          }
+          const answers = [{ title: "No, stay here" }, { title: "Yes, start it" }];
+          if ((await pick(terminal, "Go on in a new run?", answers)) !== 1) return false;
+        }
+        let own: SessionSeed;
+        try {
+          own = await sessionSeed({ runId: chatRunId, log: fresh.path, title: null, chosen }, runsDir, env);
+        } catch (error) {
+          // A bug isn't a log that can't be read.
+          if (!(error instanceof Error) || error instanceof TypeError) throw error;
+          await note(`(can't go on from this chat: ${sanitize(error.message)})\n`);
+          return false;
+        }
+        replaceFlags(chosen);
+        // Its runs left waiting are listed as this one ends.
+        next = { seed: { ...own, waiting: [] }, draft: boxOf(unanswered(own), ...unsent) };
+        return true;
+      },
     });
     /** Go on from `from`: its transcript and model are the run's, its children left are listed. */
     const goOn = (from: SessionSeed): void => {
       const current = seededModel(from);
-      models.current = current;
+      models.use(current);
       sessionInputs["model"] = current;
       sessionInputs["transcript"] = from.transcript;
       sessionInputs["title"] = from.title;
@@ -1086,6 +1269,7 @@ export async function chat(
         seed = await seedFrom(sessions[index]!, runsDir, out);
         if (seed === null) return 1;
         goOn(seed);
+        firstBox = unanswered(seed);
       }
       // Before the run starts, so its first reply can read them.
       if (seed !== null && !(await seedMediaOf(seed, fresh.path, out))) return 1;
@@ -1094,6 +1278,9 @@ export async function chat(
         // The count `/resume` showed for it.
         const summarized = seed.transcript.summary === "" ? "" : " and a summary";
         await note(`(going on from an earlier chat: ${seed.messages} messages${summarized})\n`);
+        if (seed.unkept) {
+          await note("(a line with no reply held an image, which isn't kept: only its text is back in the box)\n");
+        }
         if (seed.waiting.length > 0) {
           await note("(its runs left waiting aren't restarted)\n");
           await out.stderr.write(waitingLines(seed.waiting, plainOr(out.stderr), env));
@@ -1119,9 +1306,9 @@ export async function chat(
           inbox: CHAT_INBOX,
           inputValues: [],
           log: fresh.path,
-          connection: options.connection,
-          provider: options.provider,
-          model: options.model,
+          connection: flags.connection ?? started,
+          provider: flags.provider,
+          model: flags.model,
           engineTrace: options.engineTrace,
         },
         out,
@@ -1169,14 +1356,29 @@ export async function chat(
           onTyped: (keys) => {
             typed = keys;
           },
+          // Read once `start` has picked the chat it goes on from.
+          get draft() {
+            return firstBox;
+          },
+          stuck: (fault) => {
+            // A model picked to finish the turn that didn't isn't the chat's.
+            runs.setLlmConfig(layerOf(models.current));
+            view?.model(choiceName(models.current ?? defaults));
+            return fault instanceof ConnectionFault
+              ? "(/model picks another connection, /provider adds one; Enter tries again)\n"
+              : "(Enter tries again)\n";
+          },
           commands: {
             list: COMMANDS,
-            run: (name, terminal, stop) =>
-              name === "/model"
-                ? models.chooseModel(terminal)
-                : name === "/provider"
-                  ? models.chooseProvider(terminal, stop)
-                  : chooseSession(terminal),
+            run: async (name, terminal, stop, stuck) => {
+              if (name === "/resume") return chooseSession(terminal);
+              if (stuck !== null && !(stuck.fault instanceof ConnectionFault)) {
+                await note(UNREAD_LOGINS);
+                return null;
+              }
+              models.stuck = stuck;
+              return name === "/model" ? models.chooseModel(terminal) : models.chooseProvider(terminal, stop);
+            },
           },
         },
       );
@@ -1200,11 +1402,11 @@ export async function chat(
 
   try {
     let { code, next } = await session(seed, picking, options.log, deps.runId);
-    // `/resume` ended the chat to go on from an earlier one, in a new run.
+    // The chat ended to go on from an earlier one, or from itself, in a new run.
     while (next !== null) {
-      const from = await seedFrom(next, runsDir, out);
+      const from = "seed" in next ? next.seed : await seedFrom(next, runsDir, out);
       if (from === null) return 1;
-      ({ code, next } = await session(from, null, undefined, undefined));
+      ({ code, next } = await session(from, null, undefined, undefined, "seed" in next ? next.draft : null));
     }
     return code;
   } finally {

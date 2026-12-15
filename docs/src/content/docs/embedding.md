@@ -328,7 +328,7 @@ await advance({ log, env, connections, rebind: { work: "work-2" } });
   fails.
 
 A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
-was:
+was. Its `connection` is the name whose entry was refused, or `null` for `rebind.name` and `rebind.models`:
 
 | `code` | Why |
 |---|---|
@@ -502,7 +502,9 @@ Before it writes anything, `advance` checks the [connection](/models/#connection
 to start or wake. If one can't be used, it throws the [host fault](/reference/#host-faults) and leaves the
 log as it was, so the answers and approvals you gave still stand. Only that error says why the run doesn't go
 on: `inspectRun` and `yian status` show the run as it was before. Put the connection right, or
-[rebind its name](#rebind-a-connection), then call `advance` again.
+[rebind its name](#rebind-a-connection), then call `advance` again. An [`interrupt`](#interrupt-and-cancel) ends
+the agent that waits for its connection only if it reads that inbox. For any other, such as one that summarizes
+a chat's history, rebind the name, or `cancel` the run and start another.
 
 The log holds the `codeRoot` the flow was loaded under, so `advance` and the host calls below
 confine the recorded flow's CODE files, and what its code imports, to it without being told. Passing `codeRoot` is optional; one

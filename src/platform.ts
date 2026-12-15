@@ -1040,7 +1040,8 @@ const LOCK_POLL_MS = 100;
  * 50 ms waits add up to `timeoutMs`, after at least one try; it never reads
  * `scheduler.now()`, so a clock step doesn't change the wait. The default `Infinity` waits for as long as it takes. Each try first checks
  * `signal`, and an abort rejects with its reason. A `NaN` or negative `timeoutMs`
- * rejects with `RangeError`. Every other `lockFile` failure propagates at once.
+ * rejects with `RangeError`. Every other `lockFile` failure propagates at once. `onBusy` is
+ * called once, as the first try finds another holder.
  */
 export async function waitForLock(
   path: string,
@@ -1049,18 +1050,20 @@ export async function waitForLock(
     signal,
     scheduler = realScheduler,
     private: isPrivate = false,
-  }: { timeoutMs?: number; signal?: AbortSignal; scheduler?: Scheduler; private?: boolean } = {},
+    onBusy,
+  }: { timeoutMs?: number; signal?: AbortSignal; scheduler?: Scheduler; private?: boolean; onBusy?: () => void } = {},
 ): Promise<FileLock> {
   if (Number.isNaN(timeoutMs) || timeoutMs < 0) {
     throw new YianRangeError(`waitForLock needs a timeout of 0 or more milliseconds, got ${timeoutMs}`);
   }
   let remaining = timeoutMs;
-  for (;;) {
+  for (let first = true; ; first = false) {
     signal?.throwIfAborted();
     try {
       return lockFile(path, { private: isPrivate });
     } catch (error) {
       if (!(error instanceof FileLockError) || error.reason !== "busy") throw error;
+      if (first) onBusy?.();
       remaining -= LOCK_BUSY_WAIT_MS;
       if (remaining <= 0) {
         throw new FileLockError(path, "busy", `timed out after ${timeoutMs} ms waiting for another holder`, {

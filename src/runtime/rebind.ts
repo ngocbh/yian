@@ -48,11 +48,14 @@ export class RebindRefused extends YianRangeError {
   override name = "RebindRefused";
   /** Why it was refused. */
   readonly code: RebindRefusal;
+  /** The name whose entry was refused; `null` when the whole rebind was. */
+  readonly connection: string | null;
 
-  /** Hold `code` and the message. */
-  constructor(code: RebindRefusal, message: string) {
+  /** Hold `code`, the message and `connection`. */
+  constructor(code: RebindRefusal, message: string, connection: string | null = null) {
     super(message);
     this.code = code;
+    this.connection = connection;
   }
 }
 
@@ -118,7 +121,8 @@ export function reboundConnections(
     const bound = state.connections.get(name) ?? null;
     const given = targetOf(view, name, target);
     if (bound !== null && isBound(given, bound)) continue;
-    const refuse = (code: RebindRefusal, why: string) => new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`);
+    const refuse = (code: RebindRefusal, why: string) =>
+      new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`, name);
     for (const [code, field] of [["rebind.provider", "provider"], ["rebind.method", "method"]] as const) {
       if (bound === null || bound[field] === given[field]) continue;
       const has = field === "provider" ? "of provider" : "whose method is";
@@ -206,7 +210,8 @@ function unknownName(view: ConnectionView, name: string, known: ReadonlySet<stri
   }
   const names = [...known].map((each) => reprText(each)).join(", ");
   const can = names === "" ? "it can rebind none" : `it can rebind ${names}`;
-  return new RebindRefused("rebind.unknown_name", `the run can't rebind ${reprText(name)}: no agent has bound it or is about to; ${can}`);
+  const why = `the run can't rebind ${reprText(name)}: no agent has bound it or is about to; ${can}`;
+  return new RebindRefused("rebind.unknown_name", why, name);
 }
 
 /** Return the connection `target` names in `view`, which `name` is to stand for. */
@@ -220,7 +225,7 @@ function targetOf(view: ConnectionView, name: string, target: string): NamedConn
     if (!(error instanceof RangeError)) throw error;
     why = error.message;
   }
-  throw new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`);
+  throw new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`, name);
 }
 
 /** Why `connection` refuses what `config` sets; `null` when it takes it. */

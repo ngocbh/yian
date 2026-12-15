@@ -23,11 +23,12 @@ import {
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Request } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
+import { ConnectionFault } from "../../src/llm_clients/auth/index.ts";
 import { advance, close, runFlow, runLogPath, send, withdraw } from "../../src/run.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { tool } from "../../src/tools/function_tools.ts";
 import { toolGroups } from "../../src/tools/registry.ts";
-import { keyServing, NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply } from "../helpers/run_state_fixtures.ts";
+import { callReply, keyServing, NO_ENV, serving, SUMMARIZER_FIRST_LINE, textReply } from "../helpers/run_state_fixtures.ts";
 
 const TIMEOUT = 20_000;
 
@@ -440,6 +441,117 @@ test(
       { run: "chat-r1", kind: "inbox", log: waiting },
       { run: "chat-r2-r3", kind: "inbox", log: nested },
     ]);
+  },
+  TIMEOUT,
+);
+
+/**
+ * A chat started with `inputs`, its connection there for each AGENT for which `there` holds, the model answering with
+ * `replies`. `move` sends `text` to its inbox, or its queue, and advances it; returns whether its connection stopped it.
+ */
+async function losingChat(
+  there: (nodeId: string) => boolean,
+  replies: ConstructorParameters<typeof ScriptedModel>[0],
+  { inputs = {}, tools = {} }: { inputs?: Record<string, unknown>; tools?: Record<string, unknown> } = {},
+) {
+  const models = keyServing(new ScriptedModel(replies, { provider: "xai", model: "grok-4.3" }));
+  const build = models.createModel;
+  models.createModel = (config, options) => {
+    if (there(options.nodeId)) return build(config, options);
+    throw new ConnectionFault({ code: "provider.connection_missing", connection: "env:XAI_API_KEY" });
+  };
+  const options = { env: NO_ENV, tools: { ...stubs(), ...tools }, skills: new Map([[SKILL.name, SKILL]]), models };
+  const log = runLogPath(runsDir, "losing");
+  await runFlow(await loadChatFlow(NO_ENV, root), { flow: null, focus: null, ...inputs }, {
+    ...options,
+    llmConfig: { provider: "xai", model: "grok-4.3" },
+    log,
+    runId: "losing",
+  });
+  const move = async (text: string | Record<string, unknown>, inbox = "owner_messages"): Promise<boolean> => {
+    await send(log, inbox, typeof text === "string" ? line(text) : text);
+    try {
+      await advance({ ...options, log });
+      return false;
+    } catch (error) {
+      if (!(error instanceof ConnectionFault)) throw error;
+      return true;
+    }
+  };
+  const seed = () => sessionSeed({ runId: "losing", log, title: null, chosen: null }, runsDir, NO_ENV);
+  return { log, move, seed };
+}
+
+test(
+  "the seed of a chat that its connection stopped has its transcript so far, and the lines that had no reply",
+  async () => {
+    let there = false;
+    const transcript = { summary: "S", history: [[line("before"), { role: "assistant", parts: [{ type: "text", text: "re: before" }] }]] };
+    const { log, move, seed } = await losingChat(() => there, [textReply("re: all")], { inputs: { transcript, title: "Old name" } });
+    expect(await move("one")).toBe(true);
+    expect(await move("two", "queued")).toBe(true);
+    const taken = await send(log, "queued", line("three"));
+    await withdraw(log, "queued", { events: [taken] });
+    // No turn ended: it is what the chat started with.
+    expect(await seed()).toMatchObject({ transcript, title: "Old name", messages: 2, unanswered: ["one", "two"] });
+    there = true;
+    expect(await move("four")).toBe(false);
+    const answered = await seed();
+    // What was queued waits for a turn of its own.
+    expect(answered).toMatchObject({ title: "Old name", unanswered: ["two"] });
+    expect(answered.transcript.history).toHaveLength(2);
+  },
+  TIMEOUT,
+);
+
+test(
+  "the seed of a chat that its connection stopped has the reports no reply read in its last turn, and those it read once",
+  async () => {
+    let there = true;
+    const replies = [textReply("re: one"), textReply("re: two")];
+    const { log, move, seed } = await losingChat(() => there, replies, { inputs: { title: "Named" } });
+    const report = (text: string) => ({ role: "user", author: "f (r1)", parts: [{ type: "text", text }] });
+    const said = async () =>
+      (await seed()).transcript.history.map((turn) => turn.map((each) => (each as { parts: { text?: string }[] }).parts[0]!.text));
+    expect(await move("one")).toBe(false);
+    there = false;
+    // One a turn read before it stopped, and one no move read.
+    expect(await move(report("first result"))).toBe(true);
+    await send(log, "owner_messages", report("second result"));
+    expect(await said()).toEqual([["one", "re: one", "first result", "second result"]]);
+    expect((await seed()).unanswered).toEqual([]);
+    there = true;
+    expect(await move("two")).toBe(false);
+    expect(await said()).toEqual([
+      ["one", "re: one"],
+      ["first result", "second result", "two", "re: two"],
+    ]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "a turn stopped after its reply, as the chat is named, has that reply in the seed, and a line it read meanwhile no more",
+  async () => {
+    let log = "";
+    const list_flows = tool({
+      name: "list_flows",
+      description: "list_flows",
+      parameters: { type: "object", properties: {} },
+      execute: async () => {
+        await send(log, "owner_messages", line("and this"));
+        return "none";
+      },
+    });
+    const replies = [callReply(["list_flows", {}, "c1"]), textReply("re: both")];
+    const chat = await losingChat((nodeId) => !nodeId.endsWith("/naming"), replies, { tools: { list_flows } });
+    log = chat.log;
+    expect(await chat.move("one")).toBe(true);
+    await send(log, "owner_messages", line("later"));
+    const { transcript, title, messages, unanswered } = await chat.seed();
+    const said = transcript.history.map((turn) => turn.map((each) => (each as { parts: { text?: string }[] }).parts[0]!.text ?? null));
+    expect(said).toEqual([["one", null, null, "and this", "re: both"]]);
+    expect([title, messages, unanswered]).toEqual([null, 3, ["later"]]);
   },
   TIMEOUT,
 );

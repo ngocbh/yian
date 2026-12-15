@@ -367,7 +367,8 @@ yian chat hello.yaml
 
 It needs a model: set one with `yian connection add`, or pass `--connection`, or `--provider` and `--model`.
 A chat going on from an earlier one keeps the connection and model that chat chose with `/model` or `/provider`, unless you
-pass one of those flags. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
+pass one of those flags, and puts the lines that chat had no reply to in the box. A chat stays on the connection it starts with: a default you change meanwhile is for the
+next chat, and for the flows the assistant starts from then on. A resumed chat also keeps the earlier chat's images: yian copies them into the new chat's run folder, and
 if one can't be read, it stops with `chat failed` before the chat starts. A chat whose `--log` is
 outside `~/.yian/runs` can't be resumed. After its first
 reply, a new chat names itself in a few words with one more call to the reply's model, its input
@@ -407,6 +408,30 @@ so a quick Esc then Enter queues the line: add `set -sg escape-time 10` to `~/.t
 What you do yourself, such as choosing a model with `/model`, reaches the assistant as your action,
 signed `the user`. It starts no reply: the assistant reads it with your next message, and a
 compaction keeps who said and did what.
+
+### When the chat's connection is lost
+
+When the assistant's [connection](/models/#connections) is gone or is another one now, another provider's
+included, or your saved logins can't be read, even as the chat starts, a chat at a terminal says so and stays open:
+
+- Enter tries again, for when you have put it right.
+- `/model` offers the models of every connection, the environment's too, and `/provider` can add one. A model marked
+  `finishes this turn` answers the line the chat stopped at: its connection has the lost one's provider and login
+  method, and it is the turn's model, or, when the chat chose none, the lost one's own and that connection's. Another
+  model of such a connection finishes the turn too, with the turn's model, then answers your next lines. With any
+  other, the chat goes on in a new run, as `/resume` does, with what your flows reported, and your lines that had
+  no reply are in the box again for you to send; an image in one isn't kept. A new run ends the flows still
+  working and leaves those that wait with no chat to answer them, so the chat names them and asks first.
+- A line you type isn't sent. It is in the box again once the chat goes on.
+
+Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
+you add again under that name later moves the name to it, from your next line; if that login is another provider's
+or logs in another way, the pick is refused, and `yian chat --resume` after `/exit` goes on in a new run that can use
+it. If the login is removed or changes so before your next line, the chat stops there, as above; `/exit` then
+leaves the name where it was, saying why.
+
+`/exit` leaves the chat. `yian chat --resume` goes on from it later, on the connections you have by then, unless it
+stopped as it started. Off a terminal, the chat ends at once.
 
 ### What the assistant can do
 

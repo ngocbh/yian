@@ -585,17 +585,21 @@ export function callTimeConfig(
  * @param agent.label The authored site of a synthesized agent's `llm_config`.
  * @param agent.callTime What run start fixed for a call-time agent; `null` for a static one, whose config
  *   run start checked.
- * @throws {ConnectionFault} The connection is gone or changed; or a static agent's now reaches another
- *   provider, or an API that refuses its provider block, though run start took them.
- * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection
- *   refuses its provider or provider block (`contract.input`, with the field's authored site when
- *   known).
+ * @param agent.setsProvider Whether the agent's own or its flow's `llm_config:` sets `provider` (`writesProvider`);
+ *   only a call-time agent's counts.
+ * @throws {ConnectionFault} The connection is gone or changed; or a name the run hasn't bound yet reaches
+ *   another provider than a static agent's config asks for, which run start checked against it, or than a
+ *   call-time agent's run start asks for: a rebind can put either right. Or a static agent's reaches an API
+ *   that refuses its provider block, though run start took it.
+ * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
+ *   its provider block; or the connection is another provider's than a call-time agent's or its flow's layer,
+ *   or the run bound the name to, asks for (`contract.input`, with the field's authored site when known).
  */
 export function bindStart(
   config: Readonly<AgentConfig>,
   view: ConnectionView | null,
   table: ReadonlyMap<string, Connection>,
-  agent: { path: string; label: string | null; callTime: CallTimeLLM | null },
+  agent: { path: string; label: string | null; callTime: CallTimeLLM | null; setsProvider: boolean },
 ): AgentConfig {
   const { callTime } = agent;
   const { site, callsite, path, label } = named(agent.path, agent.label);
@@ -610,26 +614,32 @@ export function bindStart(
     throw refused(error.message, null);
   }
   const connection = bound["_connection"] as Connection | null;
-  // A field of a call-time config, at its authored site; else what run start took, and refuses now.
-  const refuse = (field: string, message: string, text = `${fieldWhere(site, [field])}${callsite}: ${message}`): Error => {
-    if (callTime !== null || connection === null) {
-      const origin =
-        callTime === null
-          ? null
-          : (fieldOrigin(callTime.template, ["node", field]) ?? fieldOrigin(callTime.template, ["flow", field]));
-      return refused(text, origin);
-    }
-    return new ConnectionFault({
+  /** The fault of a connection that `text` says is now another than the config asks for. */
+  const changed = (current: Connection, text: string) =>
+    new ConnectionFault({
       code: "provider.connection_changed",
       connection: bound["connection"] as string,
       provider: bound["provider"] as string,
       recordedId: table.get(bound["connection"] as string)?.id ?? null,
-      currentId: connection.id,
-      message: `connection '${bound["connection"]}' changed since the run started: ${text}`,
+      currentId: current.id,
+      message: callTime === null ? `connection '${bound["connection"]}' changed since the run started: ${text}` : text,
     });
-  };
+  /** The authored site of a call-time config's `field`; `null` for a static one's. */
+  const originOf = (field: string) =>
+    callTime === null
+      ? null
+      : (fieldOrigin(callTime.template, ["node", field]) ?? fieldOrigin(callTime.template, ["flow", field]));
+  // A field of a call-time config, at its authored site; else what run start took, and refuses now.
+  const refuse = (field: string, message: string, text = `${fieldWhere(site, [field])}${callsite}: ${message}`) =>
+    callTime !== null || connection === null ? refused(text, originOf(field)) : changed(connection, text);
   if (connection !== null && connection.provider !== bound["provider"]) {
-    throw refuse("connection", otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string));
+    const name = bound["connection"] as string;
+    const why = otherProvider(name, connection.provider, bound["provider"] as string);
+    const text = `${fieldWhere(site, ["connection"])}${callsite}: ${why}`;
+    // Only where a rebind can end it: no agent has bound the name yet, and run start checked the static config
+    // against the login, or a call-time one's provider is the run start's.
+    if ((callTime === null || !agent.setsProvider) && !table.has(name)) throw changed(connection, text);
+    throw refused(text, originOf("connection"));
   }
   try {
     checkModelConfig(bound);
@@ -639,6 +649,16 @@ export function bindStart(
     throw refuse(block, error.message, blockProblem(site, block, error.message, callsite));
   }
   return bound;
+}
+
+/**
+ * Whether `layer`, an agent's or a flow's `llm_config:` as written, sets `provider`: it writes the field, or is
+ * one whole value, whose record may hold it.
+ */
+export function writesProvider(layer: unknown): boolean {
+  const tree = unwrapped(layer);
+  if (isValue(tree)) return true;
+  return isRecord(tree) && Object.hasOwn(tree, "provider") && unwrapped(tree["provider"]) !== null;
 }
 
 /** Return the `contract.input` failure of a resolved config refused at a field. */

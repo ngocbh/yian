@@ -693,6 +693,151 @@ output: \${c.output}
   });
 });
 
+describe("a dict that a union's member declares is one where a CASE routes to that member", () => {
+  /**
+   * A flow whose CASE on `input.w.kind` routes `a` and `b` to node `c`, which binds `x: <binding>`,
+   * or only `a` with `cases` left out. Each member's `m` has the type given, or none.
+   */
+  const routed = (binding: string, types: Record<"A" | "B" | "C", string | null>, to = ["a"], c?: string) => `id: p
+name: p
+typedefs:
+  R: {a: int}
+${Object.entries(types)
+  .map(([name, m]) => `  ${name}: {kind: Literal(${name.toLowerCase()})${m === null ? "" : `, m: "${m}"`}}\n`)
+  .join("")}  V: Union(A, B, C)
+  X: {is: Literal(x), v: V}
+  Y: {is: Literal(y)}
+  W: Union(X, Y)
+input:
+  w: !V
+  in: !Optional(W)
+  k: !str a
+  n: !int 0
+defs:
+  one:
+    input: {v: !Any }
+    nodes:
+      p: {kind: code, input: {o: "\${input.v}"}, code: return inputs.o}
+    output: \${p.output}
+nodes:
+  route:
+    kind: case
+    on: \${input.w.kind}
+    cases: [${to.map((tag) => `{when: ${tag}, then: c}`).join(", ")}]
+    else: e
+  c: ${c ?? `{kind: code, input: {x: ${JSON.stringify(binding)}}, code: return inputs.x}`}
+  e: {kind: code, code: return 'else'}
+output: \${c.output | e.output}
+`;
+  const D = "dict(str, int)";
+  const A = { A: D, B: null, C: null };
+  const a = (m: unknown) => ({ w: { kind: "a", m } });
+
+  test.each<[string, unknown]>([
+    ["${input.w.m['a']}", 1n],
+    ["${input.w.m['absent']}", null],
+    ["${input.w.m[input.k]}", 1n],
+    ["${len(input.w.m)}", 2n],
+    ["${'b' in input.w.m}", true],
+    ["${[d['b'] for d in [input.w.m]]}", [2n]],
+    ["${[k for k in ['a', 'z'] if k in input.w.m]}", ["a"]],
+    ["${input.w.m['a'] if input.n == 0 else 0}", 1n],
+    ["n is ${input.w.m['a']}", "n is 1"],
+  ])("%s loads and runs", async (binding, result) => {
+    expect(await ok(routed(binding, A), a({ a: 1n, b: 2n }))).toStrictEqual(result);
+  });
+
+  test.each([
+    "{kind: call, call: one, input: {v: \"${input.w.m['a'] :- 0}\"}}",
+    "{kind: code, input: {x: {y: [\"${input.w.m['a']}\"]}}, code: 'return inputs.x.y[0]'}",
+    "{kind: code, input: {x: !int \"${input.w.m['a']}\"}, code: return inputs.x}",
+  ])("at another site: %s", async (c) => {
+    expect(await ok(routed("", A, ["a"], c), a({ a: 1n }))).toBe(1n);
+  });
+
+  test.each([
+    ["['a']", A],
+    [".a", A],
+    ["['a']", { ...A, B: "Any" }],
+  ])("a child's required input takes the key only with a default: %s", (read, types) => {
+    const c = `{kind: call, call: one, input: {v: "\${input.w.m${read}}"}}`;
+    expect(loadError(() => loadedNodes(routed("", types, ["a"], c))).message).toStartWith(
+      "call node 'c': binding 'v' — child expects 'Any', source is 'Optional(int)'; a dict's key may be absent, ",
+    );
+  });
+
+  test("a MAP reads a key of its item, or of an item's field", async () => {
+    for (const [over, read] of [["[{a: 1}]", "item['a']"], ["[{m: {a: 1}}]", "item.m['a']"]]) {
+      const type = read === "item['a']" ? D : "Holder";
+      const text = `id: p
+name: p
+typedefs:
+  Holder: {m: "${D}"}
+  Items: list(${type})
+input:
+  xs: !Items ${over}
+defs:
+  one:
+    input: {v: !int }
+    nodes:
+      p: {kind: code, input: {o: "\${input.v}"}, code: return inputs.o}
+    output: \${p.output}
+nodes:
+  c: {kind: map, over: "\${input.xs}", call: one, input: {v: "\${${read} :- 0}"}}
+output: \${c.output}
+`;
+      expect(await ok(text, {})).toStrictEqual([1n]);
+    }
+  });
+
+  test("and where two branches reach the node, each with the same dict", async () => {
+    const text = routed("${input.w.m['a']}", { A: D, B: D, C: null }, ["a", "b"]);
+    expect(await ok(text, a({ a: 1n }))).toBe(1n);
+    expect(await ok(text, { w: { kind: "b", m: { a: 2n } } })).toBe(2n);
+  });
+
+  test("and in a nested union", async () => {
+    const text = routed("${input.in.v.m['a']}", A)
+      .replace("  in: !Optional(W)", "  in: !W")
+      .replace("on: ${input.w.kind}", "on: ${input.in.is}")
+      .replace("{when: a, then: c}", "{when: x, then: two}")
+      .replace("  c: {", "  two: {kind: case, on: \"${input.in.v.kind}\", cases: [{when: a, then: c}], else: e}\n  c: {");
+    expect(await ok(text, { ...a({}), in: { is: "x", v: { kind: "a", m: { a: 1n } } } })).toBe(1n);
+  });
+
+  test("a dict that may be null reads as any such dict does: null is a miss", async () => {
+    const types = { ...A, A: `Optional(${D})` };
+    expect(await ok(routed("${input.w.m['a'] :- 7}", types), a({ a: 1n }))).toBe(1n);
+    expect(await ok(routed("${input.w.m['a'] :- 7}", types), a(null))).toBe(7n);
+    expect(await ok(routed("${'a' in input.w.m}", types), a({ a: 1n }))).toBe(true);
+  });
+
+  const from = "flow has expressions that can never succeed:\n  node 'c' input 'x' from: ";
+  const only = (type: string) =>
+    `${from}input.w.m is only narrowed to ${type}, and only a value declared a dict takes a key or len as one; ` +
+    `declare input.w.m as ${type} in the type that holds it`;
+  test.each<[string, string, Record<"A" | "B" | "C", string | null>, string]>([
+    ["a key that isn't text", "${input.w.m[0]}", A, `${from}a dict's keys are text; got int(0..0)`],
+    ["a slice", "${input.w.m[0:1]}", A, `${from}slicing takes a list or text, got dict(str,int)`],
+    ["another dict in another member", "${input.w.m['a']}", { ...A, C: "dict(str, str)" }, only("dict(str,int)")],
+    ["a record in another member", "${input.w.m['a']}", { ...A, B: "R" }, only("dict(str,int)")],
+    ["a list in another member", "${len(input.w.m)}", { ...A, B: "list(int)" }, only("dict(str,int)")],
+  ])("%s is still refused: %s", (_name, binding, types, message) => {
+    expect(loadError(() => loadedNodes(routed(binding, types))).message).toBe(message);
+  });
+
+  test("an untyped field in another member leaves the dict one only where it is routed to", async () => {
+    const types = { ...A, B: "Any" };
+    expect(await ok(routed("${input.w.m['a']}", types), a({ a: 1n }))).toBe(1n);
+    for (const to of [["b"], ["a", "b"]]) {
+      expect(loadError(() => loadedNodes(routed("${input.w.m['a']}", types, to))).message).toBe(
+        `${from}an index takes int, got Literal(a)`,
+      );
+      expect(await ok(routed("${input.w.m[0]}", types, to), { w: { kind: "b", m: [5n] } })).toBe(5n);
+    }
+  });
+});
+
 describe("a builtin argument of a kind the builtin never takes is a load error", () => {
   test.each([
     ["${upper(input.n)}", "upper() takes str, got int"],

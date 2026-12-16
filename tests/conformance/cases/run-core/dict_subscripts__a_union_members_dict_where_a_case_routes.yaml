@@ -1,0 +1,36 @@
+kind: run
+# A union member's dict field takes a key where a CASE routes to that member.
+flow: |
+  id: p
+  name: p
+  typedefs:
+    Scores: {kind: Literal(scores), by: "dict(str, int)"}
+    Note: {kind: Literal(note), text: str}
+    Doc: Union(Scores, Note)
+  input:
+    doc: !Doc
+  nodes:
+    route:
+      kind: case
+      on: ${input.doc.kind}
+      cases:
+      - when: scores
+        then: read
+      else: other
+    read:
+      kind: code
+      input:
+        ada: ${input.doc.by["Ada L."]}
+        bob: ${"Bob" in input.doc.by}
+        size: ${len(input.doc.by)}
+      code: return inputs
+    other:
+      kind: code
+      code: return 'a note'
+  output: ${read.output | other.output}
+inputs:
+  doc: {kind: scores, by: {"Ada L.": 3, Eve: 5}}
+expect:
+  output:
+    status: succeeded
+    output: {ada: 3, bob: false, size: 2}

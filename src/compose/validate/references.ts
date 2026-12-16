@@ -47,6 +47,7 @@ import {
   referencePath,
   referenceText,
   scanTemplate,
+  surelyDeclaredAt,
 } from "../../expr/index.ts";
 import { Span, templateRefs } from "../../expr/template.ts";
 import { memoryKey, type Node, NodeKind } from "../../nodes/base.ts";
@@ -87,6 +88,7 @@ import { LoadDiagnostics } from "../helpers/errors.ts";
 import { constructorTypeFn } from "../helpers/isinstance_types.ts";
 import { type Env, envReadType, narrowedReadError } from "../helpers/narrowing_facts.ts";
 import {
+  contractType,
   directReferencePathParts,
   itemContract,
   localFieldError,
@@ -520,12 +522,11 @@ export function validateReferences(
     };
     // The un-narrowed type, as run time reads it, which alone decides what is a dict.
     const declaredType = (path: string): Type | null => {
-      const [head, ...fields] = path.split(".");
-      const contract =
-        head === "item"
-          ? declaredItem && projectOutputContract(declaredItem, fields)
-          : referenceContract(path, producers, inputContracts);
-      return outputContractType(contract);
+      const names = path.split(".");
+      const used = poolRootLength(names);
+      const root = names.slice(0, used).join(".");
+      const contract = root === "item" ? declaredItem : referenceContract(root, producers, inputContracts);
+      return surelyDeclaredAt(contractType(contract), names.slice(used), refType(path));
     };
     addBuiltinFieldErrors(trees, where, rng, refType);
     for (const tree of trees) {

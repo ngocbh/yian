@@ -263,9 +263,10 @@ export function subscriptErrors(
       errors.push(`${index ? "indexing" : "slicing"} takes a list or text, got ${label}${hint}`);
       if (isDictType(baseType)) return;
     }
+    const takes = index && typing.mayBeDict(base, scope) ? ["int", "bool", "str"] : ["int", "bool"];
     for (const bound of part.children) {
       const found = kindsOf(bound);
-      if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("int") && !found.kinds.has("bool")) {
+      if (found?.kinds && found.kinds.size > 0 && !takes.some((kind) => found.kinds!.has(kind))) {
         errors.push(`${index ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
       }
     }
@@ -289,23 +290,38 @@ interface Typing {
   typeOf(node: ExprNode, scope: Scope): Type | null;
   declaredOf(node: ExprNode, scope: Scope): Type | null;
   /**
-   * The declared dict type of a dict-typed operand (`isDictOperand`), else `null`. Run time knows
-   * only the declared types, so narrowing never makes a value a dict, nor a dict a record.
+   * The declared dict type of a dict-typed operand (`isDictOperand`) whose value can't be a list or
+   * a text, else `null`. Run time knows only the declared types, so narrowing never makes a value a
+   * dict, nor a dict a record.
    */
   dictOf(node: ExprNode, scope: Scope): Type | null;
+  /**
+   * Whether `node` is a dict-typed operand whose value is of unknown kind: a union's field that
+   * another member leaves untyped. Run time reads it as a dict when it is a record.
+   */
+  mayBeDict(node: ExprNode, scope: Scope): boolean;
 }
 
 /** The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared. */
 function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null): Typing {
   const fn = typeFn ?? (() => null);
+  const typeOf = (node: ExprNode, scope: Scope) => argumentType(node, refType, fn, scope.vars);
   const declaredOf = (node: ExprNode, scope: Scope) => inferExprType(node, declared, fn, scope.declared);
+  /** The declared dict type of a dict-typed operand, and the kinds its value may have; `null` when unknown. */
+  const operand = (node: ExprNode, scope: Scope) => {
+    const typ = isNamedOperand(node) ? declaredOf(node, scope) : null;
+    if (!isDictType(typ)) return null;
+    const narrowed = typeOf(node, scope);
+    return { typ, kinds: narrowed && valueKinds(narrowed) };
+  };
   return {
-    typeOf: (node, scope) => argumentType(node, refType, fn, scope.vars),
+    typeOf,
     declaredOf,
     dictOf: (node, scope) => {
-      const typ = isNamedOperand(node) ? declaredOf(node, scope) : null;
-      return isDictType(typ) ? typ : null;
+      const found = operand(node, scope);
+      return found?.kinds && !found.kinds.has("list") && !found.kinds.has("str") ? found.typ : null;
     },
+    mayBeDict: (node, scope) => operand(node, scope)?.kinds === null,
   };
 }
 

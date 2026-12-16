@@ -137,6 +137,7 @@ const loadError = async (text: string) => await loadErrorAsync(loadFlow(text));
 const runs = async (text: string) => {
   const result = await runFlow(await loadFlow(text), {}, { env });
   expect(result.failure).toBeNull();
+  return result.output;
 };
 
 describe.each(Object.entries(SITES))("in %s", (_name, site) => {
@@ -325,6 +326,38 @@ output: \${${c.includes("kind: case") ? "d" : "c"}.output | e.output | f.output}
 
   test("keeps the dict a union member declares", async () => {
     await runs(routed("w", "A", nested("input.w.m['a'] > 1")));
+    // On a branch that no value takes, the routing says nothing of it.
+    const never = routed("w", "M", nested("input.w?.m['a'] > 1"));
+    await runs(never.replace("typedefs:\n", 'typedefs:\n  M: "dict(str, int)"\n'));
+  });
+});
+
+describe("a union's field that one member declares a dict and another leaves untyped may be a list", () => {
+  const flow = (condition: string, value: string) =>
+    when
+      .flow(condition)
+      .replace("B: {kind: Literal(b), s: str}", "B: {kind: Literal(b), m: Any}")
+      .replace("{kind: a, m: {a: 2}}", value);
+  const list = "{kind: b, m: [2, 3]}";
+
+  test.each([
+    ["input.w.m[0] == 2", list],
+    ["input.w.m[0:1] == [2]", list],
+    ["len(input.w.m) == 2", list],
+    ["2 in input.w.m", list],
+    ["input.w.m['a'] == 2", "{kind: a, m: {a: 2}}"],
+    ["len(input.w.m) == 1", "{kind: a, m: {a: 2}}"],
+  ])("%s holds for %s", async (condition, value) => {
+    expect(await runs(flow(condition, value))).toBe(1n);
+  });
+
+  test("but no read takes a key of another kind", async () => {
+    expect((await loadError(flow("input.w.m[[1]] == 2", list))).message).toBe(
+      "case node 'route' cases[0].when: an index takes int, got list(int)",
+    );
+    expect((await loadError(flow("input.w.m['a':] == []", list))).message).toBe(
+      "case node 'route' cases[0].when: slice bounds take int, got Literal(a)",
+    );
   });
 });
 

@@ -18,12 +18,13 @@ import { localTypes, poolDeclaredTypes } from "../../compile/declared_types.ts";
 import { Flow } from "../../compile/model.ts";
 import { contractType, projectOutputContract, referenceContract, type TypeFn } from "../../compile/output_contracts.ts";
 import type { SourceRange } from "../../diagnostics.ts";
-import { type DeclaredTypes, exprRefs, localDeclared } from "../../expr/expressions.ts";
+import { type DeclaredTypes, exprRefs, localDeclared, surelyDeclaredAt } from "../../expr/expressions.ts";
 import type { ExprNode } from "../../expr/grammar.ts";
 import type { Node } from "../../nodes/base.ts";
 import { CallNode } from "../../nodes/call/node.ts";
 import { type OutputContract, outputContractType } from "../../nodes/contracts.ts";
 import { LoopNode } from "../../nodes/loop/node.ts";
+import { poolRootLength } from "../../typesys/pool.ts";
 import { ValueKind } from "../../typesys/values.ts";
 import type { LoadDiagnostics } from "../helpers/errors.ts";
 import { builtinArgumentErrors, type RefType, subscriptErrors } from "./constructors.ts";
@@ -96,7 +97,7 @@ function evaluations(
   if (kind === "when" || node === null) {
     const [producers, inputs] = node === null ? [narrowing.producers, narrowing.inputs] : narrowing.forNode(node.id);
     const refType: RefType = (path) => outputContractType(referenceContract(path, producers, inputs));
-    return [evaluation(poolDeclaredTypes(flow), refType)];
+    return [evaluation(poolDeclaredTypes(flow), refType, poolRootLength)];
   }
   /** Types a reference by the contract of its local. */
   const local = (contractOf: (name: string) => OutputContract | null): RefType => (path) => {
@@ -138,11 +139,21 @@ function evaluations(
 
 /**
  * Return an evaluation whose references have the type `refType` gives, else their declared one,
- * which the value may lack: a field only some union members have.
+ * which the value may lack: a field only some union members have. A field another member leaves
+ * untyped has neither. A reference's root takes `rootLength` of its names, by default one.
  */
-function evaluation(types: DeclaredTypes, refType: RefType): Evaluation {
+function evaluation(
+  types: DeclaredTypes,
+  refType: RefType,
+  rootLength: (names: readonly string[]) => number = () => 1,
+): Evaluation {
   const declared = typesByPath(types);
-  return { refType: (path) => refType(path) ?? declared(path)?.replace({ nullable: true }) ?? null, declared };
+  const present = (path: string) => {
+    const names = path.split(".");
+    const used = rootLength(names);
+    return surelyDeclaredAt(types(names.slice(0, used)), names.slice(used));
+  };
+  return { refType: (path) => refType(path) ?? present(path)?.replace({ nullable: true }) ?? null, declared };
 }
 
 /** Return `types` as a function of a reference's dotted path. */

@@ -201,6 +201,23 @@ export function declaredAt(typ: Type | null, names: readonly string[]): Type | n
 }
 
 /**
+ * Return what `declaredAt` does when the value is sure to have that type, else `null`: a union
+ * member may leave it untyped, as `Any`, so it may be of any kind. Then `proven`, the value's type
+ * as the loader narrows it, has to be the declared one.
+ */
+export function surelyDeclaredAt(typ: Type | null, names: readonly string[], proven: Type | null = null): Type | null {
+  const declared = declaredAt(typ, names);
+  if (declared === null || (proven !== null && joinedType([declared, proven]) !== null)) return declared;
+  let members = declaredOf(typ);
+  for (const name of names) {
+    const reads = members.filter((member) => declares([member], name)).map((member) => projectDeclared([member], name));
+    if (reads.some((types) => types.length === 0)) return null;
+    members = reads.flat();
+  }
+  return declared;
+}
+
+/**
  * Whether `node` is a dict-typed operand, which `d[key]`, `key in d` and `len(d)` read as a dict: a
  * reference or a comprehension variable whose type (`typeOf`) is a dict, or `Optional` of one. Load
  * and run time both decide by this rule from the declared types, the only ones run time has, so

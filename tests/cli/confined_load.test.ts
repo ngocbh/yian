@@ -1,15 +1,27 @@
 // Loading a flow confined to a root folder, from disk or from text not on disk.
 
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { loadConfinedText } from "../../src/cli/confined_load.ts";
+import { main } from "../../src/cli/index.ts";
+import { type CliIo, processIo } from "../../src/cli/utils.ts";
 import { LoadError } from "../../src/compose/helpers/errors.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
+import { aroundOpen } from "../helpers/around_open.ts";
 import { BASE, HELPER } from "../helpers/fillings_example.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
@@ -80,6 +92,71 @@ async function loadError(promise: Promise<unknown>): Promise<LoadError> {
   }
   throw new Error("expected a LoadError");
 }
+
+describe("a flow swapped for another after the check of its path", () => {
+  let child: string;
+  let outside: string;
+
+  beforeEach(() => {
+    child = join(root, "lib", "child.yaml");
+    outside = join(tmp, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "child.yaml"), "SECRET: text outside the root\n");
+    writeFileSync(join(root, "main.yaml"), parentFlow("lib/child"));
+    writeFileSync(child, FLOW);
+  });
+
+  const swapFile = () => {
+    renameSync(child, join(root, "was.yaml"));
+    symlinkSync(join(outside, "child.yaml"), child);
+  };
+  const swapFolder = () => {
+    renameSync(join(root, "lib"), join(root, "was"));
+    symlinkSync(outside, join(root, "lib"));
+  };
+  const putBack = () => renameSync(join(root, "was.yaml"), child);
+  const outsideRoot = "outside/child.yaml is outside the root";
+  const changed = "lib/child.yaml changed while it was read";
+  // Node on macOS can't tell where an open file is.
+  const told = process.platform === "linux" || process.versions.bun !== undefined;
+
+  const SWAPS: [string, { before: () => void; after?: () => void }, string][] = [
+    ["the file", { before: swapFile }, outsideRoot],
+    ["its folder", { before: swapFolder }, outsideRoot],
+    ["the file, put back once it is open", { before: swapFile, after: putBack }, told ? outsideRoot : changed],
+    ["another file inside the root in its place", { before: () => {}, after: () => renameSync(join(root, "main.yaml"), child) }, changed],
+  ];
+
+  test.each(SWAPS)("a child is refused: %s", async (_, swaps, why) => {
+    const load = () => loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
+    const { diagnostic } = await aroundOpen(child, swaps, load);
+    expect(diagnostic.message).toContain(why);
+    expect(diagnostic.message).not.toContain("SECRET");
+  });
+
+  test("a child is refused where the system can't tell where the open file is", async () => {
+    const { readlinkSync } = fs;
+    const spy = spyOn(fs, "readlinkSync").mockImplementation(((path: string) => {
+      if (!path.startsWith("/proc/self/fd/")) return readlinkSync(path);
+      throw Object.assign(new Error("ENOENT: no such file or directory, readlink"), { code: "ENOENT", syscall: "readlink", errno: -2 });
+    }) as typeof fs.readlinkSync);
+    try {
+      const load = () => loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
+      expect((await aroundOpen(child, { before: swapFile }, load)).diagnostic.message).toContain(outsideRoot);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test.each(SWAPS)("the flow of yian check --root is refused: %s", async (_, swaps, why) => {
+    let out = "";
+    const write = async (text: string) => void (out += text);
+    const io = { ...processIo(), env: NO_ENV, stdout: { write }, stderr: { write } } as CliIo;
+    expect(await aroundOpen(child, swaps, () => main(["check", "--root", root, child], io))).toBe(1);
+    expect(out).toContain(why);
+    expect(out).not.toContain("SECRET");
+  });
+});
 
 describe("loadConfined", () => {
   test("loads a flow and its uses: child inside the root", async () => {

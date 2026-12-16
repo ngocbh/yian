@@ -538,6 +538,8 @@ export function removeEmptyDir(dir: string): void {
 /** The first bytes of a regular file and the file's device and inode, as `readRegularFile` reads them. */
 export interface RegularFileHead {
   readonly bytes: Uint8Array;
+  /** Where the system says the open file is (`openFilePath`). */
+  readonly path: string | null;
   readonly dev: bigint;
   readonly ino: bigint;
   /** Whether it is a pipe, which only `pipeLimit` lets through. */
@@ -596,7 +598,7 @@ export async function readRegularFile(
       chunks.push(chunk.subarray(0, bytesRead));
       size += bytesRead;
     }
-    return { bytes: Buffer.concat(chunks), dev: stat.dev, ino: stat.ino, pipe };
+    return { bytes: Buffer.concat(chunks), path: openFilePath(handle.fd), dev: stat.dev, ino: stat.ino, pipe };
   } finally {
     await handle.close();
   }

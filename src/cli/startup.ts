@@ -381,15 +381,24 @@ const MAX_FILE_MIB = 512;
 /** The most MiB read of a pipe, as one may never end. */
 const MAX_PIPE_MIB = 64;
 
+/** @internal The text of the flow or inputs file at `path`, read as `readFlowFile` reads it. */
+export async function readFlowText(path: string, options: PipeOptions = {}): Promise<string> {
+  return (await readFlowFile(path, options)).text;
+}
+
 /**
- * @internal Read the flow or inputs file at `path` as strict UTF-8, a BOM kept, `\r\n` and `\r` read as `\n`.
+ * @internal Read the flow or inputs file at `path` as strict UTF-8, a BOM kept, `\r\n` and `\r` read as `\n`,
+ * and return its text with the path the system gives the file that was read (`openFilePath`), its device and inode.
  * With `pipes` it may be a pipe, such as a shell's `<(command)`, waited for until `signal` aborts.
  *
  * @throws {NotTextError} When it isn't UTF-8 text, is a file larger than `MAX_FILE_MIB`, is a pipe that
  *   gives nothing or more than `MAX_PIPE_MIB`, or is anything else, such as a device.
  * @throws {Error} A system error when the file can't be read, and `signal`'s reason once it aborts.
  */
-export async function readFlowText(path: string, { pipes = false, signal }: PipeOptions = {}): Promise<string> {
+export async function readFlowFile(
+  path: string,
+  { pipes = false, signal }: PipeOptions = {},
+): Promise<{ text: string; opened: string | null; dev: bigint; ino: bigint }> {
   const limit = MAX_FILE_MIB * 1024 * 1024;
   const pipeLimit = MAX_PIPE_MIB * 1024 * 1024;
   const tooLarge = () => new NotTextError(path, `larger than ${MAX_FILE_MIB} MiB`);
@@ -405,7 +414,7 @@ export async function readFlowText(path: string, { pipes = false, signal }: Pipe
   if (file.pipe && file.bytes.length === 0) {
     throw new NotTextError(path, "an empty pipe: nobody has it open for writing, or its command wrote nothing");
   }
-  return decodeFlowText(file.bytes, path);
+  return { text: decodeFlowText(file.bytes, path), opened: file.path, dev: file.dev, ino: file.ino };
 }
 
 /**

@@ -8,7 +8,7 @@
  * file system.
  */
 
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
@@ -19,7 +19,7 @@ import type { Env } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
 import { isSystemError, leavesRoot, resolvedPath, statOrNull } from "../platform.ts";
 import { isRecord, type Value } from "../typesys/values.ts";
-import { NotTextError, readFlowText } from "./startup.ts";
+import { NotTextError, readFlowFile } from "./startup.ts";
 
 /** The fills a root load takes (`loadFlow`'s `fill`, `fillText` and `id`); a child never takes them. */
 export type RootFills = Pick<LoadOptions, "fill" | "fillText" | "id">;
@@ -69,10 +69,31 @@ export async function loadConfinedText(
  *
  * @throws {LoadError} `compose.outside_root` for a path outside `root`.
  */
-export function confinedPath(root: string, path: string): string {
+function confinedPath(root: string, path: string): string {
   const resolved = resolveFlowPath(path);
   confinedLabel(root, resolved);
   return resolved;
+}
+
+/**
+ * Read the flow file at `path` as `readFlowText` does, and return its text. The path is checked before the
+ * read, as `confinedPath` checks it; a file or folder on it swapped for a symlink since opens another file, so
+ * the file that was read must be inside `root` too, and the path must still resolve to it.
+ *
+ * @throws {LoadError} `compose.outside_root` for a path outside `root`; `compose.load` for a file that changed.
+ * @throws {Error} As `readFlowText` throws.
+ */
+export async function readConfinedText(root: string, path: string): Promise<string> {
+  const resolved = confinedPath(root, path);
+  const { text, opened, dev, ino } = await readFlowFile(resolved);
+  // Told by the descriptor: the path can be swapped back, and out again between its resolving and its stat.
+  if (opened !== null) confinedLabel(root, opened);
+  const now = statSync(confinedPath(root, path), { bigint: true, throwIfNoEntry: false });
+  if (now?.dev !== dev || now.ino !== ino) {
+    const message = `${confinedLabel(root, resolved)} changed while it was read; load the flow again`;
+    throw new LoadError(new Diagnostic({ code: "compose.load", message }));
+  }
+  return text;
 }
 
 /**
@@ -148,7 +169,7 @@ async function loadConfinedSource(
   // once per path, exponentially many times. Only finished flows are kept; any failure ends the load.
   const done = loaded.get(resolved);
   if (done !== undefined) return done;
-  const text = given ?? (await readFlowText(resolved));
+  const text = given ?? (await readConfinedText(root, resolved));
   // The loader doesn't search `system.paths` when given a child resolver, so such a flow would
   // load differently from `yian run`.
   if (setsSystemPaths(parseSourceDocument(text, shown).root.value)) throw systemPathsError();

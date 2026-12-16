@@ -98,7 +98,7 @@ import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
 import { grantName } from "../tools/grants.ts";
 import { McpSdkMissingError } from "../tools/mcp.ts";
 import { registeredTools, type ToolEntry, toolGroups } from "../tools/registry.ts";
-import { confinedPath, inspectConfined, loadConfinedText, type RootFills } from "./confined_load.ts";
+import { inspectConfined, loadConfinedText, readConfinedText, type RootFills } from "./confined_load.ts";
 import {
   checkMcpSetName,
   configWarning,
@@ -1632,8 +1632,7 @@ async function checkFlow(
   let flow: ComposedFlow | null;
   try {
     // A flow outside the root is refused before it is read, as a confined load refuses it.
-    const real = root === undefined ? path : confinedPath(root, path);
-    const text = await readFlowText(real, { pipes: root === undefined });
+    const text = await (root === undefined ? readFlowText(path, { pipes: true }) : readConfinedText(root, path));
     const open = (inspected: TemplateReport) => inspected.holes.some((hole) => hole.filledBy === null);
     if (root === undefined) {
       const options = { ...flowFileOptions(path, env), ...fills };

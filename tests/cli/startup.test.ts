@@ -37,7 +37,7 @@ import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { inspectTemplate, type LoadOptions, loadFlow } from "../../src/compose/loader.ts";
 import { Diagnostic } from "../../src/diagnostics.ts";
 import { ApiKeyCredentials, AuthError, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
-import { beforeOpen } from "../helpers/before_open.ts";
+import { aroundOpen } from "../helpers/around_open.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
@@ -242,10 +242,8 @@ describe("readFlowText", () => {
 
   test("stops at 512 MiB in a file that grows once its size is checked", async () => {
     const path = sparse(0);
-    const message = beforeOpen(
-      path,
-      () => truncateSync(path, 5 * 1024 * MIB),
-      () => readFlowText(path).catch((error: Error) => error.message),
+    const message = aroundOpen(path, { before: () => truncateSync(path, 5 * 1024 * MIB) }, () =>
+      readFlowText(path).catch((error: Error) => error.message),
     );
     expect(await message).toBe(`${path} is larger than 512 MiB`);
   }, 60_000);

@@ -410,7 +410,8 @@ export interface RebuiltRequests {
 
 /**
  * Why a recorded model call's request can't be rebuilt:
- * - `settings`: it is a structured call, which its model's settings shape, and they can't be read;
+ * - `settings`: it is a structured call that a host's own model shaped in a way the log doesn't hold, and the
+ *   host's `models` can't build that model;
  * - `prompt`: the agent's prompt doesn't render;
  * - `skill`, `tool`: the agent is granted a skill or a tool that the run's start doesn't record;
  * - `offer`: the agent is granted an MCP server or a tool set, and its steps don't record the tools it
@@ -464,8 +465,8 @@ export interface RebuildCaps {
    */
   readonly listing?: (group: string, source: "mcp" | "host", digest: string) => ListedTools | null;
   /**
-   * Gives the invocation's structured target (`ModelAccess.structuredTarget`), or builds its model
-   * to read it off; the model is never called.
+   * Gives the invocation's structured target (`ModelAccess.structuredTarget`), or, when no request read off the
+   * recorded settings matches its digest, builds its model to read it off; the model is never called.
    */
   readonly models: ModelAccess | null;
   /** The declared type of each of the node's locals, as `NodeCaps.localTypes` gives it. */

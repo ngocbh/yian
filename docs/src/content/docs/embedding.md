@@ -2007,11 +2007,17 @@ it can check a guess of the key.
 More outcomes may come, so show one you don't know as it is.
 
 `agentCall` rebuilds the request from the log, and `digestMismatch` says whether it differs from the
-one the run made. When it can't rebuild it, `request` is `null` and `unrebuilt` says why:
+one the run made. It needs no key or login, so you can show a call whose connection has changed or is gone.
+Only a [structured](/agents/#structured-output) call on your own `models` may need them, as
+`agentCall(log, call, { models })`: when your `createModel` gives one of yian's models with other settings than
+the agent's `llm_config`, the log doesn't hold how that model was sent the schema. Without them the view shows
+the request those settings would make, with `digestMismatch: true`.
+
+When it can't rebuild the request, `request` is `null` and `unrebuilt` says why:
 
 | `unrebuilt` | The call |
 |---|---|
-| `settings` | It is a structured call, which its model's settings shape, and they can't be read, as when your `models` can't build the model |
+| `settings` | It is a structured call that needs your `models`, as above, and they can't build the model |
 | `prompt` | Its agent's prompt doesn't render |
 | `skill`, `tool` | Its agent is granted a skill or a tool that the log doesn't hold |
 | `offer` | Its agent is granted an MCP server or a tool set, and the log doesn't hold the tools it was offered |

@@ -100,6 +100,11 @@ export function structuredTarget(model: ChatModel): StructuredTarget {
   };
 }
 
+/** The targets of the models with no wire protocol, a host's own `ChatModel`: a plan for one reads no more of it. */
+export const NO_PROTOCOL_TARGETS: readonly StructuredTarget[] = (["native", "prompt"] as const).map((structuredOutput) =>
+  Object.freeze({ provider: "", model: "", protocol: null, block: null, subscription: false, structuredOutput }),
+);
+
 /** The request fields a plan sets; omitted ones are empty. */
 interface PlanFields {
   tools?: readonly ToolSpec[];

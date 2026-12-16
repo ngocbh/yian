@@ -15,7 +15,7 @@ import { ApiKeyCredentials } from "../src/llm_clients/auth/index.ts";
 import { advance, type AgentCallConnection, agentCall, agentCalls, complete, runFlow } from "../src/run.ts";
 import { pending } from "../src/tools/context.ts";
 import { answers, ConnectionRig } from "./helpers/connection_rig.ts";
-import { recording, serving, textReply, toolReply } from "./helpers/run_state_fixtures.ts";
+import { recording, responsesText, serving, textReply, toolReply } from "./helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-agent-call-connection-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -23,9 +23,9 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 let rigs = 0;
 const newRig = (vars: Record<string, string> = {}) => new ConnectionRig(join(dir, String(rigs++)), vars);
 
-/** A flow whose agent answers on `config`, after it asks the user when `asks`. */
-const flowOn = (config: string, asks = false) =>
-  loadFlow(`id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi${asks ? ", tools: [ask_user]" : ""}, llm_config: ${config}}\noutput: \${a.output}\n`);
+/** A flow whose agent answers on `config`, after it asks the user when `asks`; `output` is its type, when it isn't text. */
+const flowOn = (config: string, asks = false, output = "str") =>
+  loadFlow(`id: f\nname: f\nnodes:\n  a: {kind: agent, prompt: hi${asks ? ", tools: [ask_user]" : ""}, output: !${output} , llm_config: ${config}}\noutput: \${a.output}\n`);
 
 /** Save `name` to OpenAI at `endpoint`, with an organization, a project and a header; return its id. */
 async function saveFull(rig: ConnectionRig, name: string, endpoint: string): Promise<string> {
@@ -66,6 +66,38 @@ test("a call on a saved connection shows it as the log recorded it, with no key 
   const views = [agentCalls(rig.log), await agentCall(rig.log, agentCalls(rig.log)[0]!, { env: rig.env })];
   const text = JSON.stringify(views, (_, value) => (typeof value === "bigint" ? String(value) : value));
   for (const secret of ["sk-work-5a1f", "gw-work-77b2"]) expect(text).not.toContain(secret);
+});
+
+test.each([
+  ["a saved connection", "{connection: work}", toolReply("ScalarWrapper", '{"value": 3}')],
+  ["a saved connection, asked in the prompt", "{connection: work, structured_output: prompt}", responsesText('{"value": 3}')],
+  ["the environment's key", "{provider: openai, model: gpt-x}", toolReply("ScalarWrapper", '{"value": 3}')],
+])("a structured call on %s shows its request with the login there, replaced, gone and unreadable", async (_, config, reply) => {
+  const rig = newRig({ OPENAI_API_KEY: "sk-env-3c9d" });
+  await saveFull(rig, "work", "https://a.example/v1");
+  const models = recording(rig.env, reply);
+  const result = await runFlow(await flowOn(config, false, "int"), {}, { log: rig.log, env: rig.env, models });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const [call] = agentCalls(rig.log);
+  expect(call!.purpose).not.toBe("chat");
+  const text = async () => {
+    const view = await agentCall(rig.log, call!, { env: rig.env });
+    expect([view.unrebuilt, view.digestMismatch]).toEqual([null, false]);
+    return JSON.stringify(view, (_key, value) => (typeof value === "bigint" ? String(value) : value));
+  };
+
+  const shown = await text();
+  for (const secret of ["sk-work-5a1f", "gw-work-77b2", "sk-env-3c9d"]) expect(shown).not.toContain(secret);
+  await rig.store.remove("work");
+  await rig.save("work", "sk-b", { provider: "anthropic", model: "claude-test" });
+  rig.vars["OPENAI_API_KEY"] = "sk-other";
+  expect(await text()).toBe(shown);
+  await rig.store.remove("work");
+  delete rig.vars["OPENAI_API_KEY"];
+  expect(await text()).toBe(shown);
+  rig.spoil();
+  expect(await text()).toBe(shown);
+  expect(models.requests).toHaveLength(1);
 });
 
 test("a call on the environment's key shows that connection", async () => {

@@ -4529,9 +4529,9 @@ function callStartedAt(
  * the steps as recorded.
  *
  * A rebuilt request is checked against each attempt's purpose and `request_sha256`: a mismatch
- * returns it with `digestMismatch: true` rather than throwing. A structured call's request needs
- * no credential: the default model access reads its settings off the recorded config. A request
- * that can't be rebuilt is `null`, with the reason in `unrebuilt` and `digestMismatch: false`.
+ * returns it with `digestMismatch: true` rather than throwing. No request needs a credential: how a
+ * structured call sent its schema is read off the recorded config and the digest. A request that
+ * can't be rebuilt is `null`, with the reason in `unrebuilt` and `digestMismatch: false`.
  *
  * @param log The JSONL run log.
  * @param call `nodeId` and the `n` of any attempt of the call, such as an `agentCalls` entry.
@@ -4539,8 +4539,9 @@ function callStartedAt(
  *   they must be the ones the run recorded.
  * @param options.flow The flow, required when the run's flow was built in code, refused otherwise.
  * @param options.codeRoot As `foldRunLog`'s.
- * @param options.models Builds a structured call's model to read its plan off; never called
- *   (default `defaultModelAccess(env, { connections: false })`, as no store is read).
+ * @param options.models The run's own `models`, for a structured call whose schema its model sent in a way the
+ *   log doesn't hold: only then is the model built, to read that off, and never called (default
+ *   `defaultModelAccess(env, { connections: false })`, as no store is read).
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
  * @returns The call's view.

@@ -704,14 +704,16 @@ export class AgentNode extends Node {
   }
 
   /**
-   * Render one steer event through this agent's `render:` template over `${event}`, typed by
-   * `localTypes` (which holds `event`); `null` without one.
+   * Render one steer event through this agent's `render:` template over `${event}`, whose type
+   * `localTypes` holds under `STEER_INBOX_KEY`; `null` without one.
    */
   private steerRenderer(localTypes: ReadonlyMap<string, Type | null> | null = null): SteerRender | null {
     const template = this.steerRender;
     if (template === null) return null;
-    const declared = localDeclared(localTypes);
-    return (value) => renderTemplateRecord(template, { event: value } as ValueRecord, declared);
+    return (value) => {
+      const types = new Map([["event", localTypes?.get(STEER_INBOX_KEY) ?? null]]);
+      return renderTemplateRecord(template, { event: value } as ValueRecord, localDeclared(types));
+    };
   }
 
   /** Pick the steps of this agent's new messages (see `messageSteps` in `messages.ts`). */

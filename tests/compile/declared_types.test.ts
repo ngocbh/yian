@@ -10,6 +10,7 @@ import { itemDeclaredType, localTypes, poolDeclaredTypes } from "../../src/compi
 import { cloneChild } from "../../src/compile/expand.ts";
 import type { CompiledFlow } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import { STEER_INBOX_KEY } from "../../src/nodes/agent/node.ts";
 import { newMessagesType } from "../../src/typesys/types.ts";
 import { Type, typeEquals, ValueKind } from "../../src/typesys/values.ts";
 
@@ -145,6 +146,8 @@ nodes:
     steer_inbox:
       from: \${input.notes}
       render: "\${event.text}"
+    input:
+      event: \${a.output}
     prompt: Help.
     output: !str
   each:
@@ -181,8 +184,9 @@ test("a node's locals take their params' or bindings' declared types", async () 
   expect(localTypes(flow, flow.nodes.get("use")!)).toBe(use); // memoized per node
   expect([...use.keys()].sort()).toEqual(["output", "r", "t"]); // iterating computes every entry
   expectDeclares(localTypes(flow, flow.nodes.get("pick")!).get("__r0"), "opt"); // a searched CASE's hoisted root
-  const event = localTypes(flow, flow.nodes.get("chat")!).get("event");
-  expectDeclares(event, "text"); // the steer inbox's element type
+  const chat = localTypes(flow, flow.nodes.get("chat")!);
+  expectDeclares(chat.get(STEER_INBOX_KEY), "text"); // the steer inbox's element type, for `render:`
+  expectDeclares(chat.get("event"), "k"); // an input of that name has its own
   expectDeclares(localTypes(flow, flow.nodes.get(flow.endId)!).get("__assert_a"), "opt"); // a flow assert's local
   expect(localTypes(flow, flow.nodes.get("yes")!).get("anything")).toBeUndefined();
 });

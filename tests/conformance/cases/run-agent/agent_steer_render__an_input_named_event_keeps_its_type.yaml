@@ -1,0 +1,77 @@
+# An agent's input named `event` beside a steer inbox: the prompts and the asserts read the input,
+# a dict, and `render:` reads the steer event, a record whose absent `by` is null.
+kind: run
+flow: |
+  id: named
+  name: named
+  llm_config: {provider: openai, model: gpt-5.5}
+  typedefs:
+    Note: {text: str, by: Optional(str)}
+  input:
+    scores: !dict(str;int)
+    notes: !Inbox(Note)
+  nodes:
+    chat:
+      kind: agent
+      steer_inbox:
+        from: ${input.notes}
+        render: "${event.text}, by ${event.by :- 'nobody'}"
+      input:
+        event: ${input.scores}
+      system_prompt: Score ${event["b"]}.
+      prompt: Say ${event["a"]}.
+      asserts:
+      - event["a"] == 1
+      output: !str
+  output: ${chat.output}
+inputs:
+  scores: {a: 1, b: 2}
+run:
+  run_id: r1
+  num_workers: 0
+host:
+  sends:
+  - inbox: notes
+    event: {text: be brief}
+    after: {node: chat, model_call: 1}
+  models:
+    chat:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - type: text
+            text: draft
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - type: text
+            text: final
+        request:
+          messages:
+          - format: yian.message.v1
+            role: system
+            parts:
+            - type: text
+              text: Score 2.
+          - format: yian.message.v1
+            role: user
+            parts:
+            - type: text
+              text: Say 1.
+          - format: yian.message.v1
+            role: assistant
+            parts:
+            - type: text
+              text: draft
+          - format: yian.message.v1
+            role: user
+            parts:
+            - type: text
+              text: be brief, by nobody
+expect:
+  output:
+    status: succeeded
+    output: final

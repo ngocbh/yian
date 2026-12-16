@@ -1,0 +1,30 @@
+# A 403, such as for a model the key may not use, is provider.auth, as a 401 is. The crash sweep cuts
+# the run right after the failed model_call too: the resume reads the error from that step, which
+# holds its kind and message but no status, and gives the same code.
+kind: run
+flow: |
+  id: provider-permission
+  name: provider_permission
+  nodes:
+    write:
+      kind: agent
+      output: !str
+      llm_config: {provider: openai, model: gpt-5.5}
+      prompt: "Write a line."
+  output: ${write.output}
+env: {OPENAI_API_KEY: "<key:1>"}
+run: {run_id: r1, num_workers: 0}
+host:
+  models:
+    write:
+      agent:
+        - chunks: []
+          raise: {class: PermissionDeniedError, message: The key can't use this model, status: 403}
+expect:
+  output:
+    status: failed
+    failure:
+      code: provider.auth
+      message: The key can't use this model
+      node: write
+      frames: [{label: flow.yaml, range: [4, 3, 4, 8]}]

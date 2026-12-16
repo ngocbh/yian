@@ -364,6 +364,10 @@ describe("isAuthFailure", () => {
     ["provider-error-quota-403", new ProviderError("quota", "budget spent", { status: 403 }), false],
     ["wrapped-quota-403", new Error("wrapped", { cause: new ProviderError("quota", "spent", { status: 403 }) }), false],
     ["provider-error-permission-403", new ProviderError("permission", "forbidden", { status: 403 }), true],
+    // One read from a stream or the run log has no status.
+    ["provider-error-auth-no-status", new ProviderError("auth", "unauthorized"), true],
+    ["provider-error-permission-no-status", new ProviderError("permission", "forbidden"), true],
+    ["wrapped-permission-no-status", new Error("wrapped", { cause: new ProviderError("permission", "forbidden") }), true],
     ["not an object", "401", false],
     ["null", null, false],
   ];

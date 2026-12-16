@@ -286,6 +286,7 @@ test("a stop emits nothing more and rethrows the reason unmarked", async () => {
 test("modelFailureCode maps every provider error kind of a marked error", () => {
   const expected: Partial<Record<ErrorKind, FailureCode>> = {
     auth: "provider.auth",
+    permission: "provider.auth",
     rate_limit: "provider.rate_limit",
     quota: "provider.quota",
     overloaded: "provider.unavailable",

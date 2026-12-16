@@ -49,8 +49,9 @@ function read(link: object, name: string): unknown {
  * Missing means yian couldn't supply them, which it reports as an `AuthError`. Walks `error` and
  * its `cause` chain, since a wrapping error keeps the provider's as its cause; the walk stops at a
  * non-object, a repeated link, or after 16 links, so a cyclic or runaway chain ends. A link counts
- * when it is an `AuthError`, a link whose `kind` is `"auth"` (such as a `ProviderError` of kind
- * `auth`), or carries an integer `status` or `code` of 401 or 403, or of 400 with
+ * when it is an `AuthError`, a link whose `kind` is `"auth"` or `"permission"` (a `ProviderError`'s for
+ * a 401 and a 403; one read from a stream or the run log has no `status`), or carries an integer
+ * `status` or `code` of 401 or 403, or of 400 with
  * `api_key_invalid` in its text: Gemini reports an invalid key as a 400 whose only distinguishing
  * mark is that reason, so the substring match is deliberate. A link whose `kind` is `"refused"` or
  * `"quota"` doesn't count by its status: yian read that reply as a refusal or a spent budget, which
@@ -68,7 +69,7 @@ export function isAuthFailure(error: unknown): boolean {
       if (link instanceof AuthError) return true;
     } catch {}
     const kind = read(link, "kind");
-    if (kind === "auth") return true;
+    if (kind === "auth" || kind === "permission") return true;
     for (const name of kind === "refused" || kind === "quota" ? [] : ["status", "code"]) {
       const status = read(link, name);
       if (typeof status !== "number" || !Number.isInteger(status)) continue;

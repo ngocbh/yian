@@ -32,8 +32,8 @@
  * rebuilt from its `from` pointers, a take's from the sends it consumed and an AGENT's new messages
  * from its steps, with `PoolCommitRecord` (`runtime/log.ts`) to read the records
  * it returns, and the built-in message value (`Message`, `MessagePart`, `checkMessage`, which reads
- * a decoded `Message` back with its files, `checkConversation` and `ConversationError`, from
- * `nodes/agent/messages.ts`). For hosts that show an AGENT's model calls it exports `agentCalls`,
+ * a decoded `Message` back with its files, `checkConversation`, `ConversationError` and
+ * `endedByInterrupt`, from `nodes/agent/messages.ts`). For hosts that show an AGENT's model calls it exports `agentCalls`,
  * which lists a log's calls from its steps, and `agentCall`, which rebuilds one call's request and
  * reads its attempts, reply and tool results; for hosts that show one node of any kind, `nodeView`,
  * which reads one attempt's kind, status, times, inputs and outputs (`NodeView`, `NodeValue`,
@@ -332,6 +332,7 @@ export {
   checkConversation,
   checkMessage,
   ConversationError,
+  endedByInterrupt,
   type Message,
   type MessagePart,
 } from "./nodes/agent/messages.ts";

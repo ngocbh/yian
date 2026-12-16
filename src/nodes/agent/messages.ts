@@ -483,9 +483,26 @@ export function checkModelConversation(messages: readonly ConversationMessage[])
 
 /**
  * The message that ends an interrupted AGENT's new messages: the user's act, so the next turn's
- * history shows why the reply stopped.
+ * history shows why the reply stopped. Hosts carry it from run to run, so `endedByInterrupt` must
+ * know each text it has ever had.
  */
 export const INTERRUPTED_MARKER = "[interrupted by the user]";
+
+/**
+ * Whether an interrupt ended `messages`, a turn's or one AGENT's new messages: the last one is the
+ * `user` message yian ends an interrupted AGENT's with, by its one text and its missing author. An
+ * empty list gives `false`.
+ *
+ * Exact when the host gives each message it sends an `author`. Without one, a person's message with
+ * the same text looks the same when nothing follows it, as when its reply failed or was empty. The
+ * run's log tells exactly: the AGENT it stopped has an `interrupted` step.
+ */
+export function endedByInterrupt(messages: readonly Message[]): boolean {
+  const last = messages.at(-1);
+  if (last?.role !== "user" || last.author != null || last.parts.length !== 1) return false;
+  const part = last.parts[0]!;
+  return part.type === "text" && part.text === INTERRUPTED_MARKER;
+}
 
 /** A recorded AGENT step and its `n`, its place among the node's steps (numbered from 1). */
 export interface NumberedStep<S = ValueRecord> {

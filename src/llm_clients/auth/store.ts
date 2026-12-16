@@ -1876,9 +1876,9 @@ export class ConnectionStore {
   }
 
   /**
-   * Return the secret strings of the connection with `id`, as stored, without a refresh or a lock:
-   * an API key and its header values, subscription tokens (expired or not) and the account id, or
-   * nothing for a connection without a credential or no connection, so a caller can scrub them.
+   * Return every secret string of the connection with `id`, as stored, without a refresh or a lock, in
+   * no set order: an API key and its header values, or a subscription's tokens (expired or not) and
+   * account id; nothing for a connection without a credential or no connection. A caller can scrub them.
    *
    * @throws AuthError Storage fails (`StorageError`).
    */

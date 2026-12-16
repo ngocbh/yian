@@ -215,6 +215,15 @@ output:
 The tag is the value's type: a literal is checked when the flow loads, and a computed value
 when it runs. An entry with neither `kind:` nor a tag is a load error that shows the tag to add.
 
+A record written out under `!object` or a [union](/types/#unions) has the type of what you wrote.
+So `order: !Union(Buy;Sell) {action: buy, qty: 1}` is checked against the union, but its type is
+`{action: str, qty: int}`. You can read its `qty` without narrowing, but a child flow whose input is
+that union or a `Buy` doesn't take it. Either:
+
+- tag the entry with its member: `order: !Buy {action: buy, qty: 1}`;
+- or tag the binding that takes it: `order: !Union(Buy;Sell) ${order.output}`. Do this when the tag
+  field is computed, as in `action: ${input.side}`.
+
 ## Outputs
 
 `output:` says what the flow returns.

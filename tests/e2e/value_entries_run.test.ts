@@ -11,9 +11,12 @@
  * names a skipped node, while an embedded span renders a skipped read as empty text and an
  * unrouted entry with no reads always runs. A routed `call(...)` entry skips its lifted call with
  * it, and a resumed log replays an entry's recorded output.
+ *
+ * A record written out under a union's tag has the type of that record, so flows read its fields
+ * as they like; a slot of the union takes it under its member's tag or a tag on the binding.
  */
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -334,6 +337,57 @@ test("a routed entry reads a union member field its branch selects", async () =>
 
   expect((await runFlow(loaded, { kind: "buy" }, { env })).output).toEqual({ qty: 3n });
   expect((await runFlow(loaded, { kind: "sell" }, { env })).output).toEqual({ qty: 0n });
+});
+
+describe("a record written out under a union's tag", () => {
+  /** A flow whose entry `e` is `entry`, with `pass`, a child flow whose input `o` is a `type`, and `rest`. */
+  const entryFlow = (entry: string, rest: string, type = "Union(Buy;Sell)") =>
+    "id: f\nname: f\ntypedefs:\n" +
+    "  Buy: {action: Literal(buy), qty: int}\n  Sell: {action: Literal(sell), price: float}\n" +
+    "input: {side: !str }\n" +
+    `defs:\n  pass:\n    input: {o: !${type} }\n    nodes: {n: !str ok}\n    output: \${input.o}\n` +
+    `nodes:\n  e: ${entry}\n${rest}`;
+  const call = (binding: string) => `  c: {kind: call, call: pass, input: {o: ${binding}}}\noutput: \${c.output}\n`;
+  const UNION = "!Union(Buy;Sell) {action: buy, qty: 1}";
+  const BUY = { action: "buy", qty: 1n };
+
+  test("is typed as that record: its fields are read without narrowing, and its tag field is text", async () => {
+    expect(await run(entryFlow(UNION, "output: ${e.output.qty + 1}\n"), { side: "buy" })).toBe(2n);
+    const loop =
+      '  l: {kind: loop, times: 2, input: {a: "${e.output.action}"}, nodes: {n: !str ok}, output: {a: sell}}\n' +
+      "output: ${l.output.a}\n";
+    expect(await run(entryFlow(UNION, loop), { side: "buy" })).toBe("sell");
+    const joined = "output: \"${[e.output.action, input.side]}\"\n";
+    expect(await run(entryFlow(UNION, joined), { side: "sell" })).toEqual(["buy", "sell"]);
+  });
+
+  test("is checked against the union: what is written when the flow loads, what is computed when it runs", async () => {
+    const read = "output: ${e.output.qty}\n";
+    await expect(loadFlow(entryFlow("!Union(Buy;Sell) {action: hold, qty: 1}", read), { env })).rejects.toThrow('"hold"');
+    const computed = entryFlow('!Union(Buy;Sell) {action: "${input.side}", qty: 1}', read);
+    expect(await run(computed, { side: "buy" })).toBe(1n);
+    expect((await runText(computed, { side: "hold" })).failure?.message).toContain('"hold"');
+  });
+
+  test("doesn't go into a child flow's union input as it is", async () => {
+    const error = await rejected(loadFlow(entryFlow(UNION, call('"${e.output}"')), { env }));
+    expect((error as Error).message).toEndWith(`, source is '{"action":str,"qty":int}'`);
+  });
+
+  test.each([
+    ["the union", "Union(Buy;Sell)", '"${e.output}"', BUY],
+    ["the member", "Buy", '"${e.output}"', BUY],
+    ["the tag's Literal", "Literal(buy)", '"${e.output.action}"', "buy"],
+  ])("tagged with its member, it goes into an input of %s", async (_name, type, binding, expected) => {
+    expect(await run(entryFlow("!Buy {action: buy, qty: 1}", call(binding), type), { side: "buy" })).toEqual(expected);
+  });
+
+  test("goes into a union input under a tag on the binding, also when the run computes its tag field", async () => {
+    const tagged = call('!Union(Buy;Sell) "${e.output}"');
+    expect(await run(entryFlow(UNION, tagged), { side: "buy" })).toEqual(BUY);
+    const computed = '!Union(Buy;Sell) {action: "${input.side}", qty: 1}';
+    expect(await run(entryFlow(computed, tagged), { side: "buy" })).toEqual(BUY);
+  });
 });
 
 const CALL_FLOW =

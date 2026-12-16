@@ -12,6 +12,9 @@
  * The node's output contract is its tag, except that a bare `!object` over a written-out mapping
  * keeps the record the mapping spells, so reading a field it doesn't have is a load error.
  * `!object ${x.output}`, a value from elsewhere, stays `object`, and a `!dict(...)` stays its dict.
+ * A `!Union(...)` over a written-out mapping keeps that record too, not the union or its member: a
+ * read of a field only its member has needs no narrowing, and a loop seeded with the tag field's
+ * text can carry another text. A slot of the union takes the value under a tag of its own.
  *
  * An empty key in the record a bare `!object` keeps is a load error at the entry, since no record
  * field can be named "" and dropping the record would quietly stop checking its reads. A `!dict`

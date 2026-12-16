@@ -4,7 +4,6 @@ import { Buffer } from "node:buffer";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 // The default import keeps calls patchable by test spies.
 import fs from "node:fs";
-import os from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 
@@ -14,6 +13,8 @@ import {
   FileLockError,
   type FileLock,
   homeDir,
+  isLocked,
+  lockFile,
   realScheduler,
   type Scheduler,
   sqliteErrorCode,
@@ -440,143 +441,71 @@ function spacedJson(value: unknown): string {
   return `{${entries.map(([key, item]) => `${spacedJson(key)}: ${spacedJson(item)}`).join(", ")}}`;
 }
 
-/** The file in a sign-in's folder that names the process that made it (`Owner`). */
-const OWNER = "owner.json";
+/** What Linux's `statfs` calls the disks that one machine mounts at a time: ext2 to ext4, XFS, Btrfs, F2FS and ZFS. */
+const OWN_DISKS: readonly number[] = [0xef53, 0x58465342, 0x9123683e, 0xf2f52010, 0x2fc12fc1];
 
 /**
- * A process, as the folder of a sign-in it makes records it: its machine's name, for people to read, and its
- * PID; on Linux also the machine's boot, its PID and time namespaces, and when it started, in clock ticks after
- * boot. A PID names it only in that boot, which no other machine has, and those namespaces; its start tells it
- * from a later process with its PID. Elsewhere those are `null`.
+ * Return a name for the processes that see each other's locks on the files in `folder`: where two get the same
+ * name, a lock that one finds free isn't held by the other. It is `disk` on a disk that one machine mounts at a
+ * time, since whatever held a lock there before ended with its boot. On any other disk of Linux, whose locks may
+ * not reach the other machines that mount it, it is this boot and the disk's device. `null` where neither shows.
  */
-interface Owner {
-  readonly host: string;
-  readonly boot: string | null;
-  readonly pidNs: string | null;
-  readonly timeNs: string | null;
-  readonly pid: number;
-  readonly start: string | null;
-}
-
-/** What Linux's `/proc` says of a process: its state, such as `S` or `Z` for a zombie, and when it started. */
-interface ProcessStat {
-  readonly state: string;
-  readonly start: string;
-}
-
-/** Whether `/proc` is this PID namespace's: in one that kept an outer `/proc`, a PID there is another process. */
-function ownProc(): boolean {
+function lockReach(folder: string): string | null {
   try {
-    return fs.readlinkSync("/proc/self") === String(process.pid);
+    const { dev } = fs.statSync(folder);
+    if (process.platform === "darwin") {
+      const disks = fs.readdirSync("/dev").filter((name) => /^disk[0-9]/.test(name));
+      const infos = disks.map((name) => fs.statSync(`/dev/${name}`));
+      return infos.some((info) => info.isBlockDevice() && info.rdev === dev) ? "disk" : null;
+    }
+    if (process.platform !== "linux") return null;
+    if (OWN_DISKS.includes(fs.statfsSync(folder).type)) return "disk";
+    const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(boot) ? `${boot}-${dev}` : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Return the name of the lock a sign-in holds in its folder, where its `lockReach` is `reach`. */
+function loginLock(reach: string | null): string {
+  return `login.${reach ?? "unknown"}.lock`;
 }
 
 /**
- * Return what Linux's `/proc` says of the process `pid`; `null` elsewhere, for none, or if `/proc` isn't this
- * PID namespace's.
+ * The locks this process holds in its sign-ins' folders. One that nothing refers to would be collected, and
+ * collecting it lets go of it, though its caller may have kept only the folder's path.
  */
-function processStat(pid: number): ProcessStat | null {
-  if (!ownProc()) return null;
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    // Its 3rd and 22nd fields, counting the name in parentheses, which may hold spaces and parentheses, as the 2nd.
-    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    const [state, start] = [fields[0], fields[19]];
-    const valid = state !== undefined && /^[A-Za-z]$/.test(state) && start !== undefined && /^[0-9]+$/.test(start);
-    return valid ? { state, start } : null;
-  } catch {
-    return null;
-  }
+const heldLogins = new Set<FileLock>();
+
+/** How long after a folder of a sign-in was last touched it counts as left, if its lock can't say. */
+const LOGIN_LEFT_MS = 3_600_000;
+/** How often a running sign-in touches its folder. */
+const LOGIN_TOUCH_MS = 600_000;
+
+/** The private folder of a sign-in, whose lock this process holds (`makeLoginFolder`). */
+export interface LoginFolder {
+  /** Its absolute path. */
+  readonly path: string;
+  /**
+   * Delete what it holds, let go of its lock and remove it. Again, it deletes what was made there since.
+   *
+   * @throws The `fs` error of what can't be deleted, such as the login. The lock is free then, so a later
+   *   sweep tries again.
+   */
+  remove(): void;
+  [Symbol.dispose](): void;
 }
 
-/** Return this boot of this machine, as Linux names it, or `null`: another machine's differs, whatever its name. */
-function bootId(): string | null {
-  try {
-    const id = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    return /^[0-9a-f-]{36}$/.test(id) ? id : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Return the namespace of `kind` this process is in, as Linux names it; `null` elsewhere, or where there is none. */
-function namespace(kind: "pid" | "time"): string | null {
-  try {
-    return fs.readlinkSync(`/proc/self/ns/${kind}`);
-  } catch {
-    return null;
-  }
-}
-
-/** Return this process, as a sign-in's folder records it. */
-function thisProcess(): Owner {
-  return {
-    host: os.hostname(),
-    boot: bootId(),
-    pidNs: namespace("pid"),
-    timeNs: namespace("time"),
-    pid: process.pid,
-    start: processStat(process.pid)?.start ?? null,
-  };
-}
-
-/** Return the process that made the sign-in's folder `folder`, from its `owner.json`; `null` when it names none. */
-function readOwner(folder: string): Owner | null {
-  let fd: number;
-  try {
-    // Never through a link, and never waiting for a pipe's writer.
-    const { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
-    fd = fs.openSync(join(folder, OWNER), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-  } catch {
-    return null;
-  }
-  try {
-    const info = fs.fstatSync(fd);
-    if (!info.isFile() || info.size > 4096) return null;
-    const owner: unknown = JSON.parse(fs.readFileSync(fd, "utf8"));
-    if (!isRecord(owner)) return null;
-    const { host, boot, pidNs, timeNs, pid, start } = owner;
-    const text = (value: unknown) => typeof value === "string" || value === null;
-    // A PID of 0 or below would name a process group.
-    const valid =
-      typeof host === "string" &&
-      [boot, pidNs, timeNs, start].every(text) &&
-      Number.isInteger(pid) &&
-      (pid as number) > 0;
-    return valid ? ({ host, boot, pidNs, timeNs, pid, start } as Owner) : null;
-  } catch {
-    return null;
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {}
-  }
-}
-
-/**
- * Whether `owner`, which made a sign-in's folder, has `"ended"` or is `"running"`, as `self`, this process,
- * can show; `"unknown"` if it can show neither. Never for another boot's or another namespace's, where its PID
- * names another process or none, and its start reads otherwise; nor where the boot or the PID namespace can't
- * be read, as off Linux.
- */
-function ownerState(owner: Owner, self: Owner): "ended" | "running" | "unknown" {
-  // The boot tells machines apart, whatever their names, and the namespaces containers: a name alone can't.
-  if (self.boot === null || self.pidNs === null) return "unknown";
-  if (owner.boot !== self.boot || owner.pidNs !== self.pidNs || owner.timeNs !== self.timeNs) return "unknown";
-  try {
-    process.kill(owner.pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return "ended";
-  }
-  const now = processStat(owner.pid);
-  if (now === null) return "unknown";
-  // A zombie has ended, whichever process it was.
-  if (now.state === "Z" || now.state === "X") return "ended";
-  if (owner.start === null) return "unknown";
-  // A process that started at another time has had the PID since.
-  return now.start === owner.start ? "running" : "ended";
+/** A folder that a sign-in made beside a store, as `listLoginFolders` finds it. */
+export interface LoginFolderInfo {
+  /** Its absolute path. */
+  readonly path: string;
+  /**
+   * `running` while its sign-in holds its lock; `ended` once that lock is free, or, where that shows nothing,
+   * an hour after the folder was last touched, which a running sign-in does every ten minutes; `unknown` until then.
+   */
+  readonly state: "running" | "ended" | "unknown";
 }
 
 /**
@@ -841,49 +770,101 @@ class PrivateFile {
     }
   }
 
-  /**
-   * Make the private folder of a sign-in to this store, holding only `owner.json`, which names this process
-   * (`Owner`), and return its path.
-   */
-  loginFolder(): string {
-    const folder = access(() => fs.mkdtempSync(join(dirname(this.path), this.#login)));
+  /** Make the private folder of a sign-in to this store, holding only its lock, which this process holds. */
+  loginFolder(): LoginFolder {
+    const parent = dirname(this.path);
+    const path = access(() => fs.mkdtempSync(join(parent, this.#login)));
+    const name = loginLock(lockReach(parent));
+    let lock: FileLock | undefined;
     try {
-      access(() => fs.writeFileSync(join(folder, OWNER), JSON.stringify(thisProcess()), { mode: 0o600, flag: "wx" }));
-    } catch (error) {
+      lock = lockFile(join(path, "new.lock"), { private: true });
+      // It gets its name once it is held, so one of this name that is free has lost its holder.
+      fs.renameSync(join(path, "new.lock"), join(path, name));
+    } catch {
+      lock?.release();
       try {
-        fs.rmSync(folder, { recursive: true, force: true });
+        fs.rmSync(path, { recursive: true, force: true });
       } catch {
-        // A sign-in an hour later removes it.
+        // It holds no login, and a later sweep removes it.
       }
-      throw error;
+      throw accessError();
     }
-    return folder;
+    const held = lock;
+    heldLogins.add(held);
+    const touched = setInterval(() => {
+      const now = this.scheduler.now() / 1000;
+      try {
+        fs.utimesSync(path, now, now);
+      } catch {
+        // Removed meanwhile, as `delete` does.
+      }
+    }, LOGIN_TOUCH_MS);
+    touched.unref();
+    const remove = () => {
+      clearInterval(touched);
+      try {
+        // The login goes first, while the folder still reads as a running sign-in's.
+        for (const entry of fs.existsSync(path) ? fs.readdirSync(path) : []) {
+          if (entry !== name) fs.rmSync(join(path, entry), { recursive: true, force: true });
+        }
+      } finally {
+        // Then the lock: NFS keeps a folder that holds an open file.
+        held.release();
+        heldLogins.delete(held);
+      }
+      fs.rmSync(path, { recursive: true, force: true });
+    };
+    return { path, remove, [Symbol.dispose]: remove };
   }
 
   /**
-   * Remove from `directory` the folders that sign-ins to this store made (`loginFolder`), and return how
-   * many: with `age`, those whose process has ended and those at least `age` milliseconds old whose process
-   * can't be shown to be running; without it, all. Only this user's folders go, never what a link of such a
-   * name points to, and one that can't go stays.
+   * Return the folders that sign-ins to this store made in `directory` (`loginFolder`), by name, with how each
+   * stands: only this user's, and never what a link of such a name points to.
    */
-  sweepLogins(directory: Directory, age?: number): number {
+  loginFolders(directory: Directory): LoginFolderInfo[] {
     this.checkSameDirectory(directory);
-    const folder = dirname(this.path);
-    const self = thisProcess();
-    let removed = 0;
-    for (const name of access(() => fs.readdirSync(folder))) {
-      // The whole name `mkdtemp` gives, so no folder of a user's own goes.
-      if (!name.startsWith(this.#login) || !/^[A-Za-z0-9]{6}$/.test(name.slice(this.#login.length))) continue;
-      const path = join(folder, name);
+    const parent = dirname(this.path);
+    // The whole name `mkdtemp` gives, so no folder of a user's own counts.
+    const ours = (name: string) => name.startsWith(this.#login) && /^[A-Za-z0-9]{6}$/.test(name.slice(this.#login.length));
+    const names = access(() => fs.readdirSync(parent)).filter(ours).sort(compareCodeUnits);
+    const here = names.length > 0 ? lockReach(parent) : null;
+    return names.flatMap((name): LoginFolderInfo[] => {
+      const path = join(parent, name);
       try {
         const info = fs.lstatSync(path);
-        if (!info.isDirectory() || info.uid !== process.getuid!()) continue;
-        if (age !== undefined) {
-          const owner = readOwner(path);
-          const state = owner === null ? "unknown" : ownerState(owner, self);
-          // A new folder whose process can't be shown to have ended may be one being made, or another machine's.
-          if (state === "running" || (state === "unknown" && this.scheduler.now() - info.mtimeMs < age)) continue;
-        }
+        if (!info.isDirectory() || info.uid !== process.getuid!()) return [];
+        return [{ path, state: this.#loginState(path, info.mtimeMs, here) }];
+      } catch {
+        // Gone meanwhile.
+        return [];
+      }
+    });
+  }
+
+  /** How the sign-in stands whose folder `path` was touched at `touched`, as a process whose `lockReach` is `here` can tell. */
+  #loginState(path: string, touched: number, here: string | null): LoginFolderInfo["state"] {
+    try {
+      const lock = fs.readdirSync(path).find((name) => /^login\.[0-9a-z-]+\.lock$/.test(name));
+      if (lock !== undefined) {
+        if (isLocked(join(path, lock))) return "running";
+        if (here !== null && lock === loginLock(here)) return "ended";
+      }
+    } catch {
+      // A lock that can't be read shows nothing.
+    }
+    // One being made, an older yian's, or another machine's, whose lock may not reach this one.
+    return this.scheduler.now() - touched >= LOGIN_LEFT_MS ? "ended" : "unknown";
+  }
+
+  /**
+   * Remove from `directory` the folders of sign-ins to this store that ended (`loginFolders`), or with `all` every
+   * one, and return how many went. One that can't go stays.
+   */
+  sweepLogins(directory: Directory, all = false): number {
+    let removed = 0;
+    for (const { path, state } of this.loginFolders(directory)) {
+      if (!all && state !== "ended") continue;
+      try {
         fs.rmSync(path, { recursive: true, force: true });
         removed++;
       } catch {
@@ -914,8 +895,8 @@ class PrivateFile {
           throw accessError();
         }
       };
-      // Without the lock, which a sign-in doesn't hold either.
-      const signIns = this.sweepLogins(directory);
+      // Without the store's lock, which a sign-in doesn't hold either.
+      const signIns = this.sweepLogins(directory, true);
       if (!exists(this.path) && !exists(`${this.path}.lock`)) {
         // Missing files in a swapped-in directory say nothing about the checked one.
         this.checkSameDirectory(directory);
@@ -1248,20 +1229,54 @@ export function checkReplaces(saved: SavedConnection, provider: string): void {
 }
 
 /**
- * Make a private folder beside the file of `store`, which names only the process that made it, for a store
- * that holds a login until it is checked and copied to `store` (`addFrom`), and return its path. The caller
- * removes it; first the ones that killed sign-ins to `store` left are removed: those whose process has ended,
- * and those an hour old whose process can't be shown to be running.
+ * Make a private folder beside the file of `store`, for a store that holds a login until it is checked and copied
+ * to `store` (`addFrom`). Until its `remove`, which the caller calls, or this process ends, however it ends, the
+ * folder's lock says that the sign-in runs. First the folders of sign-ins to `store` that ended are removed, as
+ * `removeEndedLoginFolders` does.
+ *
+ * Never open the lock, the folder's one file: closing it again would let go of it.
  *
  * @throws AuthError The folder of `store` isn't private, or storage fails.
  */
-export function makeLoginFolder(store: ConnectionStore): string {
+export function makeLoginFolder(store: ConnectionStore): LoginFolder {
   const file = new PrivateFile(store.path, {});
   const directory = file.openDirectory(true)!;
   try {
-    // A check takes a minute or two, so an hour-old folder whose process can't be shown to run is a killed sign-in's.
-    file.sweepLogins(directory, 3_600_000);
+    file.sweepLogins(directory);
     return file.loginFolder();
+  } finally {
+    closeFd(directory.fd);
+  }
+}
+
+/**
+ * List the folders that sign-ins to `store` made beside its file (`makeLoginFolder`), by name, each with whether
+ * its sign-in still runs; never what one holds. Changes nothing.
+ *
+ * @throws AuthError The folder of `store` isn't private, or storage fails.
+ */
+export function listLoginFolders(store: ConnectionStore): readonly LoginFolderInfo[] {
+  return besideStore(store, [], (file, directory) => file.loginFolders(directory));
+}
+
+/**
+ * Remove the folders beside the file of `store` that `listLoginFolders` calls `ended`, each with the login a killed
+ * sign-in may have left in it, and return how many went; one that can't be removed stays. Every sign-in and every
+ * edit of `store` does the same; a host that starts may do neither.
+ *
+ * @throws AuthError The folder of `store` isn't private, or storage fails.
+ */
+export function removeEndedLoginFolders(store: ConnectionStore): number {
+  return besideStore(store, 0, (file, directory) => file.sweepLogins(directory));
+}
+
+/** Return what `body` returns for the file of `store` in its checked folder, or `none` when there is no folder. */
+function besideStore<T>(store: ConnectionStore, none: T, body: (file: PrivateFile, directory: Directory) => T): T {
+  const file = new PrivateFile(store.path, {});
+  const directory = file.openDirectory();
+  if (directory === null) return none;
+  try {
+    return body(file, directory);
   } finally {
     closeFd(directory.fd);
   }
@@ -1441,7 +1456,7 @@ export class ConnectionStore {
       return await this.#file.locked(() => {
         this.#file.sweep(directory);
         // Those of killed sign-ins, so a login never checked doesn't stay beside the saved ones.
-        this.#file.sweepLogins(directory, Number.POSITIVE_INFINITY);
+        this.#file.sweepLogins(directory);
         const saved = this.#file.load(directory, this.#parse) ?? emptyStore();
         const result = change(saved);
         this.#file.write(directory, dumpStore(saved));

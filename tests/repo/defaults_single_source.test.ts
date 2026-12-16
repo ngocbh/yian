@@ -168,6 +168,9 @@ const ALLOWED: Record<string, string> = {
   "llm_clients/auth/openai.ts: OpenAIAuth.browserLogin.timeoutMs": "sign-in timeout",
   "llm_clients/auth/openai.ts: OpenAIAuth.deviceLogin.timeoutMs": "sign-in timeout",
   "llm_clients/auth/refreshes.ts: LOCK_TIMEOUT_MS": "file lock timeout",
+  "llm_clients/auth/store.ts: LOGIN_LEFT_MS": "when a sign-in's folder whose lock shows nothing counts as left",
+  "llm_clients/auth/store.ts: LOGIN_TOUCH_MS": "how often a running sign-in touches its folder, well within that",
+  "llm_clients/auth/store.ts: OWN_DISKS": "Linux's numbers for kinds of disks",
   "runtime/run_index.ts: DEFAULT_TIMEOUT_MS": "run index lock timeout, a host call's timeoutMs",
   "runtime/run_index.ts: BATCH_RUNS": "runs an index update reads between commits, so readers see its rows as it goes",
   "typesys/event_limit.ts: MAX_EVENT_BYTES":

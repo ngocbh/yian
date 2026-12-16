@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
@@ -40,14 +40,16 @@ import {
   type ConnectionStoreOptions,
   StorageError,
   type StoredConnection,
+  listLoginFolders,
   makeLoginFolder,
   type RefreshWait,
+  removeEndedLoginFolders,
   waitForRefreshes,
 } from "../../src/llm_clients/auth/store.ts";
 import { resolveModelConfig } from "../../src/llm_clients/connection.ts";
 import { checkConnectionName, checkRequestedName } from "../../src/llm_clients/connection_settings.ts";
 import { SUBSCRIPTION_ENDPOINT } from "../../src/llm_clients/endpoints.ts";
-import { type FileLock, lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
+import { type FileLock, isLocked, lockFile, realScheduler, type Scheduler, USER_AGENT, virtualScheduler } from "../../src/platform.ts";
 import { parseJson } from "../../src/typesys/json.ts";
 import { SCENARIOS } from "./auth_both_runtimes.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
@@ -92,8 +94,10 @@ test("auth/index.ts exports the auth package names", async () => {
     "REFRESH_LIMIT_MS",
     "isAuthFailure",
     "isStorageError",
+    "listLoginFolders",
     "makeLoginFolder",
     "onRefreshes",
+    "removeEndedLoginFolders",
     "waitForRefreshes",
   ]);
 });
@@ -1544,7 +1548,7 @@ describe("ConnectionStore", () => {
 
   test("makeLoginFolder makes a private folder, after removing killed sign-ins' ones an hour old", () => {
     const { folder, outside, ours, others } = loginLeftovers();
-    const made = makeLoginFolder(new ConnectionStore(file));
+    const { path: made } = makeLoginFolder(new ConnectionStore(file));
     expect(dirname(made)).toBe(folder);
     expect(basename(made).slice(0, ours.length)).toBe(ours);
     expect(basename(made).slice(ours.length)).toMatch(/^[A-Za-z0-9]{6}$/);
@@ -1575,9 +1579,9 @@ describe("ConnectionStore", () => {
   });
 
   test("a sign-in's folder that can't be removed stops neither a sign-in nor a delete", async () => {
-    const { folder, ours } = loginLeftovers();
     const store = new ConnectionStore(file);
     await store.add("work", openaiKey());
+    const { folder, ours } = loginLeftovers();
     const remove = fs.rmSync;
     const spy = spyOn(fs, "rmSync").mockImplementation((path, options) => {
       if (basename(path as string) === `${ours}aaaaaa`) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
@@ -1585,7 +1589,7 @@ describe("ConnectionStore", () => {
     });
     let made: string;
     try {
-      made = makeLoginFolder(store);
+      made = makeLoginFolder(store).path;
       // The one that stays isn't counted.
       expect(await store.delete()).toEqual({ removed: "file", signIns: 2 });
     } finally {
@@ -1616,7 +1620,7 @@ describe("ConnectionStore", () => {
       fs.writeFileSync(join(folder, name), "sk-old");
       fs.utimesSync(join(folder, name), minutesAgo(61), minutesAgo(61));
     }
-    const made = makeLoginFolder(new ConnectionStore(file));
+    const { path: made } = makeLoginFolder(new ConnectionStore(file));
     expect(fs.readdirSync(folder).sort()).toEqual([...temporaries, ...logins, basename(made)].sort());
     // An edit under the lock sweeps the temporary that names this store, and delete the older one too.
     const store = new ConnectionStore(file);
@@ -1627,339 +1631,443 @@ describe("ConnectionStore", () => {
     expect(fs.readdirSync(folder).sort()).toEqual([...logins, "auth.json.lock"].sort());
   });
 
-  test("makeLoginFolder names the process that made it, before anything else is in it", () => {
-    const made = makeLoginFolder(new ConnectionStore(file));
-    expect(fs.readdirSync(made)).toEqual(["owner.json"]);
-    expect(fs.statSync(join(made, "owner.json")).mode & 0o777).toBe(0o600);
-    const owner = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
-    const linux = process.platform === "linux";
-    const link = (path: string) => (fs.existsSync(path) ? fs.readlinkSync(path) : null);
-    expect(owner).toEqual({
-      host: hostname(),
-      boot: linux ? fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() : null,
-      pidNs: linux ? fs.readlinkSync("/proc/self/ns/pid") : null,
-      timeNs: linux ? link("/proc/self/ns/time") : null,
-      pid: process.pid,
-      start: linux ? expect.stringMatching(/^[0-9]+$/) : null,
-    });
-  });
+  /** The folder `tag`, six characters, of a sign-in to the store. */
+  const loginPath = (tag: string) => join(tmp, "auth", `${temporaryPrefix("auth.json")}login-${tag}`);
 
-  /** A process that has ended: its PID, which nothing has for now. */
-  function endedPid(): number {
-    const ended = spawnSync(process.execPath, ["-e", ""], { env: { HOME: tmp, TMPDIR: tmp }, timeout: 20_000 });
-    expect(ended.status).toBe(0);
-    return ended.pid!;
-  }
-
-  /**
-   * Lay out beside the store, all made now, sign-ins' folders whose `owner.json` names this process or
-   * another one, and return which go: the ones whose process has ended, or, where a process's start can be
-   * read, has the PID now but started at another time.
-   */
-  function owned() {
-    const folder = join(tmp, "auth");
-    const ours = `${temporaryPrefix("auth.json")}login-`;
-    const made = makeLoginFolder(new ConnectionStore(file));
-    const self = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
-    fs.rmSync(made, { recursive: true });
-    const ended = endedPid();
-    const marked: Record<string, unknown> = {
-      self,
-      ended: { ...self, pid: ended },
-      // A process that has the PID now, if its start doesn't match: the parent, or this one.
-      parentStarted: { ...self, pid: process.ppid, start: null },
-      parentReused: { ...self, pid: process.ppid, start: "1" },
-      selfReused: { ...self, start: "1" },
-      // Another machine's, or another PID namespace's: its PID says nothing here.
-      elsewhere: { ...self, pid: ended, host: `${self.host}-other`, boot: "11111111-1111-4111-8111-111111111111" },
-      namespace: { ...self, pid: ended, pidNs: "pid:[1]" },
-      // This machine's, renamed since: its name is for people to read.
-      renamed: { ...self, pid: ended, host: `${self.host}-renamed` },
-      // Another machine of the same name, whose first PID namespace has the same name as ours.
-      sameName: { ...self, pid: ended, boot: "00000000-0000-4000-8000-000000000000" },
-      // Another time namespace, where a start reads otherwise; or none, where we have one.
-      time: { ...self, pid: ended, timeNs: self.timeNs === null ? "time:[1]" : null },
-      // A PID that would signal a group, or none.
-      zero: { ...self, pid: 0 },
-      negative: { ...self, pid: -1 },
-      text: { ...self, pid: String(ended) },
-      fraction: { ...self, pid: ended + 0.5 },
-    };
-    const names = Object.fromEntries(Object.keys(marked).map((key, index) => [key, `${ours}${"abcdefghijklmnop"[index]}AAAAA`]));
-    for (const [key, owner] of Object.entries(marked)) {
-      fs.mkdirSync(join(folder, names[key]!), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(join(folder, names[key]!, "owner.json"), JSON.stringify(owner), { mode: 0o600 });
-      fs.writeFileSync(join(folder, names[key]!, "auth.json"), "sk-left");
-    }
-    const odd: Record<string, (path: string) => void> = {
-      // Being made: no owner yet.
-      unmarked: () => {},
-      malformed: (path) => fs.writeFileSync(path, "{"),
-      // An ended process's, through a link, which isn't followed.
-      link: (path) => {
-        fs.writeFileSync(join(tmp, "ended.json"), JSON.stringify({ ...self, pid: ended }));
-        fs.symlinkSync(join(tmp, "ended.json"), path);
-      },
-      // Never opened to wait for a writer.
-      pipe: (path) => execFileSync("mkfifo", ["-m", "600", path], { env: { PATH: "/usr/bin:/bin" } }),
-    };
-    for (const [index, [key, make]] of Object.entries(odd).entries()) {
-      names[key] = `${ours}${"qrst"[index]}AAAAA`;
-      fs.mkdirSync(join(folder, names[key]!), { mode: 0o700 });
-      make(join(folder, names[key]!, "owner.json"));
-    }
-    // Off Linux nothing tells this machine from another of its name, so none goes before the hour.
-    const linux = process.platform === "linux";
-    const gone = (linux ? ["ended", "parentReused", "selfReused", "renamed"] : []).map((key) => names[key]!);
-    return { folder, names: Object.values(names), gone };
-  }
-
-  test.each([
-    ["an edit", (store: ConnectionStore) => store.add("work", openaiKey())],
-    ["a sign-in", (store: ConnectionStore) => makeLoginFolder(store)],
-  ])("%s removes the folders of sign-ins whose process has ended, however new, and no other", async (_, act) => {
-    const { folder, names, gone } = owned();
-    await act(new ConnectionStore(file));
-    expect(names.filter((name) => !fs.existsSync(join(folder, name)))).toEqual(gone);
-  });
-
-  /** This process, as a sign-in's folder names it. */
-  function selfOwner(): Record<string, unknown> {
-    const made = makeLoginFolder(new ConnectionStore(file));
-    const self = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
-    fs.rmSync(made, { recursive: true });
-    return self;
-  }
-
-  /** Make beside the store a sign-in's folder, its name ending in `tag`, whose `owner.json` is `owner`. */
-  function markedFolder(owner: unknown, tag: string): string {
-    const path = join(tmp, "auth", `${temporaryPrefix("auth.json")}login-${tag}`);
+  /** Lay out a sign-in's folder that holds a login and the empty files `names`, which nothing locks. */
+  function left(tag: string, ...names: string[]): string {
+    const path = loginPath(tag);
     fs.mkdirSync(path, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(join(path, "owner.json"), JSON.stringify(owner), { mode: 0o600 });
+    for (const name of names) fs.writeFileSync(join(path, name), "", { mode: 0o600 });
+    fs.writeFileSync(join(path, "auth.json"), "sk-left", { mode: 0o600 });
     return path;
   }
 
-  /** The start of `pid`: the 22nd field of its stat, after its name in parentheses, the 2nd. */
-  function startOf(pid: number): string {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-    return /^\d+ \(.*\) (.*)$/s.exec(stat)![1]!.split(" ")[19]!;
+  /** The name of the lock a sign-in made here holds in its folder. */
+  function lockHere(): string {
+    const made = makeLoginFolder(new ConnectionStore(file));
+    const [name] = fs.readdirSync(made.path);
+    made.remove();
+    return name!;
   }
 
-  test("a negative PID is no process, so no group's absence removes a folder", async () => {
-    const self = selfOwner();
-    const path = markedFolder({ ...self, pid: -endedPid() }, "neg001");
-    await new ConnectionStore(file).add("work", openaiKey());
-    expect(fs.existsSync(path)).toBe(true);
+  // What a script of this file's children starts with, its store's path being its first argument.
+  const SCRIPT =
+    `import fs from "node:fs";\n` +
+    `import { ConnectionStore, listLoginFolders, makeLoginFolder, removeEndedLoginFolders } from ${JSON.stringify(STORE_URL)};\n` +
+    `const store = new ConnectionStore(process.argv[2]);\n`;
+  const FLAGS = process.versions.bun === undefined ? ["--expose-gc"] : ["--no-install", "--no-env-file"];
+
+  /** Write the script `body` after `SCRIPT`, and return what starts it on this runtime: its arguments and options. */
+  function script(body: string) {
+    const source = join(tmp, `script-${fs.readdirSync(tmp).length}.ts`);
+    fs.writeFileSync(source, SCRIPT + body);
+    return { args: [...FLAGS, source, file], options: { env: { HOME: tmp, TMPDIR: tmp }, timeout: 20_000 } as const };
+  }
+
+  /** Run the script `body` to its end. */
+  function ran(body: string) {
+    const { args, options } = script(body);
+    return spawnSync(process.execPath, args, { ...options, encoding: "utf8" });
+  }
+
+  /** Start a process that makes a sign-in's folder, with a login in it, and runs `then`; resolve once it did. */
+  async function signingIn(then = "") {
+    const { args, options } = script(
+      `let folder = makeLoginFolder(store);\n` +
+        `const { path } = folder;\n` +
+        `fs.writeFileSync(path + "/auth.json", "sk-left");\n` +
+        `${then}\n` +
+        `process.stdout.write(path);\n` +
+        `setTimeout(() => process.exit(1), 20_000);\n`,
+    );
+    const child = spawn(process.execPath, args, { ...options, stdio: ["ignore", "pipe", "inherit"] });
+    const path = await new Promise<string>((resolve, reject) => {
+      child.stdout.once("data", (data) => resolve(String(data)));
+      child.once("exit", (code) => reject(new Error(`the sign-in exited early: ${code}`)));
+    });
+    const kill = (signal: NodeJS.Signals) =>
+      new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.kill(signal);
+      });
+    return { child, path, kill };
+  }
+
+  /** Each sign-in's folder beside the store, by path, with its state, as this process reads them. */
+  const states = () => Object.fromEntries(listLoginFolders(new ConnectionStore(file)).map(({ path, state }) => [path, state]));
+  /** The same, as another process reads them. */
+  const seenElsewhere = () => {
+    const { stdout } = ran(`const all = listLoginFolders(store).map(({ path, state }) => [path, state]);\nconsole.log(JSON.stringify(all));\n`);
+    return Object.fromEntries(JSON.parse(stdout) as [string, string][]);
+  };
+
+  /** Each way to remove the folders of sign-ins that ended. */
+  const SWEEPS: [string, (store: ConnectionStore) => unknown][] = [
+    ["an edit", (store) => store.add("work", openaiKey())],
+    ["a sign-in", (store) => makeLoginFolder(store).remove()],
+    ["removeEndedLoginFolders", (store) => removeEndedLoginFolders(store)],
+  ];
+
+  test("a sign-in's folder holds only its lock, held, until it is removed", () => {
+    const made = makeLoginFolder(new ConnectionStore(file));
+    const [name, ...others] = fs.readdirSync(made.path);
+    expect([name, others]).toEqual([expect.stringMatching(/^login\.[0-9a-z-]+\.lock$/), []]);
+    const lock = join(made.path, name!);
+    expect([fs.statSync(lock).mode & 0o777, isLocked(lock)]).toEqual([0o600, true]);
+    made.remove();
+    expect(fs.existsSync(made.path)).toBe(false);
+    // Again, as after a signal: what a store made there since goes too.
+    left(made.path.slice(-6));
+    made.remove();
+    expect(fs.existsSync(made.path)).toBe(false);
+    made.remove();
+    const scoped = makeLoginFolder(new ConnectionStore(file));
+    scoped[Symbol.dispose]();
+    expect(states()).toEqual({});
   });
 
-  test.if(process.platform === "linux")(
-    "a process whose name holds spaces, a parenthesis and a newline has its start read right",
-    async () => {
-      const link = join(tmp, "s) l\ne (p");
-      fs.symlinkSync(fs.existsSync("/usr/bin/sleep") ? "/usr/bin/sleep" : "/bin/sleep", link);
-      const child = spawn(link, ["60"], { argv0: "sleep", stdio: "ignore" });
+  test.each(SWEEPS)(
+    "%s removes the folders whose lock is free here, however new, and no running one, however old",
+    async (_, sweep) => {
+      const store = new ConnectionStore(file);
+      const here = lockHere();
+      const own = makeLoginFolder(store);
+      const other = await signingIn();
       try {
-        expect(fs.readFileSync(`/proc/${child.pid}/comm`, "utf8")).toBe("s) l\ne (p\n");
-        const start = startOf(child.pid!);
-        const self = selfOwner();
-        const same = markedFolder({ ...self, pid: child.pid, start }, "same01");
-        const other = markedFolder({ ...self, pid: child.pid, start: String(BigInt(start) + 1n) }, "othr01");
-        await new ConnectionStore(file).add("work", openaiKey());
-        expect([fs.existsSync(same), fs.existsSync(other)]).toEqual([true, false]);
+        const ended = left("ended1", here);
+        const elsewhere = "login.00000000-0000-4000-8000-000000000000-1.lock";
+        const unknown = [
+          // Another boot's, on a disk other machines may mount, where its lock may not reach this one.
+          left("other1", elsewhere),
+          left("other2", elsewhere),
+          // One whose maker couldn't tell.
+          left("other3", "login.unknown.lock"),
+          // One being made, whose lock has no name yet, and an older yian's, which has none.
+          left("making", "new.lock"),
+          left("older1", "owner.json"),
+          // Names no sign-in gives its lock.
+          left("names1", `x${here}`, `${here}.old`, "login..lock", "auth.json.lock"),
+        ];
+        const running = [own.path, other.path];
+        expect(states()).toEqual(
+          Object.fromEntries([
+            [ended, "ended"],
+            ...unknown.map((path) => [path, "unknown"]),
+            ...running.map((path) => [path, "running"]),
+          ]),
+        );
+        const all = [ended, ...unknown, ...running];
+        await sweep(store);
+        expect(all.filter((path) => !fs.existsSync(path))).toEqual([ended]);
+
+        // An hour after anything touched them, those that can't be told go too, and no running one.
+        for (const path of [...unknown, ...running]) fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
+        const recent = unknown[0]!;
+        fs.utimesSync(recent, minutesAgo(59), minutesAgo(59));
+        await sweep(store);
+        expect(all.filter((path) => fs.existsSync(path))).toEqual([recent, ...running]);
+        // A sweep here reads this process's own lock, and doesn't let go of it.
+        expect(seenElsewhere()).toEqual({ [recent]: "unknown", [own.path]: "running", [other.path]: "running" });
       } finally {
-        child.kill("SIGKILL");
+        own.remove();
+        await other.kill("SIGKILL");
       }
     },
     30_000,
   );
 
-  test.if(process.platform === "linux")("a start that isn't a number is none, so a live process's folder stays", async () => {
-    const self = selfOwner();
-    const path = markedFolder({ ...self, pid: process.ppid, start: "1" }, "garb01");
-    const stat = `/proc/${process.ppid}/stat`;
-    const original = fs.readFileSync;
-    const spy = spyOn(fs, "readFileSync").mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: unknown[]) =>
-      target === stat
-        ? `${process.ppid} (x) S ${"0 ".repeat(18)}?? 0 0\n`
-        : (original as (...args: unknown[]) => unknown)(target, ...rest)) as never);
-    try {
-      await new ConnectionStore(file).add("work", openaiKey());
-    } finally {
-      spy.mockRestore();
-    }
-    expect(fs.existsSync(path)).toBe(true);
-  });
+  test.each(["SIGKILL", "SIGTERM"] as const)(
+    "a sign-in runs until %s ends it, stopped or not; then its folder, with the login in it, goes at once",
+    async (signal) => {
+      const store = new ConnectionStore(file);
+      const { child, path, kill } = await signingIn();
+      child.kill("SIGSTOP");
+      expect(states()).toEqual({ [path]: "running" });
+      expect(removeEndedLoginFolders(store)).toBe(0);
+      child.kill("SIGCONT");
+      await kill(signal);
+      expect(fs.readFileSync(join(path, "auth.json"), "utf8")).toBe("sk-left");
+      expect(states()).toEqual({ [path]: "ended" });
+      expect(removeEndedLoginFolders(store)).toBe(1);
+      expect([states(), removeEndedLoginFolders(store)]).toEqual([{}, 0]);
+    },
+    30_000,
+  );
 
-  /** Run `act` while `fs[name]` reads `target` as `replace` returns it, and everything else as it is. */
-  async function withRead<T>(
-    name: "readFileSync" | "readlinkSync",
-    target: string,
-    replace: () => string,
-    act: () => Promise<T> | T,
-  ): Promise<T> {
-    const original = fs[name] as unknown as (...args: unknown[]) => unknown;
-    const spy = spyOn(fs, name as "readFileSync").mockImplementation(((path: unknown, ...rest: unknown[]) =>
-      path === target ? replace() : original(path, ...rest)) as never);
+  test("a sign-in that keeps only its folder's path holds the lock all the same", async () => {
+    const collect =
+      `folder = null;\n` +
+      `for (let i = 0; i < 10; i++) {\n` +
+      `  if (typeof Bun === "undefined") globalThis.gc();\n` +
+      `  else Bun.gc(true);\n` +
+      `  await new Promise((done) => setTimeout(done, 10));\n` +
+      `}\n`;
+    const { path, kill } = await signingIn(collect);
     try {
-      return await act();
+      expect(states()).toEqual({ [path]: "running" });
     } finally {
-      spy.mockRestore();
+      await kill("SIGKILL");
     }
+  }, 30_000);
+
+  test("a sign-in that never removes its folder still lets its process end, and then reads ended", () => {
+    const { status, stdout, stderr } = ran(`process.stdout.write(makeLoginFolder(store).path);\n`);
+    expect([status, stderr]).toEqual([0, ""]);
+    expect(states()).toEqual({ [stdout]: "ended" });
+  }, 30_000);
+
+  const DIE = `const die = () => {\n  process.kill(process.pid, "SIGKILL");\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);\n};\n`;
+  test.each([
+    ["once the folder is there", `const make = fs.mkdtempSync;\nfs.mkdtempSync = (...args) => (make(...args), die());\n`, [], "unknown"],
+    [
+      "once the lock's file is there, before it is held",
+      `const open = fs.openSync;\nfs.openSync = (path, ...args) => {\n  const fd = open(path, ...args);\n  return String(path).endsWith("new.lock") ? die() : fd;\n};\n`,
+      ["new.lock"],
+      "unknown",
+    ],
+    ["once the lock is held, before it has its name", `fs.renameSync = die;\n`, ["new.lock"], "unknown"],
+    [
+      "once the lock has its name",
+      `const rename = fs.renameSync;\nfs.renameSync = (...args) => (rename(...args), die());\n`,
+      [expect.stringMatching(/^login\..+\.lock$/)],
+      "ended",
+    ],
+  ] as const)("a sign-in killed %s leaves a folder with no login in it, which a sweep takes in time", (_, at, names, state) => {
+    const { signal, stderr } = ran(`${DIE}${at}makeLoginFolder(store);\n`);
+    expect(signal, stderr).toBe("SIGKILL");
+    const store = new ConnectionStore(file);
+    const [found, ...others] = listLoginFolders(store);
+    expect([found!.state, others, fs.readdirSync(found!.path)]).toEqual([state, [], [...names]]);
+    for (const name of fs.readdirSync(found!.path)) expect(fs.statSync(join(found!.path, name)).size).toBe(0);
+    fs.utimesSync(found!.path, minutesAgo(61), minutesAgo(61));
+    expect([removeEndedLoginFolders(store), states()]).toEqual([1, {}]);
+  }, 30_000);
+
+  test("two sweeps at once take the ended folders between them, and leave a running one", async () => {
+    const own = makeLoginFolder(new ConnectionStore(file));
+    const here = fs.readdirSync(own.path)[0]!;
+    for (let n = 0; n < 40; n++) left(`end${String(n).padStart(3, "0")}`, here);
+    const at = Date.now() + 1500;
+    const { args, options } = script(`while (Date.now() < ${at});\nremoveEndedLoginFolders(store);\n`);
+    const codes = [0, 1].map(
+      () =>
+        new Promise((resolve) => {
+          spawn(process.execPath, args, { ...options, stdio: ["ignore", "ignore", "inherit"] }).once("exit", resolve);
+        }),
+    );
+    expect(await Promise.all(codes)).toEqual([0, 0]);
+    expect(states()).toEqual({ [own.path]: "running" });
+    own.remove();
+  }, 30_000);
+
+  const BOOT = "11111111-1111-4111-8111-111111111111";
+  interface Disk {
+    /** `process.platform`. */
+    readonly platform?: string;
+    /** What Linux's `statfs` calls the store's disk. */
+    readonly type?: number;
+    /** The device the store's folder is on. */
+    readonly dev?: number;
+    /** What Linux calls this boot; `null` where that can't be read. */
+    readonly boot?: string | null;
+    /** What is in `/dev`, by name: its device, and whether it is a block device; `null` where that can't be read. */
+    readonly devices?: Readonly<Record<string, readonly [rdev: number, block: boolean]>> | null;
   }
 
-  test.if(process.platform === "linux").each([
-    ["boot", "readFileSync", "/proc/sys/kernel/random/boot_id"],
-    ["PID namespace", "readlinkSync", "/proc/self/ns/pid"],
-  ] as const)("where the %s can't be read, an ended PID removes nothing, as it can't be told this machine's", async (_, name, target) => {
-    const ended = endedPid();
-    const path = await withRead(
-      name,
-      target,
-      () => {
-        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
-      },
-      async () => {
-        const path = markedFolder({ ...selfOwner(), pid: ended }, "nul001");
-        await new ConnectionStore(file).add("work", openaiKey());
-        return path;
-      },
-    );
-    expect(JSON.parse(fs.readFileSync(join(path, "owner.json"), "utf8"))).toMatchObject(
-      name === "readFileSync" ? { boot: null } : { pidNs: null },
-    );
-    expect(fs.existsSync(path)).toBe(true);
-  });
-
-  test("a sign-in keeps an hour-old folder whose process is shown to be running, and removes the other old ones", async () => {
-    const linux = process.platform === "linux";
-    const child = spawn(fs.existsSync("/usr/bin/sleep") ? "/usr/bin/sleep" : "/bin/sleep", ["60"], { stdio: "ignore" });
-    try {
-      const self = selfOwner();
-      const folders = {
-        self: markedFolder(self, "old001"),
-        sibling: markedFolder({ ...self, pid: child.pid, start: linux ? startOf(child.pid!) : null }, "old002"),
-        reused: markedFolder({ ...self, start: "1" }, "old003"),
-        startless: markedFolder({ ...self, start: null }, "old004"),
-        elsewhere: markedFolder({ ...self, boot: "00000000-0000-4000-8000-000000000000" }, "old005"),
-        unmarked: markedFolder(null, "old006"),
-      };
-      fs.rmSync(join(folders.unmarked, "owner.json"));
-      for (const path of Object.values(folders)) fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
-      fs.rmSync(makeLoginFolder(new ConnectionStore(file)), { recursive: true });
-      const kept = Object.entries(folders).filter(([, path]) => fs.existsSync(path));
-      // Elsewhere a start can't be read, so no process can be shown to be running.
-      expect(kept.map(([key]) => key)).toEqual(linux ? ["self", "sibling"] : []);
-    } finally {
-      child.kill("SIGKILL");
-    }
-  });
-
-  test.if(process.platform === "linux")("a running sign-in's folder stays past the hour on a machine renamed since", () => {
-    const self = selfOwner();
-    const path = markedFolder({ ...self, host: `${self.host}-renamed` }, "ren001");
-    fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
-    fs.rmSync(makeLoginFolder(new ConnectionStore(file)), { recursive: true });
-    expect(fs.existsSync(path)).toBe(true);
-  });
-
-  test.if(process.platform === "linux")("a boot that isn't a UUID as Linux gives it isn't recorded", async () => {
-    const boot = "/proc/sys/kernel/random/boot_id";
-    const owner = await withRead("readFileSync", boot, () => "ZZZZZZZZ-ZZZZ-4ZZZ-8ZZZ-ZZZZZZZZZZZZ\n", selfOwner);
-    expect(owner.boot).toBeNull();
-  });
-
-  /**
-   * Run `act` as a machine without Linux's `/proc` would: `process.platform` is `platform`, and nothing under
-   * `/proc` reads.
-   */
-  async function withoutProc<T>(platform: string, act: () => Promise<T> | T): Promise<T> {
+  /** Run `act` as on a machine that has the store's folder on `disk`. */
+  function onDisk<T>(disk: Disk, act: () => T): T {
+    const { platform = "linux", type = 0, dev = 7, boot = BOOT, devices = {} } = disk;
     const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
-    const spies = (["readFileSync", "readlinkSync"] as const).map((name) => {
-      const original = fs[name] as unknown as (...args: unknown[]) => unknown;
-      return spyOn(fs, name as "readFileSync").mockImplementation(((path: unknown, ...rest: unknown[]) => {
-        const proc = typeof path === "string" && path.startsWith("/proc/");
-        if (proc) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        return original(path, ...rest);
-      }) as never);
-    });
+    const missing = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    type Any = (...args: unknown[]) => unknown;
+    const faked = (name: "statSync" | "readFileSync" | "readdirSync", fake: (path: string) => unknown) => {
+      const real = fs[name] as unknown as Any;
+      const as = (path: unknown, ...rest: unknown[]) => fake(String(path)) ?? real(path, ...rest);
+      return spyOn(fs, name as "statSync").mockImplementation(as as never);
+    };
+    const spies = [
+      spyOn(fs, "statfsSync").mockImplementation((() => ({ type })) as never),
+      faked("statSync", (path) => {
+        if (path === join(tmp, "auth")) return { dev };
+        if (!path.startsWith("/dev/")) return undefined;
+        const [rdev, block] = devices![basename(path)]!;
+        return { rdev, isBlockDevice: () => block };
+      }),
+      faked("readFileSync", (path) => {
+        if (path !== "/proc/sys/kernel/random/boot_id") return undefined;
+        if (boot === null) throw missing();
+        return `${boot}\n`;
+      }),
+      faked("readdirSync", (path) => {
+        if (path !== "/dev") return undefined;
+        if (devices === null) throw missing();
+        return Object.keys(devices);
+      }),
+    ];
     Object.defineProperty(process, "platform", { ...descriptor, value: platform });
     try {
-      return await act();
+      return act();
     } finally {
       Object.defineProperty(process, "platform", descriptor);
       for (const spy of spies) spy.mockRestore();
     }
   }
 
-  test.each(["darwin", "linux"])(
-    "%s without /proc: a same-named machine's running sign-in keeps its folder until the hour",
-    async (platform) => {
-      // Its PID names no process here, as another machine's may not.
-      const elsewhere = endedPid();
-      await withoutProc(platform, async () => {
-        const store = new ConnectionStore(file);
-        const other = makeLoginFolder(store);
-        const owner = JSON.parse(fs.readFileSync(join(other, "owner.json"), "utf8"));
-        expect(owner).toMatchObject({ boot: null, pidNs: null, timeNs: null, start: null });
-        fs.writeFileSync(join(other, "owner.json"), JSON.stringify({ ...owner, pid: elsewhere }));
-        await store.add("work", openaiKey());
-        fs.rmSync(makeLoginFolder(store), { recursive: true });
-        expect(fs.existsSync(other)).toBe(true);
-        fs.utimesSync(other, minutesAgo(61), minutesAgo(61));
-        fs.rmSync(makeLoginFolder(store), { recursive: true });
-        expect(fs.existsSync(other)).toBe(false);
-      });
-    },
-  );
+  const MAC = { platform: "darwin", dev: 16_777_234 };
+  const DISKS = { null: [50_331_650, false], disk3: [16_777_230, true], disk3s5: [16_777_234, true], rdisk3s5: [16_777_299, false] } as const;
+  test.each([
+    ["ext4", { type: 0xef53 }, "disk"],
+    ["XFS", { type: 0x58465342 }, "disk"],
+    ["Btrfs", { type: 0x9123683e }, "disk"],
+    ["F2FS", { type: 0xf2f52010 }, "disk"],
+    ["ZFS", { type: 0x2fc12fc1 }, "disk"],
+    ["NFS", { type: 0x6969 }, `${BOOT}-7`],
+    ["GPFS", { type: 0x47504653 }, `${BOOT}-7`],
+    ["FUSE", { type: 0x65735546 }, `${BOOT}-7`],
+    ["9p, as a virtual machine's shared folder", { type: 0x01021997 }, `${BOOT}-7`],
+    // Over another folder, whose own file isn't the one a lock here is on.
+    ["overlayfs", { type: 0x794c7630 }, `${BOOT}-7`],
+    ["NFS, where the boot can't be read", { type: 0x6969, boot: null }, "unknown"],
+    ["NFS, where the boot is no UUID", { type: 0x6969, boot: "../../x" }, "unknown"],
+    ["a Mac's disk", { ...MAC, devices: DISKS }, "disk"],
+    ["a Mac's network disk", { ...MAC, dev: 788_529_154, devices: DISKS }, "unknown"],
+    ["a Mac whose /dev can't be read", { ...MAC, devices: null }, "unknown"],
+    ["a Mac where only a device of characters has the number", { ...MAC, devices: { disk3s5: [16_777_234, false] } }, "unknown"],
+    ["a Mac where a device that is no disk has the number", { ...MAC, devices: { other: [16_777_234, true] } }, "unknown"],
+    ["another system", { platform: "freebsd", type: 0xef53 }, "unknown"],
+  ] as [string, Disk, string][])("on %s, the lock's name says who sees it, and a free one shows only them that its sign-in ended", (_, disk, reach) => {
+    const store = new ConnectionStore(file);
+    const name = onDisk(disk, () => {
+      const made = makeLoginFolder(store);
+      const [name] = fs.readdirSync(made.path);
+      expect(listLoginFolders(store)).toEqual([{ path: made.path, state: "running" }]);
+      made.remove();
+      return name!;
+    });
+    expect(name).toBe(`login.${reach}.lock`);
+    const path = left("aaaaaa", name);
+    const as = (other: Disk) => onDisk({ ...disk, ...other }, () => listLoginFolders(store).map(({ state }) => state));
+    // Here; after a restart, or on another machine; and where the disk is another device.
+    const seen = [as({}), as({ boot: "22222222-2222-4222-8222-222222222222" }), disk.platform === "darwin" ? as({}) : as({ dev: 8 })];
+    const ended = reach === "disk" ? [true, true, true] : [reach !== "unknown", false, false];
+    expect(seen).toEqual(ended.map((yes) => [yes ? "ended" : "unknown"]));
+    // A machine that serves this disk to others, or one it is served to, sees another kind of disk.
+    expect(as(reach === "disk" ? { platform: "linux", type: 0x6969 } : { platform: "linux", type: 0xef53 })).toEqual(["unknown"]);
+    expect(fs.existsSync(path)).toBe(true);
+  });
 
-  test.if(process.platform === "linux")(
-    "in a PID namespace that kept an outer /proc, no start is read: a PID's start shows nothing, its absence still does",
-    async () => {
-      const ended = endedPid();
-      const shown = markedFolder({ ...selfOwner(), pid: process.ppid, start: startOf(process.ppid) }, "out001");
-      fs.utimesSync(shown, minutesAgo(61), minutesAgo(61));
-      const { owner, reused, gone } = await withRead("readlinkSync", "/proc/self", () => String(process.pid + 1), () => {
-        const made = makeLoginFolder(new ConnectionStore(file));
-        const owner = JSON.parse(fs.readFileSync(join(made, "owner.json"), "utf8"));
-        fs.rmSync(made, { recursive: true });
-        const reused = markedFolder({ ...owner, pid: process.ppid, start: "1" }, "out002");
-        const gone = markedFolder({ ...owner, pid: ended }, "out003");
-        return { owner, reused, gone };
-      });
-      await withRead("readlinkSync", "/proc/self", () => String(process.pid + 1), () =>
-        new ConnectionStore(file).add("work", openaiKey()),
-      );
-      expect(owner.start).toBeNull();
-      // Its start can't show the hour-old one running, nor another one's start the new one reused.
-      expect([fs.existsSync(shown), fs.existsSync(reused), fs.existsSync(gone)]).toEqual([false, true, false]);
-    },
-  );
+  test("a running sign-in's folder is touched every ten minutes, so it never looks an hour old where its lock doesn't reach", () => {
+    const set = spyOn(globalThis, "setInterval");
+    const clear = spyOn(globalThis, "clearInterval");
+    try {
+      const made = makeLoginFolder(new ConnectionStore(file));
+      const [touch, every] = set.mock.calls[0] as unknown as [() => void, number];
+      const timer = set.mock.results[0]!.value as NodeJS.Timeout;
+      expect([set.mock.calls.length, every, timer.hasRef()]).toEqual([1, 600_000, false]);
+      fs.utimesSync(made.path, minutesAgo(61), minutesAgo(61));
+      touch();
+      expect(Date.now() - fs.statSync(made.path).mtimeMs).toBeLessThan(60_000);
+      // `remove --all` may have taken it.
+      fs.rmSync(made.path, { recursive: true });
+      touch();
+      expect(fs.existsSync(made.path)).toBe(false);
+      expect(clear.mock.calls).toEqual([]);
+      made.remove();
+      expect(clear.mock.calls.map(([cleared]) => cleared)).toContain(timer);
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
 
-  test.if(process.platform === "linux")(
-    "a zombie has ended, whatever its start",
-    async () => {
-      // `sh` starts a process that ends in a second, then becomes `sleep`, which never waits for it. Not
-      // `sleep 0`: a shell may wait for a child that ended before it runs `exec`.
-      const parent = spawn("sh", ["-c", "sleep 1 & echo $!; exec sleep 60"], {
-        stdio: ["ignore", "pipe", "ignore"],
-        env: { PATH: "/usr/bin:/bin" },
-      });
-      try {
-        const zombie = Number(await new Promise<string>((resolve) => parent.stdout!.once("data", (data) => resolve(String(data)))));
-        const state = () => fs.readFileSync(`/proc/${zombie}/stat`, "utf8").replace(/^.*\) /s, "")[0];
-        for (let tries = 0; state() !== "Z" && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
-        expect(state()).toBe("Z");
-        const self = selfOwner();
-        const started = markedFolder({ ...self, pid: zombie, start: startOf(zombie) }, "zmb001");
-        const startless = markedFolder({ ...self, pid: zombie, start: null }, "zmb002");
-        await new ConnectionStore(file).add("work", openaiKey());
-        expect([fs.existsSync(started), fs.existsSync(startless)]).toEqual([false, false]);
-      } finally {
-        parent.kill("SIGKILL");
-      }
-    },
-    30_000,
-  );
+  test.each(SWEEPS)("a lock that can't be probed shows nothing: %s leaves its folder until the hour", async (_, sweep) => {
+    const path = left("aaaaaa", lockHere());
+    const lstat = fs.lstatSync;
+    const spy = spyOn(fs, "lstatSync").mockImplementation(((target: string, ...rest: never[]) => {
+      if (dirname(target) === path) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      return lstat(target, ...rest);
+    }) as never);
+    try {
+      expect(states()).toEqual({ [path]: "unknown" });
+      await sweep(new ConnectionStore(file));
+      expect(states()).toEqual({ [path]: "unknown" });
+      fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
+      expect(states()).toEqual({ [path]: "ended" });
+      await sweep(new ConnectionStore(file));
+      expect(states()).toEqual({});
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("remove deletes the login while the lock is held, and the folder once it is free, as NFS needs", () => {
+    const made = makeLoginFolder(new ConnectionStore(file));
+    const lock = join(made.path, fs.readdirSync(made.path)[0]!);
+    for (const name of ["auth.json", "auth.json.lock"]) fs.writeFileSync(join(made.path, name), "sk-checked");
+    const removed: [string, boolean][] = [];
+    const remove = fs.rmSync;
+    const spy = spyOn(fs, "rmSync").mockImplementation((path, options) => {
+      removed.push([basename(path as string), isLocked(lock)]);
+      remove(path, options);
+    });
+    try {
+      made.remove();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(removed.pop()).toEqual([basename(made.path), false]);
+    expect(removed.sort()).toEqual([["auth.json", true], ["auth.json.lock", true]]);
+    expect(fs.existsSync(made.path)).toBe(false);
+  });
+
+  test("a login that can't be deleted is said so, and its folder, which reads ended, goes with the next sweep or remove", () => {
+    const store = new ConnectionStore(file);
+    const [first, second] = [makeLoginFolder(store), makeLoginFolder(store)];
+    for (const { path } of [first, second]) fs.writeFileSync(join(path, "auth.json"), "sk-checked");
+    const spy = spyOn(fs, "rmSync").mockImplementation(() => {
+      throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+    });
+    try {
+      for (const made of [first, second]) expect(() => made.remove()).toThrow("EBUSY");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(states()).toEqual({ [first.path]: "ended", [second.path]: "ended" });
+    second.remove();
+    expect(removeEndedLoginFolders(store)).toBe(1);
+    expect(states()).toEqual({});
+  });
+
+  test("a lock that can't be taken fails the sign-in, and leaves no folder", () => {
+    const spy = spyOn(fs, "renameSync").mockImplementation(() => {
+      throw Object.assign(new Error(`EIO: ${tmp}`), { code: "EIO" });
+    });
+    try {
+      expect(() => makeLoginFolder(new ConnectionStore(file))).toThrow(new AuthError("Could not access private credential storage"));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readdirSync(join(tmp, "auth"))).toEqual([]);
+  });
+
+  test("a host's two calls make nothing, say only where each folder is and how it stands, and refuse a folder that isn't private", () => {
+    const store = new ConnectionStore(file);
+    expect([listLoginFolders(store), removeEndedLoginFolders(store), fs.existsSync(join(tmp, "auth"))]).toEqual([[], 0, false]);
+    const { folder, ours, others } = loginLeftovers();
+    const [old, recent] = [`${ours}aaaaaa`, `${ours}Zz09Zz`].map((name) => join(folder, name));
+    const before = fs.readdirSync(folder);
+    expect(listLoginFolders(store)).toEqual([
+      { path: recent!, state: "unknown" },
+      { path: old!, state: "ended" },
+    ]);
+    expect(fs.readdirSync(folder)).toEqual(before);
+    expect(removeEndedLoginFolders(store)).toBe(1);
+    expect(fs.readdirSync(folder).sort()).toEqual([...others, basename(recent!)].sort());
+    fs.chmodSync(folder, 0o755);
+    expect(() => listLoginFolders(store)).toThrow(AuthError);
+    expect(() => removeEndedLoginFolders(store)).toThrow(AuthError);
+  });
 
   test.each(USERS)("a user's own folder %s stays, old or new, whatever removes sign-ins' folders", async (name) => {
     const store = new ConnectionStore(file);
@@ -1970,7 +2078,7 @@ describe("ConnectionStore", () => {
         fs.writeFileSync(join(folder, "auth.json"), "mine");
         fs.utimesSync(folder, minutesAgo(minutes), minutesAgo(minutes));
         if (saved) await store.add("work", openaiKey());
-        fs.rmSync(makeLoginFolder(store), { recursive: true });
+        makeLoginFolder(store).remove();
         await store.delete();
         expect(fs.readFileSync(join(folder, "auth.json"), "utf8")).toBe("mine");
       }
@@ -2031,36 +2139,6 @@ describe("ConnectionStore", () => {
       await store.setDefault("work");
       expect(fs.readdirSync(join(tmp, "auth")).filter((name) => name.startsWith(".auth-"))).toEqual([]);
       expect(fs.readFileSync(file)).toEqual(before);
-    },
-    30_000,
-  );
-
-  test.if(process.platform === "linux")(
-    "a sign-in killed with the login in its folder leaves the folder only until the next edit",
-    async () => {
-      const store = new ConnectionStore(file);
-      await store.add("work", openaiKey("sk-old"));
-      const source = join(tmp, "killed.ts");
-      fs.writeFileSync(
-        source,
-        `import { ApiKeyCredentials } from ${JSON.stringify(COMMON_URL)};\n` +
-          `import { ConnectionStore, makeLoginFolder } from ${JSON.stringify(STORE_URL)};\n` +
-          `const folder = makeLoginFolder(new ConnectionStore(process.argv[2]));\n` +
-          `const fields = { provider: "openai", credentials: new ApiKeyCredentials("sk-new"), model: "gpt" };\n` +
-          `await new ConnectionStore(folder + "/auth.json").add("work", fields);\n` +
-          `process.kill(process.pid, "SIGKILL");\n`,
-      );
-      const result = spawnSync(process.execPath, [source, file], {
-        encoding: "utf8",
-        timeout: 20_000,
-        env: { HOME: tmp, TMPDIR: tmp },
-      });
-      expect(result.signal, result.stderr).toBe("SIGKILL");
-      const left = () => fs.readdirSync(join(tmp, "auth")).filter((name) => name.includes("-login-"));
-      expect(left()).toHaveLength(1);
-      expect(fs.readFileSync(join(tmp, "auth", left()[0]!, "auth.json"), "utf8")).toContain("sk-new");
-      await store.setDefault("work");
-      expect(left()).toEqual([]);
     },
     30_000,
   );

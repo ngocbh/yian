@@ -285,6 +285,8 @@ const NAMES: Record<string, string[]> = {
     "ModelListError",
     "ConnectionStore",
     "makeLoginFolder",
+    "listLoginFolders",
+    "removeEndedLoginFolders",
     "OpenAIAuth",
     "AuthError",
     "ConnectionFault",

@@ -14,6 +14,7 @@
 import { reprText, type SourceRange } from "../../diagnostics.ts";
 import type { ValuePath } from "../../nodes/contracts.ts";
 import type { SourceCursor } from "../source/index.ts";
+import { EmptyFieldNameError } from "../../typesys/errors.ts";
 import { type TypeRegistry, typeFor } from "../../typesys/types.ts";
 import {
   isList,
@@ -47,9 +48,32 @@ export function checkWrittenValue(
 ): void {
   try {
     rejectDeepNesting(value, where, { enclosingLevels: options.enclosingLevels ?? 0 });
-    rejectLoneSurrogates(value, where);
   } catch (error) {
     if (error instanceof TypeCheckError) throw diagnostics.error(error.message, { range, cause: error });
+    throw error;
+  }
+  checkWrittenText(value, where, () => range, diagnostics);
+}
+
+/**
+ * Reject a value when text or a record key in it holds a lone surrogate, as `checkWrittenValue`
+ * does, for a value whose depth its own check measures.
+ *
+ * @param rangeAt Where the error points, given the path to the text, or to the key's record.
+ * @throws LoadError with the run-time message, its `TypeCheckError` as `cause`.
+ */
+export function checkWrittenText(
+  value: unknown,
+  where: string,
+  rangeAt: (path: ValuePath) => SourceRange | null,
+  diagnostics: LoadDiagnostics,
+): void {
+  try {
+    rejectLoneSurrogates(value, where);
+  } catch (error) {
+    if (error instanceof TypeCheckError) {
+      throw diagnostics.error(error.message, { range: rangeAt(error.path), cause: error });
+    }
     throw error;
   }
 }
@@ -89,7 +113,7 @@ export function checkEnvValues(
 }
 
 /** Why a record written out in a flow can't hold an empty key. */
-const EMPTY_RECORD_KEY = "a record key can't be empty; a written-out record keeps its keys as record fields";
+export const EMPTY_RECORD_KEY = "a record key can't be empty; a written-out record keeps its keys as record fields";
 
 /**
  * Return the error for the first empty key in the record written at `cursor`, or in a record nested
@@ -112,6 +136,22 @@ export function emptyRecordKeyError(
   if (found === null) return null;
   const [record, path] = found;
   return diagnostics.error(`${label(path)}: ${EMPTY_RECORD_KEY}`, { range: record.range });
+}
+
+/** Finds the error for an empty key in a record that input `name` of a node writes out, or `null`. */
+export type FindEmptyKey = (nodeId: string, name: string) => LoadError | null;
+
+/**
+ * Return `read()`, what a check reads of input `name` of `nodeId`. The `EmptyFieldNameError` of a
+ * contract that would name a field `""` becomes the error `find` locates in that input.
+ */
+export function readingInput<T>(nodeId: string, name: string, find: FindEmptyKey | null, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    if (error instanceof EmptyFieldNameError) throw find?.(nodeId, name) ?? error;
+    throw error;
+  }
 }
 
 /** Return the record in `value`, written at `cursor` and at `path`, that holds an empty key, and its path. */

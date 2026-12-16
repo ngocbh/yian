@@ -81,6 +81,7 @@ import {
   type TypeFn,
 } from "../../compile/output_contracts.ts";
 import { namedTypeLabel, pathLabel } from "../helpers/tags.ts";
+import { EMPTY_RECORD_KEY, type FindEmptyKey, readingInput } from "../helpers/value_nesting.ts";
 import { type BuildResult, type OriginPresenter, siteKey } from "../nodes/base.ts";
 import type { Narrowing } from "./narrowing.ts";
 
@@ -125,10 +126,13 @@ export type ResolveOrigin = OriginPresenter;
  *   its typedef.
  * @param options.resolveOrigin Resolves a binding's registered origin to its source frame, the
  *   preferred location.
+ * @param options.emptyKey Finds the error for an empty key in a record an untagged part of an
+ *   input writes out; one under a tag is named by its input.
  * @param options.diagnostics Factory for located load errors.
- * @throws LoadError when a literal-text source does not fit its declared type, or a source's
- *   inferred type is disjoint from it. The input is named by its node's `BuildResult.siteName`, so
- *   an input a desugar copied onto a synth node is named as the node it was authored on.
+ * @throws LoadError when a literal-text source does not fit its declared type, a source's
+ *   inferred type is disjoint from it, or a record it writes out has an empty key. The input is
+ *   named by its node's `BuildResult.siteName`, so an input a desugar copied onto a synth node is
+ *   named as the node it was authored on.
  */
 export function checkTypedInputs(
   flowWiring: ReadonlyMap<string, ReadonlyMap<string, unknown>>,
@@ -140,10 +144,11 @@ export function checkTypedInputs(
     typeFn?: TypeFn | null;
     registry?: TypeRegistry | null;
     resolveOrigin?: ResolveOrigin | null;
+    emptyKey?: FindEmptyKey | null;
     diagnostics?: LoadDiagnostics | null;
   } = {},
 ): void {
-  const { narrowing = null, typeFn = null, registry = null, resolveOrigin = null } = options;
+  const { narrowing = null, typeFn = null, registry = null, resolveOrigin = null, emptyKey = null } = options;
   const diagnostics = options.diagnostics ?? new LoadDiagnostics();
   for (const [nodeId, wiring] of flowWiring) {
     const result = buildResults.get(nodeId) ?? null;
@@ -155,6 +160,8 @@ export function checkTypedInputs(
         const slot = pathLabel(name, path);
         const message = bindingError(typed, nodeProducers, nodeInputs, { item, typeFn, registry, slot });
         if (message === null) continue;
+        const empty = message === EMPTY_RECORD_KEY ? (emptyKey?.(nodeId, name) ?? null) : null;
+        if (empty !== null) throw empty;
         let fallback: SourceRange | null = null;
         let where = `node ${reprText(nodeId)} input ${reprText(slot)}`;
         if (result !== null) {
@@ -211,9 +218,11 @@ export function typedValueError(
  *   its typedef.
  * @param options.resolveOrigin Resolves a binding's registered origin to its source frame, the
  *   preferred location.
+ * @param options.emptyKey Finds the error for an empty key in a record an untagged output writes
+ *   out; one under a tag is named by its output.
  * @param options.diagnostics Factory for located load errors.
- * @throws LoadError when a literal-text source does not fit its declared type, or a source's
- *   inferred type is disjoint from it.
+ * @throws LoadError when a literal-text source does not fit its declared type, a source's
+ *   inferred type is disjoint from it, or a record it writes out has an empty key.
  */
 export function checkTypedOutputs(
   flowOutputs: readonly FlowOutput[],
@@ -225,6 +234,7 @@ export function checkTypedOutputs(
     typeFn?: TypeFn | null;
     registry?: TypeRegistry | null;
     resolveOrigin?: ResolveOrigin | null;
+    emptyKey?: (() => LoadError | null) | null;
     diagnostics?: LoadDiagnostics | null;
   } = {},
 ): void {
@@ -235,6 +245,8 @@ export function checkTypedOutputs(
       const slot = pathLabel(valueMode ? "output" : output.name, path);
       const message = bindingError(typed, producers, flowInputs, { typeFn, registry, slot });
       if (message === null) continue;
+      const empty = message === EMPTY_RECORD_KEY ? (options.emptyKey?.() ?? null) : null;
+      if (empty !== null) throw empty;
       const label = valueMode ? slot : `output ${reprText(slot)}`;
       throw locatedError(`${label}: ${message}`, typed, outputsRange, resolveOrigin, diagnostics);
     }
@@ -300,7 +312,7 @@ export function localInputContracts(
   options: {
     narrowing?: Narrowing | null;
     typeFn?: TypeFn | null;
-    emptyKey?: ((nodeId: string, name: string) => LoadError | null) | null;
+    emptyKey?: FindEmptyKey | null;
   } = {},
 ): Map<string, Map<string, LocalInput>> {
   const { narrowing = null, typeFn = null, emptyKey = null } = options;
@@ -313,13 +325,9 @@ export function localInputContracts(
     const [nodeProducers, nodeInputs] = narrowing !== null ? narrowing.forNode(nodeId) : [producers, flowInputs];
     for (const [name, binding] of wiring) {
       if (reserved.has(name)) continue;
-      let alternatives: OutputContract[] | null;
-      try {
-        alternatives = bindingAlternatives(binding, nodeProducers, nodeInputs, typeFn);
-      } catch (error) {
-        if (error instanceof EmptyFieldNameError) throw emptyKey?.(nodeId, name) ?? error;
-        throw error;
-      }
+      let alternatives = readingInput(nodeId, name, emptyKey, () =>
+        bindingAlternatives(binding, nodeProducers, nodeInputs, typeFn),
+      );
       if (alternatives === null) continue;
       if (node instanceof LoopNode) {
         const carried = node.outputContract !== null ? projectOutputContract(node.outputContract, [name]) : null;
@@ -390,11 +398,17 @@ function bindingError(
   // always fit.
   const stringContract = (text: unknown): OutputContract | null =>
     itemReferenceContract(text, item) ?? resolveOutputBindingContract(text, producers, flowInputs, { typeFn });
-  const inferred =
-    binding.source instanceof ValueTemplate
-      ? // Exact literals, so a wrong literal under a tag is disjoint from it.
-        templateContract(binding.source, stringContract, { exactLiterals: true })
-      : stringContract(binding.source);
+  let inferred: OutputContract | null;
+  try {
+    inferred =
+      binding.source instanceof ValueTemplate
+        ? // Exact literals, so a wrong literal under a tag is disjoint from it.
+          templateContract(binding.source, stringContract, { exactLiterals: true })
+        : stringContract(binding.source);
+  } catch (error) {
+    if (error instanceof EmptyFieldNameError) return EMPTY_RECORD_KEY;
+    throw error;
+  }
   if (!isExactly(inferred, ValueContract)) return null; // unproven or partial: the runtime check covers it
   if (typeRelation(inferred.type, declared) !== "disjoint") return null;
   const shown =

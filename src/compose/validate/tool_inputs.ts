@@ -18,6 +18,7 @@ import type { OutputContract, ValueContract } from "../../nodes/contracts.ts";
 import { ToolNode } from "../../nodes/tool/node.ts";
 import type { Type } from "../../typesys/values.ts";
 import type { TypeFn } from "../../compile/output_contracts.ts";
+import { type FindEmptyKey, readingInput } from "../helpers/value_nesting.ts";
 import type { BuildResult } from "../nodes/base.ts";
 import type { Narrowing } from "./narrowing.ts";
 import { inferBindingType } from "./typed_bindings.ts";
@@ -32,22 +33,26 @@ import { inferBindingType } from "./typed_bindings.ts";
  * @param options.narrowing The union narrowing each param reads against, from the CASE branches
  *   that route its node; `null` (the default) reads every param against the unchanged maps.
  * @param options.typeFn Resolves a constructor name to its type.
+ * @param options.emptyKey Finds the error for an empty key in a record an input writes out.
+ * @throws LoadError what `emptyKey` finds, when a record's contract would name a field `""`.
  */
 export function stampToolInputTypes(
   flowWiring: ReadonlyMap<string, ReadonlyMap<string, unknown>>,
   producers: ReadonlyMap<string, OutputContract>,
   flowInputs: ReadonlyMap<string, ValueContract>,
   buildResults: ReadonlyMap<string, BuildResult>,
-  options: { narrowing?: Narrowing | null; typeFn?: TypeFn | null } = {},
+  options: { narrowing?: Narrowing | null; typeFn?: TypeFn | null; emptyKey?: FindEmptyKey | null } = {},
 ): void {
-  const { narrowing = null, typeFn = null } = options;
+  const { narrowing = null, typeFn = null, emptyKey = null } = options;
   for (const [nodeId, result] of buildResults) {
     const node = result.node;
     if (!(node instanceof ToolNode)) continue;
     const inputTypes = new Map<string, Type>();
     const [nodeProducers, nodeInputs] = narrowing !== null ? narrowing.forNode(nodeId) : [producers, flowInputs];
     for (const [name, binding] of flowWiring.get(nodeId) ?? []) {
-      const inferred = inferBindingType(binding, nodeProducers, nodeInputs, { typeFn });
+      const inferred = readingInput(nodeId, name, emptyKey, () =>
+        inferBindingType(binding, nodeProducers, nodeInputs, { typeFn }),
+      );
       if (inferred !== null) inputTypes.set(name, inferred);
     }
     node.inputTypes = inputTypes;

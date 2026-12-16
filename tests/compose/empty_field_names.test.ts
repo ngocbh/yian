@@ -2,8 +2,8 @@
  * A record type or contract can't name a field `""`. A flow whose output or binding record would
  * build one, which threw a raw `TypeError` at load or when its run started, is refused at load at
  * the empty key: a top-level output name, a record holding a field the load can't prove, a def's
- * output its caller reads, a loop's carried field. An empty key in a record whose type is proven
- * still loads and runs, as it always did.
+ * output its caller reads, a loop's carried field, a record passed to a call or a tool, or one under a
+ * tag. An empty key in a record whose type is proven still loads and runs, as it always did.
  */
 
 import { afterAll, expect, test } from "bun:test";
@@ -39,7 +39,15 @@ const outputs = (output: string) => flow("nodes:", A, `output: ${output}`);
 /** A code node returning its input `x`, written as `x`. */
 const echoX = (x: string) => `  c: {kind: code, code: "return inputs['x']", input: {x: ${x}}, output: !Any}`;
 
-test.each<[string, string, string, (root: ReturnType<typeof SourceDocument.parse>["root"]) => unknown]>([
+/** A typedef, a node whose output has no type, and a record with an empty key beside that output. */
+const REC = "typedefs: {Rec: {a: str, n: int}}";
+const U = "  u: {kind: code, code: return 1}";
+const OPAQUE = "{a: '${u.output}', \"\": 1}";
+
+/** What was written, its flow, the message, and its place. */
+type Refused = [string, string, string, (root: ReturnType<typeof SourceDocument.parse>["root"]) => unknown];
+
+test.each<Refused>([
   [
     "a top-level output name, beside a literal",
     flow("nodes:", "  a: !str y", 'output: {"": 1}'),
@@ -102,6 +110,68 @@ test.each<[string, string, string, (root: ReturnType<typeof SourceDocument.parse
     EMPTY_OUTPUT,
     (root) => root.child("defs").child("d").child("output").keyRangeOf(""),
   ],
+  ...["!Rec", "!list(Rec)", "!Any"].map(
+    (type): Refused => [
+      `a record passed to a call's ${type} input`,
+      flow(REC, "defs:", `  d: {input: {p: ${type} }, nodes: {a: !str y}, output: '\${a.output}'}`, "nodes:", U, `  c: {kind: call, call: d, input: {p: ${OPAQUE}}}`, "output: 1"),
+      `node 'c' input 'p': ${EMPTY_KEY}`,
+      (root) => root.child("nodes").child("c").child("input").child("p").range,
+    ],
+  ),
+  [
+    "a record nested in a list passed to a map's input",
+    flow(REC, "defs:", "  d: {input: {p: !Any }, nodes: {a: !str y}, output: '${a.output}'}", "nodes:", U, `  c: {kind: map, over: [1], call: d, input: {p: [1, ${OPAQUE}]}}`, "output: 1"),
+    `node 'c' input 'p[1]': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").child("input").child("p").child(1).range,
+  ],
+  [
+    "a record seeding a loop",
+    flow("defs:", "  d: {input: {p: !Any }, nodes: {a: !str y}, output: {p: '${input.p}'}}", "nodes:", U, `  c: {kind: loop, call: d, input: {p: ${OPAQUE}}, times: 2}`, "output: 1"),
+    `node 'c' input 'p': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").child("input").child("p").range,
+  ],
+  [
+    "a record passed to a tool",
+    flow("nodes:", U, `  c: {kind: call, call: search, input: {p: ${OPAQUE}}}`, "output: 1"),
+    `node 'c' input 'p': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").child("input").child("p").range,
+  ],
+  [
+    "a tagged binding record",
+    flow(REC, "nodes:", U, echoX(`!Rec ${OPAQUE}`), "output: 1"),
+    `node 'c' input 'x': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").child("input").child("x").range,
+  ],
+  [
+    "a tagged record nested in a binding",
+    flow(REC, "nodes:", U, echoX(`{r: !Rec ${OPAQUE}}`), "output: 1"),
+    `node 'c' input 'x.r': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").child("input").child("x").child("r").range,
+  ],
+  [
+    "a record nested in a binding `!object`",
+    flow("nodes:", U, echoX(`!object {r: ${OPAQUE}}`), "output: 1"),
+    `node 'c' input 'x.r': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").child("input").child("x").child("r").range,
+  ],
+  [
+    "a tagged value node",
+    flow(REC, "nodes:", U, `  c: !Rec ${OPAQUE}`, "output: 1"),
+    `value entry 'c': ${EMPTY_KEY}`,
+    (root) => root.child("nodes").child("c").range,
+  ],
+  [
+    "a tagged output",
+    flow(REC, "nodes:", U, `output: !Rec ${OPAQUE}`),
+    `output: ${EMPTY_KEY}`,
+    (root) => root.child("output").range,
+  ],
+  [
+    "a def's tagged output",
+    flow(REC, "defs:", `  d: {nodes: {u: {kind: code, code: return 1}}, output: !Rec ${OPAQUE}}`, "nodes:", "  a: !str y", "output: 1"),
+    `defs entry 'd': output: ${EMPTY_KEY}`,
+    (root) => root.child("defs").child("d").child("output").range,
+  ],
   [
     "a loop's carried field",
     flow("defs:", BUMP, "nodes:", '  l: {kind: loop, call: bump, input: {n: 0, "": x}, times: 2}', "output: 1"),
@@ -123,6 +193,11 @@ test.each<[string, string, unknown]>([
   ["a nested record in a whole `!object` output", outputs('!object {r: {"": 1}}'), { r: { "": 1n } }],
   ["a binding record of literals", flow("nodes:", echoX('{"": 1}'), "output: ${c.output}"), { "": 1n }],
   ["a binding list of records", flow("nodes:", echoX('[{"": 1}]'), "output: ${c.output}"), [{ "": 1n }]],
+  [
+    "a record of literals passed to a call's !Any input",
+    flow("defs:", "  d: {input: {p: !Any }, nodes: {a: !str y}, output: '${input.p}'}", "nodes:", "  c: {kind: call, call: d, input: {p: {\"\": 1}}}", "output: ${c.output}"),
+    { "": 1n },
+  ],
   ["a binding `!object` record", flow("nodes:", echoX('!object {"": 1}'), "output: ${c.output}"), { "": 1n }],
   [
     "a code node's input named ''",

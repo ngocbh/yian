@@ -75,6 +75,7 @@ import {
   type TypeFn,
 } from "../../compile/output_contracts.ts";
 import { anySourceHint, namedTypeLabel, suggestTag, yamlQuoted } from "../helpers/tags.ts";
+import { type FindEmptyKey, readingInput } from "../helpers/value_nesting.ts";
 import { formerBooleanFix, valueFits } from "../helpers/yaml_words.ts";
 import { type BuildResult, siteKey } from "../nodes/base.ts";
 import { carriedFieldTypes, loopEntryInputs } from "../nodes/loop.ts";
@@ -104,6 +105,8 @@ import type { Narrowing } from "./narrowing.ts";
  * @param options.typeFn Types a `T(...)` constructor source as `T`.
  * @param options.registry The flow's typedefs, which spell the tag suggested for an `Any` source
  *   by a typedef name.
+ * @param options.emptyKey Finds the error for an empty key in a record a binding writes out, thrown
+ *   when the record's contract would name a field `""`.
  * @param options.diagnostics Factory for located load errors.
  * @throws TypeError when a producer contract is neither an exact `ValueContract` nor a
  *   `PartialRecordContract`, or a flow-input contract is not an exact `ValueContract`.
@@ -119,10 +122,11 @@ export function checkCallMapTypes(
     narrowing?: Narrowing | null;
     typeFn?: TypeFn | null;
     registry?: TypeRegistry | null;
+    emptyKey?: FindEmptyKey | null;
     diagnostics?: LoadDiagnostics | null;
   } = {},
 ): void {
-  const { narrowing = null, typeFn = null, registry = null } = options;
+  const { narrowing = null, typeFn = null, registry = null, emptyKey = null } = options;
   const diagnostics = options.diagnostics ?? new LoadDiagnostics();
   assertExactContracts(producers, flowInputs);
   for (const [nodeId, result] of buildResults) {
@@ -157,22 +161,18 @@ export function checkCallMapTypes(
       // `over`, a name caught in build, or an opaque child input: lenient.
       if (decl === undefined || decl.contract === null) continue;
       const entry = entryDecls.get(param)!;
-      let message = bindingMismatch(src, entry, scope);
-      if (message !== null && entry !== decl) {
+      const message = readingInput(nodeId, param, emptyKey, () => {
+        const mismatch = bindingMismatch(src, entry, scope);
+        if (entry === decl) return mismatch;
+        const strict = bindingMismatch(src, decl, scope);
         // Name the declared input, which the body's start checks values against.
-        message = bindingMismatch(src, decl, scope) ?? message;
-      } else if (message === null && entry !== decl) {
+        if (mismatch !== null) return strict ?? mismatch;
         // When the `while:` is false on the seeds the body never runs and the loop outputs the
         // seeds as they are, so a seed only the `while:` admits must also fit the loop's output;
         // otherwise it is rejected as if there were no `while:`.
-        const strict = bindingMismatch(src, decl, scope);
-        if (
-          strict !== null &&
-          breaksZeroIterationOutput(node as LoopNode, src, decl, scope, producers, flowInputs)
-        ) {
-          message = strict;
-        }
-      }
+        const breaks = strict !== null && breaksZeroIterationOutput(node as LoopNode, src, decl, scope, producers, flowInputs);
+        return breaks ? strict : null;
+      });
       if (message !== null) {
         const range: SourceRange | null = result.fieldRanges.get(siteKey("field", "inputs")) ?? result.nodeRange;
         // An inline call's argument has a label naming it at its authored site.

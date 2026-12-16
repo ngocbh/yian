@@ -1,0 +1,22 @@
+# A model holding a lone surrogate (YAML's "\ud83d" escape writes one) is a clean load error at the
+# text, not a run that fails at its start with no place in the file.
+kind: cli
+flow: |
+  id: f
+  name: f
+  llm_config: {provider: xai, model: "m\ud83d"}
+  nodes:
+    a: {kind: agent, prompt: Go.}
+  output: ${a.output}
+args: [check, --json, flow.yaml]
+expect:
+  exit: 1
+  json:
+    format: yian.cli.v1
+    flows:
+      - path: flow.yaml
+        ok: false
+        diagnostics:
+          - code: compose.load
+            message: 'flow: llm_config at model: text holding a lone surrogate is not a yian value'
+            frames: [{label: flow.yaml, range: [3, 36, 3, 45]}]

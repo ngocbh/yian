@@ -106,7 +106,7 @@ import {
 } from "../helpers/tags.ts";
 import type { MemoryClass, MemoryTypeTable } from "../helpers/memory.ts";
 import { readFlowInputs, readSourceParameters, readValueContract } from "../helpers/types.ts";
-import { checkWrittenValue, emptyRecordKeyError, namesBareObject } from "../helpers/value_nesting.ts";
+import { checkWrittenValue, emptyRecordKeyError, type FindEmptyKey, namesBareObject } from "../helpers/value_nesting.ts";
 import {
   type BodyOwner,
   BuildContext,
@@ -264,6 +264,11 @@ function bindingEmptyKey(
     const label = (path: ValuePath) => `node ${reprText(nodeId)} input ${reprText(pathLabel(name, path))}`;
     return emptyRecordKeyError(cursor, label, diagnostics);
   });
+}
+
+/** Return `bindingEmptyKey` over the nodes of `read`. */
+function emptyKeyFinder(read: ReadSections, { registry, diagnostics }: AssembleContext): FindEmptyKey {
+  return (nodeId, name) => bindingEmptyKey(read.nodesCursor, nodeId, name, registry, diagnostics);
 }
 
 /** Return the first error `bindingEmptyKey` finds in node `nodeId`'s authored `input:`, else `null`. */
@@ -2589,15 +2594,16 @@ function routeEdges(built: BuiltNodes, params: FlowParameters, ctx: AssembleCont
  * stamp TOOL input types), CALL/MAP types, the LOOP contract, case exhaustiveness, wiring parity.
  */
 function checkTypes(
+  read: ReadSections,
   built: BuiltNodes,
-  params: FlowParameters,
   narrowing: Narrowing,
   valueCaseIds: ReadonlySet<string>,
   ctx: AssembleContext,
 ): void {
   const { registry, resolveOrigin, constructorType, diagnostics } = ctx;
   const { descriptors, buildResults, flowWiring, producers } = built;
-  const flowInputContracts = params.contracts;
+  const flowInputContracts = read.params.contracts;
+  const emptyKey = emptyKeyFinder(read, ctx);
   // Runs before every pass that reads narrowing, so a typo'd tag is reported first.
   checkCaseWhenValues(descriptors, producers, flowInputContracts, { narrowing, diagnostics });
   // A searched `when:` check that can never be true, before the reads it makes dead are left
@@ -2612,12 +2618,14 @@ function checkTypes(
     typeFn: constructorType,
     registry,
     resolveOrigin,
+    emptyKey,
     diagnostics,
   });
   // The run-start tool check compares these with the host tool's declared input types.
   stampToolInputTypes(flowWiring, producers, flowInputContracts, buildResults, {
     narrowing,
     typeFn: constructorType,
+    emptyKey,
   });
   // cross-flow type check: each call/map binding's and loop seed's source type vs the child
   // input type (needs producers, so it runs after all nodes are built).
@@ -2625,6 +2633,7 @@ function checkTypes(
     narrowing,
     typeFn: constructorType,
     registry,
+    emptyKey,
     diagnostics,
   });
   // loop `'a -> 'a` type contract (types): each field the body returns is compared with its
@@ -2672,7 +2681,7 @@ function checkReferences(
   const localContracts = localInputContracts(flowWiring, producers, params.contracts, buildResults, {
     narrowing,
     typeFn: constructorType,
-    emptyKey: (nodeId, name) => bindingEmptyKey(read.nodesCursor, nodeId, name, registry, diagnostics),
+    emptyKey: emptyKeyFinder(read, ctx),
   });
   // The same, unnarrowed: a local the routing narrows from an untyped value is still untyped at run
   // time.
@@ -2862,19 +2871,15 @@ function finishOutputs(
   });
   // Typed flow outputs that can never fit their declared type (needs the output contracts
   // attached above).
-  try {
-    checkTypedOutputs(outputs, producers, read.params.contracts, {
-      valueMode,
-      outputsRange,
-      typeFn: constructorType,
-      registry,
-      resolveOrigin,
-      diagnostics,
-    });
-  } catch (error) {
-    if (!(error instanceof EmptyFieldNameError)) throw error;
-    throw outputEmptyKey(read.outputs.cursor, registry, diagnostics) ?? error;
-  }
+  checkTypedOutputs(outputs, producers, read.params.contracts, {
+    valueMode,
+    outputsRange,
+    typeFn: constructorType,
+    registry,
+    resolveOrigin,
+    emptyKey: () => outputEmptyKey(read.outputs.cursor, registry, diagnostics),
+    diagnostics,
+  });
   return outputs;
 }
 
@@ -3028,7 +3033,7 @@ export function assemble(options: AssembleOptions): ComposedFlow {
   const desugared = desugarSections(read, options.assertsSection, options.flowLlmConfig ?? null, ctx);
   const built = buildNodes(read, desugared, options.flowEnv ?? null, ctx);
   const routed = routeEdges(built, read.params, ctx);
-  checkTypes(built, read.params, routed.narrowing, desugared.valueCaseIds, ctx);
+  checkTypes(read, built, routed.narrowing, desugared.valueCaseIds, ctx);
   const checked = checkReferences(read, desugared, built, routed, ctx);
   const outputs = finishOutputs(read, desugared, built, routed.narrowing, checked, ctx);
   let closed: ClosedFlow;

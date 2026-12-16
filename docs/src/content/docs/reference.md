@@ -215,12 +215,12 @@ log prints the same failure, so "retry" below means a new run.
 | `tool.timeout` | An `ask` timed out with no answer and its output type doesn't allow null | Declare `output: !Optional(...)`, or give it longer |
 | `tool.module_exited` | A tool module's thread exited (`process.exit` or an uncaught error) during a call. A TOOL node never retries it, since its outcome is unknown; an AGENT's model reads the error, unless the thread exited while checking the result | Fix the module; the next call starts a fresh thread |
 | `tool.module_restart` | After a tool module's thread exited, a fresh thread couldn't take over: the import failed or outlasted `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or the module's tools changed since the run imported it | Fix the module, and leave its tools as they are while a run uses them |
-| `provider.auth` | The provider refused the agent's credentials, a subscription's sign-in ended, or the run started with no OpenAI login or key | Save the login again (`yian connection add`), or fix the key |
+| `provider.auth` | The provider refused the agent's credentials or what they may do, a subscription's sign-in ended, the run started with no OpenAI login or key, or an OpenRouter guardrail blocked the request | Save the login again (`yian connection add`), or fix the key; for a guardrail, change the input or the guardrail |
 | `provider.auth_storage` | Only in logs of older yian versions: the saved-login file couldn't be used. It is a [host fault](#host-faults) | Start a new run |
 | `provider.rate_limit` | The provider's rate limit (HTTP 429) outlasted yian's model-call retries | Retry later, or run fewer calls at once |
-| `provider.quota` | The account's quota or credit is used up | Add credit or change plan |
-| `provider.unavailable` | The provider was unreachable or failing (a 5xx, a timeout, a dropped connection) past yian's retries | Retry later, or switch provider |
-| `provider.context_length` | The request is longer than the model's context window | Shorten the input, or pick a larger model |
+| `provider.quota` | The account's quota or credit is used up, or an OpenRouter budget or key limit is spent | Add credit, change plan or raise the limit |
+| `provider.unavailable` | The provider was unreachable or failing (a 5xx, a timeout, a dropped connection) past yian's retries. Gemini can also answer a very long input with a 500 | Retry later, switch provider, or shorten the input |
+| `provider.context_length` | The request is longer than the model's context window, or than the account's whole limit of tokens per minute (OpenAI's "Request too large") | Shorten the input, or pick a larger model. For the account's limit, ask for less output or have it raised |
 | `provider.refused` | The model or the provider's content filter declined to answer | Change the input |
 
 A `loop.max_exceeded` failure is on the LOOP node. A failure inside a loop body keeps its own

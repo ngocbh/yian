@@ -1950,6 +1950,11 @@ class PairEnd {
   }
 }
 
+/** Push `pieces` on `stack`, the first on top; one at a time, as a call's arguments go on the runtime's own stack. */
+function pushReversed<T>(stack: T[], pieces: readonly T[]): void {
+  for (let index = pieces.length - 1; index >= 0; index--) stack.push(pieces[index]!);
+}
+
 /**
  * Writes and compares the text of types, for one call.
  *
@@ -1977,7 +1982,7 @@ class TypeText {
     while (text.length < 2 * cap && rest.length > 0) {
       const piece = rest.pop()!;
       if (typeof piece === "string") text += piece;
-      else rest.push(...this.#pieces(piece, "label").reverse());
+      else pushReversed(rest, this.#pieces(piece, "label"));
     }
     return `${[...text].slice(0, cap).join("")}… (${left} more characters)`;
   }
@@ -2022,11 +2027,13 @@ class TypeText {
       } else if (typeof x !== "string" && typeof y !== "string") {
         if (x === y || this.#equalKeys.get(x, y) !== undefined) continue;
         const end = new PairEnd(x, y);
-        left.push(end, ...this.#pieces(x, "key").reverse());
-        right.push(end, ...this.#pieces(y, "key").reverse());
+        left.push(end);
+        right.push(end);
+        pushReversed(left, this.#pieces(x, "key"));
+        pushReversed(right, this.#pieces(y, "key"));
       } else {
-        left.push(...(typeof x === "string" ? [x] : this.#pieces(x, "key").reverse()));
-        right.push(...(typeof y === "string" ? [y] : this.#pieces(y, "key").reverse()));
+        pushReversed(left, typeof x === "string" ? [x] : this.#pieces(x, "key"));
+        pushReversed(right, typeof y === "string" ? [y] : this.#pieces(y, "key"));
       }
     }
   }
@@ -3009,7 +3016,7 @@ function buildForType(typ: Type, value: unknown, path: ValuePath, outcomes: Unio
 
   if (isDictType(typ)) {
     if (!isRecord(value)) {
-      const label = canonicalTypeLabel(typ);
+      const label = shownLabel(typ);
       throw new TypeCheckError(`${floatSpelledRepr(value)} is not an object for declared ${label}`, { path });
     }
     const record: ValueRecord = {};
@@ -3024,7 +3031,7 @@ function buildForType(typ: Type, value: unknown, path: ValuePath, outcomes: Unio
 
   if (isListKind(typ.kind) && typ.element !== undefined) {
     if (!isList(value)) {
-      const label = canonicalTypeLabel(typ);
+      const label = shownLabel(typ);
       throw new TypeCheckError(`${floatSpelledRepr(value)} is not a list for declared ${label}`, {
         path,
       });
@@ -3049,7 +3056,7 @@ function buildForType(typ: Type, value: unknown, path: ValuePath, outcomes: Unio
 
   // Named by its label, since the bare kind `inbox` isn't a type an author can write.
   if (typ.kind === ValueKind.INBOX && !scalarMatches(typ.kind, value)) {
-    const label = canonicalTypeLabel(typ);
+    const label = shownLabel(typ);
     throw new TypeCheckError(`${floatSpelledRepr(value)} does not match declared type ${label}`, {
       path,
     });
@@ -3072,12 +3079,12 @@ function buildForType(typ: Type, value: unknown, path: ValuePath, outcomes: Unio
  */
 function buildMemory(typ: Type, value: unknown, path: ValuePath): TypedValue {
   typ.validateShape();
-  const declared = `declared type ${canonicalTypeLabel(typ)}`;
+  const declared = () => `declared type ${shownLabel(typ)}`;
   if (!MemoryRef.isMemoryRef(value)) {
-    throw new TypeCheckError(`a value that isn't a memory does not match ${declared}`, { path });
+    throw new TypeCheckError(`a value that isn't a memory does not match ${declared()}`, { path });
   }
   if (value.type !== typ.memory) {
-    throw new TypeCheckError(`a ${value.type} memory does not match ${declared}`, { path });
+    throw new TypeCheckError(`a ${value.type} memory does not match ${declared()}`, { path });
   }
   return new TypedValue(ValueKind.MEMORY, value);
 }
@@ -3152,7 +3159,10 @@ function buildFirstMember(
   return new NoUnionMember(`${summary}: ${reasons.join("; ")}`, summary, path);
 }
 
-/** Return `typ`'s canonical label for a message, cut to the shown-value cap by `cutText`. */
+/**
+ * Return `typ`'s canonical label for a message, cut to the shown-value cap by `cutText`: for a message its
+ * caller may drop, as the whole label of nested unions doubles at each level.
+ */
 function shownLabel(typ: Type): string {
   return new TypeText().cutLabel(typ, current().maxShownValueChars);
 }

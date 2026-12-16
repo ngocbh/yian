@@ -84,10 +84,11 @@ export const ENTRIES = Object.freeze([
     minimum: 1,
     maximum: 100,
   }),
-  // The type walkers handle at least 893 levels on both runtimes. The limit also bounds
-  // each typedef's levels, a chain of typedefs naming each other, and a type with its
-  // typedef names expanded.
-  // Measured maximum under a 1 MiB stack (Node) / a Bun Worker: 1387 / at least 3200; 893 under a 1 MiB Bun stack.
+  // The type walkers handle at least 450 levels on both runtimes; a union at each level takes
+  // them the most. The limit also bounds each typedef's levels, a chain of typedefs naming each
+  // other, and a type with its typedef names expanded.
+  // Measured maximum under a 1 MiB stack (Node) / a Bun Worker: 1387 / at least 3200; 893 under a 1 MiB Bun stack;
+  // 431 on Node with a union at each level.
   entry("MAX_TYPE_NESTING", {
     default: 100,
     description: "Deepest nesting a type may have (each record, dict and list is a level)",

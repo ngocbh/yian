@@ -696,4 +696,29 @@ describe("30 levels of unions that share the level below", () => {
     // Each label in the message is cut.
     expect(error.message.length).toBeLessThan(20_000);
   });
+
+  // The second member fits, after the first member's field refused the value in a text of its own.
+  test.each([
+    ["a list", (x: Type) => new Type({ kind: ValueKind.LIST_OBJECT, element: x }), (x: Type) => x, (x: unknown) => x],
+    ["a dict", (x: Type) => new Type({ kind: ValueKind.OBJECT, element: x }), (x: Type) => new Type({ kind: ValueKind.LIST_OBJECT, element: x }), (x: unknown) => [x]],
+    ["an inbox", (x: Type) => new Type({ kind: ValueKind.INBOX, element: x }), (x: Type) => x, (x: unknown) => x],
+  ] as const)("a value that the first member refuses at %s of the level below is stored", (_, first, second, wrap) => {
+    let typ = union([rec({ v: INT }), rec({ v: STR })]);
+    let made: Record<string, unknown> = { v: 1n };
+    for (let level = 0; level < LEVELS; level++) {
+      typ = union([rec({ a: STR.replace({ nullable: true }), x: first(typ) }), rec({ x: second(typ) })]);
+      made = { x: wrap(made) };
+    }
+    expect(buildValueAs(typ, made).value).toEqual(made as never);
+    const message = typeCheckError(() => buildValueAs(typ.members![0]!, { a: null, x: 3n })).message;
+    expect(message).toMatch(/^3 (is not an? (list|object) for declared|does not match declared type) .{200}… \(\d+ more characters\)$/);
+  });
+});
+
+test("members of 130,000 fields have an order, and a refusal that names them is cut", () => {
+  // On Node, a call with that many arguments overflows the stack.
+  const wide = (last: Type) => rec(Object.fromEntries(Array.from({ length: 130_000 }, (_, i) => [`f${i}`, i === 129_999 ? last : INT])));
+  const [ints, text] = [wide(INT), wide(STR)];
+  expect(canonicalUnionOrder([text, ints])).toEqual([ints, text]);
+  expect(typeCheckError(() => buildValueAs(union([ints, text]), { f0: "no" })).message).toStartWith('value matches no member of Union({"f0":int,');
 });

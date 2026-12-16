@@ -1067,6 +1067,13 @@ describe("the chat's inbox and inputs", () => {
       const ints = await cli(flowFile(bare({ n: "int" })));
       expect(ints.code).toBe(2);
       expect(ints.stderr).toContain("flow 'f' has no Inbox(str) or Inbox(Message) input");
+      // Nor is one of 30 nested unions, whose label doubles at each level.
+      const levels = Array.from({ length: 30 }, (_, i) => [
+        `  P${i}: {p: int, x: U${i + 1}}`, `  Q${i}: {q: int, x: U${i + 1}}`, `  U${i}: Union(P${i};Q${i})`,
+      ]).flat();
+      const deep = await cli(flowFile(bare({ n: "U0" }).replace("input:\n", `typedefs:\n${levels.join("\n")}\n  U30: {f: int}\ninput:\n`)));
+      expect(deep.code).toBe(2);
+      expect(deep.stderr).toContain("flow 'f' has no Inbox(str) or Inbox(Message) input");
     },
     TIMEOUT,
   );

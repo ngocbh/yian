@@ -179,7 +179,7 @@ export function checkCallMapTypes(
         const subject =
           result.fieldLabels.get(`input ${reprText(param)}`) ||
           `${kind} node ${reprText(nodeId)}: binding ${reprText(param)}`;
-        throw diagnostics.error(`${subject} — ${message}`, { range });
+        throw diagnostics.error(`${subject} — ${message()}`, { range });
       }
     }
   }
@@ -223,6 +223,12 @@ function breaksZeroIterationOutput(
   const carriedDecl = decl.replace({ contract: new ValueContract(carried, decl.contract!.origins) });
   return bindingMismatch(src, carriedDecl, scope) !== null;
 }
+
+/**
+ * Writes why a binding can't fill a child input. Only for an error: a loop's seed may be let through after it
+ * is found, and a type's whole label can be very long.
+ */
+type Mismatch = () => string;
 
 /** The contracts a node's references read: its producers', its flow inputs' and its `${item}`'s. */
 type Views = Readonly<{
@@ -279,7 +285,7 @@ function literalItems(result: BuildResult, wiring: ReadonlyMap<string, unknown>)
  * @returns The mismatch, without the node and binding names, or `null` when the binding fits or
  *   its type is unproven.
  */
-function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): string | null {
+function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): Mismatch | null {
   if (isInboxType(decl.contract!.type)) return inboxMismatch(src, decl, scope);
   if (isMemoryType(decl.contract!.type)) return memoryMismatch(src, decl, scope);
   const source = bindingSource(src);
@@ -330,17 +336,16 @@ function bindingMismatch(src: unknown, decl: Parameter, scope: Scope): string | 
  * @param scope What the node's bindings read.
  * @returns The mismatch, or `null` when the binding fits.
  */
-function inboxMismatch(src: unknown, decl: Parameter, scope: Scope): string | null {
+function inboxMismatch(src: unknown, decl: Parameter, scope: Scope): Mismatch | null {
   const tree = src instanceof Binding && src.contract !== null ? null : loneSpan(bindingSource(src));
   const path = tree === null ? null : operandPath(tree);
   const parts = path === null ? [] : path.split(".");
   const contract =
     parts.length === 2 && parts[0] === "input" ? referenceContract(path!, scope.producers, scope.flowInputs) : null;
   if (!(isExactly(contract, ValueContract) && isInboxType(contract.type))) {
-    return (
+    return () =>
       `child expects ${reprText(canonicalTypeLabel(decl.contract!.type))}, an inbox; bind it to an Inbox ` +
-      "input of this flow, as `${input.<name>}`"
-    );
+      "input of this flow, as `${input.<name>}`";
   }
   return contractMismatch(contract, decl, { nonNull: false, registry: scope.registry });
 }
@@ -357,19 +362,19 @@ function inboxMismatch(src: unknown, decl: Parameter, scope: Scope): string | nu
  * @param scope What the node's bindings read.
  * @returns The mismatch, or `null` when the binding fits.
  */
-function memoryMismatch(src: unknown, decl: Parameter, scope: Scope): string | null {
+function memoryMismatch(src: unknown, decl: Parameter, scope: Scope): Mismatch | null {
   const tree = src instanceof Binding && src.contract !== null ? null : loneSpan(bindingSource(src));
   const path = tree === null ? null : operandPath(tree);
   const parts = path === null ? [] : path.split(".");
   const contract =
     parts.length === 2 && parts[0] === "input" ? referenceContract(path!, scope.producers, scope.flowInputs) : null;
   const registry = scope.registry ?? new Map();
-  const expected = memoryLabel(decl.contract!.type, registry);
+  const expected = () => memoryLabel(decl.contract!.type, registry);
   if (!(isExactly(contract, ValueContract) && isMemoryType(contract.type))) {
-    return `child expects \`${expected}\`, a memory; pass a memory input of this flow, as \`\${input.<name>}\``;
+    return () => `child expects \`${expected()}\`, a memory; pass a memory input of this flow, as \`\${input.<name>}\``;
   }
   if (typesCompatible(contract.type, decl.contract!.type)) return null;
-  return `child expects \`${expected}\`, got \`${memoryLabel(contract.type, registry)}\``;
+  return () => `child expects \`${expected()}\`, got \`${memoryLabel(contract.type, registry)}\``;
 }
 
 /** Spell the memory type `typ` for a message, its item record by its typedef's name. */
@@ -461,7 +466,7 @@ function operandMismatch(
   decl: Parameter,
   scope: Scope,
   options: { nonNull: boolean; fallback?: boolean },
-): string | null {
+): Mismatch | null {
   const { nonNull, fallback = false } = options;
   if (operandPath(node) !== null) return referenceMismatch(node as Tree, decl, scope, { nonNull, fallback });
   const keyType = dictKeyType(node, scope);
@@ -522,7 +527,7 @@ function referenceMismatch(
   decl: Parameter,
   scope: Scope,
   options: { nonNull: boolean; fallback?: boolean },
-): string | null {
+): Mismatch | null {
   const { nonNull, fallback = false } = options;
   const { head, steps } = splitReference(node);
   const fields = steps.map((step) => step.name);
@@ -538,7 +543,7 @@ function referenceMismatch(
   for (const [index, element] of (scope.items ?? []).entries()) {
     const read = readElement(element, steps);
     if (typeof read === "string") {
-      return `\${${referenceText(node)}} fails on element ${index} of over:, where ${read}`;
+      return () => `\${${referenceText(node)}} fails on element ${index} of over:, where ${read}`;
     }
     if (read.value === null && nonNull) continue;
     const message = valueMismatch("element", read.value, decl);
@@ -604,30 +609,32 @@ function contractMismatch(
   contract: OutputContract | null,
   decl: Parameter,
   options: { nonNull: boolean; registry?: TypeRegistry | null; dictKey?: "read" | "fallback" | null },
-): string | null {
+): Mismatch | null {
   const { nonNull, registry = null, dictKey = null } = options;
   if (contract === null || isExactly(contract, PartialRecordContract)) return null;
   if (!isExactly(contract, ValueContract)) {
     throw new YianTypeError("resolved source contract must be ValueContract, PartialRecordContract, or None");
   }
   const childType = decl.contract!.type;
-  let source = contract.type;
-  if (source.nullable && !childType.nullable && nonNull) source = source.replace({ nullable: false });
+  const proven = contract.type;
+  const source = proven.nullable && !childType.nullable && nonNull ? proven.replace({ nullable: false }) : proven;
   if (typesCompatible(source, childType)) return null;
-  let message =
-    `child expects ${reprText(canonicalTypeLabel(childType))}, source is ` +
-    reprText(canonicalTypeLabel(source));
-  const hint = anySourceHint(decl.name, source, childType, { registry, narrows: dictKey === null });
-  if (hint !== null) message += `; ${hint}`;
-  else if (dictKey !== null && source.nullable && typesCompatible(source.replace({ nullable: false }), childType)) {
-    const tag = suggestTag(decl.name, childType, "${...}", { registry });
-    const fix =
-      dictKey === "fallback"
-        ? "so the fallback may be null too: end with a fallback that can't be null"
-        : "and a null check doesn't narrow it: write `:- <default>` after the read";
-    message += `; a dict's key may be absent, ${fix}, or tag the slot (${tag}) to check it at runtime`;
-  }
-  return message;
+  return () => {
+    let message =
+      `child expects ${reprText(canonicalTypeLabel(childType))}, source is ` +
+      reprText(canonicalTypeLabel(source));
+    const hint = anySourceHint(decl.name, source, childType, { registry, narrows: dictKey === null });
+    if (hint !== null) message += `; ${hint}`;
+    else if (dictKey !== null && source.nullable && typesCompatible(source.replace({ nullable: false }), childType)) {
+      const tag = suggestTag(decl.name, childType, "${...}", { registry });
+      const fix =
+        dictKey === "fallback"
+          ? "so the fallback may be null too: end with a fallback that can't be null"
+          : "and a null check doesn't narrow it: write `:- <default>` after the read";
+      message += `; a dict's key may be absent, ${fix}, or tag the slot (${tag}) to check it at runtime`;
+    }
+    return message;
+  };
 }
 
 /**
@@ -648,21 +655,23 @@ function valueMismatch(
   value: unknown,
   decl: Parameter,
   options: { hint?: boolean; text?: string | null } = {},
-): string | null {
+): Mismatch | null {
   const { hint = true, text = null } = options;
   const childType = decl.contract!.type;
   try {
     buildValueAs(childType, value);
+    return null;
   } catch (error) {
     if (!(error instanceof TypeCheckError)) throw error;
-    let message =
-      `child expects ${reprText(canonicalTypeLabel(childType))}, but the ${what} ` +
-      `${text || shownLiteral(value)} does not fit`;
-    if (error.path.length > 0) message += ` (${error.message})`;
-    const suggestion = hint ? literalHint(value, decl, text, { yaml: what !== "default" }) : null;
-    return suggestion === null ? message : `${message}; ${suggestion}`;
+    return () => {
+      let message =
+        `child expects ${reprText(canonicalTypeLabel(childType))}, but the ${what} ` +
+        `${text || shownLiteral(value)} does not fit`;
+      if (error.path.length > 0) message += ` (${error.message})`;
+      const suggestion = hint ? literalHint(value, decl, text, { yaml: what !== "default" }) : null;
+      return suggestion === null ? message : `${message}; ${suggestion}`;
+    };
   }
-  return null;
 }
 
 /**

@@ -399,6 +399,19 @@ was. Its `connection` is the name whose entry was refused, or `null` for `rebind
 | `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. Once you [interrupt](#interrupt-and-cancel) that turn it can be rebound, though Anthropic may still refuse its next one, whose history lacks that thinking |
 | `rebind.models` | You passed `models` of your own, which use no connections |
 
+Its `atWork` lists the node ids of all agents at work on that name: each has started on it, hasn't ended, and has no
+interrupt that will end it. With `rebind.provider`, `rebind.method` or `rebind.thinking`, interrupt their turns and
+rebind again. That may be refused too, for an agent that has yet to start.
+
+An empty list says only that no agent is at work there, so don't give the run up for it. With `rebind.provider`, the
+message names an agent yet to start that asks for the old provider:
+
+- If the run stopped as that agent started, an interrupt ends its turn with no reply. The next turn can pick the new
+  connection.
+- If a branch may still leave the agent out, the same rebind goes through once it has.
+- If each turn of a chat starts the agent, and the flow or the run's start fixes its provider, no interrupt helps:
+  go on in a new run.
+
 ### Let people pick a connection
 
 When a person picks a connection and a model, record the provider the connection had then too, and give the

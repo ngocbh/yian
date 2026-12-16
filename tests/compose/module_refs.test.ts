@@ -69,6 +69,9 @@ test.each([
   ["./crm.ts@2", "a module has no version; write `./crm.ts`"],
   ["./tools.ts:quote@2", "a module has no version; write `./tools.ts:quote`"],
   ["./tools.ts:bad-name", "`bad-name` isn't an export name; write `./tools.ts:<name>`, or `./tools.ts` for every tool"],
+  // A lone surrogate shows escaped.
+  ["./tools.ts:q\ud83d", "`q\\ud83d` isn't an export name; write `./tools.ts:<name>`, or `./tools.ts` for every tool"],
+  ["./tools.ts:q\ud83d@2", "a module has no version; write `./tools.ts:q\\ud83d`"],
   ["./tools.ts:default", "a default export is never a tool; export it by name"],
 ])("uses: %s is a module ref, refused: %s", async (ref, problem) => {
   const error = await loadErrorAsync(load(app({ crm: ref }, [AGENT])));

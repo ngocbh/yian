@@ -254,9 +254,9 @@ export class CaseDescriptor extends NodeDescriptor {
    * The `cases:` entries have no unique text key, so `fieldRanges` can't reach them; the
    * positional `sequenceFieldRanges` does.
    *
-   * @throws LoadError when `cases:` isn't a list of mappings (at the field or the item), a text
-   *   `when:` holds a lone surrogate, or an `on:` case's text `when:` holds a `${...}` span (at that
-   *   `when:`), or the template `parse` rejects the body.
+   * @throws LoadError when `cases:` isn't a list of {when:, then:} mappings (at the field, the item or
+   *   its unknown key), a text `when:` holds a lone surrogate, or an `on:` case's text `when:` holds a
+   *   `${...}` span (at that `when:`), or the template `parse` rejects the body.
    */
   static override parse<T extends typeof NodeDescriptor>(
     this: T,
@@ -307,7 +307,8 @@ export class CaseDescriptor extends NodeDescriptor {
    * Return `desc.cases` once it is a list of mappings; later passes index it so.
    *
    * @throws LoadError at `cases:` when it isn't a list (a mapping gets a hint to start each case
-   *   with `- `) or is empty with no `else:`, or at the first item that isn't a mapping.
+   *   with `- `) or is empty with no `else:`, at the first item that isn't a mapping, or at an item's
+   *   key other than `when:` and `then:`.
    */
   static _checkCasesShape(desc: CaseDescriptor, cursor: SourceCursor): readonly CaseSpec[] {
     const diagnostics = LoadDiagnostics.fromCursor(cursor);
@@ -332,6 +333,17 @@ export class CaseDescriptor extends NodeDescriptor {
         throw diagnostics.error(
           `${where}: \`cases[${index}]\` must be a {when:, then:} mapping (got ${valueRepr(item)})`,
           { range: casesCursor.child(index).range ?? desc.range },
+        );
+      }
+      const keys = Object.keys(item);
+      const unknown = keys.find((key) => key !== "when" && key !== "then");
+      if (unknown !== undefined) {
+        // An empty one right after `when:` is the rest of a condition YAML split at its comma.
+        const split = item[unknown] === null && keys[keys.indexOf(unknown) - 1] === "when";
+        throw diagnostics.error(
+          `${where}: \`cases[${index}]\` field ${reprText(unknown)} is not allowed (allowed: then, when)` +
+            (split ? "; if a comma split the `when:` before it, quote that value or use block style" : ""),
+          { range: casesCursor.child(index).keyRangeOf(unknown) ?? desc.range },
         );
       }
     });

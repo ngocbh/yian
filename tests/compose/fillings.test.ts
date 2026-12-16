@@ -158,6 +158,12 @@ describe("readChain", () => {
     expect([error.diagnostic.frames[0]!.label, error.diagnostic.frames[0]!.range.startLine]).toEqual(["acme/people/kai/sops/triage.yaml", 2]);
   });
 
+  test("a pin holding a lone surrogate shows it escaped", async () => {
+    write({ "base.yaml": 'id: b\nname: b\nversion: "1"\n', "fill.yaml": 'id: f\ntemplate: "./base@1\\ud83d"\nfill: {x: 1}\n' });
+    const error = await loadErrorAsync(chainOf("fill.yaml"));
+    expect(error.message).toBe("`template:` pins ./base@1\\ud83d but base.yaml declares version: '1' (chain: fill.yaml)");
+  });
+
   test("a pin against a version that isn't text is refused at that version, in its file", async () => {
     write({ ...EXAMPLE, "acme/sops/triage.yaml": ACME.replace('version: "1"', "version: 1.0") });
     const error = await loadErrorAsync(chainOf("acme/people/kai/sops/triage.yaml"));

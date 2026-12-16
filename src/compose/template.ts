@@ -6,7 +6,7 @@
  */
 
 import { current } from "../defaults.ts";
-import { compareCodeUnits, getCloseMatches, reprText, SourceRange } from "../diagnostics.ts";
+import { compareCodeUnits, escapeText, getCloseMatches, reprText, SourceRange } from "../diagnostics.ts";
 import { isRecord, type ValueRecord } from "../typesys/values.ts";
 import { LoadDiagnostics, LoadError } from "./helpers/errors.ts";
 import { type IncludeReader, readIncluded, type ReadFile } from "./helpers/includes.ts";
@@ -315,7 +315,7 @@ export async function readChain(root: Layer, reader: ChainReader): Promise<Chain
         throw LoadDiagnostics.fromDocument(named).error(notTextError("version", declared), { range });
       }
       const shownVersion = declared === null ? "null" : reprText(declared);
-      throw fail(`\`template:\` pins ${filling.ref.written} but ${next.label} declares version: ${shownVersion}`);
+      throw fail(`\`template:\` pins ${escapeText(filling.ref.written)} but ${next.label} declares version: ${shownVersion}`);
     }
     if (!isFilling(named)) return { fillings, base: { layer: next, document: named } };
     layer = next;

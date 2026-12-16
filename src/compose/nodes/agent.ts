@@ -602,6 +602,7 @@ function readPromptList(
       }
       const name = wholeRefName(item);
       if (name !== null) return { splice: name };
+      checkWrittenValue(item, `node ${reprText(nodeId)} field 'prompt[${index}]'`, range, diagnostics);
       throw diagnostics.error(
         `${where}: prompt list item \`${item}\` isn't a splice: a splice is a lone \`\${name}\` naming one ` +
           "of this node's inputs or variables; write a message as `user: <text>`",
@@ -840,7 +841,7 @@ export class AgentDescriptor extends NodeDescriptor {
    * `background_tools:` shapes, store `retries` as a `number`, split a `steer_inbox:` mapping into
    * its source and `steerRender`.
    *
-   * @throws LoadError at the field for a bad shape or a lone surrogate in a prompt.
+   * @throws LoadError at the field for a bad shape or a lone surrogate in a prompt, a grant or a steer.
    */
   static override _validateFields(
     nodeId: string,
@@ -884,6 +885,10 @@ export class AgentDescriptor extends NodeDescriptor {
         const at = error.index === null ? null : rangeAt(cursor, ["tools", error.index]);
         throw diagnostics.error(error.message, { range: at ?? rangeOf("tools") });
       }
+      tools.forEach((grant, index) => {
+        const range = rangeAt(cursor, ["tools", index]) ?? rangeOf("tools");
+        checkWrittenValue(grant, `node ${id} field 'tools[${index}]'`, range, diagnostics);
+      });
     }
     if (Object.hasOwn(fields, "retries")) {
       const problem = retriesError(fields["retries"]);
@@ -905,9 +910,10 @@ export class AgentDescriptor extends NodeDescriptor {
         { range: rangeOf("skills") },
       );
     }
-    if (isRecord(fields["steerInbox"])) {
+    const steer = fields["steerInbox"];
+    if (isRecord(steer)) {
       // `_normalizeCursor` checked the mapping's keys; it splits into the source and the render.
-      const { from, render = null } = fields["steerInbox"];
+      const { from, render = null } = steer;
       fields["steerInbox"] = from;
       fields["steerRender"] = render;
     }
@@ -918,6 +924,7 @@ export class AgentDescriptor extends NodeDescriptor {
           range: rangeOf("steer_inbox"),
         });
       }
+      checkWrittenValue(steer, `node ${id} field 'steer_inbox'`, rangeOf("steer_inbox"), diagnostics);
     }
     if (Object.hasOwn(fields, "backgroundTools") && typeof fields["backgroundTools"] !== "boolean") {
       throw diagnostics.error(`node ${id} (kind=${this.kind}): \`background_tools:\` must be true or false`, {

@@ -549,8 +549,8 @@ function readsAsText(text: string): boolean {
  * its key declaration, contract tree, and packed default. The resulting carriers retain only
  * `OriginRef` values.
  *
- * @throws LoadError, located, when the section is not a mapping, a name is empty, a
- *   declaration is untagged or can't be read, or the source can't be read or registered.
+ * @throws LoadError, located, when the section is not a mapping, a name is empty or holds a lone
+ *   surrogate, a declaration is untagged or can't be read, or the source can't be read or registered.
  */
 export function readSourceParameters(
   cursor: SourceCursor,
@@ -580,18 +580,14 @@ export function readSourceParameters(
   try {
     for (const [name, value] of Object.entries(mapping)) {
       const declarationCursor = cursor.child(name);
+      const keyRange = declarationCursor.keyRange ?? declarationCursor.range;
       // Keys are text here; the loader refuses a non-text key (`document.nonTextKey`).
       if (name === "") {
-        throw diagnostics.error(`${sectionLabel} names must be non-empty strings`, {
-          range: declarationCursor.keyRange ?? declarationCursor.range,
-        });
+        throw diagnostics.error(`${sectionLabel} names must be non-empty strings`, { range: keyRange });
       }
-      rejectReservedName(
-        declarationLabel === "input" ? "flow input" : declarationLabel,
-        name,
-        declarationCursor.keyRange ?? declarationCursor.range,
-        diagnostics,
-      );
+      const label = declarationLabel === "input" ? "flow input" : declarationLabel;
+      checkWrittenValue(name, `${label} ${reprText(name)}`, keyRange, diagnostics);
+      rejectReservedName(label, name, keyRange, diagnostics);
       const parameterPath = [...sitePath, fieldName, name];
       const parameterOrigin = catalogBuilder.register(
         [...parameterPath, "parameter"],

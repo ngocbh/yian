@@ -27,6 +27,7 @@ import { compareCodeUnits, reprText, type SourceRange } from "../../diagnostics.
 import { isList, isRecord, type Value, type ValueRecord } from "../../typesys/values.ts";
 import { LoadDiagnostics, rejectRemovedMemoryKey, rejectReservedName } from "../helpers/errors.ts";
 import { isExtensionKey } from "../helpers/source.ts";
+import { checkWrittenValue } from "../helpers/value_nesting.ts";
 import { yamlReadAs } from "../helpers/yaml_words.ts";
 import { notTextError, rejectInfinityName, valueTypeError } from "../nodes/base.ts";
 import { KINDS, removedKindFix } from "../nodes/index.ts";
@@ -445,7 +446,8 @@ function schemaRange(root: SourceCursor, path: readonly (string | number)[]): So
  * the schema's order, and return it as a `ComposeFile`.
  *
  * @throws LoadError at the first failure that has a location: a text field YAML read as
- *   non-text, or a section of the wrong container type, at its value. A missing required field
+ *   non-text, an empty `id:`, an `id:`, `name:` or `description:` holding a lone surrogate, or a
+ *   section of the wrong container type, at its value. A missing required field
  *   has no location, so it is reported, at the root, only when every other field passes.
  */
 function readComposeFile(
@@ -497,6 +499,11 @@ function readComposeFile(
   const name = text("name", required("name"));
   const description = optionalText("description");
   const version = optionalText("version");
+  // The run log or `yian check --json` writes these three.
+  for (const [key, value] of Object.entries({ id, name, description })) {
+    if (value != null) checkWrittenValue(value, `flow field '${key}'`, schemaRange(root, [key]), diagnostics);
+  }
+  if (id === "") throw fail(notTextError("id", null), ["id"]);
   const inputs = mapping("inputs", "input");
   const nodes = library ? {} : mapping("nodes", "nodes", true);
   const outputs = get("outputs");

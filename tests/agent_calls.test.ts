@@ -642,6 +642,14 @@ test("a structured call that a host's model shaped in a way the log doesn't hold
   // Models that tell how it was asked needn't build it.
   const told = await viewed({ ...KEYLESS, structuredTarget: () => structuredTarget(model) });
   expect([told.digestMismatch, requestOf(told)]).toEqual([false, requestOf(built)]);
+  // A wrapper whose inner models don't tell it gives none, and builds the model.
+  const inner: ModelAccess = serving(model);
+  const wrapped = await viewed({ ...inner, structuredTarget: (config) => inner.structuredTarget?.(config) as StructuredTarget });
+  expect([wrapped.digestMismatch, requestOf(wrapped)]).toEqual([false, requestOf(built)]);
+  // Models that refuse to tell it aren't asked to build the model.
+  const refusing = serving(model);
+  const refused = await viewed({ ...refusing, structuredTarget: () => { throw new Error("no such provider"); } });
+  expect([refused.request, refused.unrebuilt, refusing.built]).toEqual([null, "settings", 0]);
   // Without it, the view shows what the config would send, and says it differs.
   const guessed = await viewed();
   expect([guessed.digestMismatch, requestOf(guessed).toolChoice]).toEqual([true, { name: "ScalarWrapper" }]);

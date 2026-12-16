@@ -1545,16 +1545,20 @@ export class AgentNode extends Node {
         return null;
       }
     };
-    const told = await readable(
-      () => models?.structuredTarget?.(config) ?? chatModelTarget(config, { env: models?.env, connections: false }),
-    );
+    // Whether `models` tell the target, or refuse to: a wrapper of models that don't may give none.
+    let tells = models?.structuredTarget !== undefined;
+    const read = await readable(() => {
+      const told = models?.structuredTarget?.(config) ?? null;
+      if (told === null) tells = false;
+      return told ?? chatModelTarget(config, { env: models?.env, connections: false });
+    });
     let unmatched: RebuiltRequests | null = null;
-    for (const target of [told, ...NO_PROTOCOL_TARGETS]) {
+    for (const target of [read, ...NO_PROTOCOL_TARGETS]) {
       const rebuilt = await rebuild(target);
       if (structured.some((index) => rebuilt.requests.get(index)?.digestOk === true)) return rebuilt;
       unmatched ??= rebuilt;
     }
-    if (models === null || models.structuredTarget !== undefined) return unmatched!;
+    if (models === null || tells) return unmatched!;
     const signal = new AbortController().signal;
     return await rebuild(await readable(async () => structuredTarget(await models.createModel(config, { nodeId: this.id, signal }))));
   }

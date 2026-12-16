@@ -10,7 +10,7 @@
  * `</authored_message>` wrapper around its parts, and the tag is escaped in every user and tool
  * text, so only the adapter can write it. `authoredText` and `escapeAuthorTags` give a host the
  * same label and escaping for text it sends to an agent outside yian. A person's action on a tool
- * goes as text (`actionText`) inside the same label.
+ * goes as text inside the same label, and `actionText` gives a host that shows it the same text.
  */
 
 import { YianTypeError } from "../typesys/errors.ts";
@@ -246,14 +246,25 @@ export function authoredText(author: string, text: string): string {
 
 /**
  * Return the text an action part reaches the model as: `action: ` and a compact JSON object of
- * the fields it holds, `tool`, `summary`, `arguments` and `result` in that order. It is one line,
- * so a line break in a field can't start another action. Every adapter sends this text, escaped
- * and inside its message's author label, whether the message came from a prompt or a steer.
+ * the fields it holds, `tool`, `summary`, `arguments` and `result` in that order, escaped with
+ * `escapeAuthorTags`. It is one line, so a line break in a field can't start another action. Every
+ * adapter sends this text inside its message's author label, whether the message came from a
+ * prompt or a steer.
+ *
+ * For a host that shows a run's messages: `part` is an `ActionPart`, or the `action` part of a
+ * `Message` value, such as one of `agentCall`'s request.
+ *
+ * @throws {TypeError} For a field that isn't JSON, which no message a model read holds.
  */
-export function actionText(part: ActionPart): string {
+export function actionText(part: {
+  readonly tool: string;
+  readonly summary?: string | null;
+  readonly arguments?: JsonObject | null;
+  readonly result?: string | null;
+}): string {
   const { tool, summary, arguments: args, result } = part;
   const fields = { tool, summary: summary ?? undefined, arguments: args ?? undefined, result: result ?? undefined };
-  return `action: ${oneLineJson(encodeBody(fields, "an action"))}`;
+  return escapeAuthorTags(`action: ${oneLineJson(encodeBody(fields, "an action"))}`);
 }
 
 /** One value still to escape in `escapeAuthorTagsInJson`, and where its copy goes. */
@@ -346,10 +357,12 @@ export function withAuthorWrapper(message: Message, options: { inline?: boolean 
   let parts: Part[];
   if (message.role === "user") {
     // Actions become text before the check below, so a message of actions alone is signed too.
-    const shown = message.parts.map((part) => (part instanceof ActionPart ? new TextPart(actionText(part)) : part));
-    parts = shown.map((part) => (part instanceof TextPart ? escapeText(part) : part));
+    parts = message.parts.map((part) => {
+      if (part instanceof ActionPart) return new TextPart(actionText(part));
+      return part instanceof TextPart ? escapeText(part) : part;
+    });
     const author = message.author;
-    const sendable = shown.some((part) => part instanceof TextPart && hasText(part.text));
+    const sendable = parts.some((part) => part instanceof TextPart && hasText(part.text));
     // The wrapper always closes: Anthropic merges consecutive user turns, and the next message's
     // text must not read as this author's.
     if (author !== null && sendable) {

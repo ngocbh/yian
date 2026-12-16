@@ -100,7 +100,8 @@ export function markModelFailure(error: unknown): void {
  *
  * An auth-store fault (`isStorageError`) is `provider.auth_storage`; any other auth failure
  * (`isAuthFailure`) is `provider.auth`; a `ProviderError` takes its kind's `provider.*` code;
- * anything else is `node.execute`.
+ * anything else is `node.execute`. A `ProviderError`'s kind alone must decide, since the run log
+ * records no status: a resume gives the node the code it would have had.
  */
 export function modelFailureCode(error: unknown): FailureCode | null {
   if (typeof error !== "object" || error === null || !modelFailures.has(error)) return null;

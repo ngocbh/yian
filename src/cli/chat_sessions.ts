@@ -251,8 +251,11 @@ function readSession(row: RunIndexRow, log: string): ChatSession | null {
   for (let i = replySteps.length - 1; i >= 0 && used === null; i--) {
     const step = recordAt(log, replySteps[i]!);
     if (step instanceof NodeStepRecord && step.step["kind"] === LLM_CONFIG_STEP) {
-      const { _connection: bound, model } = step.step["effective_llm_config"] as JsonObject;
-      used = recordedModel({ connection: (bound as JsonObject | null)?.["name"], model });
+      const { connection: asked, _connection: bound, model } = step.step["effective_llm_config"] as JsonObject;
+      const { name, provider } = (bound ?? {}) as JsonObject;
+      used = recordedModel({ connection: name, provider, model });
+      // An older pick names no provider: this connection's, by the name it was asked for or its own then.
+      if (used !== null && chosen !== null && [asked, name].includes(chosen.connection)) chosen = { provider: used.provider, ...chosen };
     }
   }
   const { runId, startedAt } = row;

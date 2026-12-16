@@ -624,13 +624,16 @@ class ModelPicker {
     keeps: boolean,
   ): Promise<ChatCommandOutcome> {
     const shown = this.current ?? this.options.defaults;
-    const providers = new Map(models.map((each) => [each.connection, each.provider]));
+    const now = models.find((each) => each.connection === shown.connection)?.provider;
+    // The provider it was chosen on. Its name may be another one's now, whose models are others to pick.
+    const own = shown.provider ?? (now && (this.connection?.provider ?? now));
     const stuck = this.stuck !== null;
-    const others = stuck ? models : models.filter((each) => choiceName(each) !== choiceName(shown));
+    const isShown = (each: LoginModel) => choiceName(each) === choiceName(shown) && each.provider === (own ?? each.provider);
+    const others = stuck ? models : models.filter((each) => !isShown(each));
     const first = keeps && !stuck ? [shown] : [];
     const choices = [...first, ...others].map((each): PickChoice => {
       const title = `${choiceName(each)}${each === shown ? CURRENT : ""}`;
-      const provider = providers.get(each.connection);
+      const provider = each === shown ? own : each.provider;
       const marks = [
         ...(stuck && this.finishesTurn(each, models) ? [KEEPS_TURN] : []),
         ...(provider === undefined || provider === each.connection ? [] : [provider]),
@@ -1035,8 +1038,13 @@ export async function chat(
     flags = layer = {};
     standIn = chosen;
   };
-  const seededModel = (from: SessionSeed | null): ModelChoice | null =>
-    Object.keys(layer).length > 0 ? null : (from?.model ?? standIn);
+  const seededModel = (from: SessionSeed | null): ModelChoice | null => {
+    const choice = Object.keys(layer).length > 0 ? null : (from?.model ?? standIn);
+    if (choice === null || choice.provider !== undefined) return choice;
+    // An older chat's pick whose provider its log doesn't give: the one its connection has as this chat opens.
+    const provider = connectionOf(choice.connection, env, connections)?.provider;
+    return provider === undefined ? choice : { ...choice, provider };
+  };
   /** The layer of the runs the chat starts on `choice`, null for the flags': with its provider, as `cliLayer`'s has. */
   const layerOf = (choice: ModelChoice | null): Record<string, string> => {
     if (choice === null) return layer;

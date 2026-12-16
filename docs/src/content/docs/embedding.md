@@ -2096,7 +2096,8 @@ await nodeViews(log, show, { attempts: [{ nodeId: "count", attempt: 1 }, { nodeI
 
 Each view comes as the replay reaches the end of its attempt, or its start when it hasn't ended: in the log's order,
 not that of `attempts`. yian doesn't keep a view after your function returns, so keep only what you show. Nothing
-else runs until the replay ends, so read a long log in a worker thread.
+else runs until the replay ends, so read a long log in a worker thread. A promise that your function returns isn't
+awaited, so catch its errors inside it.
 
 `iterRunRecordsBackwards` takes `iterRunRecords`' `kinds`, `payloads` and `maxLineBytes`. Each
 entry's `offset` is the cursor for the page before it, so a chat can show its newest turns and

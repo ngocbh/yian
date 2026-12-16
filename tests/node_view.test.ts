@@ -917,3 +917,67 @@ test("what nodeViews' callback throws ends the replay", async () => {
   await expect(reading).rejects.toThrow("seen enough");
   expect(views).toBe(1);
 });
+
+/** Two MAPs over each of two lists, the run's input and a node's output, and an END that reads them too. */
+const SHARED_LISTS = `
+id: shared_lists
+name: shared_lists
+input:
+  teams: !list(list(str))
+defs:
+  greet:
+    input:
+      team: !list(str)
+    nodes:
+      line:
+        kind: code
+        input:
+          team: \${input.team}
+        output: !list(str)
+        code: return inputs.team.map((name) => "hi " + name)
+    output: \${line.output}
+nodes:
+  sorted:
+    kind: code
+    input:
+      teams: \${input.teams}
+    output: !list(list(str))
+    code: return inputs.teams.toReversed()
+  given: {kind: map, over: "\${input.teams}", call: greet, input: {team: "\${item}"}}
+  given_again: {kind: map, over: "\${input.teams}", call: greet, input: {team: "\${item}"}, depends_on: [given]}
+  made: {kind: map, over: "\${sorted.output}", call: greet, input: {team: "\${item}"}}
+  made_again: {kind: map, over: "\${sorted.output}", call: greet, input: {team: "\${item}"}, depends_on: [made]}
+output:
+  teams: \${input.teams}
+  sorted: \${sorted.output}
+  given: \${given_again.output}
+  made: \${made_again.output}
+`;
+
+/** Change `value` in place, at every depth. */
+function scramble(value: unknown): void {
+  if (typeof value !== "object" || value === null) return;
+  for (const part of Object.values(value)) scramble(part);
+  if (Array.isArray(value)) value.splice(0, 1, "changed", "changed");
+  else for (const key of Object.keys(value)) (value as Record<string, unknown>)[key] = "changed";
+}
+
+test("a callback that changes a view's values in place changes no later view", async () => {
+  const { log, result } = await run(SHARED_LISTS, { teams: [["bo", "cy"], ["di"]] });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const views = await everyView(log);
+  const shown = (view: NodeView) => view.nodeId === "given" || view.nodeId === "made_again";
+  expect(views.filter(shown).map((view) => values(view, "inputs"))).toEqual([
+    [["over", "list(list(str))", [["bo", "cy"], ["di"]]]],
+    [["over", "list(list(str))", [["di"], ["bo", "cy"]]]],
+  ]);
+  for (const side of ["inputs", "outputs"] as const) {
+    const seen: NodeView[] = [];
+    const change = (view: NodeView) => {
+      seen.push(structuredClone(view));
+      for (const { value } of view[side]!) scramble(value);
+    };
+    await nodeViews(log, change, { env });
+    expect(seen).toEqual(views);
+  }
+});

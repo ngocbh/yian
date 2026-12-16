@@ -4786,8 +4786,9 @@ export async function nodeView(
  * holds, or those of `options.attempts`.
  *
  * `onView` gets each view as the replay reaches the record that ended the attempt, or its start when nothing did:
- * so in the log's order, not that of `attempts`. No view is kept here once `onView` returns. The replay is one
- * synchronous stretch, so a promise `onView` returns isn't awaited.
+ * so in the log's order, not that of `attempts`. No view is kept here once `onView` returns, and one it changes
+ * changes no other. The replay is one synchronous stretch, so a promise `onView` returns isn't awaited, and must
+ * catch its own errors.
  *
  * @param options.attempts The attempts to read, each once (default `null`, all of them); the replay ends with
  *   the last.
@@ -4981,6 +4982,8 @@ function boundInputs(node: Node, state: RunState): Pick<NodeView, "inputs" | "mi
   if (node.bindsPerItem) {
     const item = itemDeclaredType(state.flow, node);
     const list = item === null ? null : new Type({ kind: listKindForElement(item), element: item });
+    // The reserved `over` is the pool's own list, where a param is a copy; a caller may change what it is given.
+    bound = copyValue(bound as ValueRecord) as ValueRecord;
     return { inputs: [read(node.itemSourceKey!, list)], missing: null };
   }
   const types = localTypes(state.flow, node);

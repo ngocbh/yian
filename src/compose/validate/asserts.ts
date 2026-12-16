@@ -131,6 +131,25 @@ export class LoweredAsserts {
   }
 }
 
+/** Return `path` as `input.<name>` when it is the bare name of one of `flowInputs`, else as it is. */
+function qualifiedInput(path: string, flowInputs: ReadonlySet<string>): string {
+  return !path.includes(".") && flowInputs.has(path) ? `input.${path}` : path;
+}
+
+/**
+ * Parse a flow assert with each bare input name read as `input.<name>`.
+ *
+ * @throws ExpressionError when `expression` does not parse.
+ */
+export function parseQualified(expression: string, flowInputs: ReadonlySet<string>): ExprNode {
+  return parseCondition(
+    rewriteConditionRefs(expression, (path) => {
+      const text = qualifiedInput(path, flowInputs);
+      return text === path ? null : { text, used: 1 };
+    }),
+  );
+}
+
 /**
  * Lower a flow's `asserts:` into node-local asserts for the START/END boundary nodes.
  *
@@ -228,12 +247,7 @@ export function lowerFlowAsserts(
   };
 
   /** Resolve one unqualified flow-input name into the explicit input namespace. */
-  const qualifyFlowInput = (path: string): string =>
-    !path.includes(".") && flowInputs.has(path) ? `input.${path}` : path;
-
-  /** The qualified head when `qualifyFlowInput` changes the path, else `null`. */
-  const qualifiedOrNull = (path: string): RefRenamed | null =>
-    qualifyFlowInput(path) !== path ? { text: `input.${path}`, used: 1 } : null;
+  const qualifyFlowInput = (path: string): string => qualifiedInput(path, flowInputs);
 
   // The values whose field reads are checked, with the one contract each has. An AGENT's new
   // messages sit in `producers` under their own pool name, `<id>.new_messages`, which is the root.
@@ -269,7 +283,7 @@ export function lowerFlowAsserts(
       );
     }
     // An unqualified input `X` reads as `input.X`, a two-name root.
-    const qualified = parseCondition(rewriteConditionRefs(expr, qualifiedOrNull));
+    const qualified = parseQualified(expr, flowInputs);
     const insideRoot = optionalInsideRoot(qualified, poolRootLength);
     if (insideRoot !== null) {
       throw diagnostics.error(`assert ${reprText(assertion.display)}: ${insideRoot}`, { range: rng });

@@ -1,0 +1,29 @@
+kind: load
+# A condition's arguments are checked as a binding's are.
+flow: |
+  id: p
+  name: p
+  input:
+    n: !int
+  nodes:
+    route:
+      kind: case
+      cases:
+      - when: len(input.n) > 0
+        then: a
+      else: b
+    a:
+      kind: code
+      code: return 1
+    b:
+      kind: code
+      code: return 2
+  output: ${a.output | b.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "case node 'route' cases[0].when: len() takes str or list, got int"
+      frames:
+      - label: flow.yaml
+        range: [9, 13, 9, 29]

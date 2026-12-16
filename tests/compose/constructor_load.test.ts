@@ -731,11 +731,14 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     expect(error.message).toBe("case node 'route' cases[0].when: upper() takes str, got int(5..5)");
   });
 
-  test("in a condition, a text index loads on a reference, which may be a dict, and on nothing else", () => {
-    expect(() => loadedNodes(CASE_FLOW.replace("Buy(d.output).conviction > 0.4", 'd.output["k"] > 0.4'))).not.toThrow();
-    const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", '(d.output if true else 1)["k"] > 0.4');
-    const message = "case node 'route' cases[0].when: an index takes int, got Literal(k)";
-    expect(loadError(() => loadedNodes(text)).message).toBe(message);
+  test("in a condition, a text index loads on a dict alone", () => {
+    for (const base of ["d.output", "(d.output if true else 1)"]) {
+      const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", `${base}["k"] > 0.4`);
+      const message = "case node 'route' cases[0].when: an index takes int, got Literal(k)";
+      expect(loadError(() => loadedNodes(text)).message).toBe(message);
+      const typed = text.replace(/output: !object/, "output: !dict(str;float)");
+      if (base === "d.output") expect(() => loadedNodes(typed)).not.toThrow();
+    }
   });
 });
 

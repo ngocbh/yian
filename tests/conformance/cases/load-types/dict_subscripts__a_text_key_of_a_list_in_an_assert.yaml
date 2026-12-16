@@ -1,0 +1,24 @@
+kind: load
+# The dict takes the key and the list doesn't.
+flow: |
+  id: p
+  name: p
+  input:
+    m: !dict(str;int)
+    xs: !list(int)
+  asserts:
+  - m["k"] > 0
+  - xs["k"] > 0
+  nodes:
+    c:
+      kind: code
+      code: return 1
+  output: ${c.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "flow assert 'xs[\"k\"] > 0': an index takes int, got Literal(k)"
+      frames:
+      - label: flow.yaml
+        range: [8, 3, 8, 14]

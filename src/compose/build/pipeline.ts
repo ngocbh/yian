@@ -31,7 +31,8 @@
  *   8. `closeFlow`: synthesize the START_ID/END_ID boundary over all edges; check `llm_config`
  *      sources; fill each node's `isinstance` type table; check reserved sources (`over:`,
  *      `until:`).
- *   9. `checkGraph`: reject cycles and check if/else handles; then `new CompiledFlow`.
+ *   9. `checkGraph`: reject cycles and check if/else handles; then `new CompiledFlow`, and check its
+ *      conditions' builtin arguments and subscripts with the types run time reads them with.
  *
  * One retained assertion item cursor supplies its carrier origin and Compose-only validation
  * range; only the origin crosses into the semantic assertion.
@@ -43,7 +44,7 @@
  * the loader, which would be a back-edge.
  */
 
-import { CompiledFlow, type Edge, FlowOutput, nodeChildren } from "../../compile/model.ts";
+import { CompiledFlow, type Edge, FlowOutput, nodeChildren, START_ID } from "../../compile/model.ts";
 import {
   compareCodeUnits,
   Diagnostic,
@@ -157,13 +158,8 @@ import {
   resolveIsinstanceType,
 } from "../helpers/isinstance_types.ts";
 import { nth } from "../helpers/source.ts";
-import {
-  builtinArgumentErrors,
-  builtinFieldErrors,
-  constructorErrors,
-  fieldReadErrors,
-  subscriptErrors,
-} from "../validate/constructors.ts";
+import { checkConditions, type Condition } from "../validate/conditions.ts";
+import { builtinFieldErrors, constructorErrors, fieldReadErrors } from "../validate/constructors.ts";
 import { rejectCycles } from "../validate/cycles.ts";
 import { checkCaseHandles } from "../validate/handles.ts";
 import {
@@ -189,10 +185,10 @@ import {
   type LocalInput,
   localInputContracts,
 } from "../validate/typed_bindings.ts";
-import { type LoweredAsserts, lowerFlowAsserts, validateNodeAsserts } from "../validate/asserts.ts";
+import { type LoweredAsserts, lowerFlowAsserts, parseQualified, validateNodeAsserts } from "../validate/asserts.ts";
 import { checkCaseBranches } from "../validate/case_branches.ts";
 import { checkCaseExhaustive, checkCaseWhenValues, exhaustiveCases } from "../validate/case_exhaustive.ts";
-import { checkImpossibleWhens, computeNarrowing, type Narrowing } from "../validate/narrowing.ts";
+import { checkImpossibleWhens, computeNarrowing, type Narrowing, parsedWhen } from "../validate/narrowing.ts";
 import { checkFieldReads } from "../validate/field_reads.ts";
 import { checkSkippedReads, nullSkippedOutputs, type SearchedWhen, SkipModel } from "../validate/skips.ts";
 import type { FlowSource } from "../../runtime/log.ts";
@@ -1501,7 +1497,8 @@ function siteRange(
 type TypeNames = [isinstanceNames: string[], constructors: string[]];
 
 /**
- * Set each node's `types` to the type names its `isinstance` calls and constructors use.
+ * Set each node's `types` to the type names its `isinstance` calls and constructors use, and return
+ * the flow's conditions for `checkConditions`.
  *
  * A node evaluates its wiring sources, its asserts, a CASE's `when:`s and a LOOP's predicate with
  * its own table. Names resolve against this flow's `registry`; a constructor name must be a
@@ -1516,6 +1513,7 @@ type TypeNames = [isinstanceNames: string[], constructors: string[]];
  * @param outputRange One flow output's authored range, else the whole `output:` range.
  * @param registry The flow's `typedefs:` registry.
  * @param diagnostics The flow document's diagnostic factory, for located errors.
+ * @returns The flow asserts, then each node's asserts, searched `when:`s and loop predicate.
  * @throws LoadError at the offending site for an unknown type or constructor name, or for
  *   `isinstance` or a constructor in a reserved wiring key (WAIT `until:`, MAP `over:`).
  */
@@ -1529,8 +1527,10 @@ function fillTypeTables(
   outputRange: (name: unknown) => SourceRange | null,
   registry: TypeRegistry,
   diagnostics: LoadDiagnostics,
-): void {
+): Condition[] {
   const resolved = new Map<string, Type>();
+  const conditions: Condition[] = [];
+  const flowInputs = new Set((nodes.get(START_ID)?.params ?? []).map((param) => param.name));
 
   /** Resolve `names`, throwing at `range` for an unknown one. */
   const table = (names: TypeNames, where: string, range: SourceRange | null): Map<string, Type> => {
@@ -1559,14 +1559,21 @@ function fillTypeTables(
 
   /**
    * Resolve `names` as `table` does, then reject a constructor call in `source` that can never
-   * succeed whatever the references hold, a field read on a builtin's result its type can't
-   * have, or a builtin argument or subscript of a kind it never takes, such as a literal.
+   * succeed whatever the references hold, or a field read on a builtin's result its type can't
+   * have.
    *
-   * Only for condition sites: `validateReferences` already checked every binding's constructor
-   * calls and builtin field reads, with the references typed. Every
-   * caller parses its source as a condition.
+   * Only for condition sites, each kept in `conditions`: `validateReferences` already checked every
+   * binding's constructor calls and builtin field reads, with the references typed. Every
+   * caller parses its source as a condition. `tree` is the condition as `checkConditions` reads it,
+   * when `source` was rewritten, and `null` for one it doesn't read.
    */
-  const checked = (names: TypeNames, source: unknown, where: string, range: SourceRange | null): Map<string, Type> => {
+  const checked = (
+    names: TypeNames,
+    source: unknown,
+    site: Omit<Condition, "tree">,
+    tree?: ExprNode | null,
+  ): Map<string, Type> => {
+    const { where, range } = site;
     const resolvedNames = table(names, where, range);
     let trees: ExprNode[];
     try {
@@ -1576,15 +1583,11 @@ function fillTypeTables(
       if (error instanceof ExpressionError) return resolvedNames;
       throw error;
     }
-    for (const tree of trees) {
-      const problems = names[1].length > 0 ? constructorErrors(tree, registry) : [];
-      problems.push(
-        ...builtinFieldErrors(tree),
-        ...builtinArgumentErrors(tree),
-        ...subscriptErrors(tree),
-        ...fieldReadErrors(tree),
-      );
+    for (const each of trees) {
+      const problems = names[1].length > 0 ? constructorErrors(each, registry) : [];
+      problems.push(...builtinFieldErrors(each), ...fieldReadErrors(each));
       if (problems.length > 0) throw diagnostics.error(`${where}: ${problems[0]}`, { range });
+      if (tree !== null) conditions.push({ ...site, tree: tree ?? each });
     }
     return resolvedNames;
   };
@@ -1604,7 +1607,8 @@ function fillTypeTables(
   flowAsserts.forEach((assertion, index) => {
     const where = `flow assert ${reprText(assertion.display)}`;
     const names = namesIn(assertion.expression, { condition: true });
-    checked(names, assertion.expression, where, flowAssertionRanges[index] ?? null);
+    const site = { kind: "assert", node: null, where, range: flowAssertionRanges[index] ?? null } as const;
+    checked(names, assertion.expression, site, parseQualified(assertion.expression, flowInputs));
   });
 
   for (const [nodeId, node] of nodes) {
@@ -1647,7 +1651,9 @@ function fillTypeTables(
       const where = `node ${reprText(nodeId)} assert ${reprText(expression)}`;
       const range = siteRange(nth(assertRanges, index), fieldRanges, "asserts", nodeRange);
       const names = namesIn(expression, { condition: true });
-      for (const [name, typ] of checked(names, expression, where, range)) types.set(name, typ);
+      for (const [name, typ] of checked(names, expression, { kind: "assert", node, where, range })) {
+        types.set(name, typ);
+      }
     });
     if (node.kind === NodeKind.START || node.kind === NodeKind.END) {
       // START/END evaluate the lowered flow asserts, whose names were located above.
@@ -1660,11 +1666,16 @@ function fillTypeTables(
     }
     if (node instanceof CaseNode) {
       const whenRanges = desc instanceof CaseDescriptor ? desc.whenRanges : [];
+      // A `when:` under `on:` is a value.
+      const searched = desc instanceof CaseDescriptor && desc.on === null ? desc.cases : [];
       node.cases.forEach((branch, index) => {
         const where = `case node ${reprText(nodeId)} cases[${index}].when`;
         const range = siteRange(nth(whenRanges, index), fieldRanges, "cases", nodeRange);
         const names = namesIn(branch.when, { condition: true });
-        for (const [name, typ] of checked(names, branch.when, where, range)) types.set(name, typ);
+        const tree = parsedWhen(searched[index]?.["when"]);
+        for (const [name, typ] of checked(names, branch.when, { kind: "when", node, where, range }, tree)) {
+          types.set(name, typ);
+        }
       });
     }
     if (node instanceof LoopNode && typeof node.predicate === "string") {
@@ -1672,10 +1683,13 @@ function fillTypeTables(
       const where = `loop node ${reprText(nodeId)} ${keyword}`;
       const range = siteRange(null, fieldRanges, keyword, nodeRange);
       const names = namesIn(node.predicate, { condition: true });
-      for (const [name, typ] of checked(names, node.predicate, where, range)) types.set(name, typ);
+      for (const [name, typ] of checked(names, node.predicate, { kind: "predicate", node, where, range })) {
+        types.set(name, typ);
+      }
     }
     node.types = types;
   }
+  return conditions;
 }
 
 /**
@@ -1898,6 +1912,8 @@ interface ClosedFlow {
   readonly edges: Edge[];
   /** Every node's wiring by id. */
   readonly wiring: Map<string, Map<string, unknown>>;
+  /** Every condition, as written. */
+  readonly conditions: readonly Condition[];
 }
 
 /**
@@ -2899,7 +2915,7 @@ function closeFlow(
     { typeFn: constructorType, registry, resolveOrigin, diagnostics },
   );
   // Type tables for `isinstance`, once START/END carry the lowered flow asserts and outputs.
-  fillTypeTables(
+  const conditions = fillTypeTables(
     nodes,
     wiring,
     buildResults,
@@ -2918,7 +2934,7 @@ function closeFlow(
     resolveOrigin,
     diagnostics,
   });
-  return { nodes, edges, wiring };
+  return { nodes, edges, wiring, conditions };
 }
 
 /** Reject cycles and check each case's if/else handles over the closed graph. */
@@ -3029,6 +3045,12 @@ export function assemble(options: AssembleOptions): ComposedFlow {
     flowId: options.flowId ?? null,
   });
   compiled.flowLlmValueTypes = built.flowLlmValueTypes;
+  checkConditions(compiled, closed.conditions, {
+    narrowing: routed.narrowing,
+    localContracts: checked.localContracts,
+    typeFn: ctx.constructorType,
+    diagnostics: ctx.diagnostics,
+  });
   // A caller reading this flow's output contract, or the run, finds an empty field name there.
   noteEmptyOutputKey(compiled, () => outputEmptyKey(read.outputs.cursor, registry, ctx.diagnostics));
   return new ComposedFlow(compiled, {

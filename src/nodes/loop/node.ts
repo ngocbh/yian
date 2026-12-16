@@ -400,7 +400,7 @@ export class LoopNode extends ChildFlowNode {
   }
 
   /** The declared type of each carried name, read from the loop's output contract as `readCarried` reads it. */
-  private carriedTypes(): ReadonlyMap<string, Type | null> {
+  carriedTypes(): ReadonlyMap<string, Type | null> {
     const contract = this.outputContract;
     const types = new Map<string, Type | null>();
     if (isExactly(contract, ValueContract)) {

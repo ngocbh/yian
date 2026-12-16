@@ -564,15 +564,33 @@ nodes:
 output: \${count.output}
 `;
 
-test("a structured call's request is rebuilt with the model the host builds", async () => {
-  const model = new ScriptedModel([textReply('{"value": 3}')], { provider: "anthropic", model: "claude-test" });
+/** A host's model access whose key is gone. */
+const KEYLESS: ModelAccess = {
+  env: NO_ENV,
+  createModel: () => {
+    throw new Error("the key is missing");
+  },
+};
+
+test.each([
+  ["native", "structured_native"],
+  ["prompt", "structured_fallback"],
+] as const)("a structured call on a host's own model is rebuilt without building it: %s", async (structuredOutput, purpose) => {
+  const replies = [textReply("three"), textReply('{"value": 3}')];
+  const model = new ScriptedModel(replies, { provider: "anthropic", model: "claude-test", structuredOutput });
   const { log, result } = await run(STRUCTURED, model);
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const [entry] = agentCalls(log);
-  expect(entry!.purpose).not.toBe("chat");
-  const view = await agentCall(log, entry!, { env: NO_ENV, models: serving(model) });
-  expect(view.digestMismatch).toBe(false);
-  expect(requestOf(view)).toMatchObject(sentView(model.requests[0]!));
+  const calls = agentCalls(log);
+  expect(calls.map((call) => call.purpose)).toEqual([purpose, purpose]);
+  const models = serving(model);
+  for (const options of [{}, { models }, { models: KEYLESS }]) {
+    for (const [index, call] of calls.entries()) {
+      const view = await agentCall(log, call, { env: NO_ENV, ...options });
+      expect(view.digestMismatch).toBe(false);
+      expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
+    }
+  }
+  expect(models.built).toBe(0);
 });
 
 /** A `RouteModel` on Anthropic Messages (`claude-test`, so the forced tool) that replays `replies`. */
@@ -609,20 +627,38 @@ test("a structured call's request is rebuilt by the default model access without
   expect(requestOf(view)).toMatchObject(sentView(sent));
 });
 
-test("a structured call's request is null when its model can't be built", async () => {
-  const model = new ScriptedModel([textReply('{"value": 3}')], { provider: "anthropic", model: "claude-test" });
+test("a structured call that a host's model shaped in a way the log doesn't hold needs that model", async () => {
+  // Only the host's model has thinking on, so it can't force the schema's tool as the flow's config would.
+  const protocol = new AnthropicMessages({ model: "claude-test", provider: "anthropic", block: { thinking: { type: "adaptive" } } });
+  const model = opusOnStub([anthropicStream("end_turn", textBlock('{"value":3}'))], [], { protocol });
   const { log, result } = await run(STRUCTURED, model);
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const [entry] = agentCalls(log);
-  const models: ModelAccess = {
-    env: NO_ENV,
-    createModel: () => {
-      throw new Error("the key is missing");
-    },
-  };
-  const view = await agentCall(log, entry!, { env: NO_ENV, models });
-  expect([view.request, view.unrebuilt, view.digestMismatch]).toEqual([null, "settings", false]);
-  expect(view.reply).not.toBeNull();
+  const [call] = agentCalls(log);
+  const viewed = (models?: ModelAccess) => agentCall(log, call!, { env: NO_ENV, models });
+
+  const built = await viewed(serving(model));
+  expect([built.digestMismatch, requestOf(built).toolChoice]).toEqual([false, null]);
+  expect(requestOf(built).outputFormat).not.toBeNull();
+  // Models that tell how it was asked needn't build it.
+  const told = await viewed({ ...KEYLESS, structuredTarget: () => structuredTarget(model) });
+  expect([told.digestMismatch, requestOf(told)]).toEqual([false, requestOf(built)]);
+  // A wrapper whose inner models don't tell it gives none, and builds the model.
+  const inner: ModelAccess = serving(model);
+  const wrapped = await viewed({ ...inner, structuredTarget: (config) => inner.structuredTarget?.(config) as StructuredTarget });
+  expect([wrapped.digestMismatch, requestOf(wrapped)]).toEqual([false, requestOf(built)]);
+  // Models that refuse to tell it aren't asked to build the model.
+  const refusing = serving(model);
+  const refused = await viewed({ ...refusing, structuredTarget: () => { throw new Error("no such provider"); } });
+  expect([refused.request, refused.unrebuilt, refusing.built]).toEqual([null, "settings", 0]);
+  // Without it, the view shows what the config would send, and says it differs.
+  const guessed = await viewed();
+  expect([guessed.digestMismatch, requestOf(guessed).toolChoice]).toEqual([true, { name: "ScalarWrapper" }]);
+  const gone = await viewed(KEYLESS);
+  expect([gone.request, gone.unrebuilt, gone.digestMismatch]).toEqual([null, "settings", false]);
+  expect(gone.reply).not.toBeNull();
+  // A fault in the builder itself is thrown.
+  const faulty: ModelAccess = { env: NO_ENV, createModel: (): never => { throw new TypeError("not a function"); } };
+  await expect(viewed(faulty)).rejects.toThrow("not a function");
 });
 
 const CHAT_THEN_STRUCTURED = `

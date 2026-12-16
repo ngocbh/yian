@@ -23,9 +23,9 @@ import {
 } from "../../expr/expressions.ts";
 import { evalTemplate, renderTemplateRecord, scanTemplate, Verbatim } from "../../expr/template.ts";
 import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
-import { accessView, type ModelAccess } from "../../llm_clients/factory.ts";
+import { accessView, chatModelTarget, type ModelAccess } from "../../llm_clients/factory.ts";
 import { Message as ModelMessage, MessageFormatError, TextPart } from "../../llm/messages.ts";
-import { structuredTarget } from "../../llm/structured.ts";
+import { NO_PROTOCOL_TARGETS, type StructuredTarget, structuredTarget } from "../../llm/structured.ts";
 import { checkSkillName, type Skill, SkillError } from "../../skills/catalog.ts";
 import { LOAD_SKILL, loadSkillTool, systemPromptWithSkills } from "../../skills/tool.ts";
 import { renderRecall } from "../../memory/render.ts";
@@ -1510,31 +1510,57 @@ export class AgentNode extends Node {
     const tools =
       caps.toolSpecs(offeredGrants(grants, bound), loadSkill, own, this.backgroundTools) ?? (unoffered ? "offer" : "tool");
     const contract = this.outputContract;
-    const structured = async () => {
-      const models = caps.models;
-      if (!isExactly(contract, ValueContract) || models === null) return null;
+    const rebuild = (target: StructuredTarget | null) =>
+      rebuildStepRequests(steps, {
+        messages: [system, ...rendered.modelMessages()],
+        tools,
+        structured: async () => (target === null || !isExactly(contract, ValueContract) ? null : { target, typ: contract.type }),
+        renderSteer: this.steerRenderer(caps.localTypes ?? null),
+      });
+    const structured = calls.filter((index) => steps[index]!["purpose"] !== "chat");
+    if (structured.length === 0) return await rebuild(null);
+    return await this.rebuildStructured(rebuild, structured, this.recordedLlmConfig(steps) ?? {}, caps.models);
+  }
+
+  /**
+   * Rebuild the requests of an invocation whose steps at `structured` are structured calls, giving `rebuild` what
+   * the model read structured output with. No credential is needed: that is read off the recorded `config`, or is
+   * what a model with no wire protocol gives, and a request that matches its digest says which. Only when none
+   * matches do a host's `models` that don't tell it (`ModelAccess.structuredTarget`) build the model.
+   *
+   * @returns The requests that match, else those `models` give, or without them those `config` does.
+   */
+  private async rebuildStructured(
+    rebuild: (target: StructuredTarget | null) => Promise<RebuiltRequests>,
+    structured: readonly number[],
+    config: Readonly<Record<string, unknown>>,
+    models: ModelAccess | null,
+  ): Promise<RebuiltRequests> {
+    const readable = async (read: () => StructuredTarget | Promise<StructuredTarget>) => {
       try {
-        // What the calls used; every start that called a model recorded it.
-        const config = this.recordedLlmConfig(steps) ?? {};
-        // Read off the config when the access can, so no credential is needed.
-        const target =
-          models.structuredTarget?.(config) ??
-          structuredTarget(await models.createModel(config, { nodeId: this.id, signal: new AbortController().signal }));
-        return { target, typ: contract.type };
+        return await read();
       } catch (error) {
         // A TypeError is a fault in the builder, not a refused build.
         if (!(error instanceof Error) || error instanceof TypeError) throw error;
-        // A model whose settings can't be read now can't give the plan, so its structured
-        // requests can't be checked: `null` fails the digest.
         return null;
       }
     };
-    return await rebuildStepRequests(steps, {
-      messages: [system, ...rendered.modelMessages()],
-      tools,
-      structured,
-      renderSteer: this.steerRenderer(caps.localTypes ?? null),
+    // Whether `models` tell the target, or refuse to: a wrapper of models that don't may give none.
+    let tells = models?.structuredTarget !== undefined;
+    const read = await readable(() => {
+      const told = models?.structuredTarget?.(config) ?? null;
+      if (told === null) tells = false;
+      return told ?? chatModelTarget(config, { env: models?.env, connections: false });
     });
+    let unmatched: RebuiltRequests | null = null;
+    for (const target of [read, ...NO_PROTOCOL_TARGETS]) {
+      const rebuilt = await rebuild(target);
+      if (structured.some((index) => rebuilt.requests.get(index)?.digestOk === true)) return rebuilt;
+      unmatched ??= rebuilt;
+    }
+    if (models === null || tells) return unmatched!;
+    const signal = new AbortController().signal;
+    return await rebuild(await readable(async () => structuredTarget(await models.createModel(config, { nodeId: this.id, signal }))));
   }
 
   /** Return the canonical local declarations in their authored order. */

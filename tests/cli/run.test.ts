@@ -18,6 +18,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -943,6 +944,14 @@ describe("run outcomes", () => {
     expect(code).toBe(0);
     expect(stdout).toBe('{"topic":"clouds"}\n');
     expect(stderr).toContain("✓ echo");
+  });
+
+  test("a home folder that doesn't exist yet is made, private", async () => {
+    const home = join(tmp, "gone", "home");
+    const { io, stdout, stderr } = testIo({ HOME: home });
+    expect(await main(["run", file("flow.yaml", ECHO_FLOW), "--input", "topic=clouds"], io), stderr()).toBe(0);
+    expect(stdout()).toBe('{"topic":"clouds"}\n');
+    expect(statSync(home).mode & 0o777).toBe(0o700);
   });
 
   test("a string output prints as is", async () => {
@@ -2542,16 +2551,26 @@ function spawnEntry(args: string[]) {
  * Run the entry with `args` in `tmp` (as its HOME) and wait for it, at most 20 seconds, so a
  * command that hangs fails the test instead of stalling the suite.
  */
-function runEntrySync(args: string[]) {
+function runEntrySync(args: string[], home = tmp) {
   const runtime = process.versions.bun !== undefined ? ["--no-install", "--no-env-file"] : [];
   return spawnSync(process.execPath, [...runtime, CLI_ENTRY, ...args], {
     cwd: tmp,
-    env: { HOME: tmp },
+    env: { HOME: home },
     encoding: "utf8",
     timeout: 20_000,
     killSignal: "SIGKILL",
   });
 }
+
+// With such a home Bun itself never starts the script.
+test.skipIf(process.platform !== "linux" || process.versions.bun !== undefined)("a home that can't be made ends the run", () => {
+  // `mkdir` says ENOENT there though `/proc` exists, which a recursive one on Node retries for ever.
+  for (const home of ["/proc/nohome", "/proc/nohome/below"]) {
+    const ran = runEntrySync(["run", file("flow.yaml", ECHO_FLOW), "--input", "topic=clouds"], home);
+    expect([ran.status, ran.signal]).toEqual([1, null]);
+    expect(ran.stderr).toContain("run failed: ENOENT: no such file or directory, mkdir '/proc/nohome'");
+  }
+}, 45_000);
 
 describe.skipIf(process.platform === "win32")("a FIFO at a run log's path", () => {
   test("status of it is run.setup, exit 1; the list skips a run folder's FIFO log with a warning", () => {

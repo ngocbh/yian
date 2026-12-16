@@ -270,6 +270,15 @@ describe("defaultRunLogPath", () => {
     expect(folderSyncs(() => defaultRunLogPath("run-2", env))).toEqual([join(home, ".yian", "runs")]);
   });
 
+  test("makes a missing home, and the folders above it, private and synced too", () => {
+    const home = join(realpathSync(tmp), "gone", "home");
+    const env = (name: string) => (name === "HOME" ? home : undefined);
+    const folders = [dirname(home), home, join(home, ".yian"), join(home, ".yian", "runs")];
+    const synced = folderSyncs(() => defaultRunLogPath("run-1", env));
+    expect(folders.map(mode)).toEqual([0o700, 0o700, 0o700, 0o700]);
+    expect([...synced].sort()).toEqual([realpathSync(tmp), ...folders]);
+  });
+
   test("forces existing directories to 0700", () => {
     mkdirSync(join(tmp, ".yian", "runs"), { recursive: true });
     chmodSync(join(tmp, ".yian"), 0o755);

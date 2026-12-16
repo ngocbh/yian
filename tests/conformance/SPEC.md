@@ -676,7 +676,10 @@ For example:
   failure form. Nothing else is removed, and values the flow produced or received are never
   rewritten, except by placeholders.
 - An AGENT's `llm_config` step shows the connection it bound as its config's `_connection`, whole; one
-  that bound none (every case without `host.connections`) leaves the null out.
+  that bound none (every case without `host.connections`) leaves the null out. A start that opens
+  interrupted records no `llm_config` step, even after an earlier start called a model: it only replays
+  those calls. One with a structured output that called a model still records it, as the runner's models
+  give no `structuredTarget`.
 - A step shows its `n` and every field as written, its `kind` included: a TOOL's
   `tool_attempt`, an AGENT's `llm_config`, `model_call` and `tool_result`
   (`closed: skipped` for a call a host interrupt skipped, `closed: crashed` for one a resume
@@ -775,10 +778,10 @@ with its entry. So is a cut call of a background built-in (`background_list`, `b
 script may run out, since the agent reads the closer and may make a model call more; and the agent's
 later scripted requests are compared with that call's result read as the closer (`content` the
 closer text, `is_error: true`). An agent cut off after its start's `llm_config` step records
-another, and a `calls_started` step for each call it sends again, so the resume numbers its later
-steps, and the call ids that hold them, higher: the sweep gives the resume its scripts in its own
-ids, and compares it in the uncut run's. A filled secret in the uncut run's log or in a resumed log
-fails the sweep too, as does a memory's folder.
+another, unless it opens interrupted, and a `calls_started` step for each call it sends again, so the
+resume numbers its later steps, and the call ids that hold them, higher: the sweep gives the resume its
+scripts in its own ids, and compares it in the uncut run's. A filled secret in the uncut run's log or
+in a resumed log fails the sweep too, as does a memory's folder.
 
 A cut detaches the cut run's background calls (`disposeBackground`), as a dead process would:
 they stop, and their handles stay open in the log. A hold the host took stays, as the host would

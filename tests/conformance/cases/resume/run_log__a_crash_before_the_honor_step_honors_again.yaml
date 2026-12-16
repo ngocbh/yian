@@ -126,22 +126,18 @@ expect:
   - - node_step
     - chat
     - n: 5
-      step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}
-  - - node_step
-    - chat
-    - n: 6
       step: {by: 10, kind: interrupted}
   - [pool_commit, chat]
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [11, 12, 13, 17]
+      steps: [11, 12, 13, 16]
   - - node_succeeded
     - chat
-    - {commit: 18, messages: 19}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - [pool_commit, __end__]
   - - node_succeeded
     - __end__
-    - {commit: 22}
+    - {commit: 21}
   stream: []

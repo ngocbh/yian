@@ -599,7 +599,8 @@ function inboxClosed(log: string, inbox: string): boolean {
  * With `host.stuck`, a chat at a terminal stays open when a connection its run needs is lost, or the saved logins
  * can't be read, as the run starts too. Until the run goes on, news moves nothing and a line entered is kept back
  * (`(not sent: ...)`), to be in the prompt again after; a blank line tries again, and so does a command that rebinds
- * the connection. `/exit` leaves the run as a stop does, and exits 1; a run that wrote nothing is cancelled.
+ * the connection. Esc that stops a reply moves the run at once: the reply ends without the login, and the next line
+ * needs one again. `/exit` leaves the run as a stop does, and exits 1; a run that wrote nothing is cancelled.
  *
  * The flow loads, inputs, provider keys, log path and run index are handled as `yian run`'s
  * (`--engine-trace` included), except that the inbox input is never asked for or supplied and
@@ -877,9 +878,9 @@ export async function inboxChat(
     liveSeqs.splice(0, liveSeqs.length, ...liveSeqs.filter((seq) => !dropped.has(seq)));
   };
   // Esc: take back what the run hasn't read, then stop the turn; the text goes back to the prompt.
-  // It never cancels and isn't a Ctrl-C press.
-  const escape = (): void => {
-    if (log === null) return;
+  // It never cancels and isn't a Ctrl-C press. Resolves whether the interrupt stopped a reply.
+  const escape = (): Promise<boolean> => {
+    if (log === null) return Promise.resolve(false);
     const path = log;
     const shown = shownAtPress(path);
     const holding = hold(turning);
@@ -943,10 +944,13 @@ export async function inboxChat(
       readQueued();
       const stopped = await interruptReply(path, inbox.name, { ...typist, seen });
       if (stopped.seq !== null) await note("(stopping the reply)\n");
+      return stopped.seq !== null;
     })().catch((error: unknown) => {
       if (!(error instanceof DeliveryRefused)) stop.abort(error);
+      return false;
     });
     interrupting = Promise.all([interrupting, done]).then(() => {});
+    return done;
   };
   const terminal = new Terminal({
     input: io.stdin,
@@ -1608,9 +1612,12 @@ export async function inboxChat(
       if ("escape" in read) {
         // Offline: a turn that waits mid-way (a sleep, an approval) has the Stop recorded for its
         // reply; at the take it is a no-op.
-        escape();
+        const stoppedReply = await escape();
         await interrupting;
         interrupting = null;
+        // Stuck on a lost connection, the stopped reply's turn ends at once: its start ends on the
+        // interrupt without the login. The next line needs one again.
+        if (fault !== null && stoppedReply) result = await moveOn();
         continue;
       }
       if ("aborted" in read) {

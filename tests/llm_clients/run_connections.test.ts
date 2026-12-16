@@ -17,7 +17,6 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallFinished, ModelCallStarted, NodeStarted, NodeSucceeded, type RunEvent, ToolCallStarted } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionFault, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import { ConnectionUnavailable } from "../../src/llm_clients/index.ts";
-import { StorageError } from "../../src/llm_clients/auth/store.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import type { CallNode } from "../../src/nodes/call/node.ts";
@@ -727,7 +726,7 @@ output: \${a.output}
   }
 });
 
-test("a start that has called a model replays it, so even an interrupted one needs its connection", async () => {
+test("an interrupted start that has called a model replays it with no connection, reading none of the saved ones", async () => {
   const rig = new Rig();
   await rig.save("work", "sk-a");
   const models = recording(rig.env, inOrder(toolReply("act", "{}"), responsesText("done")));
@@ -737,12 +736,13 @@ test("a start that has called a model replays it, so even an interrupted one nee
     if (event instanceof ModelCallStarted && ++calls === 2) throw new Error("host stopped");
   };
   await rejected(runFlow(await loadFlow(CHAT), {}, { ...options, onEvent }));
+  const sent = models.requests.length;
   await interrupt(rig.log, "notes");
-  const [before, restore] = [rig.text(), rig.spoil()];
-  expect(await rejected(advance(options))).toBeInstanceOf(StorageError);
-  expect(rig.text()).toBe(before);
-  restore();
-  expect((await advance(options)).output).toBeNull();
+  rig.spoil();
+  const result = await advance(options);
+  expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", null]);
+  expect(models.requests).toHaveLength(sent);
+  expect(rig.steps().map(({ kind }) => kind)).toEqual(["llm_config", "model_call", "calls_started", "tool_result", "interrupted"]);
 });
 
 test("replaying a log reads no saved connection", async () => {
@@ -1158,14 +1158,6 @@ describe("an advance that would start or wake an agent without its connection ap
     expect((await advance(options)).output).toBe("done");
   });
 
-  test("one interrupted after it called a model, whose call is replayed", async () => {
-    const { rig, ...shared } = await twoConnections(inOrder(toolReply("act", "{}")));
-    const options = { ...shared, tools: acting(), beforeToolCall: () => pending() };
-    expect((await runFlow(await loadFlow(CHAT.replace("work", "gone")), {}, options)).status).toBe("waiting");
-    await interrupt(rig.log, "notes");
-    await refused(rig, options);
-  });
-
   test("one in flight in a flow that another agent called, whose argument names the connection", async () => {
     const { rig, ...shared } = await twoConnections(inOrder(toolReply("helper", '{"which": "gone"}'), responsesText("helped"), responsesText("done")));
     const flow = await loadFlow(`id: f
@@ -1278,6 +1270,20 @@ describe("an advance goes on without a connection no start would read", () => {
     await rig.store.remove("gone");
     expect((await advance(options)).status).toBe("waiting");
     expect(ran).toEqual(["act"]);
+  });
+
+  test("an agent interrupted after it called a model, whose call waits for approval", async () => {
+    const rig = new Rig();
+    await rig.save("gone", "sk-b");
+    const ran: string[] = [];
+    const models = recording(rig.env, inOrder(toolReply("act", "{}")));
+    const options = { log: rig.log, env: rig.env, models, tools: acting(ran), beforeToolCall: () => pending() };
+    expect((await runFlow(await loadFlow(CHAT.replace("work", "gone")), {}, options)).status).toBe("waiting");
+    await interrupt(rig.log, "notes");
+    await rig.store.remove("gone");
+    const result = await advance(options);
+    expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", null]);
+    expect([ran, models.requests.length]).toEqual([[], 1]);
   });
 
   test("a Stop waits on the inbox the agent opens first", async () => {

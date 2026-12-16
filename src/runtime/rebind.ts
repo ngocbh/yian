@@ -193,10 +193,13 @@ function askedName(view: ConnectionView, config: Readonly<Record<string, unknown
 
 /**
  * Return whether an agent at a static path may still start: it, or a node it is inside of, is undecided. A call,
- * map or loop that has begun isn't, but its nodes are there now, with a loop's next turn under its own path.
+ * map or loop that has begun isn't, but its nodes are there now, with a loop's next turn under its own path. A node
+ * `ends` (by id) will end binding nothing, so it counts as decided.
  */
-export function laterStarts(state: RunState): (path: string) => boolean {
-  const undecided = new Set([...state.nodeState].flatMap(([id, now]) => (now === NodeState.UNKNOWN ? [staticPathOf(id)] : [])));
+export function laterStarts(state: RunState, ends: (nodeId: string) => boolean = () => false): (path: string) => boolean {
+  const undecided = new Set(
+    [...state.nodeState].flatMap(([id, now]) => (now === NodeState.UNKNOWN && !ends(id) ? [staticPathOf(id)] : [])),
+  );
   return (path) => path.split("/").some((_, i, segments) => undecided.has(segments.slice(0, i + 1).join("/")));
 }
 

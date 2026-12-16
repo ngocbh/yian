@@ -121,23 +121,19 @@ expect:
   - - node_step
     - chat
     - n: 5
-      step: {kind: llm_config, effective_llm_config: {model: gpt-5.5, provider: openai}, layered_llm_config: null}
-  - - node_step
-    - chat
-    - n: 6
       step: {kind: tool_result, call_id: call-1, closed: interrupted, is_error: true, output: The user interrupted this tool call; its outcome is unknown. Check its effect before retrying.}
   - - node_step
     - chat
-    - n: 7
+    - n: 6
       step: {by: 15, kind: interrupted}
   - [pool_commit, chat]
   - - pool_commit
     - chat
     - key: chat.new_messages
-      steps: [10, 18, 19]
+      steps: [10, 17, 18]
   - - node_succeeded
     - chat
-    - {commit: 20, messages: 21}
+    - {commit: 19, messages: 20}
   - [node_started, then]
   - - node_step
     - then
@@ -169,17 +165,17 @@ expect:
   - - pool_commit
     - then
     - key: then.new_messages
-      steps: [25]
+      steps: [24]
   - - node_succeeded
     - then
-    - {commit: 26, messages: 27}
+    - {commit: 25, messages: 26}
   - [node_started, __end__]
   - - pool_commit
     - __end__
     - {value: went on}
   - - node_succeeded
     - __end__
-    - {commit: 30}
+    - {commit: 29}
   events:
   - [RunStarted]
   - - NodeStarted

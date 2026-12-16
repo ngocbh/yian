@@ -396,7 +396,7 @@ export async function sessionSeed(
       const before = compacted;
       state = () => {
         const { summary, history } = before();
-        return { summary, history: [...history, ...(held() as unknown[][])] };
+        return { summary, history: [...history, ...(held() as { turn: unknown[][] }).turn] };
       };
       for (const seq of read) {
         lines.delete(seq);

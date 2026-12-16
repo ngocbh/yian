@@ -22,7 +22,7 @@
  */
 
 import { current } from "../../defaults.ts";
-import type { FailureCode } from "../../diagnostics.ts";
+import { type FailureCode, reprText } from "../../diagnostics.ts";
 import {
   type CalledConnection,
   ModelCallFinished,
@@ -37,18 +37,22 @@ import { ERROR_KINDS, type ErrorKind, ProviderError } from "../../llm/errors.ts"
 import {
   type ChatModel,
   type Event,
+  type EventStream,
   PartDone,
   ReasoningDelta,
   ReplyAssembler,
+  type StructuredOutput,
   TextDelta,
   UsageReport,
 } from "../../llm/events.ts";
 import { callWithRetries } from "../../llm/executor.ts";
 import { Message, ReasoningPart, type Request, Response, TextPart, ToolCallPart } from "../../llm/messages.ts";
+import type { StructuredTarget } from "../../llm/structured.ts";
 import { AuthError, isAuthFailure } from "../../llm_clients/auth/common.ts";
 import { isStorageError, StorageError } from "../../llm_clients/auth/store.ts";
 import { realScheduler, type Scheduler } from "../../platform.ts";
 import { isPending } from "../../tools/context.ts";
+import { YianRangeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import type { Value } from "../../typesys/values.ts";
 import { CapabilityFault, credentialFault, type NodeCaps } from "../base.ts";
@@ -174,6 +178,43 @@ export function errorName(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
 }
 
+/**
+ * The model of an agent start that only replays: one that opens interrupted after an earlier start called a
+ * model, so every call it makes is answered from the log (`callModel`) and it ends on the interrupt before it
+ * would call again. It binds no connection and reads no credential. `target` is what structured output and the
+ * token limit's setting read off the model the calls were made with (`structuredTarget`).
+ */
+export class ReplayModel implements ChatModel {
+  readonly provider: string;
+  readonly model: string;
+  readonly structuredOutput: StructuredOutput;
+  readonly target: StructuredTarget;
+  readonly #nodeId: string;
+
+  constructor(nodeId: string, target: StructuredTarget) {
+    this.#nodeId = nodeId;
+    this.target = target;
+    this.provider = target.provider;
+    this.model = target.model;
+    this.structuredOutput = target.structuredOutput ?? "native";
+  }
+
+  /**
+   * Refuse a call the log doesn't hold, which a start that only replays never makes: it binds no connection
+   * to make it with.
+   *
+   * @throws CapabilityFault carrying a RangeError naming the node; the run stays resumable.
+   */
+  stream(): EventStream {
+    throw new CapabilityFault(
+      new YianRangeError(
+        `node ${reprText(this.#nodeId)} only replays, as it was interrupted, but would call its model past what ` +
+          "the log holds; resume the run with the flow and yian version that started it",
+      ),
+    );
+  }
+}
+
 /** Where `callModel` writes a call: the node's steps, and the request's digest (`requestSha256`). */
 interface CallRecord {
   readonly steps: AgentSteps;
@@ -251,8 +292,8 @@ interface Called<N extends number | null> {
  * @throws ReplyInterrupted carrying the text shown before the cut and its usage (an empty reply
  *   for an attempt cut before its reply started), or an empty reply and `null` usage for a cut
  *   wait; it is never marked.
- * @throws CapabilityFault when a recorded call's purpose or digest differs from this one's, or as
- *   `credentialFault` gives it.
+ * @throws CapabilityFault when a recorded call's purpose or digest differs from this one's, when
+ *   `model` is a `ReplayModel` and the log holds no more calls, or as `credentialFault` gives it.
  */
 export async function callModel(
   live: LiveSinks | null,
@@ -289,6 +330,8 @@ export async function callModel(
     }
     prior = record.steps.priorAttempts(purpose, record.digest) ?? undefined;
   }
+  // Before anything is emitted or written: a start that only replays has no model to call.
+  if (model instanceof ReplayModel) model.stream();
   const { scheduler = realScheduler, random } = retry;
   const emitEvent = live?.emitEvent ?? null;
   const emitStream = purpose === "chat" ? (live?.emitStream ?? null) : null;

@@ -2,10 +2,12 @@
 # run yian flows, and hosts the flows it runs as child runs of the chat.
 #
 # The flow is examples/chat.yaml's design: each line the user types arrives on `owner_messages`
-# as a user message; each turn takes everything sent since the last one, compacts the history
-# with compact_history.yaml, and answers with `reply`, which reads the rolling summary as data, in
-# a user message before the kept turns. Messages sent while `reply` runs steer it, and an interrupt
-# cuts it (its output is then null). A line the user queues while `reply` runs goes to `queued`
+# as a user message; each turn takes everything sent since the last one and, when it has something
+# to answer, compacts the history with compact_history.yaml on the model it answers with, and
+# answers with `reply`, which reads the rolling summary as data, in a user message before the kept
+# turns. Messages sent while `reply` runs steer it, and an interrupt cuts it (its output is then
+# null): the turn keeps what was said, and the reply ends without its login, which may be gone.
+# A line the user queues while `reply` runs goes to `queued`
 # instead, which only the take that starts a turn reads, with `owner_messages`: the next turn takes
 # every queued line, in the order sent. The flows it starts report to `owner_messages` when they
 # pause or end (a question, a held tool call, a reply, an output, a failure), each a user message
@@ -19,8 +21,9 @@
 # choice the chat starts with (null for the run's defaults), and `transcript` an earlier chat's, which
 # this one goes on from.
 #
-# After its first answered turn, the chat names itself once: one small model call on the model
-# the reply used gives a title of a few words, kept in the turn's state, which `/resume` lists.
+# After its first turn whose reply answered (wasn't interrupted), the chat names itself once: one
+# small model call on the model the reply used gives a title of a few words, kept in the turn's
+# state, which `/resume` lists.
 # A chat that goes on from an earlier one starts with its `title` and isn't named again.
 #
 # `yian chat` gives `reply` its tools; `flow` and `focus` name and show the flow the user opened
@@ -53,6 +56,7 @@ typedefs:
     title: Optional(str)
   Transcript: {summary: str, history: list(list(Message))}   # history: one list per turn
   Heard: {said: list(Message), noted: list(Message), model: Optional(Model)}   # what a turn answers
+  Replied: {turn: list(list(Message)), replied: bool}   # a turn's messages; whether its reply answered
 
 defs:
   name:                                  # a few words naming a chat, from its first turn's text
@@ -192,7 +196,9 @@ defs:
           - ${recap}
           - ${history}
           - ${said}
-    output: !list(list(Message)) ${[input.said + reply.new_messages]}
+    output: !Replied
+      turn: ${[input.said + reply.new_messages]}
+      replied: ${reply.output != null}
 
   turn:
     input:
@@ -207,10 +213,6 @@ defs:
       owner_messages: !Inbox(Message)
       queued: !Inbox(Message)
     nodes:
-      compacted:
-        kind: call
-        call: compact_history
-        input: {summary: "${input.summary}", history: "${input.history}", model: "${input.model}"}
       heard:
         kind: call
         call: take                       # waits until a message arrives or both inboxes close
@@ -251,35 +253,40 @@ defs:
         kind: case
         cases:
           - when: ${sorted.output.said != []}   # skipped for only actions, or a closed inbox
-            then: answered
+            then: compacted
+      compacted:                         # on the model the turn answers with: the last one may be lost
+        kind: call
+        call: compact_history
+        input: {summary: "${input.summary}", history: "${input.history}", model: "${sorted.output.model}"}
       answered:
         kind: call
         call: respond
+        depends_on: [compacted]
         input:
           summary: ${compacted.output.summary}
-          history: ${[m for t in compacted.output.history for m in t]}
+          history: ${[m for t in (compacted.output?.history :- []) for m in t]}
           said: ${sorted.output.noted + sorted.output.said}   # actions first, as they came first
           flow: ${input.flow}
           focus: ${input.focus}
           model: ${sorted.output.model}
           owner_messages: ${input.owner_messages}
-      unnamed:                           # only the first answered turn names the chat, once:
-                                         # an empty name is kept as tried
+      unnamed:                           # only the first turn whose reply answered names the chat,
+                                         # once: an empty name is kept as tried
         kind: case
         cases:
-          - when: ${input.title == null and (answered.output :- []) != []}
+          - when: ${input.title == null and (answered.output?.replied :- false)}
             then: titled
       titled:
         kind: call
         call: name
         input:
           # `unnamed` routes here only after an answered turn, which the load check can't see.
-          texts: ${[p.text for t in (answered.output :- []) for m in t for p in m.parts
+          texts: ${[p.text for t in (answered.output?.turn :- []) for m in t for p in m.parts
             if p.type == "text"]}
           model: ${sorted.output.model}
     output: !State
-      summary: ${compacted.output.summary}
-      history: ${compacted.output.history + (answered.output :- [])}
+      summary: ${compacted.output?.summary :- input.summary}
+      history: ${(compacted.output?.history :- input.history) + (answered.output?.turn :- [])}
       noted: ${sorted.output.noted if answered.output == null else []}   # an answered turn read them
       closed: ${heard.output.closed}
       model: ${sorted.output.model}

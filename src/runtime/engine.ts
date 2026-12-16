@@ -378,24 +378,55 @@ export interface NextStart {
 /**
  * Return the starts an engine over `state` would make at once that bind a connection: of the nodes in flight,
  * those ready, and the waiting ones whose calls are settled, or past their deadline at `now`. A node whose
- * inputs don't bind fails by itself, so it isn't one.
+ * inputs don't bind fails by itself, so it isn't one, nor is one that would end on its interrupt binding
+ * nothing (`unboundStarts`).
+ *
+ * @param readsTargets Whether the run's model access gives a config's structured target without building its
+ *   model (`Node.askedConfig`).
  */
-export function nextStarts(state: RunState, now: number): NextStart[] {
-  const { waits: w, flow, pool } = state;
+export function nextStarts(state: RunState, now: number, readsTargets = false): NextStart[] {
   const starts: NextStart[] = [];
-  for (const nodeId of new Set([...state.inFlight, ...state.ready, ...wakeableNodes(w), ...dueTimeouts(w, now).keys()])) {
-    const node = flow.nodes.get(nodeId)!;
-    if (node.needsModels !== true) continue;
-    const prior = state.nodeSteps.get(nodeId) ?? [];
-    try {
-      const inputs = bindStarted(node, flow, pool, state.wiringOverrides.get(nodeId) ?? null);
-      const asked = node.askedConfig(inputs, prior, startsInterrupted(state, nodeId));
-      if (asked !== null) starts.push({ nodeId, node, inputs, prior, asked });
-    } catch (error) {
-      if (!(error instanceof BindingError)) throw error;
-    }
+  for (const nodeId of startable(state, now)) {
+    const start = askedStart(state, nodeId, readsTargets);
+    if (start !== null && start.asked !== null) starts.push({ ...start, asked: start.asked });
   }
   return starts;
+}
+
+/**
+ * Return the nodes an engine over `state` would start or wake at once (as `nextStarts` finds them) that would
+ * end on their interrupt binding no connection (`Node.askedConfig`), so no login need be checked for them.
+ */
+export function unboundStarts(state: RunState, now: number, readsTargets = false): Set<string> {
+  const ends = (nodeId: string) => startsInterrupted(state, nodeId) && askedStart(state, nodeId, readsTargets)?.asked === null;
+  return new Set([...startable(state, now)].filter(ends));
+}
+
+/** The nodes `nextStarts` looks at: in flight, ready, and waiting ones it can wake at `now`. */
+function startable(state: RunState, now: number): Set<string> {
+  const { waits: w } = state;
+  return new Set([...state.inFlight, ...state.ready, ...wakeableNodes(w), ...dueTimeouts(w, now).keys()]);
+}
+
+/**
+ * The start of `nodeId` now, with the config it asks for (`null` for none); `null` for a node that binds no
+ * connection, or whose inputs don't bind.
+ */
+function askedStart(
+  state: RunState,
+  nodeId: string,
+  readsTargets: boolean,
+): (Omit<NextStart, "asked"> & { readonly asked: NextStart["asked"] | null }) | null {
+  const node = state.flow.nodes.get(nodeId)!;
+  if (node.needsModels !== true) return null;
+  const prior = state.nodeSteps.get(nodeId) ?? [];
+  try {
+    const inputs = bindStarted(node, state.flow, state.pool, state.wiringOverrides.get(nodeId) ?? null);
+    return { nodeId, node, inputs, prior, asked: node.askedConfig(inputs, prior, startsInterrupted(state, nodeId), readsTargets) };
+  } catch (error) {
+    if (!(error instanceof BindingError)) throw error;
+    return null;
+  }
 }
 
 /**

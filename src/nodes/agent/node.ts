@@ -121,7 +121,7 @@ import {
   type SteerRender,
   toModelMessage,
 } from "./messages.ts";
-import { OutputInvalidError, OutputTruncatedError } from "./structured.ts";
+import { OutputInvalidError, OutputTruncatedError, typeToSchema } from "./structured.ts";
 
 /** The reserved wiring key an agent's `steer_inbox:` rides; it binds to the inbox's name. */
 export const STEER_INBOX_KEY = "__steer_inbox";
@@ -952,6 +952,7 @@ export class AgentNode extends Node {
       skills: readonly Skill[];
       models: ModelAccess;
       steerInbox: SteerInbox | undefined;
+      replayOnly: boolean;
     },
   ): AgentRunContext {
     return {
@@ -959,6 +960,7 @@ export class AgentNode extends Node {
       messages,
       tools: options.tools,
       llmConfig: config,
+      replayOnly: options.replayOnly,
       outputType: isExactly(this.outputContract, ValueContract) ? this.outputContract.type : null,
       retries: this.retries,
       maxToolIterations: this.maxToolIterations(),
@@ -1137,7 +1139,10 @@ export class AgentNode extends Node {
    *
    * First it binds its model config to a connection and records it (`bindConfig`); every call of the
    * start uses that connection. An interrupt it holds before it recorded a model call ends it even
-   * before that (`honorUnstarted`), so a start whose connection is gone can be ended. Each model
+   * before that (`honorUnstarted`), so a start whose connection is gone can be ended. One it holds
+   * as it opens after an earlier start called a model only replays (`endsUnbound`): it binds nothing
+   * and records no `llm_config`, takes the config that start recorded (`replayedConfig`), and ends on
+   * the interrupt once the recorded calls are replayed (`ReplayModel`). Each model
    * call is recorded as a `model_call` step and each tool result as a `tool_result`
    * step (`runAgent`); a later start replays them before calling the model again.
    *
@@ -1156,8 +1161,8 @@ export class AgentNode extends Node {
    *   prompt renders no message, ends in one that isn't the user's, or isn't a conversation a model
    *   route can send.
    * @throws SkillError when the node grants skills the host did not supply.
-   * @throws CapabilityFault as `bindConfig` does, or when a recorded model call doesn't match the
-   *   rebuilt request; the evaluator rethrows its original host error.
+   * @throws CapabilityFault as `bindConfig` or `replayedConfig` does, or when a recorded model call
+   *   doesn't match the rebuilt request; the evaluator rethrows its original host error.
    * @throws BindingError when a call-time agent's config is refused by the connection it names
    *   (`contract.input`).
    * @throws AgentInterruptedError after a host interrupt when the declared output doesn't allow
@@ -1172,7 +1177,12 @@ export class AgentNode extends Node {
     // No default: the environment's logins may not be the run's.
     if (models === undefined) throw new Error(`agent node ${reprText(this.id)} needs the run's model access`);
     const env = models.env;
-    const config = this.bindConfig(inputs, models, caps);
+    // Decided as the start opens: an interrupt that lands later is honored by a start that has its connection.
+    const prior = caps.steps?.prior ?? [];
+    const interrupted = steerInbox?.interrupt.aborted === true || prior.some((step) => step["kind"] === "interrupted");
+    const called = prior.some((step) => step["kind"] === "model_call");
+    const replayOnly = interrupted && called && this.endsUnbound(prior, models.structuredTarget !== undefined);
+    const config = replayOnly ? this.replayedConfig(inputs, prior) : this.bindConfig(inputs, models, caps);
     const rendered = this.renderPrompt(inputs, caps.skills ?? null, { signal, localTypes });
     checkStopped(caps);
     const { tools, memories } = this.memoryPlan(inputs);
@@ -1196,6 +1206,7 @@ export class AgentNode extends Node {
       skills: rendered.skills,
       models,
       steerInbox,
+      replayOnly,
     });
     let result: Output | Pending | Interrupted;
     try {
@@ -1270,6 +1281,29 @@ export class AgentNode extends Node {
   ): { readonly config: Record<string, unknown>; readonly layered: Record<string, unknown> | null } {
     const { callTime } = this;
     const path = callTime?.path ?? staticPathOf(this.id);
+    const layered = this.checkRecorded(inputs, prior);
+    try {
+      return { config: bindStart(this.startAsks(inputs, prior), connections(), boundConnections, {
+        path,
+        label: this.llmConfigLabel,
+        callTime,
+        setsProvider: this.setsProvider,
+      }), layered };
+    } catch (error) {
+      throw credentialFault(error);
+    }
+  }
+
+  /**
+   * Check what the earlier starts recorded of the config against what this one asks for, and return a
+   * call-time agent's layers as they just resolved, else `null`.
+   *
+   * @throws CapabilityFault carrying a RangeError when an earlier start recorded a model call but no
+   *   connection, or resolved other layers.
+   */
+  private checkRecorded(inputs: Readonly<Record<string, unknown>>, prior: StartCheck["prior"]): Record<string, unknown> | null {
+    const { callTime } = this;
+    const path = callTime?.path ?? staticPathOf(this.id);
     const layered = callTime === null ? null : (inputs[LLM_CONFIG_KEY] as Record<string, unknown>);
     const last = lastConfigStep(prior);
     const refuse = (what: string) =>
@@ -1285,16 +1319,36 @@ export class AgentNode extends Node {
     if (last !== null && logJson(last["layered_llm_config"] ?? null) !== logJson(layered)) {
       throw refuse("recorded config differs from the recomputed one");
     }
-    try {
-      return { config: bindStart(this.startAsks(inputs, prior), connections(), boundConnections, {
-        path,
-        label: this.llmConfigLabel,
-        callTime,
-        setsProvider: this.setsProvider,
-      }), layered };
-    } catch (error) {
-      throw credentialFault(error);
-    }
+    return layered;
+  }
+
+  /**
+   * Return the config the last earlier start bound and recorded, as it is, for a start that only replays
+   * (`endsUnbound`): nothing is bound or recorded, and no connection or login is read.
+   *
+   * @throws CapabilityFault as `checkRecorded` does.
+   */
+  private replayedConfig(inputs: Readonly<Record<string, unknown>>, prior: StartCheck["prior"]): Readonly<Record<string, unknown>> {
+    this.checkRecorded(inputs, prior);
+    // A start that only replays had an earlier one call a model, so `checkRecorded` found its config.
+    return this.recordedLlmConfig(prior)!;
+  }
+
+  /** Whether the agent's calls end in a structured one, whose request is planned off its model (`typeToSchema`). */
+  private get structured(): boolean {
+    const contract = this.outputContract;
+    return isExactly(contract, ValueContract) && typeToSchema(contract.type) !== null;
+  }
+
+  /**
+   * Whether a start that opens interrupted binds no connection: one whose earlier starts called no model
+   * ends before it binds (`honorUnstarted`); one whose earlier starts did only replays their calls, and the
+   * interrupt ends it before it would call again (`ReplayModel`). A structured agent replays its structured
+   * calls on the plan the access gives its recorded config (`ModelAccess.structuredTarget`), so on an access
+   * without one (`readsTargets` false) it binds as any start does.
+   */
+  private endsUnbound(prior: StartCheck["prior"], readsTargets: boolean): boolean {
+    return !prior.some((step) => step["kind"] === "model_call") || !this.structured || readsTargets;
   }
 
   /**
@@ -1309,9 +1363,14 @@ export class AgentNode extends Node {
     return asked;
   }
 
-  /** The config the start binds (`startAsks`). One that ends on an interrupt before it binds (`honorUnstarted`) asks for none. */
-  override askedConfig(inputs: Readonly<Record<string, unknown>>, prior: StartCheck["prior"], interrupted: boolean): Readonly<Record<string, unknown>> | null {
-    if (interrupted && !prior.some((step) => step["kind"] === "model_call")) return null;
+  /** The config the start binds (`startAsks`). One that ends on an interrupt and binds nothing (`endsUnbound`) asks for none. */
+  override askedConfig(
+    inputs: Readonly<Record<string, unknown>>,
+    prior: StartCheck["prior"],
+    interrupted: boolean,
+    readsTargets = false,
+  ): Readonly<Record<string, unknown>> | null {
+    if (interrupted && this.endsUnbound(prior, readsTargets)) return null;
     return this.startAsks(inputs, prior);
   }
 

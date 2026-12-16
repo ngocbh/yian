@@ -445,24 +445,22 @@ test.each(["keep", "once"])(
     };
     for (const order of ["release first", "interrupt first"] as const) {
       const whole = await down(order, []);
-      // The resume writes run_resumed, node_started, its config, then the call's closer at `skip` (skipped
-      // once released, else the hold the interrupt closed) and the honor. The cuts after the honor are an
-      // honored interrupt's, which the interrupt tests sweep.
+      // The resume writes run_resumed, node_started, then the call's closer at `skip` (skipped once
+      // released, else the hold the interrupt closed) and the honor. It binds no config: the start only
+      // replays. The cuts after the honor are an honored interrupt's, which the interrupt tests sweep.
       const closed = order === "release first" ? "skipped" : "interrupted";
       const records = readRunLog(whole.log);
       const skip = records.findIndex(({ record }) => record instanceof NodeStepRecord && record.step["closed"] === closed);
-      expect([records[skip - 2]!.kind, (records[skip + 1]!.record as NodeStepRecord).step["kind"]], order).toEqual(["node_started", "interrupted"]);
+      expect([records[skip - 1]!.kind, (records[skip + 1]!.record as NodeStepRecord).step["kind"]], order).toEqual(["node_started", "interrupted"]);
       const lives = [
         ...Array.from({ length: skip + 3 - whole.delivered }, (_, at) => [whole.delivered + at]),
-        // A cut at the start, then at the next resume's start, its config or its skip.
+        // A cut at the resume, then at the next resume's start.
         [skip - 2, skip],
-        [skip - 2, skip + 1],
-        [skip - 2, skip + 2],
-        // A cut at the config, then at the next resume's, or its skip.
+        // A cut at the start, then at the next resume's start or its skip.
         [skip - 1, skip + 1],
         [skip - 1, skip + 2],
-        // A cut at the skip, then at the next resume's.
-        [skip, skip + 3],
+        // A cut at the skip, then at the next resume's start.
+        [skip, skip + 2],
       ];
       for (const cuts of lives) {
         const { log, starts } = await down(order, cuts);

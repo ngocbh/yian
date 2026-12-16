@@ -15,10 +15,9 @@
 {"at":"<masked>","kind":"node_step","payload":{"n":5,"node_id":"chat","step":{"by":10,"kind":"interrupted"}},"run_id":"r1","schema":48,"seq":14}
 {"at":"<masked>","kind":"run_resumed","payload":{"closed_calls":[],"num_workers":0,"retry_node_ids":["chat"]},"run_id":"r1","schema":48,"seq":15}
 {"at":"<masked>","kind":"node_started","payload":{"node_id":"chat"},"run_id":"r1","schema":48,"seq":16}
-{"at":"<masked>","kind":"node_step","payload":{"n":6,"node_id":"chat","step":{"effective_llm_config":{"_connection":null,"model":"gpt-5.5","provider":"openai"},"kind":"llm_config","layered_llm_config":null}},"run_id":"r1","schema":48,"seq":17}
-{"at":"<masked>","kind":"pool_commit","payload":{"key":"chat","kind":"None","node_id":"chat","value":null},"run_id":"r1","schema":48,"seq":18}
-{"at":"<masked>","kind":"pool_commit","payload":{"key":"chat.new_messages","node_id":"chat","steps":[11,12,13,14]},"run_id":"r1","schema":48,"seq":19}
-{"at":"<masked>","kind":"node_succeeded","payload":{"commit":18,"messages":19,"node_id":"chat"},"run_id":"r1","schema":48,"seq":20}
-{"at":"<masked>","kind":"node_started","payload":{"node_id":"__end__"},"run_id":"r1","schema":48,"seq":21}
-{"at":"<masked>","kind":"pool_commit","payload":{"key":"__end__","kind":"None","node_id":"__end__","value":null},"run_id":"r1","schema":48,"seq":22}
-{"at":"<masked>","kind":"node_succeeded","payload":{"commit":22,"messages":null,"node_id":"__end__"},"run_id":"r1","schema":48,"seq":23}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"chat","kind":"None","node_id":"chat","value":null},"run_id":"r1","schema":48,"seq":17}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"chat.new_messages","node_id":"chat","steps":[11,12,13,14]},"run_id":"r1","schema":48,"seq":18}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":17,"messages":18,"node_id":"chat"},"run_id":"r1","schema":48,"seq":19}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"__end__"},"run_id":"r1","schema":48,"seq":20}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"__end__","kind":"None","node_id":"__end__","value":null},"run_id":"r1","schema":48,"seq":21}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":21,"messages":null,"node_id":"__end__"},"run_id":"r1","schema":48,"seq":22}

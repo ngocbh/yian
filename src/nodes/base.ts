@@ -1668,16 +1668,20 @@ export abstract class Node {
   /**
    * Return the model config a start of this node now would bind a connection for, or `null` when it would
    * bind none, as the base does. `advance` asks each node declaring `needsModels` it is about to start or
-   * wake, before it appends anything.
+   * wake, before it appends anything, and leaves one that asks for none out of the configs the host checks
+   * (`checkLlmConfigs`).
    *
    * @param inputs The inputs the start would bind.
    * @param prior The steps the node's earlier starts recorded, in order.
    * @param interrupted Whether the start would find an interrupt pending.
+   * @param readsTargets Whether the run's model access gives a config's structured target without building
+   *   its model (`ModelAccess.structuredTarget`).
    */
   askedConfig(
     inputs: Readonly<Record<string, unknown>>,
     prior: StartCheck["prior"],
     interrupted: boolean,
+    readsTargets = false,
   ): Readonly<Record<string, unknown>> | null {
     return null;
   }

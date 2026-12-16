@@ -14,7 +14,7 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallStarted, NodeStarted, type RunEvent } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { lockFile, realScheduler } from "../../src/platform.ts";
-import { advance, inspectRun, type RunFlowOptions, runFlow, send } from "../../src/run.ts";
+import { advance, inspectRun, interrupt, type RunFlowOptions, runFlow, send } from "../../src/run.ts";
 import { pending } from "../../src/tools/context.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import { EXPIRED, slowRefresh } from "../helpers/slow_refresh.ts";
@@ -953,6 +953,55 @@ describe("a run that a lost connection stops", () => {
     expect([result.code, existsSync(log)], result.output).toEqual([1, false]);
     expect(JSON.parse(result.stdout)).toEqual(errorDocument("run.setup", expect.stringContaining(says)));
     expect(result.output).not.toContain("continue with");
+  });
+
+  test.each([
+    ["its login gone, a static agent", "connection: work", () => new ConnectionStore(null, { env }).remove("work")],
+    ["the saved logins unreadable, a static agent", "connection: work", async () => writeFileSync(vars["YIAN_AUTH_FILE"]!, "not json")],
+    ["its login gone, a call time agent", 'connection: "${pick.output}"', () => new ConnectionStore(null, { env }).remove("work")],
+    ["the saved logins unreadable, a call time agent", 'connection: "${pick.output}"', async () => writeFileSync(vars["YIAN_AUTH_FILE"]!, "not json")],
+    ["its key unset, a static agent on the environment's connection", 'connection: "env:OPENAI_API_KEY", model: gpt-x', async () => delete vars["OPENAI_API_KEY"]],
+  ] as const)("goes on, its agent interrupted after its model call ending with no connection: %s", async (_, asks, lose) => {
+    await saveNamed("work");
+    vars["OPENAI_API_KEY"] = "sk-fake";
+    const text = `id: steered
+name: steered
+input:
+  notes: !Inbox(str)
+nodes:
+  pick: {kind: code, output: !str , code: "return 'work'"}
+  write:
+    kind: agent
+    depends_on: [pick]
+    prompt: Write
+    steer_inbox: \${input.notes}
+    tools: [ask_user]
+    llm_config: {${asks}}
+    output: !Optional(str)
+output: \${write.output}
+`;
+    const log = join(tmp, "run.jsonl");
+    const item = { type: "function_call", id: "fc_1", call_id: "c1", name: "ask_user", arguments: '{"question": "Which?"}' };
+    const asking = async () =>
+      new Response(
+        sse([
+          ["response.output_item.added", { output_index: 0, item: { ...item, arguments: "" } }],
+          ["response.function_call_arguments.delta", { output_index: 0, item_id: "fc_1", delta: item.arguments }],
+          ["response.output_item.done", { output_index: 0, item }],
+          ["response.completed", { response: { id: "resp_1", status: "completed", output: [item] } }],
+        ]),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    // Run by a program, which waits for the answer; then the person interrupts the agent, and its login goes.
+    const flow = await loadFlow(text, { searchPaths: [tmp] });
+    expect((await withFetch(asking, () => runFlow(flow, {}, { log, env, tools: { ask: () => pending() } }))).status).toBe("waiting");
+    await interrupt(log, "notes");
+    await lose();
+
+    const result = await withFetch(noModel, () => command(["run", "--resume", log, "--quiet", "--json"]));
+
+    expect([result.code, reached, JSON.parse(result.stdout)], result.output).toMatchObject([0, [], { status: "succeeded", output: null }]);
+    expect(inspectRun(log).status).toBe("succeeded");
   });
 
   test("goes on without it while the agent on it only waits for an answer", async () => {

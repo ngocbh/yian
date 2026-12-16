@@ -173,7 +173,8 @@ test("advance after an idle interrupt: the wake, the interrupted closer, the hon
   const done = await advance(options);
   expect(done.status, done.failure?.message).toBe("succeeded");
   expect(done.output).toBeNull();
-  expect(kinds(log).slice(-10, -5)).toEqual(["node_woken", "llm_config", "tool_result", "interrupted", "pool_commit"]);
+  // The woken start binds no connection: it only replays, then ends on the interrupt.
+  expect(kinds(log).slice(-9, -5)).toEqual(["node_woken", "tool_result", "interrupted", "pool_commit"]);
   const steps = stepsOf(log, "reply");
   expect(steps.at(-2)).toMatchObject({ call_id: "c1", closed: "interrupted", is_error: true });
   const record = readRunLog(log).find(({ record }) => record instanceof InterruptedRecord)!;

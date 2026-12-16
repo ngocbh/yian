@@ -46,7 +46,9 @@ The runner prints a `FAIL` line for each failing case and exits 1 when any case 
 A change to what a run records rewrites many cases at once. `llm_config_steps.ts <commit> [<file>...]`
 checks two such changes: an `llm_config` step at each agent start, and a `calls_started` step before
 tool calls start. It lists the files that differ from `<commit>` in any other way (`DIFFERS`) and
-those it can't judge (`READ`), and fails until each of them is named as one you read.
+those it can't judge (`READ`), and fails until each of them is named as one you read. It still expects
+an `llm_config` step from a start that opens interrupted after a model call, which records none now, so
+it lists those cases as `DIFFERS`.
 
 ## Adding a case
 

@@ -14,6 +14,7 @@ import {
   chatOf,
   chatSessions,
   chosenModel,
+  type ModelChoice,
   modelMessage,
   sessionChoice,
   sessionSeed,
@@ -124,7 +125,7 @@ async function chatRun(
 }
 
 test("a model message is the person's /model action, reads back as its choice, and no other message does", () => {
-  const choice = { connection: "work", model: "gpt-5.5" };
+  const choice = { connection: "work", provider: "openai", model: "gpt-5.5" };
   expect(modelMessage(choice, "Ada")).toEqual({
     role: "user",
     author: "Ada",
@@ -144,6 +145,12 @@ test("a model message is the person's /model action, reads back as its choice, a
   expect(chosenModel(action({ tool: "/model", arguments: { connection: "a" } }), "Ada")).toBeNull();
   expect(chosenModel(action({ tool: "/model", arguments: { provider: "a", model: "b" } }), "Ada")).toBeNull();
   expect(chosenModel(action({ tool: "/model" }), "Ada")).toBeNull();
+  // An older chat's log has no provider; one that isn't text is none.
+  const older = { connection: "work", model: "gpt-5.5" };
+  expect(modelMessage(older, "Ada")["parts"]).toEqual([{ type: "action", tool: "/model", arguments: older }]);
+  for (const provider of [undefined, null, 7]) {
+    expect(chosenModel(action({ tool: "/model", arguments: { ...older, provider } }), "Ada")).toEqual(older);
+  }
   // A name with a space or a newline goes through whole.
   const odd = { connection: "local", model: "my model\nv2" };
   expect(chosenModel(modelMessage(odd, "Ada"), "Ada")).toEqual(odd);
@@ -160,10 +167,29 @@ test(
     // A chat shows the model it chose, else the one its last reply used; only a choice carries.
     const gpt = { connection: "env:OPENAI_API_KEY", model: "gpt-5" };
     expect(sessions.map((each) => [each.runId, each.firstLine, each.model, each.chosen])).toEqual([
-      ["s4", "second chat", { connection: "env:XAI_API_KEY", model: "grok-4.3" }, null],
+      ["s4", "second chat", { connection: "env:XAI_API_KEY", provider: "xai", model: "grok-4.3" }, null],
       ["s1", "first chat", gpt, gpt],
     ]);
     expect(chatSessions(runsDir, join(tmp, "nowhere"))).toEqual([]);
+  },
+  TIMEOUT,
+);
+
+test(
+  "an older chat's pick takes its provider from the last reply on its connection, and one of its own stands",
+  async () => {
+    const gpt = { connection: "env:OPENAI_API_KEY", model: "gpt-5" };
+    const pick = (choice: ModelChoice) => modelMessage(choice, "the user");
+    await chatRun("answered", root, [pick(gpt), "hi"]);
+    await chatRun("seeded", root, ["hi"], { inputs: { model: gpt } });
+    await chatRun("unanswered", root, ["hi", pick(gpt)]);
+    await chatRun("known", root, ["hi", pick({ connection: "env:XAI_API_KEY", provider: "openrouter", model: "m" })]);
+    expect(Object.fromEntries(chatSessions(runsDir, root).map((each) => [each.runId, each.chosen]))).toEqual({
+      answered: { ...gpt, provider: "openai" },
+      seeded: { ...gpt, provider: "openai" },
+      unanswered: gpt,
+      known: { connection: "env:XAI_API_KEY", provider: "openrouter", model: "m" },
+    });
   },
   TIMEOUT,
 );

@@ -2649,7 +2649,7 @@ describe.skipIf(process.platform === "win32")("a pipe or a device as FLOW or --i
     expect(stderr()).toContain("Invalid value for --inputs: invalid JSON at line 1, column 11");
   });
 
-  test("a pipe that gives more than 64 MiB is refused, read no further; a file has no such limit", async () => {
+  test("a pipe that gives more than 64 MiB is refused, read no further; a file may hold more", async () => {
     const { path } = pipe("endless");
     const writer = spawn("sh", ["-c", 'exec head -c 1000000000 /dev/zero > "$1"', "sh", path], { stdio: "ignore" });
     const ended = new Promise((resolve) => writer.once("exit", resolve));

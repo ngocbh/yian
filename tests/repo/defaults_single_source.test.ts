@@ -106,6 +106,7 @@ const ALLOWED: Record<string, string> = {
   "cli/terminal.ts: PASTE_CHARS": "characters of a paste the input box shows as text, not a token",
   "cli/terminal.ts: PASTE_IDLE_MS": "pause after which Escape or Ctrl-C can end a paste",
   "cli/terminal.ts: PASTE_MAX_CHARS": "characters a paste keeps, against one that never ends",
+  "cli/startup.ts: MAX_FILE_MIB": "size of a file read as a flow or --inputs, against one that would fill the memory",
   "cli/startup.ts: MAX_PIPE_MIB": "size of a pipe read as FLOW or --inputs, against one that never ends",
   "cli/terminal.ts: ESCAPE_CODE_TIMEOUT_MS": "how long a lone Escape waits for a key to make Alt+key with",
   "cli/chat.ts: LIST_TICK_MS": "how often the chat's run list is drawn again",

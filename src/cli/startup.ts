@@ -9,6 +9,7 @@
  */
 
 import { chmodSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -375,6 +376,8 @@ export interface PipeOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
+/** The most MiB read of a file: about the longest text Node holds. */
+const MAX_FILE_MIB = 512;
 /** The most MiB read of a pipe, as one may never end. */
 const MAX_PIPE_MIB = 64;
 
@@ -382,14 +385,20 @@ const MAX_PIPE_MIB = 64;
  * @internal Read the flow or inputs file at `path` as strict UTF-8, a BOM kept, `\r\n` and `\r` read as `\n`.
  * With `pipes` it may be a pipe, such as a shell's `<(command)`, waited for until `signal` aborts.
  *
- * @throws {NotTextError} When it isn't UTF-8 text, is a pipe that gives nothing or more than
- *   `MAX_PIPE_MIB`, or is anything else, such as a device.
+ * @throws {NotTextError} When it isn't UTF-8 text, is a file larger than `MAX_FILE_MIB`, is a pipe that
+ *   gives nothing or more than `MAX_PIPE_MIB`, or is anything else, such as a device.
  * @throws {Error} A system error when the file can't be read, and `signal`'s reason once it aborts.
  */
 export async function readFlowText(path: string, { pipes = false, signal }: PipeOptions = {}): Promise<string> {
+  const limit = MAX_FILE_MIB * 1024 * 1024;
   const pipeLimit = MAX_PIPE_MIB * 1024 * 1024;
-  const file = await readRegularFile(path, Infinity, { pipeLimit: pipes ? pipeLimit : undefined, signal });
+  const tooLarge = () => new NotTextError(path, `larger than ${MAX_FILE_MIB} MiB`);
+  // By its size first, so that none of a large file is read; the read is held to the limit too, as it may grow.
+  const { size } = await stat(path, { bigint: true });
+  if (size > limit) throw tooLarge();
+  const file = await readRegularFile(path, limit, { pipeLimit: pipes ? pipeLimit : undefined, signal });
   if (file === null) throw new NotTextError(path, pipes ? "not a file or a pipe" : "not a regular file");
+  if (!file.pipe && file.bytes.length > limit) throw tooLarge();
   if (file.pipe && file.bytes.length > pipeLimit) {
     throw new NotTextError(path, `a pipe that gives more than ${MAX_PIPE_MIB} MiB`);
   }

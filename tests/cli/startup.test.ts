@@ -14,6 +14,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,12 +30,14 @@ import {
   loadFlowFile,
   type ModelFlags,
   preflightKeys,
+  readFlowText,
 } from "../../src/cli/startup.ts";
 import { type CliIo, CommandEnv } from "../../src/cli/utils.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { inspectTemplate, type LoadOptions, loadFlow } from "../../src/compose/loader.ts";
 import { Diagnostic } from "../../src/diagnostics.ts";
 import { ApiKeyCredentials, AuthError, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
+import { beforeOpen } from "../helpers/before_open.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
@@ -217,6 +220,35 @@ describe("preflightKeys", () => {
     await expect(checking).rejects.toThrow("stopped");
     expect(stderr()).toBe("");
   });
+});
+
+describe("readFlowText", () => {
+  /** A sparse file of `size` bytes, which takes no room on the disk. */
+  function sparse(size: number): string {
+    const path = join(tmp, "large.yaml");
+    writeFileSync(path, "");
+    truncateSync(path, size);
+    return path;
+  }
+  const MIB = 1024 * 1024;
+
+  test("refuses a file larger than 512 MiB by its size, reading none of it", async () => {
+    const path = sparse(5 * 1024 * MIB);
+    const before = process.resourceUsage().maxRSS;
+    await expect(readFlowText(path)).rejects.toThrow(`${path} is larger than 512 MiB`);
+    // In KiB: the most memory the process has held grew by less than a tenth of what the limit lets in.
+    expect(process.resourceUsage().maxRSS - before).toBeLessThan(50 * 1024);
+  });
+
+  test("stops at 512 MiB in a file that grows once its size is checked", async () => {
+    const path = sparse(0);
+    const message = beforeOpen(
+      path,
+      () => truncateSync(path, 5 * 1024 * MIB),
+      () => readFlowText(path).catch((error: Error) => error.message),
+    );
+    expect(await message).toBe(`${path} is larger than 512 MiB`);
+  }, 60_000);
 });
 
 describe("defaultRunLogPath", () => {

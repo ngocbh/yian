@@ -499,11 +499,11 @@ function readComposeFile(
   const name = text("name", required("name"));
   const description = optionalText("description");
   const version = optionalText("version");
-  // The run log or `yian check --json` writes these three.
-  for (const [key, value] of Object.entries({ id, name, description })) {
-    if (value != null) checkWrittenValue(value, `flow field '${key}'`, schemaRange(root, [key]), diagnostics);
+  // A filling's own id and name were checked where it gives them.
+  const own = { id: identity?.id == null ? id : null, name: identity?.name == null ? name : null, description };
+  for (const [key, value] of Object.entries(own)) {
+    if (value != null) checkFlowText(key, value, schemaRange(root, [key]), diagnostics);
   }
-  if (id === "") throw fail(notTextError("id", null), ["id"]);
   const inputs = mapping("inputs", "input");
   const nodes = library ? {} : mapping("nodes", "nodes", true);
   const outputs = get("outputs");
@@ -547,6 +547,22 @@ function readComposeFile(
     env,
     library,
   });
+}
+
+/**
+ * Refuse a flow's `id`, `name` or `description` that holds a lone surrogate, which neither the run
+ * log nor `yian check --json` can write, and an empty `id`; `key` names it.
+ *
+ * @throws LoadError at `range`.
+ */
+export function checkFlowText(
+  key: string,
+  value: string,
+  range: SourceRange | null,
+  diagnostics: LoadDiagnostics,
+): void {
+  checkWrittenValue(value, `flow field '${key}'`, range, diagnostics);
+  if (key === "id" && value === "") throw diagnostics.error(notTextError(key, null), { range });
 }
 
 /**
@@ -678,7 +694,7 @@ export interface FlowIdentity {
 /**
  * Parse a flow into a strict `ComposeFile`; a text is parsed as a document labeled `<flow>`. A
  * filled flow takes `identity` in place of its flow template's own `id`, `name` and `version`,
- * which are still read and checked.
+ * which must still be text.
  *
  * @throws LoadError for malformed YAML, a non-mapping document, a retired `inputs:`/`outputs:`
  *   key, a removed `long_term_memory:`/`memory_policy:` key, a bad compact flow, an unknown

@@ -67,6 +67,7 @@ describe("readFilling", () => {
     ["a tool module", "id: a\ntemplate: ./t.ts\nfill: {x: 1}\n", "`template:` names a flow template, written as a `uses:` ref is, not a tool module", 2],
     ["an empty version", "id: a\ntemplate: ./t@\nfill: {x: 1}\n", "`template:` ref './t@' has an empty version (trailing '@')", 2],
     ["no path", "id: a\ntemplate: '@1'\nfill: {x: 1}\n", "`template:` ref '@1' has no flow path", 2],
+    ["a NUL", 'id: a\ntemplate: "./t\\0"\nfill: {x: 1}\n', "`template:` file './t\\x00.yaml' holds a NUL character; write the path without it", 2],
     ["an empty document", "", "a filling is a mapping of `id`, `name`, `version`, `template` and `fill`", 1],
     ["a top-level list", "- a\n", "a filling is a mapping of `id`, `name`, `version`, `template` and `fill`", 1],
   ])("%s is refused at its line", (_, text, message, line) => {
@@ -316,6 +317,53 @@ describe("identity", () => {
     write({ ...EXAMPLE, "acme/people/kai/sops/triage.yaml": `name: Kai triage\nversion: "2"\n${KAI}` });
     const kai = await load("acme/people/kai/sops/triage.yaml");
     expect([kai.name, kai.version]).toEqual(["Kai triage", "2"]);
+  });
+
+  /** A flow template with the holes `x` and `y`, its id and name as given. */
+  const template = (id: string, name = "t") =>
+    `id: ${id}\nname: ${name}\ndescription: "{{x}} {{y}}"\nnodes: {a: !str y}\noutput: "\${a.output}"\n`;
+  const SURROGATE = '"a\\ud83d"';
+  const REFUSED = "text holding a lone surrogate is not a yian value";
+  const EMPTY = "`id:` must be text, but it is empty; write the text";
+
+  test.each([
+    ["an empty id", 'id: ""', EMPTY, [1, 5]],
+    ["an id no run log can write", `id: ${SURROGATE}`, `flow field 'id': ${REFUSED}`, [1, 5]],
+    ["a name no run log can write", `id: f\nname: ${SURROGATE}`, `flow field 'name': ${REFUSED}`, [2, 7]],
+  ])("a filling with %s is refused at it, in the filling", async (_, identity, message, at) => {
+    write({ "f.yaml": `${identity}\ntemplate: ./t\nfill: {x: hi, y: there}\n`, "t.yaml": template("t") });
+    const { diagnostic } = await loadErrorAsync(load("f.yaml"));
+    const { label, range } = diagnostic.frames[0]!;
+    expect([diagnostic.message, label, range.startLine, range.startCol]).toEqual([message, "f.yaml", ...at]);
+  });
+
+  test("a name that an inner filling gives the flow is refused in that filling", async () => {
+    write({
+      "f.yaml": "id: f\ntemplate: ./m\nfill: {y: there}\n",
+      "m.yaml": `id: m\nname: ${SURROGATE}\ntemplate: ./t\nfill: {x: hi}\n`,
+      "t.yaml": template("t"),
+    });
+    const { diagnostic } = await loadErrorAsync(load("f.yaml"));
+    const { label, range } = diagnostic.frames[0]!;
+    expect([diagnostic.message, label, range.startLine]).toEqual([`flow field 'name': ${REFUSED}`, "m.yaml", 2]);
+  });
+
+  test.each(['""', SURROGATE])("an id or name that another layer replaces may be anything: %s", async (odd) => {
+    write({
+      "f.yaml": "id: f\nname: g\ntemplate: ./m\nfill: {y: there}\n",
+      "m.yaml": `id: ${odd}\nname: ${odd}\ntemplate: ./t\nfill: {x: hi}\n`,
+      "t.yaml": template(odd, odd),
+    });
+    const flow = await load("f.yaml");
+    expect([flow.compiled.flowId, flow.name]).toEqual(["f", "g"]);
+  });
+
+  test("an id that a host gives the filled flow replaces the flow template's", async () => {
+    const fill = { x: "hi", y: "there" };
+    const flow = await loadFlow(template('""'), { fill, id: "g", sourceLabel: "t.yaml", baseDir: tmp, env: NO_ENV });
+    expect(flow.compiled.flowId).toBe("g");
+    const error = await loadErrorAsync(loadFlow(template('""'), { fill, sourceLabel: "t.yaml", baseDir: tmp, env: NO_ENV }));
+    expect([error.message, error.diagnostic.frames[0]!.range.startLine]).toEqual([EMPTY, 1]);
   });
 });
 

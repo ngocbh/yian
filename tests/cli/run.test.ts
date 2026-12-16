@@ -201,6 +201,24 @@ describe("diagnosticJson", () => {
     await printJson({ error: diagnosticJson(new Diagnostic({ code: "c", message: "m", frames: [frame] })) }, out);
     expect(text()).toContain('"range":[6,9,6,23]');
   });
+
+  test("a lone surrogate in any text is escaped, and nothing else changes, so printJson can write it", async () => {
+    const text = (what: string) => `${what} \ud83d\n\t\\ é 😀 \udc00`;
+    const shown = (what: string) => `${what} \\ud83d\n\t\\ é 😀 \\udc00`;
+    const range = new SourceRange(1, 1, 1, 2);
+    const frame = new DiagnosticFrame({ label: text("label"), text: "x\n", range, note: text("note") });
+    const diag = new Diagnostic({ code: "c", message: text("message"), frames: [frame], notes: [text("seen"), "plain"] });
+    const json = diagnosticJson(diag);
+    expect(json).toEqual({
+      code: "c",
+      message: shown("message"),
+      frames: [{ label: shown("label"), range: [1n, 1n, 1n, 2n], note: shown("note") }],
+      notes: [shown("seen"), "plain"],
+    });
+    const { out, text: written } = sink();
+    await printJson({ error: json }, out);
+    expect(JSON.parse(written()).error.message).toBe(shown("message"));
+  });
 });
 
 describe("jsonValue", () => {

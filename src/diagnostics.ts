@@ -154,6 +154,14 @@ export function escapeText(text: string): string {
 }
 
 /**
+ * Return `text` with each lone surrogate escaped as `reprText` escapes it, and nothing else changed, so
+ * that JSON, a log or a request can hold it.
+ */
+export function escapeSurrogates(text: string): string {
+  return text.isWellFormed() ? text : text.replace(/\p{Surrogate}/gu, (unit) => escapeText(unit));
+}
+
+/**
  * Return `text` on one line: each run of whitespace and line breaks as one space, and none at its
  * ends. For a text whose words matter and not its spacing, such as a description in a list.
  */

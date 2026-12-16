@@ -27,6 +27,7 @@ import { compareCodeUnits, reprText, type SourceRange } from "../../diagnostics.
 import { isList, isRecord, type Value, type ValueRecord } from "../../typesys/values.ts";
 import { LoadDiagnostics, rejectRemovedMemoryKey, rejectReservedName } from "../helpers/errors.ts";
 import { isExtensionKey } from "../helpers/source.ts";
+import { checkWrittenValue } from "../helpers/value_nesting.ts";
 import { yamlReadAs } from "../helpers/yaml_words.ts";
 import { notTextError, rejectInfinityName, valueTypeError } from "../nodes/base.ts";
 import { KINDS, removedKindFix } from "../nodes/index.ts";
@@ -445,7 +446,8 @@ function schemaRange(root: SourceCursor, path: readonly (string | number)[]): So
  * the schema's order, and return it as a `ComposeFile`.
  *
  * @throws LoadError at the first failure that has a location: a text field YAML read as
- *   non-text, or a section of the wrong container type, at its value. A missing required field
+ *   non-text, an empty `id:`, an `id:`, `name:` or `description:` holding a lone surrogate, or a
+ *   section of the wrong container type, at its value. A missing required field
  *   has no location, so it is reported, at the root, only when every other field passes.
  */
 function readComposeFile(
@@ -497,6 +499,11 @@ function readComposeFile(
   const name = text("name", required("name"));
   const description = optionalText("description");
   const version = optionalText("version");
+  // A filling's own id and name were checked where it gives them.
+  const own = { id: identity?.id == null ? id : null, name: identity?.name == null ? name : null, description };
+  for (const [key, value] of Object.entries(own)) {
+    if (value != null) checkFlowText(key, value, schemaRange(root, [key]), diagnostics);
+  }
   const inputs = mapping("inputs", "input");
   const nodes = library ? {} : mapping("nodes", "nodes", true);
   const outputs = get("outputs");
@@ -540,6 +547,22 @@ function readComposeFile(
     env,
     library,
   });
+}
+
+/**
+ * Refuse a flow's `id`, `name` or `description` that holds a lone surrogate, which neither the run
+ * log nor `yian check --json` can write, and an empty `id`; `key` names it.
+ *
+ * @throws LoadError at `range`.
+ */
+export function checkFlowText(
+  key: string,
+  value: string,
+  range: SourceRange | null,
+  diagnostics: LoadDiagnostics,
+): void {
+  checkWrittenValue(value, `flow field '${key}'`, range, diagnostics);
+  if (key === "id" && value === "") throw diagnostics.error(notTextError(key, null), { range });
 }
 
 /**
@@ -671,7 +694,7 @@ export interface FlowIdentity {
 /**
  * Parse a flow into a strict `ComposeFile`; a text is parsed as a document labeled `<flow>`. A
  * filled flow takes `identity` in place of its flow template's own `id`, `name` and `version`,
- * which are still read and checked.
+ * which must still be text.
  *
  * @throws LoadError for malformed YAML, a non-mapping document, a retired `inputs:`/`outputs:`
  *   key, a removed `long_term_memory:`/`memory_policy:` key, a bad compact flow, an unknown

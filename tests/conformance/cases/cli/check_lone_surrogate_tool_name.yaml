@@ -1,0 +1,24 @@
+# A granted tool's name holding a lone surrogate is refused at the grant: no tool can have it, and the
+# list of tools the run supplies couldn't be written.
+kind: cli
+flow: |
+  id: f
+  name: f
+  nodes:
+    a:
+      kind: agent
+      prompt: Go.
+      tools: [{m: ["read\ud83d"]}]
+  output: ${a.output}
+args: [check, --json, flow.yaml]
+expect:
+  exit: 1
+  json:
+    format: yian.cli.v1
+    flows:
+      - path: flow.yaml
+        ok: false
+        diagnostics:
+          - code: compose.load
+            message: 'node ''a'' field ''tools[0]'' at m[0]: text holding a lone surrogate is not a yian value'
+            frames: [{label: flow.yaml, range: [7, 13, 7, 32]}]

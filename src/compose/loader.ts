@@ -52,6 +52,7 @@ import { current, type Env, processEnv, withEnv } from "../defaults.ts";
 import {
   compareCodeUnits,
   DiagnosticFrame,
+  escapeText,
   OriginRef,
   type OriginResolver,
   ResolverTable,
@@ -85,7 +86,7 @@ import { boundaryFieldRanges, pathText } from "./helpers/source.ts";
 import { type IncludeReader, readIncluded, type ReadFile } from "./helpers/includes.ts";
 import { includeFile, rejectUnreadTags } from "./helpers/tags.ts";
 import { type ModuleRefParts, moduleRefParts, parseUsesRef } from "./helpers/uses.ts";
-import { checkEnvValues } from "./helpers/value_nesting.ts";
+import { checkEnvValues, checkWrittenValue } from "./helpers/value_nesting.ts";
 import { maxToolIterationsError, readLlmConfig, validateLlmConfig } from "./nodes/agent.ts";
 import { notTextError, valueTypeError } from "./nodes/base.ts";
 import { KINDS, REMOVED_KINDS } from "./nodes/index.ts";
@@ -351,14 +352,15 @@ function validateSystem(system: ValueRecord, cursor: SourceCursor | null = null)
 }
 
 /**
- * Reject a file-scoped callable declaration under a reserved name, at its key: a name in the
- * inline-flow namespace, or a built-in's name (`take`, `sleep`, `ask`, `ask_user`, `load_skill`,
- * `background_list`, `background_wait`, `background_cancel`), so such a name never means two things.
+ * Reject a file-scoped callable declaration at its key under a name that is empty, that holds a lone
+ * surrogate, which a run log can't write, or that is reserved: a name in the inline-flow namespace,
+ * or a built-in's name (`take`, `sleep`, `ask`, `ask_user`, `load_skill`, `background_list`,
+ * `background_wait`, `background_cancel`), so such a name never means two things.
  *
- * @throws LoadError when a `defs:` name or `uses:` alias starts with `INLINE_FLOW_PREFIX` or is a
- *   built-in's name.
+ * @throws LoadError when a `defs:` name or `uses:` alias is empty, holds a lone surrogate, starts with
+ *   `INLINE_FLOW_PREFIX` or is a built-in's name.
  */
-function rejectReservedCallableNames(
+function rejectBadCallableNames(
   root: SourceCursor,
   defs: ValueRecord,
   uses: Record<string, string>,
@@ -370,6 +372,11 @@ function rejectReservedCallableNames(
   ] as const) {
     const names = Object.keys(declarations);
     const keyRange = (name: string) => (root.has(section) ? root.child(section).keyRangeOf(name) : null);
+    for (const name of names) {
+      const where = `${subject} ${reprText(name)}`;
+      if (name === "") throw diagnostics.error(`${where}: a name must be non-empty text`, { range: keyRange(name) });
+      checkWrittenValue(name, where, keyRange(name), diagnostics);
+    }
     const offender = names.find((name) => name.startsWith(INLINE_FLOW_PREFIX));
     if (offender !== undefined) {
       throw diagnostics.error(
@@ -1966,7 +1973,7 @@ export async function loadFlowFile(
   const root = document.root;
   const diagnostics = LoadDiagnostics.fromDocument(document);
   const f = parseFile(document, identity);
-  rejectReservedCallableNames(root, f.defs, f.uses, diagnostics);
+  rejectBadCallableNames(root, f.defs, f.uses, diagnostics);
   validateEnv(f.env, "flow ", root.has("env") ? root.child("env") : null, diagnostics);
   validateSystem(f.system, root.has("system") ? root.child("system") : null);
 
@@ -2516,11 +2523,11 @@ export class CallableScope implements AssemblyScope {
   async #resolveModule(alias: string, authored: string, parts: ModuleRefParts): Promise<ToolModuleRef> {
     const fail = (problem: string) => this.#diagnostics.error(`uses: alias ${reprText(alias)}: ${problem}`);
     const { path, exportName, version } = parts;
-    const shown = exportName === null ? path : `${path}:${exportName}`;
+    const shown = escapeText(exportName === null ? path : `${path}:${exportName}`);
     if (version !== null) throw fail(`a module has no version; write \`${shown}\``);
     if (exportName === "default") throw fail("a default export is never a tool; export it by name");
     if (exportName !== null && !/^[A-Za-z_$][\w$]*$/.test(exportName)) {
-      const what = exportName === "" ? "no export name follows `:`" : `\`${exportName}\` isn't an export name`;
+      const what = exportName === "" ? "no export name follows `:`" : `\`${escapeText(exportName)}\` isn't an export name`;
       throw fail(`${what}; write \`${path}:<name>\`, or \`${path}\` for every tool`);
     }
     if (!/^\.\.?\//.test(path)) {
@@ -2742,7 +2749,8 @@ function loadDef(
 /**
  * Read a `defs:` entry's `description:`: text, or `null` when absent.
  *
- * @throws LoadError, located at the value and prefixed `defs entry '<name>': `, when it isn't text.
+ * @throws LoadError, located at the value and naming `defs entry '<name>'`, when it isn't text or holds
+ *   a lone surrogate, which the request of an agent granted the def couldn't send.
  */
 function defDescription(
   name: string,
@@ -2750,10 +2758,14 @@ function defDescription(
   defCursor: SourceCursor | null,
   diagnostics: LoadDiagnostics,
 ): string | null {
-  if (value === null || typeof value === "string") return value;
-  throw diagnostics.error(`defs entry ${reprText(name)}: ` + notTextError("description", value), {
-    range: defCursor?.rangeOf("description") ?? null,
-  });
+  if (value === null) return null;
+  const where = `defs entry ${reprText(name)}`;
+  const range = defCursor?.rangeOf("description") ?? null;
+  if (typeof value !== "string") {
+    throw diagnostics.error(`${where}: ${notTextError("description", value)}`, { range });
+  }
+  checkWrittenValue(value, `${where} field 'description'`, range, diagnostics);
+  return value;
 }
 
 /**

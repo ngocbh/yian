@@ -1,0 +1,20 @@
+kind: load
+flow: |
+  id: f
+  name: f
+  defs:
+    "":
+      nodes:
+        x: !str y
+      output: ${x.output}
+  nodes:
+    a: !str y
+  output: ${a.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "defs entry '': a name must be non-empty text"
+      frames:
+      - label: flow.yaml
+        range: [4, 3, 4, 5]

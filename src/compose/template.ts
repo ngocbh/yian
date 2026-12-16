@@ -6,13 +6,13 @@
  */
 
 import { current } from "../defaults.ts";
-import { compareCodeUnits, getCloseMatches, reprText, SourceRange } from "../diagnostics.ts";
+import { compareCodeUnits, escapeText, getCloseMatches, reprText, SourceRange } from "../diagnostics.ts";
 import { isRecord, type ValueRecord } from "../typesys/values.ts";
 import { LoadDiagnostics, LoadError } from "./helpers/errors.ts";
 import { type IncludeReader, readIncluded, type ReadFile } from "./helpers/includes.ts";
 import { moduleRefParts, parseUsesRef, type UsesRef } from "./helpers/uses.ts";
 import { notTextError } from "./nodes/base.ts";
-import { type FlowIdentity, keyProblem, parseSourceDocument } from "./parse/file.ts";
+import { checkFlowText, type FlowIdentity, keyProblem, parseSourceDocument } from "./parse/file.ts";
 import { type Fill, fillSite, HoleError, SourceDocument, SourceSyntaxError } from "./source/index.ts";
 
 /** The diagnostic code of a load refused because the flow is a flow template: a hole is still open. */
@@ -246,7 +246,7 @@ export function readFilling(
 /**
  * Read a `template:` ref: a local path without `.yaml`, with an optional `@version`.
  *
- * @throws LoadError for a tool module, a scheme, or a malformed ref.
+ * @throws LoadError for a tool module, a scheme, a path holding a NUL, or a malformed ref.
  */
 function templateRef(written: string, range: SourceRange | null, diagnostics: LoadDiagnostics): TemplateRef {
   if (moduleRefParts(written) !== null) {
@@ -264,6 +264,10 @@ function templateRef(written: string, range: SourceRange | null, diagnostics: Lo
     throw diagnostics.error(`\`template:\` is a local ref, a path without \`.yaml\`; \`${ref.scheme}:\` isn't read here`, {
       range,
     });
+  }
+  // No file system takes it; Node and Bun throw a TypeError naming the absolute path.
+  if (ref.path.includes("\0")) {
+    throw diagnostics.error(`${templateFile(ref.path)} holds a NUL character; write the path without it`, { range });
   }
   return Object.freeze({ written, path: ref.path, version: ref.version, range });
 }
@@ -315,7 +319,7 @@ export async function readChain(root: Layer, reader: ChainReader): Promise<Chain
         throw LoadDiagnostics.fromDocument(named).error(notTextError("version", declared), { range });
       }
       const shownVersion = declared === null ? "null" : reprText(declared);
-      throw fail(`\`template:\` pins ${filling.ref.written} but ${next.label} declares version: ${shownVersion}`);
+      throw fail(`\`template:\` pins ${escapeText(filling.ref.written)} but ${next.label} declares version: ${shownVersion}`);
     }
     if (!isFilling(named)) return { fillings, base: { layer: next, document: named } };
     layer = next;
@@ -360,12 +364,19 @@ export function gatherFills(chain: Chain): Map<string, Fill> {
  * Return the identity `chain`'s filled flow takes: the first id from the outermost filling down,
  * the nearest name (either, when no filling gives one, the flow template's), and the outermost
  * filling's own version, never inherited.
+ *
+ * @throws LoadError in the filling that gives the id or name, for one no flow can have (`checkFlowText`).
  */
 export function chainIdentity(chain: Chain): FlowIdentity {
-  const first = (pick: (filling: Filling) => string | null) =>
-    chain.fillings.map((entry) => pick(entry.filling)).find((value) => value !== null) ?? null;
+  const first = (key: "id" | "name"): string | null => {
+    const giver = chain.fillings.find(({ filling }) => filling[key] !== null);
+    if (giver === undefined) return null;
+    const value = giver.filling[key]!;
+    checkFlowText(key, value, giver.document.root.rangeOf(key), LoadDiagnostics.fromDocument(giver.document));
+    return value;
+  };
   const { version } = chain.fillings[0]!.filling;
-  return { id: first((filling) => filling.id), name: first((filling) => filling.name), version };
+  return { id: first("id"), name: first("name"), version };
 }
 
 /**

@@ -720,6 +720,27 @@ test.each(RESERVED_DECLARATIONS)(
   },
 );
 
+test.each([
+  ["a def", "defs:\n  '': {nodes: {x: !str y}, output: '${x.output}'}", "defs entry ''", [4, 3]],
+  ["a def of one node", "defs:\n  '': {kind: code, code: return 1, output: !int}", "defs entry ''", [4, 3]],
+  ["an alias", "uses:\n  '': lib/none", "uses: alias ''", [4, 3]],
+])("%s named '' is refused at its key", async (_, section, subject, at) => {
+  const error = await loadErrorAsync(
+    loadConformanceFlow(`id: f\nname: f\n${section}\nnodes:\n  a: !str hi\noutput: \${a.output}\n`),
+  );
+  expect(error.message).toBe(`${subject}: a name must be non-empty text`);
+  const { startLine, startCol } = error.diagnostic.frames[0]!.range;
+  expect([startLine, startCol]).toEqual(at);
+});
+
+test("a library's def named '', and a flow's empty id, are refused too", async () => {
+  const library = await loadErrorAsync(loadConformanceFlow("id: f\nname: f\ndefs:\n  '': {nodes: {x: !str y}, output: null}\n"));
+  expect(library.message).toBe("defs entry '': a name must be non-empty text");
+  const flow = await loadErrorAsync(loadConformanceFlow("id: ''\nname: f\nnodes:\n  a: !str hi\noutput: null\n"));
+  expect(flow.message).toBe("`id:` must be text, but it is empty; write the text");
+  expect(flow.diagnostic.frames[0]!.range.startLine).toBe(1);
+});
+
 /** A flow whose node `go` calls the single-node def `d`, written as `kind`. */
 const singleNodeDef = (kind: string) => `id: f
 name: f

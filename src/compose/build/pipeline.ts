@@ -1980,7 +1980,7 @@ function readFlowParameters(options: AssembleOptions, ctx: AssembleContext): Flo
  * @param memories The flow's memory inputs.
  * @returns The rule, which throws a LoadError at `call:` for a bare memory input, a group that is
  *   a memory input and a def or alias too, a group that is a def or a flow alias, `load_skill` on a
- *   `map` or `loop`, or a `take` on a `map`.
+ *   `map` or `loop`, a `take` on a `map`, or a name holding a lone surrogate.
  */
 function callsToolRule(scope: CallableScope, memories: ReadonlySet<string>, diagnostics: LoadDiagnostics): CallsTool {
   const isLibrary = (name: string) =>
@@ -2009,6 +2009,9 @@ function callsToolRule(scope: CallableScope, memories: ReadonlySet<string>, diag
       }
       return true;
     };
+    if (typeof call === "string" || isRecord(call)) {
+      checkWrittenValue(call, `${site ?? `node ${reprText(nodeId)}`} field 'call'`, range, diagnostics);
+    }
     if (typeof call === "string") {
       if (RESERVED_TOOL_NAMES.has(call)) return builtin(call);
       if (call.startsWith(INLINE_FLOW_PREFIX)) return false;

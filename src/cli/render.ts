@@ -9,7 +9,7 @@
  */
 
 import type { Env } from "../defaults.ts";
-import type { Diagnostic, SourceRange } from "../diagnostics.ts";
+import { type Diagnostic, escapeSurrogates, type SourceRange } from "../diagnostics.ts";
 import type { Author } from "../memory/base.ts";
 import { cells, charCells, clip, columnsOf, fit, wrapLine } from "./cells.ts";
 import { showForTerminal } from "./sanitize.ts";
@@ -233,18 +233,19 @@ export interface DiagnosticJson {
  *
  * A frame's range is `[startLine, startCol, endLine, endCol]`, 1-based with an exclusive end
  * column, as ints (`bigint`s, so `printJson` writes them without `.0`). `frames`, `notes` and a
- * frame's `note` are left out when empty.
+ * frame's `note` are left out when empty. A lone surrogate in any text is escaped, so `printJson` can
+ * write every diagnostic.
  */
 export function diagnosticJson(diag: Diagnostic): DiagnosticJson {
-  const document: DiagnosticJson = { code: diag.code, message: diag.message };
+  const document: DiagnosticJson = { code: diag.code, message: escapeSurrogates(diag.message) };
   if (diag.frames.length > 0) {
     document.frames = diag.frames.map(({ label, range, note }) => ({
-      label,
+      label: escapeSurrogates(label),
       range: [BigInt(range.startLine), BigInt(range.startCol), BigInt(range.endLine), BigInt(range.endCol)],
-      ...(note ? { note } : {}),
+      ...(note ? { note: escapeSurrogates(note) } : {}),
     }));
   }
-  if (diag.notes.length > 0) document.notes = [...diag.notes];
+  if (diag.notes.length > 0) document.notes = diag.notes.map(escapeSurrogates);
   return document;
 }
 

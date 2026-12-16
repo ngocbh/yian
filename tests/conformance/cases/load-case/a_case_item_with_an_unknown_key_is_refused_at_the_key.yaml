@@ -1,0 +1,26 @@
+kind: load
+# An unknown key in a cases: item is refused, as in any other mapping.
+flow: |
+  id: f
+  name: f
+  input:
+    n: !int
+  nodes:
+    gate:
+      kind: case
+      cases:
+        - when: input.n > 1
+          then: one
+          foo: 1
+      else: two
+    one: !str one
+    two: !str two
+  output: ${one.output | two.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "case node 'gate': `cases[0]` field 'foo' is not allowed (allowed: then, when)"
+      frames:
+      - label: flow.yaml
+        range: [11, 9, 11, 12]

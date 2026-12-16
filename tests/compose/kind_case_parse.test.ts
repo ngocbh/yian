@@ -413,6 +413,32 @@ test.each([
   expect(error.diagnostic.frames.at(-1)!.range).toEqual(range);
 });
 
+test.each([
+  ['cases: [{when: "input.n > 1", then: done, foo: 1}]', "cases[0]", "foo"],
+  ['cases: [{when: "input.n > 1", then: done}, {when: "input.n > 2", then: done, else: done}]', "cases[1]", "else"],
+  // A misspelled key is named, not the one it leaves missing.
+  ['cases: [{when: "input.n > 1", thne: done}]', "cases[0]", "thne"],
+  ["on: ${input.n}\n    cases: [{when: 1, then: done, label: one}]", "cases[0]", "label"],
+  // An empty key is a piece of a split condition only right after `when:`.
+  ['cases: [{when: "input.n > 1", then: done, foo: }]', "cases[0]", "foo"],
+])("a case item's unknown key is refused at the key: %s", (body, item, key) => {
+  const text = `${SHAPE_HEAD}    ${body}\n${SHAPE_TAIL}`;
+  const error = loadError(() => nodesOf(text));
+  expect(error.message).toBe(`case node 'gate': \`${item}\` field '${key}' is not allowed (allowed: then, when)`);
+  const index = Number(item.slice(6, -1));
+  expect(error.diagnostic.frames[0]!.range).toEqual(readerFor(text, "gate").child("cases").child(index).keyRangeOf(key)!);
+});
+
+test("a condition YAML split at its comma is refused with the fix", () => {
+  const error = loadError(() =>
+    nodesOf(`${SHAPE_HEAD}    cases: [{when: isinstance(input.n, int), then: done}]\n${SHAPE_TAIL}`),
+  );
+  expect(error.message).toBe(
+    "case node 'gate': `cases[0]` field 'int)' is not allowed (allowed: then, when); if a comma split the " +
+      "`when:` before it, quote that value or use block style",
+  );
+});
+
 test("searched case origins are positional", () => {
   // Duplicate predicate text stays distinct: each site is its index.
   const document = SourceDocument.parse(SEARCHED_ORIGIN_FLOW, "searched-case.yaml");

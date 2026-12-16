@@ -1,0 +1,21 @@
+# A flow name holding a lone surrogate (YAML's "\ud83d" escape writes one) is a clean load error at
+# the name, not a document that can't be written.
+kind: cli
+flow: |
+  id: f
+  name: "x\ud83d"
+  nodes:
+    a: !str y
+  output: ${a.output}
+args: [check, --json, flow.yaml]
+expect:
+  exit: 1
+  json:
+    format: yian.cli.v1
+    flows:
+      - path: flow.yaml
+        ok: false
+        diagnostics:
+          - code: compose.load
+            message: 'flow field ''name'': text holding a lone surrogate is not a yian value'
+            frames: [{label: flow.yaml, range: [2, 7, 2, 16]}]

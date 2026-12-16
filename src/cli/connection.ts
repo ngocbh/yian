@@ -16,7 +16,6 @@
 import { spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 // The default import keeps calls patchable by test spies.
-import fs from "node:fs";
 import { join } from "node:path";
 
 import { current } from "../defaults.ts";
@@ -1052,24 +1051,23 @@ async function withUnsaved<T>(
   work: (unsaved: ConnectionStore) => Promise<T>,
 ): Promise<T> {
   const folder = makeLoginFolder(store);
-  const remove = () => fs.rmSync(folder, { recursive: true, force: true });
   // At once on a stop: a second signal can end the process before the `finally`.
   const onStop = () => {
     try {
-      remove();
+      folder.remove();
     } catch {
       // The `finally` tries again and says so.
     }
   };
   signal.addEventListener("abort", onStop, { once: true });
   try {
-    return await work(new ConnectionStore(join(folder, "auth.json"), { env: io.env, signal }));
+    return await work(new ConnectionStore(join(folder.path, "auth.json"), { env: io.env, signal }));
   } finally {
     signal.removeEventListener("abort", onStop);
     try {
-      remove();
+      folder.remove();
     } catch (error) {
-      await io.stderr.write(`Couldn't remove ${folder}, which may hold the login (${osReason(error as NodeJS.ErrnoException)}); delete it\n`);
+      await io.stderr.write(`Couldn't remove ${folder.path}, which may hold the login (${osReason(error as NodeJS.ErrnoException)}); delete it\n`);
     }
   }
 }

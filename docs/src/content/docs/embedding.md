@@ -16,7 +16,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
-| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `makeLoginFolder` (a private folder for a login [until it is checked](#pass-your-own-connections)), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file; no other `AuthError`'s names a file), `ConnectionFault` (a [connection a run can't use](/reference/#host-faults): its `code`, `connection`, the name the run asks for, and `memory`, the input of a memory with no login to embed with, which no rebind helps), `ConnectionUnavailable` ([a connection the run can't have](#a-connection-the-run-cant-have)), `waitForRefreshes` (what to await [before you end the process](#end-the-process)) and `onRefreshes` (whether a token's refresh is out); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
+| `@ngocbh/yian/llm_clients` | Provider setup: `LLMConfig`, `SUPPORTED_LLM_PROVIDERS`, `listModels`, `listConnectionModels` (the models a saved connection is offered), `ConnectionStore` (the saved logins), `makeLoginFolder` (a private folder for a login [until it is checked](#pass-your-own-connections)), `listLoginFolders` and `removeEndedLoginFolders` (what killed sign-ins left there), `validateEndpoint` (returns a URL a saved key may go to, `https` or, on this machine, `http`; throws a `RangeError` for any other), `AuthError` and `isStorageError` (an auth-store fault, whose message may name the auth file; no other `AuthError`'s names a file), `ConnectionFault` (a [connection a run can't use](/reference/#host-faults): its `code`, `connection`, the name the run asks for, and `memory`, the input of a memory with no login to embed with, which no rebind helps), `ConnectionUnavailable` ([a connection the run can't have](#a-connection-the-run-cant-have)), `waitForRefreshes` (what to await [before you end the process](#end-the-process)) and `onRefreshes` (whether a token's refresh is out); `defaultEmbed` and `embedderFromConfig`, the embeddings calls a `VectorDBMemory` takes; `chatModelTakesImages`, whether a config's model takes an image, so a host can refuse one before it sends it |
 | `@ngocbh/yian/code-worker` | Import it only for its side effect, as a bundle entry (see [Bundling](#bundling)) |
 
 On Bun each import loads the TypeScript source; on Node it loads the built JavaScript. The event
@@ -248,27 +248,50 @@ To check a login before you save it, add it to a store in a private folder of it
 store to the check. Then copy it to your own:
 
 ```ts check=fragment
-import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { ApiKeyCredentials, ConnectionStore, makeLoginFolder } from "@ngocbh/yian/llm_clients";
 
 const folder = makeLoginFolder(connections);
-const unsaved = new ConnectionStore(join(folder, "auth.json"));
+const unsaved = new ConnectionStore(join(folder.path, "auth.json"));
 try {
   await unsaved.add("work", { provider: "openai", credentials: new ApiKeyCredentials(key), model });
   const result = await runFlow(check, {}, { env, connections: unsaved });
   if (result.status === "succeeded") await connections.addFrom(unsaved, "work", { makeDefault: true });
 } finally {
-  rmSync(folder, { recursive: true, force: true });
+  folder.remove();
 }
 ```
 
 `makeLoginFolder(store)` makes the folder beside the file of `store`, as `yian connection add` does, and
-names your process in it. If the process is killed before it removes the folder, then on Linux the next
-change to `store` on that machine and in the same container removes it, as soon as the process is gone.
-Off Linux, or after the machine restarts, it waits for the hour: any sign-in removes a folder an hour old
-whose process can't be shown to be running, such as another machine's. `yian connection remove --all`
-removes it at once. It throws `AuthError` if the folder of `store` isn't private.
+returns `{ path, remove() }`. `remove()` deletes the login and the folder at once, so a stop signal can
+call it too, and throws if it can't. Until then your process holds a lock, the folder's one file, which the
+system frees when the process ends, however it ends. Don't open that file: closing it frees the lock.
+
+A killed sign-in leaves its folder, and the key in it. Each later sign-in to `store`, and each change to it,
+removes the folders of sign-ins that ended. A host that makes neither can do so as it starts:
+
+```ts check=fragment
+import { listLoginFolders, removeEndedLoginFolders } from "@ngocbh/yian/llm_clients";
+
+const folders = listLoginFolders(connections); // [{ path, state: "running" }, ...]
+const removed = removeEndedLoginFolders(connections); // how many went
+```
+
+Neither shows what a folder holds. A folder's `state` is:
+
+- `running` while its lock is held. Only `connections.delete()`, as `yian connection remove --all` calls,
+  removes it then.
+- `ended` once its lock is free, where that shows that the sign-in ended:
+  - On a Mac's own disk, and on ext2 to ext4, XFS, Btrfs, F2FS and ZFS on Linux: always.
+  - On any other disk on Linux: on the machine that made the folder, until it restarts.
+- `unknown` anywhere else, until nothing has touched the folder for an hour; then it reads `ended`. A
+  running sign-in touches its folder every ten minutes.
+
+So after a restart, a killed sign-in's folder still waits for the hour on a network disk, in a container's
+own root, and in a home folder that eCryptfs or gocryptfs encrypts. A folder that an older yian made has no
+lock, and always waits for it.
+
+All three throw `AuthError` if the folder of `store` isn't private.
 
 `addFrom(other, name, { as, makeDefault })` saves the connection as `add` does, under `as` or the
 same name, and returns the same. Both replace a connection of that name, unless it is another

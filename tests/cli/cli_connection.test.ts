@@ -3142,8 +3142,8 @@ describe("a login checked before it is saved", () => {
     } finally {
       for (const spy of spies) spy.mockRestore();
     }
-    // Only the file that names the sign-in's process.
-    expect(written).toEqual(["owner.json"]);
+    // Only the sign-in's lock.
+    expect(written).toEqual([expect.stringMatching(/^login\..+\.lock$/)]);
     expect(existsSync(setup.path)).toBe(false);
   });
 

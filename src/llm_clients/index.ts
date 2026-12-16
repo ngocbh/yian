@@ -28,6 +28,8 @@ export type {
   AuthRequestOptions,
   ConnectionStoreOptions,
   Credentials,
+  LoginFolder,
+  LoginFolderInfo,
   RefreshWait,
   SavedConnection,
 } from "./auth/index.ts";
@@ -38,11 +40,13 @@ export {
   ConnectionStore,
   HttpResponse,
   isStorageError,
+  listLoginFolders,
   makeLoginFolder,
   OAuthCredentials,
   onRefreshes,
   OpenAIAuth,
   REFRESH_LIMIT_MS,
+  removeEndedLoginFolders,
   waitForRefreshes,
 } from "./auth/index.ts";
 export {

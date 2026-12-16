@@ -1151,14 +1151,15 @@ export function resolveType(
     throw new TypeCheckError(`unknown type ${reprText(name)}`);
   }
   if (defn.kind === "memory") return memoryType(name, null);
+  // Kept before the names in `defn` resolve, so that they are kept in this same map.
   let resolved = resolvedNames.get(registry);
-  const known = resolved?.get(name);
-  if (known !== undefined) return known;
-  const typ = resolveName(defn, registry, new Set([...seen, name]));
   if (resolved === undefined) {
     resolved = new Map();
     resolvedNames.set(registry, resolved);
   }
+  const known = resolved.get(name);
+  if (known !== undefined) return known;
+  const typ = resolveName(defn, registry, new Set([...seen, name]));
   resolved.set(name, typ);
   return typ;
 }
@@ -1270,9 +1271,13 @@ function resolveUnion(t: UnionExpr, registry: TypeRegistry, seen: ReadonlySet<st
  * depth. List elements are not walked, since any two lists already overlap.
  */
 function holdsFile(t: Type): boolean {
-  if (t.kind === ValueKind.FILE) return true;
-  if (t.fields !== undefined) return [...t.fields.values()].some(holdsFile);
-  return t.members !== undefined && t.members.some(holdsFile);
+  // Each type once, however often it stands in `t`: a set gives the items added while it is read.
+  const seen = new Set([t]);
+  for (const { kind, fields, members } of seen) {
+    if (kind === ValueKind.FILE) return true;
+    for (const child of [...(fields?.values() ?? []), ...(members ?? [])]) seen.add(child);
+  }
+  return false;
 }
 
 /**

@@ -67,7 +67,7 @@ import { checkMcpSdk } from "../tools/mcp.ts";
 import { registeredTools, type ToolEntry } from "../tools/registry.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { builtinType } from "../typesys/types.ts";
-import { canonicalTypeLabel, isInboxType, typeEquals, type Value, writeAsText } from "../typesys/values.ts";
+import { isInboxType, Type, typeEquals, type Value, ValueKind, writeAsText } from "../typesys/values.ts";
 import { configWarning, leftOutServers } from "./mcp_config.ts";
 import {
   accountHome,
@@ -380,7 +380,7 @@ function lineInboxes(flow: ComposedFlow): Omit<LineInbox, "several">[] {
   return flow.input.flatMap((param): Omit<LineInbox, "several">[] => {
     const type = param.contract?.type ?? null;
     if (!isInboxType(type)) return [];
-    if (canonicalTypeLabel(type.element) === "str") return [{ name: param.name, message: false }];
+    if (typeEquals(type.element, Type.scalar(ValueKind.STRING))) return [{ name: param.name, message: false }];
     return typeEquals(type.element, builtinType("Message")!) ? [{ name: param.name, message: true }] : [];
   });
 }

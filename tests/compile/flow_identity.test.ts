@@ -1226,6 +1226,42 @@ test("a digest is the SHA-256 of the manifest's canonical text, each time a type
   }
 });
 
+test("a type whose text is longer than 1 MiB stands in a digest as the text's SHA-256", () => {
+  const withTag = (length: number) => fragmentWithOutput(new Type({ kind: ValueKind.STRING, tags: new Set(["t".repeat(length)]) }));
+  const typeText = (flow: Flow) => canonicalJson(nodeManifest(flow, "body").output_type!);
+  const longest = 2 ** 20 - typeText(withTag(0)).length;
+
+  const whole = withTag(longest);
+  expect(flowFingerprint(whole)).toBe(sha256(canonicalJson(flowManifest(whole))));
+
+  const longer = withTag(longest + 1);
+  const manifest = flowManifest(longer);
+  const text = canonicalJson(manifest);
+  const type = typeText(longer);
+  expect(text.split(type)).toHaveLength(2);
+  expect(flowFingerprint(longer)).toBe(sha256(text.replace(type, `{"sha256":"${sha256(type)}"}`)));
+  expect(expansionDigest(longer)).toBe(flowFingerprint(longer));
+});
+
+test("30 levels of unions that share the level below digest quickly, and by every type in them", () => {
+  // Each level holds the level below twice, so the innermost type stands 2^30 times in the whole text.
+  const nested = (leaf: Type) => {
+    let typ = leaf;
+    const record = (tag: string, x: Type) =>
+      new Type({
+        kind: ValueKind.OBJECT,
+        fields: new Map([["k", new Type({ kind: ValueKind.STRING, tags: new Set([tag]) })], ["x", x]]),
+        required: new Set(["k", "x"]),
+      });
+    for (let level = 0; level < 30; level++) typ = union(record("a", typ), record("b", typ));
+    return flowFingerprint(fragmentWithOutput(typ));
+  };
+  const digest = nested(intType());
+  expect(digest).toMatch(HEX);
+  expect(nested(intType())).toBe(digest);
+  expect(nested(Type.scalar(ValueKind.NUMBER))).not.toBe(digest);
+});
+
 test("a digest writes a type's manifest once and reuses its text", () => {
   // A `Type` never changes once built, so a later digest needn't read it again.
   const typ = new Type({ kind: ValueKind.OBJECT, fields: new Map([["a", intType()]]), required: new Set(["a"]) });

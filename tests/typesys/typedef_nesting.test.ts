@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { BUILTIN, forget, install, reload } from "../../src/defaults.ts";
 import type { ValueContract } from "../../src/nodes/contracts.ts";
 import { readTypedefs, typeFor } from "../../src/typesys/types.ts";
-import { TypeCheckError, typeLevels } from "../../src/typesys/values.ts";
+import { type Type, TypeCheckError, typeLevels } from "../../src/typesys/values.ts";
 import { loadConformanceFlow, loadErrorAsync } from "../helpers/declarations.ts";
 import { outputTag } from "../helpers/output_tags.ts";
 
@@ -255,6 +255,16 @@ describe("types at the limit", () => {
     const start = performance.now();
     expect(await loadedLevels(diamond(30), "D29")).toBe(30);
     expect(performance.now() - start).toBeLessThan(2000);
+  });
+
+  test("a typedef is one type wherever it is named", () => {
+    const registry = readTypedefs(diamond(10));
+    const top = typeFor("D9", registry);
+    const types = new Set<Type>([top]);
+    for (const type of types) for (const field of type.fields?.values() ?? []) types.add(field);
+    // The ten records, and the `int` of the innermost.
+    expect(types.size).toBe(11);
+    expect(types).toContain(typeFor("D3", registry));
   });
 
   test("an empty record and an enum load", () => {

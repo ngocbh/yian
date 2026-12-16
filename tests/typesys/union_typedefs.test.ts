@@ -322,6 +322,16 @@ describe("resolution errors", () => {
     expect(typeForError("Union(F, G)", reg)).toBe(overlap("Union(F, G)", "F", "G", true));
     expect(typeForError("Union(F, D)", reg)).toBe(overlap("Union(F, D)", "F", "D", true));
   });
+
+  test.each(["file", "str"])("the note on files looks into nested unions, once into each: %s", (innermost) => {
+    const raw: RawTypedefs = { U30: { f: innermost } };
+    for (let i = 29; i >= 0; i--) {
+      Object.assign(raw, { [`P${i}`]: { k: "Literal(a)", x: `U${i + 1}` }, [`Q${i}`]: { k: "Literal(b)", x: `U${i + 1}` } });
+      raw[`U${i}`] = `Union(P${i}, Q${i})`;
+    }
+    const reg = readTypedefs({ ...raw, F: { x: "U0" }, G: { x: "U0", y: "Optional(int)" } });
+    expect(typeForError("Union(F, G)", reg)).toBe(overlap("Union(F, G)", "F", "G", innermost === "file"));
+  });
 });
 
 /** Return the `TypeCheckError` `readTypedefs(raw)` throws. */

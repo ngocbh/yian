@@ -1622,6 +1622,28 @@ export function typeLevels(typ: Type): number {
   return levels.get(typ)!;
 }
 
+/**
+ * What one walk over two types found for each pair of types in them. Nested types that share a
+ * typedef reach the same pair along exponentially many paths; a walk that asks here first visits
+ * each pair once.
+ */
+export class TypePairs<T> {
+  readonly #found = new Map<Type, Map<Type, T>>();
+
+  /** Return what was found for `a` and `b`, in that order, else `undefined`. */
+  get(a: Type, b: Type): T | undefined {
+    return this.#found.get(a)?.get(b);
+  }
+
+  /** Keep `found` for `a` and `b`, and return it. */
+  set(a: Type, b: Type, found: T): T {
+    const row = this.#found.get(a);
+    if (row === undefined) this.#found.set(a, new Map([[b, found]]));
+    else row.set(b, found);
+    return found;
+  }
+}
+
 /** Validate one recursive type graph while permitting shared child objects. */
 function validateTypeShape(typ: unknown, active: Set<Type>, validated: Set<Type>): void {
   if (!(typ instanceof Type)) throw new YianTypeError("nested type must be a Type");
@@ -1832,26 +1854,29 @@ export function joinedType(types: readonly Type[]): Type | null {
  * numeric value (`1n` equals `1`), union members in order.
  */
 export function typeEquals(a: Type, b: Type): boolean {
-  if (a === b) return true;
-  return (
+  return equalTypes(a, b, new TypePairs());
+}
+
+/** `typeEquals`; `equal` holds the pairs already found equal, for the first unequal one ends the call. */
+function equalTypes(a: Type, b: Type, equal: TypePairs<true>): boolean {
+  if (a === b || equal.get(a, b) !== undefined) return true;
+  const same = (x: Type, y: Type) => equalTypes(x, y, equal);
+  const found =
     a.kind === b.kind &&
     a.nullable === b.nullable &&
-    optionalEquals(a.fields, b.fields, mapEquals) &&
+    optionalEquals(a.fields, b.fields, (x, y) => mapEquals(x, y, same)) &&
     optionalEquals(a.required, b.required, setEquals) &&
     optionalEquals(a.tags, b.tags, setEquals) &&
-    optionalEquals(a.element, b.element, typeEquals) &&
+    optionalEquals(a.element, b.element, same) &&
     a.memory === b.memory &&
     optionalEquals(
       a.bounds,
       b.bounds,
       (x, y) => boundEquals(x[0], y[0]) && boundEquals(x[1], y[1]),
     ) &&
-    optionalEquals(
-      a.members,
-      b.members,
-      (x, y) => x.length === y.length && x.every((member, i) => typeEquals(member, y[i]!)),
-    )
-  );
+    optionalEquals(a.members, b.members, (x, y) => x.length === y.length && x.every((member, i) => same(member, y[i]!)));
+  if (found) equal.set(a, b, true);
+  return found;
 }
 
 /** Return whether `a` and `b` are both absent, or both present and `equals`. */
@@ -1863,11 +1888,15 @@ function optionalEquals<T>(
   return a === undefined || b === undefined ? a === b : equals(a, b);
 }
 
-function mapEquals(a: ReadonlyMap<string, Type>, b: ReadonlyMap<string, Type>): boolean {
+function mapEquals(
+  a: ReadonlyMap<string, Type>,
+  b: ReadonlyMap<string, Type>,
+  equals: (a: Type, b: Type) => boolean,
+): boolean {
   if (a.size !== b.size) return false;
   for (const [name, typ] of a) {
     const other = b.get(name);
-    if (other === undefined || !typeEquals(typ, other)) return false;
+    if (other === undefined || !equals(typ, other)) return false;
   }
   return true;
 }
@@ -1899,90 +1928,185 @@ function boundEquals(a: Bound, b: Bound): boolean {
  * @throws RangeError or TypeError when a numeric range's bounds are malformed.
  */
 export function canonicalTypeLabel(typ: Type): string {
-  return labels(typ)[0];
+  return new TypeText().label(typ);
 }
 
 /**
- * Return `[label, order key]` for `typ`.
- *
- * The label is the parenthesized spelling; its variant tags print bare when they read
- * back as names, else JSON-quoted. The order key is the same type in the older bracket
- * spelling (`Optional[int[1,12]]`, `Literal["go","no_go"]`); union members sort by it,
- * so member order, JSON Schema `anyOf` order and manifest fingerprints did not move
- * when the spelling changed. Both come from one walk so nested unions stay linear.
+ * A type's two spellings. The label is the parenthesized one; its variant tags print bare when they
+ * read back as names, else JSON-quoted. The order key is the same type in the older bracket spelling
+ * (`Optional[int[1,12]]`, `Literal["go","no_go"]`); union members sort by it, so member order, JSON
+ * Schema `anyOf` order and manifest fingerprints did not move when the spelling changed.
  */
-function labels(typ: Type): [string, string] {
-  const [label, key] = canonicalNonnullableLabel(typ);
-  return typ.nullable ? [`Optional(${label})`, `Optional[${key}]`] : [label, key];
+type Spelling = "label" | "key";
+
+/** Marks where, in two keys read side by side, the keys of one pair of types end. */
+class PairEnd {
+  readonly a: Type;
+  readonly b: Type;
+
+  constructor(a: Type, b: Type) {
+    this.a = a;
+    this.b = b;
+  }
 }
 
-/** Return `[label, order key]` for `typ` without its outer nullable wrapper. */
-function canonicalNonnullableLabel(typ: Type): [string, string] {
-  if (typ.members !== undefined) {
-    const ordered = orderedMemberLabels(typ.members);
-    return [
-      "Union(" + ordered.map(([, label]) => label).join(",") + ")",
-      "Union[" + ordered.map(([, , key]) => key).join(",") + "]",
-    ];
+/** Push `pieces` on `stack`, the first on top; one at a time, as a call's arguments go on the runtime's own stack. */
+function pushReversed<T>(stack: T[], pieces: readonly T[]): void {
+  for (let index = pieces.length - 1; index >= 0; index--) stack.push(pieces[index]!);
+}
+
+/**
+ * Writes and compares the text of types, for one call.
+ *
+ * Nested unions that share a typedef make a text that doubles at each level, so a text is read
+ * piece by piece and only as far as an answer needs, and what is found for a type is kept for the
+ * type's next place in the text.
+ */
+class TypeText {
+  readonly #ordered = new Map<readonly Type[], readonly Type[]>();
+  readonly #equalKeys = new TypePairs<true>();
+  readonly #lengths = new Map<Type, number>();
+
+  /** Return `typ`'s whole label. */
+  label(typ: Type): string {
+    return this.#pieces(typ, "label").map((piece) => (typeof piece === "string" ? piece : this.label(piece))).join("");
   }
 
-  if (typ.fields !== undefined) {
-    const fields = typ.fields;
-    const pairs = [...fields.keys()]
-      .sort(compareCodeUnits)
-      .map((name) => [JSON.stringify(name), labels(fields.get(name)!)] as const);
-    return [
-      "{" + pairs.map(([name, [label]]) => `${oneLineJson(name)}:${label}`).join(",") + "}",
-      "{" + pairs.map(([name, [, key]]) => `${name}:${key}`).join(",") + "}",
-    ];
-  }
-
-  if (typ.tags !== undefined) {
-    const tags = [...typ.tags].sort(compareCodeUnits);
-    const key = "Literal[" + tags.map((tag) => JSON.stringify(tag)).join(",") + "]";
-    return [literalLabel(tags), key];
-  }
-
-  if (typ.kind === ValueKind.INBOX) {
-    const [label, key] = labels(typ.element!);
-    return [`Inbox(${label})`, `Inbox[${key}]`];
-  }
-
-  if (typ.kind === ValueKind.MEMORY) {
-    if (typ.element === undefined) return [typ.memory!, typ.memory!];
-    const [label, key] = labels(typ.element);
-    return [`${typ.memory}(${label})`, `${typ.memory}[${key}]`];
-  }
-
-  if (isDictType(typ)) {
-    const [label, key] = labels(typ.element);
-    return [`dict(str,${label})`, `dict[str,${key}]`];
-  }
-
-  if (isListKind(typ.kind)) {
-    if (typ.element === undefined) {
-      if (typ.kind === ValueKind.LIST_ANY) {
-        // Items not proven may be any JSON value, null included.
-        return ["list(Optional(Any))", "list[Optional[Any]]"];
-      }
-      return [kindLabel(typ.kind), typ.kind];
+  /** Return `typ`'s label cut to its first `cap` code points, as `cutText` cuts it. */
+  cutLabel(typ: Type, cap: number): string {
+    const left = this.#labelLength(typ) - cap;
+    if (left <= 0) return this.label(typ);
+    let text = "";
+    const rest: (string | Type)[] = [typ];
+    // `cap` code points are at most twice as many code units.
+    while (text.length < 2 * cap && rest.length > 0) {
+      const piece = rest.pop()!;
+      if (typeof piece === "string") text += piece;
+      else pushReversed(rest, this.#pieces(piece, "label"));
     }
-    const [label, key] = labels(typ.element);
-    return [`list(${label})`, `list[${key}]`];
+    return `${[...text].slice(0, cap).join("")}… (${left} more characters)`;
   }
 
-  if (typ.bounds !== undefined) {
-    validateNumericBounds(typ.kind, typ.bounds);
-    // An open end renders empty in the label (`int(0..)`) and as null in the key.
-    const [low, high] = typ.bounds;
-    const keyEnd = (end: Bound) => (end === null ? "null" : boundText(end));
-    return [
-      `${typ.kind}(${boundText(low)}..${boundText(high)})`,
-      `${typ.kind}[${keyEnd(low)},${keyEnd(high)}]`,
-    ];
+  /** Return union `members` in canonical order (`canonicalUnionOrder`). */
+  order(members: readonly Type[]): readonly Type[] {
+    let ordered = this.#ordered.get(members);
+    if (ordered === undefined) {
+      // Tag order reads best in labels and manifests, and needs no member keys.
+      const field = computeTagFields(members)[0];
+      ordered = members.toSorted(
+        field === undefined
+          ? (a, b) => this.#compareKeys(a, b)
+          : (a, b) => compareCodeUnits(memberTag(a, field), memberTag(b, field)),
+      );
+      this.#ordered.set(members, ordered);
+    }
+    return ordered;
   }
 
-  return [typ.kind, typ.kind];
+  /** Compare the order keys of `a` and `b` as `compareCodeUnits` compares their texts. */
+  #compareKeys(a: Type, b: Type): number {
+    // What is left to read of each key, the next piece last.
+    const left: (string | Type | PairEnd)[] = [a];
+    const right: (string | Type | PairEnd)[] = [b];
+    for (;;) {
+      const x = left.pop();
+      const y = right.pop();
+      if (x instanceof PairEnd || y instanceof PairEnd) {
+        // No difference so far, so a pair whose keys end together has equal keys.
+        if (x === y) this.#equalKeys.set((x as PairEnd).a, (x as PairEnd).b, true);
+        if (x !== undefined && !(x instanceof PairEnd)) left.push(x);
+        if (y !== undefined && !(y instanceof PairEnd)) right.push(y);
+      } else if (x === undefined || y === undefined) {
+        return x === y ? 0 : x === undefined ? -1 : 1;
+      } else if (typeof x === "string" && typeof y === "string") {
+        const shared = Math.min(x.length, y.length);
+        const order = compareCodeUnits(x.slice(0, shared), y.slice(0, shared));
+        if (order !== 0) return order;
+        if (x.length > shared) left.push(x.slice(shared));
+        if (y.length > shared) right.push(y.slice(shared));
+      } else if (typeof x !== "string" && typeof y !== "string") {
+        if (x === y || this.#equalKeys.get(x, y) !== undefined) continue;
+        const end = new PairEnd(x, y);
+        left.push(end);
+        right.push(end);
+        pushReversed(left, this.#pieces(x, "key"));
+        pushReversed(right, this.#pieces(y, "key"));
+      } else {
+        pushReversed(left, typeof x === "string" ? [x] : this.#pieces(x, "key"));
+        pushReversed(right, typeof y === "string" ? [y] : this.#pieces(y, "key"));
+      }
+    }
+  }
+
+  /** Return how many code points `typ`'s label has. */
+  #labelLength(typ: Type): number {
+    let length = this.#lengths.get(typ);
+    if (length === undefined) {
+      length = 0;
+      for (const piece of this.#pieces(typ, "label")) {
+        length += typeof piece === "string" ? codePointCount(piece) : this.#labelLength(piece);
+      }
+      this.#lengths.set(typ, length);
+    }
+    return length;
+  }
+
+  /** Return `typ`'s text in `spelling`, in order: its own text, and the types whose texts stand in it. */
+  #pieces(typ: Type, spelling: Spelling): (string | Type)[] {
+    const [open, close] = spelling === "label" ? ["(", ")"] : ["[", "]"];
+    const pieces = this.#nonnullablePieces(typ, spelling, open, close);
+    return typ.nullable ? [`Optional${open}`, ...pieces, close] : pieces;
+  }
+
+  /** `#pieces` without `typ`'s outer nullable wrapper. */
+  #nonnullablePieces(typ: Type, spelling: Spelling, open: string, close: string): (string | Type)[] {
+    if (typ.members !== undefined) {
+      const members = this.order(typ.members).flatMap((member, index) => (index === 0 ? [member] : [",", member]));
+      return [`Union${open}`, ...members, close];
+    }
+
+    if (typ.fields !== undefined) {
+      const pieces: (string | Type)[] = ["{"];
+      for (const name of [...typ.fields.keys()].sort(compareCodeUnits)) {
+        const quoted = JSON.stringify(name);
+        const comma = pieces.length > 1 ? "," : "";
+        pieces.push(`${comma}${spelling === "label" ? oneLineJson(quoted) : quoted}:`, typ.fields.get(name)!);
+      }
+      return [...pieces, "}"];
+    }
+
+    if (typ.tags !== undefined) {
+      const tags = [...typ.tags].sort(compareCodeUnits);
+      if (spelling === "label") return [literalLabel(tags)];
+      return ["Literal[" + tags.map((tag) => JSON.stringify(tag)).join(",") + "]"];
+    }
+
+    if (typ.kind === ValueKind.INBOX) return [`Inbox${open}`, typ.element!, close];
+
+    if (typ.kind === ValueKind.MEMORY) {
+      return typ.element === undefined ? [typ.memory!] : [`${typ.memory}${open}`, typ.element, close];
+    }
+
+    if (isDictType(typ)) return [`dict${open}str,`, typ.element, close];
+
+    if (isListKind(typ.kind)) {
+      if (typ.element !== undefined) return [`list${open}`, typ.element, close];
+      if (spelling === "label") return [kindLabel(typ.kind)];
+      // Items not proven may be any JSON value, null included.
+      return [typ.kind === ValueKind.LIST_ANY ? "list[Optional[Any]]" : typ.kind];
+    }
+
+    if (typ.bounds !== undefined) {
+      validateNumericBounds(typ.kind, typ.bounds);
+      const [low, high] = typ.bounds;
+      if (spelling === "label") return [`${typ.kind}(${boundText(low)}..${boundText(high)})`];
+      // An open end renders empty in the label (`int(0..)`) and as null in the key.
+      const keyEnd = (end: Bound) => (end === null ? "null" : boundText(end));
+      return [`${typ.kind}[${keyEnd(low)},${keyEnd(high)}]`];
+    }
+
+    return [typ.kind];
+  }
 }
 
 /**
@@ -2167,38 +2291,12 @@ export function unionTagFields(typ: Type): readonly string[] {
  * predates the parenthesized one.
  */
 export function canonicalUnionOrder(members: Iterable<Type>): Type[] {
-  const all = [...members];
-  // `all` is a scratch array, so caching its tag fields would only add a throwaway entry.
-  const tagFields = computeTagFields(all);
-  if (tagFields.length > 0) {
-    // Tag order reads best in labels and manifests, and needs no member labels.
-    const field = tagFields[0]!;
-    return all.sort((a, b) => compareCodeUnits(memberTag(a, field), memberTag(b, field)));
-  }
-  return orderedMemberLabels(all).map(([member]) => member);
+  return [...new TypeText().order([...members])];
 }
 
 /** Return the single tag a tagged union member holds in `field`. */
 function memberTag(member: Type, field: string): string {
   return singleTag(member.fields!.get(field)!)!;
-}
-
-/**
- * Return `[member, label, order key]` triples in canonical order, labelling each member
- * once.
- *
- * Labelling once keeps nested untagged unions linear: their order depends on the labels,
- * so ordering and rendering share them. Untagged members sort by their bracket-spelled
- * order key (see `labels`).
- */
-function orderedMemberLabels(members: readonly Type[]): [Type, string, string][] {
-  const labelled = members.map((member): [Type, string, string] => [member, ...labels(member)]);
-  const tagFields = computeTagFields(members);
-  if (tagFields.length > 0) {
-    const field = tagFields[0]!;
-    return labelled.sort(([a], [b]) => compareCodeUnits(memberTag(a, field), memberTag(b, field)));
-  }
-  return labelled.sort(([, , a], [, , b]) => compareCodeUnits(a, b));
 }
 
 /**
@@ -2339,10 +2437,14 @@ function admitsNone(typ: Type): boolean {
  * `Any` value.
  */
 export function hasFile(typ: Type): boolean {
-  if (typ.kind === ValueKind.FILE || typ.kind === ValueKind.INBOX || typ.kind === ValueKind.MEMORY) return true;
-  if (typ.element !== undefined && hasFile(typ.element)) return true;
-  if (typ.fields !== undefined && [...typ.fields.values()].some(hasFile)) return true;
-  return typ.members !== undefined && typ.members.some(hasFile);
+  // Each type once, however often it stands in `typ`: a set gives the items added while it is read.
+  const seen = new Set([typ]);
+  for (const { kind, fields, element, members } of seen) {
+    if (kind === ValueKind.FILE || kind === ValueKind.INBOX || kind === ValueKind.MEMORY) return true;
+    for (const child of [...(fields?.values() ?? []), ...(members ?? [])]) seen.add(child);
+    if (element !== undefined) seen.add(element);
+  }
+  return false;
 }
 
 /**
@@ -2356,18 +2458,25 @@ export function hasFile(typ: Type): boolean {
  * form (an `Any` value) at runtime, where load can't tell.
  */
 export function requiresFile(typ: Type): boolean {
-  if (typ.kind === ValueKind.FILE || typ.kind === ValueKind.INBOX || typ.kind === ValueKind.MEMORY) return true;
-  if (typ.members !== undefined) return typ.members.every(requiresFile);
-  if (isListKind(typ.kind) || isDictType(typ)) {
-    const element = typ.element;
-    return element !== undefined && !element.nullable && requiresFile(element);
-  }
-  if (typ.fields !== undefined) {
-    return [...typ.fields].some(
-      ([name, field]) => typ.required?.has(name) === true && !field.nullable && requiresFile(field),
-    );
-  }
-  return false;
+  // Each type's answer, for its other places in `typ`.
+  const known = new Map<Type, boolean>();
+  const requires = (node: Type): boolean => {
+    let answer = known.get(node);
+    if (answer === undefined) {
+      answer = ask(node);
+      known.set(node, answer);
+    }
+    return answer;
+  };
+  const ask = ({ kind, members, fields, required, element }: Type): boolean => {
+    if (kind === ValueKind.FILE || kind === ValueKind.INBOX || kind === ValueKind.MEMORY) return true;
+    if (members !== undefined) return members.every(requires);
+    if (fields !== undefined) {
+      return [...fields].some(([name, field]) => required?.has(name) === true && !field.nullable && requires(field));
+    }
+    return element !== undefined && !element.nullable && requires(element);
+  };
+  return requires(typ);
 }
 
 /** Whether `typ` is plain `object`: no record, union or dict refinement. */
@@ -2381,7 +2490,7 @@ export function isPlainObject(typ: Type): boolean {
 }
 
 /** Whether two closed records can match the same value. */
-function recordsOverlap(a: Type, b: Type): boolean {
+function recordsOverlap(a: Type, b: Type, known: TypePairs<boolean>): boolean {
   const aFields = a.fields!;
   const bFields = b.fields!;
   const aRequired = a.required ?? new Set<string>();
@@ -2389,7 +2498,7 @@ function recordsOverlap(a: Type, b: Type): boolean {
   if (![...aRequired].every((name) => bFields.has(name))) return false;
   if (![...bRequired].every((name) => aFields.has(name))) return false;
   return [...new Set([...aRequired, ...bRequired])].every((name) =>
-    typesOverlap(aFields.get(name)!, bFields.get(name)!),
+    overlap(aFields.get(name)!, bFields.get(name)!, known),
   );
 }
 
@@ -2441,6 +2550,16 @@ const FILE_FORM = new Type({
  * do not overlap; `{conviction: float}` overlaps itself.
  */
 export function typesOverlap(a: Type, b: Type): boolean {
+  return overlap(a, b, new TypePairs());
+}
+
+/** `typesOverlap`; `known` holds each pair's answer, for the pair's other places in the two types. */
+function overlap(a: Type, b: Type, known: TypePairs<boolean>): boolean {
+  return known.get(a, b) ?? known.set(a, b, computeOverlap(a, b, known));
+}
+
+/** `overlap` without the look at `known` for `a` and `b` themselves. */
+function computeOverlap(a: Type, b: Type, known: TypePairs<boolean>): boolean {
   if (a.kind === ValueKind.INBOX || b.kind === ValueKind.INBOX) return a.kind === b.kind;
   if (admitsNone(a) && admitsNone(b)) return true;
   if (a.kind === ValueKind.MEMORY || b.kind === ValueKind.MEMORY) return a.kind === b.kind && a.memory === b.memory;
@@ -2448,9 +2567,9 @@ export function typesOverlap(a: Type, b: Type): boolean {
     const other = a.kind === ValueKind.ANY ? b : a;
     return other.kind !== ValueKind.NONE;
   }
-  if (a.members !== undefined) return a.members.some((member) => typesOverlap(member, b));
-  if (b.members !== undefined) return b.members.some((member) => typesOverlap(a, member));
-  if (a.fields !== undefined && b.fields !== undefined) return recordsOverlap(a, b);
+  if (a.members !== undefined) return a.members.some((member) => overlap(member, b, known));
+  if (b.members !== undefined) return b.members.some((member) => overlap(a, member, known));
+  if (a.fields !== undefined && b.fields !== undefined) return recordsOverlap(a, b, known);
   // Plain `object` or a dict is left on at least one side. Plain `object` accepts any record,
   // and a dict is taken to overlap every object type, as a list does every list type.
   if (a.kind === ValueKind.OBJECT && b.kind === ValueKind.OBJECT) return true;
@@ -2474,7 +2593,7 @@ export function typesOverlap(a: Type, b: Type): boolean {
     const other = a.kind === ValueKind.FILE ? b : a;
     // `dict(str, Optional(str))` holds a file's JSON form, and every dict is taken to.
     if (isPlainObject(other) || isDictType(other)) return true;
-    return other.fields !== undefined && recordsOverlap(other, FILE_FORM);
+    return other.fields !== undefined && recordsOverlap(other, FILE_FORM, known);
   }
   return a.kind === b.kind;
 }
@@ -2810,16 +2929,25 @@ function inferList(items: Value[]): TypedValue {
  */
 export function buildValueAs(declared: ValueKind | Type, value: unknown): TypedValue {
   const typ = declared instanceof Type ? declared : Type.scalar(declared);
-  return buildForType(typ, value instanceof TypedValue ? value.value : value, []);
+  return buildForType(typ, value instanceof TypedValue ? value.value : value, [], null);
 }
+
+/**
+ * What each value came to as each untagged union in an untagged union's members: the stored value or
+ * the error. The members are tried in order and may hold the same type in the same field, so without
+ * it a value would be checked twice as often at each nested union. An error's path is the one of the
+ * value's first place, and only its message is read: trying the next member drops the path.
+ */
+type UnionOutcomes = Map<Type, Map<object, TypedValue | TypeCheckError>>;
 
 /**
  * Check `value` against `typ` at `path` (relative to the checked root) and return it as `typ`
  * stores it.
  *
+ * @param outcomes What was found so far in the untagged union being tried, or `null` outside one.
  * @throws TypeCheckError at `path` or the failing descendant's path.
  */
-function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
+function buildForType(typ: Type, value: unknown, path: ValuePath, outcomes: UnionOutcomes | null): TypedValue {
   rejectNonValue(value, path);
   if (typ.bounds !== undefined) {
     validateNumericBounds(typ.kind, typ.bounds);
@@ -2846,7 +2974,7 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
 
   if (value === null && typ.nullable) return new TypedValue(ValueKind.NONE, null);
 
-  if (typ.members !== undefined) return buildForUnion(typ, value, path);
+  if (typ.members !== undefined) return buildForUnion(typ, value, path, outcomes);
 
   if (typ.tags !== undefined) {
     if (typeof value !== "string" || !typ.tags.has(value)) {
@@ -2881,14 +3009,14 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
     // Each field stores its checked value, so a nested slot converts as a top one does.
     const record: ValueRecord = {};
     for (const name of names) {
-      setField(record, name, buildForType(fields.get(name)!, value[name], [...path, name]).value);
+      setField(record, name, buildForType(fields.get(name)!, value[name], [...path, name], outcomes).value);
     }
     return new TypedValue(ValueKind.OBJECT, record);
   }
 
   if (isDictType(typ)) {
     if (!isRecord(value)) {
-      const label = canonicalTypeLabel(typ);
+      const label = shownLabel(typ);
       throw new TypeCheckError(`${floatSpelledRepr(value)} is not an object for declared ${label}`, { path });
     }
     const record: ValueRecord = {};
@@ -2896,14 +3024,14 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
     // key order and a live value lists its keys as its replay does.
     for (const name of Object.keys(value).sort(compareCodeUnits)) {
       if (!name.isWellFormed()) throw new TypeCheckError(LONE_SURROGATE_REASON, { path });
-      setField(record, name, buildForType(typ.element, value[name], [...path, name]).value);
+      setField(record, name, buildForType(typ.element, value[name], [...path, name], outcomes).value);
     }
     return new TypedValue(ValueKind.OBJECT, record);
   }
 
   if (isListKind(typ.kind) && typ.element !== undefined) {
     if (!isList(value)) {
-      const label = canonicalTypeLabel(typ);
+      const label = shownLabel(typ);
       throw new TypeCheckError(`${floatSpelledRepr(value)} is not a list for declared ${label}`, {
         path,
       });
@@ -2911,7 +3039,7 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
     const items: Value[] = [];
     // An index loop, not `map`, so a hole is checked as `undefined`.
     for (let index = 0; index < value.length; index++) {
-      items.push(buildForType(typ.element, value[index], [...path, index]).value);
+      items.push(buildForType(typ.element, value[index], [...path, index], outcomes).value);
     }
     return new TypedValue(typ.kind as StorageKind, items);
   }
@@ -2928,7 +3056,7 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
 
   // Named by its label, since the bare kind `inbox` isn't a type an author can write.
   if (typ.kind === ValueKind.INBOX && !scalarMatches(typ.kind, value)) {
-    const label = canonicalTypeLabel(typ);
+    const label = shownLabel(typ);
     throw new TypeCheckError(`${floatSpelledRepr(value)} does not match declared type ${label}`, {
       path,
     });
@@ -2951,12 +3079,12 @@ function buildForType(typ: Type, value: unknown, path: ValuePath): TypedValue {
  */
 function buildMemory(typ: Type, value: unknown, path: ValuePath): TypedValue {
   typ.validateShape();
-  const declared = `declared type ${canonicalTypeLabel(typ)}`;
+  const declared = () => `declared type ${shownLabel(typ)}`;
   if (!MemoryRef.isMemoryRef(value)) {
-    throw new TypeCheckError(`a value that isn't a memory does not match ${declared}`, { path });
+    throw new TypeCheckError(`a value that isn't a memory does not match ${declared()}`, { path });
   }
   if (value.type !== typ.memory) {
-    throw new TypeCheckError(`a ${value.type} memory does not match ${declared}`, { path });
+    throw new TypeCheckError(`a ${value.type} memory does not match ${declared()}`, { path });
   }
   return new TypedValue(ValueKind.MEMORY, value);
 }
@@ -2971,7 +3099,7 @@ function buildMemory(typ: Type, value: unknown, path: ValuePath): TypedValue {
  * @throws TypeCheckError when the value is not a record, its tag is missing or unknown, or it
  *   fails the selected member (or every member, a `NoUnionMember`).
  */
-function buildForUnion(typ: Type, value: unknown, path: ValuePath): TypedValue {
+function buildForUnion(typ: Type, value: unknown, path: ValuePath, outcomes: UnionOutcomes | null): TypedValue {
   if (!isRecord(value)) {
     throw new TypeCheckError(`${floatSpelledRepr(value)} is not an object for a union type`, {
       path,
@@ -2995,27 +3123,48 @@ function buildForUnion(typ: Type, value: unknown, path: ValuePath): TypedValue {
         { path: [...path, field] },
       );
     }
-    return buildForType(member, value, path);
+    return buildForType(member, value, path, outcomes);
   }
-  const reasons: string[] = [];
-  for (const member of members) {
+  let built = outcomes?.get(typ)?.get(value);
+  if (built === undefined) {
+    built = buildFirstMember(typ, value, path, outcomes ?? new Map());
+    outcomes?.set(typ, (outcomes.get(typ) ?? new Map()).set(value, built));
+  }
+  if (built instanceof TypeCheckError) throw built;
+  return built;
+}
+
+/** Return `value` stored as the first member of the untagged union `typ` it fits, else the error naming them all. */
+function buildFirstMember(
+  typ: Type,
+  value: ValueRecord,
+  path: ValuePath,
+  outcomes: UnionOutcomes,
+): TypedValue | TypeCheckError {
+  const errors: [Type, TypeCheckError][] = [];
+  for (const member of typ.members!) {
     try {
-      return buildForType(member, value, path);
+      return buildForType(member, value, path, outcomes);
     } catch (error) {
       if (!(error instanceof TypeCheckError)) throw error;
-      // A nested union contributes its summary and each label is cut, so the message grows only
-      // with the number of members.
-      const reason = error instanceof NoUnionMember ? error.summary : error.message;
-      reasons.push(`${shownLabel(member)}: ${reason}`);
+      errors.push([member, error]);
     }
   }
   const summary = `value matches no member of ${shownLabel(typ)}`;
-  throw new NoUnionMember(`${summary}: ${reasons.join("; ")}`, summary, path);
+  // A nested union contributes its summary and each label is cut, so the message grows only
+  // with the number of members.
+  const reasons = errors.map(
+    ([member, error]) => `${shownLabel(member)}: ${error instanceof NoUnionMember ? error.summary : error.message}`,
+  );
+  return new NoUnionMember(`${summary}: ${reasons.join("; ")}`, summary, path);
 }
 
-/** Return `typ`'s canonical label for a message, cut to the shown-value cap by `cutText`. */
+/**
+ * Return `typ`'s canonical label for a message, cut to the shown-value cap by `cutText`: for a message its
+ * caller may drop, as the whole label of nested unions doubles at each level.
+ */
 function shownLabel(typ: Type): string {
-  return cutText(canonicalTypeLabel(typ), current().maxShownValueChars);
+  return new TypeText().cutLabel(typ, current().maxShownValueChars);
 }
 
 /**
@@ -3239,7 +3388,7 @@ function unionMemberOf(typ: Type, value: Value): Type | null {
   if (tagged !== null) return tagged[1];
   for (const member of typ.members!) {
     try {
-      buildForType(member, value, []);
+      buildForType(member, value, [], null);
     } catch (error) {
       if (error instanceof TypeCheckError) continue;
       throw error;

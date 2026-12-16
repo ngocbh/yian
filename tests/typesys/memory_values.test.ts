@@ -172,6 +172,19 @@ describe("memory at the write boundary", () => {
     expect(stored.value).toBe(ref);
   });
 
+  test("a memory slot whose item type holds nested unions takes a memory as quickly as any", () => {
+    // Each level holds the level below twice, so the item type's whole label has 2^30 innermost types.
+    const record = (tag: string, x: Type) => new Type({ kind: ValueKind.OBJECT, fields: new Map([[tag, x]]), required: new Set([tag]) });
+    let item = Type.scalar(ValueKind.INTEGER);
+    for (let level = 0; level < 30; level++) {
+      item = new Type({ kind: ValueKind.OBJECT, members: [record("p", item), record("q", item)] });
+    }
+    const typ = new Type({ kind: ValueKind.MEMORY, memory: "VectorDBMemory", element: record("x", item) });
+    const vector = new MemoryRef({ ...FIELDS, type: "VectorDBMemory" });
+    expect(buildValueAs(typ, vector).value).toBe(vector);
+    expect(() => buildValueAs(typ, ref)).toThrow(/^a FileMemory memory does not match declared type VectorDBMemory\(.*… \(\d+ more characters\)$/);
+  });
+
   test("a memory slot refuses a memory value's JSON form: only a read of yian's own log builds one", () => {
     expect(() => buildValueAs(FILE_MEMORY, { memory: FIELDS })).toThrow(TypeCheckError);
     expect(() => buildValueAs(FILE_MEMORY, jsonPart(ref, [], "mapping"))).toThrow("does not match declared type FileMemory");

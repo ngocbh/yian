@@ -15,6 +15,8 @@ import {
   type FieldAbsent,
   type FieldPartial,
   type FieldRead,
+  hasFile,
+  requiresFile,
   restrictUnion,
   Type,
   typeEquals,
@@ -440,6 +442,14 @@ describe("union labels and order", () => {
     expect(canonicalTypeLabel(union([buy, sell], true))).toStartWith("Optional(Union(");
   });
 
+  test("a kind whose name starts another's sorts first, wherever it stands", () => {
+    const [bool, int, str] = [rec({ a: DATE, b: BOOL }), rec({ a: DATETIME, b: INT }), rec({ a: DATE, b: STR })];
+    const sorted = [bool, str, int];
+    const written = [[bool, int, str], [bool, str, int], [int, bool, str], [int, str, bool], [str, bool, int], [str, int, bool]];
+    for (const members of written) expect(canonicalUnionOrder(members)).toEqual(sorted);
+    expect(canonicalUnionOrder([DATETIME, DATE])).toEqual([DATE, DATETIME]);
+  });
+
   test("canonical union order", () => {
     expect(canonicalUnionOrder([sell, hold, buy])).toEqual([buy, hold, sell]);
     const labels = [canonicalTypeLabel(text), canonicalTypeLabel(call)].sort(compareCodeUnits);
@@ -603,4 +613,112 @@ describe("unionField", () => {
   test("absent", () => {
     expect(unionField(U, "zzz")).toEqual({ kind: "absent" });
   });
+});
+
+/**
+ * Unions nested through one shared type, as typedefs give: each level's two members hold the level
+ * below in `x`, so a walk that visits it once for each would visit the innermost type 2^30 times.
+ */
+describe("30 levels of unions that share the level below", () => {
+  const LEVELS = 30;
+
+  /** Each level's two members, and which holds a value's `x`; the second two are told apart only after `x` is read. */
+  const SHAPES: Record<string, { members: (x: Type) => [Type, Type]; second: Record<string, unknown> }> = {
+    tagged: { members: (x) => [rec({ k: lit("a"), x }), rec({ k: lit("b"), x })], second: { k: "b" } },
+    untagged: { members: (x) => [rec({ p: INT, x }), rec({ q: INT, x })], second: { q: 1n } },
+    "untagged, `x` first": { members: (x) => [rec({ x, z: INT }), rec({ x, z: STR })], second: { z: "s" } },
+  };
+
+  /** The shape's type over `leaf`; each level names its members in reverse order when `reversed`. */
+  function nested(shape: string, leaf: Type, reversed = false): Type {
+    let typ = leaf;
+    for (let level = 0; level < LEVELS; level++) {
+      const members = SHAPES[shape]!.members(typ);
+      typ = union(reversed ? members.reverse() : members);
+    }
+    return typ;
+  }
+
+  /** A value of the shape's second member at each level, with `leaf` innermost. */
+  function value(shape: string, leaf: unknown): Record<string, unknown> {
+    let made = leaf;
+    for (let level = 0; level < LEVELS; level++) made = { x: made, ...SHAPES[shape]!.second };
+    return made as Record<string, unknown>;
+  }
+
+  const shapes = Object.keys(SHAPES);
+
+  test.each(shapes)("%s: the members have one order, however they were written", (shape) => {
+    const [first, second] = nested(shape, INT).members!;
+    for (const typ of [nested(shape, INT), nested(shape, INT, true)]) {
+      const ordered = canonicalUnionOrder(typ.members!);
+      expect(ordered.map((member) => [...member.fields!.keys()])).toEqual(
+        [first!, second!].map((member) => [...member.fields!.keys()]),
+      );
+      expect(canonicalUnionOrder(ordered.toReversed())).toEqual(ordered);
+    }
+  });
+
+  test.each(shapes)("%s: members that differ only after an equal type built apart have an order", (shape) => {
+    const [first, second] = [rec({ a: nested(shape, INT), b: INT }), rec({ a: nested(shape, INT, true), b: STR })];
+    expect(canonicalUnionOrder([second, first])).toEqual([first, second]);
+    expect(canonicalUnionOrder([first, second])).toEqual([first, second]);
+  });
+
+  test("members whose types differ only innermost have an order", () => {
+    let [first, second] = [INT, STR];
+    for (let level = 0; level < LEVELS; level++) {
+      [first, second] = [
+        union([rec({ x: second }), rec({ x: first })]),
+        union([rec({ x: second }), rec({ x: second, z: INT })]),
+      ];
+    }
+    expect(canonicalUnionOrder(first.members!)).toEqual(first.members!.toReversed());
+  });
+
+  test.each(shapes)("%s: two types are equal, and overlap, as their innermost types do", (shape) => {
+    const typ = nested(shape, INT);
+    expect([typeEquals(typ, nested(shape, INT)), typeEquals(typ, nested(shape, STR))]).toEqual([true, false]);
+    expect([typesOverlap(typ, nested(shape, INT)), typesOverlap(typ, nested(shape, STR))]).toEqual([true, false]);
+  });
+
+  test.each(shapes)("%s: the innermost type is a file, or none is", (shape) => {
+    const [plain, files] = [nested(shape, INT), nested(shape, Type.scalar(ValueKind.FILE))];
+    expect([hasFile(plain), requiresFile(plain)]).toEqual([false, false]);
+    expect([hasFile(files), requiresFile(files)]).toEqual([true, true]);
+  });
+
+  test.each(shapes)("%s: a value is stored, and one wrong at its innermost field is refused", (shape) => {
+    const typ = nested(shape, FLOAT);
+    expect(buildValueAs(typ, value(shape, 1.5)).value).toEqual(value(shape, 1.5) as never);
+    const error = typeCheckError(() => buildValueAs(typ, value(shape, "text")));
+    expect(error.message).toStartWith(shape === "tagged" ? '"text" does not match' : "value matches no member of Union(");
+    // Each label in the message is cut.
+    expect(error.message.length).toBeLessThan(20_000);
+  });
+
+  // The second member fits, after the first member's field refused the value in a text of its own.
+  test.each([
+    ["a list", (x: Type) => new Type({ kind: ValueKind.LIST_OBJECT, element: x }), (x: Type) => x, (x: unknown) => x],
+    ["a dict", (x: Type) => new Type({ kind: ValueKind.OBJECT, element: x }), (x: Type) => new Type({ kind: ValueKind.LIST_OBJECT, element: x }), (x: unknown) => [x]],
+    ["an inbox", (x: Type) => new Type({ kind: ValueKind.INBOX, element: x }), (x: Type) => x, (x: unknown) => x],
+  ] as const)("a value that the first member refuses at %s of the level below is stored", (_, first, second, wrap) => {
+    let typ = union([rec({ v: INT }), rec({ v: STR })]);
+    let made: Record<string, unknown> = { v: 1n };
+    for (let level = 0; level < LEVELS; level++) {
+      typ = union([rec({ a: STR.replace({ nullable: true }), x: first(typ) }), rec({ x: second(typ) })]);
+      made = { x: wrap(made) };
+    }
+    expect(buildValueAs(typ, made).value).toEqual(made as never);
+    const message = typeCheckError(() => buildValueAs(typ.members![0]!, { a: null, x: 3n })).message;
+    expect(message).toMatch(/^3 (is not an? (list|object) for declared|does not match declared type) .{200}… \(\d+ more characters\)$/);
+  });
+});
+
+test("members of 130,000 fields have an order, and a refusal that names them is cut", () => {
+  // On Node, a call with that many arguments overflows the stack.
+  const wide = (last: Type) => rec(Object.fromEntries(Array.from({ length: 130_000 }, (_, i) => [`f${i}`, i === 129_999 ? last : INT])));
+  const [ints, text] = [wide(INT), wide(STR)];
+  expect(canonicalUnionOrder([text, ints])).toEqual([ints, text]);
+  expect(typeCheckError(() => buildValueAs(union([ints, text]), { f0: "no" })).message).toStartWith('value matches no member of Union({"f0":int,');
 });

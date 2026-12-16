@@ -1656,6 +1656,16 @@ describe("check", () => {
     expect(stderr()).toBe("");
   });
 
+  test("text: an input of 30 nested unions, whose label would double at each level, is checked quickly", async () => {
+    const levels = Array.from({ length: 30 }, (_, i) => [
+      `  P${i}: {p: int, x: U${i + 1}}`, `  Q${i}: {q: int, x: U${i + 1}}`, `  U${i}: Union(P${i};Q${i})`,
+    ]).flat();
+    const flow = file("deep.yaml", `id: d\nname: d\ntypedefs:\n${levels.join("\n")}\n  U30: {f: int}\ninput: {u: !U0 }\nnodes: {}\noutput: x\n`);
+    const { io, stdout } = testIo();
+    expect(await main(["check", flow], io)).toBe(0);
+    expect(stdout()).toBe(`${flow}: ok\n`);
+  });
+
   test("text: the ok line lists the tools left for run start, with the closest name the file defines", async () => {
     const flow = file(
       "typo.yaml",

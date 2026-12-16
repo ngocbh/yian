@@ -1536,14 +1536,6 @@ export function resumeCommand(log: string, mcpConfig: readonly string[]): string
   return `yian run --resume ${shellQuote(log)}${configs}`;
 }
 
-/** A loaded flow's input in a `yian check` result. */
-interface CheckInput {
-  name: string;
-  type: string;
-  required: boolean;
-  has_default: boolean;
-}
-
 /**
  * A hole a `yian check` result lists, and who filled it: a file and line (an int, as `printJson`
  * writes a `bigint`), `--fill` with no line, or null while open.
@@ -1566,7 +1558,7 @@ type CheckResult =
       id: string | null;
       name: string | null;
       description: string | null;
-      inputs: CheckInput[];
+      inputs: readonly Parameter[];
       runStart: RunStartTool[];
       holes: CheckHole[];
     }
@@ -1654,14 +1646,7 @@ async function checkFlow(
   const holes = checkHoles(report, path);
   // A flow template, a hole still open, is inspected only.
   if (flow === null) return { path, ok: true, template: true, holes };
-  const inputs = flow.input.map((decl) => ({
-    name: decl.name,
-    // A flow's `input:` entry always declares its type, so its contract is set.
-    type: canonicalTypeLabel(decl.contract!.type),
-    required: decl.required,
-    has_default: decl.hasDefault,
-  }));
-  const { name, description } = flow;
+  const { name, description, input: inputs } = flow;
   const id = flow.compiled.flowId;
   return { path, ok: true, template: false, id, name, description, inputs, runStart: runStartTools(flow), holes };
 }
@@ -1701,8 +1686,16 @@ export async function check(
     const documents = results.map((result) => {
       if (!result.ok) return { path: result.path, ok: false, diagnostics: [diagnosticJson(result.diagnostic)] };
       if (result.template) return result;
-      const { runStart, ...loaded } = result;
-      return { ...loaded, run_start_tools: runStart };
+      const { runStart, inputs: declared, ...loaded } = result;
+      // Only here: nested unions can make a type's label very long.
+      const inputs = declared.map((decl) => ({
+        name: decl.name,
+        // A flow's `input:` entry always declares its type, so its contract is set.
+        type: canonicalTypeLabel(decl.contract!.type),
+        required: decl.required,
+        has_default: decl.hasDefault,
+      }));
+      return { ...loaded, inputs, run_start_tools: runStart };
     });
     await printJson({ flows: documents }, io.stdout);
   } else {

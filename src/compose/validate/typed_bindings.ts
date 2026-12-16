@@ -381,14 +381,15 @@ function bindingError(
   const { item = null, typeFn = null, registry = null, slot = "" } = options;
   if (!(binding instanceof Binding) || binding.contract === null) return null;
   const declared = binding.contract.type;
-  const label = namedTypeLabel(declared, registry ?? new Map());
+  // Written only for an error: a type no typedef names is labelled whole.
+  const label = () => namedTypeLabel(declared, registry ?? new Map());
   const literal = literalValue(binding.source);
   if (literal !== NOT_LITERAL) {
     try {
       buildValueAs(declared, literal);
     } catch (error) {
       if (!(error instanceof TypeCheckError)) throw error;
-      let message = `declared ${label}, but the value ${shownLiteral(literal)} does not fit`;
+      let message = `declared ${label()}, but the value ${shownLiteral(literal)} does not fit`;
       if (error.path.length > 0) message += ` (${error.message})`;
       return message;
     }
@@ -415,7 +416,7 @@ function bindingError(
     binding.source instanceof ValueTemplate
       ? templateLabel(binding.source.value, stringContract)
       : canonicalTypeLabel(inferred.type);
-  let message = `declared ${label}, but the value is ${shown}`;
+  let message = `declared ${label()}, but the value is ${shown}`;
   const inTree =
     binding.source instanceof ValueTemplate ? missingInTree(binding.source.value, declared, [], stringContract) : null;
   const found = inTree ?? missingInType(inferred.type, declared, []);

@@ -970,6 +970,17 @@ describe("an agent whose provider comes from a value", () => {
     expect(other.models.requests).toEqual([]);
   });
 
+  test("stops on a connection with no model of its own too, where the pick gives none", async () => {
+    const chat = await chatting(PICK_FIELDS.replace(/, model: "[^"]*"/, ""), orClaude(answers("from the key")));
+    const { rig, models, options } = chat;
+    expect((await chat.say("one", null, OPENAI)).status).toBe("waiting");
+    rig.vars["ANTHROPIC_API_KEY"] = "sk-env";
+    expect((await advance({ ...options, rebind: { office: "env:ANTHROPIC_API_KEY" } })).status).toBe("waiting");
+    expect((await stops(chat, () => chat.say("two", null, OPENAI), "openai")).message).toBe(now("anthropic", "openai"));
+    expect((await advance({ ...options, rebind: { office: "office" } })).status).toBe("waiting");
+    expect(sentTo(models)).toEqual(Array(2).fill(["api.openai.com", "sk-a"]));
+  });
+
   test("stops again after a restart in the middle of its call, until a rebind to its provider", async () => {
     const chat = await chatting(PICK, orClaude(answers("from the key")));
     const { rig, models, options } = chat;

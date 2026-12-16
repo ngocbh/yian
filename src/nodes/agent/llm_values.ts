@@ -28,6 +28,7 @@ import {
   checkModelConfig,
   type Connection,
   type ConnectionView,
+  missingModelMessage,
   otherProvider,
   refusedBlock,
 } from "../../llm_clients/connection.ts";
@@ -649,6 +650,10 @@ export function bindStart(
     // Any other was right when run start checked it or a value gave it, and the name has moved since.
     if (callTime === null || !agent.literalProvider || agent.restarts) throw changed(connection, text);
     throw refused(text, originOf("connection"));
+  }
+  if (bound["model"] === null) {
+    const error = new YianRangeError(missingModelMessage(path, bound["provider"], { label }));
+    throw refused(error.message, null, error);
   }
   try {
     checkModelConfig(bound);

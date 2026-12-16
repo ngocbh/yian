@@ -780,6 +780,29 @@ describe("callTimeConfig", () => {
     }
   });
 
+  // An environment connection has no model of its own, and no default gives one here.
+  test.each<[string, "stops" | "fails", unknown]>([
+    ["a value", "stops", new ValueTemplate({ provider: "${pick.output.provider}", connection: "env:ANTHROPIC_API_KEY" })],
+    ["a whole value", "stops", new Binding("${pick.output}")],
+    ["the flow", "fails", new ValueTemplate({ provider: "openai", connection: "${pick.output.connection}" })],
+  ])("another provider than the one %s gives is said before the model that nothing gives", (_, how, node) => {
+    vars.delete("YIAN_DEFAULT_MODEL");
+    vars.set("ANTHROPIC_API_KEY", "sk-claude-secret");
+    const message =
+      "node 'chat' llm_config.connection: connection 'env:ANTHROPIC_API_KEY' is a connection of provider anthropic, not openai";
+    const pick = { provider: "openai", connection: "env:ANTHROPIC_API_KEY" };
+    if (how === "fails") expect(bindingError(() => config(node, {}, pick))).toMatchObject({ failureCode: "contract.input", message });
+    else {
+      const fault = { code: "provider.connection_changed", connection: "env:ANTHROPIC_API_KEY", provider: "openai", message };
+      expect(() => config(node, {}, pick)).toThrow(expect.objectContaining(fault));
+    }
+    // Of its own provider, it fails for the model.
+    const error = bindingError(() => config(new ValueTemplate({ connection: "${pick.output}" }), {}, "env:ANTHROPIC_API_KEY"));
+    expect(error.failureCode).toBe("contract.input");
+    expect(error.message).toStartWith("Agent 'chat' has no model for provider 'anthropic'; ");
+    expect(error.cause).toBeInstanceOf(RangeError);
+  });
+
   test("a block field from a value is checked", () => {
     const origin = new OriginRef("node/thinking");
     const node = new ValueTemplate(

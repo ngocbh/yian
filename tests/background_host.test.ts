@@ -37,6 +37,7 @@ import {
   release,
   replayRunLog,
   runFlow,
+  type RunStatus,
   send,
   withdraw,
 } from "../src/run.ts";
@@ -2067,6 +2068,119 @@ test("owedNotes reads a run another writer holds, and gives none for an open cal
   await cancel(second.log, { env });
   expect([inspectRun(second.log).background.map((call) => call.state), owedNotes(second.log)]).toEqual([["held"], []]);
   await held.release();
+});
+
+/**
+ * A waiting chat on its last turn, its notes held by `hold`, with one background call of each kind, by name: `build` is
+ * open and owes the note the hold took back; `check` ended, and `lint` was cancelled, while held; the hold took back
+ * `unit`'s end; the host took `docs`'s; and the agent read `site`'s. The model answers that turn with `last`.
+ */
+async function owingChat(last: ScriptedReply) {
+  const names = ["build", "check", "lint", "unit", "docs", "site"];
+  const made = new Map(names.map((name) => [name, slowTool({ wait: 0 }, {}, { name })]));
+  const calls = names.map((name): [string, JsonObject, string] => [name, {}, name]);
+  const model = new ScriptedModel([callReply(...calls), textReply("started"), textReply("heard"), last], CONFIG);
+  const tools = Object.fromEntries([...made].map(([name, { tool }]) => [name, tool]));
+  const { log, env, drive } = await chat(chatLoop({ tools: names, times: 3 }), { tools, models: serving(model) }, "go");
+  const handles = Object.fromEntries(names.map((name) => [name, handleOf(log, name)]));
+  const finish = async (name: string) => {
+    made.get(name)!.finish(`${name} ran`);
+    await until(() => settled(log, handles[name]!));
+  };
+  await finish("site");
+  await advance(drive); // a turn reads it
+  await finish("docs");
+  await withdraw(log, "m", { env, events: [callOf(log, handles["docs"]!)!.settledAt!] });
+  await made.get("build")!.calls[0]!.ctx.background!.note("20%");
+  await finish("unit");
+  const hold = await holdNotes(log);
+  await finish("check");
+  await cancelBackground(log, "m", { env, handles: [handles["lint"]!] });
+  return { log, env, drive, handles, hold };
+}
+
+/** Each way a run ends: the model's last answer, and the call that ends it after a user's message. */
+const ENDINGS: readonly [RunStatus, ScriptedReply, (chat: Awaited<ReturnType<typeof owingChat>>) => Promise<unknown>][] = [
+  ["succeeded", textReply("bye"), ({ drive }) => advance(drive)],
+  ["failed", new Error("no answer"), ({ drive }) => advance(drive)],
+  ["cancelled", textReply("unread"), ({ log, env }) => cancel(log, { env })],
+];
+
+test.each(ENDINGS)("owedNotes lists what a run that %s still owed when asked, wherever the process died around the end", async (status, last, end) => {
+  const owing = await owingChat(last);
+  const { log, env, handles, hold } = owing;
+  const before = owedNotes(log);
+  expect(before.map(({ label, kind, withdrawn }) => [label, kind, withdrawn])).toEqual([
+    ["build 1", "note", true],
+    ["check 1", "end", false],
+    ["lint 1", "cancel", false],
+    ["unit 1", "end", true],
+  ]);
+  const { length } = readRunLog(log);
+  await send(log, "m", userText("last"), { env });
+  await end(owing);
+  await hold.release(); // too late: nothing is sent to a run that ended
+  expect(inspectRun(log).status).toBe(status);
+
+  // The end cancelled the call still open, which owes nothing then; every other note is owed as before.
+  const text = readFileSync(log, "utf8");
+  const after = before.filter(({ handle }) => handle !== handles["build"]);
+  expect(owedNotes(log)).toEqual([]);
+  expect(owedNotes(log, { ended: false })).toEqual([]);
+  expect(owedNotes(log, { ended: true })).toEqual(after);
+  const states = Object.fromEntries(inspectRun(log).background.map((call) => [call.tool, call.state]));
+  expect(states).toEqual({ build: "settled", check: "held", lint: "held", unit: "held", docs: "withdrawn", site: "settled" });
+  expect(readFileSync(log, "utf8")).toBe(text);
+
+  // A process that died around the end left the log cut after a record, or inside one.
+  const lines = text.trimEnd().split("\n");
+  const cut = join(dirname(log), "cut.jsonl");
+  const seen = new Set<boolean>();
+  for (let kept = length; kept <= lines.length; kept++) {
+    const whole = `${lines.slice(0, kept).join("\n")}\n`;
+    for (const left of kept < lines.length ? [whole, whole + lines[kept]!.slice(0, 40)] : [whole]) {
+      writeFileSync(cut, left);
+      const ended = inspectRun(cut).status === status;
+      seen.add(ended);
+      expect([kept, owedNotes(cut, { ended: true })]).toEqual([kept, ended ? after : before]);
+      expect([kept, owedNotes(cut)]).toEqual([kept, ended ? [] : before]);
+    }
+  }
+  expect([...seen]).toEqual([false, true]);
+});
+
+test("an ended run's owed notes are those of its held calls, a closed inbox's too, and none that went or was refused", async () => {
+  // Once the run ended no inbox takes a note, so one closed before makes no difference.
+  const closed = await movedCallWithNotes();
+  const hold = await holdNotes(closed.log);
+  closed.build.finish("done");
+  await until(() => settled(closed.log, closed.H));
+  const [note] = owedNotes(closed.log);
+  await close(closed.log, "m", { env: closed.env });
+  expect(owedNotes(closed.log, { ended: true })).toEqual([]);
+  await cancel(closed.log, { env: closed.env });
+  expect([inspectRun(closed.log).background.map((call) => call.state), owedNotes(closed.log, { ended: true })]).toEqual([["held"], [note!]]);
+  await hold.release();
+
+  // A note that its closed inbox refused before the end is owed no more.
+  const refused = await movedCallWithNotes();
+  await close(refused.log, "m", { env: refused.env });
+  refused.build.finish("late");
+  await until(() => settled(refused.log, refused.H));
+  await cancel(refused.log, { env: refused.env });
+  expect([inspectRun(refused.log).background.map((call) => call.state), owedNotes(refused.log, { ended: true })]).toEqual([["settled"], []]);
+
+  // One that was sent isn't owed, though nothing read it: an end, and a held end that went once released.
+  for (const [held, state] of [[false, "settled"], [true, "held"]] as const) {
+    const sent = await movedCallWithNotes();
+    const hold = held ? await holdNotes(sent.log) : null;
+    sent.build.finish("done");
+    await until(() => settled(sent.log, sent.H));
+    await hold?.release();
+    expect(inspectRun(sent.log).unread).toHaveLength(1);
+    await cancel(sent.log, { env: sent.env });
+    expect([inspectRun(sent.log).background.map((call) => call.state), owedNotes(sent.log, { ended: true })]).toEqual([[state], []]);
+  }
 });
 
 test("a call that moves after its host detached the run, while a segment of it runs here, is detached at once", async () => {

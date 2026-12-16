@@ -4014,18 +4014,18 @@ export function inspectRun(
  * @throws Error (code `ENOENT`) when `log` doesn't exist, and `iterRunRecords`' errors.
  */
 export function backgroundCalls(log: string, options: { maxLineBytes?: number | null } = {}): readonly BackgroundCallInfo[] {
-  const scan = unendedScan(log, options.maxLineBytes ?? null);
-  if (scan === null) return [];
+  const { scan, ended } = scanOfLog(log, options.maxLineBytes ?? null);
+  if (ended) return [];
   const minded = ["open", "owed", "withdrawn"];
   return callInfos(backgroundOf(scan), realpathSync(resolve(log)), false).filter((call) => minded.includes(call.state));
 }
 
-/** Return the scan of the run at `log`, read without its lock; `null` once the run ended. */
-function unendedScan(log: string, maxLineBytes: number | null): RunScan | null {
+/** Return the scan of the run at `log`, read without its lock, and whether the run ended. */
+function scanOfLog(log: string, maxLineBytes: number | null): { readonly scan: RunScan; readonly ended: boolean } {
   const scan = emptyRunScan();
   for (const envelope of streamedEnvelopes(log, maxLineBytes)) foldRunScan(scan, envelope);
   const status = scanStatus(scan);
-  return status === "succeeded" || status === "failed" || status === "cancelled" ? null : scan;
+  return { scan, ended: status === "succeeded" || status === "failed" || status === "cancelled" };
 }
 
 /** A note a run's background call owes its agent, as `owedNotes` gives it. */
@@ -4059,20 +4059,27 @@ export interface OwedNote {
  * List the notes the background calls of the run at `log` owe, as a resume would send them and in that
  * order: call by call, in yield order, each call's oldest first; their `seq`s give the run's order. For a
  * host that replaces a run instead of resuming it. An open call may owe notes it sent while it ran, never
- * an end: how it ended isn't known here. A call whose inbox is closed, which takes no note, gives none, as
- * does a run that ended. Reads the log without its lock and writes nothing, as `backgroundCalls` does.
+ * an end: how it ended isn't known here. A call whose inbox is closed, which takes no note, gives none.
+ * Reads the log without its lock and writes nothing, as `backgroundCalls` does.
+ *
+ * A run that ended gives none, unless `ended` asks for them: then each note it still owed when it ended,
+ * whichever way that was, which are those of its `held` calls (`BackgroundCallInfo.state`). A closed inbox
+ * makes no difference there, since no inbox of an ended run takes a note. A call still open at the end gives
+ * none, since the end cancelled it, nor does a note that was sent, read or not.
  *
  * The end of a call that ended while held reads as a resume writes it, without how long the call ran; the
  * process that holds it still says so when the hold is released.
  *
+ * @param options.ended Whether a run that ended gives the notes it owed; `false` by default. Any other run
+ *   gives the same list with it as without.
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it.
  * @throws Error (code `ENOENT`) when `log` doesn't exist, and `iterRunRecords`' errors.
  */
-export function owedNotes(log: string, options: { maxLineBytes?: number | null } = {}): readonly OwedNote[] {
+export function owedNotes(log: string, options: { ended?: boolean; maxLineBytes?: number | null } = {}): readonly OwedNote[] {
   const maxLineBytes = options.maxLineBytes ?? null;
-  const scan = unendedScan(log, maxLineBytes);
-  if (scan === null) return [];
-  const calls = backgroundOf(scan).filter((call) => call.owed.length > 0 && scan.waits.inboxes.get(call.inbox)?.closed !== true);
+  const { scan, ended } = scanOfLog(log, maxLineBytes);
+  if (ended && options.ended !== true) return [];
+  const calls = backgroundOf(scan).filter((call) => call.owed.length > 0 && (ended || scan.waits.inboxes.get(call.inbox)?.closed !== true));
   if (calls.length === 0) return [];
   const limits = noteLimits(fromRecorded(readStart(log, maxLineBytes).defaults));
   return calls.flatMap((call) =>

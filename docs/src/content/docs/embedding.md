@@ -800,7 +800,16 @@ const calls = backgroundCalls(log); // [{ handle, state: "open", live: false, ..
     `pool_commit` has `background`: a note held twice was sent twice, and this list has it once.
   - It can't say how an `open` call ended, since yian doesn't know: a resume would run it again or
     call it lost. Tell the new agent of the open calls yourself, from `backgroundCalls`.
-  - A call whose inbox is closed gives none, nor does a run that ended.
+  - A call whose inbox is closed gives none.
+  - A run that ended gives none, unless you ask with `owedNotes(log, { ended: true })`: a failed
+    run, say, can only be replaced. You then get every note the run still owed when it succeeded,
+    failed or was cancelled: those of the calls that read `held`, whether or not their inbox was
+    closed. Not among them:
+    - A note that was sent, read or not, as a `held` call's is when its end went after all: the log
+      holds its send.
+    - A note your `withdraw` took, or a closed inbox refused before the end.
+    - Any note of a call still open at the end, which cancelled it. Tell the new agent of those
+      calls yourself, from the [run result's](#runresult) `background`.
   - The end of a call that ended while held leaves out how long the call ran, as a resume's does.
     The process that holds it says so when the hold is released.
   - It reads the log only and writes nothing.
@@ -1817,7 +1826,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 |---|---|
 | `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `stop` (why a `stopped` run stopped: its `reason`, and the `connection`, `code` and `memory` of a [connection's fault](/reference/#host-faults), else `null`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
 | `backgroundCalls(log)` | The run's background calls a host must still mind, and whether each owner's lease is held (see [Background calls' lifetime](#background-calls-lifetime)) |
-| `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them |
+| `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them. Pass `{ ended: true }` for those a run that ended still owed |
 | `loadRecordedFlow(log)` | The flow the log recorded |
 | `iterRunRecords(log)` | The log's records, one by one, while another process may still be writing |
 | `iterRunRecordsBackwards(log)` | The same records newest first, read from the end, so a long run's latest records show without reading it all |

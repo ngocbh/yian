@@ -19,6 +19,7 @@ import { defaultIdentity, defaultLocation, projectFolder } from "../../src/cli/m
 import type { CliIo, Writer } from "../../src/cli/utils.ts";
 import { FLOW_TEMPLATE } from "../../src/index.ts";
 import { virtualScheduler } from "../../src/platform.ts";
+import { testPipe } from "../helpers/pipes.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 import { ENTER, FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 
@@ -473,6 +474,14 @@ describe("yian check --root, flow templates", () => {
       expect(stderr).toContain(`../${path.slice(tmp.length + 1)} is outside the root`);
     }
   });
+
+  test("inside the root, a pipe is refused without a wait, though its writer has it open", async () => {
+    mkdirSync(join(tmp, "r"));
+    const pipe = testPipe(join(tmp, "r/pipe.yaml"));
+    const { code, stdout, stderr } = await check("--root", join(tmp, "r"), pipe.path);
+    pipe.close();
+    expect([code, stdout, stderr]).toEqual([1, "", `${pipe.path}:\ncan't read ${pipe.path}: not a regular file\n`]);
+  }, 10_000);
 
   test("a chain file whose label is the flow's own, from the root, is named by its place in the chain", async () => {
     mkdirSync(join(tmp, "a/a"), { recursive: true });

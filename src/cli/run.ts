@@ -146,7 +146,7 @@ import {
   holeFiller,
   type KeyCheckContext,
   loadFlowFile,
-  NotUtf8Error,
+  NotTextError,
   parseKv,
   preflightKeys,
   readFlowText,
@@ -499,21 +499,22 @@ function jsonTypeName(value: JsonValue): string {
 }
 
 /**
- * Read the `--inputs` file: UTF-8 text holding one JSON object of input names to values. An int
- * reads as a `bigint`.
+ * Read the `--inputs` file, or pipe: UTF-8 text holding one JSON object of input names to values.
+ * An int reads as a `bigint`.
  *
- * @throws {UsageError} When the file is not UTF-8 text, is not valid JSON, or holds something
+ * @throws {UsageError} When it gives no text (`readFlowText`), is not valid JSON, or holds something
  *   other than an object.
+ * @throws `signal`'s reason once it aborts while the pipe's writer is waited for.
  */
-export function readInputsJson(path: string): Record<string, JsonValue> {
+export async function readInputsJson(path: string, signal?: AbortSignal): Promise<Record<string, JsonValue>> {
   // The BOM is kept, so the JSON reader refuses it. Universal newlines change only an error's line
   // and column: JSON's whitespace includes them all.
   let text: string;
   try {
-    text = readFlowText(path);
+    text = await readFlowText(path, { pipes: true, signal });
   } catch (error) {
-    if (error instanceof NotUtf8Error) {
-      throw new UsageError(`Invalid value for --inputs: ${reprText(path)} is not UTF-8 text`);
+    if (error instanceof NotTextError) {
+      throw new UsageError(`Invalid value for --inputs: ${reprText(path)} is ${error.reason}`);
     }
     throw error;
   }
@@ -536,10 +537,14 @@ export function readInputsJson(path: string): Record<string, JsonValue> {
  * Return a fresh run's supplied inputs: the `--inputs` file's, if given, then each `--input k=v`,
  * a later flag overriding an earlier value.
  *
- * @throws {UsageError} As `readInputsJson` and `parseKv` do.
+ * @throws {UsageError} As `readInputsJson` and `parseKv` do; `signal`'s reason, as `readInputsJson` does.
  */
-export function mergeInputs(inputs: string | undefined, inputValues: readonly string[]): Record<string, JsonValue> {
-  const fromFile = inputs === undefined ? {} : readInputsJson(inputs);
+export async function mergeInputs(
+  inputs: string | undefined,
+  inputValues: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, JsonValue>> {
+  const fromFile = inputs === undefined ? {} : await readInputsJson(inputs, signal);
   return Object.assign(Object.create(null), fromFile, parseKv(inputValues));
 }
 
@@ -1216,6 +1221,11 @@ async function startRun(
     await printStyled(io, "run cancelled", "yellow");
     return fail(new Diagnostic({ code: "run.cancelled", message: "run cancelled" }));
   };
+  // No document: as Ctrl-C, the stop ends the command with nothing on stdout.
+  const stopped = async () => {
+    await printStyled(io, "cancelled by user", "yellow");
+    return 130;
+  };
   const refused = async (message: string) => {
     await printStyled(io, message, "red");
     return fail(new Diagnostic({ code: "run.setup", message }));
@@ -1265,7 +1275,14 @@ async function startRun(
     if (refusal !== null) return setupFailed(new YianRangeError(refusal));
     flow = recorded;
   } else {
-    const loaded = await loadFlowFile(flowPath!, io, { engineTrace, fills: options });
+    let loaded: ComposedFlow | Diagnostic;
+    try {
+      const pipe = { pipes: true, signal: controller.signal };
+      loaded = await loadFlowFile(flowPath!, io, { engineTrace, fills: options, ...pipe });
+    } catch (error) {
+      if (error instanceof HostStop) return stopped();
+      throw error;
+    }
     if (loaded instanceof Diagnostic) return fail(loaded);
     flow = loaded;
   }
@@ -1357,7 +1374,7 @@ async function startRun(
         );
       }
       const cliCfg = cliLayer(options, commandEnv.read, connections);
-      const supplied = mergeInputs(options.inputs, options.inputValues);
+      const supplied = await mergeInputs(options.inputs, options.inputValues, controller.signal);
       // Before prompting, so a typo'd name fails instead of prompting for the real one.
       checkSuppliedInputs(flow.input, supplied);
       const memories = bindMemories(flow, options.memory, {
@@ -1408,11 +1425,7 @@ async function startRun(
       );
     })();
   } catch (error) {
-    if (error instanceof HostStop) {
-      // No document: as Ctrl-C, the stop ends the command with nothing on stdout.
-      await printStyled(io, "cancelled by user", "yellow");
-      return 130;
-    }
+    if (error instanceof HostStop) return stopped();
     // The end of input isn't Ctrl-C: the same outcome as a cancelled prompt before the run.
     if (error instanceof TerminalStopped && error.reason === "eof") return cancelled();
     if (error instanceof ResumeKeyError) return refused(error.message);
@@ -1604,7 +1617,7 @@ function checkHoles(report: TemplateReport, path: string): CheckHole[] {
  * running nothing. Its chain is inspected first (`inspectTemplate`): a flow template, a hole still
  * open, is ok with its holes; any other flow is loaded in full.
  *
- * A `LoadError`, a flow that isn't UTF-8 text, or one that can't be read is a failed result;
+ * A `LoadError`, a flow that gives no text, or one that can't be read is a failed result;
  * another error is thrown.
  */
 async function checkFlow(
@@ -1617,7 +1630,8 @@ async function checkFlow(
   let flow: ComposedFlow | null;
   try {
     // A flow outside the root is refused before it is read, as a confined load refuses it.
-    const text = readFlowText(root === undefined ? path : confinedPath(root, path));
+    const real = root === undefined ? path : confinedPath(root, path);
+    const text = await readFlowText(real, { pipes: root === undefined });
     const open = (inspected: TemplateReport) => inspected.holes.some((hole) => hole.filledBy === null);
     if (root === undefined) {
       const options = { ...flowFileOptions(path, env), ...fills };
@@ -1630,7 +1644,7 @@ async function checkFlow(
   } catch (error) {
     if (error instanceof LoadError) return { path, ok: false, diagnostic: error.diagnostic };
     let reason: string;
-    if (error instanceof NotUtf8Error) reason = "not UTF-8 text";
+    if (error instanceof NotTextError) reason = error.reason;
     else if (isSystemError(error)) reason = osReason(error);
     else throw error;
     const diagnostic = new Diagnostic({ code: "compose.load", message: `can't read ${path}: ${reason}` });

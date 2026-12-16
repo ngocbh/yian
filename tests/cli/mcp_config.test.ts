@@ -6,7 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os, { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -81,6 +81,14 @@ test("user config is under the home yian directory", () => {
 test.each<Record<string, string>>([{}, { HOME: "" }])("userMcpConfig falls back to the account's home (%j)", (vars) => {
   expect(userMcpConfig(envOf(vars))).toBe(join(os.userInfo().homedir, ".yian", "mcp.json"));
 });
+
+test.skipIf(process.platform === "win32")("a pipe or a device is refused, the user's own config or not, without a wait", () => {
+  const fifo = join(tmp, "fifo.json");
+  execFileSync("mkfifo", ["-m", "600", fifo]);
+  for (const [path, options] of [[fifo, {}], [fifo, { userConfig: fifo }], ["/dev/zero", {}]] as const) {
+    expect(loadError([path], {}, options).message).toBe(`${path}: can't read the MCP config: not a regular file`);
+  }
+}, 10_000);
 
 describe.skipIf(process.platform === "win32")("the user config's owner and mode", () => {
   const servers = { files: { command: "npx" } };

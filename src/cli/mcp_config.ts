@@ -266,7 +266,7 @@ export function loadMcpConfig(
 function readEntries(path: string, own: boolean): JsonObject {
   let bytes: Buffer;
   try {
-    bytes = own ? readOwnFile(path) : readFileSync(path);
+    bytes = readConfig(path, own);
   } catch (error) {
     if (!isSystemError(error)) throw error;
     throw new McpConfigError(`${path}: can't read the MCP config: ${osReason(error)}`, { cause: error });
@@ -299,19 +299,21 @@ function readEntries(path: string, own: boolean): JsonObject {
 }
 
 /**
- * Return the bytes of the file at `path`, which this user must own and no one else may write.
- * The checks read the opened file, so a file swapped in after them is never read.
+ * Return the bytes of the regular file at `path`; with `own`, one that this user must own and no one
+ * else may write. The checks read the opened file, so a file swapped in after them is never read.
  *
- * @throws {McpConfigError} When another user owns the file or it has a group or other write bit.
+ * @throws {McpConfigError} When it isn't a regular file; with `own`, when another user owns it or it
+ *   has a group or other write bit.
  * @throws the `fs` error of a failed open or read.
  */
-function readOwnFile(path: string): Buffer {
-  // Non-blocking, so a FIFO swapped in can't hang the open; its read fails instead.
+function readConfig(path: string, own: boolean): Buffer {
+  // Non-blocking, so a FIFO can't hang the open.
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new McpConfigError(`${path}: can't read the MCP config: not a regular file`);
     // Windows has no uid and no POSIX mode bits to check.
-    if (process.getuid !== undefined) {
-      const info = fstatSync(fd);
+    if (own && process.getuid !== undefined) {
       if (info.uid !== process.getuid()) {
         throw new McpConfigError(
           `${path}: the MCP config belongs to another user, and its commands would run as you; keep your own copy`,

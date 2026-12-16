@@ -51,7 +51,7 @@ import {
   projectFolder,
 } from "./memory_bind.ts";
 import { authorText, diagnosticJson, printStyled } from "./render.ts";
-import { checkFillId, defaultRunsDir, flowFileOptions, loadFlowFile, NotUtf8Error, readFlowText } from "./startup.ts";
+import { checkFillId, defaultRunsDir, flowFileOptions, loadFlowFile, NotTextError, readFlowText } from "./startup.ts";
 import { Terminal } from "./terminal.ts";
 import {
   atTerminal,
@@ -115,10 +115,10 @@ async function flowMemory(
 ): Promise<{ flowId: string | null; template: boolean; memory: MemoryTag | null } | Diagnostic> {
   let report: TemplateReport | null = null;
   try {
-    report = await inspectTemplate(readFlowText(path), flowFileOptions(path, io.env));
+    report = await inspectTemplate(await readFlowText(path), flowFileOptions(path, io.env));
   } catch (error) {
     // The load below reads the file again and says why, as it says it for any flow.
-    if (!(error instanceof LoadError || error instanceof NotUtf8Error || isSystemError(error))) throw error;
+    if (!(error instanceof LoadError || error instanceof NotTextError || isSystemError(error))) throw error;
   }
   if (report !== null && report.holes.some((hole) => hole.filledBy === null)) {
     const tag = report.inputs.find((input) => input.name === name)?.tag ?? null;

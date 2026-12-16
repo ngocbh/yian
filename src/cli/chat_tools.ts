@@ -43,7 +43,7 @@ import { isInboxType } from "../typesys/values.ts";
 import { inspectConfined, loadConfinedText } from "./confined_load.ts";
 import { unifiedDiff } from "./diff.ts";
 import { renderDiagnostic } from "./render.ts";
-import { decodeFlowText, holeFiller, NotUtf8Error, readFlowText } from "./startup.ts";
+import { decodeFlowText, holeFiller, NotTextError, readFlowText } from "./startup.ts";
 import type { ApproveRequest } from "./terminal.ts";
 import { osReason } from "./utils.ts";
 
@@ -173,10 +173,10 @@ export function slashed(path: string): string {
 /**
  * The error the model reads for a file `path` that can't be read: why, never what it holds.
  *
- * @throws `error` itself when it is neither a system error nor a `NotUtf8Error`.
+ * @throws `error` itself when it is neither a system error nor a `NotTextError`.
  */
 function toReadFailure(path: string, error: unknown): ReportedToolError {
-  if (error instanceof NotUtf8Error) return new ReportedToolError(`can't read ${path}: not UTF-8 text`);
+  if (error instanceof NotTextError) return new ReportedToolError(`can't read ${path}: ${error.reason}`);
   if (isSystemError(error)) return new ReportedToolError(`can't read ${path}: ${osReason(error)}`);
   throw error;
 }
@@ -401,7 +401,7 @@ function focusText(text: string): string {
 export async function checkFocus(path: string, env: Env): Promise<{ text: string; check: FlowCheck; inbox: boolean }> {
   let text: string;
   try {
-    text = readFlowText(path);
+    text = await readFlowText(path);
   } catch (error) {
     return { text: "", check: failedCheck(toReadFailure(path, error).message), inbox: false };
   }

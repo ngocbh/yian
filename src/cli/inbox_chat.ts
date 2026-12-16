@@ -643,7 +643,7 @@ export async function inboxChat(
       : await recordedFlow(resumed, options.engineTrace, io, options.fillId);
   if (flow === null || flow instanceof Diagnostic) return 1;
   const inbox = pickInbox(flow, options.inbox);
-  const supplied = { ...mergeInputs(options.inputs, options.inputValues), ...host.inputs };
+  const supplied = { ...(await mergeInputs(options.inputs, options.inputValues)), ...host.inputs };
   checkSuppliedInputs(flow.input, supplied);
 
   const scheduler = deps.scheduler ?? realScheduler;

@@ -8,7 +8,7 @@
  * logins, run ids, the platform's home and folder helpers, the CLI's rendering and key prompt.
  */
 
-import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -135,8 +135,8 @@ export async function fillOptions(fills: CliFills, env: Env): Promise<Pick<LoadO
     try {
       fillText = { text: decodeFlowText(head.bytes, path), label: path };
     } catch (error) {
-      if (!(error instanceof NotUtf8Error)) throw error;
-      throw refused("is not UTF-8 text");
+      if (!(error instanceof NotTextError)) throw error;
+      throw refused(`is ${error.reason}`);
     }
     if (hostFills({ fillText }) === null) throw refused("fills no hole; give at least one fill");
   }
@@ -156,24 +156,29 @@ export function resumedFillId(fillId: string | undefined, flow: ComposedFlow): s
 
 /**
  * Read the flow file at `path` and load it to run it, with the fill flags `fills`, returning the
- * flow; or, for a file that isn't UTF-8, a flow that doesn't load or a library, write why to
+ * flow; or, for a file that gives no text, a flow that doesn't load or a library, write why to
  * `io.stderr` and return its `Diagnostic` (the command then exits 1). A load error is its located
  * diagnostic; with `engineTrace`, the error's stack follows it, boxed. A library is `run.setup`.
+ * The file may be a pipe where `pipes` is set.
  *
  * @throws {UsageError} As `fillOptions` does.
- * @throws {Error} A system error when the file can't be read.
+ * @throws {Error} A system error when the file can't be read, and `signal`'s reason, as `readFlowText` does.
  */
 export async function loadFlowFile(
   path: string,
   io: CliIo,
-  { engineTrace, fills = NO_FILLS }: { engineTrace: boolean; fills?: CliFills },
+  {
+    engineTrace,
+    fills = NO_FILLS,
+    ...pipe
+  }: { engineTrace: boolean; fills?: CliFills } & PipeOptions,
 ): Promise<ComposedFlow | Diagnostic> {
   let text: string;
   try {
-    text = readFlowText(path);
+    text = await readFlowText(path, pipe);
   } catch (error) {
-    if (!(error instanceof NotUtf8Error)) throw error;
-    const message = `can't read ${path}: not UTF-8 text`;
+    if (!(error instanceof NotTextError)) throw error;
+    const message = `can't read ${path}: ${error.reason}`;
     await printStyled(io, message, "red");
     return new Diagnostic({ code: "compose.load", message });
   }
@@ -218,7 +223,12 @@ export async function loadFlowAt(
  * @throws {Error} A system error when `path` can't be resolved.
  */
 export function flowFileOptions(path: string, env: Env): LoadOptions {
-  return { searchPaths: [dirname(realpathSync(path))], sourceLabel: basename(path), env };
+  const folder = dirname(realpathSync(path));
+  // Works around a bug of Node's: after `fs.statSync(pipe)`, `import()` of a file behind a symlink, in a
+  // folder it has imported from before, gives an empty module, as its `realpath` stops early. `realpathSync`
+  // has just looked at `path` so, and pnpm puts each package behind a symlink.
+  statSync(folder);
+  return { searchPaths: [folder], sourceLabel: basename(path), env };
 }
 
 /** Who filled a hole, as `yian check` and `check_flow` list it: a file and line, or `--fill` with no line. */
@@ -347,32 +357,58 @@ export function freshLog(log: string | undefined, env: Env): FreshLog {
   return { runId, path, runDir: dirname(path) };
 }
 
-/** @internal A flow or inputs file holding bytes that aren't UTF-8. */
-export class NotUtf8Error extends Error {
-  override name = "NotUtf8Error";
+/** @internal A flow or inputs file that gives no text: `reason` says what it is instead. */
+export class NotTextError extends Error {
+  override name = "NotTextError";
+  readonly reason: string;
+
+  constructor(path: string, reason: string) {
+    super(`${path} is ${reason}`);
+    this.reason = reason;
+  }
 }
+
+/** Whether `readFlowText` takes a pipe too, and what ends the wait for its writer. */
+export interface PipeOptions {
+  readonly pipes?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** The most MiB read of a pipe, as one may never end. */
+const MAX_PIPE_MIB = 64;
 
 /**
  * @internal Read the flow or inputs file at `path` as strict UTF-8, a BOM kept, `\r\n` and `\r` read as `\n`.
+ * With `pipes` it may be a pipe, such as a shell's `<(command)`, waited for until `signal` aborts.
  *
- * @throws {NotUtf8Error} When the file isn't UTF-8 text.
- * @throws {Error} A system error when the file can't be read.
+ * @throws {NotTextError} When it isn't UTF-8 text, is a pipe that gives nothing or more than
+ *   `MAX_PIPE_MIB`, or is anything else, such as a device.
+ * @throws {Error} A system error when the file can't be read, and `signal`'s reason once it aborts.
  */
-export function readFlowText(path: string): string {
-  return decodeFlowText(readFileSync(path), path);
+export async function readFlowText(path: string, { pipes = false, signal }: PipeOptions = {}): Promise<string> {
+  const pipeLimit = MAX_PIPE_MIB * 1024 * 1024;
+  const file = await readRegularFile(path, Infinity, { pipeLimit: pipes ? pipeLimit : undefined, signal });
+  if (file === null) throw new NotTextError(path, pipes ? "not a file or a pipe" : "not a regular file");
+  if (file.pipe && file.bytes.length > pipeLimit) {
+    throw new NotTextError(path, `a pipe that gives more than ${MAX_PIPE_MIB} MiB`);
+  }
+  if (file.pipe && file.bytes.length === 0) {
+    throw new NotTextError(path, "an empty pipe: nobody has it open for writing, or its command wrote nothing");
+  }
+  return decodeFlowText(file.bytes, path);
 }
 
 /**
  * @internal Decode `bytes`, read from `path`, as `readFlowText` reads a file.
  *
- * @throws {NotUtf8Error} When the bytes aren't UTF-8 text.
+ * @throws {NotTextError} When the bytes aren't UTF-8 text.
  */
 export function decodeFlowText(bytes: Uint8Array, path: string): string {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch (error) {
-    if (error instanceof TypeError) throw new NotUtf8Error(path);
+    if (error instanceof TypeError) throw new NotTextError(path, "not UTF-8 text");
     throw error;
   }
   return text.replace(/\r\n?/g, "\n");

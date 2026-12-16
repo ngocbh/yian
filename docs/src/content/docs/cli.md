@@ -79,7 +79,7 @@ whole order.
 Inputs come from three places, later ones winning:
 
 1. `--inputs FILE`: a JSON object of input names to values. Use it for lists, records and
-   `null`.
+   `null`. FILE may be a pipe of at most 64 MiB, such as `--inputs <(jq '{topic: .title}' post.json)`.
 2. `--input k=v`: one value as text. yian reads the text as the input's declared type, so
    `--input times=2` fills an `int` input. An `Any` input keeps the text as is.
 3. A prompt, for each input still missing, when stdin is a terminal.

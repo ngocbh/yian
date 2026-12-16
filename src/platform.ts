@@ -540,7 +540,12 @@ export interface RegularFileHead {
   readonly bytes: Uint8Array;
   readonly dev: bigint;
   readonly ino: bigint;
+  /** Whether it is a pipe, which only `pipeLimit` lets through. */
+  readonly pipe: boolean;
 }
+
+/** How long to wait before a pipe that had nothing yet is read again. */
+const PIPE_WAIT_MS = 10;
 
 /**
  * @internal Read at most `limit + 1` bytes of the file at `path` through one descriptor, and
@@ -548,24 +553,50 @@ export interface RegularFileHead {
  * The open doesn't block, so a FIFO can't hang it, and the read stops at `limit + 1` bytes
  * however large the file or whatever size `stat` gives it (a `/proc` file's is 0).
  *
- * @throws a system error when the file can't be opened or read.
+ * With `pipeLimit`, a pipe is read too, at most `pipeLimit + 1` bytes of it, until its writers have
+ * closed it or `signal` aborts. The wait for them holds neither the event loop nor a thread. A pipe
+ * nobody has open for writing reads as empty.
+ *
+ * @throws a system error when the file can't be opened or read, and `signal`'s reason once it aborts.
  */
-export async function readRegularFile(path: string, limit: number): Promise<RegularFileHead | null> {
-  // Windows has no O_NONBLOCK, and no FIFO a path opens.
-  const handle = await fs.promises.open(path, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+export async function readRegularFile(
+  path: string,
+  limit: number,
+  { pipeLimit, signal }: { pipeLimit?: number | undefined; signal?: AbortSignal | undefined } = {},
+): Promise<RegularFileHead | null> {
+  let handle: fs.promises.FileHandle;
+  try {
+    // Windows has no O_NONBLOCK, and no FIFO a path opens.
+    handle = await fs.promises.open(path, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    // A socket, which no path opens: Linux's error, then macOS's.
+    if (["ENXIO", "EOPNOTSUPP"].includes(errnoCode(error) as string)) return null;
+    throw error;
+  }
   try {
     const stat = await handle.stat({ bigint: true });
-    if (!stat.isFile()) return null;
+    const pipe = stat.isFIFO();
+    const most = pipe ? pipeLimit : limit;
+    if (most === undefined || !(pipe || stat.isFile())) return null;
     const chunks: Uint8Array[] = [];
     let size = 0;
-    while (size <= limit) {
-      const chunk = new Uint8Array(Math.min(64 * 1024, limit + 1 - size));
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    while (size <= most) {
+      signal?.throwIfAborted();
+      const chunk = new Uint8Array(Math.min(64 * 1024, most + 1 - size));
+      let bytesRead: number;
+      try {
+        ({ bytesRead } = await handle.read(chunk, 0, chunk.length, null));
+      } catch (error) {
+        // The pipe's writer has sent nothing more yet.
+        if (!pipe || errnoCode(error) !== "EAGAIN") throw error;
+        await new Promise((resolve) => setTimeout(resolve, PIPE_WAIT_MS));
+        continue;
+      }
       if (bytesRead === 0) break;
       chunks.push(chunk.subarray(0, bytesRead));
       size += bytesRead;
     }
-    return { bytes: Buffer.concat(chunks), dev: stat.dev, ino: stat.ino };
+    return { bytes: Buffer.concat(chunks), dev: stat.dev, ino: stat.ino, pipe };
   } finally {
     await handle.close();
   }

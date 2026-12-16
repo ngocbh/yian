@@ -17,7 +17,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -128,6 +128,15 @@ describe("the target", () => {
     expect(result.stderr).toContain("so `lessons` gets a default memory");
     expect(result.stderr).not.toContain("--memory");
   });
+
+  test.skipIf(process.platform === "win32")("a pipe or a device as FLOW is refused, without a wait", async () => {
+    const fifo = join(tmp, "fifo.yaml");
+    execFileSync("mkfifo", [fifo]);
+    for (const path of [fifo, "/dev/zero"]) {
+      const { code, stderr } = await yian(["memory", "show", path, "lessons"]);
+      expect([code, stderr]).toEqual([1, `can't read ${path}: not a regular file\n`]);
+    }
+  }, 10_000);
 
   test("--at takes ~/ as the home folder; an empty path or a file is a usage error", async () => {
     const flow = flowFile();

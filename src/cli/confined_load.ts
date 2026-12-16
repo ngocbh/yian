@@ -19,7 +19,7 @@ import type { Env } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
 import { isSystemError, leavesRoot, resolvedPath, statOrNull } from "../platform.ts";
 import { isRecord, type Value } from "../typesys/values.ts";
-import { NotUtf8Error, readFlowText } from "./startup.ts";
+import { NotTextError, readFlowText } from "./startup.ts";
 
 /** The fills a root load takes (`loadFlow`'s `fill`, `fillText` and `id`); a child never takes them. */
 export type RootFills = Pick<LoadOptions, "fill" | "fillText" | "id">;
@@ -148,7 +148,7 @@ async function loadConfinedSource(
   // once per path, exponentially many times. Only finished flows are kept; any failure ends the load.
   const done = loaded.get(resolved);
   if (done !== undefined) return done;
-  const text = given ?? readFlowText(resolved);
+  const text = given ?? (await readFlowText(resolved));
   // The loader doesn't search `system.paths` when given a child resolver, so such a flow would
   // load differently from `yian run`.
   if (setsSystemPaths(parseSourceDocument(text, shown).root.value)) throw systemPathsError();
@@ -169,8 +169,8 @@ async function loadConfinedSource(
       return await loadConfinedSource(root, childPath, null, importing, env, loaded);
     } catch (error) {
       // Named from the root, as every child is; the error's own text is the absolute path.
-      if (!(error instanceof NotUtf8Error)) throw error;
-      throw new Error(`can't read ${relative(root, childPath)}: not UTF-8 text`, { cause: error });
+      if (!(error instanceof NotTextError)) throw error;
+      throw new Error(`can't read ${relative(root, childPath)}: ${error.reason}`, { cause: error });
     }
   };
   // `CodeNode.check()` resolves a `./file.ts:fn` reference against `baseDir`, here and in a child,

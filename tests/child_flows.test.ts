@@ -236,12 +236,15 @@ test(
   TIMEOUT,
 );
 
-test.each(["a file", "a link to a file"])("a logDir that is %s ends the start with the error", (what) => {
-  writeFileSync(join(root, "file"), "");
-  symlinkSync(join(root, "file"), join(root, "link"));
-  const logDir = join(root, what === "a file" ? "file" : "link");
+/**
+ * Start a child in `logDir` in a process of its own, after `setup` ran there, and return what it
+ * says: the child's id, or the start's error. A start that tries every number holds the thread, so
+ * only a kill ends it.
+ */
+function startAlone(logDir: string, setup = ""): string {
   const source = (path: string) => JSON.stringify(new URL(`../src/${path}`, import.meta.url).href);
   const script = `
+    ${setup}
     const { ChildFlows } = await import(${source("child_flows.ts")});
     const { loadFlow } = await import(${source("compose/loader.ts")});
     const { realScheduler } = await import(${source("platform.ts")});
@@ -253,14 +256,41 @@ test.each(["a file", "a link to a file"])("a logDir that is %s ends the start wi
     });
     const owner = children.owner({ runId: "chat", group: "flows", label: "chat", people: ["the user"] });
     const flow = await loadFlow("id: f\\nname: f\\nnodes: {}\\noutput: x\\n", { env });
-    const said = await owner.start(flow, {}).then(() => "started", (error) => error.message);
+    const said = await owner.start(flow, {}).then((child) => child.id, (error) => error.message);
     console.log(said);
     process.exit();
   `;
-  // In a process of its own: a start that tries every number holds the thread, so only a kill ends it.
   const ran = spawnSync(process.execPath, ["-e", script], { cwd: root, env: {}, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
   expect([ran.signal, ran.stderr]).toEqual([null, ""]);
-  expect(ran.stdout).toBe(`EEXIST: file already exists, mkdir '${logDir}'\n`);
+  return ran.stdout.trimEnd();
+}
+
+test.each(["a file", "a link to a file"])("a logDir that is %s ends the start with the error", (what) => {
+  writeFileSync(join(root, "file"), "");
+  symlinkSync(join(root, "file"), join(root, "link"));
+  const logDir = join(root, what === "a file" ? "file" : "link");
+  expect(startAlone(logDir)).toBe(`EEXIST: file already exists, mkdir '${logDir}'`);
+}, 20_000);
+
+test("an id is passed over when another process removes its folder just after the start met it", () => {
+  const taken = join(root, "runs", "chat-r1");
+  mkdirSync(taken, { recursive: true });
+  // Before the first import, so that every module takes this `mkdirSync`.
+  const removeOnceMet = `
+    const fs = process.getBuiltinModule("node:fs");
+    const { mkdirSync } = fs;
+    fs.mkdirSync = (path, options) => {
+      try {
+        return mkdirSync(path, options);
+      } catch (error) {
+        if (path === ${JSON.stringify(taken)}) fs.rmdirSync(path);
+        throw error;
+      }
+    };
+    process.getBuiltinModule("node:module").syncBuiltinESMExports();
+  `;
+  expect(startAlone(join(root, "runs"), removeOnceMet)).toBe("r2");
+  expect(existsSync(taken)).toBe(false);
 }, 20_000);
 
 test(

@@ -55,7 +55,7 @@
 
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
@@ -92,7 +92,7 @@ import type { Author, MemoryBase } from "./memory/base.ts";
 import { NodeKind } from "./nodes/base.ts";
 import { checkInputNames } from "./nodes/binding.ts";
 import { outputContractType } from "./nodes/contracts.ts";
-import { isSystemError, lexists, processWarn, removeEmptyDir, type Scheduler, sleepUntil, warn } from "./platform.ts";
+import { isSystemError, processWarn, removeEmptyDir, type Scheduler, sleepUntil, warn } from "./platform.ts";
 import {
   advance,
   type BackgroundCallInfo,
@@ -1535,11 +1535,10 @@ export class ChildFlows {
       let log: string | null = null;
       while (log === null) {
         number += 1;
-        const folder = `${owner.runId}-r${number}`;
         try {
-          log = runLogPath(logDir, folder);
+          log = runLogPath(logDir, `${owner.runId}-r${number}`);
         } catch (error) {
-          if (!isSystemError(error) || error.code !== "EEXIST" || !lexists(join(logDir, folder))) throw error;
+          if (!isSystemError(error) || error.code !== "EEXIST" || !statSync(logDir).isDirectory()) throw error;
         }
       }
       const id = `r${number}`;

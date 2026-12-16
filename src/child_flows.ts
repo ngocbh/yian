@@ -1529,7 +1529,8 @@ export class ChildFlows {
         throw memories.scrub(error, {});
       }
       // Making the run's folder takes its id. A run an earlier process started keeps its folder,
-      // though this driver knows nothing of it, so its id is passed over.
+      // though this driver knows nothing of it, so its id is passed over. A `logDir` that is a file
+      // says EEXIST for every id, so that is thrown.
       let number = this.#started;
       let log: string | null = null;
       while (log === null) {
@@ -1537,7 +1538,7 @@ export class ChildFlows {
         try {
           log = runLogPath(logDir, `${owner.runId}-r${number}`);
         } catch (error) {
-          if (!isSystemError(error) || error.code !== "EEXIST") throw error;
+          if (!isSystemError(error) || error.code !== "EEXIST" || !statSync(logDir).isDirectory()) throw error;
         }
       }
       const id = `r${number}`;
@@ -2751,9 +2752,10 @@ export class ChildFlowOwner {
    * @throws {RangeError} When `options.label` is refused, before anything is written.
    * @throws What `preflight` throws, and what `memories.bind` throws as `memories.scrub` leaves it,
    *   before anything is written.
-   * @throws {Error} When the runs were disposed; the signal's reason once it aborted; what `runFlow`
-   *   throws before the run starts (a tool the flow names that the run lacks, say), as
-   *   `memories.scrub` leaves it, with no log left behind.
+   * @throws {Error} When the runs were disposed; the signal's reason once it aborted; a system error
+   *   when the run's folder can't be made in `logDir`; what `runFlow` throws before the run starts (a
+   *   tool the flow names that the run lacks, say), as `memories.scrub` leaves it, with no log left
+   *   behind.
    */
   start(
     flow: ComposedFlow,

@@ -4,7 +4,10 @@
  * hooks that do nothing unless a test gives its own.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -220,6 +223,75 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "an id is taken by whatever is at its run folder's path: a folder, a file or a dangling link",
+  async () => {
+    const taken = (id: string) => join(root, "runs", `${CHAT}-${id}`);
+    mkdirSync(taken("r1"), { recursive: true });
+    writeFileSync(taken("r2"), "");
+    symlinkSync(join(root, "gone"), taken("r3"));
+    expect((await chat(childRuns()).start(await flow(GREET), { who: "a" })).id).toBe("r4");
+  },
+  TIMEOUT,
+);
+
+/**
+ * Start a child in `logDir` in a process of its own, after `setup` ran there, and return what it
+ * says: the child's id, or the start's error. A start that tries every number holds the thread, so
+ * only a kill ends it.
+ */
+function startAlone(logDir: string, setup = ""): string {
+  const source = (path: string) => JSON.stringify(new URL(`../src/${path}`, import.meta.url).href);
+  const script = `
+    ${setup}
+    const { ChildFlows } = await import(${source("child_flows.ts")});
+    const { loadFlow } = await import(${source("compose/loader.ts")});
+    const { realScheduler } = await import(${source("platform.ts")});
+    const env = () => undefined;
+    const children = new ChildFlows({
+      codeRoot: ".", logDir: ${JSON.stringify(logDir)}, env, llmConfig: {}, scheduler: realScheduler, skillsFor: () => null,
+      preflight: () => {}, memories: { bind: () => ({}), drift: () => "", scrub: (error) => error },
+      connections: false, allowConnections: null,
+    });
+    const owner = children.owner({ runId: "chat", group: "flows", label: "chat", people: ["the user"] });
+    const flow = await loadFlow("id: f\\nname: f\\nnodes: {}\\noutput: x\\n", { env });
+    const said = await owner.start(flow, {}).then((child) => child.id, (error) => error.message);
+    console.log(said);
+    process.exit();
+  `;
+  const ran = spawnSync(process.execPath, ["-e", script], { cwd: root, env: {}, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+  expect([ran.signal, ran.stderr]).toEqual([null, ""]);
+  return ran.stdout.trimEnd();
+}
+
+test.each(["a file", "a link to a file"])("a logDir that is %s ends the start with the error", (what) => {
+  writeFileSync(join(root, "file"), "");
+  symlinkSync(join(root, "file"), join(root, "link"));
+  const logDir = join(root, what === "a file" ? "file" : "link");
+  expect(startAlone(logDir)).toBe(`EEXIST: file already exists, mkdir '${logDir}'`);
+}, 20_000);
+
+test("an id is passed over when another process removes its folder just after the start met it", () => {
+  const taken = join(root, "runs", "chat-r1");
+  mkdirSync(taken, { recursive: true });
+  // Before the first import, so that every module takes this `mkdirSync`.
+  const removeOnceMet = `
+    const fs = process.getBuiltinModule("node:fs");
+    const { mkdirSync } = fs;
+    fs.mkdirSync = (path, options) => {
+      try {
+        return mkdirSync(path, options);
+      } catch (error) {
+        if (path === ${JSON.stringify(taken)}) fs.rmdirSync(path);
+        throw error;
+      }
+    };
+    process.getBuiltinModule("node:module").syncBuiltinESMExports();
+  `;
+  expect(startAlone(join(root, "runs"), removeOnceMet)).toBe("r2");
+  expect(existsSync(taken)).toBe(false);
+}, 20_000);
 
 test(
   "the driver leaves to its host's hooks the key preflight, the memories, the errors it reports and the console",

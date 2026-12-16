@@ -28,3 +28,17 @@ export async function aroundOpen<T>(
     spy.mockRestore();
   }
 }
+
+/** Run `fn` while Linux can't tell where an open file is, as Node can't on macOS. */
+export async function withoutOpenPaths<T>(fn: () => Promise<T>): Promise<T> {
+  const { readlinkSync } = fs;
+  const spy = spyOn(fs, "readlinkSync").mockImplementation(((path: string) => {
+    if (!path.startsWith("/proc/self/fd/")) return readlinkSync(path);
+    throw Object.assign(new Error("ENOENT: no such file or directory, readlink"), { code: "ENOENT", syscall: "readlink", errno: -2 });
+  }) as typeof fs.readlinkSync);
+  try {
+    return await fn();
+  } finally {
+    spy.mockRestore();
+  }
+}

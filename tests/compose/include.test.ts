@@ -31,6 +31,7 @@ import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { CodeNode } from "../../src/nodes/code/node.ts";
 import { runFlow } from "../../src/run.ts";
 import type { FlowSource } from "../../src/runtime/log.ts";
+import { aroundOpen, withoutOpenPaths } from "../helpers/around_open.ts";
 import { loadErrorAsync } from "../helpers/declarations.ts";
 import { NO_ENV, serving, textReply } from "../helpers/run_state_fixtures.ts";
 
@@ -283,7 +284,10 @@ async function swappingAfterCheck<T>(target: string, swap: () => void, fn: () =>
   }
 }
 
-test("a folder swapped for a symlink out of the code root after the check is refused", async () => {
+test.each([
+  ["", <T>(fn: () => Promise<T>) => fn()],
+  [", where the system can't tell where the open file is", withoutOpenPaths],
+])("a folder swapped for a symlink out of the code root after the check is refused%s", async (_, tell) => {
   const root = join(tmp, "root");
   write({ "root/dir/a.txt": "inside", "outside/a.txt": "outside" });
   const swap = () => {
@@ -292,9 +296,47 @@ test("a folder swapped for a symlink out of the code root after the check is ref
   };
   const loading = () => load(outputFlow("!include dir/a.txt"), { dir: root, codeRoot: root });
 
-  const { message } = await failure(swappingAfterCheck(join(root, "dir", "a.txt"), swap, loading));
+  const { message } = await failure(tell(() => swappingAfterCheck(join(root, "dir", "a.txt"), swap, loading)));
 
   expect(message).toBe("`!include` file 'dir/a.txt' is outside the code root; include a file inside it");
+});
+
+test("under a code root, a file replaced by another while it is read is refused", async () => {
+  write({ "a.txt": "was", "b.txt": "is" });
+  const swap = { before: () => {}, after: () => renameSync(join(tmp, "b.txt"), join(tmp, "a.txt")) };
+  const loading = () => load(outputFlow("!include a.txt"), { codeRoot: tmp });
+
+  const { message } = await failure(aroundOpen(join(tmp, "a.txt"), swap, loading));
+
+  expect(message).toBe("`!include` file 'a.txt' changed while it was read; load the flow again");
+});
+
+// Node on macOS can't tell where an open file is.
+const told = process.platform === "linux" || process.versions.bun !== undefined;
+
+test.skipIf(!told).each([
+  ["an !include file", outputFlow("!include a.yaml"), "`!include` file 'a.yaml' is outside the code root; include a file inside it"],
+  ["a flow template", "id: f\ntemplate: ./a\nfill: {x: hi}\n", "`template:` file './a.yaml' is outside the code root; name a file inside it"],
+])("%s inside the code root only while its path is resolved is refused", async (_, flow, refused) => {
+  const root = join(tmp, "root");
+  const path = join(root, "a.yaml");
+  write({ "root/a.yaml": "", "outside.yaml": outputFlow("SECRET {{x}}") });
+  const { realpath } = fsp;
+  const spy = spyOn(fsp, "realpath").mockImplementation((async (asked: string) => {
+    if (asked !== path) return realpath(asked);
+    rmSync(path);
+    write({ "root/a.yaml": outputFlow("{{x}}") });
+    const real = await realpath(path);
+    rmSync(path);
+    symlinkSync(join(tmp, "outside.yaml"), path);
+    return real;
+  }) as typeof fsp.realpath);
+  try {
+    const { message } = await failure(load(flow, { dir: root, codeRoot: root }));
+    expect(message).toContain(refused);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 test("a file swapped for a FIFO after the check is refused without waiting for a writer", async () => {

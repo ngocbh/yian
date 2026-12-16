@@ -232,20 +232,24 @@ describe("readFlowText", () => {
   }
   const MIB = 1024 * 1024;
 
-  test("refuses a file larger than 512 MiB by its size, reading none of it", async () => {
+  test("refuses a file larger than 511 MiB by its size, reading none of it", async () => {
     const path = sparse(5 * 1024 * MIB);
     const before = process.resourceUsage().maxRSS;
-    await expect(readFlowText(path)).rejects.toThrow(`${path} is larger than 512 MiB`);
+    await expect(readFlowText(path)).rejects.toThrow(`${path} is larger than 511 MiB`);
     // In KiB: the most memory the process has held grew by less than a tenth of what the limit lets in.
     expect(process.resourceUsage().maxRSS - before).toBeLessThan(50 * 1024);
   });
 
-  test("stops at 512 MiB in a file that grows once its size is checked", async () => {
+  test("reads a file of 511 MiB, about the longest text Node holds", async () => {
+    expect((await readFlowText(sparse(511 * MIB))).length).toBe(511 * MIB);
+  }, 60_000);
+
+  test("stops at 511 MiB in a file that grows once its size is checked", async () => {
     const path = sparse(0);
     const message = aroundOpen(path, { before: () => truncateSync(path, 5 * 1024 * MIB) }, () =>
       readFlowText(path).catch((error: Error) => error.message),
     );
-    expect(await message).toBe(`${path} is larger than 512 MiB`);
+    expect(await message).toBe(`${path} is larger than 511 MiB`);
   }, 60_000);
 });
 
